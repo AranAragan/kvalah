@@ -22,6 +22,24 @@
   const call=(route,body)=>api('/api/compute/v2/'+route,body);
   const fusionCall=(route,body)=>api('/api/compute/fusion/'+route,body);
   const fx=(ru,en)=>lang()==='ru'?ru:en;
+  function fusionDecisionText(d){
+    const mem=d.code==='INSUFFICIENT_VRAM'?'vram_bytes':d.code==='INSUFFICIENT_RAM'?'ram_bytes':null;
+    const labels={ELIGIBLE:fx('Готово','Ready'),INSUFFICIENT_VRAM:fx('Недостаточно VRAM','Insufficient VRAM'),
+      INSUFFICIENT_RAM:fx('Недостаточно оперативной памяти','Insufficient RAM'),FUSION_DISABLED:fx('Участие в Fusion выключено','Fusion participation is off'),
+      PREFLIGHT_REQUIRED:fx('Нужна проверка готовности','Preflight required'),MODEL_DIGEST_MISMATCH:fx('Модель устройства не совпадает с заданием','Device model differs from the assignment'),
+      TEMPERATURE_UNAVAILABLE:fx('Датчик температуры недоступен','Temperature sensor unavailable'),TELEMETRY_STALE:fx('Нет свежего замера ресурсов','Hardware sample is stale'),
+      THERMAL_LIMIT:fx('Устройство должно остыть','Device must cool down'),INSUFFICIENT_DISK:fx('Недостаточно места на диске','Insufficient disk space'),
+      TRAFFIC_CAP:fx('Недостаточно сетевого бюджета','Insufficient traffic budget'),DEVICE_OFFLINE:fx('Устройство вне сети','Device offline'),
+      HEARTBEAT_EXPIRED:fx('Давно нет сигнала от устройства','Device heartbeat expired'),RESOURCE_POLICY_BLOCKED:fx('Ограничение политики ресурсов','Blocked by resource policy'),
+      DEVICE_NOT_APPROVED:fx('Устройство ждёт одобрения','Device not approved'),DEVICE_DRAINED:fx('Выдача заданий устройству приостановлена','Device is drained'),
+      BACKEND_INCOMPATIBLE:fx('Устройство несовместимо с этим планом','Device is incompatible with this plan'),
+      CONTEXT_UNSUPPORTED:fx('Устройство не проверено на таком контексте','Device preflight does not cover this context'),
+      DEVICE_BUSY:fx('Устройство выполняет другое задание','Device is busy'),ASSIGNMENT_MISMATCH:fx('Устройство не назначено на это задание','Device is not assigned to this job'),
+      NO_COMPATIBLE_TASK:fx('Нет совместимого задания','No compatible task'),
+      WAITING_FOR_EVALUATION:fx('Идёт проверка checkpoint','Waiting for checkpoint evaluation'),WAITING_FOR_AGGREGATION:fx('Ожидает обновления раунда','Waiting for round updates')};
+    const detail=mem?` · ${fx('Нужно','Required')} ${fmtB(d.required?.[mem])} · ${fx('Доступно','Available')} ${fmtB(d.available?.[mem])}`:'';
+    return (labels[d.code]??friendly(d.code))+detail;
+  }
   let form={},planInput=null;
   let S=null,tab='overview',open=false,busy=false,timer=null,selExp=null,expData=null,coordEvents=[],plan=null,pairing=null,lastResult={};
   let fusionState=null,fusionTab='summary',fusionEstimate=null,fusionError=null;
@@ -536,19 +554,6 @@
       LOADING_MODEL:fx('Загружает модель в память','Loading the model'),UPLOADING:fx('Отправляет обновление','Uploading an update'),
       CANCELLED:fx('Отменено','Cancelled'),PAUSED_EVALUATION:fx('Проверка на паузе','Validation paused'),
       STOPPED:fx('Остановлен','Stopped'),ARCHIVED:fx('В архиве','Archived')})[status]??status;
-    const decisionText=d=>{
-      const mem=d.code==='INSUFFICIENT_VRAM'?'vram_bytes':d.code==='INSUFFICIENT_RAM'?'ram_bytes':null;
-      const labels={INSUFFICIENT_VRAM:fx('Недостаточно VRAM','Insufficient VRAM'),INSUFFICIENT_RAM:fx('Недостаточно оперативной памяти','Insufficient RAM'),
-        FUSION_DISABLED:fx('Участие в Fusion выключено','Fusion participation is off'),PREFLIGHT_REQUIRED:fx('Нужна проверка готовности','Preflight required'),
-        MODEL_DIGEST_MISMATCH:fx('Модель устройства не совпадает с заданием','Device model differs from the assignment'),
-        TEMPERATURE_UNAVAILABLE:fx('Датчик температуры недоступен','Temperature sensor unavailable'),TELEMETRY_STALE:fx('Нет свежего замера ресурсов','Hardware sample is stale'),
-        THERMAL_LIMIT:fx('Устройство должно остыть','Device must cool down'),INSUFFICIENT_DISK:fx('Недостаточно места на диске','Insufficient disk space'),
-        TRAFFIC_CAP:fx('Недостаточно сетевого бюджета','Insufficient traffic budget'),DEVICE_OFFLINE:fx('Устройство вне сети','Device offline'),
-        HEARTBEAT_EXPIRED:fx('Давно нет сигнала от устройства','Device heartbeat expired'),RESOURCE_POLICY_BLOCKED:fx('Ограничение политики ресурсов','Blocked by resource policy'),
-        WAITING_FOR_EVALUATION:fx('Идёт проверка checkpoint','Waiting for checkpoint evaluation'),WAITING_FOR_AGGREGATION:fx('Ожидает обновления раунда','Waiting for round updates')};
-      const detail=mem?` · ${fx('Нужно','Required')} ${fmtB(d.required?.[mem])} · ${fx('Доступно','Available')} ${fmtB(d.available?.[mem])}`:'';
-      return (labels[d.code]??d.code)+detail;
-    };
     const choose=(id,label,options)=>'<label class="kc-field"><span>'+esc(label)+'</span><select id="'+id+'">'+
       options.map(([value,name])=>'<option value="'+esc(value)+'">'+esc(name)+'</option>').join('')+'</select></label>';
     const placement=()=>{
@@ -609,7 +614,7 @@
             (p?' · '+esc(`${p.step} / ${p.steps??e.training.local_steps}`):'')+(m?.compute_tokens_per_s?' · '+esc(m.compute_tokens_per_s.toFixed(1)+' tok/s'):'')+
             (m?.peak_reserved_bytes||m?.mlx_peak_bytes?' · '+esc(fmtB(m.peak_reserved_bytes??m.mlx_peak_bytes)):'')+'</li>';
         }).join('')+'</ul>':'')+
-        (running&&run.decisions?.length?run.decisions.map(d=>notice(decisionText(d),'warn')).join(''):'')+
+        (running&&run.decisions?.length?run.decisions.map(d=>notice(fusionDecisionText(d),'warn')).join(''):'')+
         (running?row(btn('fusion-control',pauseAction==='pause'?fx('Пауза','Pause'):fx('Продолжить','Resume'),{arg:run.id+'|'+pauseAction})+
           btn('fusion-control',fx('Остановить','Stop'),{arg:run.id+'|stop'})):'')+
         (base&&dataset&&['CREATED','READY','VALIDATED','REJECTED','PUBLISHED'].includes(e.status)?row(btn('fusion-start-dialog',
@@ -662,7 +667,7 @@
           (fusionOutput?plain(fusionOutput.text||fx('Модель завершила ответ','The model ended its response'),'kc-fusion-output'):'')):'');
     }
     return controls+panel(fx('Диагностика','Diagnostics'),row(btn('fusion-export-diagnostics',fx('Скачать диагностику JSON','Download diagnostics JSON')))+
-      runs.flatMap(r=>r.decisions??[]).map(d=>notice((S.lab?.devices?.find(a=>a.id===d.device_id)?.alias??short(d.device_id))+' · '+decisionText(d),'warn')).join(''));
+      runs.flatMap(r=>r.decisions??[]).map(d=>notice((S.lab?.devices?.find(a=>a.id===d.device_id)?.alias??short(d.device_id))+' · '+fusionDecisionText(d),'warn')).join(''));
   }
   function labModels(){
     const l=S.lab,variants=l?.variants||[];
@@ -733,6 +738,21 @@
   const fieldElement=id=>(dialog().open?dialog().querySelector('#'+id):null)||body().querySelector('#'+id);
   const val=id=>fieldElement(id)?.value?.trim()||'';
   const numv=id=>{const v=val(id);return v===''?undefined:Number(v);};
+  function fusionStartOptions(expertId){
+    const e=fusionState.experts.find(x=>x.id===expertId),builder=fusionState.builder;
+    const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),device=val('fxDevice'),d=dialog();
+    return {expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices:device?[device]:[],
+      quorum:device?1:numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
+      adaptive_steps:d.querySelector('#fxAdaptiveSteps').checked,partition:d.querySelector('#fxPartitionLayers').checked?'layers':'full',
+      share_train:d.querySelector('#fxShareTrain').checked};
+  }
+  function renderFusionPreview(preview){
+    const summary=preview.ready?fx('Для этого плана достаточно готовых устройств.','Enough devices are ready for this plan.'):
+      fx('Для этого плана пока недостаточно готовых устройств.','There are not enough eligible devices for this plan.');
+    const devices=preview.slots.map((slot,i)=>slot.length?'<ul>'+slot.map(d=>
+      '<li>'+esc((preview.slots.length>1?(i+1)+' · ':'')+(d.alias??short(d.device_id))+' · '+fusionDecisionText(d))+'</li>').join('')+'</ul>':'').join('');
+    dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+devices;
+  }
   const note=(k,text,bad)=>{lastResult[k]={text,bad};};
   async function run(fn,key){
     if(busy)return;busy=true;body().querySelectorAll('button,input,select').forEach(el=>el.disabled=true);
@@ -805,25 +825,21 @@
         '<label class="kc-check"><input id="fxPartitionLayers" type="checkbox"> '+esc(fx('Распределить обучаемые слои между участниками раунда','Partition trainable layers across round participants'))+'</label>'+
         '<label class="kc-check"><input id="fxAllowWaiting" type="checkbox"> '+esc(fx('Разрешить очередь, если устройства пока недоступны','Allow queueing while devices are unavailable'))+'</label>'+
         plain(fx('Train обходится последовательно с сохранённой позиции. Неполный последний шаг эпохи пропускается.','Train is read sequentially from the saved position. An incomplete final step in an epoch is skipped.'),'kc-caption')+
-        '<label class="kc-check"><input id="fxShareTrain" type="checkbox"> '+esc(fx('Разрешаю передать строки Train одобренным устройствам','Allow sending Train rows to approved devices'))+'</label>',
-        btn('fusion-start',fx('Запустить','Start'),{arg:el.dataset.arg,primary:true})+btn('close-dialog',ct('cancel')));
+        '<label class="kc-check"><input id="fxShareTrain" type="checkbox"> '+esc(fx('Разрешаю передать строки Train одобренным устройствам','Allow sending Train rows to approved devices'))+'</label>'+
+        '<div data-fusion-preview aria-live="polite"></div><p data-dialog-error role="alert"></p>',
+        btn('fusion-preview',fx('Проверить готовность','Check readiness'),{arg:el.dataset.arg})+
+        btn('fusion-start',fx('Запустить','Start'),{arg:el.dataset.arg,primary:true})+btn('close-dialog',tx('cancel')));
     },
+    'fusion-preview':el=>run(async()=>{
+      dialogError('');
+      renderFusionPreview(await fusionCall('preview',fusionStartOptions(el.dataset.arg)));
+    },'fusion'),
     'fusion-start':el=>run(async()=>{
-      const e=fusionState.experts.find(x=>x.id===el.dataset.arg),builder=fusionState.builder;
-      const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),device=val('fxDevice');
-      const input={expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices:device?[device]:[],
-        quorum:device?1:numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
-        adaptive_steps:dialog().querySelector('#fxAdaptiveSteps')?.checked===true,
-        partition:dialog().querySelector('#fxPartitionLayers')?.checked?'layers':'full',
-        share_train:dialog().querySelector('#fxShareTrain')?.checked===true};
+      const input=fusionStartOptions(el.dataset.arg);
+      dialogError('');
       const preview=await fusionCall('preview',input);
       if(!preview.ready&&!dialog().querySelector('#fxAllowWaiting')?.checked){
-        const failure=preview.slots.flat().find(x=>x.code!=='ELIGIBLE');
-        const k=failure?.code==='INSUFFICIENT_RAM'?'ram_bytes':failure?.code==='INSUFFICIENT_VRAM'?'vram_bytes':null;
-        const message=fx('Для этого плана пока недостаточно готовых устройств.','There are not enough eligible devices for this plan.');
-        const detail=k?` ${failure.alias??''} · ${fx('Нужно','Required')} ${fmtB(failure.required?.[k])} · ${fx('Доступно','Available')} ${fmtB(failure.available?.[k])}`:
-          failure?` ${failure.alias??''} · ${failure.code}`:'';
-        dialogError(message+detail);
+        renderFusionPreview(preview);
         return;
       }
       await fusionCall('start',input);

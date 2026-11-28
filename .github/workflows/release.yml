@@ -108,6 +108,11 @@ jobs:
           done
           if [ -z "${CSC_LINK:-}" ]; then export CSC_IDENTITY_AUTO_DISCOVERY=false; fi
           npx electron-builder --mac --publish never
+      - name: Verify the original macOS packages before upload
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          bash scripts/verify-mac-packages.sh release "$version" arm64
+          bash scripts/verify-mac-packages.sh release "$version" x64
       - name: Self-update smoke test (unsigned builds)
         if: env.CSC_LINK == ''
         run: node scripts/mac-update-smoke.mjs release

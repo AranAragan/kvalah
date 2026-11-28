@@ -22,7 +22,7 @@ Source baseline is `b7c061659571865fa25e15a44f0cf5b3ea91045c` in the existing ex
 | 33. Preservation | IMPLEMENTED | The existing live database and weights were inspected read-only. Migration takes a protected SQLite backup before adding queue diagnostics. R60 research artifacts remain untouched. |
 | 34. Hardware A | MEASURED IN PART | The existing MSI and ROG runs each committed five rounds. MacBook has zero committed rounds. Three-way integration remains open. |
 | 35–39. Hardware B–D, design and scale | NOT TESTED | The adaptive three-device comparison, specialized holdout research, volunteer duty-cycle audit, 100B planning and network-level load matrix remain open. |
-| 40–42. Tests and delivery | IN PROGRESS | Test logs and screenshots accompany the build evidence. The final acceptance and release gate remains open. |
+| 40–42. Tests and delivery | IN PROGRESS | Test logs and screenshots accompany the build evidence. macOS CI verifies the original DMG and ZIP signatures before the update helper and launches the original ARM64 bundle. The final acceptance and release gate remains open. |
 
 ## Existing Fusion‑01 investigation
 
@@ -31,6 +31,8 @@ The coordinator database showed Code Expert and Math Expert at version 6, with f
 At the observed polling point, the Mac had a matching model variant, Fusion opt-in and ordinary preflight at context 256. Language Expert had zero leases. RAM reported by the worker was 4,187,766,784 bytes (3.90 GiB). Replaying its persisted run configuration through admission required 8,294,128,180 bytes (7.72 GiB). This reproduces the current admission decision. The measured peak of an equivalent native MLX job remains unknown.
 
 The ROG snapshot reported `vram_used_bytes` as zero. Dev.4 expects a valid direct free-memory observation or a usable nonzero used-memory sample before issuing a CUDA lease. The earlier ROG training record remains valid.
+
+The first dev.4 ARM64 PR build produced a valid DMG checksum and a bundle that failed strict signature verification. Electron-builder skipped signing under the pull-request default. The PR package job explicitly permits ad-hoc signing without signing secrets. This verifies bundle integrity independently of the update helper. Developer ID signing and notarization are still needed for public macOS distribution.
 
 ## Reproduce the software checks
 

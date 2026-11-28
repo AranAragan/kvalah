@@ -74,6 +74,10 @@ try{
   await set('fxRounds','2');
   await app.shot(path.join(output,'fusion-training-plan.png'));
   await app.click('#fxShareTrain');
+  await app.click('[data-act=fusion-preview]');
+  await until(()=>app.evaluate('Boolean(document.querySelector("[data-fusion-preview] .kc-notice[data-tone=warn]"))'),'ineligible preview shown');
+  assert.equal((await state()).builder.runs.length,0,'preview must not create a run');
+  await app.shot(path.join(output,'fusion-readiness.png'));
   await app.click('#fxAllowWaiting');
   await app.click('[data-act=fusion-start]');
   await until(async()=>(await state()).builder.runs[0]?.status==='RUNNING','real Fusion training scheduled');
