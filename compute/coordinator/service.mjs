@@ -18,11 +18,12 @@ import {hashJSON,sha256} from '../protocol/hash.mjs';
 import {exportReport} from '../report.mjs';
 import {PINNED,verifyAgainstHub} from '../registry.mjs';
 import {researchProvenance,verifyLocalConversion} from '../mlx-conversion.mjs';
-import {MAX_FILE_EXPERT_BYTES,openFusion} from '../fusion/registry.mjs';
+import {MAX_FILE_EXPERT_BYTES,normalizeExpert,openFusion,verifyEnvelope} from '../fusion/registry.mjs';
 import {createGrantStore} from '../fusion/provision.mjs';
 import {createFusionQueue} from '../fusion/queue.mjs';
 import {createDiskUploads} from '../fusion/upload.mjs';
-import {detectBase} from '../fusion/builder.mjs';
+import {detectBase,selectExpertConfiguration} from '../fusion/builder.mjs';
+import {fusionEligibility} from '../fusion/eligibility.mjs';
 import {compositionJobs} from '../fusion/composition-jobs.mjs';
 export const DEFAULT_PORT=8765;
 export const FIXTURE=fileURLToPath(new URL('../fixtures/smoke-sft-v1.jsonl',import.meta.url));
@@ -33,7 +34,7 @@ export function lanAddresses(){
   return out;
 }
 export function createCoordinatorService({dir,startSidecar=defaultSidecar,evaluator=()=>null,canRunHeavy=()=>({run:true}),log=()=>{},now=Date.now,tickMs=1000,
-  fusionQuotaBytes=12*1024**3}){
+  fusionQuotaBytes=12*1024**3,verifiedCalibration}){
   fs.mkdirSync(dir,{recursive:true});
   let server=null,timer=null,bind=null,cert=null,evalBusy=false,closed=false,fusionRegistry=null,fusionQueue=null,fusionJobs=null,fusionUploads=null,fusionEvalBusy=false,fusionRetryAt=0;
   let compositionTask=null,compositionRetryAt=0;
@@ -41,7 +42,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   function managed(){
     if(fusionQueue)return fusionQueue;
     fusionRegistry??=openFusion(fusionDir);
-    fusionQueue=createFusionQueue(fusionRegistry,{now,devices:()=>coord.listDevices(),readTrain:(id,digest,offset,count)=>{
+    fusionQueue=createFusionQueue(fusionRegistry,{now,devices:()=>coord.listDevices(),verifiedCalibration,readTrain:(id,digest,offset,count)=>{
       const m=coord.datasetManifest(id);
       if(hashJSON(m)!==digest||!m.group_audit)fail('DATASET_INVALID','pinned Fusion Train manifest has changed');
       return readDatasetSplit(m,'train',offset,count);
@@ -54,16 +55,21 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
       now,authorize:(...args)=>managed().limits(...args),seal:(...args)=>managed().result(...args)});
   }
   const work=path.join(dir,'work');fs.mkdirSync(work,{recursive:true});
-  async function withSidecar(rt,fn,{heavy=false,allowed=()=>true}={}){
+  async function withSidecar(rt,fn,{heavy=false,allowed=()=>true,signal,onEvent=()=>{}}={}){
     if(!rt?.python)fail('RUNTIME_REQUIRED','configure a Python compute runtime on this coordinator first');
     const sc=startSidecar({python:rt.python,threads:rt.threads??Math.max(1,Math.floor((os.availableParallelism?.()||2)/4)),extraEnv:rt.extraEnv,onLog:l=>log('[sidecar] '+l),
       onEvent:event=>{
-        if(event.type!=='permit_request')return;
+        if(event.type!=='permit_request'){onEvent(event);return;}
         const g=heavy?canRunHeavy():{run:true};
         const active=allowed()&&!closed;
         sc.send({cmd:g.run&&active?'permit':'stop',id:event.id,reason:active?g.reason:'operation stopped'});
       }});
-    try{return await fn(sc);}finally{await sc.stop(10000).catch(()=>sc.kill());}
+    const abort=()=>{void sc.stop(2000).catch(()=>sc.kill());};
+    signal?.addEventListener('abort',abort,{once:true});
+    try{
+      if(signal?.aborted)fail('STOPPED','composition operation stopped');
+      return await fn(sc);
+    }finally{signal?.removeEventListener('abort',abort);await sc.stop(10000).catch(()=>sc.kill());}
   }
   // Trusted evaluation on the coordinator's own runtime (spec §7.2). Waits for the governor (never competes
   // with the local AI or a game), and is NOT RUN when no runtime/model is configured.
@@ -264,6 +270,37 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const estimatedTrainBytes=Buffer.byteLength(JSON.stringify({split:'train',rows:rows.map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}))}));
     return queue.preview({...options,estimatedTrainBytes});
   }
+  function recommendFusion(input,model){
+    if(!info().running)fail('UNAVAILABLE','start the Compute coordinator first');
+    if(!model||model.id!==input.model_id)fail('MODEL_UNVERIFIED','select the verified model first');
+    const all=coord.listDatasets().filter(d=>d.group_audited&&d.tokenizer_hash===model.tokenizer_sha256);
+    const selected=all.find(d=>d.id===input.dataset_id);
+    if(!selected)fail('DATASET_REQUIRED','select an audited dataset first');
+    const approved=input.dataset_ids??[selected.id];
+    if(!Array.isArray(approved)||approved.length>16||!approved.includes(selected.id))fail('INVALID_SCHEMA','invalid context dataset list');
+    const datasets=all.filter(d=>approved.includes(d.id)&&d.max_length<=selected.max_length);
+    const devices=coord.listDevices().filter(d=>d.state==='active');
+    const baseVariant=evaluator()?.backend;
+    const mlx=coord.variants().filter(v=>v.variant_id==='mlx-4bit'&&researchProvenance(v)&&
+      v.manifest.local_conversion.source.revision===model.source_revision);
+    const compatible=(backend,digest)=>backend===baseVariant&&(digest===undefined||digest===model.id)||
+      backend==='mlx'&&mlx.some(v=>digest===undefined||v.files_digest===digest);
+    const at=now();
+    const recommendation=selectExpertConfiguration(input,model,datasets,(raw,dataset)=>{
+      if(raw.tensors.reduce((n,t)=>n+t.shape.reduce((a,b)=>a*b,4),0)>MAX_FILE_EXPERT_BYTES)return null;
+      const expert=normalizeExpert(raw);
+      const cfg={maxLength:dataset.max_length,modelLayout:{textParameters:model.text_parameters??model.parameters,vocab:model.vocab,intermediate:model.intermediate},
+        weight:{bytes:expert.bytes+64*1024}};
+      const rows=expert.training.local_steps*expert.training.grad_accum;
+      const task={train:{bytes:Math.min(16*1024**2,rows*(dataset.max_length*12+100))}};
+      const fit=devices.flatMap(d=>{
+        const a=fusionEligibility(d,{expert,cfg,task,compatible,at});
+        return a.code?[]:[{device_id:d.id,alias:d.alias??null,required:a.required,available:a.available}];
+      });
+      return fit.length?fit:null;
+    });
+    return {recommendation};
+  }
   function startFusion(input){
     if(input.share_train!==true)fail('CONSENT_REQUIRED','confirm that Train rows may be sent to registered devices');
     const {queue,manifest,options}=fusionOptions(input);
@@ -334,23 +371,33 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }
   }
 
-  async function composedWork(input,{infer=false,stage=null,allowed=()=>true}={}){
+  async function composedWork(input,{infer=false,stage=null,allowed=()=>true,signal,onEvent}={}){
+    if(signal?.aborted)fail('STOPPED','composition operation stopped');
     managed();
     const rt=evaluator();
     if(!rt?.python||!rt.model_dir||!['cuda','torch-cpu-test'].includes(rt.backend))fail('RUNTIME_REQUIRED','composed Fusion requires its verified Torch runtime');
-    if(!canRunHeavy().run||fusionEvalBusy||evalBusy)fail('PAUSED','the local resource policy has reserved the training runtime');
+    if(fusionEvalBusy||evalBusy)fail('PAUSED','the trusted runtime already has an active operation');
+    const admission=canRunHeavy();
+    if(!admission.run)fail('PAUSED','the local resource policy does not allow Fusion: '+admission.reason);
     const composing=!infer&&!input.hash;
-    let candidate=infer?fusionRegistry.active():composing?null:fusionRegistry.composition(input.hash);
+    let candidate=input.hash?fusionRegistry.composition(input.hash):infer?fusionRegistry.active():null;
     if(infer&&(!candidate||candidate.status!=='PUBLISHED'))fail('CONFLICT','publish a verified composition before inference');
+    if(infer&&(!candidate.assessment?.passed||hashJSON(verifyEnvelope(candidate.envelope,fusionRegistry.publicKey))!==candidate.hash))
+      fail('HASH_MISMATCH','published composition no longer matches its signed validation record');
     if(!infer&&candidate&&candidate.status!=='CANDIDATE')fail('CONFLICT','only an unevaluated candidate can be checked');
     const references=composing?input.experts:candidate.envelope.manifest.experts;
     const {experts,base}=compositionExperts(references,rt,{published:infer});
+    if(infer&&experts.some((e,i)=>e.checkpoint.hash!==references[i].sha256||e.schema_sha256!==references[i].schema_sha256))
+      fail('HASH_MISMATCH','expert checkpoint differs from the published composition');
     const loop=composing?input.loop??{}:candidate.envelope.manifest.loop;
     const router=composing?input.router??{mode:'uniform',top_k:1}:candidate.envelope.manifest.router;
     if(!['uniform','token'].includes(router.mode)||(router.mode==='token'&&stage!=='router'&&!router.sha256))
       fail('ARCHITECTURE','token routing requires verified trained parameters');
     const datasets=coord.listDatasets(),groups=new Map(),byDataset=new Map();
-    let context=256;
+    let context=infer?input.max_length??1024:256;
+    if(infer&&(!Number.isInteger(context)||context<2||context>8192||
+      !Number.isInteger(input.max_new_tokens??256)||(input.max_new_tokens??256)<1||(input.max_new_tokens??256)>4096))
+      fail('INVALID_SCHEMA','invalid Fusion generation settings');
     if(!infer){
       for(const e of experts){
         if(byDataset.has(e.dataset_sha256))continue;
@@ -399,8 +446,10 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
       const result=await withSidecar(rt,sc=>sc.call(stage?'fusion_fit':infer?'fusion_generate':'fusion_compare',{backend:rt.backend,model_files_digest:rt.files_digest,
         experts:specs,paths:{model_dir:rt.model_dir},router:candidate?.envelope.manifest.router??router,loop:candidate?.envelope.manifest.loop??loop,
         router_weights:weights('router',router.sha256),loop_weights:weights('loop',loop.sha256),stage,output,steps:input.steps,lr:input.lr,
-        max_length:context,prompt:infer?input.prompt:null,max_new_tokens:infer?input.max_new_tokens??32:null}).promise,{heavy:true,allowed});
-      if(!allowed())fail('STOPPED','composition operation stopped');
+        max_length:infer?(input.max_length??undefined):context,prompt:infer?input.prompt:null,messages:infer?input.messages:null,
+        max_new_tokens:infer?input.max_new_tokens??256:null,stream:infer&&input.stream===true}).promise,
+      {heavy:true,allowed:()=>allowed()&&!signal?.aborted,signal,onEvent});
+      if(!allowed()||signal?.aborted)fail('STOPPED','composition operation stopped');
       if(stage){
         if(fs.statSync(output).size>64*1024**2)fail('TOO_LARGE','composition parameters exceed the checkpoint limit');
         const bytes=fs.readFileSync(output);
@@ -413,9 +462,10 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }finally{fs.rmSync(d,{recursive:true,force:true});fusionEvalBusy=false;}
   }
   return {coord,start,stop,info,createPairing,verifyModel,registerModel,checkProvenance,importMlxConversion,importDataset,evaluate,
-    startFusion,previewFusion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
+    startFusion,previewFusion,recommendFusion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
     fusionMemoryProfiles:()=>fusionQueue?.memoryProfiles()??[],
-    evaluateComposition:input=>input.router_mode==='token'||input.fit_loop===true?queueComposition(input):composedWork(input),generateFusion:input=>composedWork(input,{infer:true}),
+    evaluateComposition:input=>input.router_mode==='token'||input.fit_loop===true?queueComposition(input):composedWork(input),
+    generateFusion:(input,options)=>composedWork(input,{...options,infer:true}),
     compositionRuns:()=>fusionJobs?.list()??[],controlComposition:(id,action)=>{managed();return fusionJobs.control(id,action);},
     exportReport:o=>exportReport(coord,o),close:async()=>{closed=true;await stop();await compositionTask;fusionRegistry?.close();coord.close();}};
 }

@@ -44,7 +44,7 @@
   let S=null,tab='overview',open=false,busy=false,timer=null,selExp=null,expData=null,coordEvents=[],plan=null,pairing=null,lastResult={};
   let fusionState=null,fusionTab='summary',fusionEstimate=null,fusionError=null;
   let fusionLayers=new Set([0]);
-  let fusionOutput=null;
+  let fusionOutput=null,fusionGeneration=null;
   let mode=localStorage.getItem('kvalah-compute-mode')==='laboratory'?'laboratory':'contribution';
   let refreshId=0,stale=false,hardware=null,smoke=null,requestId=null,smokeIds=[],expanded=new Set(),invitationEpoch=0;
   const presets={gentle:10,balanced:25,productive:50};
@@ -625,16 +625,26 @@
         (base?panel(fx('Новый эксперт','New expert'),placement()+'<div class="kc-experience-grid">'+
         field('fxName',fx('Название','Name'),'')+field('fxKey',fx('Ключ латиницей','Expert key'),'')+
         field('fxDomain',fx('Специализация','Domain'),'')+choose('fxKind',fx('Тип эксперта','Expert type'),[['ffa-lora','FFA‑LoRA'],['lora','LoRA'],['ffn','FFN']])+
-        choose('fxDataset',fx('Датасет','Dataset'),[['',fx('Выберите датасет','Choose a dataset')],...datasets.map(d=>[d.id,d.id])])+
+        choose('fxDataset',fx('Датасет','Dataset'),[['',fx('Выберите датасет','Choose a dataset')],...datasets.map(d=>[d.id,d.id+' · '+d.max_length])])+
         field('fxRank','Rank',8,{type:'number'})+field('fxExpertWidth',fx('Ширина FFN','FFN width'),Math.min(512,base.intermediate),{type:'number'})+
         choose('fxTrainingMode',fx('Обучение FFN','FFN training'),[['full',fx('Все матрицы','All matrices')],['down',fx('Выходная матрица','Down projection')]])+'</div>'+
         (!datasets.length?notice(fx('Импортируйте датасет для этой модели. Нужна проверка разделения выборок.','Import a dataset for this model with audited splits.')):'')+
-        row(btn('fusion-create',fx('Создать эксперта','Create expert'),{primary:true,disabled:!datasets.length}))):'');
+        row(btn('fusion-recommend',fx('Подобрать конфигурацию','Recommend configuration'),{disabled:!datasets.length})+
+          btn('fusion-create',fx('Создать эксперта','Create expert'),{primary:true,disabled:!datasets.length}))+msg('expert-plan')):'');
     }
     if(fusionTab==='devices')return controls+panel(fx('Этот воркер','This worker'),plain(S.policy?.fusion_training?
       fx('Участвует в заданиях Fusion при соблюдении ограничений Compute.','Eligible for Fusion jobs within the Compute resource policy.'):
       fx('Участие в заданиях Fusion выключено.','Fusion job participation is off.'))+
-      row(btn('fusion-worker-toggle',S.policy?.fusion_training?fx('Остановить участие','Stop participation'):fx('Разрешить задания Fusion','Allow Fusion jobs'))))+labDevices();
+      row(btn('fusion-worker-toggle',S.policy?.fusion_training?fx('Остановить участие','Stop participation'):fx('Разрешить задания Fusion','Allow Fusion jobs'))))+
+      (S.runtime?.backend==='mlx'?panel(fx('Проверка памяти Native MLX','Native MLX memory preflight'),
+        field('fxMlxProbeContext',fx('Контекст, токены','Context, tokens'),64,{type:'number'})+
+        field('fxMlxProbeRank','Rank',4,{type:'number'})+
+        plain(fx('Проверка нагружает последний слой FFA-LoRA на той же модели и измеряет холодный и повторный запуск.',
+          'The probe exercises FFA-LoRA in the final layer on the local model and measures cold and warm runs.'),'kc-caption')+
+        row(btn('fusion-memory-preflight',fx('Измерить память','Measure memory')))+msg('mlx-probe')+
+        (fusionState.builder?.local_memory_profiles?.[0]?.samples??[]).map(s=>notice(
+          (s.residency==='cold'?fx('Холодный запуск','Cold start'):fx('Повторный запуск','Warm start'))+
+          ' · MLX '+fmtB(s.allocator_peak_bytes)+' · RSS '+fmtB(s.process_peak_bytes))).join('')):'')+labDevices();
     if(fusionTab==='models'){
       const available=experts.filter(e=>e.checkpoint?.assessment?.passed&&['VALIDATED','PUBLISHED'].includes(e.status));
       const draft=available.length?panel(fx('Новая композиция','New composition'),'<fieldset class="kc-field kc-fusion-choices"><legend>'+esc(fx('Проверенные эксперты','Validated experts'))+'</legend>'+
@@ -663,8 +673,11 @@
         m.status==='PUBLISHED'?btn('fusion-rollback',fx('Вернуться к версии','Roll back to version'),{arg:m.hash}):''))).join('')||
       plain(fx('Композиции создаются после проверки экспертных checkpoint','Create compositions after validating expert checkpoints')))+
         (active?panel(fx('Локальный инференс','Local inference'),'<label class="kc-field"><span>'+esc(fx('Запрос к опубликованной версии','Prompt for the published version'))+
-        '</span><textarea id="fxPrompt" maxlength="4096" rows="3"></textarea></label>'+row(btn('fusion-infer',fx('Запустить','Generate'),{primary:true}))+
-          (fusionOutput?plain(fusionOutput.text||fx('Модель завершила ответ','The model ended its response'),'kc-fusion-output'):'')):'');
+        '</span><textarea id="fxPrompt" maxlength="32768" rows="3"></textarea></label><div class="kc-experience-grid">'+
+        field('fxInferenceContext',fx('Контекст, токены','Context, tokens'),1024,{type:'number'})+
+        field('fxMaxAnswer',fx('Лимит ответа, токены','Answer limit, tokens'),256,{type:'number'})+'</div>'+
+        row(fusionGeneration?btn('fusion-infer-stop',fx('Остановить','Stop')):btn('fusion-infer',fx('Запустить','Generate'),{primary:true}))+
+        '<div data-fusion-answer aria-live="polite">'+fusionAnswer()+'</div>'):'');
     }
     return controls+panel(fx('Диагностика','Diagnostics'),row(btn('fusion-export-diagnostics',fx('Скачать диагностику JSON','Download diagnostics JSON')))+
       runs.flatMap(r=>r.decisions??[]).map(d=>notice((S.lab?.devices?.find(a=>a.id===d.device_id)?.alias??short(d.device_id))+' · '+fusionDecisionText(d),'warn')).join(''));
@@ -754,6 +767,54 @@
     dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+devices;
   }
   const note=(k,text,bad)=>{lastResult[k]={text,bad};};
+  function fusionAnswer(){
+    if(!fusionOutput)return fusionGeneration?notice(tx('inProgress')):'';
+    if(fusionOutput.error)return notice(fusionOutput.error,'warn');
+    const {text:answer,stop_reason,generated_tokens,expert_selections}=fusionOutput;
+    const limit=stop_reason==='context_limit'?fx('Достигнут предел контекста','Context limit reached'):
+      stop_reason==='token_limit'?fx('Достигнут лимит ответа','Answer limit reached'):'';
+    const routing=Object.entries(expert_selections??{}).map(([key,count])=>key+' '+count).join(' · ');
+    return plain(answer||(fusionGeneration&&!stop_reason?tx('inProgress'):fx('Модель завершила ответ','The model ended its response')),'kc-fusion-output')+
+      (limit?notice(limit,'warn'):'')+(stop_reason?plain(fx('Токенов в ответе','Answer tokens')+' '+generated_tokens+
+        (routing?' · '+fx('Выборы экспертов','Expert selections')+' · '+routing:''),'kc-caption'):'');
+  }
+  async function generateFusion(){
+    if(fusionGeneration||busy)return;
+    const input={prompt:val('fxPrompt'),max_length:numv('fxInferenceContext'),max_new_tokens:numv('fxMaxAnswer'),stream:true};
+    const controller=new AbortController(),signal=controller.signal;
+    fusionGeneration=controller;
+    fusionOutput=null;
+    delete lastResult.fusion;
+    function show(output){
+      fusionOutput=output;
+      const target=body().querySelector('[data-fusion-answer]');
+      if(target)target.innerHTML=fusionAnswer();
+    }
+    render(true);
+    try{
+      const response=await fetch('/api/compute/fusion/generate',{method:'POST',
+        headers:{'X-Local-Token':token,'Content-Type':'application/json'},body:JSON.stringify(input),signal});
+      if(!response.ok){const error=await response.json();throw Object.assign(Error(error.error),{code:error.code});}
+      const decoder=new TextDecoder('utf-8',{fatal:true}),reader=response.body.getReader();
+      let buffer='',final=false;
+      try{
+        while(!final){
+          const {value,done}=await reader.read();
+          buffer+=decoder.decode(value,{stream:!done});
+          let newline;
+          while((newline=buffer.indexOf('\n'))>=0){
+            const message=JSON.parse(buffer.slice(0,newline));buffer=buffer.slice(newline+1);
+            if(message.type==='text')show(message);
+            if(message.type==='error')throw Object.assign(Error(message.error),{code:message.code});
+            if(message.type==='result'){show(message.data);final=true;}
+          }
+          if(done)break;
+        }
+      }finally{await reader.cancel().catch(()=>{});}
+      if(!final)throw Object.assign(Error('incomplete Fusion stream'),{code:'UNAVAILABLE'});
+    }catch(e){show({error:signal.aborted?fx('Генерация остановлена','Generation stopped'):friendly(e.code)});}
+    finally{fusionGeneration=null;render(true);}
+  }
   async function run(fn,key){
     if(busy)return;busy=true;body().querySelectorAll('button,input,select').forEach(el=>el.disabled=true);
     try{const r=await fn();if(key)delete lastResult[key];if(r&&typeof r==='object'&&'state' in r&&'policy' in r)S={feature_enabled:true,...r};return r;}
@@ -796,14 +857,15 @@
     'switch-lab':()=>{tab='overview';setMode('laboratory');},
     'lab-nav':el=>{tab=el.dataset.arg;lastResult={};scroll().scrollTop=0;render(true);void refresh(true);},
     'fusion-enable':()=>run(()=>call('fusion-feature',{enabled:true}),'fusion'),
-    'fusion-disable':()=>run(async()=>{await call('fusion-feature',{enabled:false});fusionState=null;},'fusion'),
+    'fusion-disable':()=>run(async()=>{fusionGeneration?.abort();await call('fusion-feature',{enabled:false});fusionState=null;},'fusion'),
     'fusion-nav':el=>{fusionTab=el.dataset.arg;render(true);},
     'fusion-layer':el=>{const i=Number(el.dataset.arg);if(fusionLayers.has(i))fusionLayers.delete(i);else fusionLayers.add(i);fusionEstimate=null;render(true);},
     'fusion-worker-toggle':()=>run(()=>call('policy',{policy:{fusion_training:!S.policy.fusion_training},revision:S.policy.revision}),'fusion'),
     'fusion-export-diagnostics':()=>{
       const runs=fusionState?.builder?.runs??[];
       const memory_profiles=fusionState?.builder?.memory_profiles??[];
-      const url=URL.createObjectURL(new Blob([JSON.stringify({schema_version:1,exported_at:new Date().toISOString(),runs,memory_profiles},null,2)],{type:'application/json'}));
+      const local_memory_profiles=fusionState?.builder?.local_memory_profiles??[];
+      const url=URL.createObjectURL(new Blob([JSON.stringify({schema_version:1,exported_at:new Date().toISOString(),runs,memory_profiles,local_memory_profiles},null,2)],{type:'application/json'}));
       const link=document.createElement('a');link.href=url;link.download='kvalah-fusion-diagnostics.json';link.click();
       setTimeout(()=>URL.revokeObjectURL(url),1000);
     },
@@ -847,6 +909,27 @@
     },'fusion'),
     'fusion-create':()=>run(()=>fusionCall('expert/create',{model_id:val('fxModel'),dataset_id:val('fxDataset'),key:val('fxKey'),name:val('fxName'),
       domain:val('fxDomain'),kind:val('fxKind'),layers:[...fusionLayers],rank:numv('fxRank'),intermediate:numv('fxExpertWidth'),training_mode:val('fxTrainingMode')}),'fusion'),
+    'fusion-recommend':()=>run(async()=>{
+      delete lastResult['expert-plan'];
+      const dataset=val('fxDataset'),same=dataset.split('@')[0];
+      const contextChoices=fusionState.builder.datasets.filter(d=>d.id.split('@')[0]===same).map(d=>d.id).slice(-15);
+      const {recommendation:r}=await fusionCall('recommend',{model_id:val('fxModel'),dataset_id:dataset,
+        dataset_ids:[...new Set([dataset,...contextChoices])],key:val('fxKey')||'preview',name:val('fxName')||'Preview',
+        domain:val('fxDomain')||'preview',kind:val('fxKind'),layers:[...fusionLayers],rank:numv('fxRank'),
+        intermediate:numv('fxExpertWidth'),training_mode:val('fxTrainingMode')});
+      if(!r){note('expert-plan',fx('Готовые устройства не покрывают выбранные варианты.','No ready worker can run the selected configurations.'),true);return;}
+      fusionLayers=new Set(r.layers);
+      form.fxDataset=r.dataset_id;
+      if(r.rank!=null)form.fxRank=String(r.rank);
+      if(r.intermediate!=null)form.fxExpertWidth=String(r.intermediate);
+      note('expert-plan',fx('Контекст','Context')+' '+r.max_length+' · '+fx('Готовые устройства','Ready devices')+' · '+
+        r.devices.map(d=>d.alias??short(d.device_id)).join(', '));
+    },'fusion'),
+    'fusion-memory-preflight':()=>run(async()=>{
+      delete lastResult['mlx-probe'];
+      try{await fusionCall('memory-preflight',{max_length:numv('fxMlxProbeContext'),rank:numv('fxMlxProbeRank')});}
+      catch(e){note('mlx-probe',friendly(e.code),true);}
+    },'fusion'),
     'fusion-archive':el=>{const e=fusionState?.experts.find(x=>x.id===el.dataset.arg);if(e)run(()=>fusionCall('expert/archive',{id:e.id,from:e.status}),'fusion');},
     'fusion-publish':el=>run(()=>fusionCall('models/publish',{hash:el.dataset.arg}),'fusion'),
     'fusion-composition-control':el=>{const [id,action]=el.dataset.arg.split('|');run(()=>fusionCall('composition-control',{id,action}),'fusion');},
@@ -857,7 +940,8 @@
       router_mode:val('fxRouterMode'),top_k:numv('fxRouterTopK'),steps:numv('fxCompositionSteps'),fit_loop:body().querySelector('#fxAdaptLoop')?.checked===true
     }),'fusion'),
     'fusion-recheck':el=>run(()=>fusionCall('compose',{hash:el.dataset.arg}),'fusion'),
-    'fusion-infer':()=>run(async()=>{fusionOutput=await fusionCall('generate',{prompt:val('fxPrompt')});},'fusion'),
+    'fusion-infer':generateFusion,
+    'fusion-infer-stop':()=>fusionGeneration?.abort(),
     'fusion-rollback':el=>run(()=>fusionCall('models/rollback',{hash:el.dataset.arg}),'fusion'),
     'fusion-estimate':()=>run(async()=>{
       const n=numv('fxExperts');

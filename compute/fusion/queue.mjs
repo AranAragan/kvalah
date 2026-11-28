@@ -33,7 +33,7 @@ function withTemporaryFile(fn){
   finally{if(path.dirname(dir)===root)fs.rmSync(dir,{recursive:true,force:true});}
 }
 
-export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrain}={}){
+export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrain,verifiedCalibration=()=>null}={}){
   const db=registry.db;
   const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name));
   if(tables.has('runs')&&!tables.has('fusion_decisions')){
@@ -100,7 +100,56 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   function observedMemory(profile){
     if(!profile)return null;
     const row=db.prepare('SELECT at,peak FROM fusion_memory_profiles WHERE key=?').get(hashJSON(profile));
-    return row?{peak_bytes:row.peak,observed_at:row.at,source:'worker_job',safety_factor:1.10}:null;
+    const verified=verifiedCalibration(profile);
+    if(!row&&!verified)return null;
+    return {...(row?{peak_bytes:row.peak,observed_at:row.at,source:'worker_job',safety_factor:1.10}:{}),verified};
+  }
+  function assess(expert,cfg,task,device,options){
+    const compatible=(backend,digest)=>compatibleVariant(cfg,backend,digest);
+    const digest=options.digest??device.capabilities?.variants?.find(v=>compatible(device.capabilities.backend,v.files_digest))?.files_digest;
+    const profile=memoryProfile(expert,cfg,task,device,digest);
+    return {...fusionEligibility(device,{expert,cfg,task,compatible,at:options.at,busy:options.busy,
+      payloadBudget:options.payloadBudget,calibration:observedMemory(profile)}),profile};
+  }
+
+  function layerPlacement(expert,cfg,tasks,registered,at,busy){
+    const profile=(device,slot)=>({
+      tokensPerSecond:device.metrics?.tokens_per_s,
+      assess(mask){
+        const assessment=assess(expert,cfg,{...tasks[slot],...mask},device,{at,busy:busy.has(device.id)});
+        if(assessment.code)return null;
+        const {required,available}=assessment;
+        return Math.max(required.ram_bytes/Math.max(1,available.ram_bytes),
+          required.vram_bytes/Math.max(1,available.vram_bytes));
+      }
+    });
+    function place(team){
+      const partitions=partitionExpertLayers(expert,cfg.quorum,team.map(profile));
+      return partitions&&{placement:team.map(d=>d.id),tasks:tasks.map((task,i)=>({...task,...partitions[i]}))};
+    }
+    if(cfg.devices.length){
+      const team=cfg.devices.map(id=>registered.find(d=>d.id===id));
+      return team.every(Boolean)?place(team):null;
+    }
+    // Check that each shortlisted device can handle the shallowest available gradient
+    // graph before evaluating complete teams. Keep search bounded as workers join.
+    const lastLayer=Math.max(...expert.layers),names=expert.tensors.filter(t=>t.trainable&&Number(t.name.split('.')[1])===lastLayer);
+    const smallest={parameter_mask:names.map(t=>t.name).sort(),result_bytes:names.reduce((n,t)=>n+t.shape.reduce((a,b)=>a*b,4),0)};
+    const candidates=registered.flatMap(d=>{
+      const feasible=tasks.map((_,slot)=>profile(d,slot).assess(smallest)).filter(n=>n!=null);
+      return feasible.length?[{d,pressure:Math.min(...feasible)}]:[];
+    }).sort((a,b)=>a.pressure-b.pressure||a.d.id.localeCompare(b.d.id)).slice(0,8).map(x=>x.d);
+    let attempts=0;
+    function select(team,waiting){
+      if(team.length===cfg.quorum)return ++attempts<=64?place(team):null;
+      for(const d of waiting){
+        if(attempts>=64)return null;
+        const placed=select([...team,d],waiting.filter(x=>x.id!==d.id));
+        if(placed)return placed;
+      }
+      return null;
+    }
+    return select([],candidates);
   }
 
   function saveDecision(decision){
@@ -135,7 +184,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     }
     const parent=expert.checkpoint.hash,layout=registry.weightLayout(parent);
     const weight=layout?{...layout,stream:true,kind:'expert',source:parent}:putArtifact(registry.cas,'expert',registry.cas.get(parent),parent);
-    return {...cfg,...round,weight,parent};
+    return {...cfg,...round,weight,parent,placement:null};
   }
 
   function advanced(run,cfg,checkpoint){
@@ -161,16 +210,20 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       const partitions=plan.partition==='layers'?partitionExpertLayers(expert,quorum):null;
       const weightBytes=expert.checkpoint?fs.statSync(registry.weightFile(expert.checkpoint.hash)).size:expert.bytes+64*1024;
       cfg.weight={bytes:weightBytes};
+      cfg.devices=assigned;cfg.quorum=quorum;
       const inUse=new Set(db.prepare("SELECT device FROM leases WHERE state='leased' AND expiry>?").all(at).map(r=>r.device));
-      const slots=Array.from({length:quorum},(_,slot)=>devices().filter(d=>!assigned.length||assigned[slot]===d.id).map(d=>{
-        const task={train:{bytes:estimatedTrainBytes},...partitions?.[slot]};
-        const assessment=fusionEligibility(d,{expert,cfg,task,compatible:(b,h)=>compatibleVariant(cfg,b,h),busy:inUse.has(d.id),at});
+      const registered=devices();
+      const tasks=Array.from({length:quorum},(_,slot)=>({train:{bytes:estimatedTrainBytes},...partitions?.[slot]}));
+      const placed=partitions?layerPlacement(expert,cfg,tasks,registered,at,inUse):null;
+      const slots=(placed?.tasks??tasks).map((task,slot)=>registered.filter(d=>!assigned.length||assigned[slot]===d.id).map(d=>{
+        const assessment=assess(expert,cfg,task,d,{busy:inUse.has(d.id),at});
         const {code,required,available}=assessment;
         return {...fusionDecision(code??'ELIGIBLE',{device:d.id,required,available,at}),expert_id:expert.id,slot,alias:d.alias??null};
       }));
       // Distinct devices must be able to cover all slots. At most three slots are supported.
       const cover=(i,seen)=>i===quorum||slots[i].some(d=>d.code==='ELIGIBLE'&&!seen.has(d.device_id)&&cover(i+1,new Set([...seen,d.device_id])));
-      return {ready:cover(0,new Set()),slots:slots.map(list=>list.sort((a,b)=>Number(b.code==='ELIGIBLE')-Number(a.code==='ELIGIBLE')).slice(0,12))};
+      return {ready:partitions?Boolean(placed):cover(0,new Set()),placement:placed?.placement??null,
+        slots:slots.map(list=>list.sort((a,b)=>Number(b.code==='ELIGIBLE')-Number(a.code==='ELIGIBLE')).slice(0,12))};
     },
     memoryProfiles:()=>db.prepare('SELECT at,peak,profile FROM fusion_memory_profiles ORDER BY at DESC LIMIT 50').all()
       .map(r=>({observed_at:r.at,peak_bytes:r.peak,identity:decode(r.profile)})),
@@ -253,7 +306,8 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         let waiting;
         for(const run of db.prepare("SELECT * FROM runs WHERE status IN ('RUNNING','EVALUATING') ORDER BY created LIMIT 128").all()){
           if(prior&&run.id!==prior.run)continue;
-          const cfg=decode(run.config),round=roundOf(cfg);
+          let cfg=decode(run.config);
+          const round=roundOf(cfg);
           const deny=(code,info={})=>{
             const decision=fusionDecision(code,{run,round,device,at,...info});
             if(!waiting||waiting.code==='ASSIGNMENT_MISMATCH')waiting=decision;
@@ -272,17 +326,34 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           const claimed=db.prepare("SELECT slot,device,id FROM leases WHERE run=? AND round=? AND state IN ('leased','accepted')").all(run.id,round)
             .filter(l=>l.id!==prior?.id);
           const used=new Set(claimed.map(l=>l.device));
-          const task=cfg.tasks.find(x=>(!prior||x.slot===prior.slot)&&!claimed.some(l=>l.slot===x.slot)&&(!cfg.devices.length||cfg.devices[x.slot]===device));
+          let placementChanged=false;
+          if(cfg.plan?.partition==='layers'&&!cfg.placement&&!prior&&
+            !db.prepare('SELECT 1 FROM leases WHERE run=? AND round=? LIMIT 1').get(run.id,round)){
+            const placed=layerPlacement(e,cfg,cfg.tasks,registered,at,busy);
+            if(!placed){
+              const verdict=assess(e,cfg,cfg.tasks[cfg.devices.indexOf(device)]??cfg.tasks[0],applicant,{at,busy:busy.has(device),
+                payloadBudget:worker.available_bytes,digest:worker.model_sha256});
+              deny(verdict.code??'NO_COMPATIBLE_TASK',verdict);continue;
+            }
+            cfg={...cfg,...placed};placementChanged=true;
+          }
+          const availableTasks=cfg.tasks.filter(x=>(!prior||x.slot===prior.slot)&&!claimed.some(l=>l.slot===x.slot)&&(!cfg.devices.length||cfg.devices[x.slot]===device));
+          const preference=cfg.placement?.indexOf(device)??-1;
+          const task=availableTasks.find(x=>x.slot===preference)??availableTasks.find(x=>{
+            if(!cfg.placement||prior)return true;
+            if(placementChanged)return false;
+            const preferred=registered.find(d=>d.id===cfg.placement[x.slot]);
+            return !preferred||Boolean(assess(e,cfg,x,preferred,{busy:busy.has(preferred.id)||used.has(preferred.id),at}).code);
+          });
           if(!task||used.has(device)){deny('WAITING_FOR_AGGREGATION');continue;}
-          const profileFor=d=>memoryProfile(e,cfg,task,d,d.id===device?worker.model_sha256:
-            d.capabilities?.variants?.find(v=>compatible(d.capabilities.backend,v.files_digest))?.files_digest);
-          const evaluate=d=>fusionEligibility(d,{expert:e,cfg,task,compatible,busy:busy.has(d.id)||used.has(d.id),
-            payloadBudget:d.id===device?worker.available_bytes:undefined,at,calibration:observedMemory(profileFor(d))});
+          const evaluate=d=>assess(e,cfg,task,d,{busy:busy.has(d.id)||used.has(d.id),
+            payloadBudget:d.id===device?worker.available_bytes:undefined,at,digest:d.id===device?worker.model_sha256:undefined});
           const assessment=evaluate(applicant);
           if(assessment.code){deny(assessment.code,assessment);continue;}
-          const candidates=prior||cfg.devices.length?[assessment.candidate]:
+          const fixed=prior||cfg.devices.length||cfg.placement?.[task.slot]===device;
+          const candidates=fixed?[assessment.candidate]:
             registered.map(d=>d.id===device?assessment.candidate:evaluate(d).candidate).filter(Boolean);
-          const planned=scheduleExperts([{id:run.id,expert:e.id,priority:0,device:prior||cfg.devices.length?device:null,runtimes:e.runtimes,
+          const planned=scheduleExperts([{id:run.id,expert:e.id,priority:0,device:fixed?device:null,runtimes:e.runtimes,
             ram:0,vram:0,backbone:cfg.modelDigest,artifacts:[task.train,cfg.weight,{sha256:'result',bytes:(task.result_bytes??e.bytes)+1024**2}],tokens:task.tokens}],candidates,{now:at}).assigned[0];
           if(planned?.device!==device){deny('ASSIGNMENT_MISMATCH',assessment);continue;}
           const requirements=assessment.footprint;
@@ -293,7 +364,8 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           const signed=registry.signed({kind:'worker-task',id,run:run.id,round,expert:e.id,device,expires,parent:cfg.parent,schema:e.schema_sha256,
             model_sha256:worker.model_sha256,training:{...e.training,local_steps:task.steps??e.training.local_steps},max_length:cfg.maxLength,expected_tokens:task.tokens,
             spec,requirements,parameter_mask:task.parameter_mask,result_bytes:task.result_bytes,backend:worker.backend,
-            memory_profile:profileFor(applicant),artifacts:[cfg.weight,task.train]});
+            memory_profile:assessment.profile,artifacts:[cfg.weight,task.train]});
+          if(placementChanged)db.prepare('UPDATE runs SET config=? WHERE id=?').run(canonicalJSON(cfg),run.id);
           if(!prior)db.prepare("INSERT INTO leases(id,run,slot,device,expiry,state,manifest,round) VALUES (?,?,?,?,?,'leased',?,?)")
             .run(id,run.id,task.slot,device,expires,canonicalJSON(signed),round);
           saveDecision(fusionDecision('ASSIGNED',{run,round,device,at,required:assessment.required,available:assessment.available}));

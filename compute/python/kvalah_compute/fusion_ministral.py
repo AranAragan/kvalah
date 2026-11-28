@@ -16,9 +16,9 @@ _request=contextvars.ContextVar("fusion_request",default=None)
 
 
 @contextmanager
-def request(*, weights=None, domains=None):
+def request(*, weights=None, domains=None, observe=None):
     """Pass a per-request adapter selection without changing another request's selection."""
-    token=_request.set((None if weights is None else dict(weights),None if domains is None else tuple(domains)))
+    token=_request.set((None if weights is None else dict(weights),None if domains is None else tuple(domains),observe))
     try:
         yield
     finally:
@@ -29,12 +29,15 @@ class RoutedMLP(ExpertMLP):
     def forward(self, hidden):
         context=_request.get()
         if context is None:
-            selection,domains=None,None
+            selection,domains,observe=None,None,None
         else:
-            selection,domains=context
+            selection,domains,observe=context
             if selection is not None:
                 selection={k:w for k,w in selection.items() if k in self.experts and k not in self.disabled}
-        return super().forward(hidden,selection=selection,domains=domains)[0]
+        output,routing=super().forward(hidden,selection=selection,domains=domains)
+        if observe is not None and routing is not None:
+            observe(routing["keys"],routing["last_counts"])
+        return output
 
 
 def attach_to_mistral(model, *, router=None, replacement=False):

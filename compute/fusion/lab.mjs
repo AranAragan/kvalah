@@ -37,6 +37,9 @@ export function createFusionLab(root,{inputs=()=>({model:null,datasets:[]})}={})
   }
   return {
     close:()=>registry?.close(),
+    publishedModels:()=>open().compositions().filter(m=>m.status==='PUBLISHED').map(m=>({
+      name:'fusion:'+m.hash,label:'Expert Fusion · '+m.hash.slice(0,12),fusion:true
+    })),
     async handle(method,route,input){
       if(method==='GET'&&route==='state')return {...state(),builder:await inputs()};
       if(method!=='POST')fail('NOT_FOUND','unknown Fusion operation');

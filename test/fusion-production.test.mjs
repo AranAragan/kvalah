@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {python,tinyModel,tmp} from './compute-helpers.mjs';
-import {startSidecar} from '../compute/worker/sidecar.mjs';
+import {sidecarEnv,startSidecar} from '../compute/worker/sidecar.mjs';
 import {createWorker} from '../compute/worker/worker.mjs';
 import {createCoordinatorService} from '../compute/coordinator/service.mjs';
 import {createIdentity,fileSecretBox} from '../compute/worker/identity.mjs';
@@ -14,21 +14,68 @@ import {createGovernor} from '../compute/governor/governor.mjs';
 import {DEFAULT_POLICY} from '../compute/governor/policy.mjs';
 import {openFusion} from '../compute/fusion/registry.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {detectBase,buildExpert} from '../compute/fusion/builder.mjs';
+import {detectBase,buildExpert,selectExpertConfiguration} from '../compute/fusion/builder.mjs';
 import {createFusionLab} from '../compute/fusion/lab.mjs';
 import {sha256} from '../compute/protocol/hash.mjs';
 import {decode,encode} from '../compute/protocol/safetensors.mjs';
 import {aggregateTensorFiles,checkUpdateFile,createTensorFile,verifyTensorFile} from '../compute/fusion/tensor-file.mjs';
 import {createFusionQueue} from '../compute/fusion/queue.mjs';
 import {indexStoredFile} from '../compute/fusion/stream.mjs';
-import {fusionFootprint,fitsFusionMemory} from '../compute/fusion/admission.mjs';
+import {applyFusionCalibration,fusionFootprint,fusionMemoryMinimum,fitsFusionMemory} from '../compute/fusion/admission.mjs';
 import {fusionEligibility} from '../compute/fusion/eligibility.mjs';
-import {adaptiveStepCap,planRound} from '../compute/fusion/round-plan.mjs';
+import {adaptiveStepCap,partitionExpertLayers,planRound} from '../compute/fusion/round-plan.mjs';
 import {parseNvidiaLine} from '../compute/governor/sensors.mjs';
 
 const py=python(['torch','transformers','safetensors','numpy']);
 const training={optimizer:'sgd',lr:.01,local_steps:2,grad_accum:1,clip:1};
 const rows=[{input_ids:[1,5,7,9],target_mask:[0,0,1,1]},{input_ids:[1,6,8,9],target_mask:[0,0,0,1]}];
+
+test('adaptive layer partition honors different device limits and keeps the expert schema intact',()=>{
+  const names=Array.from({length:4},(_,i)=>`layers.${i}.fusion.B`);
+  const expert={base:{layers:4},tensors:names.flatMap(name=>[
+    {name,shape:[16,8],trainable:true},{name:name.replace(/B$/,'A'),shape:[8,16],trainable:false}
+  ])};
+  const weak={tokensPerSecond:1,assess:task=>task.parameter_mask.length===1&&!task.parameter_mask.includes(names[0])?0.9:null};
+  const strong={tokensPerSecond:100,assess:()=>0.5};
+  const profiles=[weak,strong];
+  const result=partitionExpertLayers(expert,2,profiles);
+  assert.equal(result[0].parameter_mask.length,1);
+  assert.equal(result[1].parameter_mask.length,3);
+  assert.ok(result[1].parameter_mask.includes(names[0]));
+  assert.deepEqual(result.flatMap(task=>task.parameter_mask).sort(),names);
+  assert.equal(partitionExpertLayers(expert,2,[weak,weak]),null);
+});
+
+test('memory admission only lowers estimates with complete local measurements and keeps reserve',()=>{
+  const GiB=2**30,original={ram:8*GiB,vram:0,backbone:3*GiB,weights:16*2**20,gradients:8*2**20,optimizer:16*2**20};
+  const samples=[{residency:'cold',total_peak_bytes:3*GiB},{residency:'warm',total_peak_bytes:2*GiB}];
+  assert.equal(applyFusionCalibration(original,'mlx',{peak_bytes:3*GiB}).ram,original.ram);
+  assert.ok(applyFusionCalibration(original,'mlx',{peak_bytes:9*GiB}).ram>original.ram);
+  assert.equal(applyFusionCalibration(original,'mlx',{verified:{source:'worker_job',samples}}).ram,original.ram);
+  const calibrated=applyFusionCalibration(original,'mlx',{verified:{source:'local_fusion_preflight',samples}});
+  assert.equal(calibrated.ram,Math.ceil(3*GiB*.2)+3*GiB);
+  assert.equal(fusionMemoryMinimum(calibrated,3*GiB,'mlx').ram_bytes,calibrated.ram);
+});
+
+test('expert configuration chooses an audited context and one fixed schema before creating any checkpoint',()=>{
+  const digest='1'.repeat(64),other='2'.repeat(64);
+  const detected={id:digest,layers:8,width:32,intermediate:64,parameters:1000,context:256,
+    tokenizer_sha256:digest,architecture_sha256:digest,variant_id:'cpu-test'};
+  const base={group_audited:true,tokenizer_hash:digest,license:'CC0-1.0'};
+  const candidates=[{...base,id:'audited@256',max_length:256,manifest_hash:digest},{...base,id:'audited@64',max_length:64,manifest_hash:other}];
+  const selected=selectExpertConfiguration({model_id:digest,kind:'ffa-lora',layers:[1,2,3,4],rank:8},detected,candidates,
+    (e,d)=>d.max_length<=64&&e.layers.length<=2&&e.rank<=4?['worker']:null);
+  assert.equal(selected.dataset_sha256,other);
+  assert.deepEqual(selected.layers,[3,4]);
+  assert.equal(selected.rank,4);
+  assert.equal(selected.max_length,64);
+});
+
+test('supervised Python sidecar enforces UTF-8 even under a different locale',()=>{
+  const env=sidecarEnv(1,{PYTHONIOENCODING:'cp1251',PYTHONUTF8:'0'});
+  assert.equal(env.PYTHONIOENCODING,'utf-8');
+  assert.equal(env.PYTHONUTF8,'1');
+});
 
 test('Fusion round progression, admission and late receipts survive reopening the production queue',()=>{
   const root=tmp('fusion-rounds-'),weights=path.join(root,'delta.safetensors');
@@ -264,9 +311,14 @@ test('detected architecture drives the builder and the live sidecar trains, eval
         const comparison=await sc.call('fusion_compare',composed).promise;
         assert.equal(comparison.tokens,3);
         assert.ok(Number.isFinite(comparison.candidate_nll));
-        const generated=await sc.call('fusion_generate',{...composed,prompt:'What is 2 + 2?',max_new_tokens:2}).promise;
+        const prompt='Сколько будет 2 + 2? ё, й и 🧪.';
+        const generated=await sc.call('fusion_generate',{...composed,prompt,max_new_tokens:192}).promise;
         assert.equal(typeof generated.text,'string');
-        assert.ok(generated.generated_tokens<=2);
+        assert.equal(generated.prompt_sha256,sha256(Buffer.from(prompt,'utf8')));
+        assert.ok(generated.generated_tokens<=96-generated.prompt_tokens);
+        assert.ok(generated.expert_selections[spec.key]>0);
+        assert.match(generated.prompt_ids_sha256,/^[a-f0-9]{64}$/);
+        await assert.rejects(sc.call('fusion_generate',{...composed,prompt:'\ud800'}).promise,{code:'INVALID_SCHEMA'});
       }
     }
     assert.equal(events.filter(e=>e.type==='step').length,6);
@@ -428,7 +480,8 @@ test('scheduled Router and Loop stages restore parameters after restart, validat
         prompt:'What is 2 + 2?',max_new_tokens:5,max_length:96};
       const cached=await sc.call('fusion_generate',args).promise;
       const uncached=await sc.call('fusion_generate',{...args,use_cache:false}).promise;
-      assert.deepEqual(cached,{...uncached,kv_cache:true});
+      assert.ok(cached.elapsed_s>0&&uncached.elapsed_s>0);
+      assert.deepEqual(cached,{...uncached,kv_cache:true,elapsed_s:cached.elapsed_s});
       assert.ok(cached.generated_tokens>0);
       await assert.rejects(sc.call('fusion_generate',{...args,loop_weights:{...args.loop_weights,sha256:'a'.repeat(64)}}).promise,{code:'HASH_MISMATCH'});
       const ten=Array.from({length:10},(_,i)=>({...args.experts[i%2],spec:{...args.experts[i%2].spec,key:`expert_${i}`}}));

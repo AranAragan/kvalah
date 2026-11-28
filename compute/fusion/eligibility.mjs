@@ -1,4 +1,4 @@
-import {availableVram,fusionFootprint,fusionMemoryMinimum} from './admission.mjs';
+import {applyFusionCalibration,availableVram,fusionFootprint,fusionMemoryMinimum} from './admission.mjs';
 
 const guidance={FUSION_DISABLED:'enable_fusion',DEVICE_OFFLINE:'connect_device',HEARTBEAT_EXPIRED:'refresh_heartbeat',
   DEVICE_NOT_APPROVED:'approve_device',DEVICE_DRAINED:'resume_device',BACKEND_INCOMPATIBLE:'configure_backend',
@@ -27,12 +27,8 @@ export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,
   const resultBytes=(task.result_bytes??expert.bytes)+1024**2;
   const mask=task.parameter_mask?new Set(task.parameter_mask):null;
   const trainingExpert=mask?{...expert,tensors:expert.tensors.map(t=>({...t,trainable:t.trainable&&mask.has(t.name)}))}:expert;
-  const footprint=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,observedBase:c.preflight_peak_bytes??0});
-  if(calibration?.peak_bytes>0){
-    const peak=Math.ceil(calibration.peak_bytes*1.10);
-    if(backend==='cuda')footprint.vram=Math.max(footprint.vram,peak);
-    if(backend==='mlx')footprint.ram=Math.max(footprint.ram,peak);
-  }
+  const estimated=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,observedBase:c.preflight_peak_bytes??0});
+  const footprint=applyFusionCalibration(estimated,backend,calibration);
   const resident=m.resident_model===1?m.fusion_resident_bytes??0:0;
   const required={...fusionMemoryMinimum(footprint,resident,backend),footprint,context:cfg.maxLength,calibration,
     disk_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,traffic_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,

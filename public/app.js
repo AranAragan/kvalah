@@ -182,7 +182,7 @@ async function selectChat(id){
     try{Object.assign(summary,await api('/api/chats/get?id='+encodeURIComponent(id)));}catch(e){return toast(e.message);}
   }
   current=id;pending=[];localStorage.setItem('local-codex-chat',id);
-  const chat=currentChat();if(chat?.model&&[...$('#model').options].some(o=>o.value===chat.model))$('#model').value=chat.model;
+  const chat=currentChat();if(chat?.model&&[...$('#model').options].some(o=>o.value===chat.model)){$('#model').value=chat.model;renderMode();}
   render();history();renderAttachments();renderProject();if(innerWidth<760)document.body.classList.add('side-closed');autoScroll=true;scrollEnd();
 }
 function inline(text){
@@ -249,7 +249,12 @@ function messageNode(m){
   };
   const metrics=document.createElement('span');metrics.className='metrics';metrics.textContent=statsText(m.stats);actions.append(copy,speak,metrics);div.append(actions);return div;
 }
-function statsText(s){return s?[s.tps?t('stats.tps',{n:s.tps}):'',s.seconds?t('stats.seconds',{n:s.seconds}):'',s.promptTokens?t('stats.promptTokens',{n:s.promptTokens}):''].filter(Boolean).join(' · '):'';}
+function statsText(s){
+  if(!s)return '';
+  const experts=Object.entries(s.expertSelections??{}).map(([key,count])=>key+' '+count).join(', ');
+  return [s.tps?t('stats.tps',{n:s.tps}):'',s.seconds?t('stats.seconds',{n:s.seconds}):'',
+    s.promptTokens?t('stats.promptTokens',{n:s.promptTokens}):'',experts].filter(Boolean).join(' · ');
+}
 function render(){
   renderProject();
   const chat=currentChat(),messages=chat?.messages||[];
@@ -271,19 +276,24 @@ async function refreshModels(){
   try{
     const data=await api('/api/models'),select=$('#model'),old=select.value;
     select.replaceChildren();
-    for(const m of data.models||[]){const o=document.createElement('option');o.value=m.name;o.textContent=m.name+(m.size?' · '+t('units.gb',{n:kvI18n.number(Math.round(m.size/1e8)/10)}):'');select.append(o);}
+    for(const m of data.models||[]){const o=document.createElement('option');o.value=m.name;o.textContent=(m.label||m.name)+(m.size?' · '+t('units.gb',{n:kvI18n.number(Math.round(m.size/1e8)/10)}):'');select.append(o);}
     const desired=old||currentChat()?.model||settings.model;
     if([...select.options].some(o=>o.value===desired))select.value=desired;
     connectionState={online:true,provider:data.provider,count:data.models?.length||0};renderConnection();
     if(!data.models?.length){const o=document.createElement('option');o.value='';o.textContent=t('models.none');select.append(o);}
+    renderMode();
   }catch(e){connectionState={online:false,provider:settings.provider};renderConnection();status(e.message);toast(e.message);}
 }
 $('#refreshModels').onclick=refreshModels;
+const selectedFusion=()=>/^fusion:[a-f0-9]{64}$/.test($('#model').value);
+$('#model').addEventListener('change',renderMode);
 function renderMode(){
-  $('#agentToggle').classList.toggle('on',agent);$('#agentToggle').setAttribute('aria-pressed',agent);$('#modeLabel').textContent=t(agent?'mode.agent':'mode.chat');
+  const enabled=agent&&!selectedFusion();
+  $('#agentToggle').disabled=busy||selectedFusion();
+  $('#agentToggle').classList.toggle('on',enabled);$('#agentToggle').setAttribute('aria-pressed',enabled);$('#modeLabel').textContent=t(enabled?'mode.agent':'mode.chat');
   const mode=['ask','auto','full'].includes(settings.approvalMode)?settings.approvalMode:'ask';
-  $('#agentToggle').title=agent?t('agent.onTitle',{mode:t('approvalHint.'+mode)}):t('agent.offTitle');
-  $('#privacyCaption').textContent=t(agent?(mode==='full'?'caption.full':'caption.agent'):'caption.chat');
+  $('#agentToggle').title=enabled?t('agent.onTitle',{mode:t('approvalHint.'+mode)}):t('agent.offTitle');
+  $('#privacyCaption').textContent=t(enabled?(mode==='full'?'caption.full':'caption.agent'):'caption.chat');
 }
 $('#agentToggle').onclick=()=>{if(busy)return;agent=!agent;localStorage.setItem('kvalah-agent-mode',agent?'agent':'chat');renderMode();statusT(agent?'agent.enabled':'agent.disabled');};
 renderMode();
@@ -291,7 +301,7 @@ $('#prompt').addEventListener('input',()=>{const t=$('#prompt');t.style.height='
 $('#prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)sendMessage();}});
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();newChat();}});
 for(const b of document.querySelectorAll('[data-prompt]'))b.onclick=()=>{$('#prompt').value=b.dataset.prompt;$('#prompt').dispatchEvent(new Event('input'));$('#prompt').focus();};
-function setBusy(value){busy=value;$('#send').innerHTML=value?'<span class="stop-square"></span>':icon('arrow');$('#send').classList.toggle('stop',value);$('#send').title=t(value?'composer.stop':'composer.send');$('#send').setAttribute('aria-label',t(value?'composer.stopAria':'composer.send'));$('#model').disabled=value;$('#attach').disabled=value;$('#agentToggle').disabled=value;}
+function setBusy(value){busy=value;$('#send').innerHTML=value?'<span class="stop-square"></span>':icon('arrow');$('#send').classList.toggle('stop',value);$('#send').title=t(value?'composer.stop':'composer.send');$('#send').setAttribute('aria-label',t(value?'composer.stopAria':'composer.send'));$('#model').disabled=value;$('#attach').disabled=value;$('#agentToggle').disabled=value||selectedFusion();}
 $('#send').onclick=async()=>{if(busy){statusT('status.stopping',true);if(runId){try{await api('/api/cancel',{id:runId});}catch(e){toast(e.message);}}else requestController?.abort();return;}sendMessage();};
 async function sendMessage(){
   const text=$('#prompt').value.trim();if((!text&&!pending.length)||busy)return;
@@ -301,7 +311,7 @@ async function sendMessage(){
   setBusy(true);autoScroll=true;statusT('status.connecting',true);
   try{
     requestController=new AbortController();
-    const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify({chatId:current,text,model:$('#model').value,agent,attachments:files}),signal:requestController.signal});
+    const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify({chatId:current,text,model:$('#model').value,agent:agent&&!selectedFusion(),attachments:files}),signal:requestController.signal});
     if(!response.ok){const e=await response.json();throw Error(e.error||t('error.request'));}
     const reader=response.body.getReader(),decoder=new TextDecoder();let carry='';
     function event(data){

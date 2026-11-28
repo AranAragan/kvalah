@@ -87,6 +87,8 @@ window.KC_EXPERIENCE={
   trustReady:['Источник подтверждён','Provenance verified'], trustUnknown:['Только техническая проверка','Engineering only'],
   technicalDetails:['Технические сведения','Technical details'],
   errorDefault:['Действие не завершилось. Повторите попытку или откройте диагностику.','The action did not finish. Retry or open diagnostics.'],
+  FUSION_CONTEXT:['Увеличьте контекст или сократите запрос. Контекст должен оставлять место для ответа.','Increase the context or shorten the prompt. The context must leave space for the answer.'],
+  SIDECAR_ENCODING:['Среда вычислений вернула повреждённый текст.','The compute runtime returned invalid text.'],
   INVALID_SCHEMA:['Проверьте приглашение или выбранные параметры.','Check the invitation or selected settings.'],
   INVITE_REPLACE:['Сначала подтвердите замену текущей сети.','Confirm switching away from the current network first.'],
   PAIRING_EXPIRED:['Срок приглашения истёк. Попросите администратора создать новое.','The invitation has expired. Ask the administrator for a new one.'],

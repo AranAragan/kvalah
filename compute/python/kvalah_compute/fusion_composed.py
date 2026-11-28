@@ -1,6 +1,9 @@
 """Trusted Torch composition optimization, evaluation and generation."""
 
 import os
+import hashlib
+import json
+import time
 from contextlib import nullcontext
 
 from .canonical import sha256_file
@@ -87,17 +90,21 @@ def run(msg,*,permit,emit,infer=False,fit=False):
     stage=msg.get("stage") if fit else None
     if fit and stage not in ("router","loop"):
         raise SidecarError("INVALID_SCHEMA","invalid composition training stage")
+    generation=validate_generation(msg) if infer else None
     backend,warm=acquire(msg,permit,emit)
     assert isinstance(backend,TorchFusion)
     model=backend.model
+    config=getattr(model.config,"text_config",model.config)
+    if infer and msg.get("max_length") is None:
+        messages,maximum,context,digest=generation
+        generation=(messages,maximum,min(context,config.max_position_embeddings),digest)
     specs=msg["experts"]
     if not isinstance(specs,list) or len(specs)>16 or len({x["spec"]["key"] for x in specs})!=len(specs):
         raise SidecarError("INVALID_SCHEMA","invalid composition experts")
     schemas=[schema_for(item["spec"],backend.width,len(backend.layers)) for item in specs]
     if backend.device=="cuda":
         from math import prod
-        context=msg["max_length"]
-        config=getattr(model.config,"text_config",model.config)
+        context=generation[2] if infer else msg["max_length"]
         weights=sum(prod(shape)*4 for schema in schemas for shape,_ in schema.values())
         activations=4*context*(len(backend.layers)*(10*backend.width+6*config.intermediate_size)+3*backend.vocab) if fit else 4*context*backend.vocab
         repeats=(msg["loop"]["end"]-msg["loop"]["start"])*(msg["loop"]["passes"]-1)
@@ -149,7 +156,7 @@ def run(msg,*,permit,emit,infer=False,fit=False):
             if gates is None:raise SidecarError("INVALID_SCHEMA","Loop adaptation needs at least two passes")
             return optimize(msg,backend,{"loop.gates":gates},looped(model,loop,gates),emit,permit)
         with torch.no_grad():
-            if infer:return generate(msg,model,loop,gates,permit,len(specs))
+            if infer:return generate(msg,model,loop,gates,permit,len(specs),emit=emit,generation=generation)
             assessments=[]
             sums={"control":[0.0,0],"candidate":[0.0,0]}
             for i,item in enumerate(specs,1):
@@ -181,35 +188,98 @@ def looped(model,loop,gates):
     return loop_text_layers(model,start=loop["start"],end=loop["end"],passes=loop["passes"],gate_parameters=gates) if loop["passes"]>1 else nullcontext()
 
 
-def generate(msg,model,loop,gates,permit,step):
+def validate_generation(msg):
+    text=msg.get("prompt")
+    messages=msg.get("messages")
+    if messages is None:
+        messages=[{"role":"user","content":text}]
+    maximum=msg.get("max_new_tokens",256)
+    context=msg.get("max_length",1024)
+    if (not isinstance(messages,list) or not 1<=len(messages)<=64
+            or type(maximum)!=int or not 1<=maximum<=4096
+            or type(context)!=int or not 2<=context<=8192):
+        raise SidecarError("INVALID_SCHEMA","invalid Fusion generation settings")
+    clean=[]
+    for i,item in enumerate(messages):
+        role=item.get("role") if isinstance(item,dict) else None
+        content=item.get("content") if isinstance(item,dict) else None
+        if (role not in ("system","user","assistant") or (role=="system" and i!=0)
+                or not isinstance(content,str) or not content.strip()):
+            raise SidecarError("INVALID_SCHEMA","invalid Fusion conversation turn")
+        clean.append({"role":role,"content":content})
+    if clean[-1]["role"]!="user" or sum(len(item["content"]) for item in clean)>65536:
+        raise SidecarError("INVALID_SCHEMA","Fusion conversation must end with a user message and fit the input limit")
+    try:
+        digest=hashlib.sha256(clean[-1]["content"].encode("utf-8",errors="strict")).hexdigest()
+        json.dumps(clean,ensure_ascii=False).encode("utf-8",errors="strict")
+    except UnicodeEncodeError as error:
+        raise SidecarError("INVALID_SCHEMA","invalid Unicode in Fusion conversation") from error
+    turns=[]
+    for item in clean:
+        if turns and turns[-1]["role"]==item["role"]:
+            turns[-1]["content"]+="\n\n"+item["content"]
+        else:
+            turns.append(item)
+    return turns,maximum,context,digest
+
+
+def generate(msg,model,loop,gates,permit,step,*,emit=lambda _event:None,generation=None):
     import torch
     from .tokenize_rows import load_tokenizer,tokenize_prefix
-    text=msg.get("prompt")
-    maximum=msg.get("max_new_tokens",32)
-    if not isinstance(text,str) or not text.strip() or len(text)>4096 or type(maximum)!=int or not 1<=maximum<=128:
-        raise SidecarError("INVALID_SCHEMA","invalid Fusion prompt or generation length")
+    messages,maximum,maximum_context,digest=generation or validate_generation(msg)
+    config=getattr(model.config,"text_config",model.config)
+    if maximum_context>config.max_position_embeddings:
+        raise SidecarError("FUSION_CONTEXT","Fusion context exceeds the model's configured limit")
     train,serving,_=load_tokenizer(msg["paths"]["model_dir"])
     tokenizer=serving or train
-    tokens=tokenize_prefix(train,[{"role":"user","content":text}],prefix_tokenizer=serving)
+    tokens=tokenize_prefix(train,messages,prefix_tokenizer=serving)
+    omitted=0
+    first=int(messages[0]["role"]=="system")
+    while len(tokens)>=maximum_context and len(messages)>first+2:
+        messages=messages[:first]+messages[first+2:]
+        omitted+=2
+        tokens=tokenize_prefix(train,messages,prefix_tokenizer=serving)
     if not tokens:raise SidecarError("INVALID_SCHEMA","Fusion prompt has no model input tokens")
     inputs=torch.tensor([tokens],dtype=torch.long,device=next(model.parameters()).device)
-    maximum_context=msg.get("max_length",256)
-    if inputs.shape[-1]+maximum>maximum_context:raise SidecarError("INVALID_SCHEMA","Fusion context budget exceeded")
+    remaining=maximum_context-len(tokens)
+    if remaining<1:raise SidecarError("FUSION_CONTEXT","Fusion context leaves no space for the answer")
+    limit=min(maximum,remaining)
     result=[]
     cached=msg.get("use_cache",True) is not False
-    cache=LoopCache(getattr(model.config,"text_config",model.config),start=loop["start"],end=loop["end"],passes=loop["passes"]) if cached and loop["passes"]>1 else None
+    cache=LoopCache(config,start=loop["start"],end=loop["end"],passes=loop["passes"]) if cached and loop["passes"]>1 else None
     current=inputs
-    with looped(model,loop,gates):
-        for index in range(maximum):
+    eos=getattr(getattr(model,"generation_config",None),"eos_token_id",None)
+    eos=set(eos if isinstance(eos,(list,tuple)) else [eos])|{tokenizer.eos_token_id}
+    selections={}
+    def record(keys,counts):
+        key=tuple(keys)
+        selections[key]=selections[key]+counts if key in selections else counts
+    def decode():
+        return tokenizer.decode(result,skip_special_tokens=True)
+    reason="context_limit" if limit<maximum else "token_limit"
+    started=time.perf_counter()
+    with request(observe=record),looped(model,loop,gates):
+        for index in range(limit):
             permit(msg["id"],step+index+1)
             output=model(input_ids=current,use_cache=cached,cache=cache,logits_to_keep=1)
             chosen=output.logits[0,-1].argmax()
             token=int(chosen.item())
-            if token==tokenizer.eos_token_id:break
+            if token in eos:
+                reason="eos"
+                break
             result.append(token)
+            if msg.get("stream") is True and len(result)%4==0:
+                emit({"type":"fusion_text","id":msg["id"],"text":decode().rstrip("\ufffd"),"generated_tokens":len(result)})
             if cached:
                 cache=output.cache
                 current=chosen.reshape(1,1)
             else:
                 current=torch.cat((current,chosen.reshape(1,1)),dim=-1)
-    return {"text":tokenizer.decode(result,skip_special_tokens=True),"generated_tokens":len(result),"kv_cache":cached}
+    routing={}
+    for keys,counts in selections.items():
+        for key,count in zip(keys,counts.tolist()):
+            routing[key]=routing.get(key,0)+int(count)
+    return {"text":decode(),"generated_tokens":len(result),"prompt_tokens":len(tokens),"prompt_sha256":digest,
+            "prompt_ids_sha256":hashlib.sha256(json.dumps(tokens,separators=(",",":")).encode("ascii")).hexdigest(),
+            "kv_cache":cached,"stop_reason":reason,"context":maximum_context,"omitted_turns":omitted,"elapsed_s":time.perf_counter()-started,
+            "expert_selections":routing}

@@ -16,7 +16,8 @@ export function fusionFootprint(expert,{backend,context,modelLayout,observedBase
   const gradients=expert.tensors.filter(t=>t.trainable).reduce((n,t)=>n+4*t.shape.reduce((a,b)=>a*b,1),0);
   const adam=expert.training.optimizer==='adamw';
   const optimizer=adam?2*gradients:0;
-  const depth=layers-Math.min(...expert.layers);
+  const trainLayers=expert.tensors.filter(t=>t.trainable).map(t=>Number(t.name.split('.')[1])).filter(Number.isSafeInteger);
+  const depth=layers-Math.min(...(trainLayers.length?trainLayers:expert.layers));
   const activations=4*context*(depth*(10*width+6*baseInner)+expert.layers.length*(4*inner+2*width)+3*vocab);
   const temporary=256*MiB+Math.max(quantized?2*baseInner*width:0,4*inner*width)+(adam?gradients:0);
   const training=weights+gradients+optimizer+activations+temporary;
@@ -32,8 +33,23 @@ export function fitsFusionMemory(requirements,freeRam,freeVram,resident=0,backen
 }
 
 export function fusionMemoryMinimum(requirements,resident,backend){
-  const credit=Math.min(requirements.backbone,Math.max(0,resident));
+  const credit=requirements.measured_total?0:Math.min(requirements.backbone,Math.max(0,resident));
   return {ram_bytes:requirements.ram-(backend==='cuda'?0:credit),vram_bytes:Math.max(0,requirements.vram-credit)};
+}
+
+export function applyFusionCalibration(footprint,backend,calibration){
+  const field=backend==='cuda'?'vram':backend==='mlx'?'ram':null;
+  if(!field||!calibration)return footprint;
+  const {verified,peak_bytes}=calibration;
+  const observed=Number.isSafeInteger(peak_bytes)&&peak_bytes>0?Math.ceil(peak_bytes*1.10):0;
+  const samples=verified?.samples;
+  if(verified?.source!=='local_fusion_preflight'||!Array.isArray(samples)||samples.length!==2||
+    samples[0].residency!=='cold'||samples[1].residency!=='warm'||samples.some(s=>!Number.isSafeInteger(s.total_peak_bytes)||s.total_peak_bytes<=0))
+    return {...footprint,[field]:Math.max(footprint[field],observed)};
+  const peak=Math.max(...samples.map(s=>s.total_peak_bytes));
+  const reserve=Math.max(512*MiB,Math.ceil(.20*peak));
+  const minimum=footprint.weights+footprint.gradients+footprint.optimizer+512*MiB;
+  return {...footprint,[field]:Math.max(peak+reserve,minimum,observed),measured_total:true};
 }
 
 export function availableVram({free,used,total}){

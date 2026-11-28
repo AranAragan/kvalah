@@ -130,7 +130,7 @@ async function launchBackend(){
     const timer=setTimeout(()=>reject(Error(L('desktop.backendTimeout',{path:logs}))),30000);
     backend.once('error',e=>{clearTimeout(timer);reject(e);});
     backend.once('exit',()=>{clearTimeout(timer);reject(Error(L('desktop.backendExited',{path:logs})));});
-    backend.on('message',m=>{if(m?.type==='ready'){clearTimeout(timer);token=m.token;resolve(m.origin);}});
+    backend.on('message',m=>{if(m?.type==='ready'){clearTimeout(timer);token=m.token;sendSensors();resolve(m.origin);}});
   });
 }
 function sendAction(action){win?.webContents.send('kvalah:action',action);}

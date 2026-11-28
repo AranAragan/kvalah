@@ -250,6 +250,9 @@ def run(msg,*,permit,emit,evaluation=False):
     if msg.get("backend")=="cuda":
         import torch
         if torch.cuda.is_initialized():torch.cuda.reset_peak_memory_stats()
+    if msg.get("backend")=="mlx":
+        import mlx.core as mx
+        if hasattr(mx,"reset_peak_memory"):mx.reset_peak_memory()
     backend,warm=acquire(msg,permit,emit)
     spec=msg["expert"]
     schema=schema_for(spec,backend.width,len(backend.layers))

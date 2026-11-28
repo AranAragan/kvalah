@@ -70,7 +70,7 @@ export function adaptiveStepCap(maxSteps,{wallMs,steps,leaseMs}){
   return Math.max(1,Math.min(maxSteps,Math.floor(leaseMs*.5*steps/wallMs)));
 }
 
-export function partitionExpertLayers(expert,slots){
+export function partitionExpertLayers(expert,slots,profiles=null){
   const byLayer=new Map();
   for(const tensor of expert.tensors.filter(t=>t.trainable)){
     const layer=Number(tensor.name.split('.')[1]);
@@ -80,10 +80,38 @@ export function partitionExpertLayers(expert,slots){
     byLayer.set(layer,group);
   }
   if(slots<2||byLayer.size<slots)fail('INVALID_SCHEMA','layer partition requires at least one trainable layer per device');
-  const assignment=Array.from({length:slots},(_,slot)=>({slot,bytes:0,names:[]}));
-  for(const layer of [...byLayer.values()].sort((a,b)=>b.bytes-a.bytes||a.layer-b.layer)){
-    const target=[...assignment].sort((a,b)=>a.bytes-b.bytes||a.slot-b.slot)[0];
-    target.names.push(...layer.names);target.bytes+=layer.bytes;
+  const result=group=>({parameter_mask:group.names.slice().sort(),result_bytes:group.bytes});
+  const assignment=Array.from({length:slots},(_,slot)=>({slot,bytes:0,depth:0,names:[]}));
+  const layers=[...byLayer.values()].sort(profiles?(a,b)=>a.layer-b.layer||b.bytes-a.bytes:(a,b)=>b.bytes-a.bytes||a.layer-b.layer);
+  if(!profiles){
+    for(const layer of layers){
+      const target=[...assignment].sort((a,b)=>a.bytes-b.bytes||a.slot-b.slot)[0];
+      target.names.push(...layer.names);target.bytes+=layer.bytes;
+    }
+    return assignment.map(result);
   }
-  return assignment.map(item=>({parameter_mask:item.names.sort(),result_bytes:item.bytes}));
+  if(profiles.length!==slots)return null;
+  let attempts=0;
+  function place(index){
+    if(index===layers.length)return true;
+    if(++attempts>2048)return false;
+    const layer=layers[index],mustFill=layers.length-index===assignment.filter(g=>!g.names.length).length;
+    const options=assignment.flatMap(group=>{
+      if(mustFill&&group.names.length)return [];
+      const next={...group,bytes:group.bytes+layer.bytes,depth:Math.max(group.depth,expert.base.layers-layer.layer),
+        names:[...group.names,...layer.names]};
+      const profile=profiles[group.slot],pressure=profile.assess(result(next));
+      if(pressure==null)return [];
+      const speed=Math.max(1,profile.tokensPerSecond??1);
+      const cost=(next.depth+next.bytes/(1024**2))/speed;
+      return [{next,group,pressure,cost}];
+    }).sort((a,b)=>a.cost-b.cost||a.pressure-b.pressure||a.group.slot-b.group.slot);
+    for(const {next,group} of options){
+      assignment[group.slot]=next;
+      if(place(index+1))return true;
+      assignment[group.slot]=group;
+    }
+    return false;
+  }
+  return place(0)?assignment.map(result):null;
 }

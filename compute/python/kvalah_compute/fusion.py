@@ -135,7 +135,7 @@ class Router(nn.Module):
         entropy = -(probs * probs.clamp_min(1e-30).log()).sum(-1).mean()
         balance = len(keys) * (probs.mean((0, 1)) * counts.mean((0, 1))).sum() / limit
         z_loss = (logits.logsumexp(-1) ** 2).mean()
-        return idx, weights, {"keys": keys, "counts": counts.sum((0, 1)), "entropy": entropy,
+        return idx, weights, {"keys": keys, "counts": counts.sum((0, 1)), "last_counts": counts[:, -1].sum(0), "entropy": entropy,
                               "balance_loss": balance, "z_loss": z_loss, "logits": logits}
 
 

@@ -16,6 +16,7 @@ export function createComputeHost({dir,onSecret=null,log=()=>{}}){
       child.on('message',async m=>{
         if(m?.type==='ready'){clearTimeout(t);crashes=0;if(lastSensors)child.send({type:'sensors',sensors:lastSensors});for(const [id,b] of busy)child.send({type:'broker',id,busy:b});resolve();}
         else if(m?.type==='response'){const w=waiters.get(m.id);if(w){waiters.delete(m.id);m.ok?w.resolve(m.data):w.reject(Object.assign(Error(m.error.message),{code:m.error.code,status:m.error.status}));}}
+        else if(m?.type==='request-event')waiters.get(m.id)?.onEvent?.(m.event);
         else if(m?.type==='secret'){
           let reply;
           try{if(!onSecret)throw Error('no OS secret store in this mode');reply={type:'secret-reply',id:m.id,ok:true,data:await onSecret(m.op,m.data)};}
@@ -33,10 +34,20 @@ export function createComputeHost({dir,onSecret=null,log=()=>{}}){
     ready.catch(()=>{});
     return ready;
   }
-  async function request(method,route,body){
+  async function request(method,route,body,{signal,onEvent}={}){
+    signal?.throwIfAborted();
     await start();
+    signal?.throwIfAborted();
     const id=++seq;
-    return new Promise((resolve,reject)=>{waiters.set(id,{resolve,reject});child.send({type:'request',id,method,route,body});});
+    const worker=child;
+    const cancel=()=>{if(worker?.connected)worker.send({type:'cancel-request',id},()=>{});};
+    signal?.addEventListener('abort',cancel,{once:true});
+    try{return await new Promise((resolve,reject)=>{
+      waiters.set(id,{resolve,reject,onEvent});
+      worker.send({type:'request',id,method,route,body,cancellable:Boolean(signal),stream:Boolean(onEvent)},error=>{
+        if(error){waiters.delete(id);reject(error);}
+      });
+    });}finally{waiters.delete(id);signal?.removeEventListener('abort',cancel);}
   }
   return {
     start,request,get running(){return !!child;},

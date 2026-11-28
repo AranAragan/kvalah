@@ -28,7 +28,7 @@ def _release_legacy():
         model.release()
 
 def emit(obj):
-    OUT.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    OUT.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
     OUT.flush()
 
 def read_cmd(use_pending=True):
@@ -367,9 +367,15 @@ def composed_operation(msg):
     _release_legacy()
     return run(msg,permit=wait_permit,emit=emit,infer=msg["cmd"]=="fusion_generate",fit=msg["cmd"]=="fusion_fit")
 
+def fusion_preflight(msg):
+    from .fusion_preflight import run
+    _release_legacy()
+    return run(msg,permit=wait_permit,emit=emit)
+
 HANDLERS = {"preflight": preflight, "probe": probe, "verify_model": verify_model, "train": train, "evaluate": evaluate, "tokenize": tokenize, "export_peft": export_peft, "release_model": release_model}
 HANDLERS.update(fusion_train=fusion_operation,fusion_evaluate=fusion_operation)
 HANDLERS.update(fusion_compare=composed_operation,fusion_generate=composed_operation,fusion_fit=composed_operation)
+HANDLERS.update(fusion_memory_preflight=fusion_preflight)
 
 def main():
     while True:
@@ -407,4 +413,6 @@ def main():
             emit({"type": "error", "id": cid, "code": code, "message": msg[:300]})
 
 if __name__ == "__main__":
+    sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     main()

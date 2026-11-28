@@ -112,3 +112,30 @@ export function buildExpert(input,detected,dataset){
     quantization:detected.variant_id==='cuda-nf4'?'nf4':'fp32',storage:weightBytes>32*1024**2?'file':'buffer',
     training:input.training??{optimizer:'adamw',lr:.001,local_steps:4,grad_accum:1,clip:1}};
 }
+
+// Search only before a checkpoint is created. Workers of a round always use the
+// same negotiated schema and a single audited, pre-tokenized dataset revision.
+export function selectExpertConfiguration(input,detected,datasets,fit){
+  const layers=[...new Set(input.layers??[])].sort((a,b)=>a-b);
+  if(!layers.length||layers.some(i=>!Number.isInteger(i)||i<0||i>=detected.layers))
+    fail('INVALID_SCHEMA','select valid expert layers before sizing');
+  const requested=input.kind==='ffn'?input.intermediate??Math.min(512,detected.intermediate):input.rank??8;
+  if(!Number.isInteger(requested)||requested<1||requested>(input.kind==='ffn'?32768:Math.min(512,detected.width)))
+    fail('INVALID_SCHEMA','invalid starting expert dimensions');
+  const dimensions=[...new Set([requested,Math.max(1,Math.floor(requested/2)),Math.max(1,Math.floor(requested/4)),input.kind==='ffn'?32:1])]
+    .filter(n=>n<=requested).sort((a,b)=>b-a);
+  const counts=[...new Set([layers.length,Math.ceil(layers.length*3/4),Math.ceil(layers.length/2),Math.ceil(layers.length/4),1])];
+  for(const dataset of [...datasets].sort((a,b)=>b.max_length-a.max_length||a.id.localeCompare(b.id))){
+    const shapes=counts.flatMap(count=>dimensions.map(dimension=>({count,dimension})))
+      .sort((a,b)=>b.count*b.dimension-a.count*a.dimension||b.count-a.count);
+    for(const {count,dimension} of shapes){
+      const candidate={...input,layers:layers.slice(-count),rank:input.kind==='ffn'?undefined:dimension,
+        intermediate:input.kind==='ffn'?dimension:undefined,alpha:undefined,dataset_id:dataset.id};
+      const expert=buildExpert(candidate,detected,dataset);
+      const supported=fit(expert,dataset);
+      if(supported)return {dataset_id:dataset.id,dataset_sha256:dataset.manifest_hash,max_length:dataset.max_length,layers:candidate.layers,
+        rank:candidate.rank??null,intermediate:candidate.intermediate??null,devices:supported};
+    }
+  }
+  return null;
+}

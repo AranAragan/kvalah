@@ -14,7 +14,8 @@ export function sidecarEnv(threads,extra={}){
   Object.assign(env,{PYTHONNOUSERSITE:'1',PYTHONDONTWRITEBYTECODE:'1',PYTHONUNBUFFERED:'1',PYTHONPATH:PY_ROOT,
     HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',HF_HUB_DISABLE_TELEMETRY:'1',TOKENIZERS_PARALLELISM:'false',
     OMP_NUM_THREADS:String(threads),MKL_NUM_THREADS:String(threads),OPENBLAS_NUM_THREADS:String(threads),VECLIB_MAXIMUM_THREADS:String(threads),
-    PYTORCH_CUDA_ALLOC_CONF:'expandable_segments:True',KVALAH_SIDECAR_THREADS:String(threads)},extra);
+    PYTORCH_CUDA_ALLOC_CONF:'expandable_segments:True',KVALAH_SIDECAR_THREADS:String(threads)},extra,
+    {PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'});
   return env;
 }
 export function startSidecar({python,threads=1,onEvent=()=>{},onLog=()=>{},extraEnv}={}){
@@ -31,8 +32,11 @@ export function startSidecar({python,threads=1,onEvent=()=>{},onLog=()=>{},extra
   function rejectPending(e){for(const [,w] of waiters)w.reject(e);waiters.clear();}
   child.on('error',rejectPending);
   child.stdin.on('error',rejectPending);
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data',d=>{buf+=d;let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;let m;try{m=JSON.parse(line);}catch{onLog('non-JSON sidecar output dropped');continue;}
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  child.stdout.on('data',d=>{
+    try{buf+=decoder.decode(d,{stream:true});}
+    catch{rejectPending(Object.assign(Error('invalid UTF-8 from compute sidecar'),{code:'SIDECAR_ENCODING'}));killTree(child);return;}
+    let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);if(!line.trim())continue;let m;try{m=JSON.parse(line);}catch{onLog('non-JSON sidecar output dropped');continue;}
     if(m.id&&waiters.has(m.id)&&(m.type==='result'||m.type==='error')){const w=waiters.get(m.id);waiters.delete(m.id);m.type==='result'?w.resolve(m.data):w.reject(Object.assign(Error(m.message||'sidecar error'),{code:m.code||'SIDECAR_ERROR'}));}
     else onEvent(m);}});
   child.stderr.setEncoding('utf8');
