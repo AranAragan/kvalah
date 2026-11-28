@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {DatabaseSync} from 'node:sqlite';
 import {python,tinyModel,tmp} from './compute-helpers.mjs';
 import {startSidecar} from '../compute/worker/sidecar.mjs';
 import {createWorker} from '../compute/worker/worker.mjs';
@@ -21,6 +22,9 @@ import {aggregateTensorFiles,checkUpdateFile,createTensorFile,verifyTensorFile} 
 import {createFusionQueue} from '../compute/fusion/queue.mjs';
 import {indexStoredFile} from '../compute/fusion/stream.mjs';
 import {fusionFootprint,fitsFusionMemory} from '../compute/fusion/admission.mjs';
+import {fusionEligibility} from '../compute/fusion/eligibility.mjs';
+import {adaptiveStepCap,planRound} from '../compute/fusion/round-plan.mjs';
+import {parseNvidiaLine} from '../compute/governor/sensors.mjs';
 
 const py=python(['torch','transformers','safetensors','numpy']);
 const training={optimizer:'sgd',lr:.01,local_steps:2,grad_accum:1,clip:1};
@@ -30,8 +34,8 @@ test('Fusion round progression, admission and late receipts survive reopening th
   const root=tmp('fusion-rounds-'),weights=path.join(root,'delta.safetensors');
   const digest='1'.repeat(64);
   const train=Array.from({length:13},(_,i)=>({input_ids:[1,i+2],target_mask:[0,1]}));
-  let clock=100,eligible=false,ram=8*2**30,registry=openFusion(root);
-  const device=id=>({id,state:'active',online:true,heartbeat_age_ms:1,status:{eligible},
+  let clock=100,eligible=false,unavailable=null,ram=8*2**30,registry=openFusion(root);
+  const device=id=>({id,state:'active',online:true,heartbeat_age_ms:1,status:{eligible:eligible&&id!==unavailable},
     capabilities:{backend:'torch-cpu-test',preflight_ok:true,variants:[{files_digest:digest}]},
     metrics:{fusion_opt_in:1,fusion_duty_pct:20,ram_available_bytes:ram,traffic_remaining:2**30,fusion_cache_bytes:2**30}});
   const makeQueue=()=>createFusionQueue(registry,{now:()=>clock,devices:()=>['a','b'].map(device),readTrain:(_id,_digest,start,n)=>train.slice(start,start+n)});
@@ -49,9 +53,18 @@ test('Fusion round progression, admission and late receipts survive reopening th
   const artifact=indexStoredFile(weights),send=(id,m)=>queue.result(id,m.id,{artifact,tokens:1},weights);
   try{
     const run=queue.start(config);
-    assert.equal(queue.claim('a',worker).task,null,'manual placement must honor eligibility');
+    registry.db.exec('DROP TABLE fusion_decisions');
+    registry.close();registry=openFusion(root);queue=makeQueue();
+    const backup=fs.readdirSync(path.join(root,'backups'))[0];
+    const previous=new DatabaseSync(path.join(root,'backups',backup),{readOnly:true});
+    try{assert.ok(previous.prepare('SELECT id FROM runs WHERE id=?').get(run.id));}finally{previous.close();}
+    assert.equal(queue.claim('a',worker).decision.code,'RESOURCE_POLICY_BLOCKED','manual placement must honor eligibility');
     eligible=true;ram=1;
-    assert.equal(queue.claim('a',worker).task,null,'manual placement must honor memory');
+    assert.equal(queue.claim('a',worker).decision.code,'INSUFFICIENT_RAM','manual placement must honor memory');
+    assert.equal(queue.list()[0].phase,'WAITING_FOR_RESOURCES');
+    const recorded=queue.list()[0].decisions[0];
+    clock+=1000;queue.claim('a',worker);
+    assert.equal(queue.list()[0].decisions[0].at,recorded.at,'do not persist repeated polling as separate events');
     ram=8*2**30;
     const seen=[];
     for(let round=1;round<=5;round++){
@@ -85,9 +98,69 @@ test('Fusion round progression, admission and late receipts survive reopening th
     const replacement=queue.claim('a',worker).task.manifest;
     assert.notEqual(replacement.id,old.id);
     assert.throws(()=>send('a',old),{code:'STALE'});
-    assert.equal(send('a',replacement).status,'committed');
+    assert.deepEqual(queue.release('a',replacement.id,{reason:'INSUFFICIENT_RAM'}),{released:true});
+    unavailable='a';
+    const reassigned=queue.claim('b',worker).task.manifest;
+    assert.equal(reassigned.parent,replacement.parent);
+    assert.equal(extract(reassigned),extract(replacement));
+    assert.throws(()=>send('a',replacement),{code:'STALE'});
+    assert.equal(send('b',reassigned).status,'committed');
     assert.equal(queue.finishEvaluation(next.id,validation).status,'REJECTED','stop at the token budget');
   }finally{registry.close();}
+});
+
+test('Fusion explains the MSI deficit and fails closed on missing or stale hardware telemetry',()=>{
+  const expert={base:{width:3072,layers:26,parameters:3849090048},runtimes:['cuda-nf4','mlx'],layers:[12,13,14,15],bytes:786432,rank:8,
+    tensors:Array.from({length:4},(_,i)=>({name:`layers.${i+12}.fusion.B`,shape:[3072,8],trainable:true})),training:{optimizer:'adamw'}};
+  const cfg={maxLength:256,modelDigest:'hash',modelLayout:{textParameters:3429006336,vocab:131072,intermediate:9216},weight:{bytes:786432}};
+  const d={id:'msi',state:'active',online:true,heartbeat_age_ms:100,status:{eligible:true},
+    capabilities:{backend:'cuda',preflight_ok:true,preflight_max_length:256,variants:[{files_digest:'hash'}],memory_total_bytes:8518041600},
+    metrics:{fusion_opt_in:1,fusion_duty_pct:50,temperature_c:44,ram_available_bytes:7240351744,traffic_remaining:10240000000,
+      fusion_cache_bytes:21474836480,vram_used_bytes:2983198720,ram_sample_age_ms:100,gpu_sample_age_ms:200}};
+  const validate=()=>fusionEligibility(d,{expert,cfg,task:{train:{bytes:4096}},compatible:()=>true,at:1000});
+  const block=validate();assert.equal(block.code,'INSUFFICIENT_VRAM');
+  assert.equal(block.available.vram_bytes,5534842880);
+  assert.ok(Math.abs((block.required.vram_bytes-block.available.vram_bytes)/2**20-581.58)<1);
+  d.metrics.vram_used_bytes=0;
+  assert.equal(validate().available.vram_bytes,null);
+  d.metrics.vram_free_bytes=5480000000;
+  assert.equal(validate().available.vram_source,'nvidia-smi:memory.free');
+  d.metrics.temperature_c=null;assert.equal(validate().code,'TEMPERATURE_UNAVAILABLE');
+  d.metrics.temperature_c=44;d.metrics.gpu_sample_age_ms=30000;assert.equal(validate().code,'TELEMETRY_STALE');
+  d.metrics.fusion_opt_in=0;assert.equal(validate().code,'FUSION_DISABLED');
+  d.metrics.fusion_opt_in=1;d.capabilities.backend='mlx';d.metrics.ram_available_bytes=4219830272;
+  assert.equal(validate().code,'INSUFFICIENT_RAM');
+  assert.equal(parseNvidiaLine('RTX, 2, 900, 8000, 44, 20, 7000').memory_free_bytes,7000*2**20);
+  assert.equal(parseNvidiaLine('RTX, 2, , 8000, 44, 20, N/A').memory_used_bytes,null);
+});
+
+test('different slot step limits preserve exact supervised tokens and sequence position',()=>{
+  const trainingRows=Array.from({length:10},(_,i)=>({input_ids:[1,i+2,1],target_mask:[0,1,i%2]}));
+  const blobs=new Map(),cas={put:bytes=>{const h=sha256(bytes);blobs.set(h,JSON.parse(bytes));return h;}};
+  const cap=adaptiveStepCap(5,{wallMs:150000,steps:5,leaseMs:120000});
+  assert.equal(cap,2);
+  const plan=planRound({plan:{tokenBudget:9,tokens:0,endEpoch:1},position:{epoch:0,index:0},trainCount:10,quorum:2,maxLength:8,
+    expert:{training:{local_steps:5,grad_accum:1},dataset_sha256:'a'.repeat(64)},read:(offset,n)=>trainingRows.slice(offset,offset+n),cas,stepCaps:[cap,5]});
+  assert.deepEqual(plan.tasks.map(x=>x.steps),[2,4]);
+  assert.deepEqual(plan.tasks.flatMap(t=>blobs.get(t.train.sha256).rows.map(r=>r.input_ids[1])),[2,3,4,5,6,7]);
+  assert.equal(plan.tokens,9);
+  assert.deepEqual(plan.next,{epoch:0,index:6});
+});
+
+test('masked file FedAvg uses a per-tensor denominator and retains untouched and frozen parameters',()=>{
+  const root=tmp('fusion-masked-reducer-');
+  const names=['A','B','C','D'];
+  const schema=names.map(name=>({name,shape:[1],dtype:'F32',trainable:name!=='A'}));
+  const files=Object.fromEntries(['base','left','right','out'].map(n=>[n,path.join(root,n+'.safetensors')]));
+  createTensorFile(files.base,schema,(_k,v)=>v.fill(2));
+  createTensorFile(files.left,schema.filter(t=>['B','C'].includes(t.name)),(k,v)=>v.fill(k==='B'?1:8));
+  createTensorFile(files.right,schema.filter(t=>t.name==='B'),(_k,v)=>v.fill(5));
+  const args={base:files.base,output:files.out,schema,updates:[{id:'l',device:'l',tokens:1,file:files.left,mask:['B','C']},
+    {id:'r',device:'r',tokens:3,file:files.right,mask:['B']}]};
+  assert.throws(()=>aggregateTensorFiles({...args,updates:[{...args.updates[0],mask:['A']}]}),{code:'INVALID_SCHEMA'});
+  const result=aggregateTensorFiles(args),values=decode(fs.readFileSync(files.out)).tensors;
+  assert.deepEqual(names.map(k=>values[k].data[0]),[2,4,8,2]);
+  assert.equal(result.frozen,verifyTensorFile(files.base,schema).frozen);
 });
 
 test('Fusion memory admission counts FFN gradients, AdamW state and temporary allocations',()=>{
@@ -201,7 +274,7 @@ test('detected architecture drives the builder and the live sidecar trains, eval
   }finally{await sc.stop(4000);}
 });
 
-test('production Compute Worker requests signed Fusion leases, resumes upload and runs trusted Validation after aggregation',{
+for(const partition of ['full','layers'])test(`production Compute Worker recovers uploads and validates ${partition} Fusion updates`,{
   skip:!py,timeout:120000
 },async()=>{
   const model=tinyModel(),root=tmp('fusion-coordinator-'),fusion=path.join(root,'fusion');
@@ -215,7 +288,8 @@ test('production Compute Worker requests signed Fusion leases, resumes upload an
     const detected=detectBase({...rt,architecture_ok:true});
     const data=await svc.importDataset({fixture:true,dataset_id:'fusion-auto',revision:'1',profile_id:'tiny-test-ffa-r4',max_length:96,runtime:rt});
     const dataset=svc.coord.listDatasets().find(d=>d.id===data.id);
-    const e=reg.create({...buildExpert({model_id:detected.id,key:'math',name:'Math',kind:'ffa-lora',domain:'math',layers:[0],rank:4,alpha:8,training},detected,dataset),storage:'file'});
+    const e=reg.create({...buildExpert({model_id:detected.id,key:'math',name:'Math',kind:'ffa-lora',domain:'math',
+      layers:partition==='layers'?[0,1]:[0],rank:4,alpha:8,training},detected,dataset),storage:'file'});
     const {port}=await svc.start({bindIp:'127.0.0.1',port:0});
     for(const alias of ['a','b']){
       const local=path.join(root,'worker-'+alias),identity=await createIdentity(path.join(local,'id'),fileSecretBox);
@@ -245,7 +319,7 @@ test('production Compute Worker requests signed Fusion leases, resumes upload an
         }});
       workers.push({w,sensor,id:identity.device_id});
     }
-    const plan=svc.startFusion({expert_id:e.id,dataset_id:data.id,model_sha256:rt.files_digest,devices:[],quorum:2,share_train:true});
+    const plan=svc.startFusion({expert_id:e.id,dataset_id:data.id,model_sha256:rt.files_digest,devices:[],quorum:2,share_train:true,partition});
     assert.ok(plan.id);
     svc.controlFusion(plan.id,'pause');
     assert.equal(svc.fusionRuns()[0].status,'PAUSED');
@@ -263,6 +337,12 @@ test('production Compute Worker requests signed Fusion leases, resumes upload an
     assert.equal(ready.checkpoint.frozen,reg.get(e.id,1).checkpoint.frozen);
     assert.equal(run.leases.filter(l=>l.state==='committed').length,2);
     assert.equal(new Set(run.leases.filter(l=>l.state==='committed').map(l=>l.device)).size,2);
+    assert.ok(run.leases.every(l=>l.telemetry?.compute_ms>0&&l.telemetry?.supervised_tokens>0));
+    const receipts=reg.db.prepare("SELECT result FROM leases WHERE run=? AND state='committed'").all(plan.id).map(x=>JSON.parse(x.result));
+    if(partition==='layers'){
+      assert.equal(ready.checkpoint.metrics.algorithm,'masked-fedavg');
+      assert.deepEqual(receipts.flatMap(x=>x.parameter_mask).sort(),e.tensors.filter(t=>t.trainable).map(t=>t.name));
+    }
     assert.equal(lost,true);
     assert.equal(outage,true);
     for(const {w} of workers)assert.equal(w.state.metrics.optimizer_steps,2);

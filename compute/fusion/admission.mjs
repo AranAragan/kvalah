@@ -26,7 +26,18 @@ export function fusionFootprint(expert,{backend,context,modelLayout,observedBase
 }
 
 export function fitsFusionMemory(requirements,freeRam,freeVram,resident=0,backend){
+  const minimum=fusionMemoryMinimum(requirements,resident,backend);
+  return Number.isFinite(freeRam)&&freeRam>=minimum.ram_bytes&&
+    (!minimum.vram_bytes||(Number.isFinite(freeVram)&&freeVram>=minimum.vram_bytes));
+}
+
+export function fusionMemoryMinimum(requirements,resident,backend){
   const credit=Math.min(requirements.backbone,Math.max(0,resident));
-  return Number.isFinite(freeRam)&&freeRam>=requirements.ram-(backend==='cuda'?0:credit)&&
-    (!requirements.vram||(Number.isFinite(freeVram)&&freeVram>=requirements.vram-credit));
+  return {ram_bytes:requirements.ram-(backend==='cuda'?0:credit),vram_bytes:Math.max(0,requirements.vram-credit)};
+}
+
+export function availableVram({free,used,total}){
+  if(Number.isFinite(free)&&free>=0&&(!Number.isFinite(total)||free<=total))return {bytes:free,source:'nvidia-smi:memory.free'};
+  if(Number.isFinite(used)&&used>0&&Number.isFinite(total)&&used<=total)return {bytes:total-used,source:'total-minus-used'};
+  return {bytes:null,source:null};
 }

@@ -131,9 +131,17 @@ export function createTensorFile(output,rawSchema,fill){
   }finally{if(fd!==undefined)fs.closeSync(fd);fs.rmSync(temp,{force:true});}
 }
 
-export function checkUpdateFile(base,file,rawSchema,maxNorm=1024){
+function activeSchema(schema,mask){
+  const active=new Map([...schema].filter(([,t])=>t.trainable!==false));
+  if(mask==null)return active;
+  if(!Array.isArray(mask)||!mask.length||new Set(mask).size!==mask.length||mask.some(key=>!active.has(key)))
+    fail('INVALID_SCHEMA','invalid trainable tensor mask');
+  return new Map(mask.map(key=>[key,active.get(key)]));
+}
+
+export function checkUpdateFile(base,file,rawSchema,maxNorm=1024,mask=null){
   if(!Number.isFinite(maxNorm)||maxNorm<=0)fail('INVALID_SCHEMA','invalid update norm');
-  const schema=normal(rawSchema),active=new Map([...schema].filter(([,t])=>t.trainable!==false));
+  const schema=normal(rawSchema),active=activeSchema(schema,mask);
   const prior=openTensor(base,schema);
   let next,norm=0;
   try{
@@ -161,24 +169,26 @@ export function aggregateTensorFiles({base,updates,output,schema:rawSchema,maxNo
     fail('CONFLICT','duplicate or invalid streamed update');
   const total=updates.reduce((a,u)=>a+u.tokens,0);
   if(!Number.isSafeInteger(total))fail('INVALID_SCHEMA','token weight overflow');
-  const schema=normal(rawSchema),active=new Map([...schema].filter(([,t])=>t.trainable!==false));
+  const schema=normal(rawSchema),active=activeSchema(schema);
   if(!active.size)fail('INVALID_SCHEMA','missing trainable tensor');
   const reference=openTensor(base,schema),sources=[];
   let fd;
   const temp=path.join(path.dirname(output),'.'+randomUUID()+'.partial');
   try{
-    for(const u of [...updates].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0))sources.push({...u,...openTensor(u.file,active),normSquared:0});
+    for(const u of [...updates].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0))sources.push({...u,...openTensor(u.file,activeSchema(schema,u.mask)),normSquared:0});
     fd=fs.openSync(temp,'wx',0o600);
     write(fd,header(schema));
     for(const [name] of schema){
       const orig=reference.ranges.get(name);
+      const contributors=sources.filter(update=>update.ranges.has(name));
+      const tensorTokens=contributors.reduce((sum,update)=>sum+update.tokens,0);
       eachBlock(orig,(offset,bytes)=>{
         const source=read(reference.fd,{start:orig.start+offset,bytes});
         const prior=values(source);
         checkFinite(prior);
-        if(!active.has(name)){write(fd,source);return;}
+        if(!tensorTokens){write(fd,source);return;}
         const sum=new Float64Array(prior.length);
-        for(const update of sources){
+        for(const update of contributors){
           const loc=update.ranges.get(name);
           const incoming=values(read(update.fd,{start:loc.start+offset,bytes}));
           checkFinite(incoming);
@@ -188,7 +198,7 @@ export function aggregateTensorFiles({base,updates,output,schema:rawSchema,maxNo
           }
           if(update.normSquared>maxNorm**2)fail('UPDATE_NORM_LIMIT','streamed update exceeds norm limit');
         }
-        for(let i=0;i<prior.length;i++)prior[i]=sum[i]/total;
+        for(let i=0;i<prior.length;i++)prior[i]=sum[i]/tensorTokens;
         write(fd,source);
       });
     }

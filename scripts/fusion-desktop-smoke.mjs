@@ -74,6 +74,7 @@ try{
   await set('fxRounds','2');
   await app.shot(path.join(output,'fusion-training-plan.png'));
   await app.click('#fxShareTrain');
+  await app.click('#fxAllowWaiting');
   await app.click('[data-act=fusion-start]');
   await until(async()=>(await state()).builder.runs[0]?.status==='RUNNING','real Fusion training scheduled');
   await app.shot(path.join(output,'fusion-queued.png'));

@@ -135,6 +135,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const fusionWork=isPrivateV4(bindIp)?{
       claim:(dev,b)=>fs.existsSync(path.join(fusionDir,'production-work'))?managed().claim(dev,b):{task:null},
       renew:(...args)=>managed().renew(...args),chunk:(...args)=>managed().chunk(...args),
+      release:(...args)=>managed().release(...args),
       status:(...args)=>managed().resultStatus(...args),
       begin:(...args)=>workUploads().begin(...args),put:(...args)=>workUploads().put(...args),complete:(...args)=>workUploads().complete(...args)
     }:null;
@@ -236,9 +237,8 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }
     return rows;
   }
-  function startFusion(input){
+  function fusionOptions(input){
     if(!info().running||!isPrivateV4(bind.ip))fail('UNAVAILABLE','start a private Compute coordinator first');
-    if(input.share_train!==true)fail('CONSENT_REQUIRED','confirm that Train rows may be sent to registered devices');
     const rt=evaluator();
     if(!rt?.files_digest||rt.files_digest!==input.model_sha256)fail('MODEL_UNVERIFIED','trusted evaluator model differs from Fusion assignment');
     const datasets=coord.listDatasets(),dataset=datasets.find(d=>d.id===input.dataset_id);
@@ -252,9 +252,22 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const modelLayout={parameters:model.parameters,textParameters:model.text_parameters??model.parameters,vocab:model.vocab,intermediate:model.intermediate};
     const variants=coord.variants().filter(v=>v.variant_id==='mlx-4bit'&&researchProvenance(v)&&v.manifest.local_conversion.source.revision===expert.base.revision)
       .map(v=>({backend:'mlx',digest:v.files_digest}));
-    const result=queue.start({expertId:expert.id,dataset:dataset.id,trainCount:m.split_counts.train,
-      validation:readDatasetSplit(m,'validation',0,4096),devices:input.devices,quorum:input.quorum,modelDigest:rt.files_digest,backend:rt.backend,modelVariants:variants,
-      maxLength:m.max_length,modelLayout,schedule:{rounds:input.rounds,epochs:input.epochs,tokenBudget:input.supervised_token_budget,sampling:input.sampling}});
+    return {queue,manifest:m,expert,options:{expertId:expert.id,dataset:dataset.id,trainCount:m.split_counts.train,
+      devices:input.devices,quorum:input.quorum,modelDigest:rt.files_digest,backend:rt.backend,modelVariants:variants,
+      maxLength:m.max_length,modelLayout,schedule:{rounds:input.rounds,epochs:input.epochs,tokenBudget:input.supervised_token_budget,sampling:input.sampling,
+        adaptive:input.adaptive_steps,partition:input.partition}}};
+  }
+  function previewFusion(input){
+    const {queue,manifest,expert,options}=fusionOptions(input);
+    const per=expert.training.local_steps*expert.training.grad_accum;
+    const rows=readDatasetSplit(manifest,'train',0,Math.min(per,Math.max(1,Math.floor(1024**2/(options.maxLength*8)))));
+    const estimatedTrainBytes=Buffer.byteLength(JSON.stringify({split:'train',rows:rows.map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}))}));
+    return queue.preview({...options,estimatedTrainBytes});
+  }
+  function startFusion(input){
+    if(input.share_train!==true)fail('CONSENT_REQUIRED','confirm that Train rows may be sent to registered devices');
+    const {queue,manifest,options}=fusionOptions(input);
+    const result=queue.start({...options,validation:readDatasetSplit(manifest,'validation',0,4096)});
     fs.writeFileSync(path.join(fusionDir,'production-work'),'1\n',{mode:0o600});
     return result;
   }
@@ -400,7 +413,8 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }finally{fs.rmSync(d,{recursive:true,force:true});fusionEvalBusy=false;}
   }
   return {coord,start,stop,info,createPairing,verifyModel,registerModel,checkProvenance,importMlxConversion,importDataset,evaluate,
-    startFusion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
+    startFusion,previewFusion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
+    fusionMemoryProfiles:()=>fusionQueue?.memoryProfiles()??[],
     evaluateComposition:input=>input.router_mode==='token'||input.fit_loop===true?queueComposition(input):composedWork(input),generateFusion:input=>composedWork(input,{infer:true}),
     compositionRuns:()=>fusionJobs?.list()??[],controlComposition:(id,action)=>{managed();return fusionJobs.control(id,action);},
     exportReport:o=>exportReport(coord,o),close:async()=>{closed=true;await stop();await compositionTask;fusionRegistry?.close();coord.close();}};

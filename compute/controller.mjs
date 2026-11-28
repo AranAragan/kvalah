@@ -68,7 +68,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- sensors ----------
   function sensorsOn(){
     if(stopSensors.length||!sensorsEnabled)return;
-    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s})));
+    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null})));
     stopSensors.push(startWindowsGameSensor(s=>gov.setSensors(s)));
     const t=setInterval(()=>gov.setSensors(memorySample()),5000);t.unref?.();gov.setSensors(memorySample());
     stopSensors.push(()=>clearInterval(t));
@@ -394,7 +394,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     }
     const selected=fusionBuilderCache.model;
     const datasets=hasLab()?svc().coord.listDatasets().filter(d=>d.group_audited&&d.tokenizer_hash===selected?.tokenizer_sha256):[];
-    return {model:selected,datasets,runs:service?.fusionRuns()??[],composition_runs:service?.compositionRuns()??[],reason:fusionBuilderCache.reason};
+    return {model:selected,datasets,runs:service?.fusionRuns()??[],memory_profiles:service?.fusionMemoryProfiles()??[],
+      composition_runs:service?.compositionRuns()??[],reason:fusionBuilderCache.reason};
   }
   const smokeRequests=new Map();
   function smokeReadiness(ids){
@@ -596,9 +597,10 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       case 'pause':return setPause(true);
       case 'resume':return setPause(false);
       case 'policy':return setPolicy(b.policy,b.revision);
+      case 'fusion/preview':
       case 'fusion/start':{
         if(!st.model?.architecture_ok||(!testMode()&&st.model.provenance!=='verified'))fail('MODEL_UNVERIFIED','Fusion training requires an officially verified BF16 model');
-        return svc().startFusion(b);
+        return r==='fusion/start'?svc().startFusion(b):svc().previewFusion(b);
       }
       case 'fusion/control':return svc().controlFusion(b.id,b.action);
       case 'fusion/composition-control':return svc().controlComposition(b.id,b.action);

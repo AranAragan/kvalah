@@ -247,9 +247,18 @@ def acquire(msg,permit,emit):
 def run(msg,*,permit,emit,evaluation=False):
     cid=msg["id"]
     paths=msg["paths"]
+    if msg.get("backend")=="cuda":
+        import torch
+        if torch.cuda.is_initialized():torch.cuda.reset_peak_memory_stats()
     backend,warm=acquire(msg,permit,emit)
     spec=msg["expert"]
     schema=schema_for(spec,backend.width,len(backend.layers))
+    mask=msg.get("parameter_mask")
+    if mask is not None:
+        if evaluation or not isinstance(mask,list) or not mask or any(not isinstance(k,str) or not schema.get(k,(None,False))[1] for k in mask) or len(set(mask))!=len(mask):
+            raise SidecarError("INVALID_SCHEMA","invalid Fusion trainable tensor mask")
+        selected=set(mask)
+        schema={k:(shape,k in selected) for k,(shape,_) in schema.items()}
     src=checked_path(paths["checkpoint"])
     inspect_checkpoint(src,msg["checkpoint_sha256"],schema)
     split="validation" if evaluation else "train"

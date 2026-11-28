@@ -5,6 +5,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0-fusion.1.dev.4] - 2026-11-28
+
+- Expose per-device Fusion admission decisions and requested versus available resources. Workers preserve the Fusion reason while ordinary Compute has no work.
+- Prefer sampled NVIDIA free memory and identify stale or missing telemetry. Retain per-assignment timings and measured memory profiles with immutable identity and configuration.
+- Add explicit pre-start admission, adaptive optimizer-step limits on subsequent rounds, safe lease return, and experimental masked layer training with per-tensor aggregation and unchanged parent tensors outside submitted masks.
+- Check the original macOS disk image and bundled signature before the updater smoke test.
+
 ## [0.10.0-fusion.1.dev.3] - 2026-11-27
 
 - Use the central serving-prefix encoder for Expert Fusion inference. MistralCommon now receives the local model identifier required for user-ended generation requests.

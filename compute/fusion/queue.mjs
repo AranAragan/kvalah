@@ -10,8 +10,8 @@ import {putArtifact} from './provision.mjs';
 import {scheduleExperts} from './scheduler.mjs';
 import {aggregateTensorFiles,checkUpdateFile,createTensorFile} from './tensor-file.mjs';
 import {hashFile} from './stream.mjs';
-import {planRound,trainingPlan} from './round-plan.mjs';
-import {fitsFusionMemory,fusionFootprint} from './admission.mjs';
+import {adaptiveStepCap,partitionExpertLayers,planRound,trainingPlan} from './round-plan.mjs';
+import {fusionDecision,fusionEligibility} from './eligibility.mjs';
 
 const ttl=2*60*1000;
 const decode=x=>JSON.parse(x);
@@ -35,13 +35,25 @@ function withTemporaryFile(fn){
 
 export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrain}={}){
   const db=registry.db;
+  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name));
+  if(tables.has('runs')&&!tables.has('fusion_decisions')){
+    const database=db.prepare('PRAGMA database_list').all().find(row=>row.name==='main')?.file;
+    if(database){
+      const backups=path.join(path.dirname(database),'backups');
+      fs.mkdirSync(backups,{recursive:true,mode:0o700});
+      db.prepare('VACUUM INTO ?').run(path.join(backups,`fusion-before-dev4-${randomUUID()}.sqlite`));
+    }
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, expert TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
       checkpoint TEXT, failure TEXT);
     CREATE TABLE IF NOT EXISTS leases (id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), slot INTEGER NOT NULL, device TEXT NOT NULL,
       expiry INTEGER NOT NULL, state TEXT NOT NULL, manifest TEXT NOT NULL, progress TEXT, result TEXT, round INTEGER NOT NULL DEFAULT 1);
     CREATE UNIQUE INDEX IF NOT EXISTS active_lease_by_device ON leases(device) WHERE state='leased';
-    CREATE TABLE IF NOT EXISTS train_positions (expert TEXT PRIMARY KEY REFERENCES experts(id), epoch INTEGER NOT NULL, cursor INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS train_positions (expert TEXT PRIMARY KEY REFERENCES experts(id), epoch INTEGER NOT NULL, cursor INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS fusion_decisions (run TEXT NOT NULL, round INTEGER NOT NULL, device TEXT NOT NULL,
+      code TEXT NOT NULL, at INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(run,round,device));
+    CREATE TABLE IF NOT EXISTS fusion_memory_profiles (key TEXT PRIMARY KEY, device TEXT NOT NULL, at INTEGER NOT NULL, peak INTEGER NOT NULL, profile TEXT NOT NULL);`);
   const tx=registry.transaction;
   tx(()=>{
     if(!db.prepare('PRAGMA table_info(leases)').all().some(c=>c.name==='round'))db.exec('ALTER TABLE leases ADD COLUMN round INTEGER NOT NULL DEFAULT 1');
@@ -72,11 +84,55 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   }
   const mark=(id,status,error=null)=>db.prepare('UPDATE runs SET status=?,failure=? WHERE id=?').run(status,error,id);
   const roundOf=cfg=>cfg.round??1;
+  function compatibleVariant(cfg,backend,digest){
+    const base=(cfg.backend??'cuda')===backend&&(digest===undefined||cfg.modelDigest===digest);
+    return base||(cfg.modelVariants??[]).some(v=>v.backend===backend&&(digest===undefined||v.digest===digest));
+  }
+
+  function memoryProfile(expert,cfg,task,device,digest){
+    const c=device.capabilities??{};
+    if(!device.runtime_version||!c.precision||!digest)return null;
+    return {device:device.id,backend:c.backend,digest,precision:c.precision,runtime:device.runtime_version,revision:expert.base.revision,
+      model_variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id??null,expert_quantization:expert.quantization,
+      expert_schema:expert.schema_sha256,context:cfg.maxLength,
+      training:{...expert.training,local_steps:task.steps??expert.training.local_steps},parameter_mask:task.parameter_mask??null};
+  }
+  function observedMemory(profile){
+    if(!profile)return null;
+    const row=db.prepare('SELECT at,peak FROM fusion_memory_profiles WHERE key=?').get(hashJSON(profile));
+    return row?{peak_bytes:row.peak,observed_at:row.at,source:'worker_job',safety_factor:1.10}:null;
+  }
+
+  function saveDecision(decision){
+    if(!decision.run_id)return;
+    const result=db.prepare(`INSERT INTO fusion_decisions VALUES (?,?,?,?,?,?)
+      ON CONFLICT(run,round,device) DO UPDATE SET code=excluded.code,at=excluded.at,detail=excluded.detail
+      WHERE fusion_decisions.code<>excluded.code OR fusion_decisions.at<=excluded.at-30000`)
+      .run(decision.run_id,decision.round,decision.device_id,decision.code,decision.at,canonicalJSON(decision));
+    if(result.changes)db.prepare('DELETE FROM fusion_decisions WHERE rowid IN (SELECT rowid FROM fusion_decisions ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 512)').run();
+  }
+  function decisions(id,round){
+    return db.prepare("SELECT detail FROM fusion_decisions WHERE run=? AND round=? AND code<>'ASSIGNED' ORDER BY at DESC LIMIT 12")
+      .all(id,round).map(r=>decode(r.detail));
+  }
 
   function assignRound(expert,cfg,position){
+    const stepCaps=cfg.plan.adaptive?Array.from({length:cfg.quorum},(_,slot)=>{
+      const assigned=cfg.devices[slot]??null;
+      const previous=db.prepare(`SELECT l.manifest,l.result FROM leases l JOIN runs r ON r.id=l.run
+        WHERE r.expert=? AND (l.device=? OR (? IS NULL AND l.slot=?)) AND l.state='committed' ORDER BY l.rowid DESC LIMIT 1`)
+        .get(expert.id,assigned,assigned,slot);
+      if(!previous)return expert.training.local_steps;
+      return adaptiveStepCap(expert.training.local_steps,{wallMs:decode(previous.result).telemetry?.wall_ms,
+        steps:decode(previous.manifest).manifest.training.local_steps,leaseMs:ttl});
+    }):null;
     const round=planRound({plan:cfg.plan,position,trainCount:cfg.trainCount,quorum:cfg.quorum,maxLength:cfg.maxLength,expert,
-      read:(offset,count)=>readTrain(cfg.dataset,expert.dataset_sha256,offset,count),cas:registry.cas});
+      read:(offset,count)=>readTrain(cfg.dataset,expert.dataset_sha256,offset,count),cas:registry.cas,stepCaps});
     if(!round)return null;
+    if(cfg.plan.partition==='layers'){
+      const partitions=partitionExpertLayers(expert,cfg.quorum);
+      round.tasks=round.tasks.map((task,i)=>({...task,...partitions[i]}));
+    }
     const parent=expert.checkpoint.hash,layout=registry.weightLayout(parent);
     const weight=layout?{...layout,stream:true,kind:'expert',source:parent}:putArtifact(registry.cas,'expert',registry.cas.get(parent),parent);
     return {...cfg,...round,weight,parent};
@@ -99,13 +155,40 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   }
 
   return {
+    preview({expertId,devices:assigned=[],quorum=1,schedule,estimatedTrainBytes,...cfg}){
+      const expert=registry.get(expertId),plan=trainingPlan(schedule),at=now();
+      if(![1,2,3].includes(quorum)||!Number.isSafeInteger(estimatedTrainBytes)||estimatedTrainBytes<1)fail('INVALID_SCHEMA','invalid estimate');
+      const partitions=plan.partition==='layers'?partitionExpertLayers(expert,quorum):null;
+      const weightBytes=expert.checkpoint?fs.statSync(registry.weightFile(expert.checkpoint.hash)).size:expert.bytes+64*1024;
+      cfg.weight={bytes:weightBytes};
+      const inUse=new Set(db.prepare("SELECT device FROM leases WHERE state='leased' AND expiry>?").all(at).map(r=>r.device));
+      const slots=Array.from({length:quorum},(_,slot)=>devices().filter(d=>!assigned.length||assigned[slot]===d.id).map(d=>{
+        const task={train:{bytes:estimatedTrainBytes},...partitions?.[slot]};
+        const assessment=fusionEligibility(d,{expert,cfg,task,compatible:(b,h)=>compatibleVariant(cfg,b,h),busy:inUse.has(d.id),at});
+        const {code,required,available}=assessment;
+        return {...fusionDecision(code??'ELIGIBLE',{device:d.id,required,available,at}),expert_id:expert.id,slot,alias:d.alias??null};
+      }));
+      // Distinct devices must be able to cover all slots. At most three slots are supported.
+      const cover=(i,seen)=>i===quorum||slots[i].some(d=>d.code==='ELIGIBLE'&&!seen.has(d.device_id)&&cover(i+1,new Set([...seen,d.device_id])));
+      return {ready:cover(0,new Set()),slots:slots.map(list=>list.sort((a,b)=>Number(b.code==='ELIGIBLE')-Number(a.code==='ELIGIBLE')).slice(0,12))};
+    },
+    memoryProfiles:()=>db.prepare('SELECT at,peak,profile FROM fusion_memory_profiles ORDER BY at DESC LIMIT 50').all()
+      .map(r=>({observed_at:r.at,peak_bytes:r.peak,identity:decode(r.profile)})),
     list(){
       return db.prepare('SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 50').all().map(r=>{
         const cfg=decode(r.config);
-        return {id:r.id,expert:r.expert,status:r.status,created:r.created,checkpoint:r.checkpoint,failure:r.failure,devices:cfg.devices,
-          round:roundOf(cfg),plan:cfg.plan??null,position:cfg.position??null,next_position:cfg.next??null,committed_position:cfg.committedPosition??null,
-          leases:db.prepare('SELECT round,slot,device,state,expiry,progress FROM leases WHERE run=? ORDER BY rowid DESC LIMIT 12').all(r.id)
-            .map(l=>({...l,progress:l.progress?decode(l.progress):null}))};
+        const round=roundOf(cfg);
+        const leases=db.prepare('SELECT round,slot,device,state,expiry,progress,result FROM leases WHERE run=? ORDER BY rowid DESC LIMIT 12').all(r.id)
+          .map(({result,progress,...l})=>({...l,progress:progress?decode(progress):null,telemetry:result?decode(result).telemetry??null:null}));
+        const awaiting=decisions(r.id,round);
+        const current=leases.filter(l=>l.round===round&&l.state==='leased'&&l.expiry>now());
+        const phase=r.status!=='RUNNING'?r.status:
+          ['TRAINING','UPLOADING','LOADING_MODEL','DOWNLOADING','PROVISIONING'].find(p=>current.some(l=>l.progress?.phase===p))??
+          (current.length?'PROVISIONING':awaiting.some(d=>['INSUFFICIENT_VRAM','INSUFFICIENT_RAM','INSUFFICIENT_DISK','TRAFFIC_CAP','THERMAL_LIMIT','RESOURCE_POLICY_BLOCKED'].includes(d.code))?'WAITING_FOR_RESOURCES':'WAITING_FOR_DEVICE');
+        const finished=db.prepare("SELECT count(DISTINCT round) n FROM leases WHERE run=? AND state='committed'").get(r.id).n;
+        return {id:r.id,expert:r.expert,status:r.status,phase,created:r.created,checkpoint:r.checkpoint,failure:r.failure,devices:cfg.devices,
+          round,completed_rounds:finished,plan:cfg.plan??null,position:cfg.position??null,next_position:cfg.next??null,
+          committed_position:cfg.committedPosition??null,leases,decisions:awaiting};
       });
     },
     start({expertId,dataset,trainCount,validation,devices=[],quorum=1,modelDigest,backend,modelVariants=[],maxLength,modelLayout=null,group='lan',schedule}){
@@ -123,6 +206,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         let expert=registry.get(expertId);
         if(expert.base.backbone_sha256!==modelDigest)fail('MODEL_UNVERIFIED','invalid Fusion backbone');
         if(!['CREATED','READY','VALIDATED','REJECTED','PUBLISHED'].includes(expert.status))fail('CONFLICT','expert already has an active run or is archived');
+        if(plan.partition==='layers')partitionExpertLayers(expert,quorum);
         if(expert.status==='CREATED'){
           registry.change(expertId,'CREATED','PROVISIONING');
           const fill=initializer(expert);
@@ -153,61 +237,69 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       });
     },
     claim(device,worker){
-      if(worker?.consent!==true||!['cuda','mlx','torch-cpu-test'].includes(worker.backend)||!isHex64(worker.model_sha256)||
-        !Number.isSafeInteger(worker.available_bytes)||worker.available_bytes<0)return {task:null};
+      const at=now();
+      const invalid=worker?.consent!==true?'FUSION_DISABLED':
+        !['cuda','mlx','torch-cpu-test'].includes(worker.backend)?'BACKEND_INCOMPATIBLE':
+        !isHex64(worker.model_sha256)?'MODEL_DIGEST_MISMATCH':
+        !Number.isSafeInteger(worker.available_bytes)||worker.available_bytes<0?'TRAFFIC_CAP':null;
+      if(invalid)return {task:null,decision:fusionDecision(invalid,{device,at})};
       return tx(()=>{
         expire();
         const prior=db.prepare("SELECT id,run,slot,manifest,expiry FROM leases WHERE device=? AND state='leased'").get(device);
-        if(prior&&decode(prior.manifest).manifest.model_sha256!==worker.model_sha256)return {task:null};
-        for(const run of db.prepare("SELECT * FROM runs WHERE status='RUNNING' ORDER BY created LIMIT 128").all()){
+        const registered=devices();
+        const applicant=registered.find(d=>d.id===device);
+        if(!applicant)return {task:null,decision:fusionDecision('DEVICE_NOT_APPROVED',{device,at})};
+        const busy=new Set(db.prepare("SELECT device,id FROM leases WHERE state='leased'").all().filter(row=>row.id!==prior?.id).map(row=>row.device));
+        let waiting;
+        for(const run of db.prepare("SELECT * FROM runs WHERE status IN ('RUNNING','EVALUATING') ORDER BY created LIMIT 128").all()){
           if(prior&&run.id!==prior.run)continue;
-          const cfg=decode(run.config),e=registry.get(run.expert);
-          const compatible=(backend,digest)=>((cfg.backend??'cuda')===backend&&cfg.modelDigest===digest)||(cfg.modelVariants??[]).some(v=>v.backend===backend&&v.digest===digest);
-          if(!compatible(worker.backend,worker.model_sha256)||!e.runtimes.includes(worker.backend==='cuda'?'cuda-nf4':worker.backend==='mlx'?'mlx':'torch-cpu'))continue;
-          const round=roundOf(cfg);
+          const cfg=decode(run.config),round=roundOf(cfg);
+          const deny=(code,info={})=>{
+            const decision=fusionDecision(code,{run,round,device,at,...info});
+            if(!waiting||waiting.code==='ASSIGNMENT_MISMATCH')waiting=decision;
+            if(code!=='ASSIGNMENT_MISMATCH')saveDecision(decision);
+          };
+          if(cfg.devices.length&&!cfg.devices.includes(device)){deny('ASSIGNMENT_MISMATCH');continue;}
+          if(run.status==='EVALUATING'){deny('WAITING_FOR_EVALUATION');continue;}
+          const e=registry.get(run.expert);
+          const compatible=(backend,digest)=>compatibleVariant(cfg,backend,digest);
+          if(!compatible(worker.backend)){deny('BACKEND_INCOMPATIBLE');continue;}
+          if(!compatible(worker.backend,worker.model_sha256)||applicant.capabilities?.backend!==worker.backend||
+            !applicant.capabilities.variants?.some(v=>v.files_digest===worker.model_sha256)||
+            (prior&&decode(prior.manifest).manifest.model_sha256!==worker.model_sha256)){
+            deny('MODEL_DIGEST_MISMATCH');continue;
+          }
           const claimed=db.prepare("SELECT slot,device,id FROM leases WHERE run=? AND round=? AND state IN ('leased','accepted')").all(run.id,round)
             .filter(l=>l.id!==prior?.id);
-          if(claimed.some(x=>x.device===device))continue;
+          const used=new Set(claimed.map(l=>l.device));
           const task=cfg.tasks.find(x=>(!prior||x.slot===prior.slot)&&!claimed.some(l=>l.slot===x.slot)&&(!cfg.devices.length||cfg.devices[x.slot]===device));
-          if(!task||worker.available_bytes<task.train.bytes+cfg.weight.bytes+e.bytes+1024**2)continue;
-          let requirements;
-          {
-            const runtime=worker.backend==='cuda'?'cuda-nf4':worker.backend==='mlx'?'mlx':'torch-cpu';
-            const busy=db.prepare("SELECT device,id FROM leases WHERE state='leased'").all().filter(row=>row.id!==prior?.id).map(row=>row.device);
-            const estimates=new Map();
-            const candidates=devices().filter(d=>!busy.includes(d.id)&&!claimed.some(l=>l.device===d.id)&&
-              d.capabilities?.backend===worker.backend&&d.capabilities.preflight_ok===true&&d.online===true&&
-              (runtime==='torch-cpu'||(d.capabilities.preflight_max_length??0)>=cfg.maxLength)&&
-              d.capabilities.variants?.some(v=>compatible(d.capabilities.backend,v.files_digest)&&(d.id!==device||v.files_digest===worker.model_sha256))).map(d=>{
-              const m=d.metrics??{},caps=d.capabilities;
-              const footprint=fusionFootprint(e,{backend:caps.backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,observedBase:caps.preflight_peak_bytes??0});
-              estimates.set(d.id,footprint);
-              const ram=m.ram_available_bytes??0,vram=Number.isFinite(caps.memory_total_bytes)&&Number.isFinite(m.vram_used_bytes)?
-                caps.memory_total_bytes-m.vram_used_bytes:(caps.memory_free_bytes??0);
-              const memory=fitsFusionMemory(footprint,ram,vram,m.fusion_resident_bytes??0,caps.backend);
-              return {id:d.id,state:d.state,consent:m.fusion_opt_in===1,governor:{allowed:d.status?.eligible===true,target_pct:m.fusion_duty_pct??10},
-                last_seen:now()-(d.heartbeat_age_ms??Infinity),runtime:caps.backend==='cuda'?'cuda-nf4':caps.backend==='mlx'?'mlx':'torch-cpu',group:cfg.group,
-                free_ram:memory?ram:0,free_vram:vram,temp_c:m.temperature_c??(runtime==='cuda-nf4'?Infinity:0),max_temp_c:m.fusion_temp_limit??80,
-                remaining_traffic:m.traffic_remaining??0,free_disk:m.fusion_cache_bytes??0,
-                resident:m.resident_model===1?cfg.modelDigest:null,tokens_per_s:m.tokens_per_s??1,bytes_per_s:Math.max(1,m.fusion_link_bytes_s??10**6),cold_start_s:m.model_load_s??0};
-            });
-            const planned=scheduleExperts([{id:run.id,expert:e.id,priority:0,device:prior||cfg.devices.length?device:null,runtimes:[runtime],ram:1,vram:0,
-              backbone:cfg.modelDigest,artifacts:[task.train,cfg.weight,{sha256:'result',bytes:e.bytes}],tokens:task.tokens}],candidates,{now:now()}).assigned[0];
-            if(planned?.device!==device)continue;
-            requirements=estimates.get(device);
-          }
+          if(!task||used.has(device)){deny('WAITING_FOR_AGGREGATION');continue;}
+          const profileFor=d=>memoryProfile(e,cfg,task,d,d.id===device?worker.model_sha256:
+            d.capabilities?.variants?.find(v=>compatible(d.capabilities.backend,v.files_digest))?.files_digest);
+          const evaluate=d=>fusionEligibility(d,{expert:e,cfg,task,compatible,busy:busy.has(d.id)||used.has(d.id),
+            payloadBudget:d.id===device?worker.available_bytes:undefined,at,calibration:observedMemory(profileFor(d))});
+          const assessment=evaluate(applicant);
+          if(assessment.code){deny(assessment.code,assessment);continue;}
+          const candidates=prior||cfg.devices.length?[assessment.candidate]:
+            registered.map(d=>d.id===device?assessment.candidate:evaluate(d).candidate).filter(Boolean);
+          const planned=scheduleExperts([{id:run.id,expert:e.id,priority:0,device:prior||cfg.devices.length?device:null,runtimes:e.runtimes,
+            ram:0,vram:0,backbone:cfg.modelDigest,artifacts:[task.train,cfg.weight,{sha256:'result',bytes:(task.result_bytes??e.bytes)+1024**2}],tokens:task.tokens}],candidates,{now:at}).assigned[0];
+          if(planned?.device!==device){deny('ASSIGNMENT_MISMATCH',assessment);continue;}
+          const requirements=assessment.footprint;
           const id=prior?.id??randomUUID(),expires=prior?.expiry??now()+ttl;
           const inner=e.tensors.find(t=>t.name.endsWith('.gate.weight'))?.shape[0]??null;
           const spec={key:e.key,kind:e.kind,layers:e.layers,rank:e.rank,alpha:e.alpha,intermediate:inner,
             training_mode:e.tensors.find(t=>t.name.endsWith('.gate.weight'))?.trainable===false?'down':'full'};
           const signed=registry.signed({kind:'worker-task',id,run:run.id,round,expert:e.id,device,expires,parent:cfg.parent,schema:e.schema_sha256,
             model_sha256:worker.model_sha256,training:{...e.training,local_steps:task.steps??e.training.local_steps},max_length:cfg.maxLength,expected_tokens:task.tokens,
-            spec,requirements,artifacts:[cfg.weight,task.train]});
+            spec,requirements,parameter_mask:task.parameter_mask,result_bytes:task.result_bytes,backend:worker.backend,
+            memory_profile:profileFor(applicant),artifacts:[cfg.weight,task.train]});
           if(!prior)db.prepare("INSERT INTO leases(id,run,slot,device,expiry,state,manifest,round) VALUES (?,?,?,?,?,'leased',?,?)")
             .run(id,run.id,task.slot,device,expires,canonicalJSON(signed),round);
+          saveDecision(fusionDecision('ASSIGNED',{run,round,device,at,required:assessment.required,available:assessment.available}));
           return {task:signed,public_key:registry.publicKey};
         }
-        return {task:null};
+        return {task:null,decision:waiting??fusionDecision('NO_COMPATIBLE_TASK',{device,at})};
       });
     },
     renew(device,id,progress={}){
@@ -215,10 +307,27 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       if(l.state!=='leased')return {expires:l.expiry};
       const expires=now()+ttl;
       const step=Number(progress.step??0),loss=Number(progress.loss??0),bytes=Number(progress.bytes??0);
+      const old=l.progress?decode(l.progress):{};
+      const phases=['PROVISIONING','DOWNLOADING','LOADING_MODEL','TRAINING','UPLOADING'];
+      const phase=phases.indexOf(progress.phase)>phases.indexOf(old.phase)?progress.phase:old.phase??null;
       if(!Number.isInteger(step)||step<0||step>m.manifest.training.local_steps||!Number.isFinite(loss)||!Number.isSafeInteger(bytes)||bytes<0)
         fail('INVALID_SCHEMA','invalid Fusion progress');
-      db.prepare("UPDATE leases SET expiry=?,progress=? WHERE id=? AND state='leased'").run(expires,canonicalJSON({step,loss,bytes}),id);
+      db.prepare("UPDATE leases SET expiry=?,progress=? WHERE id=? AND state='leased'")
+        .run(expires,canonicalJSON({step:Math.max(step,old.step??0),steps:m.manifest.training.local_steps,loss,bytes,phase}),id);
       return {expires};
+    },
+    release(device,id,{reason}={}){
+      if(!['TELEMETRY_STALE','INSUFFICIENT_VRAM','INSUFFICIENT_RAM','RESOURCE_POLICY_BLOCKED'].includes(reason))
+        fail('INVALID_SCHEMA','invalid Fusion release reason');
+      return tx(()=>{
+        const l=pick(id);
+        if(!l||l.device!==device)fail('NOT_OWNER','Fusion lease is unavailable for this device');
+        if(l.state!=='leased'||l.result)return {released:false};
+        const run=get(l.run),at=now();
+        db.prepare("UPDATE leases SET state='expired',expiry=min(expiry,?) WHERE id=? AND state='leased'").run(at,id);
+        saveDecision(fusionDecision(reason,{run,round:l.round,device,at}));
+        return {released:true};
+      });
     },
     chunk(device,id,hash){
       const {m}=authorize(device,id);
@@ -230,7 +339,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     },
     limits(device,id){
       const {l,m,r}=authorize(device,id,{upload:true}),expert=registry.get(r.expert);
-      return {tokens:m.manifest.expected_tokens,maxBytes:expert.bytes+1024**2,expires:Math.max(l.expiry+24*3600*1000,now()+ttl)};
+      return {tokens:m.manifest.expected_tokens,maxBytes:(m.manifest.result_bytes??expert.bytes)+1024**2,expires:Math.max(l.expiry+24*3600*1000,now()+ttl)};
     },
     resultStatus(device,id){
       const l=pick(id);
@@ -238,7 +347,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       if(l.result)return decode(l.result);
       return {id,status:l.state==='cancelled'?'cancelled':'pending'};
     },
-    result(device,id,{artifact,tokens},file){
+    result(device,id,{artifact,tokens,telemetry},file){
       return tx(()=>{
         const {l,r,m}=authorize(device,id,{upload:true}),manifest=m.manifest,e=registry.get(r.expert);
         if(l.result){
@@ -246,28 +355,46 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           if(prior.sha256!==artifact.sha256||prior.tokens!==tokens)fail('DUPLICATE_DIFFERENT','Fusion result has changed');
           return prior;
         }
-        if(tokens!==manifest.expected_tokens||artifact.bytes>e.bytes+1024**2||e.checkpoint?.hash!==manifest.parent)fail('STALE','Fusion result no longer matches its assignment');
+        if(tokens!==manifest.expected_tokens||artifact.bytes>(manifest.result_bytes??e.bytes)+1024**2||e.checkpoint?.hash!==manifest.parent||manifest.schema!==e.schema_sha256)
+          fail('STALE','Fusion result no longer matches its assignment');
         const cfg=decode(r.config),round={id:`${r.id}:${l.round}`,algorithm:'fedavg',expert:e.id,parent:cfg.parent,schema:e.schema_sha256,frozen:e.checkpoint.frozen};
-        const result={status:'accepted',id,device,sha256:artifact.sha256,tokens,expert:e.id,round:l.round};
+        const fields=['compute_ms','download_ms','upload_ms','wall_ms','model_load_ms','peak_allocated_bytes','peak_reserved_bytes','mlx_peak_bytes'];
+        const snapshot=Object.fromEntries(fields.filter(k=>Number.isFinite(telemetry?.[k])&&telemetry[k]>=0&&telemetry[k]<=Number.MAX_SAFE_INTEGER).map(k=>[k,telemetry[k]]));
+        if(snapshot.compute_ms>0)snapshot.compute_tokens_per_s=tokens*1000/snapshot.compute_ms;
+        if(snapshot.wall_ms>0)snapshot.end_to_end_tokens_per_s=tokens*1000/snapshot.wall_ms;
+        const result={status:'accepted',id,device,sha256:artifact.sha256,tokens,expert:e.id,round:l.round,
+          parent:manifest.parent,schema:manifest.schema,parameter_mask:manifest.parameter_mask??null,train_sha256:manifest.artifacts.find(a=>a.kind==='train').sha256,
+          training:manifest.training,backend:manifest.backend??null,model_sha256:manifest.model_sha256,
+          telemetry:Object.keys(snapshot).length?{...snapshot,supervised_tokens:tokens,source:'worker'}:null};
         const previous=db.prepare("SELECT result FROM leases WHERE run=? AND round=? AND state='accepted'").all(r.id,l.round).map(row=>decode(row.result));
-        const accept=()=>db.prepare("UPDATE leases SET state='accepted',result=? WHERE id=? AND state IN ('leased','expired')").run(canonicalJSON(result),id);
-        if(e.storage==='file'){
+        const accept=()=>{
+          db.prepare("UPDATE leases SET state='accepted',result=? WHERE id=? AND state IN ('leased','expired')").run(canonicalJSON(result),id);
+          const profile=manifest.memory_profile,peak=profile?.backend==='cuda'?snapshot.peak_reserved_bytes:snapshot.mlx_peak_bytes;
+          if(profile&&Number.isSafeInteger(peak)&&peak>0){
+            db.prepare(`INSERT INTO fusion_memory_profiles VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE
+              SET at=excluded.at,peak=max(peak,excluded.peak)`).run(hashJSON(profile),device,now(),peak,canonicalJSON(profile));
+            db.prepare('DELETE FROM fusion_memory_profiles WHERE rowid IN (SELECT rowid FROM fusion_memory_profiles ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 1024)').run();
+          }
+        };
+        if(e.storage==='file'||manifest.parameter_mask){
           const base=registry.weightFile(round.parent);
           if(hashFile(file,{expectedBytes:artifact.bytes})!==artifact.sha256||hashFile(base)!==round.parent)fail('HASH_MISMATCH','file-backed result or parent digest mismatch');
-          checkUpdateFile(base,file,e.tensors);
-          registry.stageWeight(file,artifact);
+          checkUpdateFile(base,file,e.tensors,1024,manifest.parameter_mask);
+          if(e.storage==='file')registry.stageWeight(file,artifact);
+          else if(registry.cas.put(fs.readFileSync(file))!==artifact.sha256)fail('HASH_MISMATCH','staged expert update changed');
           accept();
           if(previous.length+1===cfg.tasks.length){
             withTemporaryFile(output=>{
               const updates=[...previous,result].map(x=>{
                 const file=registry.weightFile(x.sha256);
                 if(hashFile(file)!==x.sha256)fail('HASH_MISMATCH','accepted Fusion result is corrupt');
-                return {id:x.id,device:x.device,tokens:x.tokens,file};
+                return {id:x.id,device:x.device,tokens:x.tokens,file,mask:x.parameter_mask};
               });
               const reduced=aggregateTensorFiles({base,updates,output,schema:e.tensors,minDevices:cfg.tasks.length});
               if(reduced.frozen!==round.frozen)fail('FROZEN_A_CHANGED','streamed reducer changed frozen weights');
               registry.change(e.id,'TRAINING','AGGREGATING');
-              const final=registry.checkpointFile(e.id,output,{parent:round.parent,metrics:{total_tokens:reduced.tokens,updates:reduced.updates}});
+              const metadata={parent:round.parent,metrics:{total_tokens:reduced.tokens,updates:reduced.updates,algorithm:manifest.parameter_mask?'masked-fedavg':'fedavg'}};
+              const final=e.storage==='file'?registry.checkpointFile(e.id,output,metadata):registry.checkpoint(e.id,fs.readFileSync(output),metadata);
               advanced(r,cfg,final);
             });
           }

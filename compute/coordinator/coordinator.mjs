@@ -144,7 +144,18 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
       .run(now(),J(s),J(sanitizeMetrics(metrics)),capabilities?J(sanitizeCaps(capabilities)):null,runtime_version?String(runtime_version).slice(0,40):null,id);
     return {ok:true,state:d.state,server_time:now()};
   }
-  function sanitizeMetrics(m){if(!m||typeof m!=='object')return null;const o={};for(const [k,v] of Object.entries(m).slice(0,40))if(/^[a-z_0-9]{1,40}$/.test(k)&&(v===null||typeof v==='number'&&Number.isFinite(v)))o[k]=v;return o;}
+  function sanitizeMetrics(m){
+    if(!m||typeof m!=='object')return null;
+    const fusion=['fusion_opt_in','fusion_duty_pct','fusion_temp_limit','fusion_cache_bytes','fusion_resident_bytes','fusion_worker_limit_bytes','fusion_masked_training',
+      'traffic_remaining','ram_available_bytes','ram_sample_age_ms','gpu_sample_age_ms','temperature_c','vram_free_bytes','vram_used_bytes',
+      'vram_total_bytes','gpu_utilization_pct','power_w','disk_free_bytes','resident_model'];
+    const o={};
+    for(const k of new Set([...fusion,...Object.keys(m).slice(0,40)])){
+      const v=m[k];
+      if(/^[a-z_0-9]{1,40}$/.test(k)&&(v===null||typeof v==='number'&&Number.isFinite(v)))o[k]=v;
+    }
+    return o;
+  }
   function sanitizeCaps(c){
     if(!c||typeof c!=='object')return null;
     const variants=(Array.isArray(c.variants)?c.variants:[]).slice(0,8).map(v=>({profile_id:String(v.profile_id||'').slice(0,60),variant_id:String(v.variant_id||'').slice(0,40),files_digest:isHex64(v.files_digest)?v.files_digest:null}));

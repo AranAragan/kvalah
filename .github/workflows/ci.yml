@@ -69,6 +69,15 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --mac dmg zip --arm64 --publish never
+      - name: Verify the original ARM64 disk image and app signature
+        run: |
+          set -eu
+          app_mount=$(mktemp -d)
+          trap 'hdiutil detach "$app_mount" || true' EXIT
+          dmg="release/kvalah-$(node -p 'require("./package.json").version')-mac-arm64.dmg"
+          hdiutil verify "$dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$app_mount" "$dmg"
+          codesign --verify --deep --strict --verbose=2 "$app_mount/kvalah.app"
       - name: Update an installed copy with the real helper, open and codesign
         run: node scripts/mac-update-smoke.mjs release
       - name: Upload ARM64 test packages

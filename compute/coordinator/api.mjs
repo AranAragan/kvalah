@@ -69,6 +69,7 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
         if(req.method==='POST'&&p==='/v2/fusion/work/claim')return json(res,200,fusionWork.claim(dev,parse()));
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/status$/)))return json(res,200,fusionWork.status(dev,m[1]));
         if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/renew$/)))return json(res,200,fusionWork.renew(dev,m[1],parse()));
+        if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/release$/)))return json(res,200,fusionWork.release(dev,m[1],parse()));
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/parts\/([0-9a-f]{64})$/))){
           const bytes=fusionWork.chunk(dev,m[1],m[2]);
           res.writeHead(200,{'content-type':'application/octet-stream','content-length':bytes.length,'cache-control':'no-store'});
