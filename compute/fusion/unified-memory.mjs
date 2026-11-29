@@ -40,7 +40,8 @@ export function mlxMemoryProfile({device,digest,precision,runtime,variant,revisi
     training.grad_accum<1||training.grad_accum>128||!(mask==null||Array.isArray(mask)&&mask.length>0&&mask.length<=4096&&
       mask.every(v=>shortText(v))&&new Set(mask).size===mask.length))return null;
   return {device,backend:'mlx',digest,precision,runtime:rt,variant,revision,schema,quantization,context,
-    training:{optimizer:training.optimizer,lr:training.lr,clip:training.clip,local_steps:training.local_steps,grad_accum:training.grad_accum},
+    training:{optimizer:training.optimizer,lr:training.lr,clip:training.clip,local_steps:training.local_steps,grad_accum:training.grad_accum,
+      ...(training.optimizer==='adamw'?{betas:[0.9,0.999],eps:1e-8,weight_decay:0.01,bias_correction:true}:null)},
     mask:mask==null?null:[...mask].sort()};
 }
 
@@ -89,6 +90,7 @@ export function assessUnifiedMemory(requirements,budget,{warm=false,workerLimit=
   if(!budget)return {code:'TELEMETRY_STALE',...details};
   if(budget.pressure!=='normal')return {code:'RESOURCE_POLICY_BLOCKED',...details};
   if(required>budget.budget_bytes)return {code:'INSUFFICIENT_RAM',...details};
-  if(workerLimit!==null&&plan.working_set_bytes>workerLimit)return {code:'RESOURCE_POLICY_BLOCKED',...details};
+  const workingSetLimit=Math.min(workerLimit??Infinity,budget.total_bytes-budget.reserve_bytes);
+  if(plan.working_set_bytes>workingSetLimit)return {code:'RESOURCE_POLICY_BLOCKED',...details};
   return {code:null,...details};
 }

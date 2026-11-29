@@ -185,6 +185,11 @@ class TorchFusion:
             for row in rows:
                 loss,pred,target=self.objective(row)
                 nll+=float(loss);count+=target.numel();correct+=int((pred.argmax(-1)==target).sum())
+                del loss,pred,target
+        if self.device=="cuda" and torch.cuda.memory_reserved()-torch.cuda.memory_allocated()>128*1024**2:
+            # Variable row lengths leave differently sized logit buffers in the allocator.
+            # Return unused buffers before the next resource-policy check.
+            torch.cuda.empty_cache()
         return {"nll_sum":nll,"tokens":count,"correct":correct}
 
     def arrays(self):

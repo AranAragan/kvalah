@@ -38,6 +38,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     onRequest:info=>{metrics.transfer_ms=(metrics.transfer_ms||0)+info.duration_ms;ev('rpc.transfer',info);}});
   const cache=createArtifactCache(path.join(stateDir,'cache-v1',scope),{limitBytes:()=>governor.policy.cache_limit_gib*2**30,onEvent:(code,details)=>ev(code,details)});
   const serverNow=()=>now()+(client.offset||0);
+  const nativeMlx=runtime?.backend==='mlx';
   const entries=()=>outbox.pending().filter(e=>e.scope===scope);
   const fusionScope='fusion:'+scope;
   const fusionEntries=()=>outbox.pending().filter(e=>e.scope===fusionScope);
@@ -98,19 +99,19 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       const disk=fs.statfsSync(stateDir);
       const sensors=governor.sensors,gpu=sensors?.gpu;
       const age=at=>Number.isFinite(at)?now()-at:null;
-      const unified=runtime.backend==='mlx'?unifiedBudgetFromSensors(sensors,governor.policy):null;
+      const unified=nativeMlx?unifiedBudgetFromSensors(sensors,governor.policy):null;
       const r=await client.post('/v2/devices/heartbeat',{session_id:session.session_id,status:{state,pause_reason:reason,
         eligible:admission.run&&network.run&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
           (state==='BLOCKED_BY_TRAFFIC_POLICY'?'traffic_cap':null)},
         metrics:{...metrics,traffic_remaining:trafficRemaining(),temperature_c:governor.sensors?.gpu?.temperature_c??null,
           ram_available_bytes:sensors?.ram_available_bytes??sensors?.ram_free_bytes??null,
           ...(sensors?.ram_source?{ram_free_bytes:sensors.ram_free_bytes??null}:{}),
-          ...(runtime.backend==='mlx'?{unified_memory:unified,resident_model_digest:residentDigest(),
+          ...(nativeMlx?{unified_memory:unified,resident_model_digest:residentDigest(),
             swap_in_bytes_per_sec:sensors.swap_in_bytes_per_sec??null,swap_out_bytes_per_sec:sensors.swap_out_bytes_per_sec??null}:{}),
           vram_used_bytes:gpu?.memory_used_bytes??null,vram_free_bytes:gpu?.memory_free_bytes??null,vram_total_bytes:gpu?.memory_total_bytes??null,
           ...(runtime?.backend==='cuda'?{gpu_sample_age_ms:age(gpu?.observed_at)}:{}),ram_sample_age_ms:age(sensors?.ram_observed_at),
           gpu_utilization_pct:gpu?.utilization_pct??null,power_w:gpu?.power_w??null,disk_free_bytes:disk.bavail*disk.bsize,
-          fusion_worker_limit_bytes:governor.policy.max_worker_mem_gib==null?null:governor.policy.max_worker_mem_gib*2**30,
+          fusion_worker_limit_bytes:governor.policy.max_worker_mem_gib==null?null:Math.floor(governor.policy.max_worker_mem_gib*2**30),
           fusion_opt_in:Number(governor.policy.fusion_training===true),fusion_duty_pct:governor.policy.gpu_target_pct,
           fusion_masked_training:1,fusion_telemetry_version:1,
           fusion_temp_limit:governor.policy.temp_limit_c,fusion_cache_bytes:Math.min(governor.policy.cache_limit_gib*2**30,disk.bavail*disk.bsize)},
@@ -119,7 +120,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       if(!current&&session.state==='active'){
         await reconcileAccepted();
         if(client.features?.includes('fusion-work-v2'))await reconcileFusion();
-        if(client.features?.includes('fusion-unified-memory-v1')&&governor.policy.fusion_training){
+        if(nativeMlx&&client.features?.includes('fusion-unified-memory-v1')&&governor.policy.fusion_training){
           const record=memoryCalibrations().find(x=>x.id&&!submittedCalibrations.has(x.id)&&x.profile?.digest===runtime.files_digest&&
             hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null));
           if(record)try{
