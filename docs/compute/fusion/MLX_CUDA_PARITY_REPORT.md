@@ -12,7 +12,7 @@ CUDA использовала AdamW с коррекцией смещения, а
 | --- | --- |
 | PyTorch CPU, Windows | `TESTED_CPU` · [FP32 JSON](p0-evidence/parity-torch-cpu-fp32.json) |
 | PyTorch CUDA, физическая RTX 5070 Laptop | `TESTED_CUDA` · [FP32 JSON](p0-evidence/parity-rtx5070-fp32.json) |
-| PyTorch и MLX с CPU-устройством, ARM64 macOS CI | `TESTED_CPU` · [задача CI с полным JSON](https://github.com/AranAragan/kvalah/actions/runs/46307341593/job/141485601853) |
+| PyTorch и MLX с CPU-устройством, ARM64 macOS CI | `TESTED_CPU` · [FP32 JSON](p0-evidence/parity-macos-arm64-cpu-fp32.json) · [задача CI](https://github.com/AranAragan/kvalah/actions/runs/46308532612/job/141489361971) |
 | Native MLX на M1 Pro | `BLOCKED` · физическое устройство без свежего heartbeat |
 
 ## Реальная Ministral

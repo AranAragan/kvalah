@@ -27,7 +27,7 @@ Worker отправляет cold/warm отчёт с существующей п�
 | Проверка | Статус |
 | --- | --- |
 | Контракт, pressure injection, подпись, точное совпадение и срок калибровки | `IMPLEMENTED` · `TESTED_CPU` |
-| Вызов `TASK_VM_INFO` на ARM64 GitHub Actions | `TESTED_CPU` · [задача CI](https://github.com/AranAragan/kvalah/actions/runs/46307341593/job/141485601853) |
+| Вызов `TASK_VM_INFO` на ARM64 GitHub Actions | `TESTED_CPU` · [baseline и пик](p0-evidence/darwin-ci-footprint.txt) · [задача CI](https://github.com/AranAragan/kvalah/actions/runs/46308532612/job/141489361971) |
 | `MEMORY_ACCEPTANCE` на M1 Pro | `BLOCKED` · нет свежего сеанса Mac с исправленной версией |
 | `EXECUTION_ACCEPTANCE` на M1 Pro | `BLOCKED` · требуется обновление и native cold/warm замеры |
 | `QUALITY_ACCEPTANCE` на M1 Pro | `NOT_TESTED` · пять принятых раундов и MLX cross-evaluation ещё не выполнены |

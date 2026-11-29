@@ -105,10 +105,16 @@ try{
   await app.click('[data-act=fusion-history]');
   await until(()=>app.evaluate('Boolean(document.querySelector("#fxCompareLeft"))'),'checkpoint history');
   await app.click('[data-act=fusion-compare]');
-  await until(()=>app.evaluate('document.querySelector("[data-fusion-comparison]").textContent.includes("Identical frozen tensors")'),'frozen comparison');
+  await until(()=>app.evaluate('document.querySelector("[data-fusion-comparison]")?.textContent.includes("Совпадение frozen")'),'frozen comparison');
   await app.shot(path.join(output,'fusion-checkpoint-history.png'));
   await app.click('[data-act=fusion-version-evaluate]');
-  await until(async()=>app.evaluate('document.querySelector("[data-dialog-error]")?.parentElement.textContent.includes("torch-cpu-test")'),'stored Validation measurement');
+  const evaluation=await until(()=>app.evaluate(`(()=>{
+    const el=document.querySelector('#kcDialogTitle')?.closest('dialog');
+    const error=el?.querySelector('[data-dialog-error]')?.textContent;
+    if(error)return {error};
+    return el?.textContent.includes('torch-cpu-test')?{ok:true}:null;
+  })()`),'stored Validation measurement');
+  assert.ok(evaluation.ok,JSON.stringify(evaluation));
   const source=(await state()).experts.find(e=>e.key==='code');
   await app.click('[data-act=fusion-fork-dialog][data-arg$="|1"]');
   await set('fxBranchKey','code_control');await set('fxBranchLr','0.0001');

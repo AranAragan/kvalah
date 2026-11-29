@@ -449,9 +449,15 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           let d=stepDecision();
           if(d.run&&fusionArgs){
             try{await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});}
-            catch(error){if(!stopSent){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});}return;}
+            catch(error){
+              if(stopSent||signal.aborted)continue;
+              if(!['UNAVAILABLE','RATE_LIMITED'].includes(error.code)){
+                stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});return;
+              }
+              d={run:false,reason:'coordinator_offline'};
+            }
             if(stopSent||stopping||lease.signal.aborted||!governor.policy.fusion_training)continue;
-            d=stepDecision();
+            if(d.run)d=stepDecision();
           }
           if(d.run){
             if(e.step===0&&recheck)try{recheck();}catch(error){

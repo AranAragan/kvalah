@@ -144,6 +144,39 @@ test('MLX calibration requires explicit trust, exact device/runtime/profile and 
   }finally{registry.close();}
 });
 
+test('the signed calibration endpoint binds the measured profile to the active Worker session',async()=>{
+  const root=tmp('fusion-calibration-http-'),service=createCoordinatorService({dir:path.join(root,'coordinator')});
+  const GiB=2**30,digest='d'.repeat(64),revision='official-fixture';
+  const runtime={os:'darwin',os_version:'26.1',python:'3.12.12',mlx:'0.32.5',sidecar:'0.3.0',kvalah:'0.10.0-fusion.1.dev.6'};
+  let client;
+  try{
+    await service.start({bindIp:'127.0.0.1',port:0});
+    const identity=await createIdentity(path.join(root,'id'),fileSecretBox);
+    const link=await pairWithCoordinator({pairing:service.createPairing().pairing,identity,alias:'Mac fixture'});
+    service.coord.approveDevice(identity.device_id);
+    client=createClient({endpoint:link.endpoint,fingerprint:link.fingerprint,identity});
+    await client.syncTime();
+    const {session_id}=await client.post('/v2/devices/session',{});
+    const caps={backend:'mlx',runtime,precision:'mlx-mixed+fp32-B',preflight_ok:true,preflight_max_length:64,
+      variants:[{profile_id:'ministral3b-ffa-r8-v1',variant_id:'mlx-4bit',files_digest:digest}]};
+    await client.post('/v2/devices/heartbeat',{session_id,capabilities:caps});
+    const profile=mlxMemoryProfile({device:identity.device_id,digest,precision:caps.precision,runtime,variant:'mlx-4bit',revision,
+      architecture:'c'.repeat(64),schema:'e'.repeat(64),quantization:MLX_MEMORY_QUANTIZATION,training,context:64,mask:null});
+    const sample=residency=>({residency,pressure:'normal',baseline_footprint_bytes:GiB,model_loaded_footprint_bytes:GiB,
+      installed_footprint_bytes:GiB,peak_footprint_bytes:2*GiB,additional_peak_bytes:GiB,mlx_baseline_active_bytes:0,
+      mlx_active_bytes:GiB,mlx_cache_bytes:0,mlx_peak_bytes:GiB,system_available_start_bytes:8*GiB,system_available_min_bytes:7*GiB});
+    const at=Date.now(),record={version:1,method:MLX_MEMORY_METHOD,profile,recorded_at:at,expires_at:at+60_000,
+      samples:['cold','warm'].map(sample)};
+    const url='/v2/fusion/work/calibration';
+    await assert.rejects(client.post(url,{session_id:'old',record}),{code:'SESSION_SUPERSEDED'});
+    await assert.rejects(client.post(url,{session_id,record:{...record,profile:{...profile,device:'different-device'}}}),{code:'INVALID_SCHEMA'});
+    const stored=await client.post(url,{session_id,record});
+    assert.equal(stored.trusted,false);
+    assert.equal(service.trustFusionMemoryCalibration({id:stored.id,trusted:true}).trusted,true);
+    assert.ok(service.fusionMemoryCalibrations()[0].trusted_at>=at);
+  }finally{client?.close();await service.close();}
+});
+
 test('MLX pressure during lease renewal pauses export, kills the Sidecar and preserves the accepted cursor',{
   timeout:12000
 },async()=>{
@@ -586,7 +619,7 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
   const rt={python:py,backend:'torch-cpu-test',model_dir:model,variant_id:'cpu-test',threads:1};
   const svc=createCoordinatorService({dir:path.join(root,'coordinator'),evaluator:()=>rt,tickMs:100});
   const reg=openFusion(fusion),workers=[],failures=[],storageEvents=[];
-  let lost=false,outage=false,peer=null;
+  let lost=false,outage=false,permitInterrupted=false,peer=null;
   try{
     const verified=await svc.verifyModel({python:py,model_dir:model});
     rt.files_digest=verified.files_digest;
@@ -613,6 +646,10 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
         makeClient:opts=>{
           const c=createClient(opts);
           return Object.create(c,{post:{value:async(route,...args)=>{
+            if(partition==='layers'&&!permitInterrupted&&route.endsWith('/renew')&&args[0]?.phase==='TRAINING'&&
+              args[0].step===1&&args[0].loss===undefined){
+              permitInterrupted=true;throw Object.assign(Error('renewal interrupted between optimizer steps'),{code:'UNAVAILABLE'});
+            }
             if(route.endsWith('/upload/begin')&&!outage){
               outage=true;
               await svc.stop();
@@ -665,6 +702,7 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
     }
     assert.equal(lost,true);
     assert.equal(outage,true);
+    if(partition==='layers')assert.equal(permitInterrupted,true);
     if(peer){
       assert.equal(storageEvents.length,2,'both workers used the configured storage peer for the parent checkpoint');
       assert.equal(peer.traffic.bytes,2*fs.statSync(reg.weightFile(receipts[0].parent)).size);
