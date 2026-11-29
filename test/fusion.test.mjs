@@ -8,6 +8,7 @@ import {promisify} from 'node:util';
 import {test} from 'node:test';
 import {openFusion,verifyEnvelope} from '../compute/fusion/registry.mjs';
 import {aggregateExpert} from '../compute/fusion/aggregate.mjs';
+import {collectMeshRegion,decodeMeshFloats,encodeMeshFloats,mergeMeshRegions,signMeshPlan} from '../compute/fusion/mesh.mjs';
 import {createGrantStore,createProvisionStore,putArtifact,signAssignment} from '../compute/fusion/provision.mjs';
 import {scheduleExperts} from '../compute/fusion/scheduler.mjs';
 import {estimateComposition} from '../compute/fusion/lab.mjs';
@@ -15,7 +16,7 @@ import {sealFusionDataset,validateTrainShard} from '../compute/fusion/datasets.m
 import {createCoordinatorService} from '../compute/coordinator/service.mjs';
 import {createClient} from '../compute/worker/client.mjs';
 import {pairWithCoordinator} from '../compute/worker/pair.mjs';
-import {newKeyPair} from '../compute/protocol/sign.mjs';
+import {newKeyPair,signJSON} from '../compute/protocol/sign.mjs';
 import {createIdentity,fileSecretBox} from '../compute/worker/identity.mjs';
 import {createOutbox} from '../compute/worker/outbox.mjs';
 import {decode,encode} from '../compute/protocol/safetensors.mjs';
@@ -121,6 +122,107 @@ test('Fusion round isolates versions, specialists and weighted regional contribu
   assert.equal(decode(diloco.payload).tensors[B].data[0],3.75);
   assert.equal(diloco.state.moments[B][0],-2.5);
   for(const method of ['fedavgm','fedadam','fedyogi'])assert.ok(Number.isFinite(decode(aggregateExpert(run(method,{})).payload).tensors[B].data[0]));
+});
+
+test('signed regional counts match flat aggregation and refuse replay, corruption and wrong ancestry',t=>{
+  const [r]=registryFor(t);
+  const initial=initialized(r);
+  const east=newKeyPair(),west=newKeyPair();
+  const regions=[{id:'east',publicKey:east.publicKey},{id:'west',publicKey:west.publicKey}];
+  const assignments=[{id:'a',device:'d1',tokens:1,group:'east'},{id:'b',device:'d2',tokens:3,group:'east'},
+    {id:'c',device:'d3',tokens:9,group:'west'}];
+  const clock=1000;
+  function run(algorithm,algorithmConfig,expert=initial,base=weights(),prior=null){
+    const round={id:'round-'+expert.version,algorithm,config:algorithmConfig,expert:expert.id,parent:expert.checkpoint.hash,
+      schema:expert.schema_sha256,frozen:expert.checkpoint.frozen,min_devices:3};
+    const updates=assignments.map((a,i)=>{
+      const payload=update([1,5,9][i]);
+      return {...a,round:round.id,expert:expert.id,parent:round.parent,schema:round.schema,frozen:round.frozen,
+        config:hashJSON({algorithm,config:algorithmConfig}),payload,payload_sha256:sha256(payload)};
+    });
+    const envelope=signMeshPlan(r,{round,assignments,regions,ttl_ms:1000},clock);
+    const bundles=regions.map(({id},i)=>collectMeshRegion({envelope,globalKey:r.publicKey,regionalIdentity:i?west:east,
+      region:id,base,updates:updates.filter(u=>u.group===id)},clock));
+    const global={envelope,globalKey:r.publicKey,base,bundles,previousState:prior};
+    const received=mergeMeshRegions(global,clock);
+    const direct=aggregateExpert({expert,base,round,assignments,updates,previousState:prior});
+    assert.deepEqual(received.payload,direct.payload);
+    assert.deepEqual(received.state,direct.state);
+    assert.deepEqual(received.metrics.groups,{east:4,west:9});
+    return {received,global,updates};
+  }
+  for(const [algorithm,cfg] of [
+    ['fedavg',{}],['fedavgm',{}],['fedadam',{}],['fedyogi',{}],['fedprox',{mu:.1}],['diloco',{}]
+  ])run(algorithm,cfg);
+
+  const first=run('fedadam',{}),{global}=first;
+  assert.throws(()=>mergeMeshRegions({...global,bundles:[global.bundles[0]]},clock),{code:'UNAVAILABLE'});
+  assert.throws(()=>mergeMeshRegions({...global,bundles:[global.bundles[0],global.bundles[0]]},clock),{code:'CONFLICT'});
+  assert.throws(()=>mergeMeshRegions(global,clock+1000),{code:'INVALID_SCHEMA'});
+  const eastReport=global.bundles[0],bad=Buffer.from(eastReport.bytes);
+  bad[0]^=1;
+  assert.throws(()=>mergeMeshRegions({...global,bundles:[{...eastReport,bytes:bad},global.bundles[1]]},clock),{code:'HASH_MISMATCH'});
+  const dishonest={...eastReport.envelope.manifest,tokens:9};
+  assert.throws(()=>mergeMeshRegions({...global,bundles:[{...eastReport,envelope:{manifest:dishonest,
+    signature:signJSON(east.privateKey,dishonest)}},global.bundles[1]]},clock),{code:'TOKEN_MISMATCH'});
+  assert.throws(()=>collectMeshRegion({envelope:global.envelope,globalKey:r.publicKey,regionalIdentity:west,
+    region:'east',base:weights(),updates:first.updates},clock),{code:'FORBIDDEN_SCOPE'});
+  assert.throws(()=>mergeMeshRegions({...global,base:weights(2)},clock),{code:'CONFLICT'});
+
+  const state=first.received.state,moments=encodeMeshFloats(initial,state.moments),squares=encodeMeshFloats(initial,state.squares);
+  r.change(initial.id,'READY','TRAINING');
+  const next=r.checkpoint(initial.id,first.received.payload,{parent:initial.checkpoint.hash});
+  const restored={...state,moments:decodeMeshFloats(next,moments,sha256(moments)),squares:decodeMeshFloats(next,squares,sha256(squares))};
+  run('fedadam',{},next,first.received.payload,restored);
+});
+
+test('mesh CLI exchanges immutable regional bundles and reloads the signed optimizer state',t=>{
+  const [r,root]=registryFor(t);
+  const cli=(...args)=>{
+    const result=spawnSync(process.execPath,[path.join(repo,'compute/fusion/cli.mjs'),...args],{cwd:repo,encoding:'utf8',timeout:15000});
+    assert.equal(result.status,0,result.error?.message??result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const put=(name,value)=>{
+    const file=path.join(root,name);
+    fs.writeFileSync(file,Buffer.isBuffer(value)?value:JSON.stringify(value));
+    return file;
+  };
+  const nodes=['north','south'].map(id=>{
+    const directory=path.join(root,id);
+    return {id,directory,publicKey:cli('mesh-key',directory).publicKey};
+  });
+  const assignments=nodes.map((node,i)=>({id:'update-'+i,device:'worker-'+i,tokens:1+i*4,group:node.id}));
+  const config={};
+  function stage(expert,previous){
+    const round={id:'checkpoint-'+expert.version,algorithm:'fedadam',config,expert:expert.id,parent:expert.checkpoint.hash,
+      schema:expert.schema_sha256,frozen:expert.checkpoint.frozen,min_devices:2};
+    const plan=path.join(root,round.id+'.json');
+    cli('mesh-plan',root,put('draft-'+round.id,{round,assignments,regions:nodes.map(({id,publicKey})=>({id,publicKey}))}),plan);
+    const base=r.weightFile(expert.checkpoint.hash);
+    const bundles=nodes.map((node,i)=>{
+      const output=path.join(root,round.id+'-'+node.id),payload=update(4+i*2);
+      const local={plan,base,globalKey:r.publicKey,region:node.id,updates:[{...assignments[i],round:round.id,
+        expert:round.expert,parent:round.parent,schema:round.schema,frozen:round.frozen,config:hashJSON({algorithm:'fedadam',config}),
+        file:put('update-'+i+'.safetensors',payload),payload_sha256:sha256(payload)}]};
+      cli('mesh-collect',node.directory,put('collect-'+node.id+'.json',local),output);
+      return output;
+    });
+    const output=path.join(root,round.id+'-merged');
+    const result=cli('mesh-merge',root,put('merge-'+round.id+'.json',{plan,bundles,previous}),output);
+    const proof=verifyEnvelope(JSON.parse(fs.readFileSync(path.join(output,'manifest.json'),'utf8')),r.publicKey);
+    const payload=fs.readFileSync(path.join(output,'checkpoint.safetensors'));
+    assert.equal(sha256(payload),result.sha256);
+    assert.equal(proof.parent,result.sha256);
+    assert.equal(result.total_tokens,6);
+    return {output,payload,proof};
+  }
+  const initial=initialized(r),first=stage(initial);
+  r.change(initial.id,'READY','TRAINING');
+  const next=r.checkpoint(initial.id,first.payload,{parent:initial.checkpoint.hash});
+  const second=stage(next,first.output);
+  assert.notEqual(first.proof.moments_sha256,second.proof.moments_sha256);
+  assert.equal(r.get(initial.id,1).checkpoint.hash,initial.checkpoint.hash);
 });
 
 test('empty Fusion cache resumes by verified chunk, falls back from a corrupt peer and requires consent',async t=>{

@@ -5,9 +5,7 @@ import {validateTensors} from './registry.mjs';
 
 const algorithms=new Set(['fedavg','fedavgm','fedadam','fedyogi','fedprox','diloco']);
 
-// The coordinator supplies the immutable assignment records, including token weights derived from
-// masks. Update declarations alone cannot pick the expert, parent, worker, or aggregation weight.
-export function aggregateExpert({expert,base,round,assignments,updates,previousState=null,maxNorm=1024}){
+function prepareAggregation({expert,base,round,previousState=null,maxNorm=1024}){
   const method=round.algorithm;
   const config=round.config??{};
   const lr=config.lr??(method==='fedavgm'?1:0.1),beta1=config.beta1??0.9,beta2=config.beta2??0.99,eps=config.eps??1e-3;
@@ -20,10 +18,15 @@ export function aggregateExpert({expert,base,round,assignments,updates,previousS
   const configDigest=hashJSON({algorithm:method,config});
   if(previousState&&(previousState.algorithm!==method||previousState.config!==configDigest||previousState.parent!==round.parent||previousState.expert!==expert.id))
     fail('CONFLICT','outer optimizer state belongs to another checkpoint');
-  const target=new Map(assignments.map(a=>[a.id,a]));
-  if(!updates.length||target.size!==assignments.length)fail('INVALID_SCHEMA','missing updates or duplicate assignments');
   const baseTensors=validateTensors(base,expert.tensors);
   const active=expert.tensors.filter(t=>t.trainable);
+  return {expert,round,previousState,maxNorm,method,lr,beta1,beta2,eps,configDigest,baseTensors,active};
+}
+
+// The coordinator supplies the immutable assignments and verified token weights.
+function collect({expert,round,configDigest,baseTensors,active,maxNorm},assignments,updates){
+  const target=new Map(assignments.map(a=>[a.id,a]));
+  if(!updates.length||target.size!==assignments.length)fail('INVALID_SCHEMA','missing updates or duplicate assignments');
   const seen=new Set(),devices=new Set(),groups=new Map();
   let total=0;
   const ordered=[...updates].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
@@ -49,8 +52,13 @@ export function aggregateExpert({expert,base,round,assignments,updates,previousS
     }
     groups.set(a.group,group);
   }
+  return {groups,total,updates:ordered.map(u=>u.id)};
+}
+
+function finish({expert,round,previousState,method,lr,beta1,beta2,eps,configDigest,baseTensors,active},{groups,total,updates}){
   const quorum=round.min_devices??1;
-  if(!Number.isSafeInteger(quorum)||quorum<1||devices.size<quorum)fail('UNAVAILABLE','expert quorum not reached');
+  if(!Number.isSafeInteger(quorum)||quorum<1||updates.length<quorum||!Number.isSafeInteger(total)||total<=0)
+    fail('UNAVAILABLE','expert quorum or token budget not reached');
   const result={...baseTensors},moments={},squares={};
   const sequences=[...groups].sort(([a],[b])=>a<b?-1:a>b?1:0);
   for(const t of active){
@@ -82,5 +90,51 @@ export function aggregateExpert({expert,base,round,assignments,updates,previousS
   }
   const payload=encode(result),parent=sha256(payload);
   return {payload,state:{algorithm:method,config:configDigest,parent,expert:expert.id,moments,squares},
-    metrics:{total_tokens:total,updates:ordered.map(u=>u.id),groups:Object.fromEntries(sequences.map(([g,v])=>[g,v.tokens]))}};
+    metrics:{total_tokens:total,updates,groups:Object.fromEntries(sequences.map(([g,v])=>[g,v.tokens]))}};
+}
+
+export function aggregateExpert(options){
+  const prepared=prepareAggregation(options);
+  return finish(prepared,collect(prepared,options.assignments,options.updates));
+}
+
+export function regionalExpertSums(options,region){
+  const prepared=prepareAggregation(options);
+  if(options.assignments.some(a=>a.group!==region))fail('FORBIDDEN_SCOPE','regional assignments cross a trust boundary');
+  const result=collect(prepared,options.assignments,options.updates);
+  return {updates:result.updates,tokens:result.total,sums:result.groups.get(region)?.sums};
+}
+
+export function aggregateRegionalExperts(options,partials){
+  const prepared=prepareAggregation(options),{active,baseTensors,maxNorm}=prepared;
+  const assigned=new Map(options.assignments.map(a=>[a.id,a])),seen=new Set(),devices=new Set(),groups=new Map();
+  if(assigned.size!==options.assignments.length||!Array.isArray(partials)||!partials.length)
+    fail('INVALID_SCHEMA','missing partials or duplicate global assignments');
+  let total=0;
+  for(const p of partials){
+    if(typeof p.region!=='string'||groups.has(p.region)||!Array.isArray(p.updates)||!p.updates.length||
+      !p.sums||Object.keys(p.sums).length!==active.length)
+      fail('CONFLICT','invalid or duplicate regional reduction');
+    let tokens=0,norm=0;
+    for(const id of p.updates){
+      const a=assigned.get(id);
+      if(!a||a.group!==p.region||seen.has(id)||devices.has(a.device)||!Number.isSafeInteger(a.tokens)||a.tokens<=0)
+        fail('CONFLICT','regional reduction has duplicate or mismatched assignments');
+      tokens+=a.tokens;seen.add(id);devices.add(a.device);
+    }
+    if(!Number.isSafeInteger(tokens)||tokens!==p.tokens)fail('TOKEN_MISMATCH','regional weight differs from the assigned tokens');
+    total+=tokens;
+    if(!Number.isSafeInteger(total))fail('INVALID_SCHEMA','global weight overflow');
+    for(const t of active){
+      const sum=p.sums[t.name],base=baseTensors[t.name].data;
+      if(!(sum instanceof Float64Array)||sum.length!==base.length)fail('INVALID_TENSOR','regional numerator has the wrong shape');
+      for(let i=0;i<sum.length;i++){
+        if(!Number.isFinite(sum[i]))fail('NONFINITE','regional numerator is not finite');
+        norm+=(sum[i]/tokens-base[i])**2;
+      }
+    }
+    if(!Number.isFinite(norm)||norm>(maxNorm*(1+1e-12))**2)fail('UPDATE_NORM_LIMIT','regional weighted update exceeds its allowed norm');
+    groups.set(p.region,{sums:p.sums,tokens});
+  }
+  return finish(prepared,{groups,total,updates:[...seen].sort()});
 }
