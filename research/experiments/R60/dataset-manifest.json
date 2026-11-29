@@ -1,0 +1,29 @@
+{
+  "source": "OpenAssistant/oasst1",
+  "source_url": "https://huggingface.co/datasets/OpenAssistant/oasst1",
+  "source_revision": "fdf72ae0827c1cda404aff25b6603abec9e3399b",
+  "license": "Apache-2.0",
+  "seed": 20261126,
+  "languages": [
+    "en",
+    "ru"
+  ],
+  "max_length": 256,
+  "rows": 4280,
+  "rows_by_language": {
+    "en": 3566,
+    "ru": 714
+  },
+  "filters": {
+    "filtered_pair": 28539,
+    "too_long": 4481,
+    "invalid_or_long_context": 1855,
+    "too_short": 1
+  },
+  "tokenizer_class": "MistralCommonBackend",
+  "tokenizer_precheck": "SFT full conversations; MistralCommonBackend mode=finetuning",
+  "file_sha256": "4d6523db716f6400ba2b794943e4e6a5ab661bc307eb84faaab51ff1747602e8",
+  "selection": "reviewed, non-deleted, non-synthetic complete root-to-assistant conversations, preferred rank 0 where available; one answer per parent; heuristic content/PII screening; token length precheck",
+  "split": "Kvalah assigns its own deterministic group-aware splits; inspect counts after import",
+  "limitations": "Heuristic privacy/quality screening is not exhaustive. Source train/validation recombined for new split; not comparable with official OASST split. No manual review performed."
+}

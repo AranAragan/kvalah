@@ -17,6 +17,18 @@ Ollama · LM Studio · llama.cpp · vLLM — Windows, macOS, Linux</p>
 
 Big cloud agents assume a frontier model and 64K+ of context. kvalah is built for the model you can actually run at home: a 7–32B open-weight model with 8–32K of context. It keeps the agent on rails — **inspect → plan → edit → verify** — and **refuses to call a task done until a real check (tests, build, run) has passed** on the current sources.
 
+## Kvalah Compute: distributed AI research
+
+Kvalah also includes an experimental research track for federated fine-tuning and modular expansion of open-weight language models.
+
+- R60: 60 federated FFA-LoRA rounds on three consumer laptops, with centralized and serial FedAvg controls.
+- Expert Fusion: independent experts, additional FFN blocks, learned token routing and repeated layers.
+- Fusion-03: 9.4 million FFN parameters trained across two GPUs; exact disjoint-mask aggregation, but failed quality convergence.
+
+[Research overview](research/README.md) · [Results](research/RESULTS.md) · [Reproducibility](research/REPRODUCIBILITY.md) · [Limitations](research/LIMITATIONS.md)
+
+Research snapshot: [dev.4 source](https://github.com/AranAragan/kvalah/tree/a6e4ed89f67aa3444df09210969bfc64639feaff). Experimental, not production-ready. Kvalah is independent and not affiliated with Mistral AI.
+
 ## Features
 
 - **Works with any local model server.** Ollama natively; LM Studio, llama.cpp `llama-server`, vLLM, LocalAI, Jan through the OpenAI-compatible API.

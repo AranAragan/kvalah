@@ -1,0 +1,120 @@
+[
+  {
+    "classification": "MEASURED_SNAPSHOT_ESTIMATED_REQUIREMENTS",
+    "expert": "Code Expert",
+    "device": "RTX5070",
+    "run_status": "VALIDATED",
+    "round": 5,
+    "leases": {
+      "committed": 5
+    },
+    "code": null,
+    "required": {
+      "ram_bytes": 2149449728,
+      "vram_bytes": 6144678452,
+      "footprint": {
+        "backbone": 4156185140,
+        "weights": 786432,
+        "gradients": 393216,
+        "optimizer": 786432,
+        "activations": 1661075456,
+        "temporary": 325451776,
+        "ram": 2149449728,
+        "vram": 6144678452
+      },
+      "context": 256,
+      "disk_bytes": 2626099,
+      "traffic_bytes": 2626099,
+      "temperature_limit_c": 80
+    },
+    "available": {
+      "ram_bytes": 7083491328,
+      "vram_bytes": 6286671872,
+      "vram_source": "total-minus-used",
+      "disk_bytes": 21474836480,
+      "traffic_bytes": 10234076927,
+      "temperature_c": 48,
+      "gpu_sample_age_ms": null,
+      "ram_sample_age_ms": null,
+      "heartbeat_age_ms": 8069
+    }
+  },
+  {
+    "classification": "MEASURED_SNAPSHOT_ESTIMATED_REQUIREMENTS",
+    "expert": "Math Expert",
+    "device": "RTX2070",
+    "run_status": "VALIDATED",
+    "round": 5,
+    "leases": {
+      "committed": 5
+    },
+    "code": "INSUFFICIENT_VRAM",
+    "required": {
+      "ram_bytes": 2149449728,
+      "vram_bytes": 6144678452,
+      "footprint": {
+        "backbone": 4156185140,
+        "weights": 786432,
+        "gradients": 393216,
+        "optimizer": 786432,
+        "activations": 1661075456,
+        "temporary": 325451776,
+        "ram": 2149449728,
+        "vram": 6144678452
+      },
+      "context": 256,
+      "disk_bytes": 2626099,
+      "traffic_bytes": 2626099,
+      "temperature_limit_c": 80
+    },
+    "available": {
+      "ram_bytes": 27908644864,
+      "vram_bytes": null,
+      "vram_source": null,
+      "disk_bytes": 21474836480,
+      "traffic_bytes": 10232896247,
+      "temperature_c": 47,
+      "gpu_sample_age_ms": null,
+      "ram_sample_age_ms": null,
+      "heartbeat_age_ms": 10061
+    }
+  },
+  {
+    "classification": "MEASURED_SNAPSHOT_ESTIMATED_REQUIREMENTS",
+    "expert": "Language Expert",
+    "device": "M1Pro",
+    "run_status": "RUNNING",
+    "round": 1,
+    "leases": {},
+    "code": "INSUFFICIENT_RAM",
+    "required": {
+      "ram_bytes": 8294128180,
+      "vram_bytes": 0,
+      "footprint": {
+        "backbone": 4156185140,
+        "weights": 786432,
+        "gradients": 393216,
+        "optimizer": 786432,
+        "activations": 1661075456,
+        "temporary": 325451776,
+        "ram": 8294128180,
+        "vram": 0
+      },
+      "context": 256,
+      "disk_bytes": 2626327,
+      "traffic_bytes": 2626327,
+      "temperature_limit_c": 80
+    },
+    "available": {
+      "ram_bytes": 4187766784,
+      "vram_bytes": null,
+      "vram_source": null,
+      "disk_bytes": 21474836480,
+      "traffic_bytes": 10240000000,
+      "temperature_c": null,
+      "gpu_sample_age_ms": null,
+      "ram_sample_age_ms": null,
+      "heartbeat_age_ms": 1563
+    }
+  }
+]

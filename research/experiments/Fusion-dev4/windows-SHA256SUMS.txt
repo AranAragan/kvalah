@@ -1,0 +1,2 @@
+e9cb4dc07f0151a051b586bba6f052269105fdfca0971f1fac8065c98180c9f8  kvalah-0.10.0-fusion.1.dev.4-win-x64-portable.zip
+c2e62cd2d83d98a03dec858007d3e5cf80ce0a02c2aaacf8913f84d5b89a5867  kvalah-0.10.0-fusion.1.dev.4-win-x64-setup.exe

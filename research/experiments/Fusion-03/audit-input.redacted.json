@@ -1,0 +1,159 @@
+{
+  "run": [
+    {
+      "id": "Fusion-03"
+    }
+  ],
+  "expert": [
+    {
+      "spec": "{\"alpha\": null, \"base\": {\"architecture_sha256\": \"d2315c5447134a8ae0b6dcf6a356bee7c573477bfc02c7074878e7ceabf26e04\", \"backbone_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"layers\": 26, \"parameters\": 3849090048, \"revision\": \"ef287ce8b4b5f858eaf679e9d6402265beb8624f\", \"tokenizer_sha256\": \"91937877c9f35a9c4408b019caeb0d29387223b9a27db9a01f0d6fc5f2c3ac52\", \"width\": 3072}, \"bytes\": 37748736, \"dataset_sha256\": \"1d02efff9484ac62955adb5aa9d0b2b785111205ad32b38b45284173dcc6bc51\", \"domain\": \"Reasoning\", \"key\": \"distributed_ffn\", \"kind\": \"ffn\", \"layers\": [15, 16], \"license\": \"Apache-2.0\", \"name\": \"Distributed FFN\", \"parameters\": 9437184, \"quantization\": \"nf4\", \"rank\": null, \"runtimes\": [\"cuda-nf4\", \"mlx\"], \"schema_sha256\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"storage\": \"file\", \"tensors\": [{\"dtype\": \"F32\", \"name\": \"layers.15.fusion.down.weight\", \"shape\": [3072, 512], \"trainable\": true}, {\"dtype\": \"F32\", \"name\": \"layers.15.fusion.gate.weight\", \"shape\": [512, 3072], \"trainable\": true}, {\"dtype\": \"F32\", \"name\": \"layers.15.fusion.up.weight\", \"shape\": [512, 3072], \"trainable\": true}, {\"dtype\": \"F32\", \"name\": \"layers.16.fusion.down.weight\", \"shape\": [3072, 512], \"trainable\": true}, {\"dtype\": \"F32\", \"name\": \"layers.16.fusion.gate.weight\", \"shape\": [512, 3072], \"trainable\": true}, {\"dtype\": \"F32\", \"name\": \"layers.16.fusion.up.weight\", \"shape\": [512, 3072], \"trainable\": true}], \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}}"
+    }
+  ],
+  "checkpoints": [
+    {
+      "version": 1,
+      "hash": "50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85",
+      "parent": null,
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    },
+    {
+      "version": 2,
+      "hash": "23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64",
+      "parent": "50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85",
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    },
+    {
+      "version": 3,
+      "hash": "070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca",
+      "parent": "23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64",
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    },
+    {
+      "version": 4,
+      "hash": "e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694",
+      "parent": "070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca",
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    },
+    {
+      "version": 5,
+      "hash": "aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b",
+      "parent": "e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694",
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    },
+    {
+      "version": 6,
+      "hash": "85d88161d7e5bda3e5078ff831b1dcada909de0325dd4e3444c6f2c757dbf747",
+      "parent": "aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b",
+      "frozen": "9bbcbf73561f6bc5d0a17ea6a2081feed2d1304e87602d8c502d9a5c4bd85576"
+    }
+  ],
+  "validation": [
+    {
+      "version": 2,
+      "metrics": "{\"candidate_nll\":2.1521545032222242,\"control_nll\":2.146925294761033,\"dataset_sha256\":\"1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0\"}",
+      "passed": 0
+    },
+    {
+      "version": 3,
+      "metrics": "{\"candidate_nll\":2.2522500950481854,\"control_nll\":2.146925294761033,\"dataset_sha256\":\"1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0\"}",
+      "passed": 0
+    },
+    {
+      "version": 4,
+      "metrics": "{\"candidate_nll\":3.939384312749448,\"control_nll\":2.146925294761033,\"dataset_sha256\":\"1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0\"}",
+      "passed": 0
+    },
+    {
+      "version": 5,
+      "metrics": "{\"candidate_nll\":5.79967652139517,\"control_nll\":2.146925294761033,\"dataset_sha256\":\"1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0\"}",
+      "passed": 0
+    },
+    {
+      "version": 6,
+      "metrics": "{\"candidate_nll\":4.697915865856112,\"control_nll\":2.146925294761033,\"dataset_sha256\":\"1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0\"}",
+      "passed": 0
+    }
+  ],
+  "leases": [
+    {
+      "round": 1,
+      "slot": 0,
+      "device": "RTX5070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"expected_tokens\": 332, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85\", \"checkpoint\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"sha256\": \"31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147\", \"tokens\": 332, \"telemetry\": {\"compute_ms\": 1668.5391000355594, \"compute_tokens_per_s\": 198.9764579043575, \"download_ms\": 263.29289999976754, \"end_to_end_tokens_per_s\": 13.409172760304708, \"model_load_ms\": 19137.854700005846, \"peak_allocated_bytes\": 3635650560, \"peak_reserved_bytes\": 3781165056, \"source\": \"worker\", \"supervised_tokens\": 332, \"upload_ms\": 203.1936999997124, \"wall_ms\": 24759.170899999328}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"3731d9052577e53e66e53cfbeb3bd0013a5d76bda70d725a93ed87bec78cf4a1\"}"
+    },
+    {
+      "round": 1,
+      "slot": 1,
+      "device": "RTX2070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"expected_tokens\": 425, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85\", \"checkpoint\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"sha256\": \"cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f\", \"tokens\": 425, \"telemetry\": {\"compute_ms\": 1711.469899999429, \"compute_tokens_per_s\": 248.32455423267555, \"download_ms\": 11617.17360000033, \"end_to_end_tokens_per_s\": 6.184772721964646, \"model_load_ms\": 45761.60879999952, \"peak_allocated_bytes\": 3927062016, \"peak_reserved_bytes\": 4137680896, \"source\": \"worker\", \"supervised_tokens\": 425, \"upload_ms\": 1014.9902000008151, \"wall_ms\": 68717.15730000101}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"00a32d6cbb7adea377799ed5ceb02289d949d443112ecdb1e88c31289b2d7c34\"}"
+    },
+    {
+      "round": 2,
+      "slot": 0,
+      "device": "RTX2070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"expected_tokens\": 287, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"checkpoint\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"sha256\": \"57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628\", \"tokens\": 287, \"telemetry\": {\"compute_ms\": 1454.1735999991943, \"compute_tokens_per_s\": 197.36295583976977, \"download_ms\": 6963.469199999236, \"end_to_end_tokens_per_s\": 4.249837844253426, \"model_load_ms\": 51177.80549999952, \"peak_allocated_bytes\": 3829106176, \"peak_reserved_bytes\": 4152360960, \"source\": \"worker\", \"supervised_tokens\": 287, \"upload_ms\": 988.6571999993175, \"wall_ms\": 67531.98839999922}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"d7d52126090b9d23890bdd9087da0fcf5d56360b133727ae9315dd1fcccf39dd\"}"
+    },
+    {
+      "round": 2,
+      "slot": 1,
+      "device": "RTX5070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"expected_tokens\": 232, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 3, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64\", \"checkpoint\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"sha256\": \"bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74\", \"tokens\": 232, \"telemetry\": {\"compute_ms\": 1698.4435999765992, \"compute_tokens_per_s\": 136.59564556821107, \"download_ms\": 284.8996999999508, \"end_to_end_tokens_per_s\": 8.375850250339608, \"model_load_ms\": 21958.59759999439, \"peak_allocated_bytes\": 3393598464, \"peak_reserved_bytes\": 3617587200, \"source\": \"worker\", \"supervised_tokens\": 232, \"upload_ms\": 185.0802999995649, \"wall_ms\": 27698.680499999784}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 3, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"30cb3e760d7c3814a5304d5264b2c0822855db1f15ae7517a6ae65eb02af7281\"}"
+    },
+    {
+      "round": 3,
+      "slot": 0,
+      "device": "RTX2070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"expected_tokens\": 550, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 3, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"checkpoint\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"sha256\": \"fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38\", \"tokens\": 550, \"telemetry\": {\"compute_ms\": 1461.5881999998237, \"compute_tokens_per_s\": 376.3029832890457, \"download_ms\": 27086.233000000007, \"end_to_end_tokens_per_s\": 6.575616826364083, \"model_load_ms\": 45750.43780000124, \"peak_allocated_bytes\": 4150086144, \"peak_reserved_bytes\": 4372561920, \"source\": \"worker\", \"supervised_tokens\": 550, \"upload_ms\": 1745.1926999995485, \"wall_ms\": 83642.34329999983}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 3, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"4eb908da8a82184254d9059ec8070f0f492d9df88a15d67d7ad628d14b66adba\"}"
+    },
+    {
+      "round": 3,
+      "slot": 1,
+      "device": "RTX5070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"expected_tokens\": 249, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca\", \"checkpoint\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"sha256\": \"9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a\", \"tokens\": 249, \"telemetry\": {\"compute_ms\": 1844.1700999974273, \"compute_tokens_per_s\": 135.0200830174762, \"download_ms\": 292.96750000026077, \"end_to_end_tokens_per_s\": 10.27305007979056, \"model_load_ms\": 18290.58829997666, \"peak_allocated_bytes\": 3417496576, \"peak_reserved_bytes\": 3628072960, \"source\": \"worker\", \"supervised_tokens\": 249, \"upload_ms\": 177.99660000018775, \"wall_ms\": 24238.17640000023}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"ad6b92eb1e0864f07e403ebbfd6a0e3e9867e09318078052ca8061ae4e41647e\"}"
+    },
+    {
+      "round": 4,
+      "slot": 0,
+      "device": "RTX5070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"expected_tokens\": 141, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 2, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"checkpoint\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"sha256\": \"0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964\", \"tokens\": 141, \"telemetry\": {\"compute_ms\": 1003.517599980114, \"compute_tokens_per_s\": 140.50575695213925, \"download_ms\": 287.92889999970794, \"end_to_end_tokens_per_s\": 6.364600069137647, \"model_load_ms\": 18145.69959999062, \"peak_allocated_bytes\": 3303913472, \"peak_reserved_bytes\": 3388997632, \"source\": \"worker\", \"supervised_tokens\": 141, \"upload_ms\": 174.69189999997616, \"wall_ms\": 22153.78789999988}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 2, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"3fff5371d555ebdbb0b0e1630c43686c724e2ef79ce5340b622af65773651d34\"}"
+    },
+    {
+      "round": 4,
+      "slot": 1,
+      "device": "RTX2070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"expected_tokens\": 530, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694\", \"checkpoint\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"sha256\": \"764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a\", \"tokens\": 530, \"telemetry\": {\"compute_ms\": 1730.6802999992215, \"compute_tokens_per_s\": 306.23795740914045, \"download_ms\": 16141.389499999583, \"end_to_end_tokens_per_s\": 6.364733500676531, \"model_load_ms\": 45369.82600000192, \"peak_allocated_bytes\": 4003353600, \"peak_reserved_bytes\": 4322230272, \"source\": \"worker\", \"supervised_tokens\": 530, \"upload_ms\": 12151.738799999468, \"wall_ms\": 83271.35769999865}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"1d77e8a741776996cf223a0d0fdbae0cefa046d87f1edd8922155d4cfbf98f62\"}"
+    },
+    {
+      "round": 5,
+      "slot": 0,
+      "device": "RTX2070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"expected_tokens\": 637, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"checkpoint\": \"85d88161d7e5bda3e5078ff831b1dcada909de0325dd4e3444c6f2c757dbf747\", \"parameter_mask\": [\"layers.15.fusion.down.weight\", \"layers.15.fusion.gate.weight\", \"layers.15.fusion.up.weight\"], \"sha256\": \"ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2\", \"tokens\": 637, \"telemetry\": {\"compute_ms\": 2081.7780000033963, \"compute_tokens_per_s\": 305.98843872831816, \"download_ms\": 632.2982999999076, \"end_to_end_tokens_per_s\": 8.514139972907644, \"model_load_ms\": 45279.10469999915, \"peak_allocated_bytes\": 4105441280, \"peak_reserved_bytes\": 4385144832, \"source\": \"worker\", \"supervised_tokens\": 637, \"upload_ms\": 11435.424999999814, \"wall_ms\": 74816.71689999942}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 4, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"a5d27267ab43e416459359bb7903e64d64178231debad10f54ad325f09404661\"}"
+    },
+    {
+      "round": 5,
+      "slot": 1,
+      "device": "RTX5070",
+      "state": "committed",
+      "manifest": "{\"manifest\": {\"parent\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"expected_tokens\": 408, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 2, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"max_length\": 256}}",
+      "result": "{\"parent\": \"aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b\", \"checkpoint\": \"85d88161d7e5bda3e5078ff831b1dcada909de0325dd4e3444c6f2c757dbf747\", \"parameter_mask\": [\"layers.16.fusion.down.weight\", \"layers.16.fusion.gate.weight\", \"layers.16.fusion.up.weight\"], \"sha256\": \"8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e\", \"tokens\": 408, \"telemetry\": {\"compute_ms\": 1539.4522999995388, \"compute_tokens_per_s\": 265.0293224415737, \"download_ms\": 277.5709999995306, \"end_to_end_tokens_per_s\": 17.48837114404203, \"model_load_ms\": 18363.815999997314, \"peak_allocated_bytes\": 4055237632, \"peak_reserved_bytes\": 4431282176, \"source\": \"worker\", \"supervised_tokens\": 408, \"upload_ms\": 176.49230000004172, \"wall_ms\": 23329.78849999979}, \"training\": {\"clip\": 1, \"grad_accum\": 1, \"local_steps\": 2, \"lr\": 0.001, \"optimizer\": \"adamw\"}, \"model_sha256\": \"f9a2bdc12186d075b09bbc19886c34ef05fd08b6d8a4f2d72141cdf4cbb7b9c3\", \"schema\": \"cff02a8de9ab7b7a65777f3bead20976eb5d347ef28119f2045d2ea2ec008cbb\", \"train_sha256\": \"b6a814a042da4cc23416a6eb15fb02011b26f4c46fb4ffb6a074a590341e81d3\"}"
+    }
+  ]
+}

@@ -1,0 +1,505 @@
+{
+  "run": "Fusion-03",
+  "verified_files": [
+    "070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca",
+    "0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964",
+    "23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64",
+    "31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147",
+    "50c06308beb9bd3a591fa7c297646a982a79839c23f53c103a5a06673b62fb85",
+    "57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628",
+    "764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a",
+    "85d88161d7e5bda3e5078ff831b1dcada909de0325dd4e3444c6f2c757dbf747",
+    "8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e",
+    "9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a",
+    "aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b",
+    "ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2",
+    "bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74",
+    "cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f",
+    "e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694",
+    "fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38"
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "version": 2,
+      "checkpoint": "23301c41cdbd113527dfab9855fbe38e6d7bd4ab9f7659cb2e1de0a7403e7b64",
+      "validation": {
+        "candidate_nll": 2.1521545032222242,
+        "control_nll": 2.146925294761033,
+        "dataset_sha256": "1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0"
+      },
+      "updates": [
+        {
+          "device": "RTX5070",
+          "sha256": "31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147",
+          "mask": [
+            "layers.15.fusion.down.weight",
+            "layers.15.fusion.gate.weight",
+            "layers.15.fusion.up.weight"
+          ],
+          "delta_l2": 4.0930349756124675
+        },
+        {
+          "device": "RTX2070",
+          "sha256": "cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f",
+          "mask": [
+            "layers.16.fusion.down.weight",
+            "layers.16.fusion.gate.weight",
+            "layers.16.fusion.up.weight"
+          ],
+          "delta_l2": 4.0829215608266525
+        }
+      ],
+      "all_tensors_covered": true,
+      "all_tensors_match": true,
+      "tensors": [
+        {
+          "name": "layers.15.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 0.0,
+          "checkpoint_l2": 2.9495359307690783,
+          "delta_l2": 2.9495359307690783,
+          "delta_max_abs": 0.004011183977127075,
+          "source_update": "31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147"
+        },
+        {
+          "name": "layers.15.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.061761962463272,
+          "checkpoint_l2": 13.221690039587102,
+          "delta_l2": 2.006722936124969,
+          "delta_max_abs": 0.0025171544402837753,
+          "source_update": "31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147"
+        },
+        {
+          "name": "layers.15.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.07040815495477,
+          "checkpoint_l2": 13.229131119074466,
+          "delta_l2": 2.0065483204545878,
+          "delta_max_abs": 0.0025172019377350807,
+          "source_update": "31c5b5de385f98ee2de252ac732582988478bc83eec91d20e3a8f84b94edc147"
+        },
+        {
+          "name": "layers.16.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 0.0,
+          "checkpoint_l2": 2.950179566160328,
+          "delta_l2": 2.950179566160328,
+          "delta_max_abs": 0.004011413548141718,
+          "source_update": "cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f"
+        },
+        {
+          "name": "layers.16.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.064547929810649,
+          "checkpoint_l2": 13.220537811441513,
+          "delta_l2": 2.0026646301260373,
+          "delta_max_abs": 0.0025172391906380653,
+          "source_update": "cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f"
+        },
+        {
+          "name": "layers.16.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.063036918992466,
+          "checkpoint_l2": 13.220809891629774,
+          "delta_l2": 1.9889754595055582,
+          "delta_max_abs": 0.0025172159075737,
+          "source_update": "cb0363542a0c5e245123d5d9bc1dd1c01c0a844b9ce070e2cc4cbc8cb307ed3f"
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "version": 3,
+      "checkpoint": "070d950cd46de94faa7e3758aa63c98855bbeb88ef9340108177f1fbf6f991ca",
+      "validation": {
+        "candidate_nll": 2.2522500950481854,
+        "control_nll": 2.146925294761033,
+        "dataset_sha256": "1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0"
+      },
+      "updates": [
+        {
+          "device": "RTX2070",
+          "sha256": "57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628",
+          "mask": [
+            "layers.15.fusion.down.weight",
+            "layers.15.fusion.gate.weight",
+            "layers.15.fusion.up.weight"
+          ],
+          "delta_l2": 4.77785180985038
+        },
+        {
+          "device": "RTX5070",
+          "sha256": "bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74",
+          "mask": [
+            "layers.16.fusion.down.weight",
+            "layers.16.fusion.gate.weight",
+            "layers.16.fusion.up.weight"
+          ],
+          "delta_l2": 4.332379766421732
+        }
+      ],
+      "all_tensors_covered": true,
+      "all_tensors_match": true,
+      "tensors": [
+        {
+          "name": "layers.15.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 2.9495359307690783,
+          "checkpoint_l2": 4.046644898193795,
+          "delta_l2": 2.834803353838055,
+          "delta_max_abs": 0.004011644865386188,
+          "source_update": "57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628"
+        },
+        {
+          "name": "layers.15.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.221690039587102,
+          "checkpoint_l2": 13.473520395714228,
+          "delta_l2": 2.7280974875265844,
+          "delta_max_abs": 0.004010296426713467,
+          "source_update": "57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628"
+        },
+        {
+          "name": "layers.15.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.229131119074466,
+          "checkpoint_l2": 13.45042141225096,
+          "delta_l2": 2.7109485352013234,
+          "delta_max_abs": 0.004010955337435007,
+          "source_update": "57be265498cbede1efc7efa9c2e7a12197719a449f6848b0f2b03ef629cff628"
+        },
+        {
+          "name": "layers.16.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 2.950179566160328,
+          "checkpoint_l2": 3.8550410808597237,
+          "delta_l2": 2.507847108068986,
+          "delta_max_abs": 0.003004927420988679,
+          "source_update": "bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74"
+        },
+        {
+          "name": "layers.16.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.220537811441513,
+          "checkpoint_l2": 13.445010911354952,
+          "delta_l2": 2.504116194102351,
+          "delta_max_abs": 0.003005184233188629,
+          "source_update": "bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74"
+        },
+        {
+          "name": "layers.16.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.220809891629774,
+          "checkpoint_l2": 13.441580095511261,
+          "delta_l2": 2.4919107948489647,
+          "delta_max_abs": 0.0030053360387682915,
+          "source_update": "bbf561674f2ee35d9774de3b2f78b0e203b42ff81982ffd046f7bd474de71f74"
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "version": 4,
+      "checkpoint": "e6ed6239566b7ad126fc6b00ffd10ac2c45d25b159240eb0cb34bb0447f6a694",
+      "validation": {
+        "candidate_nll": 3.939384312749448,
+        "control_nll": 2.146925294761033,
+        "dataset_sha256": "1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0"
+      },
+      "updates": [
+        {
+          "device": "RTX2070",
+          "sha256": "fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38",
+          "mask": [
+            "layers.15.fusion.down.weight",
+            "layers.15.fusion.gate.weight",
+            "layers.15.fusion.up.weight"
+          ],
+          "delta_l2": 4.193626622180306
+        },
+        {
+          "device": "RTX5070",
+          "sha256": "9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a",
+          "mask": [
+            "layers.16.fusion.down.weight",
+            "layers.16.fusion.gate.weight",
+            "layers.16.fusion.up.weight"
+          ],
+          "delta_l2": 4.92242288901355
+        }
+      ],
+      "all_tensors_covered": true,
+      "all_tensors_match": true,
+      "tensors": [
+        {
+          "name": "layers.15.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 4.046644898193795,
+          "checkpoint_l2": 4.638526894024284,
+          "delta_l2": 2.3896408270915233,
+          "delta_max_abs": 0.003005032427608967,
+          "source_update": "fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38"
+        },
+        {
+          "name": "layers.15.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.473520395714228,
+          "checkpoint_l2": 13.676459117690873,
+          "delta_l2": 2.435448773466705,
+          "delta_max_abs": 0.0030051972717046738,
+          "source_update": "fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38"
+        },
+        {
+          "name": "layers.15.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.45042141225096,
+          "checkpoint_l2": 13.631777397995256,
+          "delta_l2": 2.438177646435194,
+          "delta_max_abs": 0.003005324862897396,
+          "source_update": "fb31d28f0bcf1684fa974c07419f9226499855a087863ed909b1ccc055f1aa38"
+        },
+        {
+          "name": "layers.16.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 3.8550410808597237,
+          "checkpoint_l2": 4.793128225281569,
+          "delta_l2": 2.8834015049194903,
+          "delta_max_abs": 0.004010920180007815,
+          "source_update": "9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a"
+        },
+        {
+          "name": "layers.16.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.445010911354952,
+          "checkpoint_l2": 13.742089520667838,
+          "delta_l2": 2.832519625243913,
+          "delta_max_abs": 0.004010323609691113,
+          "source_update": "9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a"
+        },
+        {
+          "name": "layers.16.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.441580095511261,
+          "checkpoint_l2": 13.705549809403575,
+          "delta_l2": 2.809461769150918,
+          "delta_max_abs": 0.0040096137672662735,
+          "source_update": "9f442cf1ea4542084263d0269b6538e603a3bb49ab1ebf3506142a034ed89d1a"
+        }
+      ]
+    },
+    {
+      "round": 4,
+      "version": 5,
+      "checkpoint": "aa51098e0705736db9439d91dfaec3501b024083e446fa087b65b222e175b55b",
+      "validation": {
+        "candidate_nll": 5.79967652139517,
+        "control_nll": 2.146925294761033,
+        "dataset_sha256": "1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0"
+      },
+      "updates": [
+        {
+          "device": "RTX5070",
+          "sha256": "0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964",
+          "mask": [
+            "layers.15.fusion.down.weight",
+            "layers.15.fusion.gate.weight",
+            "layers.15.fusion.up.weight"
+          ],
+          "delta_l2": 3.292818335848441
+        },
+        {
+          "device": "RTX2070",
+          "sha256": "764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a",
+          "mask": [
+            "layers.16.fusion.down.weight",
+            "layers.16.fusion.gate.weight",
+            "layers.16.fusion.up.weight"
+          ],
+          "delta_l2": 4.955112443453719
+        }
+      ],
+      "all_tensors_covered": true,
+      "all_tensors_match": true,
+      "tensors": [
+        {
+          "name": "layers.15.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 4.638526894024284,
+          "checkpoint_l2": 4.979618116658459,
+          "delta_l2": 1.889292587701157,
+          "delta_max_abs": 0.002001488581299782,
+          "source_update": "0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964"
+        },
+        {
+          "name": "layers.15.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.676459117690873,
+          "checkpoint_l2": 13.806303996271007,
+          "delta_l2": 1.8965005510269943,
+          "delta_max_abs": 0.002001797780394554,
+          "source_update": "0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964"
+        },
+        {
+          "name": "layers.15.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.631777397995256,
+          "checkpoint_l2": 13.756604922317969,
+          "delta_l2": 1.9174232112164153,
+          "delta_max_abs": 0.002001773566007614,
+          "source_update": "0e44c2d5fdff71ee0a903a69b38f25b14965015fdc5d688f2e1ccd7447e98964"
+        },
+        {
+          "name": "layers.16.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 4.793128225281569,
+          "checkpoint_l2": 5.519380294444592,
+          "delta_l2": 2.868726174951449,
+          "delta_max_abs": 0.004011217039078474,
+          "source_update": "764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a"
+        },
+        {
+          "name": "layers.16.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.742089520667838,
+          "checkpoint_l2": 14.017391579727292,
+          "delta_l2": 2.862579618065059,
+          "delta_max_abs": 0.004010953940451145,
+          "source_update": "764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a"
+        },
+        {
+          "name": "layers.16.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.705549809403575,
+          "checkpoint_l2": 13.951037346481431,
+          "delta_l2": 2.851172985046122,
+          "delta_max_abs": 0.004011448472738266,
+          "source_update": "764c23f2722f52b74289c57c5f25f30de2f32afa8a1fd7ab7bf4c839e3c0e76a"
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "version": 6,
+      "checkpoint": "85d88161d7e5bda3e5078ff831b1dcada909de0325dd4e3444c6f2c757dbf747",
+      "validation": {
+        "candidate_nll": 4.697915865856112,
+        "control_nll": 2.146925294761033,
+        "dataset_sha256": "1f09601ba2f28fb2e1f95e10cf7090622db343b076ee9aa513db231fc5b6bfb0"
+      },
+      "updates": [
+        {
+          "device": "RTX2070",
+          "sha256": "ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2",
+          "mask": [
+            "layers.15.fusion.down.weight",
+            "layers.15.fusion.gate.weight",
+            "layers.15.fusion.up.weight"
+          ],
+          "delta_l2": 4.857127464850087
+        },
+        {
+          "device": "RTX5070",
+          "sha256": "8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e",
+          "mask": [
+            "layers.16.fusion.down.weight",
+            "layers.16.fusion.gate.weight",
+            "layers.16.fusion.up.weight"
+          ],
+          "delta_l2": 3.1832873365217518
+        }
+      ],
+      "all_tensors_covered": true,
+      "all_tensors_match": true,
+      "tensors": [
+        {
+          "name": "layers.15.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 4.979618116658459,
+          "checkpoint_l2": 5.5581259915645065,
+          "delta_l2": 2.7213167659837625,
+          "delta_max_abs": 0.004011133685708046,
+          "source_update": "ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2"
+        },
+        {
+          "name": "layers.15.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.806303996271007,
+          "checkpoint_l2": 14.091412044733202,
+          "delta_l2": 2.845714661326749,
+          "delta_max_abs": 0.004010847769677639,
+          "source_update": "ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2"
+        },
+        {
+          "name": "layers.15.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.756604922317969,
+          "checkpoint_l2": 14.009689214257579,
+          "delta_l2": 2.8439462609702537,
+          "delta_max_abs": 0.004011188633739948,
+          "source_update": "ae19074f615c365d84933be3d03b5546ee4d336d28eef8882468eb308e03b2e2"
+        },
+        {
+          "name": "layers.16.fusion.down.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 5.519380294444592,
+          "checkpoint_l2": 5.8309236260783885,
+          "delta_l2": 1.8667589951449493,
+          "delta_max_abs": 0.002001573331654072,
+          "source_update": "8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e"
+        },
+        {
+          "name": "layers.16.fusion.gate.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 14.017391579727292,
+          "checkpoint_l2": 14.139245368193269,
+          "delta_l2": 1.8164097818852183,
+          "delta_max_abs": 0.002001732587814331,
+          "source_update": "8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e"
+        },
+        {
+          "name": "layers.16.fusion.up.weight",
+          "matches_expected_bytes": true,
+          "max_abs_error": 0.0,
+          "parent_l2": 13.951037346481431,
+          "checkpoint_l2": 14.060960313117219,
+          "delta_l2": 1.830077764789481,
+          "delta_max_abs": 0.0020017344504594803,
+          "source_update": "8677a21752c4443b7b56b2c9fa0ddb6930627472eed1356844917b89e33a680e"
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "pass": true
+}

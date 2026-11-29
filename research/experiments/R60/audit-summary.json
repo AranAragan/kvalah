@@ -1,0 +1,586 @@
+{
+  "class": "MEASURED",
+  "archive_files_verified": 530,
+  "dataset_counts": {
+    "test": 273,
+    "train": 3635,
+    "validation": 372
+  },
+  "dataset_group_audit": {
+    "counts": {
+      "test": 156,
+      "train": 2188,
+      "validation": 229
+    },
+    "fingerprints": {
+      "test": "88a7872ab991d3b8cc4c7f98cb640f61c9bbf71141cf8db3a89745a6c1dbf483",
+      "train": "b84908267302271d994fdeba9fc2882055e5ef47218ccb528a3bd26fea02f748",
+      "validation": "c85e0847fcc8f274776fa0aaaf668142cfb22534cc7f4543feb6aa653bc754fe"
+    },
+    "version": 1
+  },
+  "pilot": {
+    "peft_tensors_equal": 104,
+    "peft_schema_hash": null,
+    "wall_ms": 1457238,
+    "rows_committed": 300,
+    "initial_B_zero": true,
+    "supervised_tokens": 36210,
+    "final_hash": "c3fa042f0eb33d09a10e36609cced5d108905b2ec3d843876299dcc953ad3f49",
+    "source_revision": "ef287ce8b4b5f858eaf679e9d6402265beb8624f",
+    "summary": [
+      {
+        "round": 1,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3333,
+        "checkpoint": "c80abaca3d58771877b8f692f5b0110babb993cfc036dc84ac22a25f2409855a",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 151250,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 2,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3579,
+        "checkpoint": "7ceb45f1ec6a73c580f2819ef4f63ea655e767c3d5e770fde68e062aab8071b7",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 86586,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 3,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3707,
+        "checkpoint": "deefcb1440c820f3fc6d433a6f67758ad2c893dca4cc12d3cf208763735874e3",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 86086,
+        "aggregation_ms": 77
+      },
+      {
+        "round": 4,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3393,
+        "checkpoint": "dfcbf0cda293cd42c2ecb7cbae302fe369615040cc1195e6bee883fd629bc701",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 185565,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 5,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3944,
+        "checkpoint": "3226a9f7e758ace7a4ca885c26a19d816b22f51df89691eae82f1b2709154f09",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 117470,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 6,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3307,
+        "checkpoint": "11514fdcb3768dcbcaaa690ed090fd22ff35a45870de7e7c4668b04edaf13bd3",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 95471,
+        "aggregation_ms": 79
+      },
+      {
+        "round": 7,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3672,
+        "checkpoint": "961b1cdee0ae945042c739d74b3227dd27e14070ff28b8c65738df1528edea30",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 82109,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 8,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3714,
+        "checkpoint": "42bf7875e0bcb621fd10563322051c35b8ecf604290a0d89e06ce6ffad5dbf6c",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 149880,
+        "aggregation_ms": 60
+      },
+      {
+        "round": 9,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3748,
+        "checkpoint": "46cb08c21724e083cbdc41db6f0ef9fcd9aace47b871a8f0e0a02497957e86ec",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 351778,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 10,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3813,
+        "checkpoint": "c3fa042f0eb33d09a10e36609cced5d108905b2ec3d843876299dcc953ad3f49",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 151040,
+        "aggregation_ms": 61
+      }
+    ]
+  },
+  "research": {
+    "peft_tensors_equal": 104,
+    "peft_schema_hash": null,
+    "wall_ms": 16599277,
+    "rows_committed": 1500,
+    "initial_B_zero": false,
+    "supervised_tokens": 172536,
+    "final_hash": "031260b8b6c8e00f513ee80c3401cfa3f07173aa5a85a57583a81660b1ea9f11",
+    "source_revision": "ef287ce8b4b5f858eaf679e9d6402265beb8624f",
+    "summary": [
+      {
+        "round": 1,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3725,
+        "checkpoint": "7a79bbf5616591ba468f81b943a98f90174d0aab55b96e3124f22155f1069a43",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 204098,
+        "aggregation_ms": 64
+      },
+      {
+        "round": 2,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3657,
+        "checkpoint": "0deda5536baa43f36f67132388fcb23370fa90fe2ff1609aad081b5e527e7741",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 151514,
+        "aggregation_ms": 64
+      },
+      {
+        "round": 3,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2792,
+        "checkpoint": "c2c890656047d6888bad6fc18e08545f40e839a48043d0a89e70c20350d6f992",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 193351,
+        "aggregation_ms": 68
+      },
+      {
+        "round": 4,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3613,
+        "checkpoint": "79fff121342c78100d5de16b0f6a10b4c8681fe721177a01f007e27966ea8a8d",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 79022,
+        "aggregation_ms": 59
+      },
+      {
+        "round": 5,
+        "accepted_attempt": 1,
+        "supervised_tokens": 4183,
+        "checkpoint": "addde392b132dfd62dfe84a5627f46f015c86cabe4ede524a49be50e7f5f68be",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 189021,
+        "aggregation_ms": 60
+      },
+      {
+        "round": 6,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3850,
+        "checkpoint": "b425fb7ed3db3c09c37352b1d82419e2e11002e4b108342b61892718ff487247",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 373183,
+        "aggregation_ms": 69
+      },
+      {
+        "round": 7,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3925,
+        "checkpoint": "110893e0589619a382fcb0abfd9d321cecd26eb2bcd29a92ddf8381ef528b456",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 48280,
+        "aggregation_ms": 68
+      },
+      {
+        "round": 8,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3468,
+        "checkpoint": "7a826002d45ed8c6b8157a1c5a0389cf6a63196b63b7f2aea7cd37169699b2f3",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 379670,
+        "aggregation_ms": 64
+      },
+      {
+        "round": 9,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3485,
+        "checkpoint": "8bc2d017196fc289b08e225782e21a0768ac6bc8df4fe95691efbf30cddcbb57",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 112080,
+        "aggregation_ms": 65
+      },
+      {
+        "round": 10,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3440,
+        "checkpoint": "c2c241ed2ecbd90e7f33d80e566562a61d2eda7e573933b0555a4dd5d79a7f71",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 187096,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 11,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3385,
+        "checkpoint": "88185334c7df733623fe4476530870a9dab7b8925b362d80d5a61292b4464469",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 155700,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 12,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3262,
+        "checkpoint": "404c0a98c3e893bd0a9b9c6a49c79cd400ab433ed4ffcb1bd1080686f8da8069",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 370456,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 13,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3142,
+        "checkpoint": "bfdd56127d3131cccfde1afc17a9ba69295192896b3934a4b1db8f503849c504",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 111401,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 14,
+        "accepted_attempt": 2,
+        "supervised_tokens": 3586,
+        "checkpoint": "23c619a7a38d3394a122e4378fe26c56ee5457e62e8705224d1aa7d2db96c1b4",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 357033,
+        "aggregation_ms": 69
+      },
+      {
+        "round": 15,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3268,
+        "checkpoint": "521a619db111536a8028774aa4c18cc5c7a6dc3b217f7ee3ac5430e292228089",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 188636,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 16,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3806,
+        "checkpoint": "fadccac4ac8bc299d76acff010ff16b3801fa5e01b76410eb92eabd6c50ca5ca",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 82389,
+        "aggregation_ms": 81
+      },
+      {
+        "round": 17,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3214,
+        "checkpoint": "e23ff29de7e9e4cc727e8e20706ea113b0d4da54975ee877ec1aae70ef885354",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 188115,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 18,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3600,
+        "checkpoint": "4eed165c25977be3ddeb8ff6e445a97c0cfbc949586a7ac8447b18c175cebfd8",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 144642,
+        "aggregation_ms": 71
+      },
+      {
+        "round": 19,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3261,
+        "checkpoint": "094848127bfe9554bf48a9a19e7197f1dd95432da044548a2bbb76678d290203",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 48434,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 20,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2730,
+        "checkpoint": "cb4442977ec730032fc07ba5cc8cdc43d8ac0b062e552272186b8a41c69a6da3",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 187934,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 21,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3271,
+        "checkpoint": "882dbfc48faec990930d0ff044c03b9689ec5f97dd34db6b326167907c5e31da",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 209883,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 22,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3517,
+        "checkpoint": "627ea05f692c0f4ecd88d12c08bbf12e456a5a6262849ad2a3252c0f57e55dea",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 112792,
+        "aggregation_ms": 59
+      },
+      {
+        "round": 23,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2898,
+        "checkpoint": "d2371d34fd6a54279b185e42affa111151fea2d9dc584fdc3c980fd6f256dd8d",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 609385,
+        "aggregation_ms": 70
+      },
+      {
+        "round": 24,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3179,
+        "checkpoint": "053abe4889bc1e9b27cb0097a19572441ddfa081370e877322d2c800ddddc57d",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 80143,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 25,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3171,
+        "checkpoint": "3a894c10d3f1ebcd311b9c17d8c4db599ccbc9f1048dbf5f8b368bed26e40332",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 149847,
+        "aggregation_ms": 71
+      },
+      {
+        "round": 26,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3610,
+        "checkpoint": "4f9129daedc264734baa6085ddf6a2daed47801248e0950d5a929c5cff4739c1",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 86105,
+        "aggregation_ms": 73
+      },
+      {
+        "round": 27,
+        "accepted_attempt": 3,
+        "supervised_tokens": 2443,
+        "checkpoint": "ab2da5928f83f5cb1ada5f65289fd5f2b7564b293bee83dba84fbcd6db36747f",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 473578,
+        "aggregation_ms": 75
+      },
+      {
+        "round": 28,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3585,
+        "checkpoint": "af3c95a068e46fd2cc8bd3f8dfd48c3c9d7bd530017c1c6ed5f30a41905638b7",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 296388,
+        "aggregation_ms": 71
+      },
+      {
+        "round": 29,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3599,
+        "checkpoint": "ebb80c620330465266c5eb8c252b592d11d18f6db9c922696cb0e8fab081aea5",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 439110,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 30,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3182,
+        "checkpoint": "505e31e0348164dc04cb73b5b0d491ef080170de65705b4e1563fafe98362f25",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 84909,
+        "aggregation_ms": 59
+      },
+      {
+        "round": 31,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3610,
+        "checkpoint": "11050390759ba86ab57967c509aba69640dc1d045f7ffe466d7f60fe9b68ceab",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 355360,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 32,
+        "accepted_attempt": 1,
+        "supervised_tokens": 4159,
+        "checkpoint": "c859771a8382869997693716c74ba663822b8682803a9d142ca5e5d95377296d",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 80419,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 33,
+        "accepted_attempt": 1,
+        "supervised_tokens": 4291,
+        "checkpoint": "5e3b76d07e3e953532178c7ad6b6250b02bd26730b14078517575fa0fc1fb6eb",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 155711,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 34,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2841,
+        "checkpoint": "1767666c310cdcef31324769af06c1233cd99d0dd4ef2707fd341f29f84d9d13",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 49792,
+        "aggregation_ms": 66
+      },
+      {
+        "round": 35,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3649,
+        "checkpoint": "011bf30a9fc1a9f32d681dacb678aa43b2884bbf345ea9a42d75c8db0156d282",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 192673,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 36,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3777,
+        "checkpoint": "179928100cad02f991f394f43a7cab1a80127714de90b1349a36cdb2469b52ad",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 82892,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 37,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3584,
+        "checkpoint": "1c7e0b86d3c7c01ecf88709e2db455a3b5122ce5c9c7113cfe022920d5b1ac28",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 113805,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 38,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3861,
+        "checkpoint": "92d428b1eba9abecf149829216cc86fb5483a38978c6ef67027a59d7184c1971",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 63080,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 39,
+        "accepted_attempt": 1,
+        "supervised_tokens": 4011,
+        "checkpoint": "67176196e3a1940f06598634642b145d8c45e37f072f23a1308dc6082814578a",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 196161,
+        "aggregation_ms": 61
+      },
+      {
+        "round": 40,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3181,
+        "checkpoint": "0a1d768f4a011ea3447144cc7594fb19ccc2378205921b509e18fc9cb3d8d53e",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 541802,
+        "aggregation_ms": 69
+      },
+      {
+        "round": 41,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3936,
+        "checkpoint": "07f1128e34586075bd9894b1b4d1953a592ee639fe6982265906a25e0e215899",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 149406,
+        "aggregation_ms": 71
+      },
+      {
+        "round": 42,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3584,
+        "checkpoint": "2ccd9eaf74e21d2702f5286aa3530bb3d40f1f4def7f9d56448e26e4eb140c33",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 110595,
+        "aggregation_ms": 71
+      },
+      {
+        "round": 43,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3421,
+        "checkpoint": "c7b8bd7451d512c4d334d9a1e55523d66faed453bf988d712cd3fa84b7fdb848",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 46529,
+        "aggregation_ms": 67
+      },
+      {
+        "round": 44,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2839,
+        "checkpoint": "d3acad049d129cf1a696a17a8462819d10b7ec4873102851d336754051a2b94f",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 118768,
+        "aggregation_ms": 66
+      },
+      {
+        "round": 45,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3166,
+        "checkpoint": "f2131cc56952283f0058c3276cdd000221aba15c0c34d875b6cc2396f7ac4e5c",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 115015,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 46,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3373,
+        "checkpoint": "43288d23ede8f5800139cdd3fed8524e4ba6d27cbfa49a24fdd38f779d4bbbda",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 557964,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 47,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3140,
+        "checkpoint": "e95508f9fed6567d5fac15a838c2848e8ff0687114aa6d072ac67c4cc8dab3dd",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 111589,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 48,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3797,
+        "checkpoint": "2b11246dbc6ac2010d6d3dcb11a9b324875aca90ee3e333f5ec9f5035d051e31",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 146125,
+        "aggregation_ms": 63
+      },
+      {
+        "round": 49,
+        "accepted_attempt": 1,
+        "supervised_tokens": 3503,
+        "checkpoint": "47092d859582ef3920fd6d6e3db3a76659afdb99005b23a9bfb0df2740f38900",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 111344,
+        "aggregation_ms": 62
+      },
+      {
+        "round": 50,
+        "accepted_attempt": 1,
+        "supervised_tokens": 2966,
+        "checkpoint": "031260b8b6c8e00f513ee80c3401cfa3f07173aa5a85a57583a81660b1ea9f11",
+        "frozen_a_hash": "2792a76f54aad26dca51e1d18e7a25a898549df9148695549ce11648bd100cdc",
+        "round_wall_ms": 480356,
+        "aggregation_ms": 62
+      }
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use Kvalah in research, please cite this software."
+title: "Kvalah: Local AI Agent and Distributed AI Research Platform"
+type: software
+authors:
+  - family-names: Abdullaev
+    given-names: Enver
+repository-code: "https://github.com/AranAragan/kvalah"
+license: MIT
