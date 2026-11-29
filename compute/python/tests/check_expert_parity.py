@@ -213,6 +213,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--torch-device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mlx-device", choices=("cpu", "gpu"))
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kvalah-expert-parity-") as tmp:
         checkpoint = Path(tmp) / "parent.safetensors"
@@ -220,8 +221,12 @@ def main():
         report = [verify("torch", torch_fixture, args.torch_device, checkpoint)]
         if args.mlx_device:
             report.append(verify("mlx", mlx_fixture, args.mlx_device, checkpoint))
-    print(json.dumps({"classification": "deterministic FP32 fixture", "atol": ATOL, "rtol": RTOL,
-                      "optimizer_reset": "per_job", "backends": report}, indent=2))
+    encoded = json.dumps({"classification": "deterministic FP32 fixture", "atol": ATOL, "rtol": RTOL,
+                          "optimizer_reset": "per_job", "backends": report}, indent=2)
+    if args.out:
+        args.out.write_text(encoded + "\n", encoding="utf-8")
+    else:
+        print(encoded)
 
 
 if __name__ == "__main__":

@@ -101,6 +101,25 @@ try{
   }
   await app.click('[data-act=fusion-nav][data-arg=evaluation]');
   assert.ok(await app.evaluate(`document.querySelector('#computeContent').textContent.includes(${JSON.stringify(completed.validation.rows_sha256)})`));
+  await app.click('[data-act=fusion-nav][data-arg=experts]');
+  await app.click('[data-act=fusion-history]');
+  await until(()=>app.evaluate('Boolean(document.querySelector("#fxCompareLeft"))'),'checkpoint history');
+  await app.click('[data-act=fusion-compare]');
+  await until(()=>app.evaluate('document.querySelector("[data-fusion-comparison]").textContent.includes("Identical frozen tensors")'),'frozen comparison');
+  await app.shot(path.join(output,'fusion-checkpoint-history.png'));
+  await app.click('[data-act=fusion-version-evaluate]');
+  await until(async()=>app.evaluate('document.querySelector("[data-dialog-error]")?.parentElement.textContent.includes("torch-cpu-test")'),'stored Validation measurement');
+  const source=(await state()).experts.find(e=>e.key==='code');
+  await app.click('[data-act=fusion-fork-dialog][data-arg$="|1"]');
+  await set('fxBranchKey','code_control');await set('fxBranchLr','0.0001');
+  await app.shot(path.join(output,'fusion-checkpoint-branch.png'));
+  await app.click('[data-act=fusion-fork]');
+  await until(async()=>(await state()).experts.some(e=>e.key==='code_control'),'independent branch');
+  const forked=(await state()).experts.find(e=>e.key==='code_control');
+  assert.equal(forked.branch.source_expert,source.id);
+  assert.equal(forked.branch.source_version,1);
+  assert.equal(forked.training.lr,.0001);
+  assert.equal((await state()).experts.find(e=>e.id===source.id).checkpoint.hash,source.checkpoint.hash);
   assert.deepEqual(app.errors,[]);
   console.log('Fusion desktop smoke passed');
 }finally{clearInterval(pulse);await worker?.stop();app.quit();}

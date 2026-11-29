@@ -4,6 +4,7 @@ import {fail} from '../protocol/errors.mjs';
 const MiB=1024**2;
 export const UNIFIED_MEMORY_VERSION=1;
 export const MLX_MEMORY_METHOD='darwin-task-vm-info-v1';
+export const MLX_MEMORY_QUANTIZATION='mlx-affine-4bit-g64';
 export const CALIBRATION_MAX_AGE_MS=7*24*3600*1000;
 const bytes=n=>Number.isSafeInteger(n)&&n>=0;
 const pressures=new Set(['normal','warning','critical']);
@@ -29,17 +30,17 @@ export function runtimeIdentity(r){
   return obj.os&&obj.python&&obj.sidecar&&obj.kvalah?obj:null;
 }
 
-export function mlxMemoryProfile({device,digest,precision,runtime,variant,revision,schema,quantization,context,training,mask}){
+export function mlxMemoryProfile({device,digest,precision,runtime,variant,revision,architecture,schema,quantization,context,training,mask}){
   const rt=runtimeIdentity(runtime);
-  if(!shortText(device)||!rt?.mlx||rt.os!=='darwin'||!rt.os_version||!isHex64(digest)||!isHex64(schema)||
-    !shortText(precision)||!shortText(variant)||!shortText(revision)||!shortText(quantization)||
+  if(!shortText(device)||!rt?.mlx||rt.os!=='darwin'||!rt.os_version||!isHex64(digest)||!isHex64(architecture)||!isHex64(schema)||
+    !shortText(precision)||variant!=='mlx-4bit'||!shortText(revision)||quantization!==MLX_MEMORY_QUANTIZATION||
     !Number.isSafeInteger(context)||context<2||context>8192||!training||
     !['adamw','sgd'].includes(training.optimizer)||!Number.isFinite(training.lr)||training.lr<=0||training.lr>1||
     !Number.isFinite(training.clip)||training.clip<=0||training.clip>100||!Number.isSafeInteger(training.local_steps)||
     training.local_steps<1||training.local_steps>10000||!Number.isSafeInteger(training.grad_accum)||
     training.grad_accum<1||training.grad_accum>128||!(mask==null||Array.isArray(mask)&&mask.length>0&&mask.length<=4096&&
       mask.every(v=>shortText(v))&&new Set(mask).size===mask.length))return null;
-  return {device,backend:'mlx',digest,precision,runtime:rt,variant,revision,schema,quantization,context,
+  return {device,backend:'mlx',digest,precision,runtime:rt,variant,revision,architecture,schema,quantization,context,
     training:{optimizer:training.optimizer,lr:training.lr,clip:training.clip,local_steps:training.local_steps,grad_accum:training.grad_accum,
       ...(training.optimizer==='adamw'?{betas:[0.9,0.999],eps:1e-8,weight_decay:0.01,bias_correction:true}:null)},
     mask:mask==null?null:[...mask].sort()};

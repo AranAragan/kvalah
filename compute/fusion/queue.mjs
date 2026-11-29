@@ -12,7 +12,7 @@ import {aggregateTensorFiles,checkUpdateFile,createTensorFile} from './tensor-fi
 import {hashFile} from './stream.mjs';
 import {adaptiveStepCap,partitionExpertLayers,planRound,trainingPlan} from './round-plan.mjs';
 import {fusionDecision,fusionEligibility} from './eligibility.mjs';
-import {mlxMemoryProfile,runtimeIdentity,verifyMlxCalibration} from './unified-memory.mjs';
+import {MLX_MEMORY_QUANTIZATION,mlxMemoryProfile,runtimeIdentity,verifyMlxCalibration} from './unified-memory.mjs';
 
 const ttl=2*60*1000;
 const decode=x=>JSON.parse(x);
@@ -108,8 +108,9 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   function memoryProfile(expert,cfg,task,device,digest){
     const c=device.capabilities??{};
     if(c.backend==='mlx')return mlxMemoryProfile({device:device.id,digest,precision:c.precision,runtime:c.runtime,
-      revision:expert.base.revision,variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id,schema:expert.schema_sha256,
-      quantization:expert.quantization,context:cfg.maxLength,training:{...expert.training,local_steps:task.steps??expert.training.local_steps},mask:task.parameter_mask});
+      revision:expert.base.revision,variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id,
+      architecture:expert.base.architecture_sha256,schema:expert.schema_sha256,quantization:MLX_MEMORY_QUANTIZATION,
+      context:cfg.maxLength,training:{...expert.training,local_steps:task.steps??expert.training.local_steps},mask:task.parameter_mask});
     if(!device.runtime_version||!c.precision||!digest)return null;
     return {device:device.id,backend:c.backend,digest,precision:c.precision,runtime:device.runtime_version,revision:expert.base.revision,
       model_variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id??null,expert_quantization:expert.quantization,

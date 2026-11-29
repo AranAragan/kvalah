@@ -433,22 +433,29 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       async function permitLoop(e){
         if(current.sleepMs>0){setState('TRAINING','throttle');await sleep(Math.min(current.sleepMs,2147483647),signal);accountNow();}
         let cacheReleased=false;
-        for(;;){
-          if(stopping||lease.signal.aborted){if(!stopSent){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:stopping?'stopping':'lease_lost'});}return;}
-          if(fusionArgs&&!governor.policy.fusion_training){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:'policy:fusion_disabled'});return;}
-          let d=governor.decide({phase:e.step===0?'preflight':'compute'});
-          if(d.run&&fusionArgs&&runtime.backend==='mlx'){
+        const stepDecision=()=>{
+          const d=governor.decide({phase:e.step===0?'preflight':'compute'});
+          if(d.run&&fusionArgs&&nativeMlx){
             const s=governor.sensors,budget=unifiedBudgetFromSensors(s,governor.policy);
-            if(!budget||!validSampleAge(now()-(s.ram_observed_at??NaN)))d={run:false,reason:'sensor_unavailable_memory'};
-            else if(budget.available_bytes<budget.reserve_bytes)d={run:false,reason:'low_memory'};
+            if(!budget||!validSampleAge(now()-(s.ram_observed_at??NaN)))return {run:false,reason:'sensor_unavailable_memory'};
+            if(budget.available_bytes<budget.reserve_bytes)return {run:false,reason:'low_memory'};
+          }
+          return d;
+        };
+        for(;;){
+          if(stopSent)return;
+          if(stopping||lease.signal.aborted){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:stopping?'stopping':'lease_lost'});return;}
+          if(fusionArgs&&!governor.policy.fusion_training){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:'policy:fusion_disabled'});return;}
+          let d=stepDecision();
+          if(d.run&&fusionArgs){
+            try{await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});}
+            catch(error){if(!stopSent){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});}return;}
+            if(stopSent||stopping||lease.signal.aborted||!governor.policy.fusion_training)continue;
+            d=stepDecision();
           }
           if(d.run){
             if(e.step===0&&recheck)try{recheck();}catch(error){
               stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:current.releaseReason??error.code});return;
-            }
-            if(fusionArgs){
-              try{await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});}
-              catch(error){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});return;}
             }
             pausedSince=null;setState('TRAINING');sidecar.send({cmd:'permit',id:e.id});return;
           }
@@ -622,6 +629,10 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         checkpoint_sha256:f.parent,rows_sha256:files.train.hash,max_length:f.max_length,training:f.training,expected_supervised_tokens:f.expected_tokens,
         ...(f.parameter_mask?{parameter_mask:f.parameter_mask}:{}),
         paths:{model_dir:runtime.model_dir,checkpoint:files.expert.file,rows:files.train.file,result:resultPath}},checkMemory);
+      if(nativeMlx&&governor.sensors.memory_pressure==='critical'){
+        current.releaseReason='RESOURCE_POLICY_BLOCKED';
+        throw new ComputeError('STOPPED','critical memory pressure before staging the Fusion update');
+      }
       if(trained.steps!==m.local_steps||trained.supervised_tokens!==f.expected_tokens||trained.frozen_unchanged!==true)
         throw new ComputeError('TOKEN_MISMATCH','Fusion result differs from its supervised budget');
       const saved=outbox.putFile(m,resultPath,trained.sha256,{tokens:trained.supervised_tokens,telemetry:{...current.telemetry,

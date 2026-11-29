@@ -7,6 +7,7 @@ import os from 'node:os';
 import dgram from 'node:dgram';
 import {isIPv4} from 'node:net';
 import path from 'node:path';
+import app from '../package.json' with {type:'json'};
 import {createGovernor} from './governor/governor.mjs';
 import {DEFAULT_POLICY,nominalMonthlyHours} from './governor/policy.mjs';
 import {startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
@@ -27,7 +28,7 @@ import {parsePairing} from './worker/client.mjs';
 import {buildExpert,detectBase} from './fusion/builder.mjs';
 import {normalizeExpert} from './fusion/registry.mjs';
 import {hashJSON} from './protocol/hash.mjs';
-import {CALIBRATION_MAX_AGE_MS,MLX_MEMORY_METHOD,UNIFIED_MEMORY_VERSION,mlxMemoryProfile,runtimeIdentity,
+import {CALIBRATION_MAX_AGE_MS,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION,UNIFIED_MEMORY_VERSION,mlxMemoryProfile,runtimeIdentity,
   unifiedBudgetFromSensors,verifyMlxCalibration} from './fusion/unified-memory.mjs';
 export const CONSENT_REVISION='kc2-consent-2026-11-1';
 export const VERSION='0.3.0';
@@ -148,15 +149,15 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   async function ensureIdentity(){identity=(await getIdentity())||await createIdentity(path.join(dir,'identity'),secretBox);return identity;}
   function capabilities(){
     const p=st.runtime?.probe||{};
-    const runtime=runtimeIdentity({os:platform,os_version:os.release(),python:p.python,
-      mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:VERSION});
+    const runtime=runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
+      mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
     return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
       runtime,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
       preflight_peak_bytes:st.preflight?.peak_reserved_bytes??st.preflight?.mlx_peak_bytes??null,
       variants:st.model?[{profile_id:st.profile_id,variant_id:st.model.variant_id,files_digest:st.model.files_digest}]:[],
-      runtime_version:`kvalah-compute/${VERSION} python/${p.python||'?'} ${p.torch?'torch/'+p.torch:''}${p.mlx?'mlx/'+p.mlx:''}`.trim()};
+      runtime_version:[`kvalah-compute/${VERSION}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
   }
   async function startWorker(){
     if(worker)return;
@@ -286,7 +287,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(!st.model?.architecture_ok)fail('MODEL_REQUIRED','verify the local MLX model');
     if(st.link&&!consentFor(st.link))fail('CONSENT_REQUIRED','accept the active project consent first');
     if(inferenceRequests)fail('PAUSED','the local Fusion runtime is busy');
-    const model=detectBase(st.model),context=input.max_length??64;
+    const model=detectBase(st.model,{packedMlx:true}),context=input.max_length??64;
     const layers=input.layers??[model.layers-1];
     if(![64,128,256,512,1024].includes(context)||context>model.context||!Array.isArray(layers)||layers.length>8)
       fail('INVALID_SCHEMA','unsupported Fusion probe context or layer count');
@@ -347,8 +348,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
           rank:expert.rank,alpha:expert.alpha,intermediate:input.intermediate??256,training_mode:input.training_mode}},signal);
       const c=capabilities(),device=(await getIdentity())?.device_id??null;
       const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,
-        revision:st.model.pinned?.source_revision??model.source_revision??null,variant:st.model.variant_id,
-        quantization:expert.quantization,schema:expert.schema_sha256,context,training:expert.training,mask});
+        revision:PINNED[st.profile_id]?.['cuda-nf4']?.source_revision,variant:st.model.variant_id,architecture:model.architecture_sha256,
+        quantization:MLX_MEMORY_QUANTIZATION,schema:expert.schema_sha256,context,training:expert.training,mask});
       const samples=run.samples.map(s=>{
         const observed=platformSamples.get(s.residency);
         return {...s,pressure:observed?.normal?'normal':null,system_available_start_bytes:observed?.start??null,

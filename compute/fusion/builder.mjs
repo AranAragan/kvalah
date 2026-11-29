@@ -12,7 +12,7 @@ function readExact(fd,buffer,offset){
   if(fs.readSync(fd,buffer,0,buffer.length,offset)!==buffer.length)fail('MODEL_UNVERIFIED','truncated safetensors header');
 }
 
-function countWeights(file,tensorNames){
+function countWeights(file,tensorNames,packedMlx){
   const stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.isSymbolicLink()||stat.size<10)fail('MODEL_UNVERIFIED','invalid weight shard');
   const fd=fs.openSync(file,'r');
@@ -27,13 +27,16 @@ function countWeights(file,tensorNames){
     const ranges=[];
     for(const [name,t] of Object.entries(data)){
       if(name==='__metadata__')continue;
+      const packed=packedMlx&&t?.dtype==='U32'&&name.endsWith('.weight')&&t.shape?.length===2;
+      const itemBytes=packed?4:logicalTypes.get(t?.dtype);
       if(!t||tensorNames.has(name)||!Array.isArray(t.shape)||!t.shape.every(n=>Number.isSafeInteger(n)&&n>0)||
-         !logicalTypes.has(t.dtype)||!Array.isArray(t.data_offsets)||t.data_offsets.length!==2)fail('MODEL_UNVERIFIED','builder needs dense floating-point weight shapes');
+         !itemBytes||!Array.isArray(t.data_offsets)||t.data_offsets.length!==2)fail('MODEL_UNVERIFIED','unsupported model weight layout');
       const [start,end]=t.data_offsets,n=t.shape.reduce((a,b)=>a*b,1);
-      if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end-start!==n*logicalTypes.get(t.dtype)||end>stat.size-bytes-8)
+      if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end-start!==n*itemBytes||end>stat.size-bytes-8)
         fail('MODEL_UNVERIFIED','weight shape and offsets disagree');
-      ranges.push([start,end]);tensorNames.add(name);count+=n;
-      if(textPrefix.test(name))text+=n;
+      const logical=packed?n*8:n;
+      ranges.push([start,end]);tensorNames.add(name);count+=logical;
+      if(textPrefix.test(name))text+=logical;
     }
     let end=0;
     for(const range of ranges.sort((a,b)=>a[0]-b[0])){
@@ -45,7 +48,7 @@ function countWeights(file,tensorNames){
   }finally{fs.closeSync(fd);}
 }
 
-export function detectBase(model){
+export function detectBase(model,{packedMlx=false}={}){
   if(!model?.architecture_ok||!isHex64(model.files_digest)||!path.isAbsolute(model.model_dir??''))return null;
   const root=fs.realpathSync(model.model_dir);
   const resolveFile=name=>{
@@ -57,6 +60,11 @@ export function detectBase(model){
   const configFile=resolveFile('config.json');
   if(fs.statSync(configFile).size>1024**2)fail('MODEL_UNVERIFIED','oversized model configuration');
   const cfg=JSON.parse(fs.readFileSync(configFile,'utf8')),text=cfg.text_config??cfg;
+  if(packedMlx){
+    const quant=cfg.quantization??cfg.quantization_config;
+    if(model.variant_id!=='mlx-4bit'||quant?.bits!==4||quant.group_size!==64||(quant.mode??'affine')!=='affine')
+      fail('MODEL_UNVERIFIED','Native MLX Preflight requires the compatible affine 4-bit model');
+  }
   const arch={layers:text.num_hidden_layers,width:text.hidden_size,intermediate:text.intermediate_size,
     vocab:text.vocab_size,context:text.max_position_embeddings,kv_width:text.num_key_value_heads*(text.head_dim??text.hidden_size/text.num_attention_heads)};
   if(Object.values(arch).some(n=>!Number.isSafeInteger(n)||n<1)||arch.layers>1024||arch.width>32768)fail('MODEL_UNVERIFIED','model does not describe a supported text architecture');
@@ -64,7 +72,7 @@ export function detectBase(model){
   const files=fs.readdirSync(root).filter(name=>/^[\w.-]+\.safetensors$/.test(name)).sort();
   if(!files.length||files.length>128)fail('MODEL_UNVERIFIED','weight shards are missing or excessive');
   const counts=files.reduce((total,name)=>{
-    const p=countWeights(resolveFile(name),tensorNames);
+    const p=countWeights(resolveFile(name),tensorNames,packedMlx);
     return {count:total.count+p.count,text:total.text+p.text};
   },{count:0,text:0});
   // Match central Compute tokenization fingerprint for identically configured tokenizer files.

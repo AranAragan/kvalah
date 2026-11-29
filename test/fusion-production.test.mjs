@@ -23,7 +23,7 @@ import {createFusionQueue} from '../compute/fusion/queue.mjs';
 import {indexStoredFile} from '../compute/fusion/stream.mjs';
 import {applyFusionCalibration,fusionFootprint,fusionMemoryMinimum,fitsFusionMemory} from '../compute/fusion/admission.mjs';
 import {fusionEligibility} from '../compute/fusion/eligibility.mjs';
-import {assessUnifiedMemory,mlxMemoryProfile,unifiedBudget,unifiedRequirements,MLX_MEMORY_METHOD} from '../compute/fusion/unified-memory.mjs';
+import {assessUnifiedMemory,mlxMemoryProfile,unifiedBudget,unifiedRequirements,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION} from '../compute/fusion/unified-memory.mjs';
 import {adaptiveStepCap,partitionExpertLayers,planRound} from '../compute/fusion/round-plan.mjs';
 import {parseNvidiaLine} from '../compute/governor/sensors.mjs';
 import {createFusionStoragePeer,storageManifest} from '../compute/fusion/storage-peer.mjs';
@@ -31,6 +31,30 @@ import {createFusionStoragePeer,storageManifest} from '../compute/fusion/storage
 const py=python(['torch','transformers','safetensors','numpy']);
 const training={optimizer:'sgd',lr:.01,local_steps:2,grad_accum:1,clip:1};
 const rows=[{input_ids:[1,5,7,9],target_mask:[0,0,1,1]},{input_ids:[1,6,8,9],target_mask:[0,0,0,1]}];
+
+test('the native MLX memory probe inspects packed 4-bit shards with the dense source architecture',()=>{
+  const root=tmp('fusion-packed-mlx-'),pack=path.join(root,'packed'),dense=path.join(root,'dense');
+  const q={bits:4,group_size:64,mode:'affine'};
+  const config={model_type:'mistral3',text_config:{model_type:'ministral3',num_hidden_layers:1,hidden_size:64,
+    intermediate_size:128,vocab_size:32,max_position_embeddings:256,num_key_value_heads:1,num_attention_heads:1,head_dim:64}};
+  const name='language_model.model.layers.0.mlp.down_proj.weight';
+  for(const dir of [pack,dense]){
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify(dir===pack?{...config,quantization:q}:config));
+    fs.writeFileSync(path.join(dir,'tokenizer.json'),'{}');
+  }
+  const header=Buffer.from(JSON.stringify({[name]:{dtype:'U32',shape:[2,8],data_offsets:[0,64]}}).padEnd(112,' '));
+  const prefix=Buffer.alloc(8);prefix.writeBigUInt64LE(BigInt(header.length));
+  fs.writeFileSync(path.join(pack,'model.safetensors'),Buffer.concat([prefix,header,Buffer.alloc(64)]));
+  fs.writeFileSync(path.join(dense,'model.safetensors'),encode({[name]:{shape:[2,64],data:new Float32Array(128)}}));
+  const model={architecture_ok:true,files_digest:'9'.repeat(64),model_dir:pack,variant_id:'mlx-4bit'};
+  assert.throws(()=>detectBase(model),{code:'MODEL_UNVERIFIED'});
+  const inspected=detectBase(model,{packedMlx:true}),original=detectBase({...model,model_dir:dense,variant_id:'cuda-nf4'});
+  assert.equal(inspected.architecture_sha256,original.architecture_sha256);
+  assert.equal(inspected.parameters,original.parameters);
+  fs.writeFileSync(path.join(pack,'config.json'),JSON.stringify({...config,quantization:{...q,group_size:32}}));
+  assert.throws(()=>detectBase(model,{packedMlx:true}),{code:'MODEL_UNVERIFIED'});
+});
 
 test('adaptive layer partition honors different device limits and keeps the expert schema intact',()=>{
   const names=Array.from({length:4},(_,i)=>`layers.${i}.fusion.B`);
@@ -84,7 +108,7 @@ test('MLX calibration requires explicit trust, exact device/runtime/profile and 
     tensors:['A','B'].map(k=>({name:'layers.0.fusion.'+k,dtype:'F32',shape:k==='A'?[2,4]:[4,2]})),
     runtimes:['mlx'],license:'CC0-1.0',dataset_sha256:digest,training});
   const profile=mlxMemoryProfile({device:id,digest,precision:caps.precision,runtime,variant:'mlx-4bit',revision:base.revision,
-    schema:expert.schema_sha256,quantization:expert.quantization,training,context:64,mask:null});
+    architecture:base.architecture_sha256,schema:expert.schema_sha256,quantization:MLX_MEMORY_QUANTIZATION,training,context:64,mask:null});
   const sample=(residency,baseline)=>({residency,pressure:'normal',baseline_footprint_bytes:baseline,model_loaded_footprint_bytes:800*MiB,
     installed_footprint_bytes:900*MiB,peak_footprint_bytes:GiB,additional_peak_bytes:GiB-baseline,mlx_baseline_active_bytes:baseline,
     mlx_active_bytes:600*MiB,mlx_cache_bytes:0,mlx_peak_bytes:800*MiB,system_available_start_bytes:4*GiB,
@@ -118,6 +142,81 @@ test('MLX calibration requires explicit trust, exact device/runtime/profile and 
     assert.equal(claim().decision.code,'INSUFFICIENT_RAM');
     assert.throws(()=>queue.trustMemoryCalibration(pending.id,true),{code:'INVALID_SCHEMA'});
   }finally{registry.close();}
+});
+
+test('MLX pressure during lease renewal pauses export, kills the Sidecar and preserves the accepted cursor',{
+  timeout:12000
+},async()=>{
+  const root=tmp('fusion-pressure-'),reg=openFusion(path.join(root,'fusion'));
+  const GiB=2**30,digest='b'.repeat(64),device='mac';
+  let at=Date.now(),killed=false,permits=0;
+  const governor=createGovernor({stateDir:root,now:()=>at,policy:{only_idle:false,only_ac:false,pause_on_games:false,
+    fusion_training:true,profile:'full',gpu_target_pct:100}});
+  const sense=pressure=>governor.setSensors({ram_available_bytes:12*GiB,ram_total_bytes:16*GiB,ram_source:'vm_stat',memory_pressure:pressure});
+  governor.setEnabled(true);sense('normal');
+  const caps={backend:'mlx',preflight_ok:true,preflight_max_length:64,variants:[{variant_id:'mlx-4bit',files_digest:digest}]};
+  const metrics={fusion_opt_in:1,fusion_duty_pct:100,fusion_transport_age_ms:0,ram_sample_age_ms:0,
+    fusion_cache_bytes:GiB,traffic_remaining:GiB,unified_memory:unifiedBudget({available:12*GiB,reserve:2*GiB,total:16*GiB,pressure:'normal',source:'vm_stat'})};
+  const queue=createFusionQueue(reg,{now:()=>at,devices:()=>[{id:device,state:'active',online:true,heartbeat_age_ms:0,
+    status:{eligible:true},capabilities:caps,metrics}],readTrain:(_id,_sha,start,count)=>rows.slice(start,start+count)});
+  const expert=reg.create({kind:'ffa-lora',base:{revision:'fixture',backbone_sha256:digest,architecture_sha256:digest,tokenizer_sha256:digest,layers:1,width:4,parameters:40},
+    key:'pressure',name:'Pressure',domain:'test',layers:[0],rank:2,alpha:4,
+    tensors:['A','B'].map(k=>({name:'layers.0.fusion.'+k,dtype:'F32',shape:k==='A'?[2,4]:[4,2]})),
+    runtimes:['mlx'],license:'CC0-1.0',dataset_sha256:digest,training:{...training,local_steps:1}});
+  const run=queue.start({expertId:expert.id,modelDigest:digest,backend:'mlx',maxLength:64,validation:rows,dataset:'fixture@1',trainCount:2,
+    quorum:1,devices:[device],schedule:{rounds:1,epochs:1,tokenBudget:5}});
+  const warning=Promise.withResolvers(),released=Promise.withResolvers(),next=Promise.withResolvers(),leases=[];
+  const worker=createWorker({stateDir:path.join(root,'worker'),identity:{device_id:device},link:{endpoint:'https://127.0.0.1:1',project_id:'test',fingerprint:'test'},
+    governor,now:()=>at,runtime:{backend:'mlx',files_digest:digest,model_dir:root},capabilities:()=>caps,
+    makeClient:()=>({features:['fusion-work-v2'],bytes:{in:0,out:0},syncTime:async()=>{},
+      post:async(route,body)=>{
+        if(route.startsWith('/v2/devices/'))return {session_id:'fixture',state:'active'};
+        if(route.endsWith('/claim')){
+          const reply=queue.claim(device,body);
+          if(reply.task){leases.push(reply.task.manifest);if(leases.length===2)next.resolve(reply.task.manifest);}
+          return reply;
+        }
+        const id=route.split('/')[4];
+        if(route.endsWith('/release')){const response=queue.release(device,id,body);released.resolve(body.reason);return response;}
+        assert.ok(route.endsWith('/renew'),route);
+        if(body.phase==='TRAINING'&&body.step===1&&body.loss===undefined)sense('warning');
+        return queue.renew(device,id,body);
+      },get:async(route)=>{const [, , , , id, , sha]=route.split('/');return {bytes:queue.chunk(device,id,sha)};}}),
+    startSidecar:({onEvent})=>{
+      const work=Promise.withResolvers();
+      let running=true;
+      return {get running(){return running;},call(){
+        queueMicrotask(()=>void onEvent({type:'permit_request',id:'step',step:0}));
+        return {promise:work.promise};
+      },send(message){
+        if(message.cmd==='permit'&&++permits===1)queueMicrotask(()=>{
+          void onEvent({type:'loaded',id:'step'});
+          void onEvent({type:'step',id:'step',step:1,loss:1,supervised_tokens:2,compute_ms:1});
+          void onEvent({type:'permit_request',id:'step',step:2});
+        });
+        if(message.cmd==='release_mlx_cache')warning.resolve();
+        if(message.cmd==='stop')work.reject(Object.assign(Error('test stopped'),{code:'STOPPED'}));
+      },kill(){killed=true;running=false;work.reject(Object.assign(Error('test sidecar killed'),{code:'SIDECAR_EXIT'}));},
+      async stop(){running=false;}};
+    }});
+  try{
+    worker.start();
+    await warning.promise;
+    assert.equal(worker.state.reason,'memory_warning');
+    assert.equal(permits,1,'the final export did not receive a permit');
+    sense('critical');
+    assert.equal(await released.promise,'RESOURCE_POLICY_BLOCKED');
+    assert.ok(killed);
+    assert.equal(worker.outbox.all().length,0);
+    assert.equal(reg.get(expert.id).checkpoint.hash,leases[0].parent);
+    assert.deepEqual(queue.list()[0].accepted_position,{epoch:0,index:0});
+    assert.equal(queue.list()[0].id,run.id);
+    for(let i=0;i<=10;i++){at+=1000;sense('normal');}
+    const replacement=await next.promise;
+    assert.equal(replacement.parent,leases[0].parent);
+    assert.notEqual(replacement.id,leases[0].id);
+    assert.equal(replacement.artifacts[1].sha256,leases[0].artifacts[1].sha256);
+  }finally{await worker.stop();reg.close();}
 });
 
 test('expert configuration chooses an audited context and one fixed schema before creating any checkpoint',()=>{

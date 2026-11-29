@@ -107,7 +107,7 @@ jobs:
           PYTHONPATH: compute/python
         run: |
           test "$(uname -m)" = arm64
-          python compute/python/tests/check_expert_parity.py --mlx-device cpu > fusion-fp32-mac.json
+          python compute/python/tests/check_expert_parity.py --mlx-device cpu --out fusion-fp32-mac.json
           python -c 'from kvalah_compute.darwin_memory import FootprintTrace; exec("with FootprintTrace() as trace:\n assert trace.mark() > 0\n print({\"baseline\": trace.baseline, \"peak\": trace.peak})")' > fusion-darwin-footprint.txt
       - uses: actions/upload-artifact@v7
         if: always()
