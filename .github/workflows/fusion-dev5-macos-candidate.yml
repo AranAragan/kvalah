@@ -1,0 +1,94 @@
+name: Fusion dev.5 macOS ARM64 build
+
+'on':
+  push:
+    branches:
+      - codex/build-fusion-dev5-macos-memory
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      BUILD_VERSION: 0.10.0-fusion.1.dev.5
+      SOURCE_SHA256: 0ca524110af92d9e290267e6a7ce399003940a4559212a4b00d67e9e26aa4070
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Verify the source archive
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          archive="$GITHUB_WORKSPACE/build-input/kvalah-dev5-macos-memory-source.zip"
+          printf '%s  %s\n' "$SOURCE_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/kvalah-source"
+          unzip -q "$archive" -d "$RUNNER_TEMP/kvalah-source"
+          cd "$RUNNER_TEMP/kvalah-source"
+          shasum -a 256 -c SHA256SUMS
+          test "$(node -p 'require("./package.json").version')" = "$BUILD_VERSION"
+      - name: Install locked dependencies
+        working-directory: ${{ runner.temp }}/kvalah-source
+        run: npm ci
+      - name: Build ARM64 DMG and ZIP
+        working-directory: ${{ runner.temp }}/kvalah-source
+        env:
+          CSC_FOR_PULL_REQUEST: 'true'
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!name}" ]; then unset "$name"; fi
+          done
+          if [ -z "${CSC_LINK:-}" ]; then export CSC_IDENTITY_AUTO_DISCOVERY=false; fi
+          npx electron-builder --mac dmg zip --arm64 --publish never
+      - name: Verify ARM64, the signed packages, and launch from the disk image
+        working-directory: ${{ runner.temp }}/kvalah-source
+        shell: bash
+        run: |
+          app="$PWD/release/mac-arm64/kvalah.app"
+          test "$(lipo -archs "$app/Contents/MacOS/kvalah")" = arm64
+          node --input-type=module - "$app/Contents/Resources/app" <<'NODE'
+          import {createHash} from 'node:crypto';
+          import {readFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const manifest = JSON.parse(readFileSync('DEV5_SOURCE_PROVENANCE.json', 'utf8'));
+          for (const name of manifest.changed_source_files) {
+            const expected = manifest.source_files.find(file => file.path === name).sha256;
+            const actual = createHash('sha256').update(readFileSync(join(process.argv[2], name))).digest('hex');
+            if (actual !== expected) throw new Error('Packaged source hash mismatch for ' + name);
+          }
+          console.log('Verified all seven changed application files against the source manifest.');
+          NODE
+          bash scripts/verify-mac-packages.sh release "$BUILD_VERSION" arm64 launch
+          node --input-type=module -e 'import {memorySample} from "./compute/governor/sensors.mjs"; const sample=await memorySample(); if(!Number.isSafeInteger(sample.ram_available_bytes)||sample.ram_available_bytes<0)throw Error("Missing macOS memory measurement"); console.log(JSON.stringify(sample,null,2));' | tee release/runner-memory-sample.json
+          {
+            printf 'Commit %s\nSource SHA-256 %s\n' "$GITHUB_SHA" "$SOURCE_SHA256"
+            printf 'Architecture %s\n' "$(lipo -archs "$app/Contents/MacOS/kvalah")"
+            printf 'DMG integrity, bundle signatures and launch from the mounted DMG passed.\n'
+            codesign --display --verbose=4 "$app" 2>&1
+          } | tee release/build-attestation.txt
+          cd release
+          shasum -a 256 "kvalah-$BUILD_VERSION-mac-arm64.dmg" | tee SHA256SUMS.txt
+      - name: Upload the verified Mac installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: kvalah-0.10.0-fusion.1.dev.5-mac-arm64
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/kvalah-source/release/kvalah-0.10.0-fusion.1.dev.5-mac-arm64.dmg
+            ${{ runner.temp }}/kvalah-source/release/SHA256SUMS.txt
+            ${{ runner.temp }}/kvalah-source/release/build-attestation.txt
+            ${{ runner.temp }}/kvalah-source/release/runner-memory-sample.json
