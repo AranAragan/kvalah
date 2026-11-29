@@ -23,7 +23,7 @@ export function parsePairing(s){
 }
 export const pairingString=({endpoint,fingerprint,code})=>`kvalah-compute://pair?e=${encodeURIComponent(endpoint)}&fp=${normFingerprint(fingerprint).replace(/:/g,'')}&c=${encodeURIComponent(code)}`;
 const MAX_RESPONSE=16*1024*1024;
-export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,controlMs=15000,transferMs=90000,onTraffic=()=>{},onRequest=()=>{}}){
+export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,controlMs=15000,transferMs=90000,handshakeMs=10000,onTraffic=()=>{},onRequest=()=>{}}){
   const ep=parseEndpoint(endpoint),pin=normFingerprint(fingerprint);
   let offset=0,bytesIn=0,bytesOut=0,caPem=null,handshake=null;
   let transferFailures=0,transferBlockedUntil=0;
@@ -39,7 +39,7 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
     if(caPem)return Promise.resolve();
     if(handshake)return handshake;
     handshake=new Promise((resolve,reject)=>{
-      const s=tls.connect({host:ep.host,port:ep.port,rejectUnauthorized:false,servername:/^[\d.:]+$/.test(ep.host)?undefined:ep.host,timeout:10000},()=>{
+      const s=tls.connect({host:ep.host,port:ep.port,rejectUnauthorized:false,servername:/^[\d.:]+$/.test(ep.host)?undefined:ep.host,timeout:handshakeMs},()=>{
         const c=s.getPeerCertificate(true);s.destroy();
         if(!c?.raw||normFingerprint(c.fingerprint256)!==pin)return reject(pinError());
         caPem='-----BEGIN CERTIFICATE-----\n'+c.raw.toString('base64').match(/.{1,64}/g).join('\n')+'\n-----END CERTIFICATE-----\n';resolve();

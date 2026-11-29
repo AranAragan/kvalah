@@ -20,6 +20,7 @@ import {createIdentity,fileSecretBox} from '../compute/worker/identity.mjs';
 import {createOutbox} from '../compute/worker/outbox.mjs';
 import {decode,encode} from '../compute/protocol/safetensors.mjs';
 import {hashJSON,sha256} from '../compute/protocol/hash.mjs';
+import {makeCertificate,normFingerprint} from '../compute/coordinator/tls.mjs';
 
 const repo=fileURLToPath(new URL('../',import.meta.url));
 const digest=ch=>ch.repeat(64);
@@ -289,4 +290,29 @@ test('Fusion PyTorch gradient, cache, depth and pipeline parity', {skip:!process
     cwd:repo,timeout:85000,encoding:'utf8',env:{...process.env,PYTHONPATH:path.join(repo,'compute','python')}
   });
   assert.equal(result.status,0,result.error?.message??result.stderr);
+});
+
+test('Fusion reference Pipeline uses three pinned TLS stages and commits only a complete step', {skip:!process.env.KVALAH_COMPUTE_PYTHON},t=>{
+  const root=rootFor(t);
+  const writeCert=(name,opts)=>{
+    const pk=makeCertificate(opts),certificate=path.join(root,name+'.pem'),key=path.join(root,name+'.key');
+    fs.writeFileSync(certificate,pk.cert);
+    fs.writeFileSync(key,pk.key,{mode:0o600});
+    return {certificate,key,sha:normFingerprint(pk.fingerprint).replaceAll(':','').toLowerCase()};
+  };
+  const {sha:clientSha,...client}=writeCert('controller',{client:true});
+  const pairs=Array.from({length:3},(_,i)=>{
+    const {sha:serverSha,...server}=writeCert('stage-'+i,{});
+    return [{...server,ca:client.certificate,client_sha256:clientSha,host:'127.0.0.1',port:0,cpu_consent:true},
+      {...client,ca:server.certificate,server_sha256:serverSha,host:'127.0.0.1'}];
+  });
+  fs.writeFileSync(path.join(root,'network.json'),JSON.stringify(pairs));
+  const result=spawnSync(process.env.KVALAH_COMPUTE_PYTHON,[path.join(repo,'compute','python','tests','pipeline_network_probe.py'),root],{
+    cwd:repo,timeout:85000,encoding:'utf8',env:{...process.env,PYTHONPATH:path.join(repo,'compute','python')}
+  });
+  assert.equal(result.status,0,result.error?.message??result.stderr);
+  const measured=JSON.parse(result.stdout);
+  assert.equal(measured.stages,3);
+  assert.ok(measured.recovered);
+  console.log(JSON.stringify(measured));
 });

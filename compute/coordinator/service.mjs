@@ -25,6 +25,7 @@ import {createDiskUploads} from '../fusion/upload.mjs';
 import {detectBase,selectExpertConfiguration} from '../fusion/builder.mjs';
 import {fusionEligibility} from '../fusion/eligibility.mjs';
 import {compositionJobs} from '../fusion/composition-jobs.mjs';
+import {registeredStoragePeer,storageSources} from '../fusion/storage-peer.mjs';
 export const DEFAULT_PORT=8765;
 export const FIXTURE=fileURLToPath(new URL('../fixtures/smoke-sft-v1.jsonl',import.meta.url));
 const isPrivateV4=ip=>/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/.test(ip);
@@ -39,6 +40,23 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   let server=null,timer=null,bind=null,cert=null,evalBusy=false,closed=false,fusionRegistry=null,fusionQueue=null,fusionJobs=null,fusionUploads=null,fusionEvalBusy=false,fusionRetryAt=0;
   let compositionTask=null,compositionRetryAt=0;
   const fusionDir=path.join(dir,'..','fusion');
+  function claimFusion(dev,body){
+    if(!fs.existsSync(path.join(fusionDir,'production-work')))return {task:null};
+    const result=managed().claim(dev,body);
+    if(!result.task||body.storage_downloads!==true)return result;
+    try{
+      const catalog=path.join(fusionDir,'storage-peers.json');
+      if(!fs.existsSync(catalog)||fs.statSync(catalog).size>128*1024)return result;
+      const peers=JSON.parse(fs.readFileSync(catalog,'utf8'));
+      if(!Array.isArray(peers)||peers.length>32)return result;
+      const trusted=peers.map(registeredStoragePeer),task=result.task.manifest;
+      return {...result,storage:storageSources(fusionRegistry,trusted,{device:dev,publicKey:coord.authDevice(dev).public_key,
+        task,artifact:task.artifacts.find(a=>a.kind==='expert'),at:now()})};
+    }catch(error){
+      log('Fusion storage catalog unavailable: '+(error.code??'INVALID_SCHEMA'));
+      return result;
+    }
+  }
   function managed(){
     if(fusionQueue)return fusionQueue;
     fusionRegistry??=openFusion(fusionDir);
@@ -139,7 +157,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
         result(dev,id,hash,tokens,bytes){check();return grants.result(dev,id,hash,tokens,bytes);}};
     }
     const fusionWork=isPrivateV4(bindIp)?{
-      claim:(dev,b)=>fs.existsSync(path.join(fusionDir,'production-work'))?managed().claim(dev,b):{task:null},
+      claim:claimFusion,
       renew:(...args)=>managed().renew(...args),chunk:(...args)=>managed().chunk(...args),
       release:(...args)=>managed().release(...args),
       status:(...args)=>managed().resultStatus(...args),

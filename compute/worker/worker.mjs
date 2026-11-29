@@ -20,6 +20,7 @@ import {isPrivateAddress} from '../../lan.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
 import {createStreamStore,indexArtifact,STREAM_CHUNK,checkStreamLayout} from '../fusion/stream.mjs';
 import {availableVram,fitsFusionMemory} from '../fusion/admission.mjs';
+import {createStorageDownload} from '../fusion/storage-peer.mjs';
 const sleep=(ms,signal)=>delay(ms,undefined,{signal}).catch(error=>{if(error.name!=='AbortError')throw error;});
 const jitter=ms=>ms*(0.8+Math.random()*0.4);
 const FINAL=['STALE','CONFLICT','DUPLICATE_DIFFERENT','LEASE_EXPIRED','INVALID_SCHEMA','INVALID_TENSOR','NONFINITE','UPDATE_NORM_LIMIT','TOKEN_MISMATCH','HASH_MISMATCH','NOT_OWNER','FORBIDDEN_SCOPE','UNSUPPORTED_PROTOCOL'];
@@ -498,7 +499,8 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       }
       return true;
     }
-    const r=await client.post('/v2/fusion/work/claim',{consent:true,backend:runtime.backend,model_sha256:runtime.files_digest,available_bytes:trafficRemaining()},{signal:abort.signal});
+    const r=await client.post('/v2/fusion/work/claim',{consent:true,backend:runtime.backend,model_sha256:runtime.files_digest,available_bytes:trafficRemaining(),
+      storage_downloads:governor.policy.fusion_peer_downloads},{signal:abort.signal});
     fusionWaiting=!r.task&&r.decision?.run_id?r.decision:null;
     if(!r.task)return false;
     // The signing key comes from the already pinned and authenticated coordinator connection.
@@ -546,11 +548,23 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       await client.post(`/v2/fusion/work/${f.id}/renew`,{phase:current.phase},{signal});
       for(const artifact of f.artifacts){
         checkStreamLayout(artifact);
-        const received=await disk.receive(artifact,async(part,_i,opts)=>{
-          if(!governor.policy.fusion_training||!networkDecision().run)throw new ComputeError('STOPPED','Fusion download paused by local policy');
-          return (await client.get(`/v2/fusion/work/${f.id}/parts/${part.sha256}`,{payload:true,json:false,maxPayload:opts.maxBytes,signal})).bytes;
-        },{permit:trafficRemaining,signal});
-        files[artifact.kind]={...received,hash:artifact.sha256};
+        const peer=artifact.kind==='expert'&&governor.policy.fusion_peer_downloads?createStorageDownload(r.storage,{
+          key:r.public_key,task:f.id,artifact,identity,permit:()=>governor.trafficRemaining('lan'),now:serverNow,
+          onTraffic:(bytes,direction)=>governor.accountTraffic(bytes,direction,'lan'),onEvent:ev}):null;
+        try{
+          const allowed=()=>{if(!governor.policy.fusion_training||!networkDecision().run)
+            throw new ComputeError('STOPPED','Fusion download paused by local policy');};
+          const received=await disk.receive(artifact,async(part,i,opts)=>{
+            const fallback=async()=>{
+              allowed();
+              if(trafficRemaining()<part.bytes)throw new ComputeError('TRAFFIC_CAP','checkpoint part exceeds the remaining traffic budget');
+              return (await client.get(`/v2/fusion/work/${f.id}/parts/${part.sha256}`,{payload:true,json:false,maxPayload:opts.maxBytes,signal})).bytes;
+            };
+            allowed();
+            return peer&&governor.policy.fusion_peer_downloads?peer.part(part,i,opts,fallback):fallback();
+          },{permit:trafficRemaining,signal});
+          files[artifact.kind]={...received,hash:artifact.sha256};
+        }finally{peer?.close();}
       }
       lease.check();
       const pre=governor.decide({phase:'preflight'});

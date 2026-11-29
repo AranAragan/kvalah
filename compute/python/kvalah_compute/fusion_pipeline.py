@@ -1,6 +1,7 @@
 """Reference pipeline over bounded subprocess pipes with an atomic global step boundary."""
 
 import json
+from hashlib import sha256
 import os
 import subprocess
 import sys
@@ -21,6 +22,14 @@ MAX_FRAME = 8 * 1024 * 1024
 MAX_INFLIGHT = 4
 
 
+def stage_digest(tensors):
+    h=sha256()
+    for name,value in sorted(tensors.items()):
+        h.update(json.dumps([name,str(value.dtype),list(value.shape)],separators=(",",":")).encode()+b"\n")
+        h.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
 def send(stream, meta, tensors=None):
     metadata = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode()
     payload = save({k:v.detach().cpu().contiguous() for k,v in tensors.items()}) if tensors else b""
@@ -31,9 +40,10 @@ def send(stream, meta, tensors=None):
     stream.write(metadata)
     stream.write(payload)
     stream.flush()
+    return 8+len(metadata)+len(payload)
 
 
-def receive(stream):
+def receive(stream, *, on_bytes=None):
     sizes = stream.read(8)
     if len(sizes)!=8:
         raise EOFError("stage closed its stream")
@@ -47,6 +57,8 @@ def receive(stream):
     tensors=load(data) if data else {}
     if any(v.dtype!=torch.float32 or not torch.isfinite(v).all() for v in tensors.values()):
         raise ValueError("invalid pipeline tensor input")
+    if on_bytes is not None:
+        on_bytes(8+meta_size+data_size)
     return json.loads(meta), tensors
 
 
@@ -67,13 +79,18 @@ class Stage(nn.Module):
         return state
 
 
-def serve_stage(instream, outstream):
+def serve_stage(instream, outstream, *, expected_epoch=None, local_device=None, max_activation_tokens=None, expected_checkpoint=None):
     torch.set_num_threads(1)
     meta, tensors = receive(instream)
     if meta["op"] != "init" or meta["device"] not in ("cpu","cuda"):
         raise ValueError("stage initialization required")
     epoch = meta["epoch"]
-    model = Stage(meta["width"],meta["blocks"]).to(meta["device"])
+    if (expected_epoch is not None and epoch!=expected_epoch) or (local_device is not None and meta["device"]!=local_device):
+        raise ValueError("stage lease or device is outside the permitted scope")
+    if expected_checkpoint is not None and stage_digest(tensors)!=expected_checkpoint:
+        raise ValueError("stage checkpoint differs from the pinned version")
+    meta_width=meta["width"]
+    model = Stage(meta_width,meta["blocks"]).to(meta["device"])
     model.load_state_dict(tensors)
     device = next(model.parameters()).device
     graphs={}
@@ -92,12 +109,18 @@ def serve_stage(instream, outstream):
             key=meta["id"]
             if len(graphs)>=MAX_INFLIGHT or key in graphs:
                 raise ValueError("pipeline in-flight limit or duplicate ID")
-            source=tensors["activation"].to(device).requires_grad_(True)
+            activation=tensors["activation"]
+            if max_activation_tokens is not None and (activation.ndim not in (2,3) or
+                activation.shape[-1]!=meta_width or not 0<activation.numel()<=meta_width*max_activation_tokens):
+                raise ValueError("stage activation exceeds its bounds")
+            source=activation.to(device).requires_grad_(True)
             result=checkpoint(model,source,use_reentrant=False)
             graphs[key]=(source,result)
             send(outstream,{"epoch":epoch},{"activation":result})
         elif op=="backward":
             source,result=graphs.pop(meta["id"])
+            if tensors["gradient"].shape!=result.shape:
+                raise ValueError("stage gradient shape mismatch")
             result.backward(tensors["gradient"].to(device))
             send(outstream,{"epoch":epoch},{"gradient":source.grad})
         elif op=="gradients" and not graphs:
@@ -164,7 +187,7 @@ def commit_snapshot(file, tensors):
         Path(temp).unlink(missing_ok=True)
 
 
-def pipeline_step(width, stages, incoming, expected, checkpoints, *, epoch, lr, destination, devices=None, failure_hook=None):
+def pipeline_step(width, stages, incoming, expected, checkpoints, *, epoch, lr, destination, devices=None, failure_hook=None, stage_factory=None):
     """Execute one SGD step. Repeat from the old checkpoint if a subprocess fails."""
     if not 1<=len(incoming)<=MAX_INFLIGHT or len(incoming)!=len(expected) or not 1<=len(stages)<=8 or len(stages)!=len(checkpoints) or not 0<lr<=1:
         raise ValueError("invalid microbatch count or stage topology")
@@ -175,8 +198,8 @@ def pipeline_step(width, stages, incoming, expected, checkpoints, *, epoch, lr, 
     losses=[]
     with ExitStack() as cleanup:
         processes=[]
-        for blocks, weights, device in zip(stages,checkpoints,devices,strict=True):
-            stage=StageProcess(width,blocks,weights,epoch,device)
+        for index,(blocks, weights, device) in enumerate(zip(stages,checkpoints,devices,strict=True)):
+            stage=stage_factory(index,width,blocks,weights,epoch,device) if stage_factory else StageProcess(width,blocks,weights,epoch,device)
             cleanup.callback(stage.close)
             processes.append(stage)
         outputs=[]
@@ -197,6 +220,7 @@ def pipeline_step(width, stages, incoming, expected, checkpoints, *, epoch, lr, 
                 _,packet=stage.rpc("backward",{"gradient":gradient},id=number)
                 gradient=packet["gradient"]
         gradients=[stage.rpc("gradients")[1] for stage in processes]
+        transport=[getattr(stage,"telemetry",None) for stage in processes]
     result={}
     for i,(weights,gradient,blocks) in enumerate(zip(checkpoints,gradients,stages,strict=True)):
         allowed={k for k,p in Stage(width,blocks).named_parameters() if p.requires_grad}
@@ -210,7 +234,7 @@ def pipeline_step(width, stages, incoming, expected, checkpoints, *, epoch, lr, 
     if not all(torch.isfinite(v).all() for v in result.values()):
         raise ValueError("invalid pipeline optimizer step")
     commit_snapshot(destination,result)
-    return {"loss":sum(losses),"gradients":gradients,"weights":result}
+    return {"loss":sum(losses),"gradients":gradients,"weights":result,"transport":transport}
 
 
 if __name__=="__main__" and sys.argv[1:]==["--stage"]:

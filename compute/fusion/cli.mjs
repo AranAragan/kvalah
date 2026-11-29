@@ -12,6 +12,7 @@ import {hashJSON,sha256} from '../protocol/hash.mjs';
 import {createClient} from '../worker/client.mjs';
 import {loadIdentity,fileSecretBox} from '../worker/identity.mjs';
 import {createOutbox} from '../worker/outbox.mjs';
+import {createFusionStoragePeer,registeredStoragePeer,storageManifest} from './storage-peer.mjs';
 
 const [command,dir,...args]=process.argv.slice(2);
 const help='node compute/fusion/cli.mjs <command> <fusion-state-dir> [arguments]';
@@ -96,6 +97,29 @@ async function receiveAssignment(root,opts,{train=false}={}){
 
 async function main(){
   if(!command||!dir)throw Error(help);
+  if(command==='storage-serve'){
+    const opts=readJson(args[0]),peer=createFusionStoragePeer({...opts,root:path.resolve(dir)});
+    const registered=await peer.start();
+    console.log(JSON.stringify(registered));
+    await new Promise(resolve=>{
+      process.once('SIGINT',resolve);
+      process.once('SIGTERM',resolve);
+    });
+    await peer.stop();
+    return {stopped:registered.id};
+  }
+  if(command==='storage-register'||command==='storage-revoke'){
+    const file=path.join(dir,'storage-peers.json'),current=fs.existsSync(file)?readJson(file):[];
+    const add=command==='storage-register'?registeredStoragePeer(readJson(args[0])):null;
+    const id=add?.id??args[0];
+    if(!id||!Array.isArray(current)||current.length>32)throw Error('invalid storage peer catalog');
+    const updated=[...current.map(registeredStoragePeer).filter(p=>p.id!==id),...(add?[add]:[])];
+    if(updated.length>32)throw Error('the storage peer catalog is full');
+    const temporary=file+'.'+process.pid;
+    try{writeJson(temporary,updated);fs.renameSync(temporary,file);}
+    finally{fs.rmSync(temporary,{force:true});}
+    return {id,registered:Boolean(add),peers:updated.length};
+  }
   if(command==='worker-receive')return receiveAssignment(dir,readJson(args[0]));
   if(command==='worker-train-reference')return receiveAssignment(dir,readJson(args[0]),{train:true});
   if(command==='estimate')return estimateComposition(readJson(args[0]));
@@ -113,6 +137,13 @@ async function main(){
   }
   const registry=openFusion(dir);
   try{
+    if(command==='storage-export'){
+      const {file,envelope}=storageManifest(registry,args[0],Number(args[1]));
+      fs.mkdirSync(args[2]);
+      fs.copyFileSync(file,path.join(args[2],'weights.safetensors'),fs.constants.COPYFILE_EXCL);
+      writeJson(path.join(args[2],'storage-manifest.json'),envelope);
+      return {artifact:envelope.manifest.artifact.sha256,publicKey:registry.publicKey};
+    }
     if(command==='ls')return {experts:registry.list(),models:registry.compositions(),active:registry.active()?.hash??null,publicKey:registry.publicKey};
     if(command==='create')return registry.create(readJson(args[0]));
     if(command==='clone')return registry.clone(args[0],Number(args[1]),readJson(args[2]));

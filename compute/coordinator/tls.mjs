@@ -16,7 +16,7 @@ const octet=b=>tlv(0x04,b);
 const bits=b=>tlv(0x03,Buffer.concat([Buffer.from([0]),b]));
 const ext=(id,critical,value)=>seq(oid(id),...(critical?[bool(true)]:[]),octet(value));
 function ipBytes(ip){if(ip.includes(':')){const full=ip.split('::');const head=full[0]?full[0].split(':'):[],tail=full[1]?full[1].split(':'):[];const mid=Array(8-head.length-tail.length).fill('0');return Buffer.from([...head,...mid,...tail].flatMap(h=>{const v=parseInt(h||'0',16);return [v>>8,v&255];}));}return Buffer.from(ip.split('.').map(Number));}
-export function makeCertificate({ips=['127.0.0.1'],dnsNames=['localhost'],commonName='Kvalah Compute Coordinator',days=730}={}){
+export function makeCertificate({ips=['127.0.0.1'],dnsNames=['localhost'],commonName='Kvalah Compute Coordinator',days=730,client=false}={}){
   const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'P-256'});
   const spki=publicKey.export({format:'der',type:'spki'});
   const algo=seq(oid('1.2.840.10045.4.3.2'));                 // ecdsa-with-SHA256
@@ -26,7 +26,7 @@ export function makeCertificate({ips=['127.0.0.1'],dnsNames=['localhost'],common
   const exts=tlv(0xa3,seq(
     ext('2.5.29.19',true,seq(bool(true))),                       // basicConstraints CA:TRUE (self-signed trust anchor)
     ext('2.5.29.15',true,bits(Buffer.from([0x84]))),             // keyUsage digitalSignature|keyCertSign
-    ext('2.5.29.37',false,seq(oid('1.3.6.1.5.5.7.3.1'))),        // extKeyUsage serverAuth
+    ext('2.5.29.37',false,seq(oid(client?'1.3.6.1.5.5.7.3.2':'1.3.6.1.5.5.7.3.1'))),
     ext('2.5.29.17',false,san)));
   const serial=randomBytes(16);
   // A nonzero first byte below 0x80 is already a minimal positive DER INTEGER.

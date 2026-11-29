@@ -636,6 +636,10 @@
       fx('Участвует в заданиях Fusion при соблюдении ограничений Compute.','Eligible for Fusion jobs within the Compute resource policy.'):
       fx('Участие в заданиях Fusion выключено.','Fusion job participation is off.'))+
       row(btn('fusion-worker-toggle',S.policy?.fusion_training?fx('Остановить участие','Stop participation'):fx('Разрешить задания Fusion','Allow Fusion jobs'))))+
+      panel(fx('Загрузка весов из локальной сети','Checkpoint downloads from LAN peers'),
+        plain(S.policy?.fusion_peer_downloads?fx('Разрешена загрузка проверенных блоков с узлов Coordinator.','Downloading verified blocks from the coordinator’s peers is enabled.'):
+          fx('Веса загружаются через Coordinator.','Weights are downloaded from the coordinator.'))+
+        row(btn('fusion-storage-toggle',S.policy?.fusion_peer_downloads?fx('Отключить узлы хранения','Disable storage peers'):fx('Разрешить узлы хранения','Allow storage peers'))))+
       (S.runtime?.backend==='mlx'?panel(fx('Проверка памяти Native MLX','Native MLX memory preflight'),
         field('fxMlxProbeContext',fx('Контекст, токены','Context, tokens'),64,{type:'number'})+
         field('fxMlxProbeRank','Rank',4,{type:'number'})+
@@ -861,6 +865,7 @@
     'fusion-nav':el=>{fusionTab=el.dataset.arg;render(true);},
     'fusion-layer':el=>{const i=Number(el.dataset.arg);if(fusionLayers.has(i))fusionLayers.delete(i);else fusionLayers.add(i);fusionEstimate=null;render(true);},
     'fusion-worker-toggle':()=>run(()=>call('policy',{policy:{fusion_training:!S.policy.fusion_training},revision:S.policy.revision}),'fusion'),
+    'fusion-storage-toggle':()=>run(()=>call('policy',{policy:{fusion_peer_downloads:!S.policy.fusion_peer_downloads},revision:S.policy.revision}),'fusion'),
     'fusion-export-diagnostics':()=>{
       const runs=fusionState?.builder?.runs??[];
       const memory_profiles=fusionState?.builder?.memory_profiles??[];

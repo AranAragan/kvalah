@@ -1,5 +1,18 @@
-# Pipeline forward and backward
+# Сетевой транспорт эталонного Fusion Pipeline
 
-The reference pipeline partitions residual gated FFNs into two or more stage subprocesses. It sends bounded length-prefixed JSON metadata and safetensors activations, then sends gradients in reverse order. It enforces a version ID and up to four in-flight microbatches. A frozen middle stage still returns input gradients. Stages have a heartbeat operation and RPC deadline.
+Эталонный Torch Pipeline поддерживает отдельные CPU-стадии на частных IPv4-адресах. Контроллер передаёт активации вперёд и градиенты назад через mTLS. Обе стороны проверяют сертификаты и их SHA‑256. Стадия принимает только согласованный номер эпохи и закреплённый SHA‑256 тензоров своего checkpoint. Файлы весов не передаются между стадиями во время вычислений. Контроллер выдаёт каждой стадии её зафиксированные тензоры на старте шага.
 
-The parent commits a complete checkpoint atomically after all gradients have been received and checked. The CPU test terminates a stage and confirms that the prior snapshot survives, then retries the same step and compares gradients and weights with a monolithic computation. This test uses local subprocess pipes. A CUDA device can be selected for reference stages, pending verification. Physical remote stage assignment, cross-host authenticated transport, MLX backward and optimizer-state persistence beyond SGD are open.
+Каждая стадия держит до четырёх микробатчей. Контроллер аккумулирует вклад всех микробатчей, проверяет схемы градиентов и сохраняет общий шаг одним атомарным переименованием. При обрыве соединения прежний checkpoint остаётся доступным. Повтор шага поднимает стадии из тех же весов.
+
+## Запуск
+
+На каждой машине выделите отдельный локальный конфигурационный файл. Установите в нём `host`, `port`, `epoch`, `checkpoint_sha256`, `certificate`, `key`, `ca`, `client_sha256` и `cpu_consent: true`. `checkpoint_sha256` вычисляется функцией `stage_digest()` из тензоров стадии. `client_sha256` — SHA‑256 DER-сертификата доверенного контроллера в нижнем регистре без разделителей. Каждый участник хранит собственный приватный ключ локально.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path compute/python).Path
+python -m kvalah_compute.fusion_pipeline_network "<pipeline-stage.json>"
+```
+
+Контроллер передаёт фабрику `NetworkStage` в `pipeline_step()`. Конфигурация клиента содержит адрес стадии, пути к сертификату контроллера и его ключу, доверенный сертификат стадии и отпечаток `server_sha256`. Пример фабрики, сравнение градиентов и сценарий обрыва приведены в `compute/python/tests/pipeline_network_probe.py`.
+
+Автоматический тест использует три mTLS-листенера на одной машине, замороженную среднюю стадию и два микробатча. В отчёте сохраняются объём полезных кадров и длительность RPC отдельно для forward и backward. Режим относится к эталонной FFN-модели на CPU. Размещение слоёв Ministral по Worker, смешанная группа CUDA/MLX и замеры между физическими ноутбуками ещё открыты.

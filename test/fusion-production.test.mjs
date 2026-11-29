@@ -25,6 +25,7 @@ import {applyFusionCalibration,fusionFootprint,fusionMemoryMinimum,fitsFusionMem
 import {fusionEligibility} from '../compute/fusion/eligibility.mjs';
 import {adaptiveStepCap,partitionExpertLayers,planRound} from '../compute/fusion/round-plan.mjs';
 import {parseNvidiaLine} from '../compute/governor/sensors.mjs';
+import {createFusionStoragePeer,storageManifest} from '../compute/fusion/storage-peer.mjs';
 
 const py=python(['torch','transformers','safetensors','numpy']);
 const training={optimizer:'sgd',lr:.01,local_steps:2,grad_accum:1,clip:1};
@@ -332,8 +333,8 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
   const model=tinyModel(),root=tmp('fusion-coordinator-'),fusion=path.join(root,'fusion');
   const rt={python:py,backend:'torch-cpu-test',model_dir:model,variant_id:'cpu-test',threads:1};
   const svc=createCoordinatorService({dir:path.join(root,'coordinator'),evaluator:()=>rt,tickMs:100});
-  const reg=openFusion(fusion),workers=[],failures=[];
-  let lost=false,outage=false;
+  const reg=openFusion(fusion),workers=[],failures=[],storageEvents=[];
+  let lost=false,outage=false,peer=null;
   try{
     const verified=await svc.verifyModel({python:py,model_dir:model});
     rt.files_digest=verified.files_digest;
@@ -348,12 +349,15 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
       const link=await pairWithCoordinator({pairing:svc.createPairing().pairing,identity,alias});
       svc.coord.approveDevice(identity.device_id);
       const governor=createGovernor({stateDir:local,policy:{...DEFAULT_POLICY,profile:'full',gpu_target_pct:100,cpu_target_pct:10,
-        only_idle:false,only_ac:false,pause_on_games:false,fusion_training:true}});
+        only_idle:false,only_ac:false,pause_on_games:false,fusion_training:true,fusion_peer_downloads:partition==='full'}});
       governor.setEnabled(true);governor.setSensors({ram_free_bytes:8*2**30});
       const sensor=setInterval(()=>governor.setSensors({ram_free_bytes:8*2**30}),5000);sensor.unref();
       const w=createWorker({stateDir:local,identity,link,governor,runtime:{...rt,profile_id:'tiny-test-ffa-r4'},
         capabilities:()=>({backend:rt.backend,preflight_ok:true,runtime_version:'test',variants:[{profile_id:'tiny-test-ffa-r4',variant_id:'cpu-test',files_digest:rt.files_digest}]}),
-        startSidecar:o=>startSidecar({...o,threads:1}),onEvent:e=>{if(e.code==='worker.error')failures.push(e);},
+        startSidecar:o=>startSidecar({...o,threads:1}),onEvent:e=>{
+          if(e.code==='worker.error')failures.push(e);
+          if(e.code==='fusion.storage_part')storageEvents.push(e);
+        },
         makeClient:opts=>{
           const c=createClient(opts);
           return Object.create(c,{post:{value:async(route,...args)=>{
@@ -373,6 +377,16 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
     }
     const plan=svc.startFusion({expert_id:e.id,dataset_id:data.id,model_sha256:rt.files_digest,devices:[],quorum:2,share_train:true,partition});
     assert.ok(plan.id);
+    if(partition==='full'){
+      const bundle=path.join(root,'replica');
+      fs.mkdirSync(bundle);
+      const {file,envelope}=storageManifest(reg,e.id,1);
+      fs.copyFileSync(file,path.join(bundle,'weights.safetensors'));
+      fs.writeFileSync(path.join(bundle,'storage-manifest.json'),JSON.stringify(envelope));
+      peer=createFusionStoragePeer({root:path.join(root,'storage'),id:'replica',bindIp:'127.0.0.1',publicKey:reg.publicKey,
+        artifactDirs:[bundle],maxBytesPerDay:1024**2,consent:true});
+      fs.writeFileSync(path.join(fusion,'storage-peers.json'),JSON.stringify([await peer.start()]));
+    }
     svc.controlFusion(plan.id,'pause');
     assert.equal(svc.fusionRuns()[0].status,'PAUSED');
     svc.controlFusion(plan.id,'resume');
@@ -397,10 +411,15 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
     }
     assert.equal(lost,true);
     assert.equal(outage,true);
+    if(peer){
+      assert.equal(storageEvents.length,2,'both workers used the configured storage peer for the parent checkpoint');
+      assert.equal(peer.traffic.bytes,2*fs.statSync(reg.weightFile(receipts[0].parent)).size);
+    }
     for(const {w} of workers)assert.equal(w.state.metrics.optimizer_steps,2);
     assert.ok(workers.some(({w})=>w.outbox.all().some(entry=>entry.state==='committed')));
   }finally{
     for(const {w,sensor} of workers){clearInterval(sensor);await w.stop();}
+    await peer?.stop();
     await svc.close();reg.close();
   }
 });
