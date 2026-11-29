@@ -13,9 +13,11 @@
 | G · Apple Silicon | M1 Pro, 16 ГиБ, rank 4, context 64, поздний слой, пять раундов. | `MEMORY_ACCEPTANCE` и `EXECUTION_ACCEPTANCE` `BLOCKED`. `QUALITY_ACCEPTANCE` `NOT_TESTED`. |
 | H · GUI | Диагностика единого бюджета, причина отказа, принятая позиция и история checkpoint. | `IMPLEMENTED` · `TESTED_CPU` |
 
+Упакованный Windows x64 Electron прошёл проверку создания эксперта, планирования, обучения и Validation с изолированной CPU-фикстурой. В той же сборке проверены сравнение Frozen A, отдельная оценка сохранённой версии и создание ветви с изменённым learning rate. [История checkpoint](p0-evidence/fusion-checkpoint-history.png) · [Ветвление](p0-evidence/fusion-checkpoint-branch.png)
+
 Результаты и инструкции воспроизведения в [MLX_CUDA_PARITY_REPORT.md](MLX_CUDA_PARITY_REPORT.md) и [MAC_MEMORY_FIX_REPORT.md](MAC_MEMORY_FIX_REPORT.md). Срез прежнего ТЗ dev.5 и открытые разделы Engram, full mHC, Pipeline на физических узлах и замер 10% перечислены в [NEXT_ACCEPTANCE_MATRIX.md](NEXT_ACCEPTANCE_MATRIX.md).
 
-Проверка текущей разработки основана на read-only выгрузке Language Expert v2–v5. Отдельный реестр использован для тестовых ветвей и миграций. Контроль Frozen A подтверждён для всех четырёх исторических версий и нового кандидата RTX 5070. Исторические R60, Fusion-01/02/03 и MAC-01/02/03/04 сохраняются на рабочих устройствах. Результаты исходного аудита R60 записаны в [отчёте dev.5](DEV5_BUILD_AND_EVIDENCE.md).
+Проверка текущей разработки основана на read-only выгрузке Language Expert v2–v5. Отдельный реестр использован для тестовых ветвей и миграций. Контроль Frozen A подтверждён для всех четырёх исторических версий и нового кандидата RTX 5070. Исторические R60, Fusion-01/02/03 и MAC-01/02/03/04 сохраняются на рабочих устройствах. SHA-256 архива R60 повторно сверён с `002386a390b7b86171e21e9f167edd1b7b5e5a2885d3f9271547611508a8be25`. Результаты исходного аудита R60 записаны в [отчёте dev.5](DEV5_BUILD_AND_EVIDENCE.md).
 
 Команды CLI для отдельного каталога Fusion и существующего каталога Compute:
 

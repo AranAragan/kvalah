@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.10.0-fusion.1.dev.6] - 2026-11-29
+## [0.10.0-fusion.1.dev.6] - 2026-11-30
 
 - Align FFA-LoRA AdamW on CUDA and MLX, and retain measured loss during run progress updates.
 - Add expert checkpoint history, independent training branches, Validation comparisons and export.

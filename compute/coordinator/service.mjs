@@ -14,7 +14,7 @@ import {startSidecar as defaultSidecar} from '../worker/sidecar.mjs';
 import {parseJSONL,buildDataset} from '../datasets/engine.mjs';
 import {getProfile} from '../protocol/schema.mjs';
 import {fail,ComputeError} from '../protocol/errors.mjs';
-import {hashJSON,sha256} from '../protocol/hash.mjs';
+import {canonicalJSON,hashJSON,sha256} from '../protocol/hash.mjs';
 import {exportReport} from '../report.mjs';
 import {PINNED,verifyAgainstHub} from '../registry.mjs';
 import {researchProvenance,verifyLocalConversion} from '../mlx-conversion.mjs';

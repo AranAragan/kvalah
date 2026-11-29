@@ -707,6 +707,13 @@ for(const partition of ['full','layers'])test(`production Compute Worker recover
       assert.equal(storageEvents.length,2,'both workers used the configured storage peer for the parent checkpoint');
       assert.equal(peer.traffic.bytes,2*fs.statSync(reg.weightFile(receipts[0].parent)).size);
     }
+    if(partition==='full'){
+      const validation=await svc.evaluateExpertVersion({id:e.id,version:1});
+      assert.equal(validation.checkpoint_sha256,reg.get(e.id,1).checkpoint.hash);
+      assert.equal(validation.tokens,run.validation.supervised_tokens);
+      assert.equal(reg.versions(e.id).find(v=>v.version===1).measurements[0].nll,validation.nll);
+      assert.equal(reg.get(e.id).checkpoint.hash,ready.checkpoint.hash);
+    }
     for(const {w} of workers)assert.equal(w.state.metrics.optimizer_steps,2);
     assert.ok(workers.some(({w})=>w.outbox.all().some(entry=>entry.state==='committed')));
   }finally{
