@@ -92,13 +92,21 @@ function requireIdleQueue(state){
   }
 }
 
-async function runBundle(state,bundle,out,caseId){
-  const cfg=read(path.join(bundle,'manifest.json')),st=read(path.join(state,'state.json')),selected=CASES[caseId];
+async function runBundle(state,bundle,out,caseId,additional=[]){
+  const cfg=read(path.join(bundle,'manifest.json')),st=read(path.join(state,'state.json'));
+  const evaluationOnly=caseId==='CROSS-EVAL';
+  const selected=evaluationOnly?{backend:st.runtime?.backend,gpu:st.runtime?.backend==='cuda'||undefined}:CASES[caseId];
   assert(selected&&selected.backend===st.runtime?.backend&&st.runtime.probe?.backend_ok,'case needs the verified local backend');
   assert(st.model?.architecture_ok&&cfg.variants.some(v=>v.backend===selected.backend&&v.digest===st.model.files_digest),'pinned model variant is unavailable');
-  if(selected.gpu)assert(st.runtime.probe.gpu?.includes(selected.gpu),'selected comparison requires RTX '+selected.gpu);
+  if(typeof selected.gpu==='string')assert(st.runtime.probe.gpu?.includes(selected.gpu),'selected comparison requires RTX '+selected.gpu);
   for(const [hash,name] of [[cfg.train,'train.json'],[cfg.validation,'validation.json'],...VERSIONS.map(h=>[h,h+'.safetensors'])])
     assert(validDigest(hash)&&hashFile(path.join(bundle,name))===hash,'replay input changed: '+name);
+  assert(!evaluationOnly||additional.length>0,'cross-evaluation needs at least one checkpoint file');
+  const external=new Map(additional.map(file=>{
+    const hash=hashFile(file);
+    validateTensors(fs.readFileSync(file),cfg.expert.tensors);
+    return [hash,path.resolve(file)];
+  }));
   requireIdleQueue(state);
   fs.mkdirSync(out,{mode:0o700});
   const budgetDir=path.join(out,'governor');fs.mkdirSync(budgetDir);
@@ -130,7 +138,7 @@ async function runBundle(state,bundle,out,caseId){
     const before=permit();assert(!before,'Governor blocked the replay: '+before);
     const shared={backend:selected.backend,model_files_digest:st.model.files_digest,max_length:cfg.max_length,expert:{key:cfg.expert.key,
       kind:cfg.expert.kind,layers:cfg.expert.layers,rank:cfg.expert.rank,alpha:cfg.expert.alpha}};
-    sc=startSidecar({python:st.runtime.python,threads:gov.cpuThreads(gov.sensors.logical_cpus),onLog:line=>emit({type:'sidecar_log',line}),
+    const createSidecar=()=>startSidecar({python:st.runtime.python,threads:gov.cpuThreads(gov.sensors.logical_cpus),onLog:line=>emit({type:'sidecar_log',line}),
       onEvent:event=>{
         emit({...event,phase});
         if(event.type==='permit_request')void (async()=>{
@@ -139,6 +147,8 @@ async function runBundle(state,bundle,out,caseId){
           if(pause>0&&Number.isFinite(pause))await delay(pause);
           if(!live||!sc.running)return;
           blocked=permit();last=performance.now();
+          if(blocked)emit({type:'admission_blocked',phase,reason:blocked,ram_available_bytes:gov.sensors.ram_available_bytes??null,
+            gpu_available_bytes:gov.sensors.gpu?.memory_free_bytes??null,pressure:gov.sensors.memory_pressure??null});
           sc.send({cmd:blocked?'stop':'permit',id:event.id,reason:blocked});
         })().catch(()=>sc.kill());
       }});
@@ -146,35 +156,49 @@ async function runBundle(state,bundle,out,caseId){
       try{requireIdleQueue(state);}catch{blocked='competing_compute_experiment';live=false;sc.kill();return;}
       if(gov.sensors.memory_pressure==='critical'){blocked='memory_pressure';live=false;sc.kill();}
     },2000);
-    phase='train';
-    const weights=path.join(bundle,BASE+'.safetensors'),update=path.join(out,'update.safetensors');
-    const started=performance.now();
-    const trained=await sc.call('fusion_train',{...shared,retain_model:true,checkpoint_sha256:BASE,rows_sha256:cfg.train,
-      training:{...cfg.training,lr:selected.lr},expected_supervised_tokens:cfg.train_tokens,
-      paths:{model_dir:st.model.model_dir,rows:path.join(bundle,'train.json'),checkpoint:weights,result:update}}).promise;
-    const train_ms=performance.now()-started;
-    assert(trained.frozen_unchanged&&trained.supervised_tokens===cfg.train_tokens&&trained.steps===4&&trained.sha256===hashFile(update),'replay training contract failed');
-    const parent=decode(fs.readFileSync(weights)).tensors,delta=decode(fs.readFileSync(update)).tensors;
-    validateTensors(fs.readFileSync(update),cfg.expert.tensors.filter(t=>t.trainable));
-    const bytes=encode({...parent,...delta});
-    const candidate=sha256(bytes),file=path.join(out,candidate+'.safetensors');fs.writeFileSync(file,bytes,{flag:'wx'});
-    validateTensors(bytes,cfg.expert.tensors);
+    let training=null;
+    const device=st.runtime.probe.gpu??st.runtime.probe.machine;
+    if(!evaluationOnly){
+      phase='train';sc=createSidecar();
+      const weights=path.join(bundle,BASE+'.safetensors'),update=path.join(out,'update.safetensors');
+      const started=performance.now();
+      const trained=await sc.call('fusion_train',{...shared,retain_model:true,checkpoint_sha256:BASE,rows_sha256:cfg.train,
+        training:{...cfg.training,lr:selected.lr},expected_supervised_tokens:cfg.train_tokens,
+        paths:{model_dir:st.model.model_dir,rows:path.join(bundle,'train.json'),checkpoint:weights,result:update}}).promise;
+      const train_ms=performance.now()-started;
+      assert(trained.frozen_unchanged&&trained.supervised_tokens===cfg.train_tokens&&trained.steps===4&&trained.sha256===hashFile(update),'replay training contract failed');
+      const parent=decode(fs.readFileSync(weights)).tensors,delta=decode(fs.readFileSync(update)).tensors;
+      validateTensors(fs.readFileSync(update),cfg.expert.tensors.filter(t=>t.trainable));
+      const bytes=encode({...parent,...delta});
+      const candidate=sha256(bytes),file=path.join(out,candidate+'.safetensors');
+      const candidateTensors=validateTensors(bytes,cfg.expert.tensors);
+      const frozenNames=cfg.expert.tensors.filter(t=>!t.trainable).map(t=>t.name);
+      const frozenPart=tensors=>encode(Object.fromEntries(frozenNames.map(name=>[name,tensors[name]])));
+      assert(frozenPart(candidateTensors).equals(frozenPart(parent)),'candidate Frozen A differs from the parent');
+      fs.writeFileSync(file,bytes,{flag:'wx'});
+      external.set(candidate,file);
+      training={case:caseId,device,backend:selected.backend,model_sha256:st.model.files_digest,candidate_sha256:candidate,parent_sha256:BASE,
+        train_sha256:cfg.train,validation_sha256:cfg.validation,position:cfg.position,optimizer_state:'reset_per_job',
+        training:{...cfg.training,lr:selected.lr},train_tokens:trained.supervised_tokens,training_steps:trained.steps,
+        frozen_unchanged:trained.frozen_unchanged,train_ms,peak_bytes:trained.peak_reserved_bytes??trained.mlx_peak_bytes??null};
+      write(path.join(out,'training.json'),training);
+      await sc.stop(10000);sc=null;
+    }
     const evaluations=[];
     phase='validation';
-    for(const digest of new Set([...VERSIONS,candidate])){
+    const checkpoints=evaluationOnly?external:new Map([...VERSIONS.map(h=>[h,path.join(bundle,h+'.safetensors')]),...external]);
+    for(const [digest,checkpoint] of checkpoints){
+      last=0;pause=0;sc=createSidecar();
       const at=performance.now();
-      const result=await sc.call('fusion_evaluate',{...shared,retain_model:true,checkpoint_sha256:digest,rows_sha256:cfg.validation,
-        paths:{model_dir:st.model.model_dir,rows:path.join(bundle,'validation.json'),checkpoint:digest===candidate?file:path.join(bundle,digest+'.safetensors')}}).promise;
+      const result=await sc.call('fusion_evaluate',{...shared,retain_model:false,checkpoint_sha256:digest,rows_sha256:cfg.validation,
+        paths:{model_dir:st.model.model_dir,rows:path.join(bundle,'validation.json'),checkpoint}}).promise;
       assert(result.candidate.tokens===cfg.validation_tokens&&result.control.tokens===cfg.validation_tokens,'Validation token budget changed');
       const e={checkpoint_sha256:digest,tokens:result.candidate.tokens,nll:result.candidate.nll_sum/result.candidate.tokens,
         control_nll:result.control.nll_sum/result.control.tokens,accuracy:result.candidate.correct/result.candidate.tokens,elapsed_ms:performance.now()-at};
       evaluations.push(e);emit({type:'evaluation',...e});
+      await sc.stop(10000);sc=null;
     }
-    const report={case:caseId,device:st.runtime.probe.gpu??st.runtime.probe.machine,backend:selected.backend,model_sha256:st.model.files_digest,
-      candidate_sha256:candidate,parent_sha256:BASE,train_sha256:cfg.train,validation_sha256:cfg.validation,position:cfg.position,
-      optimizer_state:'reset_per_job',training:{...cfg.training,lr:selected.lr},train_tokens:trained.supervised_tokens,
-      training_steps:trained.steps,frozen_unchanged:trained.frozen_unchanged,train_ms,peak_bytes:trained.peak_reserved_bytes??trained.mlx_peak_bytes??null,
-      evaluations};
+    const report={case:caseId,device,backend:selected.backend,model_sha256:st.model.files_digest,validation_sha256:cfg.validation,...training,evaluations};
     write(path.join(out,'report.json'),report);return report;
   }catch(error){
     write(path.join(out,'blocked.json'),{case:caseId,error:error.code??null,reason:blocked??error.message});
@@ -186,8 +210,10 @@ async function runBundle(state,bundle,out,caseId){
   }
 }
 
-const [command,stateDir,bundleDir,outDir,caseId]=process.argv.slice(2);
-assert(stateDir&&bundleDir,'usage: fusion-p0-replay.mjs export <compute-state> <bundle> | run <compute-state> <bundle> <out> <case>');
+const [command,stateDir,bundleDir,outDir,caseId,...files]=process.argv.slice(2);
+assert(stateDir&&bundleDir&&['export','run','evaluate'].includes(command)&&
+  (command==='export'||outDir&&caseId),'usage: fusion-p0-replay.mjs export <compute-state> <bundle> | run <compute-state> <bundle> <out> <case> | evaluate <compute-state> <bundle> <out> <checkpoint>...');
 const state=path.resolve(stateDir),bundle=path.resolve(bundleDir);
-const result=command==='export'?exportBundle(state,bundle):await runBundle(state,bundle,path.resolve(outDir),caseId);
+const result=command==='export'?exportBundle(state,bundle):await runBundle(state,bundle,path.resolve(outDir),
+  command==='evaluate'?'CROSS-EVAL':caseId,command==='evaluate'?[caseId,...files]:files);
 console.log(JSON.stringify(result,null,2));

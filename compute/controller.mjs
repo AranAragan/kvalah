@@ -149,7 +149,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   function capabilities(){
     const p=st.runtime?.probe||{};
     const runtime=runtimeIdentity({os:platform,os_version:os.release(),python:p.python,
-      mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:VERSION+'-fusion-p0'});
+      mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:VERSION});
     return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
       runtime,
@@ -699,7 +699,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       const sc=startSidecar({python:st.runtime.python,threads:1});
       try{
         const probe=await sc.call('probe',{backend:'mlx'}).promise;
-        if(probe.backend_ok){st.runtime={...st.runtime,probe};save();}
+        st.runtime={...st.runtime,probe};save();
       }catch(e){ev('warn','runtime.metadata_unavailable',{code:e.code});}
       finally{await sc.stop(5000).catch(()=>sc.kill());}
     }
@@ -737,7 +737,11 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       case 'fusion/recommend':return svc().recommendFusion(b,fusionInputs().model);
       case 'fusion/memory-preflight':return fusionMemoryPreflight(b,request?.signal);
       case 'fusion/memory-trust':return svc().trustFusionMemoryCalibration(b);
-      case 'fusion/version-evaluate':return svc().evaluateExpertVersion(b);
+      case 'fusion/version-evaluate':{
+        sensorsOn();
+        try{await refreshMemory();return await svc().evaluateExpertVersion(b);}
+        finally{if(!worker&&!st.setup_requested&&!service?.info().running)sensorsOff();}
+      }
       case 'fusion/control':return svc().controlFusion(b.id,b.action);
       case 'fusion/composition-control':return svc().controlComposition(b.id,b.action);
       case 'fusion/compose':

@@ -203,7 +203,7 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
   }
   function acceptedPosition(expert){
     const exact=db.prepare('SELECT epoch,cursor AS "index" FROM fusion_accepted_progress_v1 WHERE expert=? AND version=?').get(expert.id,expert.version);
-    if(exact)return exact;
+    if(exact)return {epoch:exact.epoch,index:exact.index};
     if(expert.branch&&expert.version===1)return expert.branch.train_cursor;
     if(!expert.checkpoint?.parent)return {epoch:0,index:0};
     if(expert.checkpoint.assessment?.passed&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").get()){
