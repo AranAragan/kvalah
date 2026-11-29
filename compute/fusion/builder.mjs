@@ -91,13 +91,15 @@ export function buildExpert(input,detected,dataset){
   if(!['lora','ffa-lora','ffn'].includes(input.kind)||!Array.isArray(input.layers)||!input.layers.length||
     input.layers.some(i=>!Number.isInteger(i)||i<0||i>=layers))fail('INVALID_SCHEMA','select valid expert layers');
   const rank=input.rank??8,inner=input.intermediate??Math.min(intermediate,512);
-  if(!Number.isInteger(rank)||rank<1||rank>Math.min(width,512)||!Number.isInteger(inner)||inner<1||inner>65536)fail('INVALID_SCHEMA','invalid expert dimensions');
+  const {training_mode:trainingMode='full'}=input;
+  if(!['full','down'].includes(trainingMode))fail('INVALID_SCHEMA','invalid FFN training mode');
+  if(!Number.isInteger(rank)||rank<1||rank>Math.min(width,512)||!Number.isInteger(inner)||inner<1||inner>32768)fail('INVALID_SCHEMA','invalid expert dimensions');
   const uniqueLayers=[...new Set(input.layers)].sort((a,b)=>a-b);
   const tensors=uniqueLayers.flatMap(layer=>{
     const stem=`layers.${layer}.fusion.`;
     if(input.kind==='ffn')return [
-      {name:stem+'gate.weight',shape:[inner,width],dtype:'F32',trainable:input.training_mode!=='down'},
-      {name:stem+'up.weight',shape:[inner,width],dtype:'F32',trainable:input.training_mode!=='down'},
+      {name:stem+'gate.weight',shape:[inner,width],dtype:'F32',trainable:trainingMode==='full'},
+      {name:stem+'up.weight',shape:[inner,width],dtype:'F32',trainable:trainingMode==='full'},
       {name:stem+'down.weight',shape:[width,inner],dtype:'F32'}
     ];
     return [{name:stem+'A',shape:[rank,width],dtype:'F32',trainable:input.kind==='lora'},

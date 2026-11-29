@@ -123,8 +123,9 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const item=fusionQueue.nextEvaluation(),rt=evaluator();
     if(!item||!rt?.python||rt.files_digest!==item.config.modelDigest)return;
     fusionEvalBusy=true;
-    const d=fs.mkdtempSync(path.join(work,'fusion-eval-'));
+    let d;
     try{
+      d=fs.mkdtempSync(path.join(work,'fusion-eval-'));
       const ck=path.join(d,'candidate.safetensors'),rows=path.join(d,'validation.json'),e=item.expert;
       fs.copyFileSync(fusionRegistry.weightFile(item.checkpoint),ck);fs.writeFileSync(rows,fusionRegistry.cas.get(item.config.validation));
       const spec={key:e.key,kind:e.kind,layers:e.layers,rank:e.rank,alpha:e.alpha,
@@ -132,13 +133,19 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
         training_mode:e.tensors.find(t=>t.name.endsWith('.gate.weight'))?.trainable===false?'down':'full'};
       const result=await withSidecar(rt,sc=>sc.call('fusion_evaluate',{backend:rt.backend,model_files_digest:rt.files_digest,expert:spec,
         checkpoint_sha256:item.checkpoint,rows_sha256:item.config.validation,max_length:item.config.maxLength,
-        paths:{model_dir:rt.model_dir,rows,checkpoint:ck}}).promise,{heavy:true,allowed:()=>Boolean(server)&&fusionQueue.evaluating(item.id)});
-      if(!closed&&fusionQueue.evaluating(item.id)){
-        const completed=fusionQueue.finishEvaluation(item.id,result);
+        paths:{model_dir:rt.model_dir,rows,checkpoint:ck}}).promise,{heavy:true,allowed:()=>Boolean(server)&&fusionQueue.evaluating(item.id,item.evaluation)});
+      if(!closed&&fusionQueue.evaluating(item.id,item.evaluation)){
+        const completed=fusionQueue.finishEvaluation(item.id,result,item.evaluation);
         if(completed.status==='VALIDATED')queueExpertExpansion(fusionRegistry.get(e.id));
       }
-    }catch(e){fusionRetryAt=now()+15000;log('Fusion evaluation: '+e.message);}
-    finally{fs.rmSync(d,{recursive:true,force:true});fusionEvalBusy=false;}
+    }catch(e){
+      fusionRetryAt=now()+15000;
+      if(!closed&&server&&e.code!=='STOPPED'&&fusionQueue.evaluating(item.id,item.evaluation))fusionQueue.failEvaluation(item.id,item.evaluation,e.code);
+      log('Fusion evaluation: '+e.message);
+    }
+    finally{
+      try{if(d)fs.rmSync(d,{recursive:true,force:true});}finally{fusionEvalBusy=false;}
+    }
   }
   async function start({bindIp,port=DEFAULT_PORT,allowPublic=false}){
     if(server)return info();
@@ -158,6 +165,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }
     const fusionWork=isPrivateV4(bindIp)?{
       claim:claimFusion,
+      calibration:(...args)=>managed().registerCalibration(...args),
       renew:(...args)=>managed().renew(...args),chunk:(...args)=>managed().chunk(...args),
       release:(...args)=>managed().release(...args),
       status:(...args)=>managed().resultStatus(...args),
@@ -326,6 +334,46 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     fs.writeFileSync(path.join(fusionDir,'production-work'),'1\n',{mode:0o600});
     return result;
   }
+  async function evaluateExpertVersion({id,version}){
+    if(typeof id!=='string'||!Number.isSafeInteger(version)||version<1)fail('INVALID_SCHEMA','choose a stored expert version');
+    if(evalBusy||fusionEvalBusy||closed)fail('PAUSED','the trusted runtime already has an active operation');
+    if(!canRunHeavy().run)fail('PAUSED','the local resource policy paused Fusion Validation');
+    managed();
+    const e=fusionRegistry.get(id,version),rt=evaluator();
+    if(!rt?.python||!rt.files_digest)fail('RUNTIME_REQUIRED','configure a verified local evaluator');
+    const compatible=rt.backend==='mlx'?coord.variants().some(v=>v.variant_id==='mlx-4bit'&&v.files_digest===rt.files_digest&&
+      researchProvenance(v)&&v.manifest.local_conversion.source.revision===e.base.revision):rt.files_digest===e.base.backbone_sha256;
+    if(!compatible)fail('MODEL_UNVERIFIED','the selected evaluator does not match the expert source');
+    const dataset=coord.listDatasets().find(d=>d.manifest_hash===e.dataset_sha256&&d.group_audited&&d.license);
+    if(!dataset)fail('DATASET_REQUIRED','the pinned audited Validation split is unavailable');
+    const manifest=coord.datasetManifest(dataset.id);
+    const archived=readDatasetSplit(manifest,'validation',0,4096).map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}));
+    const tokens=archived.reduce((sum,row)=>sum+row.target_mask.slice(1).filter(Boolean).length,0);
+    if(!tokens)fail('DATASET_REQUIRED','the pinned Validation split is empty');
+    const raw=Buffer.from(canonicalJSON({split:'validation',rows:archived}));
+    if(raw.length>16*1024**2)fail('TOO_LARGE','Fusion Validation shard is too large');
+    const sha=sha256(raw),inner=e.tensors.find(t=>t.name.endsWith('.gate.weight'));
+    fusionEvalBusy=true;
+    let d;
+    try{
+      d=fs.mkdtempSync(path.join(work,'fusion-history-'));
+      const rows=path.join(d,'validation.json');fs.writeFileSync(rows,raw);
+      const result=await withSidecar(rt,sc=>sc.call('fusion_evaluate',{backend:rt.backend,model_files_digest:rt.files_digest,
+        expert:{key:e.key,kind:e.kind,layers:e.layers,rank:e.rank,alpha:e.alpha,intermediate:inner?.shape[0]??null,training_mode:inner?.trainable===false?'down':'full'},
+        checkpoint_sha256:e.checkpoint.hash,rows_sha256:sha,max_length:manifest.max_length,
+        paths:{model_dir:rt.model_dir,rows,checkpoint:fusionRegistry.weightFile(e.checkpoint.hash)}}).promise,{heavy:true});
+      for(const value of [result.candidate,result.control]){
+        if(value?.tokens!==tokens)fail('TOKEN_MISMATCH','historical Validation token count changed');
+        if(!Number.isFinite(value.nll_sum)||value.nll_sum<=0||!Number.isSafeInteger(value.correct)||value.correct<0||value.correct>tokens)
+          fail('NONFINITE','invalid historical Validation result');
+      }
+      return fusionRegistry.recordMeasurement(id,version,{validation_sha256:sha,checkpoint_sha256:e.checkpoint.hash,model_sha256:rt.files_digest,
+        runtime:rt.runtime??null,backend:rt.backend,tokens,nll:result.candidate.nll_sum/tokens,accuracy:result.candidate.correct/tokens,
+        control_nll:result.control.nll_sum/tokens});
+    }finally{
+      try{if(d)fs.rmSync(d,{recursive:true,force:true});}finally{fusionEvalBusy=false;}
+    }
+  }
   function compositionExperts(references,rt,{published=false}={}){
     if(!Array.isArray(references)||references.length<1||references.length>16||!references.every(r=>r&&Number.isSafeInteger(r.version)&&r.version>0))
       fail('INVALID_SCHEMA','choose one to sixteen expert versions');
@@ -340,10 +388,10 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const rt=evaluator();
     if(!info().running||!rt?.python||!['cuda','torch-cpu-test'].includes(rt.backend))fail('RUNTIME_REQUIRED','start a coordinator with a verified Torch runtime');
     const {experts,base}=compositionExperts(input.experts,rt);
-    const loop=input.loop??{start:0,end:0,passes:1},routerMode=input.router_mode??'uniform',fitLoop=input.fit_loop===true;
-    const topK=input.top_k??1,steps=input.steps??8,lr=input.lr??.005;
+    const {loop={start:0,end:0,passes:1},router_mode:routerMode='uniform',top_k:topK=1,steps=8,lr=.005}=input;
+    const fitLoop=input.fit_loop===true;
     if(!['uniform','token'].includes(routerMode)||![1,2,4].includes(topK)||!Number.isSafeInteger(steps)||steps<2||steps>128||!Number.isFinite(lr)||lr<=0||lr>.1||
-      ![1,2,3,4].includes(loop.passes)||![loop.start,loop.end].every(x=>Number.isInteger(x)&&x>=0&&x<=base.layers)||
+      !loop||typeof loop!=='object'||Array.isArray(loop)||![1,2,3,4].includes(loop.passes)||![loop.start,loop.end].every(x=>Number.isInteger(x)&&x>=0&&x<=base.layers)||
       loop.end<loop.start||(loop.passes>1&&loop.end===loop.start)||(fitLoop&&loop.passes===1))fail('INVALID_SCHEMA','invalid Router or Loop training configuration');
     if(routerMode==='token'&&!experts.some((e,i)=>experts.slice(i+1).some(other=>other.layers.some(layer=>e.layers.includes(layer)))))
       fail('INVALID_SCHEMA','learned routing requires two experts on a shared model layer');
@@ -353,6 +401,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   }
 
   function queueExpertExpansion(expert){
+    if(expert.branch)return;
     const active=fusionRegistry.active()?.envelope.manifest;
     if(!active||hashJSON(active.base)!==hashJSON(expert.base)||!['token','uniform'].includes(active.router.mode))return;
     const existing=active.experts.find(e=>e.key===expert.key);
@@ -407,8 +456,11 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     const {experts,base}=compositionExperts(references,rt,{published:infer});
     if(infer&&experts.some((e,i)=>e.checkpoint.hash!==references[i].sha256||e.schema_sha256!==references[i].schema_sha256))
       fail('HASH_MISMATCH','expert checkpoint differs from the published composition');
-    const loop=composing?input.loop??{}:candidate.envelope.manifest.loop;
-    const router=composing?input.router??{mode:'uniform',top_k:1}:candidate.envelope.manifest.router;
+    const {loop:requestedLoop={},router:requestedRouter={mode:'uniform',top_k:1}}=input;
+    const loop=composing?requestedLoop:candidate.envelope.manifest.loop;
+    const router=composing?requestedRouter:candidate.envelope.manifest.router;
+    if(!router||typeof router!=='object'||Array.isArray(router)||!loop||typeof loop!=='object'||Array.isArray(loop))
+      fail('INVALID_SCHEMA','invalid Router or Loop configuration');
     if(!['uniform','token'].includes(router.mode)||(router.mode==='token'&&stage!=='router'&&!router.sha256))
       fail('ARCHITECTURE','token routing requires verified trained parameters');
     const datasets=coord.listDatasets(),groups=new Map(),byDataset=new Map();
@@ -480,9 +532,15 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }finally{fs.rmSync(d,{recursive:true,force:true});fusionEvalBusy=false;}
   }
   return {coord,start,stop,info,createPairing,verifyModel,registerModel,checkProvenance,importMlxConversion,importDataset,evaluate,
-    startFusion,previewFusion,recommendFusion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
+    startFusion,previewFusion,recommendFusion,evaluateExpertVersion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
     fusionMemoryProfiles:()=>fusionQueue?.memoryProfiles()??[],
-    evaluateComposition:input=>input.router_mode==='token'||input.fit_loop===true?queueComposition(input):composedWork(input),
+    fusionMemoryCalibrations:()=>fusionQueue?.memoryCalibrations()??[],
+    trustFusionMemoryCalibration:({id,trusted})=>managed().trustMemoryCalibration(id,trusted),
+    evaluateComposition(input){
+      if((input.router_mode!==undefined&&!['uniform','token'].includes(input.router_mode))||
+        (input.fit_loop!==undefined&&typeof input.fit_loop!=='boolean'))fail('INVALID_SCHEMA','invalid composition stage');
+      return input.router_mode==='token'||input.fit_loop===true?queueComposition(input):composedWork(input);
+    },
     generateFusion:(input,options)=>composedWork(input,{...options,infer:true}),
     compositionRuns:()=>fusionJobs?.list()??[],controlComposition:(id,action)=>{managed();return fusionJobs.control(id,action);},
     exportReport:o=>exportReport(coord,o),close:async()=>{closed=true;await stop();await compositionTask;fusionRegistry?.close();coord.close();}};

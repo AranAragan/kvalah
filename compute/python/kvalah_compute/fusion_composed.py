@@ -84,7 +84,13 @@ def optimize(msg,backend,parameters,loop_context,emit,permit):
 def run(msg,*,permit,emit,infer=False,fit=False):
     import torch
     cid=msg["id"]
-    router=msg["router"]
+    router=msg.get("router")
+    loop=msg.get("loop")
+    if not isinstance(router,dict) or type(router.get("top_k")) is not int or not isinstance(loop,dict):
+        raise SidecarError("INVALID_SCHEMA","invalid Router or Loop configuration")
+    start,end,passes=(loop.get(key) for key in ("start","end","passes"))
+    if any(type(value) is not int for value in (start,end,passes)) or not 0<=start<=end or passes not in (1,2,3,4) or (passes>1 and start==end):
+        raise SidecarError("INVALID_SCHEMA","invalid Loop layout")
     if msg.get("backend") not in ("cuda","torch-cpu-test") or router.get("mode") not in ("uniform","token") or router.get("top_k") not in (1,2,4):
         raise SidecarError("ARCHITECTURE","unsupported composed Torch routing configuration")
     stage=msg.get("stage") if fit else None
@@ -95,6 +101,8 @@ def run(msg,*,permit,emit,infer=False,fit=False):
     assert isinstance(backend,TorchFusion)
     model=backend.model
     config=getattr(model.config,"text_config",model.config)
+    if end>len(backend.layers):
+        raise SidecarError("INVALID_SCHEMA","Loop bounds exceed the backbone depth")
     if infer and msg.get("max_length") is None:
         messages,maximum,context,digest=generation
         generation=(messages,maximum,min(context,config.max_position_embeddings),digest)

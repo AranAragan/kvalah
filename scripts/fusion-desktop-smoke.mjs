@@ -43,6 +43,8 @@ try{
   const dataset=await api('lab/import-dataset',{fixture:true,dataset_id:'fusion-ui',max_length:96});
   const detected=(await state()).builder.model;
   assert.equal(detected.layers,2);
+  await app.send('Page.bringToFront');
+  await app.evaluate('window.kvCompute.refresh(true)');
   await until(()=>app.evaluate('Boolean(document.querySelector("#fxModel"))'),'detected model is rendered');
   await set('fxPasses','2');
   await app.evaluate('document.getElementById("fxPasses").dispatchEvent(new Event("change",{bubbles:true}))');
@@ -83,14 +85,22 @@ try{
   await until(async()=>(await state()).builder.runs[0]?.status==='RUNNING','real Fusion training scheduled');
   await app.shot(path.join(output,'fusion-queued.png'));
   worker.start();
-  await until(async()=>['VALIDATED','REJECTED'].includes((await state()).builder.runs[0]?.status),'checkpoint and trusted Validation',95000);
+  await until(async()=>['VALIDATED','REJECTED_QUALITY'].includes((await state()).builder.runs[0]?.status),'checkpoint and trusted Validation',95000);
   const completed=(await state()).builder.runs[0];
-  assert.equal(completed.round,2);
-  assert.equal(completed.leases.filter(x=>x.state==='committed').length,2);
+  assert.equal(completed.leases.filter(x=>x.state==='committed').length,completed.round);
+  assert.equal(completed.accepted_rounds,completed.round-Number(completed.status==='REJECTED_QUALITY'));
+  assert.equal(completed.last_evaluated.supervised_tokens,completed.validation.supervised_tokens);
   await app.send('Page.bringToFront');
   await app.evaluate('document.activeElement?.blur(); window.kvCompute.refresh(true)');
-  await until(()=>app.evaluate('Boolean(document.querySelector("[data-fusion-status=VALIDATED],[data-fusion-status=REJECTED]"))'),'trusted result rendered');
+  await until(()=>app.evaluate('Boolean(document.querySelector("[data-fusion-status=VALIDATED],[data-fusion-status=REJECTED_QUALITY]"))'),'trusted result rendered');
   await app.shot(path.join(output,'fusion-evaluated.png'));
+  for(const tab of ['training','evaluation','devices','models','diagnostics']){
+    await app.click('[data-act=fusion-nav][data-arg='+tab+']');
+    await until(()=>app.evaluate(`Boolean(document.querySelector('[data-act=fusion-nav][data-arg=${tab}][aria-current=page]'))`),'Fusion view '+tab);
+    await app.shot(path.join(output,'fusion-'+tab+'.png'));
+  }
+  await app.click('[data-act=fusion-nav][data-arg=evaluation]');
+  assert.ok(await app.evaluate(`document.querySelector('#computeContent').textContent.includes(${JSON.stringify(completed.validation.rows_sha256)})`));
   assert.deepEqual(app.errors,[]);
   console.log('Fusion desktop smoke passed');
 }finally{clearInterval(pulse);await worker?.stop();app.quit();}

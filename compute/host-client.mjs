@@ -15,7 +15,7 @@ export function createComputeHost({dir,onSecret=null,log=()=>{}}){
       const t=setTimeout(()=>reject(Error('compute host did not start')),30000);
       child.on('message',async m=>{
         if(m?.type==='ready'){clearTimeout(t);crashes=0;if(lastSensors)child.send({type:'sensors',sensors:lastSensors});for(const [id,b] of busy)child.send({type:'broker',id,busy:b});resolve();}
-        else if(m?.type==='response'){const w=waiters.get(m.id);if(w){waiters.delete(m.id);m.ok?w.resolve(m.data):w.reject(Object.assign(Error(m.error.message),{code:m.error.code,status:m.error.status}));}}
+        else if(m?.type==='response'){const w=waiters.get(m.id);if(w){waiters.delete(m.id);m.ok?w.resolve(m.data):w.reject(Object.assign(Error(m.error.message),{code:m.error.code,status:m.error.status,details:m.error.details}));}}
         else if(m?.type==='request-event')waiters.get(m.id)?.onEvent?.(m.event);
         else if(m?.type==='secret'){
           let reply;

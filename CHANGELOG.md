@@ -5,6 +5,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0-fusion.1.dev.6] - 2026-11-29
+
+- Align FFA-LoRA AdamW on CUDA and MLX, and retain measured loss during run progress updates.
+- Add expert checkpoint history, independent training branches, Validation comparisons and export.
+- Report one Unified Memory budget on Apple Silicon. Measure cold and warm Python Sidecar footprints and verify signed Worker calibrations before using them for admission.
+- Pause on warning memory pressure and stop the Sidecar on critical pressure. Resume after sustained fresh readings and local admission.
+- This pre-release tracks physical device acceptance in the Fusion P0 reports.
+
+## [0.10.0-fusion.1.dev.5] - 2026-11-29
+
+- Open directly into the chat with Research and System in the sidebar. Keep drafts and ongoing responses while switching views.
+- Measure managed disk usage and provide separate live and imported storage inventories.
+- Stop expert training at a failed quality gate and resume from the last accepted base. Pin evaluation attempts and require fresh Worker telemetry.
+- Verify required tensor coverage for partial FedAvg and expose CPU research references for bounded FFN, Engram and local mHC.
+
 ## [0.10.0-fusion.1.dev.4] - 2026-11-28
 
 - Expose per-device Fusion admission decisions and requested versus available resources. Workers preserve the Fusion reason while ordinary Compute has no work.

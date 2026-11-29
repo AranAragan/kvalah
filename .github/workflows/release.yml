@@ -57,6 +57,19 @@ jobs:
           name: dist-audit
           path: audit/*.zip
           if-no-files-found: error
+      - name: Archive Fusion P0 evidence and reproduction scripts
+        if: startsWith(steps.version.outputs.version, '0.10.0-fusion.1.dev.6')
+        run: |
+          mkdir -p audit
+          zip -r "audit/kvalah-${TAG#v}-p0-audit.zip" \
+            docs/compute/fusion/{P0_ACCEPTANCE.md,MAC_MEMORY_FIX_REPORT.md,MLX_CUDA_PARITY_REPORT.md,p0-evidence} \
+            scripts/fusion-p0-replay.mjs compute/python/tests/check_expert_parity.py
+      - uses: actions/upload-artifact@v7
+        if: startsWith(steps.version.outputs.version, '0.10.0-fusion.1.dev.6')
+        with:
+          name: dist-fusion-audit
+          path: audit/kvalah-*-p0-audit.zip
+          if-no-files-found: error
 
   linux:
     needs: verify

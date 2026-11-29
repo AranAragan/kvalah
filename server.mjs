@@ -19,6 +19,7 @@ import {tr,setLanguage,match as matchLanguage,allValues,localesScript,LANGS,ENGL
 import {gitStatus,gitDiff,gitCommit,repoRoot,excludeKvalah,snapshot as gitSnapshot,restore as gitRestore} from './git.mjs';
 import {createProvider} from './providers.mjs';
 import {openStore,chatSummary} from './storage.mjs';
+import {createStorageInventory} from './storage-inventory.mjs';
 import {createDevices} from './devices.mjs';
 import {createScheduler} from './scheduler.mjs';
 import {runSubagent,complete,batchPrompt,parseEdit} from './subagent.mjs';
@@ -34,6 +35,7 @@ const TOKEN=randomBytes(24).toString('hex');
 const ORIGIN='http://127.0.0.1:'+PORT;
 await fs.mkdir(DATA,{recursive:true});
 await fs.mkdir(path.join(DATA,'uploads'),{recursive:true});
+const storageInventory=createStorageInventory(DATA);
 const DEFAULT_WORKSPACE=process.env.KVALAH_WORKSPACE||path.join(ROOT,'workspace');
 await fs.mkdir(DEFAULT_WORKSPACE,{recursive:true});
 const CONTEXTS=[4096,8192,16384,32768,65536,131072];
@@ -705,6 +707,7 @@ const server=http.createServer(async(req,res)=>{
       if(active.size&&req.method==='POST'&&/^\/api\/devices\/pool\//.test(route))throw Error(tr('busy.stopFirst'));
       return json(res,await devices.handle(route.slice('/api/devices'.length),req.method,req.method==='POST'?await body(req):{}));
     }
+    if(route==='/api/system/storage'&&req.method==='GET')return json(res,await storageInventory());
     if(route==='/api/state'&&req.method==='GET')return json(res,{app:'kvalah',version:VERSION,chats:chats.map(chatSummary),settings:publicSettings(),platform:process.platform,active:[...active.values()].map(r=>({id:r.id,chatId:r.chatId}))});
     if(route==='/api/chats/get'&&req.method==='GET'){const chat=chats.find(c=>c.id===url.searchParams.get('id'));if(!chat)throw Error(tr('srv.chatNotFound'));return json(res,chat);}
     if(route==='/api/compute'&&req.method==='GET')return json(res,await compute.snapshot());
@@ -733,10 +736,10 @@ const server=http.createServer(async(req,res)=>{
           }finally{release?.();labGeneration=false;}
           return res.end();
         }
-        if(req.method==='POST'&&['start','preview','recommend','memory-preflight','control','compose','composition-control'].includes(sub))return json(res,await computeV2.request('POST','fusion/'+sub,input));
+        if(req.method==='POST'&&['start','preview','recommend','memory-preflight','memory-trust','version-evaluate','control','compose','composition-control'].includes(sub))return json(res,await computeV2.request('POST','fusion/'+sub,input));
         return json(res,await fusionLab.handle(req.method,sub,input));
       }
-      catch(e){return json(res,{code:e.code||'ERROR',error:e.message},e.status>=400&&e.status<600?e.status:400);}
+      catch(e){return json(res,{code:e.code||'ERROR',error:e.message,...(e.details?{details:e.details}:null)},e.status>=400&&e.status<600?e.status:400);}
     }
     if(route==='/api/compute/v2/fusion-feature'&&req.method==='POST'){
       if(!settings.computeV2)return json(res,{code:'DISABLED'},409);
@@ -851,7 +854,7 @@ const server=http.createServer(async(req,res)=>{
     if(route==='/api/export'&&req.method==='GET'){const chat=chats.find(c=>c.id===url.searchParams.get('id'));if(!chat)throw Error(tr('srv.chatNotFound'));res.setHeader('Content-Disposition','attachment; filename="chat.json"');return json(res,chat);}
     const staticFiles={'/':'index.html','/app.js':'app.js','/devices.js':'devices.js','/compute.js':'compute.js','/compute-i18n.js':'compute-i18n.js',
       '/compute-experience-i18n.js':'compute-experience-i18n.js','/compute-experience.css':'compute-experience.css',
-      '/i18n.js':'i18n.js','/style.css':'style.css','/logo.svg':'logo.svg','/app-icon.svg':'app-icon.svg','/favicon.ico':'favicon.ico','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/manifest.webmanifest':'manifest.webmanifest'};
+      '/workspace.js':'workspace.js','/workspace.css':'workspace.css','/i18n.js':'i18n.js','/style.css':'style.css','/logo.svg':'logo.svg','/app-icon.svg':'app-icon.svg','/favicon.ico':'favicon.ico','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/manifest.webmanifest':'manifest.webmanifest'};
     if(req.method==='GET'&&route==='/i18n/locales.js'){res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Cache-Control':'no-store'});return res.end(localesScript());}
     if(req.method==='GET'&&staticFiles[route]){
       const extension=path.extname(staticFiles[route]);

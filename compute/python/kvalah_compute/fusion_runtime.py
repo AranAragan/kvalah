@@ -12,6 +12,7 @@ from safetensors.numpy import save_file
 
 from .canonical import sha256_file
 from .errors import SidecarError
+from .fusion_optimizer import ADAMW_BETAS, ADAMW_EPS, ADAMW_WEIGHT_DECAY
 from .sft import check_row
 
 
@@ -142,7 +143,11 @@ class TorchFusion:
     def optimizer(self,cfg):
         import torch
         self.model.train()
-        self.opt={"adamw":torch.optim.AdamW,"sgd":torch.optim.SGD}[cfg["optimizer"]](self.trainable,lr=cfg["lr"])
+        if cfg["optimizer"]=="adamw":
+            self.opt=torch.optim.AdamW(self.trainable,lr=cfg["lr"],betas=ADAMW_BETAS,
+                                       eps=ADAMW_EPS,weight_decay=ADAMW_WEIGHT_DECAY)
+        else:
+            self.opt=torch.optim.SGD(self.trainable,lr=cfg["lr"])
         self.clip=cfg["clip"]
 
     def objective(self,row):
@@ -245,6 +250,18 @@ def acquire(msg,permit,emit):
 
 
 def run(msg,*,permit,emit,evaluation=False):
+    if msg.get("backend")!="mlx":
+        return _run(msg,permit=permit,emit=emit,evaluation=evaluation)
+    import mlx.core as mx
+    previous=mx.set_cache_limit(0)
+    try:
+        return _run(msg,permit=permit,emit=emit,evaluation=evaluation)
+    finally:
+        mx.clear_cache()
+        mx.set_cache_limit(previous)
+
+
+def _run(msg,*,permit,emit,evaluation):
     cid=msg["id"]
     paths=msg["paths"]
     if msg.get("backend")=="cuda":
@@ -295,6 +312,7 @@ def run(msg,*,permit,emit,evaluation=False):
             nll,n=backend.step(rows[step*accum:(step+1)*accum]);seen+=n
             emit({"type":"step","id":cid,"step":step+1,"loss":nll/n,"supervised_tokens":n,"supervised_tokens_total":seen,
                   "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics()})
+        permit(cid,steps+1)
         arrays=backend.arrays()
         from safetensors import safe_open
         with safe_open(src,framework="numpy") as parent:

@@ -106,7 +106,7 @@ export function createSetup({now,readLink,refreshLink,hasConsent,candidates,useR
           if(!await runPreflight(signal))throw new ComputeError('PREFLIGHT_FAILED','preflight did not pass');
           break;
         }catch(error){
-          if(error.code!=='PAUSED'||!['user_active','game','low_memory','temperature','thermal_state','on_battery','local_ai','manual_pause','fullscreen','quiet_hours','sensor_unavailable_idle','sensor_unavailable_power','sensor_unavailable_memory'].includes(error.details?.reason))throw error;
+          if(error.code!=='PAUSED'||!['user_active','game','low_memory','memory_pressure','temperature','thermal_state','on_battery','local_ai','manual_pause','fullscreen','quiet_hours','sensor_unavailable_idle','sensor_unavailable_power','sensor_unavailable_memory'].includes(error.details?.reason))throw error;
           set('preflight','waiting',{reason:error.details.reason,retry_at:now()+5000});
           await delay(5000,undefined,{signal});
         }

@@ -60,9 +60,14 @@ def wait_permit(cid, step):
             return
         if c == "stop" and m.get("id") in (cid, "*"):
             raise Stopped(str(m.get("reason") or "stopped")[:80])
+        if c == "release_mlx_cache" and m.get("id") == cid and sys.platform == "darwin":
+            import mlx.core as mx
+            mx.synchronize()
+            mx.clear_cache()
+            continue
         if c == "shutdown":
             raise Stopped("shutdown")
-        _pending.append(m) if c not in ("permit", "stop") else None
+        _pending.append(m) if c not in ("permit", "stop", "release_mlx_cache") else None
 
 def _atomic(path, data):
     tmp = path + ".tmp"
@@ -79,7 +84,8 @@ def _safe_dir(p):
 
 def probe(msg):
     from .backends import make_backend
-    info = {"python": platform.python_version(), "platform": sys.platform, "machine": platform.machine(), "sidecar": __version__}
+    info = {"python": platform.python_version(), "platform": sys.platform, "machine": platform.machine(), "sidecar": __version__,
+            "os_version": platform.mac_ver()[0] if sys.platform == "darwin" else platform.release()}
     try:
         b = make_backend(msg.get("backend", "cuda"))
         info.update(b.probe())

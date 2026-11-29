@@ -7,6 +7,7 @@ import {MAX_EXPERT_BYTES,openFusion,verifyEnvelope} from './registry.mjs';
 import {aggregateExpert} from './aggregate.mjs';
 import {putArtifact,putArtifactFile,createGrantStore,signAssignment,createProvisionStore,createStreamingProvisionStore,validateAssignment} from './provision.mjs';
 import {estimateComposition} from './lab.mjs';
+import {estimateFusionScale} from './scale-plan.mjs';
 import {sealFusionDataset,validateTrainShard} from './datasets.mjs';
 import {hashJSON,sha256} from '../protocol/hash.mjs';
 import {createClient} from '../worker/client.mjs';
@@ -160,6 +161,7 @@ async function main(){
   if(command==='worker-receive')return receiveAssignment(dir,readJson(args[0]));
   if(command==='worker-train-reference')return receiveAssignment(dir,readJson(args[0]),{train:true});
   if(command==='estimate')return estimateComposition(readJson(args[0]));
+  if(command==='scale-estimate')return estimateFusionScale(JSON.parse(bounded(dir,128*1024)));
   if(command==='grants-disable'){
     fs.rmSync(path.join(dir,'serve-grants'),{force:true});
     return {enabled:false};
@@ -216,6 +218,9 @@ async function main(){
     if(command==='ls')return {experts:registry.list(),models:registry.compositions(),active:registry.active()?.hash??null,publicKey:registry.publicKey};
     if(command==='create')return registry.create(readJson(args[0]));
     if(command==='clone')return registry.clone(args[0],Number(args[1]),readJson(args[2]));
+    if(command==='branch')return registry.clone(args[0],Number(args[1]),{cursor_mode:'continue',...readJson(args[2])});
+    if(command==='history')return registry.versions(args[0]);
+    if(command==='compare')return registry.compareVersions(args[0],Number(args[1]),Number(args[2]));
     if(command==='transition')return registry.change(...args);
     if(command==='checkpoint')return registry.checkpoint(args[0],fs.readFileSync(args[1]),{parent:args[2]||null});
     if(command==='assess-expert')return registry.assessExpert(args[0],readJson(args[1]));
@@ -242,15 +247,7 @@ async function main(){
       }
       return registry.importCompositionParameters(envelope,artifacts,args[1]);
     }
-    if(command==='export-expert'){
-      const artifact=registry.exportExpert(args[0],Number(args[1]));
-      fs.mkdirSync(args[2]);
-      const weights=path.join(args[2],'weights.safetensors');
-      if(artifact.weight_file)fs.copyFileSync(artifact.weight_file,weights,fs.constants.COPYFILE_EXCL);
-      else save(weights,artifact.weights);
-      writeJson(path.join(args[2],'manifest.json'),artifact.envelope);
-      return {directory:args[2],sha256:artifact.envelope.manifest.expert.checkpoint.hash};
-    }
+    if(command==='export-expert')return registry.writeExpertBundle(args[0],Number(args[1]),args[2]);
     if(command==='import-expert'){
       const envelope=readJson(path.join(args[0],'manifest.json')),weights=path.join(args[0],'weights.safetensors');
       if(envelope.manifest?.expert?.storage==='file')return registry.importExpertFile(envelope,weights,args[1]);

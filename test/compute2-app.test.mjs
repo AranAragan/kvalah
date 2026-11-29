@@ -125,7 +125,10 @@ test('UI: contribution, advanced settings, invitation consent and automatic setu
     await until(()=>ev("Boolean(document.querySelector('[data-act=join-wizard]'))"),10000,'contribution');
     assert.equal(await ev("document.querySelector('[data-mode=contribution]').getAttribute('aria-pressed')"),'true');
     assert.equal(await ev("document.querySelectorAll('.kc-profile').length"),3);
-    assert.equal(await ev("Boolean(document.querySelector('#kcPython,[data-act=preflight],.kc-lab-tabs'))"),false);
+    assert.equal(await ev("[...document.querySelectorAll('#kcPython,[data-act=preflight],.kc-lab-tabs')].some(el=>el.getClientRects().length)"),false);
+    await ev('click:[data-expand=compute-admin] > summary');
+    await until(()=>ev("Boolean(document.querySelector('[data-act=compute-admin]')?.getClientRects().length)"),10000,'expanded Compute administration');
+    await ev('click:[data-expand=compute-admin] > summary');
     await ev("click:[data-act=policy-preset][data-arg=balanced]");
     await until(async()=>(await c('state')).policy.gpu_target_pct===25,15000,'selected Balanced');
     assert.equal(await ev("document.querySelector('[data-expand=policy]').open"),false);

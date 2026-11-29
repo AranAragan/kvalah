@@ -5,7 +5,9 @@ import {putArtifact} from './provision.mjs';
 const MAX_SHARD=16*1024**2;
 const positive=(n,max)=>Number.isSafeInteger(n)&&n>0&&n<=max;
 
-export function trainingPlan({rounds=1,epochs=1,tokenBudget=Number.MAX_SAFE_INTEGER,sampling='sequential',adaptive=false,partition='full'}={}){
+export function trainingPlan(input={}){
+  if(!input||typeof input!=='object'||Array.isArray(input))fail('INVALID_SCHEMA','invalid Fusion training plan');
+  const {rounds=1,epochs=1,tokenBudget=Number.MAX_SAFE_INTEGER,sampling='sequential',adaptive=false,partition='full'}=input;
   if(!positive(rounds,10000)||!positive(epochs,1000)||!positive(tokenBudget,Number.MAX_SAFE_INTEGER)||sampling!=='sequential'||typeof adaptive!=='boolean'||!['full','layers'].includes(partition))
     fail('INVALID_SCHEMA','invalid Fusion round, epoch, token budget or sampling policy');
   return {rounds,epochs,tokenBudget,sampling,adaptive,partition};

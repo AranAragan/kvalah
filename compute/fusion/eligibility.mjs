@@ -1,4 +1,5 @@
-import {applyFusionCalibration,availableVram,fusionFootprint,fusionMemoryMinimum} from './admission.mjs';
+import {applyFusionCalibration,availableVram,fusionFootprint,fusionMemoryMinimum,validSampleAge} from './admission.mjs';
+import {assessUnifiedMemory,unifiedBudget,unifiedRequirements,UNIFIED_MEMORY_VERSION} from './unified-memory.mjs';
 
 const guidance={FUSION_DISABLED:'enable_fusion',DEVICE_OFFLINE:'connect_device',HEARTBEAT_EXPIRED:'refresh_heartbeat',
   DEVICE_NOT_APPROVED:'approve_device',DEVICE_DRAINED:'resume_device',BACKEND_INCOMPATIBLE:'configure_backend',
@@ -14,23 +15,37 @@ export function fusionDecision(code,{run,device,round,required=null,available=nu
     required,available,at,remediation:guidance[code]??null};
 }
 
-export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,payloadBudget,at,calibration=null}){
+export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,payloadBudget,at,calibration=null,modelDigest=null}){
   const m=device.metrics??{},c=device.capabilities??{},backend=c.backend;
   const runtime=backend==='cuda'?'cuda-nf4':backend==='mlx'?'mlx':'torch-cpu';
-  const fresh=key=>!Object.hasOwn(m,key)||(Number.isFinite(m[key])&&m[key]>=0&&Number.isFinite(device.heartbeat_age_ms)&&
-    m[key]+device.heartbeat_age_ms<=20000);
+  const transport=m.fusion_transport_age_ms,heartbeat=device.heartbeat_age_ms;
+  // Legacy clients may omit the version. They must still deliver fresh numeric samples.
+  const fresh=key=>validSampleAge(heartbeat)&&validSampleAge(transport)&&validSampleAge(m[key])&&
+    validSampleAge(m[key]+heartbeat+transport);
   const gpu=availableVram({free:m.vram_free_bytes,used:m.vram_used_bytes,total:m.vram_total_bytes??c.memory_total_bytes});
   const temperature=m.temperature_c??null;
+  const pooled=m.unified_memory;
+  const unified=backend==='mlx'&&pooled?.version===UNIFIED_MEMORY_VERSION?unifiedBudget({available:pooled.available_bytes,
+    reserve:pooled.reserve_bytes,total:pooled.total_bytes,pressure:pooled.pressure,source:pooled.source}):null;
   const available={ram_bytes:m.ram_available_bytes??null,vram_bytes:gpu.bytes,vram_source:gpu.source,
     disk_bytes:m.fusion_cache_bytes??null,traffic_bytes:Math.min(payloadBudget??Infinity,m.traffic_remaining??0),temperature_c:temperature,
-    gpu_sample_age_ms:m.gpu_sample_age_ms??null,ram_sample_age_ms:m.ram_sample_age_ms??null,heartbeat_age_ms:device.heartbeat_age_ms??null};
+    gpu_sample_age_ms:m.gpu_sample_age_ms??null,ram_sample_age_ms:m.ram_sample_age_ms??null,heartbeat_age_ms:heartbeat??null,
+    transport_age_ms:transport??null,...(backend==='mlx'?{unified_memory:unified,ram_bytes:unified?.available_bytes??null}:null)};
   const resultBytes=(task.result_bytes??expert.bytes)+1024**2;
   const mask=task.parameter_mask?new Set(task.parameter_mask):null;
   const trainingExpert=mask?{...expert,tensors:expert.tensors.map(t=>({...t,trainable:t.trainable&&mask.has(t.name)}))}:expert;
-  const estimated=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,observedBase:c.preflight_peak_bytes??0});
+  const estimated=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,
+    observedBase:backend==='mlx'?0:c.preflight_peak_bytes??0});
+  if(backend==='mlx'&&Number.isSafeInteger(c.preflight_peak_bytes))estimated.ram=Math.max(estimated.ram,c.preflight_peak_bytes);
   const footprint=applyFusionCalibration(estimated,backend,calibration);
   const resident=m.resident_model===1?m.fusion_resident_bytes??0:0;
-  const required={...fusionMemoryMinimum(footprint,resident,backend),footprint,context:cfg.maxLength,calibration,
+  const warm=backend==='mlx'&&m.resident_model===1&&modelDigest!==null&&m.resident_model_digest===modelDigest;
+  if(backend==='mlx')footprint.unified_memory=unifiedRequirements(footprint,calibration?.verified);
+  const fit=backend==='mlx'?assessUnifiedMemory(footprint.unified_memory,unified,{warm,workerLimit:m.fusion_worker_limit_bytes??null}):null;
+  const required={...fusionMemoryMinimum(footprint,resident,backend),
+    ...(fit?{ram_bytes:fit.required_bytes??null,calibration_margin_bytes:fit.calibration_margin_bytes,
+      working_set_bytes:fit.working_set_bytes,residency:fit.residency}:null),footprint,context:cfg.maxLength,
+    calibration:calibration?{peak_bytes:calibration.peak_bytes??null,verified:!!calibration.verified}:null,
     disk_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,traffic_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,
     temperature_limit_c:m.fusion_temp_limit??80};
   let code=null;
@@ -44,16 +59,18 @@ export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,
   else if(c.preflight_ok!==true)code='PREFLIGHT_REQUIRED';
   else if(runtime!=='torch-cpu'&&(c.preflight_max_length??0)<cfg.maxLength)code='CONTEXT_UNSUPPORTED';
   else if(busy)code='DEVICE_BUSY';
-  else if(!fresh('ram_sample_age_ms')||(backend==='cuda'&&!fresh('gpu_sample_age_ms')))code='TELEMETRY_STALE';
+  else if((m.fusion_telemetry_version!==undefined&&m.fusion_telemetry_version!==1)||!fresh('ram_sample_age_ms')||
+    (backend==='cuda'&&!fresh('gpu_sample_age_ms')))code='TELEMETRY_STALE';
   else if(backend==='cuda'&&!Number.isFinite(temperature))code='TEMPERATURE_UNAVAILABLE';
   else if((temperature!==null&&temperature>=required.temperature_limit_c)||['temperature','thermal_state'].includes(device.status?.blocking_reason))code='THERMAL_LIMIT';
   else if(backend==='cuda'&&gpu.bytes==null)code='TELEMETRY_STALE';
   else if(backend==='cuda'&&gpu.bytes<required.vram_bytes)code='INSUFFICIENT_VRAM';
-  else if(!Number.isFinite(available.ram_bytes)||available.ram_bytes<required.ram_bytes)code='INSUFFICIENT_RAM';
+  else if(backend==='mlx'&&fit.code)code=fit.code;
+  else if(backend!=='mlx'&&(!Number.isFinite(available.ram_bytes)||available.ram_bytes<required.ram_bytes))code='INSUFFICIENT_RAM';
   else if((available.disk_bytes??0)<required.disk_bytes)code='INSUFFICIENT_DISK';
   else if(available.traffic_bytes<required.traffic_bytes)code='TRAFFIC_CAP';
   else if(device.status?.eligible!==true||!(m.fusion_duty_pct>0)||
-    (Number.isFinite(m.fusion_worker_limit_bytes)&&(backend==='cuda'?footprint.vram:footprint.ram)>m.fusion_worker_limit_bytes))code='RESOURCE_POLICY_BLOCKED';
+    (backend!=='mlx'&&Number.isFinite(m.fusion_worker_limit_bytes)&&(backend==='cuda'?footprint.vram:footprint.ram)>m.fusion_worker_limit_bytes))code='RESOURCE_POLICY_BLOCKED';
   return {code,required,available,footprint,candidate:code?null:{id:device.id,state:device.state,consent:true,
     governor:{allowed:true,target_pct:m.fusion_duty_pct},last_seen:at-device.heartbeat_age_ms,runtime,group:cfg.group,
     free_ram:available.ram_bytes,free_vram:gpu.bytes??0,temp_c:temperature??0,max_temp_c:required.temperature_limit_c,
