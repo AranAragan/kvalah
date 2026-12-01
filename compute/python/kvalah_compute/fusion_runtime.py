@@ -170,8 +170,14 @@ class TorchFusion:
                 raise SidecarError("NONFINITE","invalid Fusion loss")
             (loss/total).backward()
             nll+=float(loss.detach())
-        torch.nn.utils.clip_grad_norm_(self.trainable,self.clip,error_if_nonfinite=True)
+        before=torch.nn.utils.clip_grad_norm_(self.trainable,self.clip,error_if_nonfinite=True)
+        clipped=[torch.linalg.vector_norm(p.grad.detach()) for p in self.trainable if p.grad is not None]
+        after=torch.linalg.vector_norm(torch.stack(clipped)) if clipped else None
         self.opt.step()
+        self.step_metrics={"grad_norm_before_clip":float(before),
+                           "optimizer_state_bytes":sum(v.numel()*v.element_size() for state in self.opt.state.values()
+                                                       for v in state.values() if isinstance(v,torch.Tensor))}
+        if after is not None:self.step_metrics["grad_norm_after_clip"]=float(after)
         if not all(torch.isfinite(p).all() for p in self.trainable):
             raise SidecarError("NONFINITE","invalid Fusion optimizer result")
         if self.device=="cuda":torch.cuda.synchronize()
@@ -301,7 +307,9 @@ def _run(msg,*,permit,emit,evaluation):
         schema={k:(shape,k in selected) for k,(shape,_) in schema.items()}
     src=checked_path(paths["checkpoint"])
     inspect_checkpoint(src,msg["checkpoint_sha256"],schema)
-    split="validation" if evaluation else "train"
+    split=msg.get("split","validation") if evaluation else "train"
+    if evaluation and split not in ("validation", "test"):
+        raise SidecarError("INVALID_SCHEMA", "invalid Fusion evaluation split")
     rows=read_rows(checked_path(paths["rows"]),msg["rows_sha256"],msg["max_length"],backend.vocab,split)
     backend.install(spec,src,schema)
     try:
@@ -331,7 +339,7 @@ def _run(msg,*,permit,emit,evaluation):
             start=time.perf_counter()
             nll,n=backend.step(rows[step*accum:(step+1)*accum]);seen+=n
             emit({"type":"step","id":cid,"step":step+1,"loss":nll/n,"supervised_tokens":n,"supervised_tokens_total":seen,
-                  "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics()})
+                  "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics(),**backend.step_metrics})
         permit(cid,steps+1)
         arrays=backend.arrays()
         from safetensors import safe_open

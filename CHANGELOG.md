@@ -5,6 +5,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0-fusion.1.dev.8] - 2026-12-01
+
+- Pin named Workers, model variants, Train shards, token budgets and quorum to a persisted round contract before dispatch.
+- Recheck the configured Python interpreter after an app update and verify the actual Sidecar before new remote Fusion work.
+- Pause, resume or cancel individual training and evaluation assignments through the Coordinator. Report when a lost process requires a restart.
+- Retry step observations after lost acknowledgements and export Ed25519 training receipts and original calibration signatures.
+- Record correlated renewal failures and Governor pause boundaries with the existing rate limits.
+- Evaluate audited held-out Test datasets on local CUDA and remote CUDA/MLX. Store these measurements separately from Validation and Quality Gate.
+
 ## [0.10.0-fusion.1.dev.7] - 2026-11-30
 
 - Added signed remote Fusion Validation on CUDA NF4 and Native MLX 4-bit for the bare model, an immutable adapter, or both.

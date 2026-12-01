@@ -28,6 +28,7 @@ import {parsePairing} from './worker/client.mjs';
 import {buildExpert,detectBase} from './fusion/builder.mjs';
 import {normalizeExpert} from './fusion/registry.mjs';
 import {hashJSON} from './protocol/hash.mjs';
+import {checkedRuntimeProbe,FUSION_SIDECAR_VERSION,runtimeCheck} from './fusion/runtime-evidence.mjs';
 import {CALIBRATION_MAX_AGE_MS,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION,UNIFIED_MEMORY_VERSION,mlxMemoryProfile,runtimeIdentity,
   unifiedBudgetFromSensors,verifyMlxCalibration} from './fusion/unified-memory.mjs';
 export const CONSENT_REVISION='kc2-consent-2026-11-1';
@@ -149,15 +150,16 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   async function ensureIdentity(){identity=(await getIdentity())||await createIdentity(path.join(dir,'identity'),secretBox);return identity;}
   function capabilities(){
     const p=st.runtime?.probe||{};
-    const runtime=runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
+    const checked=st.runtime?.verification?.app_version===app.version?runtimeCheck(st.runtime.verification):null;
+    const runtime=checked?.evidence.runtime??runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
       mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
     return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
-      runtime,
+      runtime,runtime_check:checked,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
       preflight_peak_bytes:st.preflight?.peak_reserved_bytes??st.preflight?.mlx_peak_bytes??null,
       variants:st.model?[{profile_id:st.profile_id,variant_id:st.model.variant_id,files_digest:st.model.files_digest}]:[],
-      runtime_version:[`kvalah-compute/${VERSION}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
+      runtime_version:[`kvalah-compute/${p.sidecar||'?'}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
   }
   async function startWorker(){
     if(worker)return;
@@ -165,7 +167,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     gov.setEnabled(true);sensorsOn();
     const extraEnv=testMode()?{KVALAH_COMPUTE_TEST:'1'}:{};
     worker=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
-      runtime:{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
+      runtime:{python:st.runtime.python,backend:st.runtime.backend,appVersion:app.version,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
       capabilities,startSidecar:lockedSidecar,memoryCalibrations:()=>(st.fusion_calibrations??[]).filter(r=>r.method===MLX_MEMORY_METHOD&&r.expires_at>now()),
       onState:s=>{workerState=s;const ds=worker?.state?.session?.state;if(ds&&st.link&&ds!==st.link.device_state){st.link={...st.link,device_state:ds};save();ev('info','link.state',{state:ds});}},
       onEvent:e=>{if(e.code==='sidecar.log')return;ev(/error|failed|rejected|lost/.test(e.code)?'warn':'info',e.code,e.details||{});
@@ -196,25 +198,32 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       return await sc.call(command,args).promise;
     }finally{signal?.removeEventListener('abort',cancel);}
   }
-  async function setRuntime({python,backend},signal){
+  async function setRuntime({python,backend},signal,{reconnect=true}={}){
     if(typeof python!=='string'||!path.isAbsolute(python))fail('INVALID_SCHEMA','choose the Python executable of the compute runtime (absolute path)');
     if(!fs.existsSync(python))fail('NOT_FOUND','file not found: '+python);
     const allowed=testMode()?['cuda','mlx','torch-cpu-test','mock']:['cuda','mlx'];
     const b=backend||(platform==='darwin'?'mlx':'cuda');if(!allowed.includes(b))fail('INVALID_SCHEMA','backend must be '+allowed.join(' or '));
     if(worker)await stopWorker();
     const sc=startSidecar({python,threads:1,extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}});
-    let probe;try{probe=await sidecarCall(sc,'probe',{backend:b},signal);}catch(e){probe={backend_ok:false,backend_error:{code:e.code||'SIDECAR_ERROR',message:e.message}};}finally{await sc.stop(5000).catch(()=>sc.kill());}
+    const timeout=AbortSignal.timeout(60000),probeSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+    let probe;try{probe=await sidecarCall(sc,'probe',{backend:b},probeSignal);}catch(e){probe={backend_ok:false,backend_error:{code:e.code||'SIDECAR_ERROR',message:e.message}};}finally{await sc.stop(5000).catch(()=>sc.kill());}
     signal?.throwIfAborted();
+    const checkedAt=now(),evidence=checkedRuntimeProbe(probe,{python,backend:b,appVersion:app.version});
+    const verification=evidence?{app_version:app.version,checked_at:checkedAt,evidence}:null;
+    if(probe.backend_ok&&!verification&&!testMode())probe={...probe,backend_ok:false,backend_error:{code:'RUNTIME_MISMATCH',message:'the configured interpreter did not load the expected compute sidecar'}};
     if(signal&&!probe.backend_ok)return false;
+    const updated={python,backend:b,probe,checked_at:checkedAt,checked_app_version:app.version,verification};
     if(st.runtime?.python===python&&st.runtime.backend===b){
       const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision'];
       if(keys.every(key=>st.runtime.probe?.[key]===probe[key])){
-        st.runtime={python,backend:b,probe,checked_at:now()};save();return signal?true:reconcile();
+        st.runtime=updated;save();return !reconnect?probe.backend_ok:signal?true:reconcile();
       }
     }
-    st.runtime={python,backend:b,probe,checked_at:now()};st.preflight=null;save();
+    const sameBackendModel=st.runtime?.backend===b&&st.runtime?.python===python&&st.runtime.probe?.precision===probe.precision&&
+      ['python','torch','mlx','transformers','mlx_vlm'].every(key=>st.runtime.probe?.[key]===probe[key]);
+    st.runtime=updated;if(!sameBackendModel)st.preflight=null;save();
     ev(probe.backend_ok?'info':'warn','runtime.checked',{backend:b,ok:!!probe.backend_ok,error:probe.backend_error?.message});
-    return signal?true:reconcile();
+    return !reconnect?probe.backend_ok:signal?true:reconcile();
   }
   function archCheck(a){
     const p=profile(),q=p.targets.q_proj,v=p.targets.v_proj;
@@ -347,7 +356,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
         max_length:context,memory_limit_bytes:limit,training:expert.training,parameter_mask:mask,expert:{kind:expert.kind,key:expert.key,layers:expert.layers,
           rank:expert.rank,alpha:expert.alpha,intermediate:input.intermediate??256,training_mode:input.training_mode}},signal);
       const c=capabilities(),device=(await getIdentity())?.device_id??null;
-      const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,
+      const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,runtime_fingerprint:c.runtime_check?.evidence?.fingerprint,
         revision:PINNED[st.profile_id]?.['cuda-nf4']?.source_revision,variant:st.model.variant_id,architecture:model.architecture_sha256,
         quantization:MLX_MEMORY_QUANTIZATION,schema:expert.schema_sha256,context,training:expert.training,mask});
       const samples=run.samples.map(s=>{
@@ -456,7 +465,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- Training Lab (local coordinator) ----------
   function svc(){
     service??=createCoordinatorService({dir:path.join(dir,'coordinator'),startSidecar:lockedSidecar,log:m=>log('[coordinator] '+m),
-      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,runtime:capabilities().runtime,
+      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,
+        appVersion:app.version,runtime:capabilities().runtime,runtime_check:capabilities().runtime_check,
         threads:gov.cpuThreads(os.availableParallelism?.()||2),extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}}:null,
       canRunHeavy:(phase='preflight')=>gov.decide({phase,localAction:true}),
       verifiedCalibration:p=>p.device===identity?.device_id?(st.fusion_calibrations??[]).find(r=>
@@ -661,7 +671,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       governor:{decision,broker:gov.brokerBusy,sensors:redactSensors(gov.sensors)},
       profile:{id:st.profile_id,available:listProfiles().map(p=>p.id),variants:Object.keys(profile().variants),
         runtime_variants:Object.entries(profile().variants).filter(([,v])=>v.backend===st.runtime?.backend).map(([id])=>id)},
-      runtime:st.runtime,model:st.model?(({file_list,...m})=>m)(st.model):null,preflight:st.preflight,
+      runtime:st.runtime?{...st.runtime,installed_sidecar:FUSION_SIDECAR_VERSION,loaded_evidence:w?.runtime_evidence??null}:null,model:st.model?(({file_list,...m})=>m)(st.model):null,preflight:st.preflight,
       link:st.link,identity:identity?{device_id:identity.device_id,key_fingerprint:identity.key_fingerprint,secret_store:identity.secret_store}:null,
       worker:w?{state:w.state,reason:w.reason,task:w.task,metrics:w.metrics,last_accepted:w.last_accepted,outbox:w.outbox,last_rpc_error:w.last_rpc_error,session:w.session}:null,
       last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
@@ -696,13 +706,12 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   }
   async function boot(){
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
-    if(platform==='darwin'&&st.runtime?.backend==='mlx'&&st.runtime.probe?.backend_ok){
-      const sc=startSidecar({python:st.runtime.python,threads:1});
-      try{
-        const probe=await sc.call('probe',{backend:'mlx'}).promise;
-        st.runtime={...st.runtime,probe};save();
-      }catch(e){ev('warn','runtime.metadata_unavailable',{code:e.code});}
-      finally{await sc.stop(5000).catch(()=>sc.kill());}
+    if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version)){
+      try{await setRuntime(st.runtime,undefined,{reconnect:false});}
+      catch(e){
+        st.runtime={...st.runtime,verification:null,checked_app_version:app.version,checked_at:now(),probe:{backend_ok:false,backend_error:{code:e.code||'RUNTIME_REQUIRED'}}};
+        save();ev('warn','runtime.metadata_unavailable',{code:e.code});
+      }
     }
     if(st.lab?.was_running&&st.lab.bind_ip)await labStart({bind_ip:st.lab.bind_ip,port:st.lab.port}).catch(e=>ev('warn','lab.autostart_failed',{message:e.message}));
     // Participation never auto-starts across app restarts without the consent record; with it, it resumes.
@@ -742,6 +751,9 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       case 'fusion/evaluation-preview':return svc().remoteEvaluationPreview(b);
       case 'fusion/evaluation-start':return svc().remoteEvaluationStart(b);
       case 'fusion/evaluation-cancel':return svc().remoteEvaluationCancel(b);
+      case 'fusion/assignment-control':return svc().controlFusionAssignment(b);
+      case 'fusion/training-evidence':return svc().exportFusionTraining(b);
+      case 'fusion/test-evidence':return svc().exportFusionTest(b);
       case 'fusion/evaluation-export':return svc().remoteEvaluationExport(b);
       case 'fusion/evaluation-trust':return svc().remoteEvaluationTrust(b);
       case 'fusion/version-evaluate':{

@@ -30,7 +30,7 @@ export function runtimeIdentity(r){
   return obj.os&&obj.python&&obj.sidecar&&obj.kvalah?obj:null;
 }
 
-export function mlxMemoryProfile({device,digest,precision,runtime,variant,revision,architecture,schema,quantization,context,training,mask}){
+export function mlxMemoryProfile({device,digest,precision,runtime,runtime_fingerprint,variant,revision,architecture,schema,quantization,context,training,mask}){
   const rt=runtimeIdentity(runtime);
   if(!shortText(device)||!rt?.mlx||rt.os!=='darwin'||!rt.os_version||!isHex64(digest)||!isHex64(architecture)||!isHex64(schema)||
     !shortText(precision)||variant!=='mlx-4bit'||!shortText(revision)||quantization!==MLX_MEMORY_QUANTIZATION||
@@ -43,7 +43,7 @@ export function mlxMemoryProfile({device,digest,precision,runtime,variant,revisi
   return {device,backend:'mlx',digest,precision,runtime:rt,variant,revision,architecture,schema,quantization,context,
     training:{optimizer:training.optimizer,lr:training.lr,clip:training.clip,local_steps:training.local_steps,grad_accum:training.grad_accum,
       ...(training.optimizer==='adamw'?{betas:[0.9,0.999],eps:1e-8,weight_decay:0.01,bias_correction:true}:null)},
-    mask:mask==null?null:[...mask].sort()};
+    mask:mask==null?null:[...mask].sort(),...(isHex64(runtime_fingerprint)?{runtime_fingerprint}:{})};
 }
 
 export function verifyMlxCalibration(input,device,at){

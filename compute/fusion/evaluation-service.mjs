@@ -6,6 +6,7 @@ import {researchProvenance} from '../mlx-conversion.mjs';
 import {indexStoredFile} from './stream.mjs';
 import {detectBase} from './builder.mjs';
 import {EVALUATION_MAX_ROWS,EVALUATION_MODES,evaluationProfile} from './evaluation-protocol.mjs';
+import {runtimeCheck} from './runtime-evidence.mjs';
 
 const MAX_VALIDATION_BYTES=16*1024**2;
 const tokenizerNames=['tokenizer.json','tokenizer_config.json','special_tokens_map.json','chat_template.jinja','chat_template.json','tekken.json','tokenizer.model'];
@@ -28,7 +29,7 @@ function candidateSpec(expert){
     rank:expert.rank,alpha:expert.alpha,intermediate:inner?.shape[0]??null,training_mode:inner?.trainable===false?'down':'full'}};
 }
 
-export function createEvaluationService({coord,registry,queue,readDatasetSplit,localEvaluator}){
+export function createEvaluationService({coord,registry,queue,readDatasetSplit,localEvaluator,requireRuntime=false}){
   function inputs(){
     const devices=coord.listDevices().filter(d=>d.state==='active'&&['cuda','mlx'].includes(d.capabilities?.backend));
     const datasets=coord.listDatasets().filter(d=>d.group_audited&&d.license&&d.split_counts?.validation>0);
@@ -40,25 +41,28 @@ export function createEvaluationService({coord,registry,queue,readDatasetSplit,l
     });
     const variants=coord.variants().filter(v=>isHex64(v.files_digest)&&researchProvenance(v));
     return {devices:devices.map(d=>({id:d.id,alias:d.alias,backend:d.capabilities.backend,online:d.online,
-      supported:d.capabilities.fusion_evaluation_v1===true,variants:d.capabilities.variants})),datasets,checkpoints,
+      supported:d.capabilities.fusion_evaluation_v1===true&&(!requireRuntime||d.capabilities.fusion_reliable_v1===true&&!!runtimeCheck(d.capabilities.runtime_check)),variants:d.capabilities.variants})),datasets,checkpoints,
       models:variants.map(v=>({profile_id:v.profile_id,variant_id:v.variant_id,sha256:v.files_digest}))};
   }
 
   function makeConfig(input,{store=false}={}){
     const {device_id,backend,evaluation_mode,dataset_id,expert_id,version}=input;
-    const operation=input.operation??'evaluate';
-    if(!Object.hasOwn(EVALUATION_MODES,evaluation_mode)||!['cuda','mlx'].includes(backend)||!['preflight','evaluate'].includes(operation))
+    const operation=input.operation??'evaluate',split=input.split??'validation';
+    if(!Object.hasOwn(EVALUATION_MODES,evaluation_mode)||!['cuda','mlx'].includes(backend)||!['preflight','evaluate'].includes(operation)||!['validation','test'].includes(split))
       fail('INVALID_SCHEMA','choose the backend and evaluation mode');
     const device=coord.listDevices().find(d=>d.id===device_id&&d.state==='active');
     if(!device)fail('NOT_FOUND','choose an approved physical Worker');
     if(device.capabilities?.fusion_evaluation_v1!==true)fail('UNSUPPORTED_PROTOCOL','Worker needs a Remote Evaluation compatible version');
+    const runtime=runtimeCheck(device.capabilities.runtime_check)?.evidence;
+    if((requireRuntime||split==='test')&&(!device.capabilities.fusion_reliable_v1||runtime?.backend!==backend))
+      fail('RUNTIME_MISMATCH','remote evaluation requires the verified Worker runtime');
     const dataset=coord.listDatasets().find(d=>d.id===dataset_id&&d.group_audited&&d.license);
     if(!dataset)fail('DATASET_REQUIRED','choose a licensed dataset with audited Validation');
     const manifest=coord.datasetManifest(dataset_id);
     const manifestRaw=Buffer.from(canonicalJSON(manifest));
     if(!manifest.group_audit||sha256(manifestRaw)!==dataset.manifest_hash)fail('DATASET_INVALID','registered dataset manifest has changed');
-    const count=manifest.split_counts?.validation;
-    if(!Number.isSafeInteger(count)||count<1||count>EVALUATION_MAX_ROWS)fail('DATASET_INVALID','Validation row count is unsupported');
+    const count=manifest.split_counts?.[split];
+    if(!Number.isSafeInteger(count)||count<1||count>EVALUATION_MAX_ROWS)fail('DATASET_INVALID','requested split row count is unsupported');
     const source=PINNED[manifest.profile_id]?.['cuda-nf4'];
     if(!source)fail('MODEL_UNVERIFIED','dataset profile has no pinned official Fusion model');
     const model_variant=backend==='mlx'?'mlx-4bit':'cuda-nf4';
@@ -91,13 +95,13 @@ export function createEvaluationService({coord,registry,queue,readDatasetSplit,l
     if(![width,intermediate,vocab,model_bytes].every(n=>Number.isSafeInteger(n)&&n>0))
       fail('MODEL_UNVERIFIED','verified model layout or size is unavailable');
 
-    const rows=readDatasetSplit(manifest,'validation',0,count+1).map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}));
+    const rows=readDatasetSplit(manifest,split,0,count+1).map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}));
     const tokens=rows.reduce((n,row)=>n+row.target_mask.slice(1).filter(Boolean).length,0);
-    if(rows.length!==count||!tokens||tokens!==manifest.tokens_by_split?.validation?.supervised)
-      fail('TOKEN_MISMATCH','Validation differs from its registered manifest');
-    const validation=Buffer.from(canonicalJSON({split:'validation',rows}));
-    if(validation.length>MAX_VALIDATION_BYTES||manifestRaw.length>MAX_VALIDATION_BYTES)fail('TOO_LARGE','Validation exceeds the transfer limit');
-    const validation_sha256=sha256(validation),checkpoint_sha256=expert?.checkpoint.hash??null;
+    if(rows.length!==count||!tokens||tokens!==manifest.tokens_by_split?.[split]?.supervised)
+      fail('TOKEN_MISMATCH','requested split differs from its registered manifest');
+    const rowsRaw=Buffer.from(canonicalJSON({split,rows}));
+    if(rowsRaw.length>MAX_VALIDATION_BYTES||manifestRaw.length>MAX_VALIDATION_BYTES)fail('TOO_LARGE','evaluation exceeds the transfer limit');
+    const rows_sha256=sha256(rowsRaw),checkpoint_sha256=expert?.checkpoint.hash??null;
     const artifacts=[];
     if(operation==='evaluate'){
       const index=(bytes,kind,digest)=>{
@@ -105,7 +109,7 @@ export function createEvaluationService({coord,registry,queue,readDatasetSplit,l
         registry.cas.put(bytes);
         return {kind,...indexStoredFile(registry.cas.file(digest),{maxBytes:MAX_VALIDATION_BYTES})};
       };
-      artifacts.push(index(validation,'validation',validation_sha256),index(manifestRaw,'manifest',dataset.manifest_hash));
+      artifacts.push(index(rowsRaw,split,rows_sha256),index(manifestRaw,'manifest',dataset.manifest_hash));
       if(expert){
         const layout=registry.weightLayout(checkpoint_sha256)??indexStoredFile(registry.weightFile(checkpoint_sha256));
         if(layout.sha256!==checkpoint_sha256)fail('HASH_MISMATCH','stored checkpoint failed SHA-256 validation');
@@ -117,7 +121,8 @@ export function createEvaluationService({coord,registry,queue,readDatasetSplit,l
         official_source_verified:true,official_model_sha256:official.files_digest,source_repo:source.source_repo,
         conversion:backend==='mlx'?'local_attestation':'runtime_quantization',
         attestation_sha256:attestation?.conversion.manifest_sha256??null},evaluation_mode,dataset_id,expert_id:expert?.id??null,
-      expert_version:expert?.version??null,dataset_manifest_sha256:dataset.manifest_hash,validation_sha256,checkpoint_sha256,
+      expert_version:expert?.version??null,dataset_manifest_sha256:dataset.manifest_hash,checkpoint_sha256,
+      ...(split==='validation'?{validation_sha256:rows_sha256}:{}),...(runtime?{split,rows_sha256,runtime_evidence:runtime}:{}),
       expected_rows:rows.length,expected_supervised_tokens:tokens,context:manifest.max_length,adapter_schema:expert?candidateSpec(expert):null,
       footprint:{model_bytes,width,intermediate,vocab,adapter_bytes:expert?.bytes??0},artifacts};
     return {...f,memory_profile:evaluationProfile(f,device.capabilities.runtime)};

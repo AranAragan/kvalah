@@ -19,6 +19,8 @@ import {createWorker} from '../compute/worker/worker.mjs';
 import {createOutbox} from '../compute/worker/outbox.mjs';
 import {createRemoteEvaluationWorker} from '../compute/worker/evaluation.mjs';
 import {PY_ROOT,python,skipNoPy,tinyModel} from './compute-helpers.mjs';
+import {FUSION_SIDECAR_VERSION} from '../compute/fusion/runtime-evidence.mjs';
+import {assignmentBoundary} from '../compute/fusion/assignment-control.mjs';
 
 const GiB=2**30;
 const profile_id='ministral3b-ffa-r8-v1';
@@ -78,6 +80,46 @@ function fixture(t,backend='cuda'){
   return {dir,registry,queue,config,verify,device,keys,model_sha256,runtime,backend,model_variant,options,signed,receipt,
     get now(){return at;},advance:ms=>{at+=ms;},restart:()=>{session='session-b';},get session(){return session;}};
 }
+
+for(const backend of ['cuda','mlx'])test(backend+' Test evidence is bound to its split and separate from historical Validation',t=>{
+  const f=fixture(t,backend),q=f.queue();
+  const legacy=q.start(f.config('bare'));
+  const old=verifyEnvelope(q.claim(deviceId,f.options()).task,f.registry.publicKey);
+  q.receipt(deviceId,old.assignment_id,{session_id:f.session,envelope:f.receipt(old)});
+  const prior=f.registry.db.prepare('SELECT result FROM fusion_evaluation_runs_v1 WHERE id=?').get(legacy.id).result;
+  Object.assign(f.runtime,{sidecar:FUSION_SIDECAR_VERSION,kvalah:'dev.8'});
+  const runtime={...f.runtime,torch:f.runtime.torch??null,mlx:f.runtime.mlx??null};
+  const attestation={protocol:1,backend,runtime,fingerprint:'e'.repeat(64)};
+  f.device.capabilities.runtime_check={app_version:runtime.kvalah,checked_at:f.now,evidence:attestation};
+  f.device.capabilities.fusion_reliable_v1=true;
+  const original=f.config('bare');
+  const testRows=Buffer.from(canonicalJSON({split:'test',rows})),rowsHash=f.registry.cas.put(testRows);
+  const cfg={...original,split:'test',validation_sha256:undefined,rows_sha256:rowsHash,runtime_evidence:attestation,
+    artifacts:[{kind:'test',...indexStoredFile(f.registry.cas.file(rowsHash))},original.artifacts[1]]};
+  cfg.memory_profile=evaluationProfile(cfg,runtime);
+  const testRun=q.start(cfg);
+  const assignment=verifyEnvelope(q.claim(deviceId,f.options()).task,f.registry.publicKey);
+  assert.equal(assignment.split,'test');
+  assert.equal(assignment.rows_sha256,rowsHash);
+  assert.equal(assignment.validation_sha256,undefined);
+  const pause=q.controlAssignment(assignment.assignment_id,deviceId,'pause');
+  const renew=boundary=>q.renew(deviceId,assignment.assignment_id,{session_id:f.session,phase:'PAUSED',rows:1,pass:'bare',boundary});
+  assert.equal(renew(assignmentBoundary(pause)).control.state,'PAUSED');
+  const resume=q.controlAssignment(assignment.assignment_id,deviceId,'resume');
+  assert.equal(renew(assignmentBoundary(resume,{localReady:true})).control.state,'RUNNING');
+  assert.equal(q.list().find(r=>r.id===testRun.id).progress.rows,1);
+  const complete=envelope=>q.receipt(deviceId,assignment.assignment_id,{session_id:f.session,envelope});
+  const fields={split:'test',rows_sha256:rowsHash,runtime_evidence:attestation};
+  assert.throws(()=>complete(f.receipt(assignment,{...fields,split:'validation'})),{code:'INVALID_SCHEMA'});
+  assert.throws(()=>complete(f.receipt(assignment,{...fields,runtime_evidence:{...attestation,fingerprint:'f'.repeat(64)}})),{code:'RUNTIME_MISMATCH'});
+  assert.equal(complete(f.receipt(assignment,fields)).status,'COMPLETE');
+  const saved=q.export(testRun.id);
+  assert.equal(saved.run.result.split,'test');
+  assert.equal(saved.run.result.passes[0].nll,.625);
+  assert.equal(saved.attempts[0].receipt.record.rows_sha256,rowsHash);
+  assert.equal(f.registry.db.prepare('SELECT result FROM fusion_evaluation_runs_v1 WHERE id=?').get(testRun.id).result,null);
+  assert.equal(f.registry.db.prepare('SELECT result FROM fusion_evaluation_runs_v1 WHERE id=?').get(legacy.id).result,prior);
+});
 
 for(const backend of ['cuda','mlx'])test(backend+' signed evaluation, exclusive lease, verified receipt and immutable registry',t=>{
   const f=fixture(t,backend),q=f.queue();

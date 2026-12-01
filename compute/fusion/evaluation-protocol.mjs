@@ -4,6 +4,7 @@ import {verifyJSON} from '../protocol/sign.mjs';
 import {availableVram,validSampleAge} from './admission.mjs';
 import {assessUnifiedMemory,runtimeIdentity,unifiedBudget} from './unified-memory.mjs';
 import {checkStreamLayout} from './stream.mjs';
+import {assertLoadedRuntime,runtimeEvidence} from './runtime-evidence.mjs';
 
 export const EVALUATION_FEATURE='fusion-evaluation-v1';
 export const EVALUATION_VERSION=1;
@@ -17,6 +18,8 @@ const real=(v,minimum=0)=>Number.isFinite(v)&&v>=minimum;
 const same=(a,b)=>hashJSON(a??null)===hashJSON(b??null);
 const modes=mode=>Object.hasOwn(EVALUATION_MODES,mode)?EVALUATION_MODES[mode]:null;
 const totalTokens=f=>f.expected_supervised_tokens*modes(f.evaluation_mode).length;
+export const evaluationSplit=f=>f.split??'validation';
+export const evaluationRowsHash=f=>f.rows_sha256??f.validation_sha256;
 
 export function evaluationProfile(f,deviceRuntime){
   const runtime=runtimeIdentity(deviceRuntime);
@@ -25,7 +28,7 @@ export function evaluationProfile(f,deviceRuntime){
   return {purpose:'fusion-evaluation',version:EVALUATION_VERSION,device_id:f.device_id,model_sha256:f.model_sha256,
     source_revision:f.source_revision,backend:f.backend,quantization:f.quantization,runtime,context:f.context,
     adapter_schema:f.adapter_schema?.sha256??null,evaluation:{mode:f.evaluation_mode,batch_size:1,loss:'masked-token-nll-fp32'},
-    residency:['cold','warm']};
+    residency:['cold','warm'],...(f.runtime_evidence?{runtime_fingerprint:f.runtime_evidence.fingerprint}:{})};
 }
 
 export function checkEvaluationAssignment(f,{device,backend,model,runtime,at}){
@@ -40,8 +43,10 @@ export function checkEvaluationAssignment(f,{device,backend,model,runtime,at}){
     provenance?.source_revision!==f.source_revision||provenance?.model_sha256!==model||provenance?.official_source_verified!==true||
     (backend==='mlx'&&(provenance.conversion!=='local_attestation'||!isHex64(provenance.attestation_sha256))))
     fail('MODEL_UNVERIFIED','evaluation model provenance could not be verified');
+  const split=evaluationSplit(f),rowsHash=evaluationRowsHash(f);
   if(!uuid(f.assignment_id)||!uuid(f.evaluation_id)||!['evaluate','preflight'].includes(f.operation)||!modes(f.evaluation_mode)||
-    ![f.validation_sha256,f.dataset_manifest_sha256].every(isHex64)||!integer(f.context,2)||f.context>8192||
+    !['validation','test'].includes(split)||split==='test'&&(!f.runtime_evidence||f.validation_sha256!=null)||
+    ![rowsHash,f.dataset_manifest_sha256].every(isHex64)||f.runtime_evidence&&!runtimeEvidence(f.runtime_evidence)||!integer(f.context,2)||f.context>8192||
     !integer(f.expected_rows,1)||f.expected_rows>EVALUATION_MAX_ROWS||!integer(f.expected_supervised_tokens,1)||
     f.expected_supervised_tokens>f.expected_rows*(f.context-1)||!same(f.memory_profile,profile))
     fail('INVALID_SCHEMA','invalid evaluation contract');
@@ -49,7 +54,7 @@ export function checkEvaluationAssignment(f,{device,backend,model,runtime,at}){
     (!isHex64(f.checkpoint_sha256)||!Array.isArray(f.adapter_schema?.tensors)||!f.adapter_schema.tensors.length||
       hashJSON(f.adapter_schema.tensors)!==f.adapter_schema.sha256||!f.adapter_schema.spec))
     fail('INVALID_TENSOR','invalid evaluation adapter schema');
-  const refs=f.operation==='preflight'?{}:{validation:f.validation_sha256,manifest:f.dataset_manifest_sha256,
+  const refs=f.operation==='preflight'?{}:{[split]:rowsHash,manifest:f.dataset_manifest_sha256,
     ...(f.checkpoint_sha256?{checkpoint:f.checkpoint_sha256}:{})};
   if(!Array.isArray(f.artifacts)||f.artifacts.length!==Object.keys(refs).length||new Set(f.artifacts.map(a=>a.kind)).size!==f.artifacts.length||
     f.artifacts.some(a=>!Object.hasOwn(refs,a.kind)||a.sha256!==refs[a.kind]))
@@ -145,6 +150,7 @@ export function evaluationAdmission(f,device,{calibration=null,busy=false,availa
   else if(c.preflight_ok!==true)code='PREFLIGHT_REQUIRED';
   else if((c.preflight_max_length??0)<f.context)code='CONTEXT_UNSUPPORTED';
   else if(!same(c.runtime,f.memory_profile.runtime))code='RUNTIME_MISMATCH';
+  else if(f.runtime_evidence&&(!c.fusion_reliable_v1||!same(c.runtime_check?.evidence,f.runtime_evidence)))code='RUNTIME_MISMATCH';
   else if(m.fusion_opt_in!==1)code='FUSION_DISABLED';
   else if(busy)code='DEVICE_BUSY';
   else if(!fresh(m.ram_sample_age_ms)||(f.backend==='cuda'&&!fresh(m.gpu_sample_age_ms)))code='TELEMETRY_STALE';
@@ -172,6 +178,10 @@ export function normalizeEvaluationReceipt(f,r){
   if(status!=='COMPLETE'||!['assignment_id','evaluation_id','device_id','model_sha256','checkpoint_sha256','validation_sha256',
     'dataset_manifest_sha256','backend','source_revision','quantization','evaluation_mode'].every(k=>r[k]===f[k])||
     !same(r.runtime,f.memory_profile.runtime))fail('INVALID_SCHEMA','evaluation receipt does not match the assignment');
+  if(f.runtime_evidence){
+    if(r.split!==evaluationSplit(f)||r.rows_sha256!==evaluationRowsHash(f))fail('INVALID_SCHEMA','evaluation receipt does not match the signed split');
+    assertLoadedRuntime(r.runtime_evidence,f.runtime_evidence);
+  }
   const expected=modes(f.evaluation_mode);
   if(!Array.isArray(r.passes)||r.passes.length!==expected.length)fail('INVALID_SCHEMA','evaluation passes are incomplete');
   const passes=r.passes.map((p,i)=>{
@@ -198,7 +208,7 @@ export function normalizeEvaluationReceipt(f,r){
   const ids=Object.fromEntries(['assignment_id','evaluation_id','device_id','model_sha256','checkpoint_sha256','validation_sha256',
     'dataset_manifest_sha256','backend','source_revision','quantization','evaluation_mode','runtime'].map(k=>[k,r[k]]));
   const tokens=totalTokens(f);
-  return {...ids,status,passes,actual_rows:f.expected_rows,supervised_tokens:tokens,
+  return {...ids,...(f.runtime_evidence?{split:r.split,rows_sha256:r.rows_sha256,runtime_evidence:r.runtime_evidence}:{}),status,passes,actual_rows:f.expected_rows,supervised_tokens:tokens,
     wall_ms:r.wall_ms,model_load_ms:r.model_load_ms,compute_ms:compute,tokens_per_second:compute?1000*tokens/compute:null,
     end_to_end_tokens_per_second:r.wall_ms?1000*tokens/r.wall_ms:null,allocator_peak_bytes:r.allocator_peak_bytes??null,
     process_peak_bytes:r.process_peak_bytes??null,memory_pressure:r.memory_pressure,governor_events:r.governor_events,

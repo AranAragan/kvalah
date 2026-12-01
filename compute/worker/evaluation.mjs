@@ -5,7 +5,9 @@ import {hashJSON} from '../protocol/hash.mjs';
 import {signJSON} from '../protocol/sign.mjs';
 import {PINNED} from '../registry.mjs';
 import {availableVram,validSampleAge} from '../fusion/admission.mjs';
-import {checkEvaluationAssignment,evaluationMemoryFit,EVALUATION_FEATURE,EVALUATION_VERSION} from '../fusion/evaluation-protocol.mjs';
+import {checkEvaluationAssignment,evaluationMemoryFit,evaluationRowsHash,evaluationSplit,EVALUATION_FEATURE,EVALUATION_VERSION} from '../fusion/evaluation-protocol.mjs';
+import {terminalControl} from '../fusion/assignment-control.mjs';
+import {runtimeIdentity} from '../fusion/unified-memory.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
 import {createStreamStore} from '../fusion/stream.mjs';
 import {unifiedBudgetFromSensors} from '../fusion/unified-memory.mjs';
@@ -15,7 +17,7 @@ const route='/v2/fusion/evaluation';
 const terminal=['LEASE_EXPIRED','STALE','NOT_OWNER','DUPLICATE_DIFFERENT','TOKEN_MISMATCH','NONFINITE','INVALID_SCHEMA','BAD_SIGNATURE'];
 
 export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,identity,runtime,governor,capabilities,now,serverNow,networkDecision,
-  trafficRemaining,ev,residentDigest,residentBytes=()=>0}){
+  trafficRemaining,ev,residentDigest,residentBytes=()=>0,watchRenew=(_id,fn)=>fn(),checkRuntime=()=>null}){
   const entries=()=>outbox.pending().filter(e=>e.scope===scope);
   const supported=()=>client.features?.includes(EVALUATION_FEATURE)&&['cuda','mlx'].includes(runtime.backend);
 
@@ -94,11 +96,12 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
     const events=[],samples={};
     const pressures={unavailable:0,normal:1,warning:2,critical:3};
     let pressure='unavailable';
-    const renew=async requestSignal=>{
-      const reply=await client.post(endpoint+'/renew',{session_id:session,phase:job.phase,rows:job.step,
-        pass:job.evaluation.pass,reason:job.evaluation.reason},{signal:requestSignal});
+    const renew=async (requestSignal,boundary)=>{
+      const reply=await watchRenew(f.assignment_id,()=>client.post(endpoint+'/renew',{session_id:session,phase:job.phase,rows:job.step,
+        pass:job.evaluation.pass,reason:job.evaluation.reason,boundary},{signal:requestSignal}));
       controlAt=performance.now();
-      return {lease_expires_at:reply.expires};
+      if(terminalControl(reply.control?.state)&&!boundary)throw new ComputeError('STALE','evaluation assignment was terminated');
+      return {...reply,lease_expires_at:reply.expires};
     };
     const lease=maintainLease({task:m,renew,serverNow,onEvent:ev});
     const owned=AbortSignal.any([signal,lease.signal]);
@@ -110,10 +113,11 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
         if(pressures[s.pressure]>pressures[active.memory_pressure])active.memory_pressure=s.pressure;
       }
     }
-    job={manifest:m,lease,step:0,sleepMs:0,phase:'DOWNLOADING',telemetry:{compute_ms:0},evaluation:{
+    job={manifest:m,lease,step:0,sleepMs:0,phase:'DOWNLOADING',telemetry:{compute_ms:0},runtimeExpected:f.runtime_evidence??capabilities().runtime_check?.evidence,
+      requestRestart:signal=>client.post(endpoint+'/release',{session_id:session,reason:'WORKER_STOPPED'},{signal}),evaluation:{
       operation:f.operation,pass:null,reason:null,residency:null,
-      async permit(){
-        if(performance.now()-controlAt>=1500||job.phase==='PAUSED')await renew(owned);
+      async permit(boundary){
+        if(performance.now()-controlAt>=1500||job.phase==='PAUSED'||boundary)return renew(owned,boundary);
       },
       progress(e){
         job.step=f.operation==='preflight'?(this.residency==='warm'?(f.evaluation_mode==='paired'?2:1):0)+e.rows:e.rows;
@@ -137,6 +141,7 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
     onJob(job);
     try{
       memoryCheck(f,job);
+      await checkRuntime(job.runtimeExpected,owned);
       onPreparing();
       await renew(owned);
       const names={};
@@ -165,9 +170,9 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
       }
       const result=await execute(m,lease,{backend:f.backend,operation:f.operation,evaluation_mode:f.evaluation_mode,
         model_files_digest:f.model_sha256,adapter_schema:f.adapter_schema,checkpoint_sha256:f.checkpoint_sha256,
-        rows_sha256:f.validation_sha256,dataset_manifest_sha256:f.dataset_manifest_sha256,
+        split:evaluationSplit(f),rows_sha256:evaluationRowsHash(f),dataset_manifest_sha256:f.dataset_manifest_sha256,
         max_length:f.context,expected_rows:f.expected_rows,expected_supervised_tokens:f.expected_supervised_tokens,
-        paths:{model_dir:runtime.model_dir,rows:names.validation,checkpoint:names.checkpoint,manifest:names.manifest,probe_dir:scratch}},
+        paths:{model_dir:runtime.model_dir,rows:names[evaluationSplit(f)],checkpoint:names.checkpoint,manifest:names.manifest,probe_dir:scratch}},
         ()=>memoryCheck(f,job));
       accountSample();
       lease.check();
@@ -178,17 +183,19 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
       }
       const ids=Object.fromEntries(['assignment_id','evaluation_id','device_id','model_sha256','checkpoint_sha256','validation_sha256',
         'dataset_manifest_sha256','backend','source_revision','quantization','evaluation_mode'].map(key=>[key,f[key]]));
+      if(f.runtime_evidence)Object.assign(ids,{split:evaluationSplit(f),rows_sha256:evaluationRowsHash(f),runtime_evidence:result.loaded_runtime});
       const record=f.operation==='preflight'?{
         ...ids,version:EVALUATION_VERSION,method:'fusion-evaluation-cold-warm-v1',profile:f.memory_profile,
         recorded_at:Math.floor(serverNow()),expires_at:Math.floor(serverNow())+7*24*3600000,
         samples:result.samples.map(s=>({residency:s.residency,allocator_peak_bytes:s.allocator_peak_bytes,
           process_peak_bytes:s.process_peak_bytes,process_baseline_bytes:s.process_baseline_bytes,...samples[s.residency]}))
-      }:{...ids,runtime:f.memory_profile.runtime,status:'COMPLETE',passes:result.passes,model_load_ms:result.model_load_ms,
+      }:{...ids,runtime:result.loaded_runtime?.runtime??runtimeIdentity(capabilities().runtime),status:'COMPLETE',passes:result.passes,model_load_ms:result.model_load_ms,
         allocator_peak_bytes:result.allocator_peak_bytes,process_peak_bytes:result.process_peak_bytes,wall_ms:performance.now()-began,
         memory_pressure:pressure,governor_events:events};
       const envelope={record,signature:signJSON(identity.private_key,record)};
       outbox.put(m,Buffer.from(JSON.stringify(envelope)),{evaluation_id:f.evaluation_id},{scope});
       persisted=true;
+      job.updateStaged=true;
       job.phase='DELIVERING';
       await reconcile(session,signal);
     }catch(error){

@@ -3,7 +3,9 @@ import {canonicalJSON,hashJSON} from '../protocol/hash.mjs';
 import {fail} from '../protocol/errors.mjs';
 import {verifyJSON} from '../protocol/sign.mjs';
 import {readStoredPart} from './stream.mjs';
-import {checkEvaluationAssignment,evaluationAdmission,evaluationProfile,evaluationProgress,EVALUATION_VERSION,
+import {createAssignmentControls,terminalControl} from './assignment-control.mjs';
+import {assertLoadedRuntime} from './runtime-evidence.mjs';
+import {checkEvaluationAssignment,evaluationAdmission,evaluationProgress,evaluationRowsHash,evaluationSplit,EVALUATION_VERSION,
   normalizeEvaluationReceipt,verifyEvaluationCalibration} from './evaluation-protocol.mjs';
 
 const LEASE_MS=90*1000;
@@ -13,6 +15,7 @@ const parse=value=>value==null?null:JSON.parse(value);
 
 export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,trainingBusy=()=>false}){
   const {db,transaction}=registry;
+  const controls=createAssignmentControls(db,now);
   db.exec(`
     CREATE TABLE IF NOT EXISTS fusion_evaluation_runs_v1 (
       id TEXT PRIMARY KEY, device TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL,
@@ -31,6 +34,9 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       trusted_at INTEGER, assignment TEXT NOT NULL REFERENCES fusion_evaluation_leases_v1(id)
     );
     CREATE INDEX IF NOT EXISTS fusion_evaluation_calibration_profile_v1 ON fusion_evaluation_calibrations_v1(profile_key,created);
+    CREATE TABLE IF NOT EXISTS fusion_remote_test_results_v1 (
+      run TEXT PRIMARY KEY REFERENCES fusion_evaluation_runs_v1(id), result TEXT NOT NULL
+    );
   `);
   const findRun=id=>db.prepare('SELECT * FROM fusion_evaluation_runs_v1 WHERE id=?').get(id);
   const findLease=id=>db.prepare('SELECT * FROM fusion_evaluation_leases_v1 WHERE id=?').get(id);
@@ -55,10 +61,10 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
   function active(id){
     return !!db.prepare(`SELECT id FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED' AND expiry>?`).get(id,now());
   }
-  function assess(f,availableBytes=null){
+  function assess(f,availableBytes=null,{ownLease=false}={}){
     const device=findDevice(f.device_id);
     const trusted=device?.state==='active'?calibration(f):null;
-    return evaluationAdmission(f,device,{calibration:trusted,busy:active(f.device_id)||trainingBusy(f.device_id),availableBytes});
+    return evaluationAdmission(f,device,{calibration:trusted,busy:!ownLease&&active(f.device_id)||trainingBusy(f.device_id),availableBytes});
   }
   function setRun(id,status,reason=null){
     db.prepare('UPDATE fusion_evaluation_runs_v1 SET status=?,reason=?,updated=? WHERE id=?').run(status,reason,now(),id);
@@ -66,17 +72,21 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
   function releaseLease(lease,status,reason,retry){
     db.prepare('UPDATE fusion_evaluation_leases_v1 SET status=? WHERE id=?').run(status,lease.id);
     const attempts=db.prepare('SELECT count(*) AS n FROM fusion_evaluation_leases_v1 WHERE run=?').get(lease.run).n;
-    setRun(lease.run,retry&&attempts<MAX_ATTEMPTS?'QUEUED':'FAILED',reason);
+    setRun(lease.run,retry&&attempts<MAX_ATTEMPTS?'QUEUED':status==='RESTART_REQUIRED'?'RESTART_REQUIRED':'FAILED',reason);
   }
   function expire(){
-    const leases=db.prepare(`SELECT * FROM fusion_evaluation_leases_v1 WHERE status='LEASED' AND expiry<=?`).all(now());
-    for(const lease of leases)releaseLease(lease,'EXPIRED','LEASE_EXPIRED',true);
+    const leases=db.prepare(`SELECT l.* FROM fusion_evaluation_leases_v1 l LEFT JOIN fusion_assignment_controls_v1 c ON c.id=l.id
+      WHERE l.status='LEASED' AND (l.expiry<=? OR c.hold_until<=?)`).all(now(),now());
+    for(const lease of leases){
+      if(controls.restart(lease.id,'LEASE_EXPIRED'))releaseLease(lease,'RESTART_REQUIRED','LEASE_EXPIRED',false);
+      else releaseLease(lease,'EXPIRED','LEASE_EXPIRED',true);
+    }
   }
   function own(device,id,session,{terminal=false}={}){
     const registered=activeDevice(device,session),lease=findLease(id);
     if(!lease||lease.device!==device)fail('NOT_OWNER','evaluation assignment is unavailable for this Worker');
     if(terminal&&lease.status==='COMPLETE')return {lease,registered};
-    if(lease.status==='CANCELLED')fail('STALE','evaluation was cancelled');
+    if(lease.status==='CANCELLED'||terminalControl(controls.inspect(id)?.state))fail('STALE','evaluation assignment was terminated');
     if(lease.status!=='LEASED'||lease.expiry<=now())fail('LEASE_EXPIRED','evaluation lease expired');
     if(lease.session!==session&&!terminal)fail('STALE','evaluation requires its original Worker session');
     return {lease,registered};
@@ -86,9 +96,11 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
     const lease=row.assignment?findLease(row.assignment):null;
     const decision=row.status==='QUEUED'?assess(config):null;
     const issued=lease?parse(lease.envelope).manifest.memory_requirements:null;
+    const testResult=evaluationSplit(config)==='test'&&config.operation==='evaluate'?
+      db.prepare('SELECT result FROM fusion_remote_test_results_v1 WHERE run=?').get(row.id)?.result:null;
     return {id:row.id,status:row.status,reason:row.reason,created_at:row.created,updated_at:row.updated,assignment_id:row.assignment,
-      ...config,admission:decision??(issued?{code:null,required:issued}:null),progress:parse(lease?.progress),
-      lease_expires_at:lease?.expiry??null,result:parse(row.result)};
+      ...config,split:evaluationSplit(config),admission:decision??(issued?{code:null,required:issued}:null),progress:parse(lease?.progress),control:lease?controls.inspect(lease.id):null,
+      lease_expires_at:lease?.expiry??null,result:parse(testResult??row.result)};
   }
   return {
     active,
@@ -121,9 +133,26 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
         if(!row)fail('NOT_FOUND','evaluation run does not exist');
         if(row.status==='CANCELLED')return describe(row);
         if(!['QUEUED','RUNNING'].includes(row.status))fail('CONFLICT','evaluation run has already finished');
+        const control=row.assignment&&controls.inspect(row.assignment);
+        if(control&&!terminalControl(control.state))controls.command(control.id,row.device,'cancel');
         db.prepare(`UPDATE fusion_evaluation_leases_v1 SET status='CANCELLED' WHERE run=? AND status='LEASED'`).run(id);
         setRun(id,'CANCELLED','ADMIN_CANCELLED');
         return describe(findRun(id));
+      });
+    },
+    controlAssignment(id,device,action){
+      return transaction(()=>{
+        const lease=findLease(id);
+        if(!lease||lease.device!==device)fail('NOT_OWNER','control requires the assigned evaluation worker');
+        const current=controls.inspect(id);
+        if(terminalControl(current?.state)&&action==='cancel')return current;
+        own(device,id,lease.session);
+        const result=controls.command(id,device,action);
+        if(result.state==='CANCELLED'){
+          db.prepare("UPDATE fusion_evaluation_leases_v1 SET status='CANCELLED' WHERE id=?").run(id);
+          setRun(lease.run,'CANCELLED','ADMIN_CANCELLED');
+        }
+        return result;
       });
     },
     claim(device,input){
@@ -136,7 +165,8 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
         const old=db.prepare(`SELECT * FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED'`).get(device);
         if(old){
           if(old.session===d.session_id)return {task:null};
-          releaseLease(old,'EXPIRED','SESSION_SUPERSEDED',true);
+          if(controls.restart(old.id,'SESSION_SUPERSEDED'))releaseLease(old,'RESTART_REQUIRED','SESSION_SUPERSEDED',false);
+          else releaseLease(old,'EXPIRED','SESSION_SUPERSEDED',true);
         }
         const row=db.prepare(`SELECT * FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED' ORDER BY created,rowid LIMIT 1`).get(device);
         if(!row)return {task:null};
@@ -152,6 +182,7 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
         db.prepare(`INSERT INTO fusion_evaluation_leases_v1(id,run,device,session,status,expiry,deadline,envelope,progress)
           VALUES (?,?,?,?,'LEASED',?,?,?,?)`).run(id,row.id,device,d.session_id,expiry,expiration,canonicalJSON(envelope),
           canonicalJSON({phase:'DOWNLOADING',rows:0,pass:null}));
+        if(f.runtime_evidence)controls.create(id,device,'evaluation');
         db.prepare(`UPDATE fusion_evaluation_runs_v1 SET status='RUNNING',assignment=?,reason=NULL,updated=? WHERE id=?`).run(id,at,row.id);
         return {task:envelope,public_key:registry.publicKey};
       });
@@ -164,19 +195,25 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       return {assignment_id:id,evaluation_id:lease.run,receipt_sha256:lease.receipt_sha256,status:state};
     },
     renew(device,id,input){
+      return transaction(()=>{
+      const saved=findLease(id),control=saved?.device===device&&saved.session===input.session_id?controls.inspect(id):null;
+      if(terminalControl(control?.state)){activeDevice(device,input.session_id);return {expires:saved.expiry,control};}
       const {lease}=own(device,id,input.session_id);
-      const progress=evaluationProgress(parse(lease.envelope).manifest,input);
+      const f=parse(lease.envelope).manifest,progress=evaluationProgress(f,input);
       const old=parse(lease.progress);
       const expires=Math.min(now()+LEASE_MS,lease.deadline);
       db.prepare('UPDATE fusion_evaluation_leases_v1 SET expiry=?,progress=? WHERE id=?')
         .run(expires,canonicalJSON(progress.rows<old.rows?old:progress),id);
-      return {expires};
+      const decision=controls.boundary(id,input.boundary,()=>assess(f,null,{ownLease:true}).code);
+      return {expires,control:decision??undefined};
+      });
     },
     release(device,id,input){
       return transaction(()=>{
         const {lease}=own(device,id,input.session_id);
         const reason=typeof input.reason==='string'?input.reason.slice(0,100):'WORKER_STOPPED';
-        releaseLease(lease,'RELEASED',reason,['WORKER_STOPPED','UNAVAILABLE','RESOURCE_POLICY_BLOCKED','TELEMETRY_STALE',
+        if(controls.restart(id,reason))releaseLease(lease,'RESTART_REQUIRED',reason,false);
+        else releaseLease(lease,'RELEASED',reason,['WORKER_STOPPED','UNAVAILABLE','RESOURCE_POLICY_BLOCKED','TELEMETRY_STALE',
           'INSUFFICIENT_VRAM','INSUFFICIENT_RAM','TRAFFIC_CAP'].includes(reason));
         return {status:findRun(lease.run).status};
       });
@@ -207,14 +244,20 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
         if(f.operation==='preflight'){
           if(r.assignment_id!==id||r.evaluation_id!==lease.run||hashJSON(r.profile)!==hashJSON(f.memory_profile))
             fail('INVALID_SCHEMA','measurement does not match the evaluation preflight');
+          if(f.runtime_evidence){
+            if(r.split!==evaluationSplit(f)||r.rows_sha256!==evaluationRowsHash(f))fail('INVALID_SCHEMA','evaluation calibration split differs from its assignment');
+            assertLoadedRuntime(r.runtime_evidence,f.runtime_evidence);
+          }
           const checked=verifyEvaluationCalibration(envelope,{device,publicKey:registered.public_key,at:now()});
           db.prepare(`INSERT OR IGNORE INTO fusion_evaluation_calibrations_v1(id,profile_key,device,envelope,created,assignment)
             VALUES (?,?,?,?,?,?)`).run(checked.id,checked.profile_key,device,canonicalJSON(envelope),now(),id);
           result={status:'CALIBRATED',calibration_id:checked.id,samples:r.samples};
         }else result=normalizeEvaluationReceipt(f,r);
         db.prepare(`UPDATE fusion_evaluation_leases_v1 SET status='COMPLETE',receipt_sha256=?,receipt=? WHERE id=?`).run(digest,canonicalJSON(envelope),id);
+        const heldOut=f.operation==='evaluate'&&evaluationSplit(f)==='test';
+        if(heldOut)db.prepare('INSERT INTO fusion_remote_test_results_v1 VALUES (?,?)').run(lease.run,canonicalJSON(result));
         db.prepare(`UPDATE fusion_evaluation_runs_v1 SET status='COMPLETE',result=?,reason=NULL,updated=? WHERE id=?`)
-          .run(canonicalJSON(result),now(),lease.run);
+          .run(heldOut?null:canonicalJSON(result),now(),lease.run);
         return {status:'COMPLETE',assignment_id:id,evaluation_id:lease.run,receipt_sha256:digest};
       });
     },

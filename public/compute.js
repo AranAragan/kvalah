@@ -36,7 +36,8 @@
       BACKEND_INCOMPATIBLE:fx('Устройство несовместимо с этим планом','Device is incompatible with this plan'),
       CONTEXT_UNSUPPORTED:fx('Устройство не проверено на таком контексте','Device preflight does not cover this context'),
       DEVICE_BUSY:fx('Устройство выполняет другое задание','Device is busy'),ASSIGNMENT_MISMATCH:fx('Устройство не назначено на это задание','Device is not assigned to this job'),
-      UNSUPPORTED_PROTOCOL:fx('Worker нужно обновить','Update the Worker'),RUNTIME_MISMATCH:fx('Рантайм изменился','Worker runtime changed'),
+      UNSUPPORTED_PROTOCOL:fx('Worker нужно обновить','Update the Worker'),RUNTIME_MISMATCH:fx('Нужна проверка runtime Worker','Verify the Worker runtime'),
+      WAITING_FOR_NAMED_WORKER:fx('Ожидается выбранный Worker','Waiting for a named Worker'),
       NO_COMPATIBLE_TASK:fx('Нет совместимого задания','No compatible task'),
       WAITING_FOR_EVALUATION:fx('Идёт проверка checkpoint','Waiting for checkpoint evaluation'),WAITING_FOR_AGGREGATION:fx('Ожидает обновления раунда','Waiting for round updates')};
     const unified=d.available?.unified_memory;
@@ -520,7 +521,11 @@
     const defB=rt?.backend||(S.platform==='darwin'?'mlx':'cuda');
     let h=card(ct('data.profile'),'<label class="kc-field"><select id="kcProfile" data-act-change="profile">'+S.profile.available.map(p=>'<option value="'+esc(p)+'"'+(p===S.profile.id?' selected':'')+'>'+esc(p)+'</option>').join('')+'</select></label>');
     h+='<div class="kc-grid">'+card(ct('data.runtime'),'<p class="kc-note">'+esc(ct('data.runtime.note'))+'</p>'+field('kcPython',ct('data.python'),rt?.python||'',{browse:'file',wide:true,placeholder:S.platform==='win32'?'C:\\kvalah-compute\\.venv\\Scripts\\python.exe':'~/kvalah-compute/.venv/bin/python'})
-      +'<label class="kc-field"><span>'+esc(ct('data.backend'))+'</span><select id="kcBackend">'+backends.map(b=>'<option'+(b===defB?' selected':'')+'>'+b+'</option>').join('')+'</select></label>'+btn('runtime',ct('data.check'),{primary:true})
+      +'<label class="kc-field"><span>'+esc(ct('data.backend'))+'</span><select id="kcBackend">'+backends.map(b=>'<option'+(b===defB?' selected':'')+'>'+b+'</option>').join('')+'</select></label>'+btn('runtime',fx('Проверить runtime','Check runtime'),{primary:true})
+      +(rt?kv([[fx('В комплекте приложения','Bundled sidecar'),esc(rt.installed_sidecar)],
+        [fx('Проверен','Verified sidecar'),esc(rt.verification?.evidence?.runtime?.sidecar??'—')],
+        [fx('Последняя проверка','Last check'),esc(rt.checked_at?new Date(rt.checked_at).toLocaleString():'—')],
+        [fx('Загружен в Worker','Loaded by Worker'),esc(rt.loaded_evidence?.runtime?.sidecar??'—')]]):'')
       +(pr?(pr.backend_ok?'<p class="kc-msg">'+esc(ct('data.ok'))+'</p>':'<p class="kc-msg bad">'+esc(ct('data.fail',{e:pr.backend_error?.message||'?'}))+'</p>')+kv([['python',esc(pr.python)],pr.torch?['torch',esc(pr.torch+(pr.cuda?' · CUDA '+pr.cuda:''))]:null,pr.bitsandbytes?['bitsandbytes',esc(pr.bitsandbytes)]:null,pr.mlx?['mlx',esc(pr.mlx+(pr.mlx_vlm?' · mlx-vlm '+pr.mlx_vlm:''))]:null,pr.gpu?['GPU',esc(pr.gpu+(pr.memory_total_bytes?' · '+fmtB(pr.memory_total_bytes):''))]:null,pr.transformers?['transformers',esc(pr.transformers)]:null]):'')+msg('runtime'))
       +card(ct('data.model'),field('kcModelDir',ct('data.modelDir'),m?.model_dir||'',{browse:'folder',wide:true})
         +'<label class="kc-field"><span>'+esc(ct('data.variant'))+'</span><select id="kcVariant">'+(S.profile.runtime_variants||[]).map(v=>'<option'+(m?.variant_id===v?' selected':'')+'>'+esc(v)+'</option>').join('')+'</select></label>'
@@ -600,17 +605,18 @@
     const {devices,datasets,checkpoints,runs,calibrations}=remoteEvaluation;
     const choose=(id,label,options)=>'<label class="kc-field"><span>'+esc(label)+'</span><select id="'+id+'">'+
       options.map(([value,name])=>'<option value="'+esc(value)+'">'+esc(name)+'</option>').join('')+'</select></label>';
-    const backend=form.fxEvalBackend??'cuda',mode=form.fxEvalMode??'bare',dataset=form.fxEvalDataset??'';
+    const backend=form.fxEvalBackend??'cuda',mode=form.fxEvalMode??'bare',dataset=form.fxEvalDataset??'',split=form.fxEvalSplit??'validation';
     const selectedDevices=devices.filter(d=>d.backend===backend);
     const versions=checkpoints.filter(v=>v.dataset_id===dataset);
-    const enabled=Boolean(dataset&&selectedDevices.some(d=>d.id===form.fxEvalDevice&&d.supported)&&
+    const enabled=Boolean(datasets.some(d=>d.id===dataset&&d.split_counts?.[split]>0)&&selectedDevices.some(d=>d.id===form.fxEvalDevice&&d.supported)&&
       (mode==='bare'||versions.some(v=>v.expert_id+'|'+v.version===form.fxEvalVersion)));
     const modeText={bare:fx('Голая база','Bare model'),candidate:fx('Адаптер','Adapter'),paired:fx('Адаптер и голая база','Adapter and bare model')};
     const select=fx('Выберите','Select');
     const fields='<div class="kc-grid">'+
       choose('fxEvalBackend',fx('Бэкенд','Backend'),[['cuda','CUDA NF4'],['mlx','Native MLX 4-bit']])+
       choose('fxEvalDevice','Worker',[['',select],...selectedDevices.map(d=>[d.id,d.alias+(!d.supported?' · '+fx('Нужно обновление','Needs update'):!d.online?' · '+fx('Не в сети','Offline'):'')])])+
-      choose('fxEvalDataset','Validation',[['',select],...datasets.map(d=>[d.id,d.id+' · '+fmtN(d.split_counts.validation)+' / '+fmtN(d.tokens_by_split?.validation?.supervised)])])+
+      choose('fxEvalSplit',fx('Выборка','Dataset split'),[['validation','Validation'],['test','Test']])+
+      choose('fxEvalDataset',split==='test'?'Test':'Validation',[['',select],...datasets.filter(d=>d.split_counts?.[split]>0).map(d=>[d.id,d.id+' · '+fmtN(d.split_counts[split])+' / '+fmtN(d.tokens_by_split?.[split]?.supervised)])])+
       choose('fxEvalMode',fx('Режим','Mode'),Object.entries(modeText))+
       (mode==='bare'?'':choose('fxEvalVersion','Checkpoint',[['',select],...versions.map(v=>[v.expert_id+'|'+v.version,v.expert_name+' v'+v.version+' · '+short(v.sha256)])]))+'</div>';
     const admissionView=d=>notice(fusionDecisionText({...d,code:d.code??'ELIGIBLE'}),d.code?'warn':'good')+kv([
@@ -629,6 +635,7 @@
       ...c.record.samples.map(s=>[s.residency,fmtB(s.process_peak_bytes)+' / '+fmtB(s.allocator_peak_bytes)])
     ])+row(btn('fusion-eval-trust',c.trusted_at?fx('Отозвать','Revoke'):fx('Одобрить','Approve'),{arg:c.id+'|'+!c.trusted_at}))));
     const runStatus={QUEUED:fx('В очереди','Queued'),RUNNING:fx('Выполняется','Running'),COMPLETE:fx('Завершено','Complete'),
+      RESTART_REQUIRED:fx('Нужен перезапуск','Restart required'),
       CANCELLED:fx('Отменено','Cancelled'),FAILED:fx('Ошибка','Failed')};
     const runCards=runs.map(r=>{
       const active=['QUEUED','RUNNING'].includes(r.status);
@@ -641,18 +648,18 @@
       ]))).join('');
       return card(name+' · '+r.backend.toUpperCase()+' · '+(r.operation==='preflight'?fx('Замер памяти','Memory preflight'):modeText[r.evaluation_mode]),
         pill(runStatus[r.status]??r.status,r.status==='COMPLETE'?'good':r.status==='FAILED'?'warn':'')+kv([
-          ['Validation',esc(r.dataset_id)],['Checkpoint',esc(short(r.checkpoint_sha256))],
+          [r.split==='test'?'Test':'Validation',esc(r.dataset_id)],['Checkpoint',esc(short(r.checkpoint_sha256))],
           active?[fx('Прогресс','Progress'),fmtN(r.progress?.rows??0)+' / '+fmtN(total)]:null,
           r.result?.wall_ms!=null?[fx('Полное время / пик аллокатора','Wall time / allocator peak'),fmtMs(r.result.wall_ms)+' / '+fmtB(r.result.allocator_peak_bytes)]:null,
           r.progress?.reason?[fx('Пауза','Pause'),esc(reason(r.progress.reason))]:null,
           r.reason?[fx('Состояние','Status'),esc(reason(r.reason))]:null
-        ])+(active&&r.admission?admissionView(r.admission):'')+passes+
+        ])+(active&&r.admission?admissionView(r.admission):'')+passes+assignmentControls(r.control,active)+
         row((active?btn('fusion-eval-cancel',fx('Отменить','Cancel'),{arg:r.id}):'')+
           btn('fusion-eval-export',fx('Экспорт JSON','Export JSON'),{arg:r.id})));
     });
     const comparable=new Map();
     for(const r of runs)for(const p of r.result?.passes??[]){
-      const key=JSON.stringify([r.source_revision,r.dataset_manifest_sha256,r.validation_sha256,p.mode,p.mode==='bare'?null:r.checkpoint_sha256]);
+      const key=JSON.stringify([r.source_revision,r.dataset_manifest_sha256,r.split??'validation',r.rows_sha256??r.validation_sha256,p.mode,p.mode==='bare'?null:r.checkpoint_sha256]);
       const pair=comparable.get(key)??{};
       pair[r.backend]??={pass:p,run:r};
       comparable.set(key,pair);
@@ -783,14 +790,16 @@
           const p=l.progress;
           return '<li>'+esc(d?.alias??short(l.device))+' · '+esc(({leased:fx('Назначено','Assigned'),accepted:fx('Принято, ждёт агрегации','Accepted, awaiting aggregation'),
             committed:fx('Включено в checkpoint','Committed to checkpoint'),
-            expired:fx('Аренда истекла','Lease expired'),cancelled:fx('Отменено','Cancelled')})[l.state]??l.state)+
+            expired:fx('Аренда истекла','Lease expired'),cancelled:fx('Отменено','Cancelled'),restart_required:fx('Нужен перезапуск','Restart required')})[l.state]??l.state)+
             (p?' · '+esc(`${p.step} / ${p.steps??e.training.local_steps}`):'')+
             (Number.isFinite(p?.loss)&&Number.isInteger(p?.loss_step)?' · '+esc(`NLL ${p.loss.toFixed(4)}`):'')+
             (m?.compute_tokens_per_s?' · '+esc(m.compute_tokens_per_s.toFixed(1)+' tok/s'):'')+
-            (m?.peak_reserved_bytes||m?.mlx_peak_bytes?' · '+esc(fmtB(m.peak_reserved_bytes??m.mlx_peak_bytes)):'')+'</li>';
+            (m?.peak_reserved_bytes||m?.mlx_peak_bytes?' · '+esc(fmtB(m.peak_reserved_bytes??m.mlx_peak_bytes)):'')+
+            (l.step_telemetry?.status==='INCOMPLETE'?' · '+esc(fx('История шагов неполная','Step history incomplete')):'')+
+            assignmentControls(l.control,l.state==='leased')+(l.state==='committed'||l.state==='accepted'?row(btn('fusion-training-evidence',fx('Квитанция JSON','Receipt JSON'),{arg:l.id})):'')+'</li>';
         }).join('')+'</ul>':'')+
         (running&&run.decisions?.length?run.decisions.map(d=>notice(fusionDecisionText(d),'warn')).join(''):'')+
-        (running?row(btn('fusion-control',pauseAction==='pause'?fx('Пауза','Pause'):fx('Снять паузу','Resume paused run'),{arg:run.id+'|'+pauseAction,disabled:run.failure==='LEGACY_PARENT_REPLAN'})+
+        (running?row((run.leases?.some(l=>l.state==='leased'&&l.control)?'':btn('fusion-control',pauseAction==='pause'?fx('Пауза','Pause'):fx('Снять паузу','Resume paused run'),{arg:run.id+'|'+pauseAction,disabled:run.failure==='LEGACY_PARENT_REPLAN'}))+
           btn('fusion-control',fx('Остановить','Stop'),{arg:run.id+'|stop'})):'')+
         (base&&dataset&&canStart?row(btn('fusion-start-dialog',
           e.accepted_version?fx('Продолжить с принятой версии','Continue from accepted base'):fx('Запустить обучение','Start training'),{arg:e.id,primary:true})):'')+
@@ -946,20 +955,31 @@
   const fieldElement=id=>(dialog().open?dialog().querySelector('#'+id):null)||body().querySelector('#'+id);
   const val=id=>fieldElement(id)?.value?.trim()||'';
   const numv=id=>{const v=val(id);return v===''?undefined:Number(v);};
+  let fusionStartPreview;
   function fusionStartOptions(expertId){
     const e=fusionState.experts.find(x=>x.id===expertId),builder=fusionState.builder;
-    const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),device=val('fxDevice'),d=dialog();
-    return {expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices:device?[device]:[],
-      quorum:device?1:numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
+    const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),d=dialog();
+    const devices=[...d.querySelectorAll('[data-fusion-worker]:checked')].map(el=>el.value);
+    return {expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices,
+      quorum:devices.length||numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
       adaptive_steps:d.querySelector('#fxAdaptiveSteps').checked,partition:d.querySelector('#fxPartitionLayers').checked?'layers':'full',
       share_train:d.querySelector('#fxShareTrain').checked};
   }
+  const fusionPreviewKey=({share_train,...plan})=>JSON.stringify(plan);
   function renderFusionPreview(preview){
     const summary=preview.ready?fx('Для этого плана достаточно готовых устройств.','Enough devices are ready for this plan.'):
       fx('Для этого плана пока недостаточно готовых устройств.','There are not enough eligible devices for this plan.');
-    const devices=preview.slots.map((slot,i)=>slot.length?'<ul>'+slot.map(d=>
-      '<li>'+esc((preview.slots.length>1?(i+1)+' · ':'')+(d.alias??short(d.device_id))+' · '+fusionDecisionText(d))+'</li>').join('')+'</ul>':'').join('');
-    dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+devices;
+    const devices=preview.slots.map((slot,i)=>slot.length?'<ul>'+slot.map(d=>{
+      const rt=d.runtime;
+      const status=[d.alias??short(d.device_id),d.backend,rt&&[rt.kvalah,'Sidecar '+rt.sidecar,'Python '+rt.python,rt.torch,rt.mlx].filter(Boolean).join(' / '),fusionDecisionText(d)];
+      const shard=d.train_sha256?'<br>'+esc(fx('Train, индексы ','Train indices ')+d.train_indices.join(', ')+' · '+d.steps+' '+fx('шагов','steps')+' · '+d.tokens+' '+fx('целевых токенов','target tokens'))+
+        '<br><code>'+esc(d.train_sha256)+'</code>':'';
+      return '<li>'+esc((i+1)+' · '+status.filter(Boolean).join(' · '))+shard+'</li>';
+    }).join('')+'</ul>':'').join('');
+    const c=preview.contract;
+    dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+
+      (c?kv([[fx('Кворум','Quorum'),esc(c.quorum)],[fx('Раунд','Round'),'<code>'+esc(c.id)+'</code>'],
+        [fx('Общий checkpoint','Shared parent checkpoint'),'<code>'+esc(c.parent)+'</code>']])+plain(fx('Раунд ожидает выбранные устройства до двух часов. При неполном кворуме результаты раунда отклоняются.','The round waits up to two hours for the named devices. Results are rejected if the quorum is incomplete.'),'kc-caption'):'')+devices;
   }
   const note=(k,text,bad)=>{lastResult[k]={text,bad};};
   function fusionAnswer(){
@@ -1053,9 +1073,12 @@
           [fx('Принятая позиция Train','Accepted Train cursor'),esc(fmtPosition(v.train_cursor))],
           ['Validation NLL',v.assessment?.candidate_nll?.toFixed(6)??'—'],
           [fx('Порог качества','Quality gate'),v.assessment?esc(v.assessment.passed?fx('Пройден','Passed'):fx('Отклонён','Rejected')):'—'],
-          ...v.measurements.map(m=>[`${m.backend} · ${short(m.model_sha256)}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)])])+
+          ...v.measurements.map(m=>[`Validation · ${m.backend} · ${short(m.model_sha256)}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)]),
+          ...(v.test_measurements??[]).map(m=>[`Test · ${m.backend}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)+
+            ' '+btn('fusion-test-evidence',fx('Доказательства JSON','Evidence JSON'),{arg:m.id})])])+
           row(btn('fusion-fork-dialog',fx('Создать ветвь','Branch from checkpoint'),{arg:ref})+
             btn('fusion-version-evaluate',fx('Оценить на Validation','Evaluate on Validation'),{arg:ref})+
+            btn('fusion-version-evaluate',fx('Оценить на Test','Evaluate on Test'),{arg:ref+'|test',disabled:S.runtime?.backend!=='cuda'})+
             btn('fusion-export-version',fx('Экспорт','Export'),{arg:ref,disabled:!desktop()})));
       }).join('')+'<p data-dialog-error role="alert"></p>',btn('close-dialog',tx('close')));
   }
@@ -1072,11 +1095,21 @@
   function remoteEvaluationInput(operation='evaluate'){
     const [expert_id,version]=val('fxEvalVersion').split('|');
     return {operation,evaluation_mode:val('fxEvalMode'),backend:val('fxEvalBackend'),device_id:val('fxEvalDevice'),
-      dataset_id:val('fxEvalDataset'),expert_id,version:Number(version)||null};
+      dataset_id:val('fxEvalDataset'),split:val('fxEvalSplit')||'validation',expert_id,version:Number(version)||null};
   }
-  function downloadEvaluation(id,data){
+  function assignmentControls(c,active){
+    if(!c||!active&&c.state==='RUNNING')return '';
+    const labels={RUNNING:fx('Выполняется','Running'),PAUSE_REQUESTED:fx('Пауза запрошена','Pause requested'),PAUSED:fx('Пауза подтверждена','Paused'),
+      RESUME_REQUESTED:fx('Возобновление запрошено','Resume requested'),CANCELLED:fx('Отменено','Cancelled'),RESTART_REQUIRED:fx('Нужен перезапуск','Restart required')};
+    const arg=[c.kind,c.id,c.device].join('|')+'|';
+    return plain(labels[c.state]??c.state,'kc-caption')+(active?row(
+      (c.state==='RUNNING'?btn('fusion-assignment-control',fx('Пауза Worker','Pause Worker'),{arg:arg+'pause'}):'')+
+      (c.state==='PAUSED'?btn('fusion-assignment-control',fx('Продолжить на Worker','Resume on Worker'),{arg:arg+'resume'}):'')+
+      (!['RESTART_REQUIRED','CANCELLED'].includes(c.state)?btn('fusion-assignment-control',fx('Отменить задание','Cancel assignment'),{arg:arg+'cancel'}):'')):'');
+  }
+  function downloadEvaluation(id,data,prefix='evaluation'){
     const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
-    const link=document.createElement('a');link.href=url;link.download='kvalah-evaluation-'+id+'.json';link.click();
+    const link=document.createElement('a');link.href=url;link.download='kvalah-'+prefix+'-'+id+'.json';link.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   async function startRemoteEvaluation(operation){
@@ -1101,6 +1134,12 @@
     'fusion-eval-preflight':()=>run(()=>startRemoteEvaluation('preflight'),'remoteEvaluation'),
     'fusion-eval-cancel':el=>run(()=>fusionCall('evaluation-cancel',{id:el.dataset.arg}),'remoteEvaluation'),
     'fusion-eval-export':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('evaluation-export',{id:el.dataset.arg})),'remoteEvaluation'),
+    'fusion-training-evidence':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('training-evidence',{id:el.dataset.arg}),'training'),'fusion'),
+    'fusion-test-evidence':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('test-evidence',{id:el.dataset.arg}),'test'),'fusion'),
+    'fusion-assignment-control':el=>{
+      const [kind,id,device,action]=el.dataset.arg.split('|');
+      return run(()=>fusionCall('assignment-control',{kind,id,device,action}),kind==='evaluation'?'remoteEvaluation':'fusion');
+    },
     'fusion-eval-trust':el=>run(async()=>{
       const [id,value]=el.dataset.arg.split('|');
       await fusionCall('evaluation-trust',{id,trusted:value==='true'});
@@ -1151,8 +1190,8 @@
       clearDialog();
     },'fusion'),
     'fusion-version-evaluate':el=>run(async()=>{
-      const [id,v]=el.dataset.arg.split('|');
-      await fusionCall('version-evaluate',{id,version:Number(v)});
+      const [id,v,split='validation']=el.dataset.arg.split('|');
+      await fusionCall('version-evaluate',{id,version:Number(v),split});
       await showFusionHistory(id);
     },'fusion'),
     'fusion-export-version':el=>run(async()=>{
@@ -1163,15 +1202,17 @@
       const [id,value]=el.dataset.arg.split('|');return fusionCall('memory-trust',{id,trusted:value==='true'});
     },'fusion'),
     'fusion-start-dialog':el=>{
+      fusionStartPreview=null;
       const devices=(S.lab?.devices??[]).filter(d=>d.state==='active');
       const expert=fusionState.experts.find(e=>e.id===el.dataset.arg),t=expert.training;
       openDialog('fusion-start',fx('Запуск обучения эксперта','Start expert training'),
         kv([[fx('Оптимизатор','Optimizer'),esc(t.optimizer)],[fx('Скорость обучения','Learning rate'),esc(t.lr)],
           [fx('Локальных шагов','Local steps'),esc(t.local_steps)],[fx('Накопление градиента','Gradient accumulation'),esc(t.grad_accum)],
           [fx('Ограничение градиента','Gradient clipping'),esc(t.clip)]])+
-        '<label class="kc-field">'+esc(fx('Устройство','Device'))+'<select id="fxDevice"><option value="">'+esc(fx('Автоматическое назначение','Automatic assignment'))+'</option>'+
-          devices.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.alias??d.id)+'</option>').join('')+'</select></label>'+
-        field('fxQuorum',fx('Устройств на раунд','Devices per round'),1,{type:'number'})+
+        '<fieldset class="kc-field"><legend>'+esc(fx('Закрепить устройства за раундом','Pin devices for the round'))+'</legend>'+
+          devices.map(d=>'<label class="kc-check"><input type="checkbox" data-fusion-worker value="'+esc(d.id)+'"> '+
+            esc([d.alias??d.id,d.capabilities?.backend,d.capabilities?.runtime_check?.evidence?.runtime?.sidecar].filter(Boolean).join(' · '))+'</label>').join('')+'</fieldset>'+
+        field('fxQuorum',fx('Кворум при автоматическом назначении','Automatic assignment quorum'),1,{type:'number'})+
         field('fxRounds',fx('Максимум раундов','Maximum rounds'),1,{type:'number'})+
         field('fxEpochs',fx('Максимум эпох','Maximum epochs'),1,{type:'number'})+
         field('fxSupervision',fx('Бюджет целевых токенов','Supervised token budget'),1000000,{type:'number'})+
@@ -1186,17 +1227,26 @@
     },
     'fusion-preview':el=>run(async()=>{
       dialogError('');
-      renderFusionPreview(await fusionCall('preview',fusionStartOptions(el.dataset.arg)));
+      const input=fusionStartOptions(el.dataset.arg);
+      const preview=await fusionCall('preview',input);
+      fusionStartPreview={input:fusionPreviewKey(input),preview};
+      renderFusionPreview(preview);
     },'fusion'),
     'fusion-start':el=>run(async()=>{
       const input=fusionStartOptions(el.dataset.arg);
       dialogError('');
-      const preview=await fusionCall('preview',input);
-      if(!preview.ready&&!dialog().querySelector('#fxAllowWaiting')?.checked){
+      const waiting=!!dialog().querySelector('#fxAllowWaiting')?.checked;
+      if(input.devices.length&&fusionStartPreview?.input!==fusionPreviewKey(input)){
+        const preview=await fusionCall('preview',input);
+        fusionStartPreview={input:fusionPreviewKey(input),preview};
+        renderFusionPreview(preview);return;
+      }
+      const preview=input.devices.length?fusionStartPreview.preview:await fusionCall('preview',input);
+      if(!preview.ready&&!waiting||preview.sealable===false){
         renderFusionPreview(preview);
         return;
       }
-      await fusionCall('start',input);
+      await fusionCall('start',{...input,allow_waiting:waiting,preview_id:preview.preview_id,preview_sha256:preview.contract_sha256});
       clearDialog();
     },'fusion'),
     'fusion-create':()=>run(()=>fusionCall('expert/create',{model_id:val('fxModel'),dataset_id:val('fxDataset'),key:val('fxKey'),name:val('fxName'),
@@ -1388,6 +1438,7 @@
       if(t.dataset.actChange&&acts[t.dataset.actChange])return acts[t.dataset.actChange](t);
       if(t.id?.startsWith('fxEval')){
         if(t.id==='fxEvalBackend')delete form.fxEvalDevice;
+        if(t.id==='fxEvalSplit'){delete form.fxEvalDataset;delete form.fxEvalVersion;}
         if(t.id==='fxEvalDataset')delete form.fxEvalVersion;
         remoteEvaluationPreview=null;
         delete lastResult.remoteEvaluation;

@@ -18,6 +18,7 @@ import {newKeyPair,validPublicKey,signJSON,verifyBytes,keyFingerprint} from '../
 import {auditSplitGroups,PREPROCESSING_VERSION} from '../datasets/engine.mjs';
 import {researchProvenance,verifiedConversionImport} from '../mlx-conversion.mjs';
 import {runtimeIdentity,unifiedBudget,UNIFIED_MEMORY_VERSION} from '../fusion/unified-memory.mjs';
+import {runtimeCheck} from '../fusion/runtime-evidence.mjs';
 
 export const MAX_UPDATE_BYTES=8*1024*1024;
 const MAX_ADAPTER_L2=1024;
@@ -175,6 +176,7 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
       runtime:runtimeIdentity(c.runtime),runtime_version:typeof c.runtime_version==='string'?c.runtime_version.slice(0,160):null,
       memory_total_bytes:Number.isFinite(c.memory_total_bytes)?c.memory_total_bytes:null,memory_free_bytes:Number.isFinite(c.memory_free_bytes)?c.memory_free_bytes:null,
       unified_memory:!!c.unified_memory,fusion_evaluation_v1:c.fusion_evaluation_v1===true,
+      runtime_check:runtimeCheck(c.runtime_check),fusion_reliable_v1:c.fusion_reliable_v1===true,
       preflight_ok:c.preflight_ok===true,preflight_max_length:[256,512].includes(c.preflight_max_length)?c.preflight_max_length:null,
       preflight_peak_bytes:Number.isSafeInteger(c.preflight_peak_bytes)&&c.preflight_peak_bytes>0?c.preflight_peak_bytes:null,variants};
   }

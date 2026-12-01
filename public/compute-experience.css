@@ -137,3 +137,4 @@ body.compute-open #openCompute { background:var(--accent-soft); color:var(--text
 @media(max-width:760px) {
   body.compute-open #sidebar,body.compute-open .scrim { display:none; }
 }
+[data-fusion-preview] code { overflow-wrap:anywhere; }

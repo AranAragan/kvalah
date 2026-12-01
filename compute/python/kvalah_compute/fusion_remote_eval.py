@@ -88,11 +88,14 @@ def _rows(msg, backend):
         manifest = json.load(stream)
     expected_rows = msg["expected_rows"]
     expected_tokens = msg["expected_supervised_tokens"]
+    split = msg.get("split", "validation")
+    if split not in ("validation", "test"):
+        raise SidecarError("INVALID_SCHEMA", "invalid evaluation split")
     if (not manifest.get("group_audit") or manifest.get("max_length") != msg["max_length"]
-            or manifest.get("split_counts", {}).get("validation") != expected_rows
-            or manifest.get("tokens_by_split", {}).get("validation", {}).get("supervised") != expected_tokens):
+            or manifest.get("split_counts", {}).get(split) != expected_rows
+            or manifest.get("tokens_by_split", {}).get(split, {}).get("supervised") != expected_tokens):
         raise SidecarError("TOKEN_MISMATCH", "evaluation manifest differs from the signed contract")
-    rows = read_rows(checked_path(msg["paths"]["rows"]), msg["rows_sha256"], msg["max_length"], backend.vocab, "validation")
+    rows = read_rows(checked_path(msg["paths"]["rows"]), msg["rows_sha256"], msg["max_length"], backend.vocab, split)
     if len(rows) != expected_rows or sum(check_row(row, msg["max_length"]) for row in rows) != expected_tokens:
         raise SidecarError("TOKEN_MISMATCH", "evaluation rows or target tokens differ from the signed contract")
     return rows

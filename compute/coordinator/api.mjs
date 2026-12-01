@@ -10,7 +10,7 @@ import {requestPayload,verifyBytes} from '../protocol/sign.mjs';
 import {MAX_UPDATE_BYTES} from './coordinator.mjs';
 import {EVALUATION_FEATURE} from '../fusion/evaluation-protocol.mjs';
 export const MAX_JSON=64*1024,SKEW_MS=120*1000;
-export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null}){
+export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},renewLog=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null}){
   let inflight=0,payloads=0;const buckets=new Map();
   function rate(id){
     const t=now(),b=buckets.get(id)||{tokens:ratePerSec*2,at:t};
@@ -41,8 +41,16 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
   }
   const json=(res,code,obj,headers={})=>{const b=Buffer.from(JSON.stringify(obj));res.writeHead(code,{'content-type':'application/json','content-length':b.length,'cache-control':'no-store',...headers});res.end(b);};
   async function handle(req,res){
-    const cid=randomBytes(6).toString('hex');
-    if(inflight>=maxConcurrent)return json(res,503,errorBody(new ComputeError('UNAVAILABLE','busy'),cid),{'retry-after':'2'});
+    const renewal=req.method==='POST'&&/^\/v2\/fusion\/(work|evaluation)\/([\da-f-]{36})\/renew(?:\?|$)/.exec(req.url);
+    const requestId=renewal&&String(req.headers['x-kc-request-id']??'');
+    const cid=requestId&&/^[\da-f-]{36}$/.test(requestId)?requestId:randomBytes(6).toString('hex');
+    const started=performance.now();
+    let device=null;
+    const outcome=(status,code,stage)=>{
+      if(renewal)renewLog({assignment_id:renewal[2],kind:renewal[1],device_id:device,correlation_id:cid,at:now(),
+        status,code,stage,duration_ms:Math.round(performance.now()-started),source:'coordinator'});
+    };
+    if(inflight>=maxConcurrent){outcome(503,'UNAVAILABLE','limit');return json(res,503,errorBody(new ComputeError('UNAVAILABLE','busy'),cid),{'retry-after':'2'});}
     let reservedPayload=false;
     inflight++;
     try{
@@ -65,12 +73,15 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
       const parse=()=>{if(!body.length)return {};try{const v=JSON.parse(body.toString('utf8'));if(!v||typeof v!=='object'||Array.isArray(v))throw 0;return v;}catch{fail('INVALID_SCHEMA','body must be a JSON object');}};
       if(req.method==='POST'&&p==='/v2/pair/start')return json(res,200,coord.pairStart());
       if(req.method==='POST'&&p==='/v2/pair/complete')return json(res,200,coord.pairComplete(parse()));
-      const dev=authenticate(req,route,body);
+      const dev=authenticate(req,route,body);device=dev;
       let m;
       if(fusionEvaluation&&p.startsWith('/v2/fusion/evaluation/')){
         if(req.method==='POST'&&p==='/v2/fusion/evaluation/claim')return json(res,200,fusionEvaluation.claim(dev,parse()));
-        if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/evaluation\/([\w-]{36})\/(renew|release|receipt)$/)))
-          return json(res,200,fusionEvaluation[m[2]](dev,m[1],parse()));
+        if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/evaluation\/([\w-]{36})\/(renew|release|receipt)$/))){
+          const result=fusionEvaluation[m[2]](dev,m[1],parse());
+          if(m[2]==='renew'){outcome(200,null,'response');result.correlation_id=cid;}
+          return json(res,200,result);
+        }
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/evaluation\/([\w-]{36})\/status$/)))
           return json(res,200,fusionEvaluation.status(dev,m[1],url.searchParams.get('session_id')));
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/evaluation\/([\w-]{36})\/parts\/([0-9a-f]{64})$/))){
@@ -85,11 +96,14 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
         if(fusionWork.calibration&&req.method==='POST'&&p==='/v2/fusion/work/calibration'){
           const input=parse();
           if(!device.session_id||device.session_id!==input.session_id)fail('SESSION_SUPERSEDED','calibration requires the current Worker session');
-          return json(res,200,fusionWork.calibration(dev,input.record));
+          return json(res,200,fusionWork.calibration(dev,input.record,input.envelope));
         }
         if(req.method==='POST'&&p==='/v2/fusion/work/claim')return json(res,200,fusionWork.claim(dev,parse()));
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/status$/)))return json(res,200,fusionWork.status(dev,m[1]));
-        if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/renew$/)))return json(res,200,fusionWork.renew(dev,m[1],parse()));
+        if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/renew$/))){
+          const result=fusionWork.renew(dev,m[1],parse());
+          outcome(200,null,'response');return json(res,200,{...result,correlation_id:cid});
+        }
         if(req.method==='POST'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/release$/)))return json(res,200,fusionWork.release(dev,m[1],parse()));
         if(req.method==='GET'&&(m=p.match(/^\/v2\/fusion\/work\/([\w-]{36})\/parts\/([0-9a-f]{64})$/))){
           const bytes=fusionWork.chunk(dev,m[1],m[2]);
@@ -132,6 +146,7 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
       fail('NOT_FOUND','not found');
     }catch(e){
       const err=e instanceof ComputeError?e:new ComputeError('INTERNAL','internal error');
+      outcome(err.status,err.code,err.code==='RATE_LIMITED'?'limit':device?'response':'request');
       if(!(e instanceof ComputeError))log('internal error '+cid+': '+(e?.stack||e));
       if(!res.headersSent)json(res,err.status===204?200:err.status,errorBody(err,cid),err.retryAfter?{'retry-after':String(err.retryAfter)}:{});else res.destroy();
     }finally{inflight--;if(reservedPayload)payloads--;}

@@ -56,6 +56,7 @@ export function planRound({plan,position,trainCount,quorum,maxLength,expert,read
     const data=Buffer.from(canonicalJSON({split:'train',rows:shard}));
     if(data.length>MAX_SHARD)fail('TOO_LARGE','Fusion Train shard is too large');
     const task={slot,tokens:tokens.slice(start,start+per).reduce((a,b)=>a+b,0),steps:localSteps,
+      row_indices:Array.from({length:per},(_,i)=>index+start+i),
       train:putArtifact(cas,'train',data,expert.dataset_sha256)};
     start+=per;
     return task;

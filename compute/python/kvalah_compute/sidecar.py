@@ -84,7 +84,14 @@ def _safe_dir(p):
 
 def probe(msg):
     from .backends import make_backend
+    from pathlib import Path
+    package = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for source in sorted(package.rglob("*.py")):
+        digest.update(source.relative_to(package).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
     info = {"python": platform.python_version(), "platform": sys.platform, "machine": platform.machine(), "sidecar": __version__,
+            "executable": sys.executable, "prefix": sys.prefix, "package_sha256": digest.hexdigest(), "fusion_protocol": 1,
             "os_version": platform.mac_ver()[0] if sys.platform == "darwin" else platform.release()}
     try:
         b = make_backend(msg.get("backend", "cuda"))

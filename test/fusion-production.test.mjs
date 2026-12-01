@@ -17,6 +17,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {detectBase,buildExpert,selectExpertConfiguration} from '../compute/fusion/builder.mjs';
 import {createFusionLab} from '../compute/fusion/lab.mjs';
 import {sha256} from '../compute/protocol/hash.mjs';
+import {signJSON,verifyJSON} from '../compute/protocol/sign.mjs';
 import {decode,encode} from '../compute/protocol/safetensors.mjs';
 import {aggregateTensorFiles,checkUpdateFile,createTensorFile,verifyTensorFile} from '../compute/fusion/tensor-file.mjs';
 import {createFusionQueue} from '../compute/fusion/queue.mjs';
@@ -172,8 +173,14 @@ test('the signed calibration endpoint binds the measured profile to the active W
     await assert.rejects(client.post(url,{session_id,record:{...record,profile:{...profile,device:'different-device'}}}),{code:'INVALID_SCHEMA'});
     const stored=await client.post(url,{session_id,record});
     assert.equal(stored.trusted,false);
+    const signed={record,signature:signJSON(identity.private_key,record)};
+    await assert.rejects(client.post(url,{session_id,record,envelope:{...signed,signature:'invalid'}}),{code:'BAD_SIGNATURE'});
+    assert.equal((await client.post(url,{session_id,record,envelope:signed})).id,stored.id);
     assert.equal(service.trustFusionMemoryCalibration({id:stored.id,trusted:true}).trusted,true);
-    assert.ok(service.fusionMemoryCalibrations()[0].trusted_at>=at);
+    const calibration=service.fusionMemoryCalibrations()[0];
+    assert.ok(calibration.trusted_at>=at);
+    assert.deepEqual(calibration.signature_evidence.envelope,signed);
+    assert.ok(verifyJSON(calibration.signature_evidence.worker_signing_key,signed.record,signed.signature));
   }finally{client?.close();await service.close();}
 });
 

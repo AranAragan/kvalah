@@ -81,7 +81,7 @@ export function createDiskUploads(root,{quotaBytes,maxArtifact,maxSessions=8,now
       atomic(folder,String(index),bytes);
       return status(folder,m);
     },
-    async complete(device,id,{telemetry}={}){
+    async complete(device,id,{telemetry,receipt:workerReceipt}={}){
       authorize(device,id);
       const folder=entry(id),m=load(folder);
       if(m.device!==device)fail('NOT_OWNER','Fusion upload belongs to another device');
@@ -98,7 +98,7 @@ export function createDiskUploads(root,{quotaBytes,maxArtifact,maxSessions=8,now
           return bytes;
         },{permit:()=>m.artifact.chunk_bytes});
         authorize(device,id);
-        const value=await seal(device,id,{...m,telemetry},result.file);
+        const value=await seal(device,id,{...m,telemetry,receipt:workerReceipt},result.file);
         atomic(folder,'receipt.json',JSON.stringify(value));
         for(const i of m.artifact.parts.keys())fs.rmSync(path.join(folder,String(i)),{force:true});
         disk.discard(m.artifact.sha256);

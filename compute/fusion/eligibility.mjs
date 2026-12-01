@@ -8,7 +8,7 @@ const guidance={FUSION_DISABLED:'enable_fusion',DEVICE_OFFLINE:'connect_device',
   TRAFFIC_CAP:'wait_for_traffic_budget',THERMAL_LIMIT:'cool_device',TEMPERATURE_UNAVAILABLE:'restore_gpu_sensor',
   TELEMETRY_STALE:'refresh_hardware_sample',RESOURCE_POLICY_BLOCKED:'review_resource_policy',DEVICE_BUSY:'wait_for_device',
   ASSIGNMENT_MISMATCH:'check_assignment',NO_COMPATIBLE_TASK:'wait_for_compatible_task',WAITING_FOR_AGGREGATION:'wait_for_aggregation',
-  WAITING_FOR_EVALUATION:'wait_for_evaluation'};
+  WAITING_FOR_EVALUATION:'wait_for_evaluation',RUNTIME_MISMATCH:'check_runtime',WAITING_FOR_NAMED_WORKER:'wait_for_device'};
 
 export function fusionDecision(code,{run,device,round,required=null,available=null,at}){
   return {code,expert_id:run?.expert??null,run_id:run?.id??null,round:round??null,device_id:device??null,

@@ -125,7 +125,14 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
   if(!Number.isSafeInteger(weightQuotaBytes)||weightQuotaBytes<1)fail('INVALID_SCHEMA','invalid expert weight disk quota');
   fs.mkdirSync(weights,{recursive:true,mode:0o700});
   const db=new DatabaseSync(path.join(root,'fusion.sqlite'));
-  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+  const hasTable=name=>Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name));
+  if(hasTable('experts')&&!hasTable('fusion_expert_test_measurements_v1')){
+    const backups=path.join(root,'backups');
+    fs.mkdirSync(backups,{recursive:true,mode:0o700});
+    db.prepare('VACUUM INTO ?').run(path.join(backups,`fusion-before-dev8-${randomUUID()}.sqlite`));
+  }
+  db.exec(`
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS experts(id TEXT PRIMARY KEY,spec TEXT NOT NULL,status TEXT NOT NULL,version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS checkpoints(expert TEXT NOT NULL REFERENCES experts(id),version INTEGER NOT NULL,hash TEXT NOT NULL,
@@ -136,6 +143,8 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
       PRIMARY KEY(expert,version),FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
     CREATE TABLE IF NOT EXISTS expert_branches_v1 (expert TEXT PRIMARY KEY REFERENCES experts(id),origin TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS expert_measurements_v1 (id TEXT PRIMARY KEY,expert TEXT NOT NULL,version INTEGER NOT NULL,measurement TEXT NOT NULL,
+      created INTEGER NOT NULL,FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
+    CREATE TABLE IF NOT EXISTS fusion_expert_test_measurements_v1 (id TEXT PRIMARY KEY,expert TEXT NOT NULL,version INTEGER NOT NULL,evidence TEXT NOT NULL,
       created INTEGER NOT NULL,FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
     CREATE TABLE IF NOT EXISTS expert_events(id INTEGER PRIMARY KEY,expert TEXT NOT NULL, status TEXT NOT NULL,created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS compositions(hash TEXT PRIMARY KEY,envelope TEXT NOT NULL,status TEXT NOT NULL,parent TEXT,created INTEGER NOT NULL);
@@ -269,7 +278,9 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
         const expert=get(id,version);
         const measurements=db.prepare('SELECT measurement,created FROM expert_measurements_v1 WHERE expert=? AND version=? ORDER BY created DESC LIMIT 16')
           .all(id,version).map(r=>({...JSON.parse(r.measurement),created_at:r.created}));
-        return {version,...expert.checkpoint,train_cursor:acceptedPosition(expert),measurements};
+        const test_measurements=db.prepare('SELECT id,evidence,created FROM fusion_expert_test_measurements_v1 WHERE expert=? AND version=? ORDER BY created DESC LIMIT 16')
+          .all(id,version).map(r=>({id:r.id,...JSON.parse(r.evidence).receipt.manifest.measurement,created_at:r.created}));
+        return {version,...expert.checkpoint,train_cursor:acceptedPosition(expert),measurements,test_measurements};
       });
     },
     recordMeasurement(id,version,measurement){
@@ -283,6 +294,24 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
         db.prepare('INSERT OR IGNORE INTO expert_measurements_v1 VALUES (?,?,?,?,?)').run(key,id,version,canonicalJSON(measurement),Date.now());
         return measurement;
       });
+    },
+    recordTestMeasurement(id,version,assignment,measurement){
+      return txn(()=>{
+        const expert=get(id,version),contract=verifyEnvelope(assignment,keys.publicKey);
+        if(contract.kind!=='local-evaluation-only'||contract.split!=='test'||contract.expert_id!==id||contract.expert_version!==version||
+          contract.checkpoint_sha256!==expert.checkpoint.hash||measurement.rows_sha256!==contract.rows_sha256||
+          measurement.tokens!==contract.expected_tokens||measurement.split!=='test'||!Number.isFinite(measurement.nll))fail('INVALID_SCHEMA','invalid held-out Test evidence');
+        const receipt=signed({kind:'local-evaluation-receipt',assignment_sha256:hashJSON(assignment),split:'test',measurement});
+        const evidence={format:'kvalah-fusion-local-test-evidence/1',coordinator_signing_key:keys.publicKey,assignment,receipt};
+        const key=hashJSON(evidence);
+        db.prepare('INSERT OR IGNORE INTO fusion_expert_test_measurements_v1 VALUES (?,?,?,?,?)').run(key,id,version,canonicalJSON(evidence),Date.now());
+        return {id:key,...measurement};
+      });
+    },
+    exportTestMeasurement(id){
+      const row=db.prepare('SELECT evidence FROM fusion_expert_test_measurements_v1 WHERE id=?').get(id);
+      if(!row)fail('NOT_FOUND','held-out Test result not found');
+      return JSON.parse(row.evidence);
     },
     create(input){
       const spec=normalizeExpert(input),id=randomUUID();
@@ -337,16 +366,17 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
         return recordVersion(id,expert,rememberFile(file,layout),scanned.frozen,parent,metrics,source);
       });
     },
-    assessExpert(id,{version:expected,dataset_sha256,control_nll,candidate_nll}){
+    assessExpert(id,{version:expected,dataset_sha256,control_nll,candidate_nll,max_candidate_nll=null}){
       requireCondition(isHex64(dataset_sha256)&&Number.isFinite(control_nll)&&control_nll>0&&Number.isFinite(candidate_nll)&&candidate_nll>0,
         'invalid expert Validation assessment');
       return txn(()=>{
         const expert=get(id);
         if(expert.status!=='EVALUATING'||expected!==expert.version||!expert.checkpoint)fail('CONFLICT','expert Validation refers to a stale checkpoint');
         requireCondition(dataset_sha256!==expert.dataset_sha256,'training manifest cannot be used as Validation');
-        const passed=candidate_nll<=control_nll*0.99;
+        requireCondition(max_candidate_nll===null||Number.isFinite(max_candidate_nll)&&max_candidate_nll>0,'invalid regression limit');
+        const passed=candidate_nll<=control_nll*0.99&&(max_candidate_nll===null||candidate_nll<=max_candidate_nll);
         db.prepare('INSERT INTO expert_validation VALUES (?,?,?,?)')
-          .run(id,expected,canonicalJSON({dataset_sha256,control_nll,candidate_nll}),Number(passed));
+          .run(id,expected,canonicalJSON({dataset_sha256,control_nll,candidate_nll,...(max_candidate_nll===null?{}:{max_candidate_nll})}),Number(passed));
         change(id,'EVALUATING',passed?'VALIDATED':'REJECTED');
         return get(id);
       });
