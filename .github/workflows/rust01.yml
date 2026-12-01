@@ -1,0 +1,186 @@
+name: RUST-01 native parity
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust01.yml'
+
+permissions:
+  contents: read
+
+env:
+  RUST01_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+  RUST01_LOCK_SHA256: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
+  RUST01_EVIDENCE: rust/target/rust01-evidence
+
+jobs:
+  native:
+    name: Native ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: kvalah-ctl.exe
+            node_arch: x64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: kvalah-ctl
+            node_arch: arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: kvalah-ctl
+            node_arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve Oracle Git blob bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - name: Verify native architecture and candidate
+        env:
+          EXPECTED_HOST: ${{ matrix.target }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+        run: |
+          mkdir -p "$RUST01_EVIDENCE"
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'machine=%s\n' "$(uname -m)"
+            printf 'runner_os=%s\nrunner_arch=%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$RUST01_EVIDENCE/platform.txt"
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          if [ "$EXPECTED_HOST" = 'aarch64-apple-darwin' ]; then
+            test "$(uname -m)" = arm64
+            test "$RUNNER_ARCH" = ARM64
+          fi
+          (cd rust && rustup show && rustc -vV && cargo -V) 2>&1 | tee "$RUST01_EVIDENCE/toolchain.log"
+          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx "host: $EXPECTED_HOST"
+          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx 'release: 1.100.1'
+          node --input-type=module - <<'NODE' | tee "$RUST01_EVIDENCE/runtime.json"
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const lock = createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex');
+          const runtime = { node: process.version, node_arch: process.arch, cargo_lock_sha256: lock };
+          console.log(JSON.stringify(runtime));
+          if (runtime.node !== 'v24.20.0' || runtime.node_arch !== process.env.EXPECTED_NODE_ARCH ||
+              lock !== process.env.RUST01_LOCK_SHA256) process.exitCode = 1;
+          NODE
+      - run: npm ci --prefix offload --ignore-scripts
+      - name: Locked build, style and tests
+        run: |
+          (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
+          (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
+          (cd rust && cargo test --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          (cd rust && cargo build --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/debug-build.log"
+          (cd rust && cargo build --workspace --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/release-build.log"
+      - name: Node and Rust fixture replay
+        env:
+          CTL: ${{ matrix.binary }}
+        run: |
+          node --test rust/tests/parity/compare.test.mjs | tee "$RUST01_EVIDENCE/comparator.log"
+          node rust/tests/parity/run.mjs integrity | tee "$RUST01_EVIDENCE/integrity.json"
+          for profile in debug release; do
+            binary="rust/target/$profile/$CTL"
+            if [ "$RUNNER_OS" = macOS ]; then
+              lipo -archs "$binary" | tee "$RUST01_EVIDENCE/$profile-binary-arch.txt"
+              test "$(lipo -archs "$binary")" = arm64
+            fi
+            node rust/tests/parity/run.mjs replay "$binary" "$RUST01_EVIDENCE/$profile-parity.json"
+            node rust/tests/parity/run.mjs candidate "$binary" "$RUST01_EVIDENCE/$profile-observations.json" > /dev/null
+          done
+          git diff --exit-code HEAD -- rust/Cargo.lock
+          node --input-type=module - "$RUST01_EVIDENCE" <<'NODE' | tee "$RUST01_EVIDENCE/required-checks.json"
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const dir = process.argv[2];
+          const tests = readFileSync(join(dir, 'rust-tests.log'), 'utf8');
+          const results = [...tests.matchAll(/test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
+          const passed = results.reduce((sum, [, count]) => sum + Number(count), 0);
+          const unpassed = results.some(([, , failed, ignored]) => Number(failed) || Number(ignored));
+          const profiles = Object.fromEntries(['debug', 'release'].map(profile => {
+            const report = JSON.parse(readFileSync(join(dir, `${profile}-parity.json`)));
+            const exact = report.counts.EXACT_MATCH ?? 0;
+            const valid = report.status === 'PASS' && report.oracle_matches_golden && report.case_count === 91 &&
+              exact === 91 && Object.keys(report.counts).length === 1;
+            return [profile, { exact, valid }];
+          }));
+          const ok = passed === 16 && !unpassed && Object.values(profiles).every(result => result.valid);
+          console.log(JSON.stringify({ status: ok ? 'PASS' : 'FAIL', rust_tests_passed: passed, profiles }));
+          if (!ok) process.exitCode = 1;
+          NODE
+      - name: Native ARM64 B01
+        if: matrix.target == 'aarch64-apple-darwin'
+        continue-on-error: true
+        run: |
+          python3 rust/tests/parity/benchmark.py "$PWD" rust/target/release/kvalah-ctl \
+            "$RUST01_EVIDENCE/b01.json" --pairs 5 --iterations 1500 2>&1 | tee "$RUST01_EVIDENCE/b01.log"
+      - name: Native ARM64 Rust 1.89.0 build
+        if: matrix.target == 'aarch64-apple-darwin'
+        continue-on-error: true
+        run: |
+          (
+            cd rust
+            rustup toolchain install 1.89.0 --profile minimal --no-self-update
+            rustc +1.89.0 -vV
+            cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            git diff --exit-code HEAD -- Cargo.lock
+            echo 'Rust 1.89.0 build PASS'
+          ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust01-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: rust/target/rust01-evidence/
+          if-no-files-found: error
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - run: cargo install cargo-deny --version 0.22.2 --locked
+      - run: cargo deny --locked check
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - run: rustup toolchain install nightly-2026-12-01 --profile minimal
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Compiler-instrumented parser smoke tests
+        run: |
+          node tests/parity/fuzz-corpus.mjs fuzz/corpus
+          for target in json tensors wire; do
+            cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
+              -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512
+          done
+          git diff --exit-code -- Cargo.lock

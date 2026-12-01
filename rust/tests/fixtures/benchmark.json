@@ -1,0 +1,10 @@
+{
+  "canonical": "{\"name\":\"Вычисление 🙂\",\"values\":[0,1e-7,1000000000000000100,-0,4.9406564584124654e-324],\"options\":{\"z\":false,\"a\":[null,{},[],\"апостроф / кавычки \\\" и \\\\u0000\"],\"😀\":\"astral\",\"\":\"bmp\"},\"items\":[{\"c\":\"исходный\",\"b\":1.0000000000000002},{\"b\":1e20,\"a\":1e21}]}",
+  "hash_bytes": 1048576,
+  "tensor_side": 64,
+  "ed25519": {
+    "key": "MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+    "signature": "5VZDAMNgrHKQhuLMgG6CioSHfx645dl02HPgZSJJAVVfuIIVkKM7rMYeOXAc+bRr0lv18FlbviRlUUFDjnoQCw==",
+    "message_b64": ""
+  }
+}

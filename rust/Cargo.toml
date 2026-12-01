@@ -1,0 +1,26 @@
+[workspace]
+members = ["apps/kvalah-ctl", "crates/kvalah-core", "crates/kvalah-protocol", "fuzz"]
+default-members = ["apps/kvalah-ctl", "crates/kvalah-core", "crates/kvalah-protocol"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+kvalah-core = { path = "crates/kvalah-core" }
+kvalah-protocol = { path = "crates/kvalah-protocol" }
+base64 = "0.22.1"
+ed25519-dalek = { version = "3.0", features = ["alloc", "pkcs8"] }
+proptest = { version = "1.8", default-features = false, features = ["std"] }
+ryu-js = "1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
+sha2 = "0.11"
+url = "2.5.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
