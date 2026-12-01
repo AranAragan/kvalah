@@ -16,6 +16,10 @@ workspace = true
 fuzzing = ["dep:libfuzzer-sys"]
 
 [dependencies]
+kvalah-daemon = { path = "../apps/kvalah-daemon" }
+kvalah-transport = { path = "../crates/kvalah-transport" }
+kvalah-python = { path = "../crates/kvalah-python" }
+kvalah-security = { path = "../crates/kvalah-security" }
 kvalah-protocol.workspace = true
 libfuzzer-sys = { version = "0.4", optional = true }
 
@@ -38,6 +42,54 @@ required-features = ["fuzzing"]
 [[bin]]
 name = "wire"
 path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "kc2"
+path = "fuzz_targets/kc2.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "der_base64"
+path = "fuzz_targets/der_base64.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "jsonl_stream"
+path = "fuzz_targets/jsonl_stream.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "transport_response"
+path = "fuzz_targets/transport_response.rs"
 test = false
 doc = false
 bench = false

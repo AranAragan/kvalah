@@ -1,0 +1,31 @@
+//! Enrolled Coordinator HTTPS v2, with independent control and transfer capacity.
+mod client;
+mod error;
+pub mod lifecycle;
+pub mod server;
+mod tls;
+pub use client::{Channel, Client, Limits, Reply, RequestBody};
+pub use error::{Diagnostic, TransportError, response_error};
+pub use hyper::http::{HeaderMap, Method, Request};
+pub use tokio_util::sync::CancellationToken;
+
+/// Bind the stored identity to precisely the bytes that Hyper will send.
+pub fn signed_request(
+    store: &impl kvalah_security::SecretStore,
+    request: &kvalah_security::Kc2Request<'_>,
+) -> Result<Request<RequestBody>, TransportError> {
+    let signature = store
+        .sign_request(request)
+        .map_err(|e| TransportError::new(Diagnostic::InvalidSignature, e.code.name()))?;
+    Request::builder()
+        .method(request.method)
+        .uri(request.target)
+        .header("x-kc-device", request.device.as_str())
+        .header("x-kc-ts", request.timestamp.get())
+        .header("x-kc-nonce", request.nonce)
+        .header("x-kc-sig", signature)
+        .body(RequestBody::bytes(bytes::Bytes::copy_from_slice(
+            request.body,
+        )))
+        .map_err(|_| TransportError::schema())
+}

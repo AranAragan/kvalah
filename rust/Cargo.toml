@@ -1,6 +1,6 @@
 [workspace]
-members = ["apps/kvalah-ctl", "crates/kvalah-core", "crates/kvalah-protocol", "fuzz"]
-default-members = ["apps/kvalah-ctl", "crates/kvalah-core", "crates/kvalah-protocol"]
+members = ["apps/*", "crates/*", "fuzz"]
+default-members = ["apps/*", "crates/*"]
 resolver = "3"
 
 [workspace.package]

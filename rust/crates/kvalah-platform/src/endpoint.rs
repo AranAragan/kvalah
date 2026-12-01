@@ -1,0 +1,298 @@
+#[cfg(unix)]
+mod native {
+    use std::{
+        fs, io,
+        os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
+        path::PathBuf,
+    };
+
+    pub struct PrivateListener {
+        listener: UnixListener,
+        pub path: PathBuf,
+        _namespace: tempfile::TempDir,
+    }
+    impl PrivateListener {
+        pub fn bind() -> io::Result<Self> {
+            // The parent is 0700 before bind, including during the chmod window.
+            let namespace = crate::private_tempdir()?;
+            let path = namespace.path().join("diagnostics.sock");
+            let listener = UnixListener::bind(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(Self {
+                listener,
+                path,
+                _namespace: namespace,
+            })
+        }
+        pub fn accept(self) -> io::Result<UnixStream> {
+            self.listener.accept().map(|(stream, _)| stream)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use std::{
+        ffi::{OsStr, OsString, c_void},
+        fs::File,
+        io, mem,
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::PathBuf,
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1,
+            },
+            GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        },
+        System::{
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_WAIT,
+            },
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+
+    struct LocalAllocation(*mut c_void);
+    impl Drop for LocalAllocation {
+        fn drop(&mut self) {
+            // SAFETY: this allocation was returned by a successful Convert* Win32 call.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    fn current_sid() -> io::Result<OsString> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: the pseudo-handle is current; raw is writable and TOKEN_QUERY is read-only.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: OpenProcessToken gave us sole ownership of a valid token handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut bytes = 0;
+        // SAFETY: null zero-length query only asks Windows for its required buffer size.
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                ptr::null_mut(),
+                0,
+                &mut bytes,
+            );
+        }
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(mem::size_of::<usize>())];
+        // SAFETY: storage is pointer-aligned and holds at least bytes bytes, and out is writable.
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: success initializes TOKEN_USER and the SID within the live storage allocation.
+        let sid = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut text = ptr::null_mut();
+        // SAFETY: sid remains valid and text receives an allocated NUL-terminated SID string.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _free = LocalAllocation(text.cast());
+        let mut len = 0;
+        // SAFETY: ConvertSidToStringSidW guarantees the trailing NUL, held until _free drops.
+        unsafe {
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            Ok(OsString::from_wide(std::slice::from_raw_parts(text, len)))
+        }
+    }
+
+    fn owner_descriptor(inherit: bool) -> io::Result<LocalAllocation> {
+        let mut sddl = OsString::from(if inherit {
+            "D:P(A;OICI;GA;;;"
+        } else {
+            "D:P(A;;GA;;;"
+        });
+        sddl.push(current_sid()?);
+        sddl.push(")");
+        let text = wide(&sddl);
+        let mut sd = ptr::null_mut();
+        // SAFETY: text is NUL-terminated UTF-16, sd is writable.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LocalAllocation(sd))
+    }
+    impl LocalAllocation {
+        fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    pub struct PrivateDir {
+        path: PathBuf,
+    }
+    impl PrivateDir {
+        pub fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+    pub fn private_tempdir() -> io::Result<PrivateDir> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| io::Error::other("temporary name randomness unavailable"))?;
+        let path =
+            std::env::temp_dir().join(format!("kvalah-rust-{:032x}", u128::from_le_bytes(random)));
+        let name = wide(path.as_os_str());
+        let descriptor = owner_descriptor(true)?;
+        let attrs = descriptor.attributes();
+        // SAFETY: live UTF-16 name and DACL span the call. A collision fails closed.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attrs) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PrivateDir { path })
+    }
+
+    pub struct PrivateListener {
+        pipe: OwnedHandle,
+        pub path: PathBuf,
+        _namespace: PrivateDir,
+    }
+    impl PrivateListener {
+        pub fn bind() -> io::Result<Self> {
+            let namespace = crate::private_tempdir()?;
+            let component = namespace
+                .path()
+                .file_name()
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let path = PathBuf::from(r"\\.\pipe").join(component);
+            let descriptor = owner_descriptor(false)?;
+            let attrs = descriptor.attributes();
+            let name = wide(path.as_os_str());
+            // SAFETY: both pointers live across this call. CreateNamedPipe copies the DACL.
+            let raw = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    65536,
+                    65536,
+                    1000,
+                    &attrs,
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: unique ownership of a freshly created pipe handle.
+            let pipe = unsafe { OwnedHandle::from_raw_handle(raw) };
+            Ok(Self {
+                pipe,
+                path,
+                _namespace: namespace,
+            })
+        }
+        pub fn accept(self) -> io::Result<File> {
+            // SAFETY: pipe is a live synchronous handle; no OVERLAPPED pointer is required.
+            if unsafe { ConnectNamedPipe(self.pipe.as_raw_handle(), ptr::null_mut()) } == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+                    return Err(e);
+                }
+            }
+            Ok(self.pipe.into())
+        }
+    }
+}
+
+pub use native::PrivateListener;
+#[cfg(windows)]
+pub use native::{PrivateDir, private_tempdir};
+
+#[cfg(test)]
+mod tests {
+    use super::PrivateListener;
+    use std::io::{Read, Write};
+    #[test]
+    fn private_endpoint_round_trip() {
+        let endpoint = PrivateListener::bind().unwrap();
+        let path = endpoint.path.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        #[cfg(unix)]
+        let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        #[cfg(windows)]
+        let mut stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        stream.write_all(b"state").unwrap();
+        let mut received = [0; 5];
+        endpoint
+            .accept()
+            .unwrap()
+            .read_exact(&mut received)
+            .unwrap();
+        assert_eq!(&received, b"state");
+    }
+}

@@ -1,0 +1,403 @@
+use crate::{CancellationToken, Diagnostic, TransportError, response_error, tls::client_config};
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Uri,
+    body::Frame,
+    client::conn::http1::{self, SendRequest},
+    header::{CONTENT_LENGTH, HOST, TRANSFER_ENCODING},
+};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpStream, lookup_host},
+    sync::Semaphore,
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_rustls::TlsConnector;
+use tokio_util::io::ReaderStream;
+
+pub(crate) type HttpBody = UnsyncBoxBody<Bytes, io::Error>;
+pub(crate) fn full(bytes: Bytes) -> HttpBody {
+    Full::new(bytes).map_err(|e| match e {}).boxed_unsync()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Control,
+    Data,
+}
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub connect: Duration,
+    pub handshake: Duration,
+    pub response: Duration,
+    pub read: Duration,
+    pub max_headers: usize,
+    pub header_bytes: usize,
+    pub body_bytes: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            handshake: Duration::from_secs(10),
+            response: Duration::from_secs(15),
+            read: Duration::from_secs(30),
+            max_headers: 100,
+            header_bytes: 16 * 1024,
+            body_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+impl Limits {
+    pub(crate) fn validate(&self) -> Result<(), TransportError> {
+        if !(8192..=64 * 1024).contains(&self.header_bytes)
+            || !(1..=128).contains(&self.max_headers)
+            || self.body_bytes > 16 * 1024 * 1024
+            || [self.connect, self.handshake, self.response, self.read]
+                .iter()
+                .any(|d| d.is_zero() || *d > Duration::from_secs(600))
+        {
+            return Err(TransportError::schema());
+        }
+        Ok(())
+    }
+}
+/// Streamed sources require a known content length, as for signed Node HTTPS v2.
+pub struct RequestBody {
+    bytes: usize,
+    body: HttpBody,
+}
+impl RequestBody {
+    pub fn bytes(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
+        Self {
+            bytes: bytes.len(),
+            body: full(bytes),
+        }
+    }
+    pub fn reader(reader: impl AsyncRead + Send + Unpin + 'static, len: usize) -> Self {
+        let stream = ReaderStream::new(reader.take(len as u64)).map_ok(Frame::data);
+        Self {
+            bytes: len,
+            body: StreamBody::new(stream).boxed_unsync(),
+        }
+    }
+}
+impl Default for RequestBody {
+    fn default() -> Self {
+        Self::bytes(Bytes::new())
+    }
+}
+pub struct Reply {
+    pub status: u16,
+    pub headers: hyper::HeaderMap,
+    pub bytes: usize,
+    pub reused: bool,
+    pub correlation_id: String,
+}
+struct Socket {
+    send: SendRequest<HttpBody>,
+    driver: JoinHandle<()>,
+}
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+struct Pool {
+    limits: Semaphore,
+    idle: Mutex<Vec<Socket>>,
+    idle_limit: usize,
+}
+impl Pool {
+    fn new(concurrency: usize, idle_limit: usize) -> Self {
+        Self {
+            limits: Semaphore::new(concurrency),
+            idle: Mutex::new(Vec::new()),
+            idle_limit,
+        }
+    }
+}
+pub struct Client {
+    host: String,
+    authority: String,
+    port: u16,
+    connector: TlsConnector,
+    limits: Limits,
+    control: Pool,
+    data: Pool,
+    closed: CancellationToken,
+}
+impl Client {
+    pub fn new(endpoint: &str, pin: &str, limits: Limits) -> Result<Arc<Self>, TransportError> {
+        limits.validate()?;
+        let url = url::Url::parse(endpoint).map_err(|_| TransportError::schema())?;
+        if url.scheme() != "https"
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(TransportError::schema());
+        }
+        let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+        let host = url
+            .host_str()
+            .ok_or_else(TransportError::schema)?
+            .trim_matches(['[', ']'])
+            .to_string();
+        Ok(Arc::new(Self {
+            host,
+            authority,
+            port: url
+                .port_or_known_default()
+                .ok_or_else(TransportError::schema)?,
+            connector: TlsConnector::from(client_config(pin)?),
+            limits,
+            control: Pool::new(4, 2),
+            data: Pool::new(1, 1),
+            closed: CancellationToken::new(),
+        }))
+    }
+    pub fn close(&self) {
+        self.closed.cancel();
+        self.control.idle.lock().expect("control pool").clear();
+        self.data.idle.lock().expect("data pool").clear();
+    }
+    async fn connect(&self) -> Result<Socket, TransportError> {
+        let op = async {
+            let addr = lookup_host((self.host.as_str(), self.port))
+                .await
+                .map_err(|_| TransportError::local(Diagnostic::DnsError))?
+                .collect::<Vec<_>>();
+            TcpStream::connect(&addr[..])
+                .await
+                .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))
+        };
+        let stream = timeout(self.limits.connect, op)
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::ConnectTimeout))??;
+        stream
+            .set_nodelay(true)
+            .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+        let name = ServerName::try_from(self.host.clone()).map_err(|_| TransportError::schema())?;
+        let stream=timeout(self.limits.handshake,self.connector.connect(name,stream)).await
+            .map_err(|_|TransportError::local(Diagnostic::TlsError))?.map_err(|err| {
+                // Downcast to our own typed rustls failure; no parsing of OS-localised messages.
+                let pin=err.get_ref().and_then(|e|e.downcast_ref::<rustls::Error>())
+                    .is_some_and(|e|matches!(e,rustls::Error::General(reason) if reason=="kvalah:pin_mismatch"));
+                TransportError::local(if pin {Diagnostic::PinMismatch} else {Diagnostic::TlsError})
+            })?;
+        let mut options = http1::Builder::new();
+        options
+            .max_headers(self.limits.max_headers)
+            .max_buf_size(self.limits.header_bytes);
+        let (send, conn) = options
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+        Ok(Socket {
+            send,
+            driver: tokio::spawn(async move {
+                let _ = conn.await;
+            }),
+        })
+    }
+
+    /// The response is consumed incrementally. Cancellation drops and closes the
+    /// leased socket. No automatic replay occurs after an ambiguous upload/ACK.
+    pub async fn request<W: AsyncWrite + Unpin>(
+        &self,
+        channel: Channel,
+        mut req: Request<RequestBody>,
+        output: &mut W,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, TransportError> {
+        let id = match req.headers().get("x-kc-request-id") {
+            Some(header) => header
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(TransportError::schema)?
+                .to_owned(),
+            None => {
+                let id = correlation_id()?;
+                if req.method() == hyper::Method::POST && req.uri().path().ends_with("/renew") {
+                    req.headers_mut().insert(
+                        "x-kc-request-id",
+                        id.parse().map_err(|_| TransportError::schema())?,
+                    );
+                }
+                id
+            }
+        };
+        let result = tokio::select! {biased; _=self.closed.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)), _=cancel.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)),
+        result=self.exchange(channel,req,output,&id)=>result};
+        result.map_err(|mut e| {
+            e.correlation_id.get_or_insert(id);
+            e
+        })
+    }
+    async fn exchange<W: AsyncWrite + Unpin>(
+        &self,
+        channel: Channel,
+        req: Request<RequestBody>,
+        output: &mut W,
+        id: &str,
+    ) -> Result<Reply, TransportError> {
+        let pool = match channel {
+            Channel::Control => &self.control,
+            Channel::Data => &self.data,
+        };
+        let _permit = pool
+            .limits
+            .try_acquire()
+            .map_err(|_| TransportError::local(Diagnostic::QueueFull))?;
+        let (parts, body) = req.into_parts();
+        let uri: &Uri = &parts.uri;
+        if uri.scheme().is_some()
+            || uri.authority().is_some()
+            || !uri.path().starts_with('/')
+            || uri.path().starts_with("//")
+            || [HOST, CONTENT_LENGTH, TRANSFER_ENCODING]
+                .iter()
+                .any(|key| parts.headers.contains_key(key))
+        {
+            return Err(TransportError::schema());
+        }
+        if body.bytes > self.limits.body_bytes || uri.to_string().len() > self.limits.header_bytes {
+            return Err(TransportError::local(Diagnostic::Limit));
+        }
+        let mut req = Request::from_parts(parts, body.body);
+        let hdr = req.headers_mut();
+        hdr.insert(
+            HOST,
+            self.authority
+                .parse()
+                .map_err(|_| TransportError::schema())?,
+        );
+        hdr.insert(CONTENT_LENGTH, body.bytes.into());
+        if hdr.len() > self.limits.max_headers
+            || hdr
+                .iter()
+                .map(|(n, v)| n.as_str().len() + v.as_bytes().len() + 4)
+                .sum::<usize>()
+                > self.limits.header_bytes
+        {
+            return Err(TransportError::local(Diagnostic::Limit));
+        }
+        let reused_socket = pool
+            .idle
+            .lock()
+            .expect("idle pool")
+            .pop()
+            .filter(|s| s.send.is_ready());
+        let reused = reused_socket.is_some();
+        let mut socket = match reused_socket {
+            Some(sock) => sock,
+            None => self.connect().await?,
+        };
+        let response = timeout(self.limits.response, socket.send.send_request(req))
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))?
+            .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+        let (meta, mut incoming) = response.into_parts();
+        let status = meta.status.as_u16();
+        let limit = if status >= 300 {
+            self.limits.body_bytes.min(64 * 1024)
+        } else {
+            self.limits.body_bytes
+        };
+        if meta
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|n| n > limit as u64)
+        {
+            return Err(TransportError::local(Diagnostic::Limit));
+        }
+        let mut seen = 0usize;
+        let mut problem = Vec::new();
+        let drain = async {
+            while let Some(next) = incoming.frame().await {
+                let frame = next.map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+                if let Ok(chunk) = frame.into_data() {
+                    seen = seen
+                        .checked_add(chunk.len())
+                        .filter(|v| *v <= limit)
+                        .ok_or_else(|| TransportError::local(Diagnostic::Limit))?;
+                    if status >= 300 {
+                        problem.extend_from_slice(&chunk);
+                    } else {
+                        output
+                            .write_all(&chunk)
+                            .await
+                            .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+                    }
+                }
+            }
+            Ok::<(), TransportError>(())
+        };
+        timeout(self.limits.read, drain)
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))??;
+        {
+            let mut idle = pool.idle.lock().expect("idle pool");
+            if !self.closed.is_cancelled() && idle.len() < pool.idle_limit && !socket.send.is_closed() {
+                idle.push(socket);
+            }
+        }
+        if let Some(mut error) = response_error(status, &problem) {
+            error.retry_after = meta
+                .headers
+                .get("retry-after")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| {
+                    v.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+                        httpdate::parse_http_date(v)
+                            .ok()
+                            .map(|t| t.duration_since(SystemTime::now()).unwrap_or_default())
+                    })
+                });
+            return Err(error);
+        }
+        Ok(Reply {
+            status,
+            headers: meta.headers,
+            bytes: seen,
+            reused,
+            correlation_id: id.to_owned(),
+        })
+    }
+}
+
+/// Node accepts UUIDs on renew and otherwise assigns a new server-side log ID.
+fn correlation_id() -> Result<String, TransportError> {
+    let mut bytes = [0; 16];
+    crate::tls::provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| TransportError::local(Diagnostic::Unknown))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}

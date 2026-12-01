@@ -1,0 +1,603 @@
+use crate::JsonlDecoder;
+use kvalah_platform::{OwnedProcess, interpreter};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+const MAX_LINE: usize = 256 * 1024;
+const MAX_PENDING: usize = 32;
+const HISTORY: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    code: String,
+}
+impl Error {
+    pub fn new(code: &str) -> Self {
+        Self { code: code.into() }
+    }
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.code)
+    }
+}
+impl std::error::Error for Error {}
+type Reply = Result<Value, Error>;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub python: PathBuf,
+    pub python_root: PathBuf,
+    pub threads: usize,
+    /// Explicitly enables the Sidecar's CPU test backend. Off by default.
+    pub test_backend: bool,
+    /// Trusted application-owned scratch directory containing synthetic tokenization fixtures.
+    pub test_tokenizer_dir: Option<PathBuf>,
+}
+impl Config {
+    pub fn new(python: PathBuf, python_root: PathBuf) -> Self {
+        Self {
+            python,
+            python_root,
+            threads: 1,
+            test_backend: false,
+            test_tokenizer_dir: None,
+        }
+    }
+    fn command(&self) -> Result<Command, Error> {
+        let python = interpreter(&self.python).map_err(|_| Error::new("SETUP_REQUIRED"))?;
+        if !self.python_root.is_absolute()
+            || !self.python_root.join("kvalah_compute/sidecar.py").is_file()
+            || !(1..=256).contains(&self.threads)
+        {
+            return Err(Error::new("SETUP_REQUIRED"));
+        }
+        let mut cmd = Command::new(python);
+        cmd.args(["-u", "-m", "kvalah_compute.sidecar"])
+            .current_dir(&self.python_root)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "CUDA_PATH",
+            "CUDA_VISIBLE_DEVICES",
+            "LANG",
+            "LC_ALL",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        // libuv restores USERNAME when constructing a Windows environment. Without it
+        // getpass.getuser() falls back to Unix pwd, breaking Torch Inductor/PEFT imports.
+        #[cfg(windows)]
+        if let Some(name) = std::env::var_os("USERNAME") {
+            cmd.env("USERNAME", name);
+        }
+        cmd.env("PYTHONPATH", &self.python_root);
+        for (key, v) in [
+            ("PYTHONNOUSERSITE", "1"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+            ("PYTHONUNBUFFERED", "1"),
+            ("HF_HUB_OFFLINE", "1"),
+            ("TRANSFORMERS_OFFLINE", "1"),
+            ("HF_HUB_DISABLE_TELEMETRY", "1"),
+            ("TOKENIZERS_PARALLELISM", "false"),
+            ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
+            ("PYTHONUTF8", "1"),
+            ("PYTHONIOENCODING", "utf-8"),
+        ] {
+            cmd.env(key, v);
+        }
+        for k in [
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+            "KVALAH_SIDECAR_THREADS",
+        ] {
+            cmd.env(k, self.threads.to_string());
+        }
+        if self.test_backend {
+            cmd.env("KVALAH_COMPUTE_TEST", "1")
+                .env("CUDA_VISIBLE_DEVICES", "");
+        }
+        Ok(cmd)
+    }
+}
+fn bounded<T>(items: &mut VecDeque<T>, value: T) {
+    if items.len() == HISTORY {
+        items.pop_front();
+    }
+    items.push_back(value);
+}
+struct Pending {
+    tx: SyncSender<Reply>,
+    tokenize: bool,
+}
+#[derive(Default)]
+struct State {
+    seq: u64,
+    pending: HashMap<String, Pending>,
+    terminal: Option<Error>,
+    stopping: bool,
+    reaped: bool,
+    events: VecDeque<Value>,
+    logs: VecDeque<String>,
+}
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    child: Mutex<OwnedProcess>,
+    write: SyncSender<Vec<u8>>,
+}
+impl Shared {
+    fn finish(&self, error: Error) {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.terminal.is_some() {
+                return;
+            }
+            s.terminal = Some(error.clone());
+            for (_, pending) in s.pending.drain() {
+                let _ = pending.tx.try_send(Err(error.clone()));
+            }
+        }
+        let result = self.child.lock().unwrap().terminate();
+        let mut s = self.state.lock().unwrap();
+        if result.is_err() {
+            s.terminal = Some(Error::new("SIDECAR_REAP_FAILED"));
+        }
+        s.reaped = result.is_ok();
+        self.changed.notify_all();
+    }
+    fn send(&self, frame: Value) -> Result<(), Error> {
+        let mut bytes = serde_json::to_vec(&frame).map_err(|_| Error::new("INVALID_SCHEMA"))?;
+        if bytes.len() > MAX_LINE {
+            return Err(Error::new("TOO_LARGE"));
+        }
+        bytes.push(b'\n');
+        self.write.try_send(bytes).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => Error::new("BACKPRESSURE"),
+            mpsc::TrySendError::Disconnected(_) => Error::new("SIDECAR_EXIT"),
+        })
+    }
+    fn message(&self, m: Value) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap();
+        if state.terminal.is_some() {
+            return Ok(());
+        }
+        let id = m["id"].as_str().unwrap_or("");
+        match m["type"].as_str() {
+            Some("result" | "error") => {
+                let Some(pending) = state.pending.remove(id) else {
+                    bounded(&mut state.logs, "unmatched sidecar response".into());
+                    return Ok(());
+                };
+                let reply = if m["type"] == "result" && m.get("data").is_some() {
+                    Ok(m["data"].clone())
+                } else {
+                    let code = m["code"].as_str().filter(|s| {
+                        s.len() <= 64
+                            && s.bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    });
+                    Err(Error::new(code.unwrap_or("SIDECAR_ERROR")))
+                };
+                let _ = pending.tx.try_send(reply);
+            }
+            Some("permit_request") => {
+                if !state.pending.get(id).is_some_and(|p| p.tokenize) || m["step"] != 0 {
+                    return Err(Error::new("FORBIDDEN"));
+                }
+                self.send(json!({"cmd":"permit","id":id}))?;
+            }
+            Some(kind) if !kind.is_empty() && kind.len() < 64 => {
+                // Only deliver events associated with known requests. Diagnostic results never
+                // control the governor or create a compute permit.
+                if state.pending.contains_key(id) {
+                    bounded(&mut state.events, m);
+                }
+            }
+            _ => return Err(Error::new("INVALID_SCHEMA")),
+        }
+        Ok(())
+    }
+}
+static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)bearer\s+[^\s]+|\b(?:sk|hf|ghp|gho|xox[abp])[-_][a-z0-9_-]{8,}|[a-z]:\\users\\[^\\\s]+|/(?:users|home)/[^/\s]+|(?:token|secret|api[_-]?key|password)\s*[:=]\s*\S+").unwrap()
+});
+fn read_stderr(mut pipe: impl Read, mut log: impl FnMut(String)) -> Result<(), Error> {
+    let mut buf = [0u8; 1024];
+    let mut line = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = pipe
+            .read(&mut buf)
+            .map_err(|_| Error::new("SIDECAR_STDERR"))?;
+        // Flush a final unterminated diagnostic at EOF, including a crash message.
+        for b in buf[..n].iter().copied().chain((n == 0).then_some(b'\n')) {
+            if b == b'\n' {
+                if !line.is_empty() {
+                    // Discard oversized diagnostics entirely so an incomplete credential cannot leak.
+                    let text = if truncated {
+                        "[oversized diagnostic]".into()
+                    } else {
+                        SECRET
+                            .replace_all(&String::from_utf8_lossy(&line), "[redacted]")
+                            .chars()
+                            .take(500)
+                            .collect()
+                    };
+                    log(text);
+                }
+                truncated = false;
+                line.clear();
+            } else if line.len() < 2048 {
+                line.push(b);
+            } else {
+                truncated = true;
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+struct Owner {
+    shared: Arc<Shared>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+impl Owner {
+    fn join(&self) {
+        for worker in self.threads.lock().unwrap().drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.shared.finish(Error::new("SIDECAR_EXIT"));
+        self.join();
+    }
+}
+#[derive(Clone)]
+pub struct Supervisor {
+    owner: Arc<Owner>,
+    tokenizer: Option<PathBuf>,
+    test_backend: bool,
+    pid: u32,
+}
+impl Supervisor {
+    pub fn spawn(config: Config) -> Result<Self, Error> {
+        let tokenizer = match &config.test_tokenizer_dir {
+            Some(p) if p.is_absolute() && p.is_dir() => {
+                Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
+            }
+            Some(_) => return Err(Error::new("SETUP_REQUIRED")),
+            None => None,
+        };
+        let mut child =
+            OwnedProcess::spawn(config.command()?).map_err(|_| Error::new("SETUP_REQUIRED"))?;
+        let pid = child.id().ok_or(Error::new("SIDECAR_EXIT"))?;
+        let (mut stdin, mut stdout, stderr) =
+            child.take_pipes().map_err(|_| Error::new("SIDECAR_EXIT"))?;
+        let (write, rx) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING + 2);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            child: Mutex::new(child),
+            write,
+        });
+        let reader = Arc::clone(&shared);
+        let output = thread::spawn(move || {
+            let mut parser = JsonlDecoder::new(MAX_LINE);
+            let mut buf = [0; 8192];
+            let reason = loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break parser.finish().err().unwrap_or(Error::new("SIDECAR_EXIT")),
+                    Ok(n) => {
+                        if let Err(error) = parser.push(&buf[..n], |value| reader.message(value)) {
+                            break error;
+                        }
+                    }
+                    Err(_) => break Error::new("SIDECAR_EXIT"),
+                }
+            };
+            reader.finish(reason);
+        });
+        let writer = Arc::clone(&shared);
+        let input = thread::spawn(move || {
+            loop {
+                if writer.state.lock().unwrap().terminal.is_some() {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(bytes) => {
+                        if stdin.write_all(&bytes).is_err() {
+                            writer.finish(Error::new("SIDECAR_EXIT"));
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        let logger = Arc::clone(&shared);
+        let logs = thread::spawn(move || {
+            if let Err(e) = read_stderr(stderr, |line| {
+                bounded(&mut logger.state.lock().unwrap().logs, line)
+            }) {
+                logger.finish(e);
+            }
+        });
+        let owner = Arc::new(Owner {
+            shared,
+            threads: Mutex::new(vec![output, input, logs]),
+        });
+        Ok(Self {
+            owner,
+            tokenizer,
+            pid,
+            test_backend: config.test_backend,
+        })
+    }
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub fn take_events(&self) -> Vec<Value> {
+        self.owner
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .drain(..)
+            .collect()
+    }
+    pub fn take_logs(&self) -> Vec<String> {
+        self.owner
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .logs
+            .drain(..)
+            .collect()
+    }
+    fn validate(&self, cmd: &str, args: &Value) -> Result<(), Error> {
+        let fields = args.as_object().ok_or(Error::new("INVALID_SCHEMA"))?;
+        match cmd {
+            "probe" if fields.keys().all(|k| k == "backend") => {
+                match args.get("backend").map(Value::as_str) {
+                    None | Some(Some("cuda" | "mlx")) => Ok(()),
+                    Some(Some("mock" | "torch-cpu-test")) if self.test_backend => Ok(()),
+                    _ => Err(Error::new("UNSUPPORTED_BACKEND")),
+                }
+            }
+            "release_model" if fields.is_empty() => Ok(()),
+            "tokenize" => {
+                let root = self.tokenizer.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+                if !fields.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "rows_path" | "model_dir" | "out_path" | "max_length"
+                    )
+                }) || !args["max_length"]
+                    .as_u64()
+                    .is_some_and(|n| (2..=256).contains(&n))
+                {
+                    return Err(Error::new("INVALID_SCHEMA"));
+                }
+                for key in ["rows_path", "model_dir"] {
+                    let path = Path::new(args[key].as_str().ok_or(Error::new("INVALID_SCHEMA"))?);
+                    if !path.is_absolute()
+                        || !path.canonicalize().is_ok_and(|p| p.starts_with(root))
+                    {
+                        return Err(Error::new("FORBIDDEN"));
+                    }
+                }
+                let out = Path::new(
+                    args["out_path"]
+                        .as_str()
+                        .ok_or(Error::new("INVALID_SCHEMA"))?,
+                );
+                // A scratch-only, previously absent basename with a previously absent .tmp.
+                if !out.is_absolute()
+                    || out.file_name().is_none()
+                    || !out
+                        .parent()
+                        .and_then(|p| p.canonicalize().ok())
+                        .is_some_and(|p| p == *root)
+                    || std::fs::symlink_metadata(out).is_ok()
+                    || std::fs::symlink_metadata(
+                        out.as_os_str()
+                            .to_owned()
+                            .into_string()
+                            .map_err(|_| Error::new("INVALID_SCHEMA"))?
+                            + ".tmp",
+                    )
+                    .is_ok()
+                {
+                    return Err(Error::new("FORBIDDEN"));
+                }
+                Ok(())
+            }
+            _ => Err(Error::new("FORBIDDEN")),
+        }
+    }
+    pub fn begin(&self, cmd: &str, args: Value) -> Result<Request, Error> {
+        self.validate(cmd, &args)?;
+        let shared = &self.owner.shared;
+        let mut s = shared.state.lock().unwrap();
+        if let Some(e) = &s.terminal {
+            return Err(e.clone());
+        }
+        if s.stopping {
+            return Err(Error::new("CANCELLED"));
+        }
+        if s.pending.len() >= MAX_PENDING {
+            return Err(Error::new("BACKPRESSURE"));
+        }
+        s.seq = s.seq.checked_add(1).ok_or(Error::new("TOO_LARGE"))?;
+        let id = format!("c{}", s.seq);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut frame = args;
+        frame["cmd"] = json!(cmd);
+        frame["id"] = json!(id);
+        shared.send(frame)?;
+        s.pending.insert(
+            id.clone(),
+            Pending {
+                tx,
+                tokenize: cmd == "tokenize",
+            },
+        );
+        Ok(Request {
+            id,
+            rx,
+            owner: Arc::clone(&self.owner),
+            done: false,
+        })
+    }
+    pub fn call(&self, cmd: &str, args: Value, timeout: Duration) -> Reply {
+        self.begin(cmd, args)?.wait(timeout)
+    }
+    pub fn shutdown(&self, grace: Duration) -> Result<(), Error> {
+        let sh = &self.owner.shared;
+        let mut s = sh.state.lock().unwrap();
+        if !s.stopping && s.terminal.is_none() {
+            s.stopping = true;
+            let _ = sh.send(json!({"cmd":"shutdown"}));
+        }
+        let (state, _) = sh
+            .changed
+            .wait_timeout_while(s, grace, |s| !s.reaped && s.terminal.is_none())
+            .unwrap();
+        drop(state);
+        sh.finish(Error::new("SIDECAR_EXIT"));
+        self.owner.join();
+        if sh.state.lock().unwrap().reaped {
+            Ok(())
+        } else {
+            Err(Error::new("SIDECAR_REAP_FAILED"))
+        }
+    }
+}
+pub struct Request {
+    pub id: String,
+    rx: Receiver<Reply>,
+    owner: Arc<Owner>,
+    done: bool,
+}
+impl Request {
+    pub fn wait(self, timeout: Duration) -> Reply {
+        self.wait_cancel(timeout, &AtomicBool::new(false))
+    }
+    pub fn wait_cancel(mut self, timeout: Duration, cancel: &AtomicBool) -> Reply {
+        let start = Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                self.abort("CANCELLED");
+                return Err(Error::new("CANCELLED"));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match self
+                .rx
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(reply) => {
+                    self.done = true;
+                    return reply;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::new("SIDECAR_EXIT"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() >= timeout => {
+                    self.abort("SIDECAR_TIMEOUT");
+                    return Err(Error::new("SIDECAR_TIMEOUT"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+    fn abort(&mut self, code: &str) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if self
+            .owner
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .remove(&self.id)
+            .is_some()
+        {
+            // Sidecar 0.4.0 cannot interrupt synchronous probe/import. Terminate only the
+            // owned tree; waiters on this same child observe explicit cancellation.
+            self.owner.shared.finish(Error::new(code));
+        }
+    }
+    pub fn cancel(mut self) {
+        self.abort("CANCELLED");
+    }
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.abort("CANCELLED");
+    }
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    use super::*;
+    #[test]
+    fn incomplete_stderr_and_read_failure() {
+        let mut logs = Vec::new();
+        read_stderr(std::io::Cursor::new(b"Bearer synthetic-test-value"), |s| {
+            logs.push(s)
+        })
+        .unwrap();
+        assert_eq!(logs, ["[redacted]"]);
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unreadable pipe"))
+            }
+        }
+        assert_eq!(
+            read_stderr(Failed, |_| {}).unwrap_err().code(),
+            "SIDECAR_STDERR"
+        );
+    }
+}
