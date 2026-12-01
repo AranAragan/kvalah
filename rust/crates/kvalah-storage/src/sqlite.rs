@@ -100,7 +100,27 @@ pub(crate) fn connect(file: &Path, flags: OpenFlags) -> Result<Connection> {
             "linked SQLite has no verified WAL-reset fix",
         ));
     }
+    #[cfg(target_os = "macos")]
+    let resolved = darwin_database_path(file);
+    #[cfg(target_os = "macos")]
+    let file = resolved.as_ref();
     Connection::open_with_flags(file, flags).map_err(sql_error)
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_database_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    // Darwin exposes its temporary roots through system links. The SQLite
+    // Unix VFS rejects links in any component under SQLITE_OPEN_NOFOLLOW.
+    // Resolve only these system aliases; SQLite still checks the full suffix.
+    for (alias, physical) in [("/var", "private/var"), ("/tmp", "private/tmp")] {
+        if let Ok(suffix) = path.strip_prefix(alias)
+            && let Ok(target) = std::fs::read_link(alias)
+            && (target == Path::new(physical) || target == Path::new("/").join(physical))
+        {
+            return std::borrow::Cow::Owned(Path::new("/").join(physical).join(suffix));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 pub(crate) fn connect_writer(file: &Path, wal: bool, timeout: Duration) -> Result<Connection> {

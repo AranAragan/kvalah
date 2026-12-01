@@ -29,6 +29,32 @@ fn seed(storage: &Storage) {
     }).unwrap().wait().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn sqlite_keeps_nofollow_for_database_and_directory_links() {
+    use std::os::unix::fs::symlink;
+
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let real = temp.path().canonicalize().unwrap();
+    let database = real.join("source.sqlite");
+    drop(crate::sqlite::connect_writer(&database, false, Duration::from_secs(1)).unwrap());
+    assert!(ReadOnly::open(&database).is_ok());
+
+    #[cfg(target_os = "macos")]
+    for (alias, physical) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if let Ok(suffix) = database.strip_prefix(physical) {
+            assert!(ReadOnly::open(&std::path::Path::new(alias).join(suffix)).is_ok());
+        }
+    }
+
+    let linked_file = real.join("linked.sqlite");
+    let linked_dir = real.join("linked-directory");
+    symlink(&database, &linked_file).unwrap();
+    symlink(&real, &linked_dir).unwrap();
+    assert!(ReadOnly::open(&linked_file).is_err());
+    assert!(ReadOnly::open(&linked_dir.join("source.sqlite")).is_err());
+}
+
 #[test]
 fn four_stores_snapshot_rehearsal_and_writer_generations() {
     let temp = kvalah_platform::private_tempdir().unwrap();
