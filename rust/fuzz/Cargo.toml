@@ -20,6 +20,7 @@ kvalah-daemon = { path = "../apps/kvalah-daemon" }
 kvalah-transport = { path = "../crates/kvalah-transport" }
 kvalah-python = { path = "../crates/kvalah-python" }
 kvalah-security = { path = "../crates/kvalah-security" }
+kvalah-storage = { path = "../crates/kvalah-storage" }
 kvalah-protocol.workspace = true
 libfuzzer-sys = { version = "0.4", optional = true }
 
@@ -90,6 +91,30 @@ required-features = ["fuzzing"]
 [[bin]]
 name = "transport_response"
 path = "fuzz_targets/transport_response.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_manifest"
+path = "fuzz_targets/storage_manifest.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_outbox"
+path = "fuzz_targets/storage_outbox.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_chunk"
+path = "fuzz_targets/storage_chunk.rs"
 test = false
 doc = false
 bench = false

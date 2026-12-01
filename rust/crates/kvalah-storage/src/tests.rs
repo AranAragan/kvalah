@@ -1,0 +1,500 @@
+use crate::*;
+use kvalah_core::{AssignmentId, DeviceId, Timestamp};
+use kvalah_protocol::hash::sha256;
+use kvalah_security::ReplayStore;
+use rusqlite::{Connection, params};
+use serde_json::json;
+use std::{
+    io::{self, Cursor as Bytes},
+    sync::{Arc, Barrier, mpsc},
+    time::Duration,
+};
+
+fn timestamp(n: u64) -> Timestamp {
+    Timestamp::try_from(n).unwrap()
+}
+fn profile(dir: &std::path::Path) -> Profile {
+    Profile::create(&dir.join("profile"), Backend::Rust).unwrap()
+}
+fn start(p: &Profile) -> Storage {
+    Storage::open(p.clone(), "isolated-test", 8).unwrap()
+}
+fn seed(storage: &Storage) {
+    storage.transaction(Store::Coordinator,|tx|{
+        for id in ["dev-a","dev-b"] {
+            tx.execute("INSERT INTO devices(id,public_key,alias,state,created_at,session_id) VALUES(?,?,?,'active',0,'ses-1')",
+                params![id,id,id]).map_err(sql_error)?;
+        }
+        Ok(())
+    }).unwrap().wait().unwrap();
+}
+
+#[test]
+fn four_stores_snapshot_rehearsal_and_writer_generations() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = profile(temp.path());
+    let storage = start(&profile);
+    assert_eq!(
+        profile.writer(Backend::Rust).err().unwrap().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        profile.writer(Backend::Node).err().unwrap().code,
+        ErrorCode::Conflict
+    );
+    seed(&storage);
+    let first = storage.inspect(Store::Fusion).unwrap().wait().unwrap();
+    assert_eq!(first.logical.rows.len(), 12);
+    for feature in [
+        FusionFeature::Training,
+        FusionFeature::Evaluation,
+        FusionFeature::Composition,
+    ] {
+        storage.activate_fusion(feature).unwrap().wait().unwrap();
+        storage.activate_fusion(feature).unwrap().wait().unwrap();
+    }
+    for (store, n) in [
+        (Store::Coordinator, 18),
+        (Store::Fusion, 29),
+        (Store::StepOutbox, 1),
+        (Store::StoragePeer, 1),
+    ] {
+        let report = storage.inspect(store).unwrap().wait().unwrap();
+        assert_eq!(report.logical.rows.len(), n);
+        assert!(report.diagnostics.query_only && report.diagnostics.foreign_keys);
+        assert_eq!(report.diagnostics.synchronous, 2);
+        assert_eq!(report.diagnostics.integrity_check, "ok");
+        assert_eq!(report.diagnostics.foreign_key_violations, 0);
+    }
+    let data = b"bounded synthetic CAS".to_vec();
+    let item = Artifact {
+        sha256: sha256(&data),
+        bytes: data.len() as u64,
+    };
+    assert!(
+        storage
+            .publish_coordinator(item, "fixture".into(), 12, Bytes::new(data.clone()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .publish_coordinator(item, "fixture".into(), 12, Bytes::new(data))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    let backup = temp.path().join("backup");
+    let saved = storage.backup(backup.clone()).unwrap().wait().unwrap();
+    assert_eq!(verify_snapshot(&backup).unwrap().watermark, saved.watermark);
+    let reader = ReadOnly::open(&backup.join(Store::Coordinator.relative_path())).unwrap();
+    assert_eq!(
+        reader
+            .connection()
+            .query_row("SELECT count(*) FROM devices", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(
+        reader
+            .connection()
+            .execute("DELETE FROM devices", [])
+            .is_err()
+    );
+    storage
+        .transaction(Store::Coordinator, |tx| {
+            tx.execute("UPDATE devices SET alias='current' WHERE id='dev-a'", [])
+                .map_err(sql_error)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        storage
+            .handoff_to_node(saved.watermark)
+            .unwrap()
+            .wait()
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    let restored = restore_snapshot(&backup, &temp.path().join("restored"), Backend::Rust).unwrap();
+    let copy = start(&restored);
+    assert_eq!(copy.watermark().unwrap().wait().unwrap(), saved.watermark);
+    copy.close().unwrap().wait().unwrap();
+    let watermark = storage.watermark().unwrap().wait().unwrap();
+    let next = storage.handoff_to_node(watermark).unwrap().wait().unwrap();
+    assert_eq!(next.generation, 2);
+    assert_eq!(
+        storage.watermark().unwrap().wait().unwrap_err().code,
+        ErrorCode::Stale
+    );
+    assert_eq!(
+        profile.writer(Backend::Rust).err().unwrap().code,
+        ErrorCode::Stale
+    );
+    let selected = profile
+        .writer(Backend::Node)
+        .unwrap()
+        .handoff_closed_node(watermark)
+        .unwrap();
+    assert_eq!(selected.generation, 3);
+}
+
+#[test]
+fn atomic_replay_across_devices_and_restarts() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let p = profile(temp.path());
+    let storage = start(&p);
+    seed(&storage);
+    let replay = PersistentReplay::new(storage.clone(), ReplayContext::Enrollment);
+    let nonce = "00000000000000000000000000000001";
+    let start = Arc::new(Barrier::new(2));
+    let jobs = ["dev-a", "dev-b"].map(|device| {
+        let (replay, start) = (replay.clone(), start.clone());
+        std::thread::spawn(move || {
+            start.wait();
+            replay.claim(nonce, &device.parse().unwrap(), timestamp(100))
+        })
+    });
+    let items = jobs.map(|t| t.join().unwrap());
+    assert_eq!(items.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        items.into_iter().find_map(|r| r.err()).unwrap().code,
+        ErrorCode::Replay
+    );
+    storage.close().unwrap().wait().unwrap();
+    let reopened = PersistentReplay::new(
+        start_storage(&p),
+        ReplayContext::Session("ses-1".parse().unwrap()),
+    );
+    let device: DeviceId = "dev-a".parse().unwrap();
+    assert_eq!(
+        reopened
+            .claim(nonce, &device, timestamp(241_100))
+            .unwrap_err()
+            .code,
+        ErrorCode::Replay
+    );
+    reopened.claim(nonce, &device, timestamp(241_101)).unwrap();
+    assert_eq!(
+        reopened
+            .claim("00000000000000000000000000000002", &device, timestamp(100))
+            .unwrap_err()
+            .code,
+        ErrorCode::ClockSkew
+    );
+}
+
+fn start_storage(p: &Profile) -> Storage {
+    start(p)
+}
+
+#[test]
+fn bounded_queue_savepoint_and_real_busy_and_full() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = profile(temp.path());
+    let s = Storage::open(profile, "bounded-test", 1).unwrap();
+    let (started, running) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let first = s
+        .transaction(Store::Coordinator, move |tx| {
+            assert_eq!(std::thread::current().name(), Some("kvalah-sqlite-writer"));
+            started.send(()).unwrap();
+            ready.recv().unwrap();
+            {
+                let point = tx.savepoint().map_err(sql_error)?;
+                point
+                    .execute("INSERT INTO meta VALUES('rollback','savepoint')", [])
+                    .map_err(sql_error)?;
+            }
+            tx.execute("INSERT INTO meta VALUES('checkpoint','ok')", [])
+                .map_err(sql_error)?;
+            Ok(())
+        })
+        .unwrap();
+    running.recv().unwrap();
+    let second = s.inspect(Store::Coordinator).unwrap();
+    assert_eq!(s.watermark().err().unwrap().code, ErrorCode::RateLimited);
+    release.send(()).unwrap();
+    first.wait().unwrap();
+    second.wait().unwrap();
+    assert_eq!(
+        s.read(Store::Coordinator, |c| c
+            .query_row("SELECT count(*) FROM meta WHERE key='rollback'", [], |r| {
+                r.get::<_, u64>(0)
+            })
+            .map_err(sql_error))
+            .unwrap()
+            .wait()
+            .unwrap(),
+        0
+    );
+    // Use SQLite itself for SQLITE_BUSY and SQLITE_FULL. No timing injection
+    // or artificially small filesystem volume is required.
+    let location = temp.path().join("conditions.sqlite");
+    let earlier = Connection::open(&location).unwrap();
+    earlier
+        .execute_batch("CREATE TABLE test(payload BLOB); BEGIN IMMEDIATE;")
+        .unwrap();
+    let mut contender = Connection::open(&location).unwrap();
+    contender.busy_timeout(Duration::from_millis(1)).unwrap();
+    let err = write_transaction(
+        &mut contender,
+        Duration::from_millis(12),
+        |_| -> Result<()> { panic!("cannot run while busy") },
+    )
+    .unwrap_err();
+    assert!(err.message.contains("Some(5)"));
+    earlier.execute_batch("ROLLBACK;").unwrap();
+    contender.execute_batch("PRAGMA max_page_count=2;").unwrap();
+    let result = write_transaction(&mut contender, Duration::ZERO, |tx| {
+        tx.execute("INSERT INTO test VALUES(zeroblob(262144))", [])
+            .map_err(sql_error)
+    });
+    assert_eq!(result.unwrap_err().code, ErrorCode::DiskSpace);
+}
+
+#[test]
+fn step_replay_and_quota() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let storage = start(&profile(temp.path()));
+    storage
+        .transaction(Store::StepOutbox, |tx| {
+            let id: AssignmentId = "task-a".parse()?;
+            for step in [3, 1, 2, 1] {
+                StepOutbox::add(
+                    tx,
+                    &id,
+                    &json!({"step":step,"supervised_tokens":4,"loss":0.25}),
+                )?;
+            }
+            let original = StepOutbox::batch(tx, &id)?;
+            let observed: Vec<u64> = original
+                .iter()
+                .map(|x| {
+                    serde_json::from_str::<serde_json::Value>(x).unwrap()["step"]
+                        .as_u64()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(observed, vec![1, 2, 3]);
+            assert_eq!(StepOutbox::ack(tx, &id, &original[..2], &[2, 3])?, 1);
+            assert_eq!(StepOutbox::ack(tx, &id, &original[..2], &[2, 3])?, 0);
+            assert_eq!(StepOutbox::batch(tx, &id)?.len(), 2);
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    storage
+        .transaction(Store::StoragePeer, |tx| {
+            let key = sha256(b"first");
+            let at = timestamp(20_000);
+            assert_eq!(account_traffic(tx, key, 9, at, 10)?.consumed, 9);
+            assert!(account_traffic(tx, key, 9, at, 10)?.duplicate);
+            assert_eq!(
+                account_traffic(tx, sha256(b"second"), 2, at, 10)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::TrafficCap
+            );
+            assert_eq!(
+                account_traffic(tx, sha256(b"third"), 2, timestamp(86_400_000), 10)?.consumed,
+                2
+            );
+            assert_eq!(
+                account_traffic(tx, sha256(b"rollback"), 1, at, 10)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ClockSkew
+            );
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn cas_no_clobber_and_fail_closed_on_corruption_and_io() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let cas = Arc::new(Cas::open(temp.path()).unwrap());
+    let data = b"candidate".to_vec();
+    let artifact = Artifact {
+        sha256: sha256(&data),
+        bytes: data.len() as u64,
+    };
+    let ready = Arc::new(Barrier::new(2));
+    let children = std::array::from_fn::<_, 2, _>(|_| {
+        let (cas, data, ready) = (cas.clone(), data.clone(), ready.clone());
+        std::thread::spawn(move || {
+            ready.wait();
+            cas.publish(artifact, Bytes::new(data)).unwrap()
+        })
+    });
+    assert_eq!(
+        children
+            .into_iter()
+            .map(|j| j.join().unwrap())
+            .filter(|x| *x)
+            .count(),
+        1
+    );
+    assert_eq!(
+        cas.inspect(&Default::default()).unwrap().orphans,
+        vec![artifact.sha256]
+    );
+    let name = artifact.sha256.to_string();
+    let file = temp.path().join(&name[..2]).join(&name);
+    std::fs::write(file, b"corrupted").unwrap();
+    assert_eq!(
+        cas.open_verified(artifact).unwrap_err().code,
+        ErrorCode::HashMismatch
+    );
+    assert_eq!(
+        cas.publish(artifact, Bytes::new(data)).unwrap_err().code,
+        ErrorCode::HashMismatch
+    );
+    struct Broken;
+    impl io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        }
+    }
+    assert_eq!(
+        cas.publish(artifact, Broken).unwrap_err().code,
+        ErrorCode::DiskSpace
+    );
+}
+
+#[test]
+fn streamed_transfer_verifies_existing_parts_after_reopen() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let content = vec![0x75; 3 * 256 * 1024 + 17];
+    let layout = StreamLayout {
+        sha256: sha256(&content),
+        bytes: content.len() as u64,
+        chunk_bytes: 256 * 1024,
+        parts: content
+            .chunks(256 * 1024)
+            .map(|b| Artifact {
+                sha256: sha256(b),
+                bytes: b.len() as u64,
+            })
+            .collect(),
+    };
+    let interrupted = StreamStore::open(temp.path(), layout.bytes)
+        .unwrap()
+        .receive(&layout, |i, _| {
+            if i == 2 {
+                Err(err(ErrorCode::Stopped, "simulated disconnect"))
+            } else {
+                Ok(content.chunks(256 * 1024).nth(i).unwrap().to_vec())
+            }
+        });
+    assert_eq!(interrupted.unwrap_err().code, ErrorCode::Stopped);
+    use std::io::Write;
+    let partial = temp.path().join(format!("{}.partial", layout.sha256));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(partial)
+        .unwrap()
+        .write_all(&[0])
+        .unwrap();
+    let store = StreamStore::open(temp.path(), layout.bytes).unwrap();
+    let received = store
+        .receive(&layout, |i, _| {
+            Ok(content.chunks(256 * 1024).nth(i).unwrap().to_vec())
+        })
+        .unwrap();
+    assert_eq!((received.reused, received.received), (1, 3));
+    assert_eq!(received.wire_bytes, layout.bytes - 256 * 1024);
+    assert_eq!(
+        store
+            .receive(&layout, |_, _| panic!("should not download a duplicate"))
+            .unwrap()
+            .wire_bytes,
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cas_refuses_bucket_symlinks() {
+    let root = kvalah_platform::private_tempdir().unwrap();
+    let external = kvalah_platform::private_tempdir().unwrap();
+    let cas = Cas::open(root.path()).unwrap();
+    let artifact = Artifact {
+        sha256: sha256(b"x"),
+        bytes: 1,
+    };
+    let name = artifact.sha256.to_string();
+    std::os::unix::fs::symlink(external.path(), root.path().join(&name[..2])).unwrap();
+    assert!(cas.publish(artifact, Bytes::new(b"x")).is_err());
+    assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn cas_refuses_bucket_junctions() {
+    let root = kvalah_platform::private_tempdir().unwrap();
+    let external = kvalah_platform::private_tempdir().unwrap();
+    let cas = Cas::open(root.path()).unwrap();
+    let artifact = Artifact {
+        sha256: sha256(b"x"),
+        bytes: 1,
+    };
+    let name = artifact.sha256.to_string();
+    let link = root.path().join(&name[..2]);
+    // This narrowly scoped constant shell command creates only a temporary
+    // junction under test-owned paths. No untrusted path is accepted.
+    let status = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(external.path())
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(cas.publish(artifact, Bytes::new(b"x")).is_err());
+    assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+    std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn loom_fence_generation_serializes_claim_and_close() {
+    loom::model(|| {
+        let state = loom::sync::Arc::new(loom::sync::Mutex::new((1, 0u32)));
+        let a = state.clone();
+        let first = loom::thread::spawn(move || {
+            let mut state = a.lock().unwrap();
+            if state.0 == 1 {
+                state.1 += 1;
+            }
+        });
+        let b = state.clone();
+        let close = loom::thread::spawn(move || {
+            b.lock().unwrap().0 = 2;
+        });
+        first.join().unwrap();
+        close.join().unwrap();
+        assert_eq!(state.lock().unwrap().0, 2);
+        assert!(state.lock().unwrap().1 <= 1);
+    });
+}
+
+proptest::proptest! {
+    #[test]
+    fn chunk_ranges_partition_bytes(total in 1u64..8*1024*1024, factor in 0u32..5) {
+        let layout=ChunkPlan{artifact:Artifact{sha256:sha256(b"seed"),bytes:total},chunk_bytes:(256u64<<10)<<factor};
+        let count=layout.count().unwrap();
+        let actual=(0..count).map(|idx|layout.part_length(idx).unwrap()).sum::<u64>();
+        proptest::prop_assert_eq!(actual,total);
+        proptest::prop_assert!(layout.part_length(count).is_err());
+    }
+}

@@ -1,4 +1,4 @@
-name: RUST-02 native acceptance and RUST-01 parity
+name: Rust native acceptance and parity
 
 on:
   workflow_dispatch:
@@ -163,6 +163,16 @@ jobs:
         run: |
           python rust/tests/parity/benchmark.py "$PWD" "rust/target/release/${{ matrix.binary }}" \
             "$RUST01_EVIDENCE/b01.json" --pairs 5 --iterations 1500 2>&1 | tee "$RUST01_EVIDENCE/b01.log"
+      - name: Storage schemas, crash recovery and Node reopen
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          (
+            cd rust
+            cargo build --locked --release -p kvalah-storage --features fault-injection --example storage_probe
+          )
+          KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE" node rust/tests/rust03/matrix.mjs +            "rust/target/release/examples/storage_probe$ext" "$RUST01_EVIDENCE/storage.json"
       - name: Native ARM64 Rust 1.89.0 build
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
@@ -214,8 +224,9 @@ jobs:
           set -euo pipefail
           node tests/parity/fuzz-corpus.mjs fuzz/corpus
           node tests/rust02/corpus.mjs fuzz/corpus
+          node tests/rust03/corpus.mjs fuzz/corpus
           mkdir -p target/fuzz-evidence
-          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response; do
+          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk; do
             cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
               -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
           done
