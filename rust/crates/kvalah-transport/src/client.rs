@@ -354,7 +354,10 @@ impl Client {
             .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))??;
         {
             let mut idle = pool.idle.lock().expect("idle pool");
-            if !self.closed.is_cancelled() && idle.len() < pool.idle_limit && !socket.send.is_closed() {
+            if !self.closed.is_cancelled()
+                && idle.len() < pool.idle_limit
+                && !socket.send.is_closed()
+            {
                 idle.push(socket);
             }
         }

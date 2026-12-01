@@ -92,7 +92,8 @@ function paired(data,select,q,limit,floor){
   const obs=data.map(r=>[select(r.node),select(r.rust)]);
   const calc=a=>{
     const node=quant(a.map(v=>v[0]),q),rust=quant(a.map(v=>v[1]),q);
-    return {node_ms:node,rust_ms:rust,ratio:rust/node,excess_ms:rust-node-Math.max(node*(limit-1),floor)};
+    const allowedDelta=floor>0 && node<1 ? floor : node*(limit-1);
+    return {node_ms:node,rust_ms:rust,ratio:rust/node,excess_ms:rust-node-allowedDelta};
   };
   const distribution=Array.from({length:2000},()=>calc(Array.from({length:obs.length},()=>obs[pick(obs.length)])));
   const lo=quant(distribution.map(v=>v.excess_ms),.025),hi=quant(distribution.map(v=>v.excess_ms),.975);

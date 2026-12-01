@@ -12,7 +12,8 @@ function gate(pairs,metric,q,ratio,floor=0) {
   const measured=pairs.map(pair=>['node','rust'].map(engine=>metric(pair[engine])));
   const calc=selected=>{
     const [node,rust]=[0,1].map(col=>quantile(selected.map(row=>row[col]),q));
-    return {node,rust,ratio:node>0?rust/node:null,excess:rust-(node+Math.max(floor,node*(ratio-1)))};
+    const allowedDelta=floor>0 && node<1 ? floor : node*(ratio-1);
+    return {node,rust,ratio:node>0?rust/node:null,excess:rust-node-allowedDelta};
   };
   const point=calc(measured);
   const boot=Array.from({length:2000},()=>calc(Array.from({length:pairs.length},()=>measured[sample(pairs.length)])));

@@ -252,15 +252,24 @@ mod tests {
     }
     #[tokio::test]
     async fn missing_session_renews_identity_once() {
-        let conn=Connection::new(4);
-        let mut seen=Vec::new();
-        conn.recover(|new|{
-            seen.push(new);
-            std::future::ready(match seen.len(){1=>Err(TransportError::local(Diagnostic::SessionRequired)),
-                2=>Err(TransportError::local(Diagnostic::Unavailable)),_=>Ok(())})
-        },||0,||0).await.unwrap();
-        assert_eq!(seen,[false,true,false]);
-        assert_eq!(conn.snapshot().state,State::Connected);
+        let conn = Connection::new(4);
+        let mut seen = Vec::new();
+        conn.recover(
+            |new| {
+                seen.push(new);
+                std::future::ready(match seen.len() {
+                    1 => Err(TransportError::local(Diagnostic::SessionRequired)),
+                    2 => Err(TransportError::local(Diagnostic::Unavailable)),
+                    _ => Ok(()),
+                })
+            },
+            || 0,
+            || 0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, [false, true, false]);
+        assert_eq!(conn.snapshot().state, State::Connected);
     }
     #[tokio::test]
     async fn one_recovery_and_shutdown_cancel_wait() {

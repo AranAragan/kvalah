@@ -1,4 +1,4 @@
-name: RUST-01 native parity
+name: RUST-02 native acceptance and RUST-01 parity
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions:
 
 env:
   RUST01_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
-  RUST01_LOCK_SHA256: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
+  RUST01_ORIGINAL_LOCK: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
   RUST01_EVIDENCE: rust/target/rust01-evidence
 
 jobs:
@@ -35,7 +35,7 @@ jobs:
             binary: kvalah-ctl
             node_arch: x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -73,21 +73,38 @@ jobs:
           tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx 'release: 1.100.1'
           node --input-type=module - <<'NODE' | tee "$RUST01_EVIDENCE/runtime.json"
           import { createHash } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
           import { readFileSync } from 'node:fs';
           const lock = createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex');
           const runtime = { node: process.version, node_arch: process.arch, cargo_lock_sha256: lock };
           console.log(JSON.stringify(runtime));
+          const gitLock = rev => createHash('sha256').update(execFileSync('git',['show',rev+':rust/Cargo.lock'])).digest('hex');
           if (runtime.node !== 'v24.20.0' || runtime.node_arch !== process.env.EXPECTED_NODE_ARCH ||
-              lock !== process.env.RUST01_LOCK_SHA256) process.exitCode = 1;
+              lock !== gitLock(process.env.RUST01_CANDIDATE) ||
+              gitLock('76599d18ae4961f756ec72a06d94ed9ebf9eb95a') !== process.env.RUST01_ORIGINAL_LOCK) process.exitCode = 1;
           NODE
       - run: npm ci --prefix offload --ignore-scripts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install isolated CPU test environment
+        run: |
+          python -m pip install --disable-pip-version-check numpy==2.3.5 safetensors==0.8.0 transformers==5.24.1 tokenizers==0.23.3
+          python -c "import sys; print('KVALAH_RUST02_PYTHON='+sys.executable)" >> "$GITHUB_ENV"
+          npm ci
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo chown root:root node_modules/electron/dist/chrome-sandbox
+            sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          fi
       - name: Locked build, style and tests
         run: |
           (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
           (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
           (cd rust && cargo test --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
           (cd rust && cargo build --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/debug-build.log"
           (cd rust && cargo build --workspace --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/release-build.log"
+          (cd rust && cargo build --workspace --examples --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/examples.log"
       - name: Node and Rust fixture replay
         env:
           CTL: ${{ matrix.binary }}
@@ -119,19 +136,33 @@ jobs:
               exact === 91 && Object.keys(report.counts).length === 1;
             return [profile, { exact, valid }];
           }));
-          const ok = passed === 16 && !unpassed && Object.values(profiles).every(result => result.valid);
+          const original = readFileSync(join(dir,'original-tests.log'),'utf8');
+          const originalCount = [...original.matchAll(/test result: ok\. (\d+) passed;/g)].reduce((n,m)=>n+Number(m[1]),0);
+          const ok = originalCount === 16 && passed > originalCount && !unpassed && Object.values(profiles).every(result => result.valid);
           console.log(JSON.stringify({ status: ok ? 'PASS' : 'FAIL', rust_tests_passed: passed, profiles }));
           if (!ok) process.exitCode = 1;
           NODE
-      - name: Native ARM64 B01
-        if: matrix.target == 'aarch64-apple-darwin'
-        continue-on-error: true
+      - name: Signed transport, isolated Python and private Electron IPC
         run: |
-          python3 rust/tests/parity/benchmark.py "$PWD" rust/target/release/kvalah-ctl \
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          node rust/crates/kvalah-security/tests/interop.mjs "$bin/examples/security_probe$ext" > "$RUST01_EVIDENCE/security.json"
+          node rust/crates/kvalah-transport/tests/loopback.mjs "$bin/examples/transport_lab$ext" --bench --rtt --output "$RUST01_EVIDENCE/transport.json"
+          node rust/crates/kvalah-python/tests/matrix.mjs "$bin/examples/supervise-fixture$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/supervisor.json" --bench
+          node rust/crates/kvalah-python/tests/b06-summary.mjs "$RUST01_EVIDENCE/supervisor.json" "$RUST01_EVIDENCE/b06-gates.json"
+          node rust/desktop/tests/ipc.mjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/ipc.json"
+          node rust/desktop/tests/ipc-bench.mjs "$bin/kvalah-daemon$ext" "$RUST01_EVIDENCE/ipc-bench.json"
+          display=()
+          if [ "$RUNNER_OS" = Linux ]; then display=(xvfb-run -a); fi
+          "${display[@]}" node node_modules/electron/cli.js rust/desktop/tests/electron.cjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/electron.json"
+          "${display[@]}" node node_modules/electron/cli.js rust/desktop/tests/fallback.cjs "$RUST01_EVIDENCE/node-fallback.json"
+      - name: Native B01
+        run: |
+          python rust/tests/parity/benchmark.py "$PWD" "rust/target/release/${{ matrix.binary }}" \
             "$RUST01_EVIDENCE/b01.json" --pairs 5 --iterations 1500 2>&1 | tee "$RUST01_EVIDENCE/b01.log"
       - name: Native ARM64 Rust 1.89.0 build
         if: matrix.target == 'aarch64-apple-darwin'
-        continue-on-error: true
         run: |
           (
             cd rust
@@ -159,10 +190,10 @@ jobs:
           ref: ${{ env.RUST01_CANDIDATE }}
           persist-credentials: false
       - run: cargo install cargo-deny --version 0.22.2 --locked
-      - run: cargo deny --locked check
+      - run: cargo deny --locked --all-features check
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     defaults:
       run:
         working-directory: rust
@@ -178,9 +209,17 @@ jobs:
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Compiler-instrumented parser smoke tests
         run: |
+          set -euo pipefail
           node tests/parity/fuzz-corpus.mjs fuzz/corpus
-          for target in json tensors wire; do
+          node tests/rust02/corpus.mjs fuzz/corpus
+          mkdir -p target/fuzz-evidence
+          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response; do
             cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
-              -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512
+              -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
           done
           git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust02-fuzz-attempt-${{ github.run_attempt }}
+          path: rust/target/fuzz-evidence/

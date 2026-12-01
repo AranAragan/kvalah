@@ -1,0 +1,193 @@
+{
+  "schema": 1,
+  "stage": "RUST-02",
+  "oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "accepted": "76599d18ae4961f756ec72a06d94ed9ebf9eb95a",
+  "starting_head": "81930aafab8294813893596c33ab669c29baa71f",
+  "rule": "PASS requires all 30 gates supported by observations. Unsupported or incomplete measurements cannot pass.",
+  "matrix": {
+    "transport": [
+      "node/node",
+      "node/rust",
+      "rust/node",
+      "rust/rust"
+    ],
+    "supervisor": [
+      "node/mock",
+      "node/0.4.0",
+      "rust/mock",
+      "rust/0.4.0"
+    ],
+    "platform": [
+      "windows-2025 x64",
+      "ubuntu-24.04 x64",
+      "macOS arm64"
+    ]
+  },
+  "bench": {
+    "source": "docs/rust-migration/RUST-BENCHMARK-PLAN.md",
+    "micro": "5 independent paired processes with warmup and >=1000 observations each",
+    "e2e": "20 pairs across >=3 restarts",
+    "report": "p50/p95/p99 and paired 95% bootstrap intervals; 1ms floor for short deltas",
+    "limits": {
+      "local_p95_ratio": 1.1,
+      "local_p99_ratio": 1.15,
+      "transfer_min_ratio": 0.95,
+      "cold_start_max_p95_ratio": 1.1,
+      "memory_cpu_max_ratio": 1.1,
+      "recovery_fraction": 1
+    }
+  },
+  "gates": [
+    {
+      "n": 1,
+      "id": "security",
+      "criterion": "Ed25519 SPKI/PKCS8 identifiers envelopes KC2 raw hash timestamp scope and assignment validated"
+    },
+    {
+      "n": 2,
+      "id": "cross-sign",
+      "criterion": "Node→Node Node→Rust Rust→Node Rust→Rust signed identical bytes and decisions"
+    },
+    {
+      "n": 3,
+      "id": "historical",
+      "criterion": "Local public evidence signatures verify byte-for-byte, source digests unchanged"
+    },
+    {
+      "n": 4,
+      "id": "tls",
+      "criterion": "Existing enrolled leaf SHA256 pin + expected identity verified before any application body, rotation explicit"
+    },
+    {
+      "n": 5,
+      "id": "replay",
+      "criterion": "Atomic single use under concurrent requests, correct device/session/timestamp, bounded store fails closed"
+    },
+    {
+      "n": 6,
+      "id": "errors",
+      "criterion": "DNS, connect/TLS/body timeout, pin mismatch, reset, 429, 503, auth and superseded retain wire reasons"
+    },
+    {
+      "n": 7,
+      "id": "control",
+      "criterion": "Independent control/data queues; matched loaded control latency meets frozen B05 limits"
+    },
+    {
+      "n": 8,
+      "id": "lifecycle",
+      "criterion": "All seven states, single reconnect loop, bounded jitter/backoff, clean shutdown"
+    },
+    {
+      "n": 9,
+      "id": "recovery",
+      "criterion": "All isolated restart, loss/ACK, superseded and cancel fixtures recover or terminate as specified"
+    },
+    {
+      "n": 10,
+      "id": "supervision",
+      "criterion": "Verified Python argv/cwd, filtered offline env, real 0.4.0 probe/tokenize/release and synthetic faults"
+    },
+    {
+      "n": 11,
+      "id": "utf8",
+      "criterion": "Incremental UTF-8 JSONL and Cyrillic agree with Node; invalid input is rejected"
+    },
+    {
+      "n": 12,
+      "id": "correlation",
+      "criterion": "Concurrent/out of order requests and events route by ID; unknown/duplicate results cannot complete another request"
+    },
+    {
+      "n": 13,
+      "id": "cancel",
+      "criterion": "Cancellation and timeout release pending requests, child ownership and sockets within deadlines"
+    },
+    {
+      "n": 14,
+      "id": "pressure",
+      "criterion": "Bounded concurrency/frames, no unbounded queue on stalled reader or child"
+    },
+    {
+      "n": 15,
+      "id": "process",
+      "criterion": "Windows Job / POSIX group terminate owned descendants after deadline; unrelated process survives"
+    },
+    {
+      "n": 16,
+      "id": "identity",
+      "criterion": "Actual executable/prefix/versions/backend plus package/fingerprint match oracle on platform and drift cases"
+    },
+    {
+      "n": 17,
+      "id": "ipc",
+      "criterion": "Default off; allowlisted origin, capability, DTO and frame; versioned private diagnostics"
+    },
+    {
+      "n": 18,
+      "id": "slow-state",
+      "criterion": "Health/state remains available during slow Python operation; stale last state retained"
+    },
+    {
+      "n": 19,
+      "id": "fallback",
+      "criterion": "Node default and explicit fallback in isolated Electron profile"
+    },
+    {
+      "n": 20,
+      "id": "secrets",
+      "criterion": "safeStorage remains owner; operation-scoped typed provider; no private keys or secrets exported"
+    },
+    {
+      "n": 21,
+      "id": "negative",
+      "criterion": "Malformed DER/Base64, corrupt and misbound evidence, oversized frames rejected"
+    },
+    {
+      "n": 22,
+      "id": "fuzz",
+      "criterion": "Six new parser targets plus existing regressions; proptest, applicable Loom, ASan; no unhandled critical defects"
+    },
+    {
+      "n": 23,
+      "id": "original",
+      "criterion": "16 original Rust tests, 91 original goldens exact debug/release; fmt/clippy/locked; historical integrity per available environment"
+    },
+    {
+      "n": 24,
+      "id": "windows",
+      "criterion": "Native windows-2025 x64 MSVC final SHA with evidence"
+    },
+    {
+      "n": 25,
+      "id": "linux",
+      "criterion": "Native ubuntu-24.04 x64 GNU same final SHA with evidence"
+    },
+    {
+      "n": 26,
+      "id": "mac",
+      "criterion": "Native macOS ARM64 same final SHA with evidence"
+    },
+    {
+      "n": 27,
+      "id": "data",
+      "criterion": "Before/after historic evidence hashes unchanged; no live DB/training"
+    },
+    {
+      "n": 28,
+      "id": "sidecar",
+      "criterion": "Sidecar and algorithms byte-identical to oracle"
+    },
+    {
+      "n": 29,
+      "id": "deps",
+      "criterion": "Locked dependency inventory, SBOM, features, licenses, advisories and MSRV tested; no unjustified exception"
+    },
+    {
+      "n": 30,
+      "id": "evidence",
+      "criterion": "Machine results, raw observations, reproducible commands, final archive and independent SHA verification"
+    }
+  ]
+}
