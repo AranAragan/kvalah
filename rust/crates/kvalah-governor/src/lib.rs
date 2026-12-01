@@ -1,0 +1,608 @@
+#![forbid(unsafe_code)]
+
+mod broker;
+mod policy;
+
+pub use broker::Permit;
+pub use policy::{Policy, Profile};
+
+use broker::Broker;
+use kvalah_core::{ErrorCode, KvalahError, Result};
+use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, admit};
+use policy::GIB;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Moment {
+    pub wall_ms: u64,
+    pub monotonic_ms: u64,
+    /// Local calendar day derived from the trusted clock before calling the policy.
+    pub day: u32,
+    pub minute: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Network,
+    Compute,
+    Admission,
+    Resident,
+    Preflight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Network {
+    Lan,
+    Wan,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum State {
+    Idle,
+    Ready,
+    Running,
+    Throttled,
+    PauseRequested,
+    Paused,
+    ResumeRequested,
+    Cancelled,
+    RestartRequired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Disabled,
+    ManualPause,
+    Temperature,
+    ThermalState,
+    OnBattery,
+    SensorUnavailablePower,
+    BatteryFloor,
+    MemoryPressure,
+    MemoryWarning,
+    MemoryRecovering,
+    SensorUnavailableMemory,
+    LowMemory,
+    LowVram,
+    WorkerMemoryLimit,
+    LocalAi,
+    DailyBudget,
+    QuietHours,
+    SensorUnavailableIdle,
+    UserActive,
+    Game,
+    SensorUnavailableGame,
+    Fullscreen,
+    MeteredNetwork,
+    TrafficCap,
+    StrictOperationUnbounded,
+    GpuZero,
+    CpuZero,
+    AdminPause,
+    CoordinatorOffline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub run: bool,
+    pub reason: Option<Reason>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sensors {
+    pub temperature_c: Option<f64>,
+    pub thermal_severe: bool,
+    pub on_battery: Option<bool>,
+    pub battery_pct: Option<f64>,
+    pub memory_pressure: Option<MemoryPressure>,
+    pub ram_available_bytes: Option<u64>,
+    pub ram_observed_at: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub worker_bytes: Option<u64>,
+    pub idle_s: Option<f64>,
+    pub game: Option<bool>,
+    pub fullscreen: bool,
+    pub metered: bool,
+    pub local_ai: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ledger {
+    pub day: u32,
+    pub wall_ms: u64,
+    pub gpu_ms: u64,
+    pub cpu_ms: u64,
+    pub bytes: u64,
+    pub lan_bytes: u64,
+    pub wan_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    start: u64,
+    end: u64,
+    active: u64,
+}
+
+pub struct PermitRequest<'a> {
+    pub resource: &'a str,
+    pub job: &'a str,
+    pub deadline_ms: u64,
+    pub requirement: &'a Requirement,
+    pub device: &'a DeviceSnapshot,
+}
+
+pub struct Governor {
+    policy: Policy,
+    ledger: Ledger,
+    sensors: Sensors,
+    broker: Broker,
+    state: State,
+    enabled: bool,
+    manual_pause: bool,
+    admin_pause: bool,
+    online: bool,
+    thermal_trip: bool,
+    cool_since: Option<u64>,
+    memory_recovery: bool,
+    normal_since: Option<u64>,
+    steps: VecDeque<Step>,
+    throttle_until: u64,
+}
+
+impl Governor {
+    pub fn new(policy: Policy, ledger: Ledger) -> Result<Self> {
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            ledger,
+            sensors: Sensors::default(),
+            broker: Broker::default(),
+            state: State::Idle,
+            enabled: false,
+            manual_pause: false,
+            admin_pause: false,
+            online: true,
+            thermal_trip: false,
+            cool_since: None,
+            memory_recovery: false,
+            normal_since: None,
+            steps: VecDeque::new(),
+            throttle_until: 0,
+        })
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn set_policy(&mut self, mut next: Policy, revision: u32) -> Result<()> {
+        if self.policy.revision != revision {
+            return Err(KvalahError::new(
+                ErrorCode::Conflict,
+                "local policy changed",
+            ));
+        }
+        next.validate()?;
+        next.revision = revision
+            .checked_add(1)
+            .ok_or_else(|| KvalahError::new(ErrorCode::Conflict, "policy revision exhausted"))?;
+        if self.throttle_until == u64::MAX && next.gpu_target_pct > 0 {
+            self.throttle_until = 0;
+        }
+        self.policy = next;
+        self.revoke(State::ResumeRequested);
+        Ok(())
+    }
+
+    pub fn enable_locally(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.revoke(if enabled {
+            State::ResumeRequested
+        } else {
+            State::Idle
+        });
+    }
+
+    pub fn pause_locally(&mut self, value: bool) {
+        self.manual_pause = value;
+        self.revoke(if value {
+            State::PauseRequested
+        } else {
+            State::ResumeRequested
+        });
+    }
+
+    pub fn pause_administratively(&mut self, value: bool) {
+        self.admin_pause = value;
+        self.revoke(if value {
+            State::PauseRequested
+        } else {
+            State::ResumeRequested
+        });
+    }
+
+    pub fn set_online(&mut self, online: bool) {
+        if online != self.online {
+            self.online = online;
+            self.revoke(if online {
+                State::ResumeRequested
+            } else {
+                State::PauseRequested
+            });
+        }
+    }
+
+    fn revoke(&mut self, state: State) {
+        self.broker.revoke_all();
+        self.state = state;
+    }
+
+    pub fn set_sensors(&mut self, sensors: Sensors) {
+        let pressure = sensors.memory_pressure;
+        if matches!(
+            pressure,
+            Some(MemoryPressure::Warning | MemoryPressure::Critical)
+        ) {
+            self.memory_recovery = true;
+        }
+        if pressure != Some(MemoryPressure::Normal) {
+            self.normal_since = None;
+        } else if self.memory_recovery
+            && let Some(at) = sensors.ram_observed_at
+        {
+            if !self
+                .sensors
+                .ram_observed_at
+                .is_some_and(|previous| at > previous && at - previous <= 10_000)
+            {
+                self.normal_since = None;
+            }
+            let start = *self.normal_since.get_or_insert(at);
+            if at.saturating_sub(start) >= 10_000 {
+                self.memory_recovery = false;
+            }
+        }
+        self.sensors = sensors;
+        if self
+            .sensors
+            .temperature_c
+            .is_some_and(|temp| temp >= self.policy.temp_limit_c)
+        {
+            self.thermal_trip = true;
+            self.cool_since = None;
+        }
+        if pressure == Some(MemoryPressure::Critical)
+            || self.sensors.thermal_severe
+            || self.thermal_trip
+        {
+            self.revoke(State::PauseRequested);
+        }
+    }
+
+    fn advance_day(&mut self, day: u32) {
+        if day > self.ledger.day {
+            self.ledger = Ledger {
+                day,
+                ..Ledger::default()
+            };
+        }
+    }
+
+    pub fn account(
+        &mut self,
+        at: Moment,
+        wall: u64,
+        gpu: u64,
+        cpu: u64,
+        bytes: u64,
+        network: Option<Network>,
+    ) {
+        self.advance_day(at.day);
+        let day = &mut self.ledger;
+        day.wall_ms = day.wall_ms.saturating_add(wall);
+        day.gpu_ms = day.gpu_ms.saturating_add(gpu);
+        day.cpu_ms = day.cpu_ms.saturating_add(cpu);
+        day.bytes = day.bytes.saturating_add(bytes);
+        match network {
+            Some(Network::Lan) => day.lan_bytes = day.lan_bytes.saturating_add(bytes),
+            Some(Network::Wan) => day.wan_bytes = day.wan_bytes.saturating_add(bytes),
+            None => (),
+        }
+    }
+
+    pub fn traffic_remaining(&self, network: Option<Network>) -> u64 {
+        let quota = |mb: f64| (mb * 1_000_000.0).floor() as u64;
+        let total = quota(self.policy.daily_traffic_mb).saturating_sub(self.ledger.bytes);
+        let scoped = match network {
+            Some(Network::Lan) => self
+                .policy
+                .lan_traffic_mb
+                .map(|n| quota(n).saturating_sub(self.ledger.lan_bytes)),
+            Some(Network::Wan) => self
+                .policy
+                .wan_traffic_mb
+                .map(|n| quota(n).saturating_sub(self.ledger.wan_bytes)),
+            None => None,
+        };
+        total.min(scoped.unwrap_or(total))
+    }
+
+    pub fn decide(
+        &mut self,
+        at: Moment,
+        phase: Phase,
+        local_action: bool,
+        network: Option<Network>,
+    ) -> Decision {
+        self.advance_day(at.day);
+        self.broker.reap(at.monotonic_ms);
+        let blocked = self.block_reason(at, phase, local_action, network);
+        if blocked.is_some() && phase != Phase::Network {
+            self.revoke(State::Paused);
+        } else if phase != Phase::Network && blocked.is_none() {
+            self.state = if self.broker.busy() {
+                State::Running
+            } else if at.monotonic_ms < self.throttle_until {
+                State::Throttled
+            } else {
+                State::Ready
+            };
+        }
+        Decision {
+            run: blocked.is_none(),
+            reason: blocked,
+        }
+    }
+
+    fn block_reason(
+        &mut self,
+        at: Moment,
+        phase: Phase,
+        local: bool,
+        network: Option<Network>,
+    ) -> Option<Reason> {
+        use Reason::*;
+        let p = &self.policy;
+        let s = &self.sensors;
+        let online_compute = phase != Phase::Network;
+        if !self.enabled && !local {
+            return Some(Disabled);
+        }
+        if self.manual_pause {
+            return Some(ManualPause);
+        }
+        if let Some(temp) = s.temperature_c.filter(|n| n.is_finite()) {
+            if temp >= p.temp_limit_c {
+                self.thermal_trip = true;
+                self.cool_since = None;
+            } else if self.thermal_trip && temp <= p.temp_limit_c - p.temp_hysteresis_c {
+                let started = *self.cool_since.get_or_insert(at.monotonic_ms);
+                if at.monotonic_ms.saturating_sub(started) >= 30_000 {
+                    self.thermal_trip = false;
+                }
+            } else {
+                self.cool_since = None;
+            }
+        }
+        if self.thermal_trip {
+            return Some(Temperature);
+        }
+        if s.thermal_severe {
+            return Some(ThermalState);
+        }
+        if p.only_ac {
+            match s.on_battery {
+                Some(true) => return Some(OnBattery),
+                None => return Some(SensorUnavailablePower),
+                Some(false) => (),
+            }
+        } else if s.on_battery == Some(true)
+            && s.battery_pct.is_some_and(|n| n < p.battery_floor_pct)
+        {
+            return Some(BatteryFloor);
+        }
+        if s.memory_pressure == Some(kvalah_scheduler::MemoryPressure::Critical) {
+            return Some(MemoryPressure);
+        }
+        if online_compute && s.memory_pressure == Some(kvalah_scheduler::MemoryPressure::Warning) {
+            return Some(MemoryWarning);
+        }
+        if online_compute && self.memory_recovery {
+            return Some(MemoryRecovering);
+        }
+        if matches!(phase, Phase::Admission | Phase::Resident | Phase::Preflight) {
+            if p.min_free_ram_gib > 0.0 {
+                let ram = s
+                    .ram_available_bytes
+                    .zip(s.ram_observed_at)
+                    .filter(|(_, t)| at.wall_ms.checked_sub(*t).is_some_and(|age| age <= 20_000));
+                let Some((free, _)) = ram else {
+                    return Some(SensorUnavailableMemory);
+                };
+                if (free as f64) < p.min_free_ram_gib * GIB as f64 {
+                    return Some(LowMemory);
+                }
+            }
+            if s.vram_total_bytes
+                .zip(s.vram_used_bytes)
+                .is_some_and(|(total, used)| {
+                    (total.saturating_sub(used) as f64) < p.min_free_vram_gib * GIB as f64
+                })
+            {
+                return Some(LowVram);
+            }
+        }
+        if p.max_worker_mem_gib
+            .zip(s.worker_bytes)
+            .is_some_and(|(limit, bytes)| bytes as f64 > limit * GIB as f64)
+        {
+            return Some(WorkerMemoryLimit);
+        }
+        if self.admin_pause && online_compute {
+            return Some(AdminPause);
+        }
+        if !self.online && online_compute && !local {
+            return Some(CoordinatorOffline);
+        }
+        if p.pause_on_local_ai && s.local_ai {
+            return Some(LocalAi);
+        }
+        if self.ledger.wall_ms as f64 >= p.daily_hours * 3_600_000.0 {
+            return Some(DailyBudget);
+        }
+        if p.quiet_hours.is_some_and(|(a, b)| {
+            if a <= b {
+                (a..b).contains(&at.minute)
+            } else {
+                at.minute >= a || at.minute < b
+            }
+        }) {
+            return Some(QuietHours);
+        }
+        if p.only_idle {
+            let Some(idle) = s.idle_s.filter(|n| n.is_finite()) else {
+                return Some(SensorUnavailableIdle);
+            };
+            if idle < p.idle_minutes * 60.0 {
+                return Some(UserActive);
+            }
+        }
+        if p.pause_on_games {
+            match s.game {
+                Some(true) => return Some(Game),
+                None => return Some(SensorUnavailableGame),
+                Some(false) => (),
+            }
+        }
+        if p.pause_on_fullscreen && s.fullscreen {
+            return Some(Fullscreen);
+        }
+        if phase == Phase::Network {
+            if !p.allow_metered && s.metered {
+                return Some(MeteredNetwork);
+            }
+            if self.traffic_remaining(network) == 0 {
+                return Some(TrafficCap);
+            }
+        } else if p.strict_activity {
+            return Some(StrictOperationUnbounded);
+        }
+        if p.gpu_target_pct == 0 {
+            return Some(GpuZero);
+        }
+        if p.cpu_target_pct == 0 {
+            return Some(CpuZero);
+        }
+        None
+    }
+
+    pub fn reserve(&mut self, request: PermitRequest<'_>, at: Moment) -> Result<Permit> {
+        let gate = self.decide(at, Phase::Admission, false, None);
+        if !gate.run || at.monotonic_ms < self.throttle_until {
+            return Err(KvalahError::new(
+                ErrorCode::Paused,
+                "local policy is pausing compute",
+            ));
+        }
+        admit(request.requirement, request.device, at.wall_ms).map_err(|_| {
+            KvalahError::new(ErrorCode::ForbiddenScope, "workload admission refused")
+        })?;
+        let permit = self.broker.reserve(
+            request.resource,
+            request.job,
+            request.requirement.workload,
+            at.monotonic_ms,
+            request.deadline_ms,
+        )?;
+        self.state = State::Running;
+        Ok(permit)
+    }
+
+    pub fn active(&mut self, permit: &Permit, at: Moment) -> bool {
+        self.decide(at, Phase::Admission, false, None).run
+            && self.broker.active(permit, at.monotonic_ms)
+    }
+
+    pub fn release(&mut self, permit: &Permit) -> bool {
+        self.broker.release(permit)
+    }
+
+    pub fn cancel(&mut self, permit: &Permit) -> bool {
+        if self.broker.cancel(permit) {
+            self.state = State::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn after_step(&mut self, active_ms: u64, started_ms: u64, at: Moment) -> Result<f64> {
+        let end = at.monotonic_ms;
+        if active_ms > end.saturating_sub(started_ms)
+            || end < started_ms
+            || self.steps.back().is_some_and(|step| started_ms < step.end)
+        {
+            self.revoke(State::RestartRequired);
+            return Err(KvalahError::new(
+                ErrorCode::InvalidSchema,
+                "invalid monotonic compute sample",
+            ));
+        }
+        self.steps
+            .retain(|step| step.end >= end.saturating_sub(300_000));
+        if self.steps.len() >= 60_000 {
+            self.revoke(State::RestartRequired);
+            return Err(KvalahError::new(
+                ErrorCode::RateLimited,
+                "compute sample capacity reached",
+            ));
+        }
+        self.steps.push_back(Step {
+            start: started_ms,
+            end,
+            active: active_ms,
+        });
+        let f = f64::from(self.policy.gpu_target_pct) / 100.0;
+        if f == 0.0 {
+            self.throttle_until = u64::MAX;
+            self.revoke(State::Throttled);
+            return Ok(f64::INFINITY);
+        }
+        if f == 1.0 {
+            self.throttle_until = end;
+            return Ok(0.0);
+        }
+        let from = end.saturating_sub(60_000);
+        let (active, first) = self
+            .steps
+            .iter()
+            .filter(|s| s.end >= from)
+            .fold((0_u64, end), |(active, first), s| {
+                (active.saturating_add(s.active), first.min(s.start))
+            });
+        let base = active_ms as f64 * (1.0 - f) / f;
+        let correction = active as f64 / f - end.saturating_sub(first.max(from)) as f64;
+        let rest = base.max(correction).min(base * 3.0 + 1000.0).max(0.0);
+        self.throttle_until = end.saturating_add(rest.ceil() as u64);
+        self.state = if rest > 0.0 {
+            State::Throttled
+        } else {
+            State::Running
+        };
+        Ok(rest)
+    }
+}

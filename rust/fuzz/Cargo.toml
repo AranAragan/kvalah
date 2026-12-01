@@ -16,6 +16,8 @@ workspace = true
 fuzzing = ["dep:libfuzzer-sys"]
 
 [dependencies]
+kvalah-coordinator = { path = "../crates/kvalah-coordinator" }
+kvalah-scheduler = { path = "../crates/kvalah-scheduler" }
 kvalah-daemon = { path = "../apps/kvalah-daemon" }
 kvalah-transport = { path = "../crates/kvalah-transport" }
 kvalah-python = { path = "../crates/kvalah-python" }
@@ -23,6 +25,8 @@ kvalah-security = { path = "../crates/kvalah-security" }
 kvalah-storage = { path = "../crates/kvalah-storage" }
 kvalah-protocol.workspace = true
 libfuzzer-sys = { version = "0.4", optional = true }
+http = "1"
+serde_json.workspace = true
 
 [[bin]]
 name = "json"
@@ -115,6 +119,22 @@ required-features = ["fuzzing"]
 [[bin]]
 name = "storage_chunk"
 path = "fuzz_targets/storage_chunk.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "coordinator_target"
+path = "fuzz_targets/coordinator_target.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "round_contract"
+path = "fuzz_targets/round_contract.rs"
 test = false
 doc = false
 bench = false

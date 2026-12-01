@@ -32,6 +32,19 @@ pub struct Cas {
     staging: Dir,
 }
 
+/// Read-only capability for the application serving scoped artifacts.
+pub struct ReadCas(pub(crate) Cas);
+
+impl ReadCas {
+    pub fn open_verified(&self, artifact: Artifact) -> Result<File> {
+        self.0.open_verified(artifact)
+    }
+
+    pub fn download(&self, artifact: Artifact, sink: impl Write) -> Result<()> {
+        self.0.download(artifact, sink)
+    }
+}
+
 impl Cas {
     pub fn open(path: &Path) -> Result<Self> {
         Self::from_dir(files::root(path)?)

@@ -17,7 +17,7 @@ pub use actor::{Storage, Ticket};
 pub use backup::{
     SnapshotManifest, SnapshotMember, parse_manifest, restore_snapshot, verify_snapshot,
 };
-pub use cas::{Artifact, Cas, Reachability};
+pub use cas::{Artifact, Cas, Reachability, ReadCas};
 pub use chunks::{ChunkPart, ChunkPlan, ChunkProgress, Chunks};
 pub use fence::{Backend, Profile, Selector, WriterLease};
 pub use outbox::{
@@ -36,7 +36,8 @@ fn err(code: ErrorCode, text: &'static str) -> KvalahError {
     KvalahError::new(code, text)
 }
 
-fn sql_error(e: rusqlite::Error) -> KvalahError {
+/// Translate SQLite errors without exposing SQL statements, paths or values.
+pub fn sql_error(e: rusqlite::Error) -> KvalahError {
     use rusqlite::ErrorCode as Sql;
     let code = match e.sqlite_error_code() {
         Some(Sql::DiskFull) => ErrorCode::DiskSpace,

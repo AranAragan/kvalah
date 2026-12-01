@@ -173,6 +173,17 @@ jobs:
             cargo build --locked --release -p kvalah-storage --features fault-injection --example storage_probe
           )
           KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE" node rust/tests/rust03/matrix.mjs "rust/target/release/examples/storage_probe$ext" "$RUST01_EVIDENCE/storage.json"
+      - name: Rust Coordinator and unmodified Node Worker
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          coordinator="rust/target/release/examples/coordinator_lab$ext"
+          export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+          export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          node --disable-warning=ExperimentalWarning rust/tests/rust04/protocol-matrix.mjs "$coordinator" "$RUST01_EVIDENCE/coordinator-protocol.json"
+          node --disable-warning=ExperimentalWarning rust/tests/rust04/worker-matrix.mjs "$coordinator" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/coordinator-worker.json"
+          node rust/tests/rust04/bench-policy.mjs "rust/target/release/examples/policy_probe$ext" "$RUST01_EVIDENCE/coordinator-policy.json"
       - name: Native ARM64 Rust 1.89.0 build
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
@@ -225,8 +236,9 @@ jobs:
           node tests/parity/fuzz-corpus.mjs fuzz/corpus
           node tests/rust02/corpus.mjs fuzz/corpus
           node tests/rust03/corpus.mjs fuzz/corpus
+          node tests/rust04/fuzz-corpus.mjs fuzz/corpus
           mkdir -p target/fuzz-evidence
-          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk; do
+          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk coordinator_target round_contract; do
             cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
               -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
           done

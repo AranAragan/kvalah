@@ -1,4 +1,4 @@
-use crate::{Observer, Phase, Result, Storage, Store, err, sql_error};
+use crate::{Observer, Phase, Result, Storage, Store, Ticket, err, sql_error};
 use kvalah_core::{DeviceId, ErrorCode, SessionId, Timestamp};
 use kvalah_security::ReplayStore;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -34,10 +34,13 @@ impl PersistentReplay {
         self.limit = i64::from(limit).clamp(1, MAX_CLAIMS);
         self
     }
-}
-
-impl ReplayStore for PersistentReplay {
-    fn claim(&self, nonce: &str, device: &DeviceId, now: Timestamp) -> Result<()> {
+    /// The clock sample is taken by the single writer in claim order.
+    pub fn claim_ordered(
+        &self,
+        nonce: &str,
+        device: &DeviceId,
+        clock: impl FnOnce() -> Result<Timestamp> + Send + 'static,
+    ) -> Result<Ticket<()>> {
         if nonce.len() != 32
             || !nonce
                 .bytes()
@@ -45,13 +48,14 @@ impl ReplayStore for PersistentReplay {
         {
             return Err(err(ErrorCode::BadSignature, "bad nonce"));
         }
-        let expires = now.checked_add(Timestamp::try_from(RETENTION_MS)?)?.get();
         let nonce = nonce.to_owned();
         let device = device.clone();
         let context = self.context.clone();
         let limit = self.limit;
         self.storage
             .observed_transaction(Store::Coordinator, move |tx, observe| {
+                let now = clock()?;
+                let expires = now.checked_add(Timestamp::try_from(RETENTION_MS)?)?.get();
                 claim(
                     tx,
                     &nonce,
@@ -62,8 +66,13 @@ impl ReplayStore for PersistentReplay {
                     limit,
                     observe,
                 )
-            })?
-            .wait()
+            })
+    }
+}
+
+impl ReplayStore for PersistentReplay {
+    fn claim(&self, nonce: &str, device: &DeviceId, now: Timestamp) -> Result<()> {
+        self.claim_ordered(nonce, device, move || Ok(now))?.wait()
     }
 }
 

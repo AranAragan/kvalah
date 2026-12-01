@@ -1,13 +1,23 @@
 use crate::{CancellationToken, Diagnostic, Limits, TransportError, client::full, tls::provider};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
+use hyper::{Method, Uri, header};
 use hyper::{Request, Response, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 use tokio_rustls::TlsAcceptor;
 
@@ -18,6 +28,27 @@ pub struct LocalServer {
     acceptor: TlsAcceptor,
     limits: Limits,
 }
+
+#[derive(Clone, Copy)]
+pub struct Ingress {
+    pub body_limit: usize,
+    pub transfer: bool,
+    pub require_length: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ServerCapacity {
+    pub connections: usize,
+    pub requests: usize,
+    pub transfers: usize,
+}
+
+#[derive(Clone)]
+struct ServerSlots {
+    transfers: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
+}
+
 impl LocalServer {
     pub fn new(
         listener: TcpListener,
@@ -49,52 +80,165 @@ impl LocalServer {
         F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response<Bytes>> + Send + 'static,
     {
+        let body_limit = self.limits.body_bytes;
+        self.serve_bounded(
+            ServerCapacity {
+                connections: 16,
+                requests: 16,
+                transfers: 8,
+            },
+            move |_, _| Ingress {
+                body_limit,
+                transfer: false,
+                require_length: false,
+            },
+            handler,
+            stop,
+        )
+        .await
+    }
+
+    pub async fn serve_bounded<F, Fut>(
+        self,
+        capacity: ServerCapacity,
+        ingress: impl Fn(&Method, &Uri) -> Ingress + Send + Sync + 'static,
+        handler: F,
+        stop: CancellationToken,
+    ) -> io::Result<()>
+    where
+        F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Bytes>> + Send + 'static,
+    {
+        if capacity.connections == 0
+            || capacity.connections > 256
+            || capacity.requests == 0
+            || capacity.requests > capacity.connections
+            || capacity.transfers == 0
+            || capacity.transfers >= capacity.requests
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTPS capacity",
+            ));
+        }
         let limits = self.limits;
         let handler = Arc::new(handler);
-        let slots = Arc::new(Semaphore::new(16));
+        let ingress = Arc::new(ingress);
+        let connections = Arc::new(Semaphore::new(capacity.connections));
+        let slots = ServerSlots {
+            transfers: Arc::new(Semaphore::new(capacity.transfers)),
+            requests: Arc::new(Semaphore::new(capacity.requests)),
+        };
         let mut jobs = JoinSet::new();
         loop {
             tokio::select! { biased;
                 _=stop.cancelled()=>break,
                 Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
                 accept=self.listener.accept()=>{
-                    let(socket,_)=accept?;let Ok(permit)=slots.clone().try_acquire_owned() else {continue;};
+                    let(socket,_)=accept?;let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
                     socket.set_nodelay(true)?;let handler=handler.clone();let tls=self.acceptor.clone();let lim=limits.clone();
+                    let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
                     jobs.spawn(async move {
                         let _permit=permit;
                         let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
                         let mut options=http1::Builder::new();
                         options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(lim.response);
                         let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
-                            let handler=handler.clone();let limits=lim.clone();
+                            let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
+                            let policy=ingress(req.method(),req.uri());
                             async move {
-                                let(parts,body)=req.into_parts();
-                                let collected=timeout(limits.read,Limited::new(body,limits.body_bytes).collect()).await;
-                                let reply=match collected {
-                                    Ok(Ok(input))=>match timeout(limits.response,handler(Request::from_parts(parts,input.to_bytes()))).await {
-                                        Ok(r) if r.body().len()<=limits.body_bytes=>r,
-                                        Ok(_)=>problem(413,"TOO_LARGE"),Err(_)=>problem(503,"UNAVAILABLE"),
-                                    },
-                                    Ok(Err(_))=>problem(413,"TOO_LARGE"),Err(_)=>problem(408,"UNAVAILABLE"),
-                                };
+                                let reply=read_request(req,policy,limits,slots,&*handler).await;
                                 Ok::<_,std::convert::Infallible>(reply.map(full))
                             }
                         });
-                        let _=options.serve_connection(TokioIo::new(stream),svc).await;
+                        let connection=options.serve_connection(TokioIo::new(stream),svc);
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _=&mut connection=>(),
+                            _=stop.cancelled()=>{
+                                connection.as_mut().graceful_shutdown();
+                                let _=timeout(Duration::from_secs(2),connection).await;
+                            }
+                        }
                     });
                 }
             }
         }
+        let _ = timeout(Duration::from_secs(3), async {
+            while jobs.join_next().await.is_some() {}
+        })
+        .await;
         jobs.shutdown().await;
         Ok(())
     }
 }
+
+async fn read_request<F, Fut>(
+    req: Request<hyper::body::Incoming>,
+    policy: Ingress,
+    limits: Limits,
+    slots: ServerSlots,
+    handler: &F,
+) -> Response<Bytes>
+where
+    F: Fn(Request<Bytes>) -> Fut,
+    Fut: Future<Output = Response<Bytes>>,
+{
+    let Ok(_request) = slots.requests.try_acquire() else {
+        return problem(503, "UNAVAILABLE");
+    };
+    let _transfer = if policy.transfer {
+        let Ok(transfer) = slots.transfers.try_acquire() else {
+            return problem(503, "UNAVAILABLE");
+        };
+        Some(transfer)
+    } else {
+        None
+    };
+    let cap = policy.body_limit.min(limits.body_bytes);
+    if policy.require_length && req.headers().contains_key(header::TRANSFER_ENCODING) {
+        return problem(422, "INVALID_SCHEMA");
+    }
+    if req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n > cap as u64)
+    {
+        return problem(413, "TOO_LARGE");
+    }
+    let (parts, body) = req.into_parts();
+    match timeout(limits.read, Limited::new(body, cap).collect()).await {
+        Ok(Ok(input)) => match timeout(
+            limits.response,
+            handler(Request::from_parts(parts, input.to_bytes())),
+        )
+        .await
+        {
+            Ok(r) if r.body().len() <= limits.body_bytes => r,
+            Ok(_) => problem(413, "TOO_LARGE"),
+            Err(_) => problem(503, "UNAVAILABLE"),
+        },
+        Ok(Err(_)) => problem(413, "TOO_LARGE"),
+        Err(_) => problem(408, "UNAVAILABLE"),
+    }
+}
+
 fn problem(status: u16, code: &str) -> Response<Bytes> {
-    Response::builder()
+    static IDS: AtomicU64 = AtomicU64::new(0);
+    let id = format!("transport-{:012x}", IDS.fetch_add(1, Ordering::Relaxed));
+    let mut response = Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("cache-control", "no-store");
+    if status == 503 {
+        response = response.header(header::RETRY_AFTER, "2");
+    }
+    response
         .body(Bytes::from(
-            serde_json::json!({"error":{"code":code}}).to_string(),
+            serde_json::json!({"error":{"code":code,"message":code,"correlation_id":id}})
+                .to_string(),
         ))
         .expect("fixed HTTP response")
 }

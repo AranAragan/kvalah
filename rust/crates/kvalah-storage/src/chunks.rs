@@ -153,7 +153,19 @@ impl Chunks {
         session: SessionId,
         now: Timestamp,
     ) -> Result<Ticket<Result<Artifact>>> {
-        self.0.complete_chunks(id, device, session, now)
+        self.0.complete_chunks(id, device, session, now, None)
+    }
+
+    pub fn complete_with_schema(
+        &self,
+        id: String,
+        device: DeviceId,
+        session: SessionId,
+        now: Timestamp,
+        schema: Vec<kvalah_protocol::tensors::TensorSpec>,
+    ) -> Result<Ticket<Result<Artifact>>> {
+        self.0
+            .complete_chunks(id, device, session, now, Some(schema))
     }
 }
 

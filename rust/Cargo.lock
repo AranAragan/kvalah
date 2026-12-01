@@ -741,6 +741,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvalah-coordinator"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "http",
+ "icu_normalizer",
+ "kvalah-core",
+ "kvalah-platform",
+ "kvalah-protocol",
+ "kvalah-scheduler",
+ "kvalah-security",
+ "kvalah-storage",
+ "kvalah-transport",
+ "proptest",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "kvalah-core"
 version = "0.1.0"
 dependencies = [
@@ -767,6 +795,17 @@ dependencies = [
  "kvalah-platform",
  "kvalah-python",
  "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kvalah-governor"
+version = "0.1.0"
+dependencies = [
+ "kvalah-core",
+ "kvalah-scheduler",
+ "loom",
  "serde",
  "serde_json",
 ]
@@ -802,13 +841,17 @@ dependencies = [
 name = "kvalah-protocol-fuzz"
 version = "0.1.0"
 dependencies = [
+ "http",
+ "kvalah-coordinator",
  "kvalah-daemon",
  "kvalah-protocol",
  "kvalah-python",
+ "kvalah-scheduler",
  "kvalah-security",
  "kvalah-storage",
  "kvalah-transport",
  "libfuzzer-sys",
+ "serde_json",
 ]
 
 [[package]]
@@ -823,6 +866,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "kvalah-scheduler"
+version = "0.1.0"
+dependencies = [
+ "kvalah-core",
+ "kvalah-protocol",
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

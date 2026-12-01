@@ -1,0 +1,400 @@
+use super::*;
+use crate::enrollment::{Device, PairComplete as PairProof};
+use bytes::Bytes;
+use http::{Method, Request, Response, Uri, header};
+use kvalah_core::{DeviceId, Sha256Digest};
+use kvalah_protocol::signing::coordinator_request_target;
+use kvalah_security::Kc2Headers;
+use kvalah_transport::{
+    CancellationToken,
+    server::{Ingress, LocalServer, ServerCapacity},
+};
+use serde_json::json;
+use std::{io, time::Duration};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route<'a> {
+    Live,
+    Ready,
+    PairStart,
+    PairComplete,
+    DeviceState,
+    Session,
+    Heartbeat,
+    Claim,
+    Task(&'a str, &'static str),
+    Artifact(&'a str),
+    Declare,
+    Status(&'a str),
+    Commit(&'a str),
+    Content(&'a str),
+    TransferBegin(&'a str),
+    TransferComplete(&'a str),
+    Part(&'a str, u64),
+    Unknown,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
+    use Route::*;
+    match (method, path) {
+        (&Method::GET, "/v2/health/live") => Live,
+        (&Method::GET, "/v2/health/ready") => Ready,
+        (&Method::POST, "/v2/pair/start") => PairStart,
+        (&Method::POST, "/v2/pair/complete") => PairComplete,
+        (&Method::GET, "/v2/devices/state") => DeviceState,
+        (&Method::POST, "/v2/devices/session") => Session,
+        (&Method::POST, "/v2/devices/heartbeat") => Heartbeat,
+        (&Method::POST, "/v2/tasks/claim") => Claim,
+        (&Method::POST, "/v2/updates") => Declare,
+        _ => {
+            let components = path.split('/').take(7).collect::<Vec<_>>();
+            match (method, &components[..]) {
+                (&Method::GET, ["", "v2", "artifacts", digest]) if hex_width(digest, 64) => {
+                    Artifact(digest)
+                }
+                (&Method::POST, ["", "v2", "tasks", id, action]) if valid_id(id) => match *action {
+                    "renew" => Task(id, "renew"),
+                    "progress" => Task(id, "progress"),
+                    "abandon" => Task(id, "abandon"),
+                    _ => Unknown,
+                },
+                (&Method::POST, ["", "v2", "updates", id, "transfer", "begin"]) if valid_id(id) => {
+                    TransferBegin(id)
+                }
+                (&Method::POST, ["", "v2", "updates", id, "transfer", "complete"])
+                    if valid_id(id) =>
+                {
+                    TransferComplete(id)
+                }
+                (&Method::PUT, ["", "v2", "updates", id, "content"]) if valid_id(id) => Content(id),
+                (&Method::PUT, ["", "v2", "updates", id, "parts", index])
+                    if valid_id(id) && index.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    index.parse().ok().map_or(Unknown, |n| Part(id, n))
+                }
+                (&Method::GET, ["", "v2", "updates", id, "status"]) if valid_id(id) => Status(id),
+                (&Method::POST, ["", "v2", "updates", id, "commit"]) if valid_id(id) => Commit(id),
+                _ => Unknown,
+            }
+        }
+    }
+}
+
+impl Route<'_> {
+    fn ingress(self) -> Ingress {
+        let body_limit = match self {
+            Self::Content(_) => MAX_UPDATE,
+            Self::Part(_, _) => 4 * 1024 * 1024,
+            _ => MAX_JSON,
+        };
+        Ingress {
+            body_limit,
+            transfer: matches!(
+                self,
+                Self::Content(_) | Self::Part(_, _) | Self::Artifact(_) | Self::TransferComplete(_)
+            ),
+            require_length: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Bucket {
+    credit: u64,
+    last: u64,
+}
+
+impl Coordinator {
+    pub async fn serve(
+        self: Arc<Self>,
+        server: LocalServer,
+        stop: CancellationToken,
+    ) -> io::Result<()> {
+        let sync = self.clone();
+        let work_stop = stop.clone();
+        let maintenance = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(1));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _=work_stop.cancelled()=>break,
+                    _=timer.tick()=>match sync.tick().await {
+                        Ok(())=>sync.degraded.store(false,Ordering::Release),
+                        Err(e) if e.code==ErrorCode::RateLimited=>(),
+                        Err(_)=>sync.degraded.store(true,Ordering::Release),
+                    }
+                }
+            }
+        });
+        let app = self.clone();
+        let result = server
+            .serve_bounded(
+                ServerCapacity {
+                    connections: 64,
+                    requests: 32,
+                    transfers: 16,
+                },
+                |method, uri| {
+                    let target = target(uri).unwrap_or_default();
+                    route(method, path(&target)).ingress()
+                },
+                move |request| {
+                    let app = app.clone();
+                    async move { app.handle(request).await }
+                },
+                stop.clone(),
+            )
+            .await;
+        self.stop();
+        stop.cancel();
+        let _ = maintenance.await;
+        result
+    }
+
+    pub async fn handle(&self, request: Request<Bytes>) -> Response<Bytes> {
+        let correlation = hex_id::<6>("").unwrap_or_else(|_| "coordinator".into());
+        match self.dispatch(request).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                let http = e.code.http_status();
+                let value = json!({"error":{"code":e.code,"message":e.message,"correlation_id":correlation}});
+                let mut response = json_reply(if http == 204 { 200 } else { http }, &value);
+                if e.code == ErrorCode::RateLimited {
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                }
+                response
+            }
+        }
+    }
+
+    async fn dispatch(&self, request: Request<Bytes>) -> Result<Response<Bytes>> {
+        use Route::*;
+        let target = target(request.uri())?;
+        let path = path(&target);
+        if !path.starts_with("/v2/") {
+            return Err(err(ErrorCode::NotFound, "not found"));
+        }
+        let route = route(request.method(), path);
+        if route == Live {
+            return Ok(json_reply(
+                200,
+                &json!({"ok":true,"server_time":self.now(),"protocol_version":"2.0","features":["chunked-update-v1"]}),
+            ));
+        }
+        if route == Ready {
+            let ready = self.ready();
+            return Ok(json_reply(
+                if ready { 200 } else { 503 },
+                &json!({"ready":ready}),
+            ));
+        }
+        if !self.ready() {
+            return Err(err(ErrorCode::Unavailable, "Coordinator is stopping"));
+        }
+        if request.body().len() > route.ingress().body_limit {
+            return Err(err(ErrorCode::TooLarge, "body exceeds route limit"));
+        }
+        if request.headers().contains_key(header::TRANSFER_ENCODING) {
+            return Err(err(
+                ErrorCode::InvalidSchema,
+                "chunked bodies are not accepted",
+            ));
+        }
+        let body = || parse_body(request.body());
+        if route == PairStart {
+            return self.pair_start().map(|v| json_reply(200, &v));
+        }
+        if route == PairComplete {
+            let input: PairProof = serde_json::from_value(body()?)
+                .map_err(|_| err(ErrorCode::InvalidSchema, "invalid pairing proof"))?;
+            return self.pair_complete(input).await.map(|v| json_reply(200, &v));
+        }
+        let (device, stamp) = self.authenticate(&request, &target).await?;
+        let query = || target.split_once('?').map(|(_, q)| q).unwrap_or_default();
+        let param = |name: &str| {
+            url::form_urlencoded::parse(query().as_bytes())
+                .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+        };
+        let session = || param("session_id");
+        let result = match route {
+            DeviceState => {
+                self.read(move |tx| Ok(json!({"state":Device::get(tx,&device,true)?.state})))
+                    .await?
+            }
+            Session => self.new_session(device).await?,
+            Heartbeat => self.heartbeat(device, body()?, stamp).await?,
+            Claim => self.claim(device, body()?).await?,
+            Task(id, action) => self.task_action(device, id.into(), action, body()?).await?,
+            Artifact(hash) => {
+                let bytes = self
+                    .worker_artifact(device, hash.parse::<Sha256Digest>()?)
+                    .await?;
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header("x-kc-sha256", hash)
+                    .body(Bytes::from(bytes))
+                    .expect("fixed binary response"));
+            }
+            Declare => self.declare_update(device, body()?).await?,
+            Status(id) => self.update_status(device, id.into()).await?,
+            Commit(id) => self.commit_update(device, id.into(), body()?).await?,
+            Content(id) => {
+                self.put_content(device, id.into(), session(), request.body().to_vec())
+                    .await?
+            }
+            TransferBegin(id) => self.begin_transfer(device, id.into(), body()?).await?,
+            TransferComplete(id) => self.finish_transfer(device, id.into(), body()?).await?,
+            Part(id, index) => {
+                let hash = param("sha256")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err(ErrorCode::ChunkRetry, "chunk digest mismatch"))?;
+                self.put_part(
+                    device,
+                    id.into(),
+                    session(),
+                    index,
+                    hash,
+                    request.body().to_vec(),
+                )
+                .await?
+            }
+            _ => return Err(err(ErrorCode::NotFound, "not found")),
+        };
+        let mut reply = json_reply(200, &result);
+        if let Some(retry) = result["retry_after_s"].as_u64() {
+            reply
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(retry));
+        }
+        Ok(reply)
+    }
+
+    async fn authenticate(
+        &self,
+        request: &Request<Bytes>,
+        target: &str,
+    ) -> Result<(DeviceId, u64)> {
+        let get = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
+        let id: DeviceId = get("x-kc-device")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| err(ErrorCode::Unauthorized, "signed request required"))?
+            .parse()?;
+        if get("x-kc-sig").is_none_or(str::is_empty) {
+            return Err(err(ErrorCode::Unauthorized, "signed request required"));
+        }
+        let now = self.now();
+        let stamp = get("x-kc-ts")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| now.abs_diff(*s) <= 120_000)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::ClockSkew,
+                    "request timestamp outside the allowed window",
+                )
+            })?;
+        let lookup = id.clone();
+        let public = self
+            .read(move |tx| Ok(Device::get(tx, &lookup, true)?.key))
+            .await?;
+        let headers = request
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .to_str()
+                    .map(|v| (name.as_str(), v))
+                    .map_err(|_| err(ErrorCode::BadSignature, "invalid request headers"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let claims = Kc2Headers::parse(&headers)?;
+        let proof = claims
+            .request(request.method().as_str(), target, request.body())
+            .signing_bytes()?;
+        PublicIdentity::from_spki_b64(&public)?.verify(&proof, claims.signature)?;
+        let clock = self.clock.clone();
+        self.replay
+            .claim_ordered(claims.nonce, &id, move || {
+                let now = clock();
+                if now.abs_diff(stamp) > 120_000 {
+                    return Err(err(ErrorCode::ClockSkew, "request timestamp expired"));
+                }
+                now.try_into()
+            })?
+            .resolve()
+            .await?;
+        self.rate(&id)?;
+        Ok((id, stamp))
+    }
+
+    fn rate(&self, id: &DeviceId) -> Result<()> {
+        const BURST: u64 = 40_000;
+        const REFILL: u64 = 20;
+        let at = self.now();
+        let mut limits = self
+            .limits
+            .lock()
+            .map_err(|_| err(ErrorCode::Unavailable, "rate control unavailable"))?;
+        if limits.len() >= 8192 && !limits.contains_key(id.as_str()) {
+            limits.retain(|_, entry| at.saturating_sub(entry.last) < 60_000);
+            if limits.len() >= 8192 {
+                return Err(err(ErrorCode::RateLimited, "device rate table at capacity"));
+            }
+        }
+        let b = limits.entry(id.as_str().to_owned()).or_insert(Bucket {
+            credit: BURST,
+            last: at,
+        });
+        b.credit = b
+            .credit
+            .saturating_add(at.saturating_sub(b.last).saturating_mul(REFILL))
+            .min(BURST);
+        b.last = at.max(b.last);
+        if b.credit < 1000 {
+            return Err(err(ErrorCode::RateLimited, "slow down"));
+        }
+        b.credit -= 1000;
+        Ok(())
+    }
+}
+
+fn target(uri: &Uri) -> Result<String> {
+    coordinator_request_target(uri.path_and_query().map_or("/", |value| value.as_str()))
+}
+fn path(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
+}
+
+pub(crate) fn parse_body(body: &[u8]) -> Result<Value> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| err(ErrorCode::InvalidSchema, "body must be a JSON object"))?;
+    if !value.is_object() {
+        return Err(err(ErrorCode::InvalidSchema, "body must be a JSON object"));
+    }
+    Ok(value)
+}
+
+fn json_reply(status: u16, body: &Value) -> Response<Bytes> {
+    let bytes = Bytes::from(body.to_string());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(bytes)
+        .expect("fixed JSON response")
+}

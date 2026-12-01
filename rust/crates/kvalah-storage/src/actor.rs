@@ -296,6 +296,11 @@ impl Storage {
         })
     }
 
+    /// Open a read capability rooted in the verified laboratory profile.
+    pub fn coordinator_cas(&self) -> Result<Ticket<crate::ReadCas>> {
+        self.submit(|writer| coordinator_cas(writer.profile.root()).map(crate::ReadCas))
+    }
+
     pub fn backup(&self, destination: PathBuf) -> Result<Ticket<SnapshotManifest>> {
         self.submit(move |writer| {
             crate::backup::snapshot(
@@ -314,6 +319,7 @@ impl Storage {
         device: kvalah_core::DeviceId,
         session: kvalah_core::SessionId,
         now: kvalah_core::Timestamp,
+        schema: Option<Vec<kvalah_protocol::tensors::TensorSpec>>,
     ) -> Result<Ticket<Result<Artifact>>> {
         self.submit(move |writer| {
             use crate::chunks::{self, ChunkPlan, ChunkReader};
@@ -372,7 +378,7 @@ impl Storage {
                     &mut file,
                     artifact.bytes,
                     kvalah_protocol::tensors::Layout::Legacy,
-                    None,
+                    schema.as_deref(),
                 )?;
                 (writer.observe)(Phase::BeforeReferenceCommit)?;
                 insert_artifact(tx, artifact, "update", now.get())?;
