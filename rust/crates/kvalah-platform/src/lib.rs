@@ -37,6 +37,8 @@ pub fn interpreter(path: &Path) -> io::Result<PathBuf> {
 
 pub struct OwnedProcess {
     child: Option<Box<dyn ChildWrapper>>,
+    #[cfg(unix)]
+    retired_error: Option<i32>,
     #[cfg(windows)]
     _lifetime: job_guard::LifetimeJob,
 }
@@ -67,6 +69,8 @@ impl OwnedProcess {
         }
         Ok(Self {
             child: Some(child),
+            #[cfg(unix)]
+            retired_error: None,
             #[cfg(windows)]
             _lifetime: lifetime,
         })
@@ -89,10 +93,18 @@ impl OwnedProcess {
     /// The owner never reaps the leader before signalling its group. Its PID or
     /// group ID therefore cannot have been recycled when termination is requested.
     pub fn terminate(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        if let Some(errno) = self.retired_error {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
         if let Err(error) = child.start_kill() {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::EPERM) {
+                return self.collect_after_eperm();
+            }
             // Darwin can remove the last live group member before the parent
             // has collected the leader's exit status. ESRCH from killpg only
             // means there is nothing left to signal. The wait below is required.
@@ -104,9 +116,76 @@ impl OwnedProcess {
                 return Err(error);
             }
         }
-        let status = child.wait()?;
-        self.child = None;
-        Ok(Some(status))
+        #[cfg(unix)]
+        {
+            // The group wrapper can reap the leader before reporting a later wait
+            // error. Retire signalling rights before wait so Drop cannot signal a
+            // group whose numeric ID has since been reused.
+            let result = self.child.take().expect("checked above").wait();
+            self.retired_result(result)
+        }
+        #[cfg(windows)]
+        {
+            let status = child.wait()?;
+            self.child = None;
+            Ok(Some(status))
+        }
+    }
+
+    #[cfg(unix)]
+    fn retired_result(&mut self, result: io::Result<ExitStatus>) -> io::Result<Option<ExitStatus>> {
+        if let Err(error) = &result {
+            self.retired_error = Some(error.raw_os_error().unwrap_or(libc::EIO));
+        }
+        result.map(Some)
+    }
+
+    #[cfg(unix)]
+    fn collect_after_eperm(&mut self) -> io::Result<Option<ExitStatus>> {
+        let pid = self.id().expect("unreaped owner");
+        if !exited_leader(pid, true)? {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        // Darwin can report EPERM for a group consisting only of the zombie
+        // leader. Collect precisely this leader via the native child. Waiting on
+        // the group could block on surviving members for which signalling failed.
+        let mut leader = self.child.take().expect("unreaped owner").into_inner();
+        let result = leader.wait().and_then(|status| {
+            loop {
+                // SAFETY: the saved positive PGID identifies a group to query.
+                // Signal zero cannot terminate or change even a recycled group.
+                if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ESRCH) => return Ok(status),
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(error),
+                }
+            }
+        });
+        self.retired_result(result)
+    }
+}
+
+#[cfg(unix)]
+fn exited_leader(pid: u32, nonblocking: bool) -> io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOWAIT | if nonblocking { libc::WNOHANG } else { 0 };
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid and supplies si_pid=0 if the OS
+        // leaves the output untouched for WNOHANG. WNOWAIT retains PID ownership.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: info is writable, and pid is the unreaped child still owned by this caller.
+        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } == 0 {
+            // SAFETY: waitid with WEXITED produces a child-status siginfo_t.
+            // If no status was available, the initialized PID is zero.
+            return Ok(unsafe { info.si_pid() } == pid as libc::pid_t);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 impl Drop for OwnedProcess {
@@ -146,32 +225,62 @@ pub fn private_tempdir() -> io::Result<tempfile::TempDir> {
 #[cfg(all(unix, test))]
 mod process_tests {
     use super::*;
+    use std::{os::unix::process::CommandExt, process::Stdio};
+
+    fn held_command() -> Command {
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        command
+    }
 
     #[test]
     fn naturally_exited_group_preserves_leader_status() {
         let mut child = OwnedProcess::spawn(Command::new("/usr/bin/true")).unwrap();
         let pid = child.id().unwrap();
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        loop {
-            // SAFETY: pid refers to the still-owned, unreaped child. waitid writes
-            // to the aligned buffer. WNOWAIT leaves the real status for terminate().
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if result == 0 {
-                break;
-            }
-            assert_eq!(
-                io::Error::last_os_error().kind(),
-                io::ErrorKind::Interrupted
-            );
-        }
+        assert!(exited_leader(pid, false).unwrap());
         assert!(child.terminate().unwrap().unwrap().success());
         assert!(child.terminate().unwrap().is_none());
+    }
+
+    #[test]
+    fn eperm_requires_exited_leader_and_absent_group() {
+        let mut owner = OwnedProcess::spawn(held_command()).unwrap();
+        let pid = owner.id().unwrap();
+        assert_eq!(
+            owner.collect_after_eperm().unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(owner.id(), Some(pid));
+        drop(owner.child.as_mut().unwrap().stdin().take());
+        assert!(exited_leader(pid, false).unwrap());
+        assert!(owner.collect_after_eperm().unwrap().unwrap().success());
+        assert!(owner.terminate().unwrap().is_none());
+    }
+
+    #[test]
+    fn retired_owner_never_signals_a_surviving_group_member() {
+        let mut owner = OwnedProcess::spawn(held_command()).unwrap();
+        let pid = owner.id().unwrap();
+        // This process is a separate direct child of the test; the owner may
+        // neither reap it nor destroy it after retiring its group ID.
+        let mut member = held_command()
+            .process_group(pid as libc::pid_t)
+            .spawn()
+            .unwrap();
+        drop(owner.child.as_mut().unwrap().stdin().take());
+        assert!(exited_leader(pid, false).unwrap());
+        assert_eq!(
+            owner.collect_after_eperm().unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert!(owner.id().is_none());
+        assert_eq!(
+            owner.terminate().unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+        drop(owner);
+        assert!(member.try_wait().unwrap().is_none());
+        drop(member.stdin.take());
+        assert!(member.wait().unwrap().success());
     }
 }
