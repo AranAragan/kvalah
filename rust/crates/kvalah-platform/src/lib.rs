@@ -92,10 +92,17 @@ impl OwnedProcess {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
-        if let Err(e) = child.start_kill()
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(e);
+        if let Err(error) = child.start_kill() {
+            // Darwin can remove the last live group member before the parent
+            // has collected the leader's exit status. ESRCH from killpg only
+            // means there is nothing left to signal. The wait below is required.
+            #[cfg(unix)]
+            let already_exited = error.raw_os_error() == Some(libc::ESRCH);
+            #[cfg(windows)]
+            let already_exited = error.kind() == io::ErrorKind::NotFound;
+            if !already_exited {
+                return Err(error);
+            }
         }
         let status = child.wait()?;
         self.child = None;
@@ -134,4 +141,37 @@ pub fn private_tempdir() -> io::Result<tempfile::TempDir> {
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
     builder.tempdir()
+}
+
+#[cfg(all(unix, test))]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn naturally_exited_group_preserves_leader_status() {
+        let mut child = OwnedProcess::spawn(Command::new("/usr/bin/true")).unwrap();
+        let pid = child.id().unwrap();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            // SAFETY: pid refers to the still-owned, unreaped child. waitid writes
+            // to the aligned buffer. WNOWAIT leaves the real status for terminate().
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        assert!(child.terminate().unwrap().unwrap().success());
+        assert!(child.terminate().unwrap().is_none());
+    }
 }
