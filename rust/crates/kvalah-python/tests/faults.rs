@@ -54,6 +54,23 @@ fn python() -> PathBuf {
     assert!(out.status.success());
     PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
 }
+// Descriptor-loss injections must run in the process that owns both pipe endpoints.
+// A Windows venv launcher itself holds another copy until its interpreter exits.
+fn direct_python(configured: &Path) -> PathBuf {
+    let result = Command::new(configured)
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            "import json,sys;print(json.dumps(sys._base_executable))",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let path: PathBuf = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(path.is_absolute() && path.is_file());
+    path
+}
 fn fixture(script: &str) -> (tempfile::TempDir, Config) {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = tmp.path().join("проверка").join("kvalah_compute");
@@ -115,10 +132,6 @@ fn malformed_truncated_and_failed_output() {
         ),
         ("input();print('x'*(256*1024+1))", "TOO_LARGE"),
         ("input();raise SystemExit(7)", "SIDECAR_EXIT"),
-        (
-            "import os,time;input();os.close(1);time.sleep(60)",
-            "SIDECAR_EXIT",
-        ),
     ] {
         let (_tmp, cfg) = fixture(script);
         let s = Supervisor::spawn(cfg).unwrap();
@@ -128,8 +141,20 @@ fn malformed_truncated_and_failed_output() {
 }
 
 #[test]
+fn closed_stdout_rejects_active_request() {
+    let (_tmp, mut cfg) = fixture("import os,time;input();os.close(1);time.sleep(60)");
+    cfg.python = direct_python(&cfg.python);
+    let s = Supervisor::spawn(cfg).unwrap();
+    assert_eq!(
+        s.call("probe", json!({}), WAIT).unwrap_err().code(),
+        "SIDECAR_EXIT"
+    );
+    s.shutdown(Duration::ZERO).unwrap();
+}
+
+#[test]
 fn broken_stdin_rejects_next_request() {
-    let (_tmp, cfg) = fixture(
+    let (_tmp, mut cfg) = fixture(
         r#"
 import os,sys,json,time
 request=json.loads(input())
@@ -138,6 +163,7 @@ print(json.dumps({"id":request["id"],"type":"result","data":1}),flush=True)
 time.sleep(60)
 "#,
     );
+    cfg.python = direct_python(&cfg.python);
     let s = Supervisor::spawn(cfg).unwrap();
     assert_eq!(s.call("probe", json!({}), WAIT).unwrap(), 1);
     assert_eq!(
@@ -145,6 +171,81 @@ time.sleep(60)
         "SIDECAR_EXIT"
     );
     s.shutdown(Duration::ZERO).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_venv_redirector_retains_handles_until_deadline() {
+    let (tmp, mut cfg) = fixture(
+        r#"
+import json,os,subprocess,sys,time
+from pathlib import Path
+input()
+child=subprocess.Popen([sys._base_executable,"-I","-S","-c","import time;time.sleep(30)"],
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+os.close(0)
+os.close(1)
+Path('pids.tmp').write_text(json.dumps([os.getpid(),child.pid]),encoding='ascii')
+os.replace('pids.tmp','pids')
+time.sleep(30)
+"#,
+    );
+    let direct = direct_python(&cfg.python);
+    let venv = tmp.path().join("venv");
+    assert!(
+        Command::new(&direct)
+            .args(["-I", "-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    cfg.python = venv.join("Scripts/python.exe");
+    assert_eq!(
+        direct_python(&cfg.python).canonicalize().unwrap(),
+        direct.canonicalize().unwrap()
+    );
+    let pids_file = cfg.python_root.join("pids");
+    let s = Supervisor::spawn(cfg).unwrap();
+    let pending = s.begin("probe", json!({})).unwrap();
+    wait_file(&pids_file);
+    let mut pids: Vec<u32> = serde_json::from_slice(&fs::read(&pids_file).unwrap()).unwrap();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(
+        s.pid(),
+        pids[0],
+        "expected Windows venv redirector and separate interpreter"
+    );
+    pids.push(s.pid());
+    let started = Instant::now();
+    assert_eq!(
+        pending.wait(Duration::from_millis(200)).unwrap_err().code(),
+        "SIDECAR_TIMEOUT"
+    );
+    s.shutdown(Duration::ZERO).unwrap();
+    assert!(started.elapsed() < WAIT);
+    // Query only SYNCHRONIZE permission. A signalled or gone process has exited.
+    let observe = r#"
+import ctypes,ctypes.wintypes as w,sys
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+k.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD]; k.OpenProcess.restype=w.HANDLE
+k.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD]; k.WaitForSingleObject.restype=w.DWORD
+k.CloseHandle.argtypes=[w.HANDLE]
+for arg in sys.argv[1:]:
+ h=k.OpenProcess(0x00100000,False,int(arg))
+ if h:
+  try: assert k.WaitForSingleObject(h,0)==0
+  finally: k.CloseHandle(h)
+ else: assert ctypes.get_last_error()==87
+"#;
+    assert!(
+        Command::new(direct)
+            .args(["-I", "-S", "-c", observe])
+            .args(pids.iter().map(u32::to_string))
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 #[test]
 fn request_mapping_events_redaction_environment() {

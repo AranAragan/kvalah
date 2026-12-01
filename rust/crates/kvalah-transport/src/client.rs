@@ -26,6 +26,32 @@ use tokio_rustls::TlsConnector;
 use tokio_util::io::ReaderStream;
 
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, io::Error>;
+// Apply one connect budget across name resolution and all returned addresses.
+async fn connect_tcp<I>(
+    resolution: impl Future<Output = io::Result<I>>,
+    budget: Duration,
+) -> Result<TcpStream, TransportError>
+where
+    I: Iterator<Item = std::net::SocketAddr>,
+{
+    let attempt = async {
+        let addresses = resolution
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::DnsError))?;
+        let mut failure = Diagnostic::DnsError;
+        for address in addresses {
+            match TcpStream::connect(address).await {
+                Ok(stream) => return Ok(stream),
+                Err(_) => failure = Diagnostic::ConnectionReset,
+            }
+        }
+        Err(TransportError::local(failure))
+    };
+    timeout(budget, attempt)
+        .await
+        .map_err(|_| TransportError::local(Diagnostic::ConnectTimeout))?
+}
+
 pub(crate) fn full(bytes: Bytes) -> HttpBody {
     Full::new(bytes).map_err(|e| match e {}).boxed_unsync()
 }
@@ -176,18 +202,11 @@ impl Client {
         self.data.idle.lock().expect("data pool").clear();
     }
     async fn connect(&self) -> Result<Socket, TransportError> {
-        let op = async {
-            let addr = lookup_host((self.host.as_str(), self.port))
-                .await
-                .map_err(|_| TransportError::local(Diagnostic::DnsError))?
-                .collect::<Vec<_>>();
-            TcpStream::connect(&addr[..])
-                .await
-                .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))
-        };
-        let stream = timeout(self.limits.connect, op)
-            .await
-            .map_err(|_| TransportError::local(Diagnostic::ConnectTimeout))??;
+        let stream = connect_tcp(
+            lookup_host((self.host.as_str(), self.port)),
+            self.limits.connect,
+        )
+        .await?;
         stream
             .set_nodelay(true)
             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
@@ -403,4 +422,30 @@ fn correlation_id() -> Result<String, TransportError> {
         &hex[16..20],
         &hex[20..32]
     ))
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_failure_and_connect_deadline_preserve_wire_error() {
+        type Answers = io::Result<std::vec::IntoIter<std::net::SocketAddr>>;
+        let budget = Duration::from_millis(10);
+        let failed: Answers = Err(io::ErrorKind::NotFound.into());
+        let dns = connect_tcp(std::future::ready(failed), budget)
+            .await
+            .unwrap_err();
+        let stalled = connect_tcp(std::future::pending::<Answers>(), budget)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (dns.category, dns.code.as_str()),
+            (Diagnostic::DnsError, "UNAVAILABLE")
+        );
+        assert_eq!(
+            (stalled.category, stalled.code.as_str()),
+            (Diagnostic::ConnectTimeout, "UNAVAILABLE")
+        );
+    }
 }

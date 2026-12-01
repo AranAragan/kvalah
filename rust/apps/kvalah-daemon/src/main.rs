@@ -78,11 +78,15 @@ fn diagnostics(
             }
             let mut selected = serde_json::Map::new();
             selected.insert("runtime_identity".into(), evidence.unwrap_or(Value::Null));
+            selected.insert("daemon_arch".into(), json!(std::env::consts::ARCH));
+            selected.insert(
+                "machine".into(),
+                json!(data["machine"].as_str().filter(|s| !s.is_empty())),
+            );
             for name in [
                 "python",
                 "sidecar",
                 "platform",
-                "machine",
                 "package_sha256",
                 "backend_ok",
                 "torch",
