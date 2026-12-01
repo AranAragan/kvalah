@@ -106,7 +106,11 @@ async function main(){
         const pairObs={};
         for(const engine of pair%2?['rust','node']:['node','rust']){
           const args=[python,pkgRoot,scratch,kind,String(count)];
-          pairObs[engine]=engine==='node'?invoke(process.execPath,[self,'--node-sample',...args]):invoke(bin,args);
+          try {
+            pairObs[engine]=engine==='node'?invoke(process.execPath,[self,'--node-sample',...args]):invoke(bin,args);
+          } catch (cause) {
+            throw new Error(`supervisor matrix failed engine=${engine} kind=${kind} pair=${pair+1}/${pairs} release_calls=${count+10}`, {cause});
+          }
         }
         for(const key of ['probe','evidence','tokenized'])assert.deepEqual(pairObs.rust[key],pairObs.node[key],kind+': '+key);
         if(kind==='real'){

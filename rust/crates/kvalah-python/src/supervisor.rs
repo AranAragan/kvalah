@@ -22,10 +22,22 @@ const HISTORY: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     code: String,
+    cleanup: Option<CleanupDiagnostic>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanupDiagnostic {
+    origin: &'static str,
+    trigger: String,
+    stage: &'static str,
+    os_errno: Option<i32>,
+    os_kind: std::io::ErrorKind,
 }
 impl Error {
     pub fn new(code: &str) -> Self {
-        Self { code: code.into() }
+        Self {
+            code: code.into(),
+            cleanup: None,
+        }
     }
     pub fn code(&self) -> &str {
         &self.code
@@ -33,7 +45,15 @@ impl Error {
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.code)
+        f.write_str(&self.code)?;
+        if let Some(d) = &self.cleanup {
+            write!(
+                f,
+                " origin={} trigger={} stage={} errno={:?} kind={:?}",
+                d.origin, d.trigger, d.stage, d.os_errno, d.os_kind
+            )?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Error {}
@@ -147,7 +167,7 @@ struct State {
     pending: HashMap<String, Pending>,
     terminal: Option<Error>,
     stopping: bool,
-    reaped: bool,
+    cleanup_result: Option<Result<(), Error>>,
     events: VecDeque<Value>,
     logs: VecDeque<String>,
 }
@@ -158,7 +178,7 @@ struct Shared {
     write: SyncSender<Vec<u8>>,
 }
 impl Shared {
-    fn finish(&self, error: Error) {
+    fn finish(&self, error: Error, origin: &'static str) {
         {
             let mut s = self.state.lock().unwrap();
             if s.terminal.is_some() {
@@ -169,12 +189,22 @@ impl Shared {
                 let _ = pending.tx.try_send(Err(error.clone()));
             }
         }
-        let result = self.child.lock().unwrap().terminate();
+        let mut child = self.child.lock().unwrap();
+        let result = child.terminate().map(|_| ()).map_err(|cause| Error {
+            code: "SIDECAR_REAP_FAILED".into(),
+            cleanup: Some(CleanupDiagnostic {
+                origin,
+                trigger: error.code,
+                stage: child.termination_stage(),
+                os_errno: cause.raw_os_error(),
+                os_kind: cause.kind(),
+            }),
+        });
         let mut s = self.state.lock().unwrap();
-        if result.is_err() {
-            s.terminal = Some(Error::new("SIDECAR_REAP_FAILED"));
+        if let Err(failure) = &result {
+            s.terminal = Some(failure.clone());
         }
-        s.reaped = result.is_ok();
+        s.cleanup_result = Some(result);
         self.changed.notify_all();
     }
     fn send(&self, frame: Value) -> Result<(), Error> {
@@ -283,7 +313,7 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.shared.finish(Error::new("SIDECAR_EXIT"));
+        self.shared.finish(Error::new("SIDECAR_EXIT"), "owner_drop");
         self.join();
     }
 }
@@ -319,18 +349,23 @@ impl Supervisor {
         let output = thread::spawn(move || {
             let mut parser = JsonlDecoder::new(MAX_LINE);
             let mut buf = [0; 8192];
-            let reason = loop {
+            let (reason, origin) = loop {
                 match stdout.read(&mut buf) {
-                    Ok(0) => break parser.finish().err().unwrap_or(Error::new("SIDECAR_EXIT")),
+                    Ok(0) => {
+                        break (
+                            parser.finish().err().unwrap_or(Error::new("SIDECAR_EXIT")),
+                            "stdout_eof",
+                        );
+                    }
                     Ok(n) => {
                         if let Err(error) = parser.push(&buf[..n], |value| reader.message(value)) {
-                            break error;
+                            break (error, "stdout_frame");
                         }
                     }
-                    Err(_) => break Error::new("SIDECAR_EXIT"),
+                    Err(_) => break (Error::new("SIDECAR_EXIT"), "stdout_read"),
                 }
             };
-            reader.finish(reason);
+            reader.finish(reason, origin);
         });
         let writer = Arc::clone(&shared);
         let input = thread::spawn(move || {
@@ -341,7 +376,7 @@ impl Supervisor {
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(bytes) => {
                         if stdin.write_all(&bytes).is_err() {
-                            writer.finish(Error::new("SIDECAR_EXIT"));
+                            writer.finish(Error::new("SIDECAR_EXIT"), "stdin_write");
                             break;
                         }
                     }
@@ -355,7 +390,7 @@ impl Supervisor {
             if let Err(e) = read_stderr(stderr, |line| {
                 bounded(&mut logger.state.lock().unwrap().logs, line)
             }) {
-                logger.finish(e);
+                logger.finish(e, "stderr_read");
             }
         });
         let owner = Arc::new(Owner {
@@ -499,16 +534,18 @@ impl Supervisor {
         }
         let (state, _) = sh
             .changed
-            .wait_timeout_while(s, grace, |s| !s.reaped && s.terminal.is_none())
+            .wait_timeout_while(s, grace, |s| s.terminal.is_none())
             .unwrap();
         drop(state);
-        sh.finish(Error::new("SIDECAR_EXIT"));
+        sh.finish(Error::new("SIDECAR_EXIT"), "shutdown");
         self.owner.join();
-        if sh.state.lock().unwrap().reaped {
-            Ok(())
-        } else {
-            Err(Error::new("SIDECAR_REAP_FAILED"))
-        }
+        // A concurrent external Request::cancel can own the OS cleanup. Joining
+        // the stdio threads alone does not synchronize with that caller.
+        let state = sh
+            .changed
+            .wait_while(sh.state.lock().unwrap(), |s| s.cleanup_result.is_none())
+            .unwrap();
+        state.cleanup_result.clone().expect("cleanup completed")
     }
 }
 pub struct Request {
@@ -565,7 +602,7 @@ impl Request {
         {
             // Sidecar 0.4.0 cannot interrupt synchronous probe/import. Terminate only the
             // owned tree; waiters on this same child observe explicit cancellation.
-            self.owner.shared.finish(Error::new(code));
+            self.owner.shared.finish(Error::new(code), "request_abort");
         }
     }
     pub fn cancel(mut self) {

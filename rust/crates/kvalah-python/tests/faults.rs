@@ -153,6 +153,37 @@ fn closed_stdout_rejects_active_request() {
 }
 
 #[test]
+fn repeated_probe_release_and_eof_at_shutdown() {
+    // Use the real interpreter and sidecar argv, matching the matrix command
+    // sequence. EOF may arrive before this process has a waitable exit status.
+    let (_tmp, cfg) = fixture(
+        r#"
+import json, os, sys
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["cmd"] == "shutdown":
+        os.close(1)
+        break
+    result = {"backend": "mock-fixture"} if command["cmd"] == "probe" else {"resident": False}
+    print(json.dumps({"type": "result", "id": command["id"], "data": result}), flush=True)
+"#,
+    );
+    for round in 0..8 {
+        let s = Supervisor::spawn(cfg.clone()).unwrap();
+        s.call("probe", json!({"backend":"mock"}), WAIT).unwrap();
+        for _ in 0..13 {
+            assert_eq!(
+                s.call("release_model", json!({}), WAIT).unwrap(),
+                json!({"resident":false})
+            );
+        }
+        s.shutdown(Duration::from_secs(2))
+            .unwrap_or_else(|e| panic!("round {round}, shutdown: {e}"));
+        s.shutdown(Duration::ZERO).unwrap();
+    }
+}
+
+#[test]
 fn broken_stdin_rejects_next_request() {
     let (_tmp, mut cfg) = fixture(
         r#"

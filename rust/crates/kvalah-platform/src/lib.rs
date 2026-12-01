@@ -37,6 +37,7 @@ pub fn interpreter(path: &Path) -> io::Result<PathBuf> {
 
 pub struct OwnedProcess {
     child: Option<Box<dyn ChildWrapper>>,
+    termination_stage: &'static str,
     #[cfg(unix)]
     retired_error: Option<i32>,
     #[cfg(windows)]
@@ -69,6 +70,7 @@ impl OwnedProcess {
         }
         Ok(Self {
             child: Some(child),
+            termination_stage: "spawned",
             #[cfg(unix)]
             retired_error: None,
             #[cfg(windows)]
@@ -78,6 +80,11 @@ impl OwnedProcess {
 
     pub fn id(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
+    }
+
+    /// Last native cleanup operation. Contains no paths, command arguments or environment.
+    pub fn termination_stage(&self) -> &'static str {
+        self.termination_stage
     }
 
     pub fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
@@ -100,6 +107,7 @@ impl OwnedProcess {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
+        self.termination_stage = "signal_owned_tree";
         if let Err(error) = child.start_kill() {
             #[cfg(unix)]
             if error.raw_os_error() == Some(libc::EPERM) {
@@ -121,11 +129,13 @@ impl OwnedProcess {
             // The group wrapper can reap the leader before reporting a later wait
             // error. Retire signalling rights before wait so Drop cannot signal a
             // group whose numeric ID has since been reused.
+            self.termination_stage = "wait_owned_group";
             let result = self.child.take().expect("checked above").wait();
             self.retired_result(result)
         }
         #[cfg(windows)]
         {
+            self.termination_stage = "wait_owned_job";
             let status = child.wait()?;
             self.child = None;
             Ok(Some(status))
@@ -142,31 +152,55 @@ impl OwnedProcess {
 
     #[cfg(unix)]
     fn collect_after_eperm(&mut self) -> io::Result<Option<ExitStatus>> {
+        use std::time::{Duration, Instant};
+        // EOF can precede a waitable status. On Darwin a group of processes
+        // already exiting can reject the signal during this transition. Poll
+        // only kernel observations; expiry preserves the permission failure.
+        let deadline = Instant::now() + Duration::from_millis(500);
         let pid = self.id().expect("unreaped owner");
-        if !exited_leader(pid, true)? {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        self.termination_stage = "eperm_observe_owned_leader";
+        while !exited_leader(pid, true)? {
+            if !wait_for_exit_transition(deadline) {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
         }
         // Darwin can report EPERM for a group consisting only of the zombie
         // leader. Collect precisely this leader via the native child. Waiting on
         // the group could block on surviving members for which signalling failed.
         let mut leader = self.child.take().expect("unreaped owner").into_inner();
+        self.termination_stage = "eperm_wait_owned_leader";
         let result = leader.wait().and_then(|status| {
             loop {
                 // SAFETY: the saved positive PGID identifies a group to query.
                 // Signal zero cannot terminate or change even a recycled group.
-                if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
-                    return Err(io::Error::from_raw_os_error(libc::EPERM));
-                }
-                let error = io::Error::last_os_error();
+                let error = if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
+                    self.termination_stage = "eperm_retired_group_still_present";
+                    io::Error::from_raw_os_error(libc::EPERM)
+                } else {
+                    self.termination_stage = "eperm_query_retired_group";
+                    io::Error::last_os_error()
+                };
                 match error.raw_os_error() {
                     Some(libc::ESRCH) => return Ok(status),
-                    Some(libc::EINTR) => continue,
+                    Some(libc::EINTR | libc::EPERM) if wait_for_exit_transition(deadline) => {
+                        continue;
+                    }
                     _ => return Err(error),
                 }
             }
         });
         self.retired_result(result)
     }
+}
+
+#[cfg(unix)]
+fn wait_for_exit_transition(deadline: std::time::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+    true
 }
 
 #[cfg(unix)]
@@ -254,6 +288,21 @@ mod process_tests {
         drop(owner.child.as_mut().unwrap().stdin().take());
         assert!(exited_leader(pid, false).unwrap());
         assert!(owner.collect_after_eperm().unwrap().unwrap().success());
+        assert!(owner.terminate().unwrap().is_none());
+    }
+
+    #[test]
+    fn eperm_during_exit_waits_for_positive_leader_status() {
+        let mut owner = OwnedProcess::spawn(held_command()).unwrap();
+        let stdin = owner.child.as_mut().unwrap().stdin().take().unwrap();
+        let pid = owner.id().unwrap();
+        assert!(!exited_leader(pid, true).unwrap());
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(stdin);
+        });
+        assert!(owner.collect_after_eperm().unwrap().unwrap().success());
+        closer.join().unwrap();
         assert!(owner.terminate().unwrap().is_none());
     }
 
