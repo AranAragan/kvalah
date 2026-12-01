@@ -188,7 +188,8 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }:null;
     if(fusionWork&&fs.existsSync(path.join(fusionDir,'production-work')))managed();
     const fusionEvaluation=fusionWork?remoteEvaluation():null;
-    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork,fusionEvaluation,renewLog:createRenewJournal(path.join(dir,'fusion-renew.jsonl'))});
+    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork,fusionEvaluation,
+      renewLog:createRenewJournal(path.join(dir,'fusion-renew.jsonl')),connectionLog:createRenewJournal(path.join(dir,'worker-connection.jsonl'))});
     await new Promise((resolve,reject)=>{srv.once('error',reject);srv.listen(port,bindIp,()=>{srv.off('error',reject);resolve();});}).catch(e=>{
       fail('UNAVAILABLE',e.code==='EADDRINUSE'?`port ${port} is already in use on ${bindIp}`:'cannot listen: '+e.message);});
     server=srv;bind={ip:bindIp,port:srv.address().port};

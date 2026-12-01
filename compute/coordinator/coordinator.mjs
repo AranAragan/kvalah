@@ -137,7 +137,10 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
     db.prepare('update devices set session_id=?,session_started=?,last_heartbeat=? where id=?').run(sid,now(),now(),id);
     return {session_id:sid,state:d.state,server_time:now(),heartbeat_s:10};
   }
-  function checkSession(d,sid){if(!d.session_id||sid!==d.session_id){event('warn','device.session_conflict',{device:d.id});fail('SESSION_SUPERSEDED','another session of this installation is active');}}
+  function checkSession(d,sid){
+    if(!d.session_id)fail('SESSION_REQUIRED','start a session for this registered device');
+    if(sid!==d.session_id){event('warn','device.session_conflict',{device:d.id});fail('SESSION_SUPERSEDED','another session of this installation is active');}
+  }
   function heartbeat(id,{session_id,status,metrics,capabilities,runtime_version}={},signedAt){
     const d=authDevice(id,{allowPending:true});checkSession(d,session_id);
     const s=status&&typeof status==='object'?{state:String(status.state||'').slice(0,40),pause_reason:status.pause_reason?String(status.pause_reason).slice(0,60):null,
@@ -174,6 +177,7 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
     const variants=(Array.isArray(c.variants)?c.variants:[]).slice(0,8).map(v=>({profile_id:String(v.profile_id||'').slice(0,60),variant_id:String(v.variant_id||'').slice(0,40),files_digest:isHex64(v.files_digest)?v.files_digest:null}));
     return {backend:String(c.backend||'').slice(0,20),device_name:String(c.device_name||'').slice(0,60),precision:String(c.precision||'').slice(0,60),
       runtime:runtimeIdentity(c.runtime),runtime_version:typeof c.runtime_version==='string'?c.runtime_version.slice(0,160):null,
+      ...(typeof c.app_build==='string'&&/^[a-zA-Z0-9._+-]{1,80}$/.test(c.app_build)?{app_build:c.app_build}:{}),
       memory_total_bytes:Number.isFinite(c.memory_total_bytes)?c.memory_total_bytes:null,memory_free_bytes:Number.isFinite(c.memory_free_bytes)?c.memory_free_bytes:null,
       unified_memory:!!c.unified_memory,fusion_evaluation_v1:c.fusion_evaluation_v1===true,
       runtime_check:runtimeCheck(c.runtime_check),fusion_reliable_v1:c.fusion_reliable_v1===true,

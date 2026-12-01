@@ -84,6 +84,52 @@ function resultFor(f,m,value){
   return {file,record,result:{artifact,tokens,receipt}};
 }
 
+test('named slots and draft hash are stable across registration order, heartbeat and reconnect',t=>{
+  const f=fixture(t),q=f.queue(),options={...f.options,previewId:randomUUID()};
+  const db=f.registry.db;
+  const pointers=()=>['train_positions','fusion_accepted_progress_v1'].map(table=>db.prepare('SELECT * FROM '+table).all());
+  const before=pointers();
+  const preview=q.preview(options);
+  assert.deepEqual(preview.contract.slots.map(slot=>slot.device_id),['mac','rog']);
+  assert.equal(preview.contract.quorum,2);
+  assert.deepEqual(preview.contract.slots.map(slot=>slot.train_indices),[[0,1],[2,3]]);
+  f.devices.reverse();
+  f.advance(2000);
+  for(const device of f.devices){device.heartbeat_age_ms=3;device.capabilities.runtime_check.checked_at=f.now();}
+  assert.equal(q.preview(options).contract_sha256,preview.contract_sha256);
+  const mac=f.devices.pop();
+  assert.equal(mac.id,'mac');
+  const disconnected=q.preview(options);
+  assert.equal(disconnected.ready,false);
+  assert.deepEqual(disconnected.contract.slots.map(slot=>slot.device_id),['mac','rog']);
+  f.devices.unshift(mac);
+  const restored=q.preview(options);
+  assert.equal(restored.contract.id,preview.contract.id);
+  assert.equal(restored.contract_sha256,preview.contract_sha256);
+  assert.deepEqual(pointers(),before);
+  assert.equal(db.prepare('SELECT count(*) n FROM runs').get().n,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM fusion_round_contracts_v1').get().n,0);
+});
+
+test('a confirmed round rejects slot drift, duplicate devices and unchecked starts',t=>{
+  const f=fixture(t),q=f.queue(),options={...f.options,previewId:randomUUID()};
+  const proposed=q.preview(options);
+  const approve={...options,previewHash:proposed.contract_sha256};
+  assert.throws(()=>q.start(options),{code:'INVALID_SCHEMA'});
+  assert.throws(()=>q.preview({...options,devices:['rog','rog']}),{code:'INVALID_SCHEMA'});
+  assert.throws(()=>q.start({...approve,devices:['rog','mac']}),{code:'STALE'});
+  const initial=q.start(approve);
+  const saved=f.registry.db.prepare('SELECT sha256,record FROM fusion_round_contracts_v1 WHERE run=?');
+  const first=saved.get(initial.id);
+  assert.equal(first.sha256,proposed.contract_sha256);
+  assert.throws(()=>q.start({...approve,devices:['rog','mac']}),{code:'CONFLICT'});
+  assert.equal(q.start(approve).id,initial.id);
+  f.devices.reverse();
+  assert.equal(q.claim('mac',f.workers.mac).task.manifest.artifacts.find(a=>a.kind==='train').sha256,proposed.contract.slots[0].train_sha256);
+  assert.equal(q.claim('rog',f.workers.rog).task.manifest.artifacts.find(a=>a.kind==='train').sha256,proposed.contract.slots[1].train_sha256);
+  assert.deepEqual(saved.get(initial.id),first);
+});
+
 for(const order of [['mac','rog'],['rog','mac']])test(`sealed heterogeneous round commits exactly once with ${order[0]} first`,t=>{
   const f=fixture(t),q=f.queue();
   assert.throws(()=>q.preview({...f.options,quorum:1}),{code:'INVALID_SCHEMA'});

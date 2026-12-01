@@ -30,8 +30,11 @@ import {createStepOutbox,measuredTrainingMetrics} from '../fusion/training-evide
 import {createRenewJournal,createRenewObserver,transientRenew} from '../fusion/renew-diagnostics.mjs';
 const sleep=(ms,signal)=>delay(ms,undefined,{signal}).catch(error=>{if(error.name!=='AbortError')throw error;});
 const jitter=ms=>ms*(0.8+Math.random()*0.4);
+const connectionTerminal=new Set(['REVOKED','SESSION_SUPERSEDED','UNAUTHORIZED','BAD_SIGNATURE','UNSUPPORTED_PROTOCOL']);
+const connectionFailure=error=>connectionTerminal.has(error.code)||['SESSION_REQUIRED','CLOCK_SKEW','RATE_LIMITED','REPLAY'].includes(error.code)||
+  error.network||[500,503].includes(error.httpStatus);
 const FINAL=['STALE','CONFLICT','DUPLICATE_DIFFERENT','LEASE_EXPIRED','INVALID_SCHEMA','INVALID_TENSOR','NONFINITE','UPDATE_NORM_LIMIT','TOKEN_MISMATCH','HASH_MISMATCH','NOT_OWNER','FORBIDDEN_SCOPE','UNSUPPORTED_PROTOCOL','RUNTIME_MISMATCH','BAD_SIGNATURE'];
-export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient,memoryCalibrations=()=>[]}){
+export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient,memoryCalibrations=()=>[],refreshRuntime}){
   fs.mkdirSync(path.join(stateDir,'tasks'),{recursive:true});
   const outbox=createOutbox(path.join(stateDir,'outbox'),{now});
   const workerInstance=randomUUID();
@@ -50,15 +53,16 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   const cache=createArtifactCache(path.join(stateDir,'cache-v1',scope),{limitBytes:()=>governor.policy.cache_limit_gib*2**30,onEvent:(code,details)=>ev(code,details)});
   const serverNow=()=>now()+(client.offset||0);
   const nativeMlx=runtime?.backend==='mlx';
-  let runtimeMismatch=false;
-  const advertisedCapabilities=()=>({...capabilities(),...(runtimeMismatch?{runtime_check:null}:{}),
+  let runtimeMismatch=false,refreshingRuntime=null,runtimeRefreshNeeded=false;
+  const advertisedCapabilities=()=>({...capabilities(),...(runtimeMismatch||refreshingRuntime||runtimeRefreshNeeded?{runtime_check:null}:{}),
     fusion_evaluation_v1:['cuda','mlx'].includes(runtime?.backend),fusion_reliable_v1:true});
   const entries=()=>outbox.pending().filter(e=>e.scope===scope);
   const fusionScope='fusion:'+scope;
   const fusionEntries=()=>outbox.pending().filter(e=>e.scope===fusionScope);
   let fusionWaiting=null;
   const interrupted=new Set();
-  let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null,heartbeatRunning=false;
+  let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null;
+  let lastHeartbeat=null,heartbeatInFlight=null,maintenance=null,linkError=null,failures=0,retryAt=null,retryDelay=10000;
   let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null,sidecarLane=null,lastEvaluation=false;
   let loadedEvidence=null;
   const runtimeMode=()=>governor.policy.runtime_mode??(governor.policy.keep_warm?'warm':'cold');
@@ -87,13 +91,61 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   const publicTask=t=>({task_id:t.manifest.task_id,round:t.manifest.round,experiment_id:t.manifest.experiment_id,run_id:t.manifest.run_id,step:t.step||0,steps:t.manifest.local_steps,expected_tokens:t.manifest.expected_supervised_tokens,lease:t.lease?.snapshot??null,
     ...(t.evaluation?{kind:'evaluation-only'}:{})});
   function ev(code,details){onEvent({ts:now(),code,details});}
-  async function connect(){
-    setState('CONNECTING');
-    await client.syncTime();governor.setServerOffset(client.offset);
-    session=await client.post('/v2/devices/session',{});
-    if(session.state==='pending'){setState('CONNECTING','pending_approval');}
-    clearInterval(hb);hb=setInterval(()=>heartbeat().catch(()=>{}),10000);hb.unref?.();
-    await heartbeat();
+  function scheduleHeartbeat(ms){
+    clearTimeout(hb);
+    if(!stopping)hb=setTimeout(()=>void heartbeat(),ms).unref?.();
+  }
+  function failedConnection(error){
+    if(stopping)return;
+    linkError={at:now(),code:error.code??'UNAVAILABLE',...error.rpc};
+    recordRpcError('heartbeat.error',error);
+    if(connectionTerminal.has(error.code)){
+      ev('session.'+error.code.toLowerCase(),{code:error.code});
+      halt(error.code==='REVOKED'?'revoked':error.code==='SESSION_SUPERSEDED'?'session_superseded':error.code);
+      return;
+    }
+    if(error.code==='SESSION_REQUIRED')session=null;
+    failures++;
+    const backoff=failures>5?60000:Math.min(30000,jitter(2000*2**(failures-1)));
+    retryDelay=Math.round(Math.max(backoff,Math.min(60000,(error.retryAfter??0)*1000)));
+    retryAt=now()+retryDelay;
+    if(!current)setState('ERROR_RECOVERABLE',linkError.code);
+    if(!heartbeatInFlight)scheduleHeartbeat(retryDelay);
+  }
+  function checkRecoveredRuntime(){
+    if(!runtimeRefreshNeeded||!refreshRuntime||current||refreshingRuntime||stopping||!governor.decide({phase:'preflight'}).run)return;
+    // Keep control heartbeats alive while Python verifies the configured runtime in the background.
+    refreshingRuntime=Promise.resolve().then(()=>refreshRuntime(abort.signal)).then(ok=>{
+      runtimeMismatch=!ok;
+      if(!ok&&!stopping)ev('runtime.refresh_failed',{code:'RUNTIME_MISMATCH'});
+    },error=>{
+      runtimeMismatch=true;
+      if(!stopping)ev('runtime.refresh_failed',{code:error.code??'RUNTIME_MISMATCH'});
+    }).finally(()=>{runtimeRefreshNeeded=false;refreshingRuntime=null;});
+  }
+  function heartbeat(){
+    if(stopping)return;
+    if(heartbeatInFlight)return heartbeatInFlight;
+    heartbeatInFlight=exchangeHeartbeat().finally(()=>{
+      heartbeatInFlight=null;scheduleHeartbeat(retryDelay);
+    });
+    return heartbeatInFlight;
+  }
+  async function exchangeHeartbeat(){
+    try{
+      if(!session||linkError){
+        await client.syncTime({signal:abort.signal});governor.setServerOffset(client.offset);
+        if(!session)session=await client.post('/v2/devices/session',{},{signal:abort.signal});
+      }
+      if(linkError&&refreshRuntime)runtimeRefreshNeeded=true;
+      await sendHeartbeat();
+      lastHeartbeat=now();
+      if(linkError)ev('connection.recovered',{attempt:failures,code:linkError.code});
+      linkError=null;failures=0;retryAt=null;retryDelay=10000;
+      checkRecoveredRuntime();
+    }catch(error){failedConnection(error);return;}
+    if(!current&&session?.state==='active'&&!stopping&&!maintenance)
+      maintenance=maintainWorkerRecords().catch(error=>recordRpcError('heartbeat.maintenance_error',error)).finally(()=>{maintenance=null;});
   }
   async function reconcileAccepted(){
     const entries=[...outbox.awaitingAck(),...outbox.accepted()].filter(e=>e.scope===scope&&(e.result?.update_id||e.update_id)&&
@@ -110,19 +162,17 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         ...(st.round_state==='COMMITTED'?{state:'committed',closed_at:now()}:null)});
     }
   }
-  async function heartbeat(){
-    if(!session||heartbeatRunning||stopping)return;
-    heartbeatRunning=true;
+  async function sendHeartbeat(){
     const b=client.bytes;metrics.bytes_in=b.in;metrics.bytes_out=b.out;
     const caps=advertisedCapabilities();
-    try{
       const admission=governor.decide({phase:'admission'}),network=networkDecision();
       const disk=fs.statfsSync(stateDir);
       const sensors=governor.sensors,gpu=sensors?.gpu;
       const age=at=>Number.isFinite(at)?now()-at:null;
       const unified=nativeMlx?unifiedBudgetFromSensors(sensors,governor.policy):null;
       const r=await client.post('/v2/devices/heartbeat',{session_id:session.session_id,status:{state,pause_reason:reason,
-        eligible:admission.run&&network.run&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
+        eligible:admission.run&&network.run&&!runtimeMismatch&&!runtimeRefreshNeeded&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
+          (runtimeMismatch||runtimeRefreshNeeded?'runtime_identity':null)||
           (state==='BLOCKED_BY_TRAFFIC_POLICY'?'traffic_cap':null)},
         metrics:{...metrics,traffic_remaining:trafficRemaining(),temperature_c:governor.sensors?.gpu?.temperature_c??null,
           ram_available_bytes:sensors?.ram_available_bytes??sensors?.ram_free_bytes??null,
@@ -141,25 +191,22 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           fusion_temp_limit:governor.policy.temp_limit_c,fusion_cache_bytes:Math.min(governor.policy.cache_limit_gib*2**30,disk.bavail*disk.bsize)},
         capabilities:caps,runtime_version:caps.runtime_version},{signal:abort.signal});
       session.state=r.state;
-      if(!current&&session.state==='active'){
+  }
+  async function maintainWorkerRecords(){
+        const caps=advertisedCapabilities();
         await reconcileAccepted();
         if(client.features?.includes('fusion-work-v2'))await reconcileFusion();
         if(nativeMlx&&client.features?.includes('fusion-unified-memory-v1')&&governor.policy.fusion_training){
           const record=memoryCalibrations().find(x=>x.id&&!submittedCalibrations.has(x.id)&&x.profile?.digest===runtime.files_digest&&
-            hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null));
+            hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null)&&
+            (x.profile.runtime_fingerprint??null)===(caps.runtime_check?.evidence?.fingerprint??null));
           if(record)try{
             await client.post('/v2/fusion/work/calibration',{session_id:session.session_id,record,envelope:{record,signature:signJSON(identity.private_key,record)}},{signal:abort.signal});
             submittedCalibrations.add(record.id);
           }catch(error){ev('fusion.calibration_retry',{code:error.code??'UNAVAILABLE'});}
         }
-      }
-    }catch(e){
-      if(e.code==='SESSION_SUPERSEDED'||e.code==='REVOKED'){ev('session.'+e.code.toLowerCase(),{message:e.message});await halt(e.code==='REVOKED'?'revoked':'session_superseded');}
-      if(!stopping)recordRpcError('heartbeat.error',e);
-      throw e;
-    }finally{heartbeatRunning=false;}
   }
-  async function halt(why){stopping=true;abort.abort();setState('ERROR_RECOVERABLE',why);}
+  function halt(why){stopping=true;clearTimeout(hb);abort.abort();setState('ERROR_RECOVERABLE',why);}
   function recordRpcError(code,error,details={}){
     if(error.rpc)lastRpcError={at:now(),...error.rpc,...details};
     ev(code,{code:error.code,...error.rpc,...details});
@@ -397,7 +444,11 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     try{
       const probe=await sc.call('probe',{backend:runtime.backend}).promise;
       return assertLoadedRuntime(checkedRuntimeProbe(probe,runtime),expected);
-    }catch(error){runtimeMismatch=error.code==='RUNTIME_MISMATCH';throw error;}
+    }catch(error){
+      runtimeMismatch=error.code==='RUNTIME_MISMATCH';
+      if(runtimeMismatch&&refreshRuntime)runtimeRefreshNeeded=true;
+      throw error;
+    }
     finally{clearTimeout(timer);}
   }
   async function verifyAssignmentRuntime(expected,signal){
@@ -828,10 +879,11 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   }
   async function main(){
     let backoff=2000;
+    await heartbeat();
     while(!stopping){
       try{
-        if(!session)await connect();
-        if(session.state==='pending'){setState('CONNECTING','pending_approval');await sleep(5000,abort.signal);await heartbeat().catch(()=>{});continue;}
+        if(!session||linkError){await sleep(1000,abort.signal);continue;}
+        if(session.state==='pending'){setState('CONNECTING','pending_approval');await sleep(2000,abort.signal);continue;}
         if(networkDecision().run&&await remoteEvaluation.reconcile(session.session_id,abort.signal)){backoff=2000;continue;}
         const pending=entries()[0];
         if(pending){await deliver(pending);continue;}
@@ -839,6 +891,10 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         const network=networkDecision();
         if(d.run&&!network.run){if(network.reason==='traffic_cap')blockedByTraffic();else setState('PAUSED',network.reason);await sleep(2000,abort.signal);continue;}
         if(!d.run){setState('PAUSED',d.reason);await sleep(2000,abort.signal);continue;}
+        if(runtimeMismatch||runtimeRefreshNeeded){
+          setState('PAUSED',runtimeMismatch?'RUNTIME_MISMATCH':'runtime_checking');
+          await sleep(1000,abort.signal);continue;
+        }
         if(await remoteEvaluation.claim({session:session.session_id,signal:abort.signal,onJob:job=>{current=job;},
           execute:(m,lease,args,check)=>train(m,null,null,lease,args,check),onPreparing:()=>setState('PREPARING','fetching_artifacts')})){backoff=2000;continue;}
         if(governor.policy.fusion_training&&client.features?.includes('fusion-work-v2')&&await claimFusion()){backoff=2000;continue;}
@@ -852,15 +908,15 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         if(!r.task){
           const waiting=governor.policy.fusion_training&&r.reason==='no_running_experiment'?fusionWaiting:null;
           setState(waiting||r.reason==='waiting_round'?'WAITING_ROUND':'IDLE',waiting?.code??r.reason);
+          backoff=2000;
           await sleep(jitter(Math.min(30,r.retry_after_s||5)*1000),abort.signal);continue;
         }
         await runTask(r.task,r.signature);
         backoff=2000;
       }catch(e){
         if(stopping)break;
-        if(['REVOKED','SESSION_SUPERSEDED'].includes(e.code)){await halt(e.code==='REVOKED'?'revoked':'session_superseded');break;}
+        if(connectionFailure(e)){failedConnection(e);continue;}
         setState('ERROR_RECOVERABLE',e.code||'error',{message:e.message});ev('worker.error',{code:e.code,message:e.message});
-        if(e.code==='CLOCK_SKEW')await client.syncTime().catch(err=>recordRpcError('clock.error',err));
         if(e.rpc)recordRpcError('rpc.error',e);
         await sleep(jitter(backoff),abort.signal);backoff=Math.min(30000,backoff*2);
       }
@@ -868,7 +924,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   }
   return {
     start(){if(!loop){stopping=false;abort=new AbortController();
-      loop=main().finally(async()=>{await closeSidecar();stepOutbox?.close();stepOutbox=null;loop=null;});}return loop;},
+      loop=main().finally(async()=>{await closeSidecar();await Promise.allSettled([refreshingRuntime,maintenance,heartbeatInFlight]);stepOutbox?.close();stepOutbox=null;client.close?.();loop=null;});}return loop;},
     async stop(){
       stopping=true;setState('STOPPING',current?'safe_boundary':null);
       const job=current;
@@ -876,10 +932,13 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       abort.abort();
       try{sidecar?.send({cmd:'stop',id:'*',reason:'stopping'});}catch{}
       const grace=setTimeout(()=>sidecar?.kill(),12000);
-      await loop?.catch(()=>{});clearTimeout(grace);clearInterval(hb);client.close?.();governor.save();
+      await loop?.catch(()=>{});clearTimeout(grace);clearTimeout(hb);client.close?.();governor.save();
       setState('STOPPED');
     },
-    get state(){return {state,reason,task:current?publicTask(current):null,metrics:{...metrics},last_accepted:lastAccepted,outbox:entries().length,last_rpc_error:lastRpcError,session:session?{state:session.state}:null,runtime_evidence:loadedEvidence};},
+    get state(){return {state,reason,task:current?publicTask(current):null,metrics:{...metrics},last_accepted:lastAccepted,outbox:entries().length,last_rpc_error:lastRpcError,session:session?{state:session.state}:null,runtime_evidence:loadedEvidence,
+      connection:{state:linkError?(stopping?'BLOCKED':'RETRY_WAIT'):lastHeartbeat?'CONNECTED':'CONNECTING',
+        last_heartbeat_at:lastHeartbeat,error:linkError,retry_at:retryAt,attempt:failures,
+        protocol_version:client.protocolVersion??null,runtime_checking:runtimeRefreshNeeded||!!refreshingRuntime}};},
     outbox,client
   };
 }

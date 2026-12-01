@@ -91,8 +91,8 @@ function setTheme(value){preferredTheme=value;localStorage.setItem('local-codex-
 setTheme(preferredTheme);
 if(innerWidth<760||localStorage.getItem('local-codex-side')==='closed')document.body.classList.add('side-closed');
 function toast(text){$('#toast').textContent=text;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),5000);}
-async function api(route,data){
-  const response=await fetch(route,data===undefined?{headers:{'X-Local-Token':token}}:{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data)});
+async function api(route,data,{signal}={}){
+  const response=await fetch(route,data===undefined?{signal,headers:{'X-Local-Token':token}}:{signal,method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data)});
   const result=await response.json();if(!response.ok)throw Object.assign(Error(result.error||t('error.request')),{code:result.code,status:response.status,details:result.details});return result;
 }
 let lastStatus=null;

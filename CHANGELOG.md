@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0-fusion.1.dev.8-hotfix.1] - 2026-12-01
+
+- Bind named Workers to explicit numbered slots and require confirmation of the current round preview.
+- Keep Compute state visible during startup and brief connection failures. Recover signed heartbeats with bounded retries and display connection diagnostics.
+- Publish a distinct build identifier while retaining the dev.8 runtime identity and compatible calibration keys.
+
 - Build macOS packages on macOS and verify Unix metadata, nested signing, notarization and LaunchServices startup from the final ARM64 ZIP before distribution.
 
 ## [0.10.0-fusion.1.dev.8] - 2026-12-01

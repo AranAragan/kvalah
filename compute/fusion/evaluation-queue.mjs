@@ -43,7 +43,8 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
   const findDevice=id=>devices().find(d=>d.id===id);
   const activeDevice=(id,session)=>{
     const device=authDevice(id);
-    if(!device.session_id||device.session_id!==session)fail('SESSION_SUPERSEDED','evaluation requires the current Worker session');
+    if(!device.session_id)fail('SESSION_REQUIRED','start a session before evaluation');
+    if(device.session_id!==session)fail('SESSION_SUPERSEDED','evaluation requires the current Worker session');
     return device;
   };
   function calibration(f){

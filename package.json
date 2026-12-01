@@ -3,6 +3,7 @@
   "productName": "kvalah",
   "desktopName": "kvalah.desktop",
   "version": "0.10.0-fusion.1.dev.8",
+  "kvalahBuild": "0.10.0-fusion.1.dev.8-hotfix.1",
   "description": "Reliable local coding agent for open models (Ollama, LM Studio, llama.cpp, vLLM) on a single home GPU",
   "license": "MIT",
   "author": {

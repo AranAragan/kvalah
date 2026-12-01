@@ -380,20 +380,21 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         return {id,trusted};
       });
     },
-    preview({expertId,devices:assigned=[],quorum=1,schedule,estimatedTrainBytes,...cfg}){
+    preview({expertId,devices:assigned=[],quorum=1,schedule,estimatedTrainBytes,previewId,...cfg}){
       let expert=registry.get(expertId);
       const plan=trainingPlan(schedule),at=now(),registered=devices(),inUse=busyDevices();
       if(![1,2,3].includes(quorum)||!Number.isSafeInteger(estimatedTrainBytes)||estimatedTrainBytes<1)fail('INVALID_SCHEMA','invalid estimate');
       cfg.devices=assigned;cfg.quorum=quorum;
       if(cfg.controlled){
         if(assigned.length!==quorum||new Set(assigned).size!==quorum)fail('INVALID_SCHEMA','quorum must match the named workers');
+        if(previewId!==undefined&&(typeof previewId!=='string'||!uuid.test(previewId)))fail('INVALID_SCHEMA','invalid controlled Fusion preview ID');
         expert=tx(()=>readyExpert(expert,quorum,plan.partition));
         expert=registry.trainingBase(expertId);
         const progress=acceptedPosition(expert),position=cfg.trainCount-progress.index<quorum*expert.training.grad_accum?{epoch:progress.epoch+1,index:0}:progress;
         cfg.plan={...plan,tokens:0,endEpoch:position.epoch+plan.epochs};
         const round=planData(expert,cfg,position,assigned,{put:sha256});
         if(!round)fail('DATASET_REQUIRED','no complete Train shard per named worker');
-        const id=randomUUID();
+        const id=previewId??randomUUID();
         const result=pinnedPlan(id,expert,{...cfg,...round,parent:expert.checkpoint.hash,parentVersion:expert.version,
           weight:{bytes:fs.statSync(registry.weightFile(expert.checkpoint.hash)).size}},registered,at,inUse);
         return {ready:result.ready,sealable:result.sealable,preview_id:id,contract:result.contract,contract_sha256:result.sha256,
@@ -452,7 +453,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       if(!isHex64(modelDigest)||!Number.isInteger(maxLength)||maxLength<2||maxLength>8192||![1,2,3].includes(quorum)||
         !Array.isArray(devices)||devices.length&&devices.length!==quorum||new Set(devices).size!==devices.length)
         fail('INVALID_SCHEMA','invalid Fusion run configuration');
-      if(controlled&&(!devices.length||Boolean(previewId)!==Boolean(previewHash)||previewId&&(!uuid.test(previewId)||!isHex64(previewHash))))
+      if(controlled&&(!devices.length||typeof previewId!=='string'||!uuid.test(previewId)||!isHex64(previewHash)))
         fail('INVALID_SCHEMA','invalid controlled Fusion preview');
       const plan=trainingPlan(schedule);
       if(!Array.isArray(validation)||!validation.length||typeof dataset!=='string'||!Number.isSafeInteger(trainCount)||trainCount<quorum)
@@ -474,8 +475,10 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         const previous=get(id);
         if(previous){
           const prior=db.prepare('SELECT sha256 FROM fusion_round_contracts_v1 WHERE id=?').get(`${id}:1`);
-          if(previous.expert!==expertId||prior?.sha256!==previewHash)fail('CONFLICT','this round ID belongs to another contract');
-          return {id,status:previous.status,round:roundOf(decode(previous.config))};
+          const config=decode(previous.config);
+          if(previous.expert!==expertId||prior?.sha256!==previewHash||hashJSON(config.devices)!==hashJSON(devices))
+            fail('CONFLICT','this round ID belongs to another contract');
+          return {id,status:previous.status,round:roundOf(config)};
         }
         let expert=registry.get(expertId);
         if(expert.base.backbone_sha256!==modelDigest)fail('MODEL_UNVERIFIED','invalid Fusion backbone');

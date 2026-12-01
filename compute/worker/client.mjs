@@ -150,10 +150,11 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
       if(receivedPayload)onTraffic(receivedPayload,'in');
     }
   }
-  let features=[];
+  let features=[],protocolVersion=null;
   return {
-    async syncTime({signal}={}){const t0=Date.now();const r=await request('GET','/v2/health/live',{signed:false,signal});const t1=Date.now();offset=r.server_time-(t0+t1)/2;features=Array.isArray(r.features)?r.features:[];return offset;},
+    async syncTime({signal}={}){const t0=Date.now();const r=await request('GET','/v2/health/live',{signed:false,signal});const t1=Date.now();offset=r.server_time-(t0+t1)/2;features=Array.isArray(r.features)?r.features:[];protocolVersion=r.protocol_version??null;return offset;},
     get features(){return [...features];},
+    get protocolVersion(){return protocolVersion;},
     get offset(){return offset;},get bytes(){return {in:bytesIn,out:bytesOut};},fingerprint:pin,endpoint,
     close(){controlAgent.destroy();transferAgent.destroy();},
     post:(p,body,o)=>request('POST',p,{body:body??{},...o}),

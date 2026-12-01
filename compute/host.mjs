@@ -5,12 +5,15 @@ import {createController} from './controller.mjs';
 const dir=process.env.KVALAH_COMPUTE_DIR;
 if(!dir||!process.send){console.error('compute host must be started by the Kvalah server');process.exit(2);}
 const pending=new Map(),requests=new Map();let seq=0;
+let booting=true,closing=false;
 // Secret box backed by Electron safeStorage in the desktop main process (DPAPI / Keychain), relayed by the server.
 function up(op,data){const id='s'+(++seq);process.send({type:'secret',id,op,data});return new Promise((resolve,reject)=>{const t=setTimeout(()=>{pending.delete(id);reject(Error('secret store did not answer'));},10000);pending.set(id,{resolve,reject,t});});}
 let secretAvailable=false;
 const secretBox={get available(){return secretAvailable;},scheme:'electron-safeStorage',seal:s=>up('seal',s),open:s=>up('open',s)};
 const ctl=createController({dir,secretBox,log:m=>process.stderr.write('[compute] '+m+'\n')});
 async function shutdown(){
+  if(closing)return;
+  closing=true;
   for(const request of requests.values())request.abort();
   await ctl.shutdown().catch(()=>{});
   process.exit(0);
@@ -25,10 +28,14 @@ process.on('message',async m=>{
   if(m.type==='request'){
     const controller=m.cancellable?new AbortController():null;
     if(controller)requests.set(m.id,controller);
-    try{const data=await ctl.handle(m.method,m.route,m.body||{},{signal:controller?.signal,
+    try{
+      const bootSnapshot=m.method==='GET'&&['state','diagnostics'].includes(m.route);
+      if(!bootSnapshot)await booted;
+      controller?.signal.throwIfAborted();
+      const data=await ctl.handle(m.method,m.route,m.body||{},{signal:controller?.signal,
       onEvent:event=>{if(m.stream&&event.type==='fusion_text'&&!controller?.signal.aborted)
         process.send({type:'request-event',id:m.id,event});}});
-      process.send({type:'response',id:m.id,ok:true,data});}
+      process.send({type:'response',id:m.id,ok:true,data:bootSnapshot&&booting?{...data,startup:'CHECKING_RUNTIME'}:data});}
     catch(e){process.send({type:'response',id:m.id,ok:false,error:{code:e.code||'INTERNAL',message:String(e.message||e).slice(0,500),status:e.status||(e.code?400:500),
       ...(m.route==='fusion/memory-preflight'&&e.details?{details:e.details}:null)}});}
     finally{requests.delete(m.id);}
@@ -37,7 +44,9 @@ process.on('message',async m=>{
 ctl.onEvent(e=>{try{process.send({type:'event',event:e});}catch{}});
 process.on('disconnect',shutdown);
 for(const s of ['SIGTERM','SIGINT'])process.on(s,shutdown);
-up('available').then(v=>{secretAvailable=v===true;}).catch(()=>{secretAvailable=false;}).finally(async()=>{
-  await ctl.boot().catch(e=>process.stderr.write('[compute] boot: '+e.message+'\n'));
-  process.send({type:'ready'});
-});
+const booted=up('available').then(v=>{secretAvailable=v===true;}).catch(()=>{secretAvailable=false;})
+  .then(()=>{if(!closing)return ctl.boot();})
+  .catch(e=>process.stderr.write('[compute] boot: '+e.message+'\n'))
+  .finally(()=>{booting=false;});
+// State reads require IPC readiness, even during a slow Python import or Coordinator startup.
+process.send({type:'ready'});

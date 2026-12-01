@@ -67,7 +67,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       async stop(ms){try{return await inner.stop(ms);}finally{release();}},
       kill(){inner.kill();release();},send:m=>inner.send(m),get running(){return inner.running;}};
   }
-  let identity=null,worker=null,workerState=null,stopping=false,service=null,lastError=null;
+  let identity=null,worker=null,workerState=null,workerStarting=null,lastConnection=null,stopping=false,service=null,lastError=null;
   let revision=0,downloadOffer=null;
   let stopSensors=[];
   const lastMemory=async()=>gov.sensors;
@@ -155,27 +155,41 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
     return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
-      runtime,runtime_check:checked,
+      runtime,runtime_check:checked,app_build:app.kvalahBuild??null,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
       preflight_peak_bytes:st.preflight?.peak_reserved_bytes??st.preflight?.mlx_peak_bytes??null,
       variants:st.model?[{profile_id:st.profile_id,variant_id:st.model.variant_id,files_digest:st.model.files_digest}]:[],
       runtime_version:[`kvalah-compute/${p.sidecar||'?'}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
   }
-  async function startWorker(){
+  function startWorker(){
     if(worker)return;
+    workerStarting??=launchWorker().finally(()=>{workerStarting=null;});
+    return workerStarting;
+  }
+  async function launchWorker(){
     const id=await ensureIdentity();
+    if(shuttingDown)return;
     gov.setEnabled(true);sensorsOn();
     const extraEnv=testMode()?{KVALAH_COMPUTE_TEST:'1'}:{};
-    worker=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
+    const active=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
       runtime:{python:st.runtime.python,backend:st.runtime.backend,appVersion:app.version,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
       capabilities,startSidecar:lockedSidecar,memoryCalibrations:()=>(st.fusion_calibrations??[]).filter(r=>r.method===MLX_MEMORY_METHOD&&r.expires_at>now()),
+      refreshRuntime:async signal=>await setRuntime(st.runtime,signal,{reconnect:false,stopExisting:false})&&setup().length===0,
       onState:s=>{workerState=s;const ds=worker?.state?.session?.state;if(ds&&st.link&&ds!==st.link.device_state){st.link={...st.link,device_state:ds};save();ev('info','link.state',{state:ds});}},
       onEvent:e=>{if(e.code==='sidecar.log')return;ev(/error|failed|rejected|lost/.test(e.code)?'warn':'info',e.code,e.details||{});
         if(e.code==='session.revoked'){st.link={...st.link,device_state:'revoked'};save();}}});
+    worker=active;lastConnection=null;
     ev('info','worker.started',{endpoint:st.link.endpoint});
-    worker.start().catch(e=>{lastError={code:e.code||'ERROR',message:e.message};ev('error','worker.crashed',lastError);}).finally(()=>{worker=null;workerState=null;});
+    active.start().catch(e=>{lastError={code:e.code||'ERROR',message:e.message};ev('error','worker.crashed',lastError);}).finally(()=>{
+      if(worker!==active)return;
+      const ended=active.state;
+      lastConnection=ended.connection;
+      if(!stopping&&ended.state==='ERROR_RECOVERABLE')lastError={code:ended.reason,at:now()};
+      worker=null;workerState=null;
+    });
   }
   async function stopWorker(){
+    await workerStarting?.catch(()=>{});
     const w=worker;if(!w)return;
     stopping=true;ev('info','worker.stopping',{});
     try{await w.stop();}finally{stopping=false;worker=null;workerState=null;gov.save();ev('info','worker.stopped',{});}
@@ -185,7 +199,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const want=st.participation&&st.link&&consentFor(st.link)&&setup().length===0&&(!st.setup_requested||st.link.device_state==='active');
     gov.setEnabled(!!want);
     if(want&&!worker){lastError=null;await startWorker();}
-    if(!want&&worker)await stopWorker();
+    if(!want&&(worker||workerStarting))await stopWorker();
     if(!want&&!st.setup_requested&&!service?.info().running&&!inferenceRequests)sensorsOff();
     return snapshot();
   }
@@ -198,12 +212,12 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       return await sc.call(command,args).promise;
     }finally{signal?.removeEventListener('abort',cancel);}
   }
-  async function setRuntime({python,backend},signal,{reconnect=true}={}){
+  async function setRuntime({python,backend},signal,{reconnect=true,stopExisting=true}={}){
     if(typeof python!=='string'||!path.isAbsolute(python))fail('INVALID_SCHEMA','choose the Python executable of the compute runtime (absolute path)');
     if(!fs.existsSync(python))fail('NOT_FOUND','file not found: '+python);
     const allowed=testMode()?['cuda','mlx','torch-cpu-test','mock']:['cuda','mlx'];
     const b=backend||(platform==='darwin'?'mlx':'cuda');if(!allowed.includes(b))fail('INVALID_SCHEMA','backend must be '+allowed.join(' or '));
-    if(worker)await stopWorker();
+    if(stopExisting&&(worker||workerStarting))await stopWorker();
     const sc=startSidecar({python,threads:1,extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}});
     const timeout=AbortSignal.timeout(60000),probeSignal=signal?AbortSignal.any([signal,timeout]):timeout;
     let probe;try{probe=await sidecarCall(sc,'probe',{backend:b},probeSignal);}catch(e){probe={backend_ok:false,backend_error:{code:e.code||'SIDECAR_ERROR',message:e.message}};}finally{await sc.stop(5000).catch(()=>sc.kill());}
@@ -664,7 +678,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   function snapshot(){
     const d=derived(),w=worker?.state;
     const decision=gov.decide();
-    return {version:VERSION,revision:++revision,test_mode:testMode(),platform,state:d.state,reason:d.reason,missing:d.missing||setup(),participation:st.participation,manual_pause:st.manual_pause,
+    return {version:VERSION,app_version:app.version,app_build:app.kvalahBuild??null,revision:++revision,test_mode:testMode(),platform,state:d.state,reason:d.reason,missing:d.missing||setup(),participation:st.participation,manual_pause:st.manual_pause,
       preparation:preparation.state,download_offer:preparation.state.reason==='DOWNLOAD_APPROVAL'?downloadOffer:null,
       consent:{required:!!st.link&&!consentFor(st.link),current:consentFor(st.link)||null,text:consentText(),history:st.consents.slice(-10)},
       policy:gov.policy,nominal_monthly_hours:nominalMonthlyHours(gov.policy),budget:gov.budget(),month:gov.month(),measured:gov.measured(),
@@ -674,7 +688,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       runtime:st.runtime?{...st.runtime,installed_sidecar:FUSION_SIDECAR_VERSION,loaded_evidence:w?.runtime_evidence??null}:null,model:st.model?(({file_list,...m})=>m)(st.model):null,preflight:st.preflight,
       link:st.link,identity:identity?{device_id:identity.device_id,key_fingerprint:identity.key_fingerprint,secret_store:identity.secret_store}:null,
       worker:w?{state:w.state,reason:w.reason,task:w.task,metrics:w.metrics,last_accepted:w.last_accepted,outbox:w.outbox,last_rpc_error:w.last_rpc_error,session:w.session}:null,
-      last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
+      connection:w?.connection??lastConnection,last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
   }
   const memoryDetails=s=>({ram_free_bytes:s.ram_free_bytes??null,ram_available_bytes:s.ram_available_bytes??s.ram_free_bytes??null,
     ram_reclaimable_bytes:s.ram_reclaimable_bytes??null,ram_total_bytes:s.ram_total_bytes??null,ram_observed_at:s.ram_observed_at??null,
@@ -700,12 +714,14 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       preflight:st.preflight?{ok:!!st.preflight.ok,max_length:st.preflight.max_length??null,step_s:st.preflight.step_s??null,model_load_s:st.preflight.model_load_s??null}:null,
       decision:{run:gov.decide().run,reason:gov.decide().reason},budget:gov.budget(),
       sensors:{...memoryDetails(s),at:s.at??null},
+      app_version:app.version,app_build:app.kvalahBuild??null,connection:w?.connection??lastConnection,
       worker:w?{state:w.state,reason:safeId(w.reason),outbox:w.outbox,task:w.task,metrics:w.metrics,last_rpc_error:w.last_rpc_error?eventDetails(w.last_rpc_error):null}:null,
       preparation:preparation.state,
       events:events.slice().reverse().map(e=>({seq:e.seq,ts:e.ts,severity:e.severity,code:e.code,details:eventDetails(e.details)}))};
   }
   async function boot(){
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
+    if(shuttingDown)return;
     if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version)){
       try{await setRuntime(st.runtime,undefined,{reconnect:false});}
       catch(e){
@@ -713,6 +729,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
         save();ev('warn','runtime.metadata_unavailable',{code:e.code});
       }
     }
+    if(shuttingDown)return;
     if(st.lab?.was_running&&st.lab.bind_ip)await labStart({bind_ip:st.lab.bind_ip,port:st.lab.port}).catch(e=>ev('warn','lab.autostart_failed',{message:e.message}));
     // Participation never auto-starts across app restarts without the consent record; with it, it resumes.
     await reconcile().catch(e=>{lastError={code:e.code,message:e.message};});

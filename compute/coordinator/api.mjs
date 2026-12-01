@@ -10,7 +10,7 @@ import {requestPayload,verifyBytes} from '../protocol/sign.mjs';
 import {MAX_UPDATE_BYTES} from './coordinator.mjs';
 import {EVALUATION_FEATURE} from '../fusion/evaluation-protocol.mjs';
 export const MAX_JSON=64*1024,SKEW_MS=120*1000;
-export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},renewLog=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null}){
+export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},renewLog=()=>{},connectionLog=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null}){
   let inflight=0,payloads=0;const buckets=new Map();
   function rate(id){
     const t=now(),b=buckets.get(id)||{tokens:ratePerSec*2,at:t};
@@ -42,6 +42,7 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
   const json=(res,code,obj,headers={})=>{const b=Buffer.from(JSON.stringify(obj));res.writeHead(code,{'content-type':'application/json','content-length':b.length,'cache-control':'no-store',...headers});res.end(b);};
   async function handle(req,res){
     const renewal=req.method==='POST'&&/^\/v2\/fusion\/(work|evaluation)\/([\da-f-]{36})\/renew(?:\?|$)/.exec(req.url);
+    const connection=req.method==='POST'&&/^\/v2\/devices\/(session|heartbeat)$/.exec(req.url);
     const requestId=renewal&&String(req.headers['x-kc-request-id']??'');
     const cid=requestId&&/^[\da-f-]{36}$/.test(requestId)?requestId:randomBytes(6).toString('hex');
     const started=performance.now();
@@ -49,6 +50,8 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
     const outcome=(status,code,stage)=>{
       if(renewal)renewLog({assignment_id:renewal[2],kind:renewal[1],device_id:device,correlation_id:cid,at:now(),
         status,code,stage,duration_ms:Math.round(performance.now()-started),source:'coordinator'});
+      if(connection&&(status!==200||connection[1]==='session'))connectionLog({operation:connection[1],device_id:device,
+        correlation_id:cid,at:now(),status,code,stage,duration_ms:Math.round(performance.now()-started)});
     };
     if(inflight>=maxConcurrent){outcome(503,'UNAVAILABLE','limit');return json(res,503,errorBody(new ComputeError('UNAVAILABLE','busy'),cid),{'retry-after':'2'});}
     let reservedPayload=false;
@@ -95,7 +98,8 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
         const device=coord.authDevice(dev);
         if(fusionWork.calibration&&req.method==='POST'&&p==='/v2/fusion/work/calibration'){
           const input=parse();
-          if(!device.session_id||device.session_id!==input.session_id)fail('SESSION_SUPERSEDED','calibration requires the current Worker session');
+          if(!device.session_id)fail('SESSION_REQUIRED','start a session before sending a calibration');
+          if(device.session_id!==input.session_id)fail('SESSION_SUPERSEDED','calibration requires the current Worker session');
           return json(res,200,fusionWork.calibration(dev,input.record,input.envelope));
         }
         if(req.method==='POST'&&p==='/v2/fusion/work/claim')return json(res,200,fusionWork.claim(dev,parse()));
@@ -128,7 +132,10 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
         coord.authDevice(dev);
         return json(res,200,fusion.result(dev,m[1],url.searchParams.get('sha256'),Number(url.searchParams.get('tokens')),body));
       }
-      if(req.method==='POST'&&p==='/v2/devices/session')return json(res,200,coord.startSession(dev));
+      if(req.method==='POST'&&p==='/v2/devices/session'){
+        const result=coord.startSession(dev);
+        outcome(200,null,'response');return json(res,200,result);
+      }
       if(req.method==='GET'&&p==='/v2/devices/state')return json(res,200,{state:coord.authDevice(dev,{allowPending:true}).state});
       if(req.method==='POST'&&p==='/v2/devices/heartbeat')return json(res,200,coord.heartbeat(dev,parse(),Number(req.headers['x-kc-ts'])));
       if(req.method==='POST'&&p==='/v2/tasks/claim'){
@@ -152,6 +159,8 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
     }finally{inflight--;if(reservedPayload)payloads--;}
   }
   const server=https.createServer({cert,key,minVersion:'TLSv1.2'},handle);
+  server.on('tlsClientError',error=>connectionLog({operation:'tls',at:now(),status:null,device_id:null,
+    code:typeof error.code==='string'&&/^[A-Z0-9_]{1,80}$/.test(error.code)?error.code:'TLS_ERROR'}));
   server.headersTimeout=10000;server.requestTimeout=60000;server.keepAliveTimeout=5000;server.maxHeadersCount=40;
   server.setTimeout(65000);
   return server;
