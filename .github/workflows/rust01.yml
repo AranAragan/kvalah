@@ -172,7 +172,7 @@ jobs:
             cd rust
             cargo build --locked --release -p kvalah-storage --features fault-injection --example storage_probe
           )
-          KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE" node rust/tests/rust03/matrix.mjs +            "rust/target/release/examples/storage_probe$ext" "$RUST01_EVIDENCE/storage.json"
+          KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE" node rust/tests/rust03/matrix.mjs "rust/target/release/examples/storage_probe$ext" "$RUST01_EVIDENCE/storage.json"
       - name: Native ARM64 Rust 1.89.0 build
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
