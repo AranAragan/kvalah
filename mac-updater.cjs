@@ -181,8 +181,11 @@ async function prepareBundle(zipFile,staging,version,{log=()=>{}}={}){
   await fsp.rm(staging,{recursive:true,force:true});await fsp.mkdir(staging,{recursive:true});
   await run('/usr/bin/ditto',['-x','-k',zipFile,staging]);
   const app=await findApp(staging);if(!app)throw Error('no .app in '+path.basename(zipFile));
-  const got=(await run('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw','-o','-',path.join(app,'Contents','Info.plist')])).trim();
-  if(got!==version)throw Error('bundle version '+got+' ≠ '+version);
+  const contents=path.join(app,'Contents');
+  const embedded=JSON.parse(await fsp.readFile(path.join(contents,'Resources','app','package.json'),'utf8')).version;
+  if(embedded!==version)throw Error('app version '+embedded+' ≠ '+version);
+  const got=(await run('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw','-o','-',path.join(contents,'Info.plist')])).trim();
+  if(got!==version && got!==version.split(/[-+]/,1)[0])throw Error('bundle version '+got+' ≠ '+version);
   await run('/usr/bin/xattr',['-dr','com.apple.quarantine',app]).catch(()=>{});
   try{await run('/usr/bin/codesign',['--verify','--deep','--strict',app]);}
   catch{log('info','signature check failed, ad-hoc signing');await run('/usr/bin/codesign',['--force','--deep','-s','-',app]);await run('/usr/bin/codesign',['--verify','--deep','--strict',app]);}

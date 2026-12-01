@@ -1,0 +1,237 @@
+import {randomUUID} from 'node:crypto';
+import {canonicalJSON,hashJSON} from '../protocol/hash.mjs';
+import {fail} from '../protocol/errors.mjs';
+import {verifyJSON} from '../protocol/sign.mjs';
+import {readStoredPart} from './stream.mjs';
+import {checkEvaluationAssignment,evaluationAdmission,evaluationProfile,evaluationProgress,EVALUATION_VERSION,
+  normalizeEvaluationReceipt,verifyEvaluationCalibration} from './evaluation-protocol.mjs';
+
+const LEASE_MS=90*1000;
+const DEADLINE_MS=2*3600000;
+const MAX_ATTEMPTS=3;
+const parse=value=>value==null?null:JSON.parse(value);
+
+export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,trainingBusy=()=>false}){
+  const {db,transaction}=registry;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS fusion_evaluation_runs_v1 (
+      id TEXT PRIMARY KEY, device TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL,
+      created INTEGER NOT NULL, assignment TEXT, updated INTEGER NOT NULL, reason TEXT, result TEXT
+    );
+    CREATE INDEX IF NOT EXISTS fusion_evaluation_runs_by_device_v1 ON fusion_evaluation_runs_v1(device,status,created);
+    CREATE TABLE IF NOT EXISTS fusion_evaluation_leases_v1 (
+      id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES fusion_evaluation_runs_v1(id), device TEXT NOT NULL,
+      session TEXT NOT NULL, status TEXT NOT NULL, expiry INTEGER NOT NULL, deadline INTEGER NOT NULL,
+      envelope TEXT NOT NULL, progress TEXT, receipt_sha256 TEXT, receipt TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS fusion_evaluation_one_lease_v1 ON fusion_evaluation_leases_v1(device) WHERE status='LEASED';
+    CREATE INDEX IF NOT EXISTS fusion_evaluation_leases_by_run_v1 ON fusion_evaluation_leases_v1(run);
+    CREATE TABLE IF NOT EXISTS fusion_evaluation_calibrations_v1 (
+      id TEXT PRIMARY KEY, profile_key TEXT NOT NULL, device TEXT NOT NULL, envelope TEXT NOT NULL, created INTEGER NOT NULL,
+      trusted_at INTEGER, assignment TEXT NOT NULL REFERENCES fusion_evaluation_leases_v1(id)
+    );
+    CREATE INDEX IF NOT EXISTS fusion_evaluation_calibration_profile_v1 ON fusion_evaluation_calibrations_v1(profile_key,created);
+  `);
+  const findRun=id=>db.prepare('SELECT * FROM fusion_evaluation_runs_v1 WHERE id=?').get(id);
+  const findLease=id=>db.prepare('SELECT * FROM fusion_evaluation_leases_v1 WHERE id=?').get(id);
+  const findDevice=id=>devices().find(d=>d.id===id);
+  const activeDevice=(id,session)=>{
+    const device=authDevice(id);
+    if(!device.session_id||device.session_id!==session)fail('SESSION_SUPERSEDED','evaluation requires the current Worker session');
+    return device;
+  };
+  function calibration(f){
+    if(f.operation==='preflight')return null;
+    const key=hashJSON(f.memory_profile);
+    for(const row of db.prepare(`SELECT envelope FROM fusion_evaluation_calibrations_v1
+        WHERE profile_key=? AND trusted_at IS NOT NULL ORDER BY created DESC`).all(key)){
+      const envelope=parse(row.envelope);
+      if(envelope.record.expires_at<=now())continue;
+      const verified=verifyEvaluationCalibration(envelope,{device:f.device_id,publicKey:authDevice(f.device_id).public_key,at:now()});
+      if(verified.profile_key===key)return verified.record;
+    }
+    return null;
+  }
+  function active(id){
+    return !!db.prepare(`SELECT id FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED' AND expiry>?`).get(id,now());
+  }
+  function assess(f,availableBytes=null){
+    const device=findDevice(f.device_id);
+    const trusted=device?.state==='active'?calibration(f):null;
+    return evaluationAdmission(f,device,{calibration:trusted,busy:active(f.device_id)||trainingBusy(f.device_id),availableBytes});
+  }
+  function setRun(id,status,reason=null){
+    db.prepare('UPDATE fusion_evaluation_runs_v1 SET status=?,reason=?,updated=? WHERE id=?').run(status,reason,now(),id);
+  }
+  function releaseLease(lease,status,reason,retry){
+    db.prepare('UPDATE fusion_evaluation_leases_v1 SET status=? WHERE id=?').run(status,lease.id);
+    const attempts=db.prepare('SELECT count(*) AS n FROM fusion_evaluation_leases_v1 WHERE run=?').get(lease.run).n;
+    setRun(lease.run,retry&&attempts<MAX_ATTEMPTS?'QUEUED':'FAILED',reason);
+  }
+  function expire(){
+    const leases=db.prepare(`SELECT * FROM fusion_evaluation_leases_v1 WHERE status='LEASED' AND expiry<=?`).all(now());
+    for(const lease of leases)releaseLease(lease,'EXPIRED','LEASE_EXPIRED',true);
+  }
+  function own(device,id,session,{terminal=false}={}){
+    const registered=activeDevice(device,session),lease=findLease(id);
+    if(!lease||lease.device!==device)fail('NOT_OWNER','evaluation assignment is unavailable for this Worker');
+    if(terminal&&lease.status==='COMPLETE')return {lease,registered};
+    if(lease.status==='CANCELLED')fail('STALE','evaluation was cancelled');
+    if(lease.status!=='LEASED'||lease.expiry<=now())fail('LEASE_EXPIRED','evaluation lease expired');
+    if(lease.session!==session&&!terminal)fail('STALE','evaluation requires its original Worker session');
+    return {lease,registered};
+  }
+  function describe(row){
+    const config=parse(row.config);
+    const lease=row.assignment?findLease(row.assignment):null;
+    const decision=row.status==='QUEUED'?assess(config):null;
+    const issued=lease?parse(lease.envelope).manifest.memory_requirements:null;
+    return {id:row.id,status:row.status,reason:row.reason,created_at:row.created,updated_at:row.updated,assignment_id:row.assignment,
+      ...config,admission:decision??(issued?{code:null,required:issued}:null),progress:parse(lease?.progress),
+      lease_expires_at:lease?.expiry??null,result:parse(row.result)};
+  }
+  return {
+    active,
+    preview:assess,
+    start(config){
+      const id=randomUUID();
+      return transaction(()=>{
+        const decision=assess(config);
+        if(decision.code)fail('PREFLIGHT_FAILED','evaluation admission denied',decision);
+        db.prepare(`INSERT INTO fusion_evaluation_runs_v1(id,device,config,status,created,updated)
+          VALUES (?,?,?,'QUEUED',?,?)`).run(id,config.device_id,canonicalJSON({...config,worker_signing_key:authDevice(config.device_id).public_key}),now(),now());
+        return describe(findRun(id));
+      });
+    },
+    list:()=>transaction(()=>{
+      expire();
+      return db.prepare('SELECT * FROM fusion_evaluation_runs_v1 ORDER BY created DESC, rowid DESC LIMIT 60').all().map(describe);
+    }),
+    export(id){
+      const run=findRun(id);
+      if(!run)fail('NOT_FOUND','evaluation run does not exist');
+      const leases=db.prepare('SELECT * FROM fusion_evaluation_leases_v1 WHERE run=? ORDER BY rowid').all(id);
+      return {format:'kvalah-fusion-evaluation-evidence/1',run:describe(run),coordinator_signing_key:registry.publicKey,
+        worker_signing_key:parse(run.config).worker_signing_key,
+        attempts:leases.map(l=>({assignment:parse(l.envelope),status:l.status,receipt_sha256:l.receipt_sha256,receipt:parse(l.receipt)}))};
+    },
+    cancel(id){
+      return transaction(()=>{
+        const row=findRun(id);
+        if(!row)fail('NOT_FOUND','evaluation run does not exist');
+        if(row.status==='CANCELLED')return describe(row);
+        if(!['QUEUED','RUNNING'].includes(row.status))fail('CONFLICT','evaluation run has already finished');
+        db.prepare(`UPDATE fusion_evaluation_leases_v1 SET status='CANCELLED' WHERE run=? AND status='LEASED'`).run(id);
+        setRun(id,'CANCELLED','ADMIN_CANCELLED');
+        return describe(findRun(id));
+      });
+    },
+    claim(device,input){
+      const d=activeDevice(device,input.session_id);
+      if(input.protocol_version!==EVALUATION_VERSION||input.consent!==true)return {task:null};
+      const snapshot=findDevice(device);
+      if(snapshot?.capabilities?.fusion_evaluation_v1!==true)return {task:null};
+      return transaction(()=>{
+        expire();
+        const old=db.prepare(`SELECT * FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED'`).get(device);
+        if(old){
+          if(old.session===d.session_id)return {task:null};
+          releaseLease(old,'EXPIRED','SESSION_SUPERSEDED',true);
+        }
+        const row=db.prepare(`SELECT * FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED' ORDER BY created,rowid LIMIT 1`).get(device);
+        if(!row)return {task:null};
+        const config=parse(row.config);
+        if(config.backend!==input.backend||config.model_sha256!==input.model_sha256)return {task:null,decision:{code:'MODEL_DIGEST_MISMATCH'}};
+        const decision=assess(config,input.available_bytes);
+        if(decision.code)return {task:null,decision};
+        const id=randomUUID(),at=now(),expiry=at+LEASE_MS,expiration=at+DEADLINE_MS;
+        const f={...config,kind:'evaluation-only',protocol_version:EVALUATION_VERSION,assignment_id:id,evaluation_id:row.id,
+          lease_expires_at:expiry,expiration,memory_requirements:decision.required};
+        checkEvaluationAssignment(f,{device,backend:input.backend,model:input.model_sha256,runtime:snapshot.capabilities.runtime,at});
+        const envelope=registry.signed(f);
+        db.prepare(`INSERT INTO fusion_evaluation_leases_v1(id,run,device,session,status,expiry,deadline,envelope,progress)
+          VALUES (?,?,?,?,'LEASED',?,?,?,?)`).run(id,row.id,device,d.session_id,expiry,expiration,canonicalJSON(envelope),
+          canonicalJSON({phase:'DOWNLOADING',rows:0,pass:null}));
+        db.prepare(`UPDATE fusion_evaluation_runs_v1 SET status='RUNNING',assignment=?,reason=NULL,updated=? WHERE id=?`).run(id,at,row.id);
+        return {task:envelope,public_key:registry.publicKey};
+      });
+    },
+    status(device,id,session){
+      activeDevice(device,session);
+      const lease=findLease(id);
+      if(!lease||lease.device!==device)fail('NOT_OWNER','evaluation assignment is unavailable for this Worker');
+      const state=lease.status==='LEASED'&&lease.expiry<=now()?'EXPIRED':lease.status;
+      return {assignment_id:id,evaluation_id:lease.run,receipt_sha256:lease.receipt_sha256,status:state};
+    },
+    renew(device,id,input){
+      const {lease}=own(device,id,input.session_id);
+      const progress=evaluationProgress(parse(lease.envelope).manifest,input);
+      const old=parse(lease.progress);
+      const expires=Math.min(now()+LEASE_MS,lease.deadline);
+      db.prepare('UPDATE fusion_evaluation_leases_v1 SET expiry=?,progress=? WHERE id=?')
+        .run(expires,canonicalJSON(progress.rows<old.rows?old:progress),id);
+      return {expires};
+    },
+    release(device,id,input){
+      return transaction(()=>{
+        const {lease}=own(device,id,input.session_id);
+        const reason=typeof input.reason==='string'?input.reason.slice(0,100):'WORKER_STOPPED';
+        releaseLease(lease,'RELEASED',reason,['WORKER_STOPPED','UNAVAILABLE','RESOURCE_POLICY_BLOCKED','TELEMETRY_STALE',
+          'INSUFFICIENT_VRAM','INSUFFICIENT_RAM','TRAFFIC_CAP'].includes(reason));
+        return {status:findRun(lease.run).status};
+      });
+    },
+    part(device,id,hash,session){
+      const {lease}=own(device,id,session);
+      for(const artifact of parse(lease.envelope).manifest.artifacts){
+        const index=artifact.parts.findIndex(p=>p.sha256===hash);
+        if(index>=0){
+          const file=artifact.kind==='checkpoint'?registry.weightFile(artifact.sha256):registry.cas.file(artifact.sha256);
+          return readStoredPart(file,artifact,index);
+        }
+      }
+      fail('FORBIDDEN_SCOPE','part is outside this evaluation assignment');
+    },
+    receipt(device,id,input){
+      return transaction(()=>{
+        const {lease,registered}=own(device,id,input.session_id,{terminal:true});
+        const envelope=input.envelope,r=envelope?.record;
+        if(!r||!verifyJSON(registered.public_key,r,envelope.signature))fail('BAD_SIGNATURE','evaluation receipt signature is invalid');
+        const digest=hashJSON(envelope);
+        if(lease.status==='COMPLETE'){
+          if(lease.receipt_sha256!==digest)fail('DUPLICATE_DIFFERENT','evaluation receipt does not match the committed receipt');
+          return {status:'COMPLETE',assignment_id:id,evaluation_id:lease.run,receipt_sha256:digest};
+        }
+        const f=parse(lease.envelope).manifest;
+        let result;
+        if(f.operation==='preflight'){
+          if(r.assignment_id!==id||r.evaluation_id!==lease.run||hashJSON(r.profile)!==hashJSON(f.memory_profile))
+            fail('INVALID_SCHEMA','measurement does not match the evaluation preflight');
+          const checked=verifyEvaluationCalibration(envelope,{device,publicKey:registered.public_key,at:now()});
+          db.prepare(`INSERT OR IGNORE INTO fusion_evaluation_calibrations_v1(id,profile_key,device,envelope,created,assignment)
+            VALUES (?,?,?,?,?,?)`).run(checked.id,checked.profile_key,device,canonicalJSON(envelope),now(),id);
+          result={status:'CALIBRATED',calibration_id:checked.id,samples:r.samples};
+        }else result=normalizeEvaluationReceipt(f,r);
+        db.prepare(`UPDATE fusion_evaluation_leases_v1 SET status='COMPLETE',receipt_sha256=?,receipt=? WHERE id=?`).run(digest,canonicalJSON(envelope),id);
+        db.prepare(`UPDATE fusion_evaluation_runs_v1 SET status='COMPLETE',result=?,reason=NULL,updated=? WHERE id=?`)
+          .run(canonicalJSON(result),now(),lease.run);
+        return {status:'COMPLETE',assignment_id:id,evaluation_id:lease.run,receipt_sha256:digest};
+      });
+    },
+    calibrations(){
+      return db.prepare('SELECT * FROM fusion_evaluation_calibrations_v1 ORDER BY created DESC LIMIT 60').all().map(r=>
+        ({...parse(r.envelope),id:r.id,profile_key:r.profile_key,assignment_id:r.assignment,trusted_at:r.trusted_at}));
+    },
+    trust(id,trusted){
+      if(typeof trusted!=='boolean')fail('INVALID_SCHEMA','choose whether to trust the calibration');
+      return transaction(()=>{
+        const found=db.prepare('SELECT * FROM fusion_evaluation_calibrations_v1 WHERE id=?').get(id);
+        if(!found)fail('NOT_FOUND','evaluation calibration not found');
+        if(trusted)verifyEvaluationCalibration(parse(found.envelope),{device:found.device,publicKey:authDevice(found.device).public_key,at:now()});
+        const timestamp=trusted?(found.trusted_at??now()):null;
+        db.prepare('UPDATE fusion_evaluation_calibrations_v1 SET trusted_at=? WHERE id=?').run(timestamp,id);
+        return {id,trusted_at:timestamp};
+      });
+    }
+  };
+}

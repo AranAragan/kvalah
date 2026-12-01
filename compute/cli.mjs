@@ -21,6 +21,7 @@ const HELP=`kvalah-compute <command> [options]
   export        --experiment ID --out DIR [--weights] [--peft]
   import-mlx    --manifest FILE --source-dir DIR --output-dir DIR --reviewed
   evaluate-test --experiment ID [--python P --backend B --model-dir D --variant V]
+  fusion-evaluate --expert ID --version N [--python P --backend B --model-dir D --variant V]
   verify-report --file report.zip
   legacy-import --file experiment-v01.zip
   status
@@ -142,6 +143,11 @@ try{
       if(opt('python'))await setup({preflight:false});
       const r=await h('lab/experiment/evaluate-test',{id:need('experiment')});
       out(r);await stop(r.status==='DONE'?0:1);break;
+    }
+    case 'fusion-evaluate':{
+      if(opt('python'))await setup({preflight:false});
+      out(await h('fusion/version-evaluate',{id:need('expert'),version:Number(need('version'))}));
+      break;
     }
     case 'verify-report':{const r=await h('verify-report',{file:abs(need('file'))});out(r);await stop(r.ok?0:1);break;}
     case 'legacy-import':{const r=await h('legacy/import',{file:abs(need('file'))});out(r);await stop(r.verified_all?0:1);break;}

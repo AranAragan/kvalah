@@ -21,6 +21,7 @@ if(azure&&!env.KVALAH_WIN_PUBLISHER)throw Error('Azure signing needs KVALAH_WIN_
 // are optional. Without them the app is ad-hoc signed ('-') so it still launches on Apple Silicon.
 const macSigned=!!(env.CSC_LINK||env.CSC_NAME);
 const notarize=macSigned&&!!(env.APPLE_ID&&env.APPLE_APP_SPECIFIC_PASSWORD&&env.APPLE_TEAM_ID);
+const macBundleVersion=pkg.version.split(/[-+]/,1)[0];
 
 module.exports={
   appId:'kvalah.Desktop', // same AppUserModelID as desktop.cjs: keeps taskbar pins and toasts of existing installs
@@ -77,6 +78,8 @@ module.exports={
   mac:{
     icon:'packaging/electron/icon.png',
     category:'public.app-category.developer-tools',
+    bundleShortVersion:macBundleVersion,
+    bundleVersion:macBundleVersion,
     target:[{target:'dmg',arch:['x64','arm64']},{target:'zip',arch:['x64','arm64']}],
     artifactName:'kvalah-${version}-mac-${arch}.${ext}',
     identity:macSigned?undefined:'-',

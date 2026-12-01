@@ -17,12 +17,12 @@ const paths={
  globe:'M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M3 12h18 M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9 M12 3c-2.5 2.6-3.8 5.6-3.8 9s1.3 6.4 3.8 9'
 };
 const icon=n=>'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[n]+'"/></svg>';
-for(const [selector,name] of Object.entries({'#toggleSide':'panel','#closeSide':'panel','#newIcon':'new','#searchIcon':'search','#settingsIcon':'settings','#refreshModels':'refresh','#themeToggle':'moon','#exportChat':'download','#attach':'clip','#agentIcon':'agent','#mic':'mic','#send':'arrow','#langIcon':'globe'}))$(selector).innerHTML=icon(name);
+for(const [selector,name] of Object.entries({'#toggleSide':'panel','#closeSide':'panel','#newIcon':'new','#searchIcon':'search','#settingsIcon':'settings','#refreshModels':'refresh','#themeToggle':'moon','#exportChat':'download','#attach':'clip','#mic':'mic','#send':'arrow','#langIcon':'globe'}))$(selector).innerHTML=icon(name);
 // Provisional language until the saved choice arrives from /api/state (avoids a flash of the wrong language).
 kvI18n.setLang(localStorage.getItem('kvalah-lang')||kvI18n.match(navigator.languages?.length?navigator.languages:[navigator.language]));
 const TOOL_NAMES=['list_files','read_file','write_file','edit_file','inspect_project','update_plan','verify_project','finish_task','get_environment','request_access','search_code','find_files','outline_file','append_file','apply_patch','git_status','git_diff','git_commit','parallel_tasks','batch_files'];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let token='',chats=[],settings={},current=null,pending=[],busy=false,runId=null,agent=localStorage.getItem('kvalah-agent-mode')!=='chat',recognition=null,recording=false;
+let token='',chats=[],settings={},current=null,pending=[],busy=false,runId=null,agent=localStorage.getItem('kvalah-agent-mode')==='agent',recognition=null,recording=false;
 let connectionState=null,autoScroll=true,lastPaint=0,toastTimer=null,requestController=null;
 const projectBar=document.createElement('button');projectBar.className='project-path hidden';projectBar.type='button';projectBar.title=t('project.copyPath');$('header').after(projectBar);
 projectBar.onclick=()=>{const p=currentChat()?.project?.path;if(p)copyText(p);};
@@ -93,13 +93,19 @@ if(innerWidth<760||localStorage.getItem('local-codex-side')==='closed')document.
 function toast(text){$('#toast').textContent=text;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),5000);}
 async function api(route,data){
   const response=await fetch(route,data===undefined?{headers:{'X-Local-Token':token}}:{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data)});
-  const result=await response.json();if(!response.ok)throw Object.assign(Error(result.error||t('error.request')),{code:result.code,status:response.status});return result;
+  const result=await response.json();if(!response.ok)throw Object.assign(Error(result.error||t('error.request')),{code:result.code,status:response.status,details:result.details});return result;
 }
 let lastStatus=null;
 function statusT(key,params,isBusy=false){if(typeof params==='boolean'){isBusy=params;params=undefined;}status(t(key,params),isBusy);lastStatus={key,params};}
 function status(text,isBusy=false){lastStatus=null;$('#statusLine').textContent=text;$('#statusLine').classList.toggle('busy',isBusy);}
-function side(){document.body.classList.toggle('side-closed');localStorage.setItem('local-codex-side',document.body.classList.contains('side-closed')?'closed':'open');}
+function side(){
+  const closed=document.body.classList.toggle('side-closed');
+  localStorage.setItem('local-codex-side',closed?'closed':'open');
+  $('#toggleSide').setAttribute('aria-expanded',String(!closed));
+}
 $('#toggleSide').onclick=side;$('#closeSide').onclick=side;$('#scrim').onclick=side;
+$('#toggleSide').setAttribute('aria-controls','sidebar');
+$('#toggleSide').setAttribute('aria-expanded',String(!document.body.classList.contains('side-closed')));
 $('#themeToggle').onclick=()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
 function currentChat(){return chats.find(c=>c.id===current);}
 function history(){
@@ -175,7 +181,7 @@ async function newChat(){
   try{const chat=await api('/api/chats',{});chats.unshift(chat);selectChat(chat.id);$('#prompt').focus();}catch(e){toast(e.message);}
 }
 $('#newChat').onclick=newChat;
-async function selectChat(id){
+async function selectChat(id,{navigate=true}={}){
   if(busy&&id!==current)return toast(t('busy.stopFirst'));
   const summary=chats.find(c=>c.id===id);
   if(summary&&!Array.isArray(summary.messages)){
@@ -183,7 +189,10 @@ async function selectChat(id){
   }
   current=id;pending=[];localStorage.setItem('local-codex-chat',id);
   const chat=currentChat();if(chat?.model&&[...$('#model').options].some(o=>o.value===chat.model)){$('#model').value=chat.model;renderMode();}
-  render();history();renderAttachments();renderProject();if(innerWidth<760)document.body.classList.add('side-closed');autoScroll=true;scrollEnd();
+  if(navigate)window.kvWorkspace?.chat({focus:false});
+  render();history();renderAttachments();renderProject();
+  if(innerWidth<760&&!document.body.classList.contains('side-closed'))side();
+  autoScroll=true;scrollEnd();
 }
 function inline(text){
   const blocks=[];
@@ -290,18 +299,25 @@ $('#model').addEventListener('change',renderMode);
 function renderMode(){
   const enabled=agent&&!selectedFusion();
   $('#agentToggle').disabled=busy||selectedFusion();
-  $('#agentToggle').classList.toggle('on',enabled);$('#agentToggle').setAttribute('aria-pressed',enabled);$('#modeLabel').textContent=t(enabled?'mode.agent':'mode.chat');
+  $('#chatMode').disabled=busy;
+  $('#chatMode').setAttribute('aria-pressed',String(!enabled));
+  $('#agentToggle').setAttribute('aria-pressed',String(enabled));
   const mode=['ask','auto','full'].includes(settings.approvalMode)?settings.approvalMode:'ask';
   $('#agentToggle').title=enabled?t('agent.onTitle',{mode:t('approvalHint.'+mode)}):t('agent.offTitle');
   $('#privacyCaption').textContent=t(enabled?(mode==='full'?'caption.full':'caption.agent'):'caption.chat');
 }
-$('#agentToggle').onclick=()=>{if(busy)return;agent=!agent;localStorage.setItem('kvalah-agent-mode',agent?'agent':'chat');renderMode();statusT(agent?'agent.enabled':'agent.disabled');};
+function selectMode(useAgent){
+  if(busy||useAgent&&selectedFusion())return;
+  agent=useAgent;localStorage.setItem('kvalah-agent-mode',agent?'agent':'chat');renderMode();
+}
+$('#chatMode').onclick=()=>selectMode(false);
+$('#agentToggle').onclick=()=>selectMode(true);
 renderMode();
 $('#prompt').addEventListener('input',()=>{const t=$('#prompt');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,180)+'px';});
 $('#prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)sendMessage();}});
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();newChat();}});
 for(const b of document.querySelectorAll('[data-prompt]'))b.onclick=()=>{$('#prompt').value=b.dataset.prompt;$('#prompt').dispatchEvent(new Event('input'));$('#prompt').focus();};
-function setBusy(value){busy=value;$('#send').innerHTML=value?'<span class="stop-square"></span>':icon('arrow');$('#send').classList.toggle('stop',value);$('#send').title=t(value?'composer.stop':'composer.send');$('#send').setAttribute('aria-label',t(value?'composer.stopAria':'composer.send'));$('#model').disabled=value;$('#attach').disabled=value;$('#agentToggle').disabled=value||selectedFusion();}
+function setBusy(value){busy=value;$('#send').innerHTML=value?'<span class="stop-square"></span>':icon('arrow');$('#send').classList.toggle('stop',value);$('#send').title=t(value?'composer.stop':'composer.send');$('#send').setAttribute('aria-label',t(value?'composer.stopAria':'composer.send'));$('#model').disabled=value;$('#attach').disabled=value;renderMode();}
 $('#send').onclick=async()=>{if(busy){statusT('status.stopping',true);if(runId){try{await api('/api/cancel',{id:runId});}catch(e){toast(e.message);}}else requestController?.abort();return;}sendMessage();};
 async function sendMessage(){
   const text=$('#prompt').value.trim();if((!text&&!pending.length)||busy)return;
@@ -517,6 +533,7 @@ function applyLanguage(lang){
   projectBar.title=t('project.copyPath');projectReview.textContent=t('project.review');projectOpen.textContent=t('project.open');projectOpen.title=t('project.openHint');
   renderProject();history();renderMode();renderConnection();renderAttachments();setBusy(busy);
   window.renderUpdateNotice?.();
+  window.kvWorkspace?.renderLocale();
   if(lastStatus)statusT(lastStatus.key,lastStatus.params,$('#statusLine').classList.contains('busy'));
   if(!busy){render();if(projectDialog.open)showProject();}
 }
@@ -544,7 +561,7 @@ async function init(){
     $('#contextLabel').textContent=(settings.context/1024)+'K';renderMode();
     await refreshModels();
     const saved=localStorage.getItem('local-codex-chat');current=chats.some(c=>c.id===saved)?saved:chats[0]?.id;
-    if(current)selectChat(current);else history();
+    if(current)selectChat(current,{navigate:false});else history();
     if(data.active.length)statusT('status.otherTab');
   }catch(e){status(e.message);toast(e.message);}
 }
@@ -575,7 +592,7 @@ function kvRate(bytesPerSec){return bytesPerSec>=1048576?t('activity.mbs',{n:(by
     $('#activityNet').textContent=t('activity.net',{up:kvRate(a.net.up),down:kvRate(a.net.down)})+(a.tps?' · '+t('activity.tps',{n:a.tps}):'');
   }
   async function tick(){
-    if(document.hidden||!token)return;
+    if(document.hidden||!token||!el.closest('[data-system-panel]')?.checkVisibility())return;
     try{render(await api('/api/devices/activity'));failures=0;el.hidden=false;}catch{if(++failures>3)el.hidden=true;}
   }
   el.onclick=()=>{if(!busy)window.openDevices?.();else toast(t('busy.stopFirst'));};

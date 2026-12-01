@@ -19,7 +19,8 @@ class MLXBackend:
 
     def probe(self):
         import mlx.core as mx
-        info = {"mlx": getattr(mx, "__version__", "?"), "device": str(mx.default_device())}
+        from importlib.metadata import version
+        info = {"mlx": version("mlx"), "device": str(mx.default_device())}
         try:
             info["metal_available"] = bool(mx.metal.is_available())
         except Exception:
@@ -83,8 +84,8 @@ class MLXBackend:
             raise SidecarError("ARCHITECTURE", "unexpected trainable parameters in MLX model")
         self.lm = lm
         self.mx, self.nn = mx, nn
-        import mlx.core as _m
-        return {"precision": "mlx-mixed+fp32-B", "mlx": getattr(_m, "__version__", "?"), "trainable_tensors": len(trainable)}
+        from importlib.metadata import version
+        return {"precision": "mlx-mixed+fp32-B", "mlx": version("mlx"), "trainable_tensors": len(trainable)}
 
     def set_adapter(self, t):
         mx = self.mx

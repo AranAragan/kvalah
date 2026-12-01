@@ -12,6 +12,7 @@ import {aggregateTensorFiles,checkUpdateFile,createTensorFile} from './tensor-fi
 import {hashFile} from './stream.mjs';
 import {adaptiveStepCap,partitionExpertLayers,planRound,trainingPlan} from './round-plan.mjs';
 import {fusionDecision,fusionEligibility} from './eligibility.mjs';
+import {MLX_MEMORY_QUANTIZATION,mlxMemoryProfile,runtimeIdentity,verifyMlxCalibration} from './unified-memory.mjs';
 
 const ttl=2*60*1000;
 const decode=x=>JSON.parse(x);
@@ -36,12 +37,12 @@ function withTemporaryFile(fn){
 export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrain,verifiedCalibration=()=>null}={}){
   const db=registry.db;
   const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name));
-  if(tables.has('runs')&&!tables.has('fusion_decisions')){
+  if(tables.has('runs')&&(!tables.has('fusion_decisions')||!tables.has('fusion_accepted_progress_v1'))){
     const database=db.prepare('PRAGMA database_list').all().find(row=>row.name==='main')?.file;
     if(database){
       const backups=path.join(path.dirname(database),'backups');
       fs.mkdirSync(backups,{recursive:true,mode:0o700});
-      db.prepare('VACUUM INTO ?').run(path.join(backups,`fusion-before-dev4-${randomUUID()}.sqlite`));
+      db.prepare('VACUUM INTO ?').run(path.join(backups,`fusion-before-dev5-${randomUUID()}.sqlite`));
     }
   }
   db.exec(`
@@ -51,9 +52,13 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       expiry INTEGER NOT NULL, state TEXT NOT NULL, manifest TEXT NOT NULL, progress TEXT, result TEXT, round INTEGER NOT NULL DEFAULT 1);
     CREATE UNIQUE INDEX IF NOT EXISTS active_lease_by_device ON leases(device) WHERE state='leased';
     CREATE TABLE IF NOT EXISTS train_positions (expert TEXT PRIMARY KEY REFERENCES experts(id), epoch INTEGER NOT NULL, cursor INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS fusion_accepted_progress_v1 (expert TEXT NOT NULL,version INTEGER NOT NULL,epoch INTEGER NOT NULL,cursor INTEGER NOT NULL,
+      PRIMARY KEY(expert,version),FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
     CREATE TABLE IF NOT EXISTS fusion_decisions (run TEXT NOT NULL, round INTEGER NOT NULL, device TEXT NOT NULL,
       code TEXT NOT NULL, at INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(run,round,device));
-    CREATE TABLE IF NOT EXISTS fusion_memory_profiles (key TEXT PRIMARY KEY, device TEXT NOT NULL, at INTEGER NOT NULL, peak INTEGER NOT NULL, profile TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS fusion_memory_profiles (key TEXT PRIMARY KEY, device TEXT NOT NULL, at INTEGER NOT NULL, peak INTEGER NOT NULL, profile TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS fusion_memory_calibrations_v1 (id TEXT PRIMARY KEY, profile_key TEXT NOT NULL, device TEXT NOT NULL,
+      expires INTEGER NOT NULL, record TEXT NOT NULL, trusted_at INTEGER);`);
   const tx=registry.transaction;
   tx(()=>{
     if(!db.prepare('PRAGMA table_info(leases)').all().some(c=>c.name==='round'))db.exec('ALTER TABLE leases ADD COLUMN round INTEGER NOT NULL DEFAULT 1');
@@ -84,6 +89,17 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   }
   const mark=(id,status,error=null)=>db.prepare('UPDATE runs SET status=?,failure=? WHERE id=?').run(status,error,id);
   const roundOf=cfg=>cfg.round??1;
+  const pinOf=(run,cfg,expert)=>cfg.evaluation??{checkpoint:run.checkpoint,version:expert.version,attempt:null};
+  function assertEvaluation(run,expert,cfg,pin){
+    const current=pinOf(run,cfg,expert);
+    if(run.status!=='EVALUATING'||!pin||pin.version!==current.version||pin.checkpoint!==current.checkpoint||pin.attempt!==current.attempt||
+      current.version!==expert.version||current.checkpoint!==expert.checkpoint?.hash)fail('STALE','Fusion evaluation checkpoint has changed');
+  }
+  function acceptedPosition(expert){
+    const cursor=registry.acceptedPosition(expert);
+    if(!cursor)fail('CHECKPOINT_INCOMPATIBLE','accepted Fusion checkpoint has no verified Train position');
+    return cursor;
+  }
   function compatibleVariant(cfg,backend,digest){
     const base=(cfg.backend??'cuda')===backend&&(digest===undefined||cfg.modelDigest===digest);
     return base||(cfg.modelVariants??[]).some(v=>v.backend===backend&&(digest===undefined||v.digest===digest));
@@ -91,6 +107,10 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
 
   function memoryProfile(expert,cfg,task,device,digest){
     const c=device.capabilities??{};
+    if(c.backend==='mlx')return mlxMemoryProfile({device:device.id,digest,precision:c.precision,runtime:c.runtime,
+      revision:expert.base.revision,variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id,
+      architecture:expert.base.architecture_sha256,schema:expert.schema_sha256,quantization:MLX_MEMORY_QUANTIZATION,
+      context:cfg.maxLength,training:{...expert.training,local_steps:task.steps??expert.training.local_steps},mask:task.parameter_mask});
     if(!device.runtime_version||!c.precision||!digest)return null;
     return {device:device.id,backend:c.backend,digest,precision:c.precision,runtime:device.runtime_version,revision:expert.base.revision,
       model_variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id??null,expert_quantization:expert.quantization,
@@ -100,7 +120,9 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
   function observedMemory(profile){
     if(!profile)return null;
     const row=db.prepare('SELECT at,peak FROM fusion_memory_profiles WHERE key=?').get(hashJSON(profile));
-    const verified=verifiedCalibration(profile);
+    const trusted=profile.backend==='mlx'?db.prepare(`SELECT record FROM fusion_memory_calibrations_v1
+      WHERE profile_key=? AND trusted_at IS NOT NULL AND expires>? ORDER BY trusted_at DESC,rowid DESC LIMIT 1`).get(hashJSON(profile),now()):null;
+    const verified=profile.backend==='mlx'?(trusted?decode(trusted.record):null):verifiedCalibration(profile);
     if(!row&&!verified)return null;
     return {...(row?{peak_bytes:row.peak,observed_at:row.at,source:'worker_job',safety_factor:1.10}:{}),verified};
   }
@@ -108,8 +130,17 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     const compatible=(backend,digest)=>compatibleVariant(cfg,backend,digest);
     const digest=options.digest??device.capabilities?.variants?.find(v=>compatible(device.capabilities.backend,v.files_digest))?.files_digest;
     const profile=memoryProfile(expert,cfg,task,device,digest);
-    return {...fusionEligibility(device,{expert,cfg,task,compatible,at:options.at,busy:options.busy,
+    return {...fusionEligibility(device,{expert,cfg,task,compatible,modelDigest:digest,at:options.at,busy:options.busy,
       payloadBudget:options.payloadBudget,calibration:observedMemory(profile)}),profile};
+  }
+
+  function checkedCalibration(device,input){
+    const checked=verifyMlxCalibration(input,device,now()),d=devices().find(x=>x.id===device),p=checked.record.profile;
+    const c=d?.capabilities;
+    if(d?.state!=='active'||c?.backend!=='mlx'||c.precision!==p.precision||hashJSON(runtimeIdentity(c.runtime))!==hashJSON(p.runtime)||
+      !c.variants?.some(v=>v.files_digest===p.digest&&v.variant_id===p.variant))
+      fail('STALE','calibration no longer matches the approved device runtime or model');
+    return checked;
   }
 
   function layerPlacement(expert,cfg,tasks,registered,at,busy){
@@ -165,12 +196,12 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       .all(id,round).map(r=>decode(r.detail));
   }
 
-  function assignRound(expert,cfg,position){
+  function assignRound(expert,cfg,position,assigned=cfg.devices){
     const stepCaps=cfg.plan.adaptive?Array.from({length:cfg.quorum},(_,slot)=>{
-      const assigned=cfg.devices[slot]??null;
+      const device=assigned[slot];
+      if(!device)return expert.training.local_steps;
       const previous=db.prepare(`SELECT l.manifest,l.result FROM leases l JOIN runs r ON r.id=l.run
-        WHERE r.expert=? AND (l.device=? OR (? IS NULL AND l.slot=?)) AND l.state='committed' ORDER BY l.rowid DESC LIMIT 1`)
-        .get(expert.id,assigned,assigned,slot);
+        WHERE r.expert=? AND l.device=? AND l.state='committed' ORDER BY l.rowid DESC LIMIT 1`).get(expert.id,device);
       if(!previous)return expert.training.local_steps;
       return adaptiveStepCap(expert.training.local_steps,{wallMs:decode(previous.result).telemetry?.wall_ms,
         steps:decode(previous.manifest).manifest.training.local_steps,leaseMs:ttl});
@@ -184,7 +215,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     }
     const parent=expert.checkpoint.hash,layout=registry.weightLayout(parent);
     const weight=layout?{...layout,stream:true,kind:'expert',source:parent}:putArtifact(registry.cas,'expert',registry.cas.get(parent),parent);
-    return {...cfg,...round,weight,parent,placement:null};
+    return {...cfg,...round,weight,parent,parentVersion:expert.version,placement:null,evaluation:null};
   }
 
   function advanced(run,cfg,checkpoint){
@@ -195,15 +226,41 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     }
     if(cfg.plan){
       const plan={...cfg.plan,tokens:cfg.plan.tokens+cfg.tokens};
-      db.prepare('INSERT INTO train_positions VALUES (?,?,?) ON CONFLICT(expert) DO UPDATE SET epoch=excluded.epoch,cursor=excluded.cursor')
-        .run(run.expert,cfg.next.epoch,cfg.next.index);
       cfg={...cfg,plan,committedPosition:cfg.next};
     }
+    cfg.evaluation={checkpoint:checkpoint.checkpoint.hash,version:checkpoint.version,attempt:randomUUID()};
+    cfg.latestCommitted={sha256:checkpoint.checkpoint.hash,version:checkpoint.version};
     registry.change(run.expert,'AGGREGATING','EVALUATING');
     db.prepare("UPDATE runs SET checkpoint=?,config=?,status='EVALUATING' WHERE id=?").run(checkpoint.checkpoint.hash,canonicalJSON(cfg),run.id);
   }
 
   return {
+    registerCalibration(device,input){
+      const {id,profile_key,record}=checkedCalibration(device,input);
+      return tx(()=>{
+        const existing=db.prepare('SELECT trusted_at FROM fusion_memory_calibrations_v1 WHERE id=?').get(id);
+        if(existing)return {id,trusted:existing.trusted_at!=null};
+        if(db.prepare('SELECT count(*) n FROM fusion_memory_calibrations_v1 WHERE device=? AND expires>?').get(device,now()).n>=32)
+          fail('RATE_LIMITED','too many current memory calibrations for this device');
+        db.prepare('INSERT INTO fusion_memory_calibrations_v1 VALUES (?,?,?,?,?,NULL)')
+          .run(id,profile_key,device,record.expires_at,canonicalJSON(record));
+        return {id,trusted:false};
+      });
+    },
+    memoryCalibrations(){
+      return db.prepare('SELECT id,record,trusted_at FROM fusion_memory_calibrations_v1 ORDER BY rowid DESC LIMIT 64').all()
+        .map(({id,record,trusted_at})=>({id,...decode(record),trusted_at}));
+    },
+    trustMemoryCalibration(id,trusted){
+      if(!isHex64(id)||typeof trusted!=='boolean')fail('INVALID_SCHEMA','invalid calibration approval');
+      return tx(()=>{
+        const saved=db.prepare('SELECT device,record FROM fusion_memory_calibrations_v1 WHERE id=?').get(id);
+        if(!saved)fail('NOT_FOUND','memory calibration not found');
+        if(trusted)checkedCalibration(saved.device,decode(saved.record));
+        db.prepare('UPDATE fusion_memory_calibrations_v1 SET trusted_at=? WHERE id=?').run(trusted?now():null,id);
+        return {id,trusted};
+      });
+    },
     preview({expertId,devices:assigned=[],quorum=1,schedule,estimatedTrainBytes,...cfg}){
       const expert=registry.get(expertId),plan=trainingPlan(schedule),at=now();
       if(![1,2,3].includes(quorum)||!Number.isSafeInteger(estimatedTrainBytes)||estimatedTrainBytes<1)fail('INVALID_SCHEMA','invalid estimate');
@@ -228,6 +285,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     memoryProfiles:()=>db.prepare('SELECT at,peak,profile FROM fusion_memory_profiles ORDER BY at DESC LIMIT 50').all()
       .map(r=>({observed_at:r.at,peak_bytes:r.peak,identity:decode(r.profile)})),
     list(){
+      const published=registry.active();
       return db.prepare('SELECT * FROM runs ORDER BY created DESC,rowid DESC LIMIT 50').all().map(r=>{
         const cfg=decode(r.config);
         const round=roundOf(cfg);
@@ -239,9 +297,14 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           ['TRAINING','UPLOADING','LOADING_MODEL','DOWNLOADING','PROVISIONING'].find(p=>current.some(l=>l.progress?.phase===p))??
           (current.length?'PROVISIONING':awaiting.some(d=>['INSUFFICIENT_VRAM','INSUFFICIENT_RAM','INSUFFICIENT_DISK','TRAFFIC_CAP','THERMAL_LIMIT','RESOURCE_POLICY_BLOCKED'].includes(d.code))?'WAITING_FOR_RESOURCES':'WAITING_FOR_DEVICE');
         const finished=db.prepare("SELECT count(DISTINCT round) n FROM leases WHERE run=? AND state='committed'").get(r.id).n;
+        const publicExpert=published?.envelope.manifest.experts.find(e=>e.id===r.expert);
         return {id:r.id,expert:r.expert,status:r.status,phase,created:r.created,checkpoint:r.checkpoint,failure:r.failure,devices:cfg.devices,
           round,completed_rounds:finished,plan:cfg.plan??null,position:cfg.position??null,next_position:cfg.next??null,
-          committed_position:cfg.committedPosition??null,leases,decisions:awaiting};
+          initial_position:cfg.initialPosition??(round===1?cfg.position??null:null),
+          committed_position:cfg.committedPosition??null,accepted_position:cfg.acceptedPosition??null,accepted_rounds:cfg.acceptedRounds??null,
+          parent:cfg.parent,parent_version:cfg.parentVersion??null,validation:cfg.validationContract??null,last_evaluated:cfg.lastEvaluated??null,
+          best_validated:cfg.bestValidated??null,last_accepted:cfg.lastAccepted??null,latest_committed:cfg.latestCommitted??null,
+          active_published:publicExpert?{sha256:publicExpert.sha256,version:publicExpert.version,composition:published.hash}:null,leases,decisions:awaiting};
       });
     },
     start({expertId,dataset,trainCount,validation,devices=[],quorum=1,modelDigest,backend,modelVariants=[],maxLength,modelLayout=null,group='lan',schedule}){
@@ -251,6 +314,14 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       const plan=trainingPlan(schedule);
       if(!Array.isArray(validation)||!validation.length||typeof dataset!=='string'||!Number.isSafeInteger(trainCount)||trainCount<quorum)
         fail('DATASET_REQUIRED','not enough Train and Validation data for this run');
+      let validationTokens=0;
+      for(const row of validation){
+        const ids=row?.input_ids,mask=row?.target_mask;
+        if(!Array.isArray(ids)||!Array.isArray(mask)||ids.length!==mask.length||ids.length<2||ids.length>maxLength||mask[0]||
+          !ids.every(x=>Number.isSafeInteger(x)&&x>=0)||!mask.every(x=>x===0||x===1||typeof x==='boolean'))fail('DATASET_INVALID','invalid Fusion Validation row');
+        validationTokens+=mask.filter(Boolean).length;
+      }
+      if(!validationTokens)fail('NO_TARGET_TOKENS','Fusion Validation contains no supervised tokens');
       const validationBytes=Buffer.from(canonicalJSON({split:'validation',rows:validation.map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}))}));
       if(validationBytes.length>16*1024**2)fail('TOO_LARGE','Fusion validation shard is too large');
       if(!['cuda','mlx','torch-cpu-test'].includes(backend)||!Array.isArray(modelVariants)||modelVariants.some(v=>!isHex64(v.digest)||!['cuda','mlx','torch-cpu-test'].includes(v.backend)))
@@ -274,15 +345,15 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           expert=registry.change(expertId,'PROVISIONING','READY');
         }
         const id=randomUUID();
-        let position=db.prepare('SELECT epoch,cursor AS "index" FROM train_positions WHERE expert=?').get(expertId);
-        if(!position){
-          // The previous version always trained a single prefix before committing a checkpoint.
-          const legacy=db.prepare('SELECT config FROM runs WHERE expert=? AND checkpoint IS NOT NULL ORDER BY created DESC LIMIT 1').get(expertId);
-          position={epoch:0,index:legacy?decode(legacy.config).tasks.length*expert.training.local_steps*expert.training.grad_accum:0};
-        }
-        if(trainCount-position.index<quorum*expert.training.grad_accum)position={epoch:position.epoch+1,index:0};
-        const config=assignRound(expert,{devices,group,modelDigest,backend,modelVariants,maxLength,modelLayout,dataset,trainCount,quorum,round:1,committedPosition:position,
-          validation:registry.cas.put(validationBytes),plan:{...plan,tokens:0,endEpoch:position.epoch+plan.epochs}},position);
+        const base=registry.trainingBase(expertId),progress=acceptedPosition(base),validationHash=registry.cas.put(validationBytes);
+        const position=trainCount-progress.index<quorum*expert.training.grad_accum?{epoch:progress.epoch+1,index:0}:progress;
+        const validationContract={rows_sha256:validationHash,split:'validation',dataset_sha256:expert.dataset_sha256,
+          tokenizer_sha256:expert.base.tokenizer_sha256,control_model_sha256:modelDigest,supervised_tokens:validationTokens,
+          max_length:maxLength,metric:'nll',min_relative_improvement:0.01,optimizer:expert.training,aggregation:'fedavg',partition:plan.partition};
+        const config=assignRound(base,{devices,group,modelDigest,backend,modelVariants,maxLength,modelLayout,dataset,trainCount,quorum,round:1,
+          registryHead:expert.version,initialPosition:position,branch:expert.branch,optimizerState:'reset_per_job',
+          acceptedPosition:progress,acceptedRounds:0,lastAccepted:base.checkpoint.assessment?.passed?{version:base.version,sha256:base.checkpoint.hash}:null,
+          validation:validationHash,validationContract,plan:{...plan,tokens:0,endEpoch:position.epoch+plan.epochs}},position);
         if(!config)fail('DATASET_REQUIRED','token budget or Train dataset cannot fill one complete optimizer step per device');
         db.prepare("INSERT INTO runs VALUES (?,?,?,'RUNNING',?,NULL,NULL)").run(id,expertId,canonicalJSON(config),now());
         registry.change(expertId,expert.status,'TRAINING');
@@ -316,6 +387,10 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           if(cfg.devices.length&&!cfg.devices.includes(device)){deny('ASSIGNMENT_MISMATCH');continue;}
           if(run.status==='EVALUATING'){deny('WAITING_FOR_EVALUATION');continue;}
           const e=registry.get(run.expert);
+          if(cfg.registryHead===undefined&&registry.trainingBase(e.id).version!==e.version){
+            registry.change(e.id,'TRAINING','PAUSED');mark(run.id,'PAUSED','LEGACY_PARENT_REPLAN');
+            deny('NO_COMPATIBLE_TASK');continue;
+          }
           const compatible=(backend,digest)=>compatibleVariant(cfg,backend,digest);
           if(!compatible(worker.backend)){deny('BACKEND_INCOMPATIBLE');continue;}
           if(!compatible(worker.backend,worker.model_sha256)||applicant.capabilities?.backend!==worker.backend||
@@ -329,11 +404,17 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           let placementChanged=false;
           if(cfg.plan?.partition==='layers'&&!cfg.placement&&!prior&&
             !db.prepare('SELECT 1 FROM leases WHERE run=? AND round=? LIMIT 1').get(run.id,round)){
-            const placed=layerPlacement(e,cfg,cfg.tasks,registered,at,busy);
+            let placed=layerPlacement(e,cfg,cfg.tasks,registered,at,busy);
             if(!placed){
               const verdict=assess(e,cfg,cfg.tasks[cfg.devices.indexOf(device)]??cfg.tasks[0],applicant,{at,busy:busy.has(device),
                 payloadBudget:worker.available_bytes,digest:worker.model_sha256});
               deny(verdict.code??'NO_COMPATIBLE_TASK',verdict);continue;
+            }
+            if(cfg.plan.adaptive&&!cfg.devices.length){
+              const parent=cfg.parentVersion?registry.get(e.id,cfg.parentVersion):e;
+              const sized=assignRound(parent,cfg,cfg.position,placed.placement);
+              const fitted=sized&&layerPlacement(e,{...sized,devices:placed.placement},sized.tasks,registered,at,busy);
+              if(fitted){cfg=sized;placed=fitted;}
             }
             cfg={...cfg,...placed};placementChanged=true;
           }
@@ -361,7 +442,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           const inner=e.tensors.find(t=>t.name.endsWith('.gate.weight'))?.shape[0]??null;
           const spec={key:e.key,kind:e.kind,layers:e.layers,rank:e.rank,alpha:e.alpha,intermediate:inner,
             training_mode:e.tensors.find(t=>t.name.endsWith('.gate.weight'))?.trainable===false?'down':'full'};
-          const signed=registry.signed({kind:'worker-task',id,run:run.id,round,expert:e.id,device,expires,parent:cfg.parent,schema:e.schema_sha256,
+          const signed=prior?decode(prior.manifest):registry.signed({kind:'worker-task',id,run:run.id,round,expert:e.id,device,expires,parent:cfg.parent,schema:e.schema_sha256,
             model_sha256:worker.model_sha256,training:{...e.training,local_steps:task.steps??e.training.local_steps},max_length:cfg.maxLength,expected_tokens:task.tokens,
             spec,requirements,parameter_mask:task.parameter_mask,result_bytes:task.result_bytes,backend:worker.backend,
             memory_profile:assessment.profile,artifacts:[cfg.weight,task.train]});
@@ -378,14 +459,19 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       const {l,m}=authorize(device,id);
       if(l.state!=='leased')return {expires:l.expiry};
       const expires=now()+ttl;
-      const step=Number(progress.step??0),loss=Number(progress.loss??0),bytes=Number(progress.bytes??0);
+      const step=Number(progress.step??0),sample=progress.loss??null,bytes=Number(progress.bytes??0);
       const old=l.progress?decode(l.progress):{};
       const phases=['PROVISIONING','DOWNLOADING','LOADING_MODEL','TRAINING','UPLOADING'];
       const phase=phases.indexOf(progress.phase)>phases.indexOf(old.phase)?progress.phase:old.phase??null;
-      if(!Number.isInteger(step)||step<0||step>m.manifest.training.local_steps||!Number.isFinite(loss)||!Number.isSafeInteger(bytes)||bytes<0)
+      if(!Number.isInteger(step)||step<0||step>m.manifest.training.local_steps||
+        (sample!==null&&(!Number.isFinite(sample)||sample<0||step===0))||!Number.isSafeInteger(bytes)||bytes<0)
         fail('INVALID_SCHEMA','invalid Fusion progress');
+      const previousSample=Number.isInteger(old.loss_step)?old.loss_step:null;
+      const acceptSample=sample!==null&&step>=(previousSample??0);
       db.prepare("UPDATE leases SET expiry=?,progress=? WHERE id=? AND state='leased'")
-        .run(expires,canonicalJSON({step:Math.max(step,old.step??0),steps:m.manifest.training.local_steps,loss,bytes,phase}),id);
+        .run(expires,canonicalJSON({step:Math.max(step,old.step??0),steps:m.manifest.training.local_steps,
+          loss:acceptSample?sample:previousSample===null?null:old.loss,loss_step:acceptSample?step:previousSample,
+          bytes:Math.max(bytes,old.bytes??0),phase}),id);
       return {expires};
     },
     release(device,id,{reason}={}){
@@ -421,15 +507,21 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     },
     result(device,id,{artifact,tokens,telemetry},file){
       return tx(()=>{
-        const {l,r,m}=authorize(device,id,{upload:true}),manifest=m.manifest,e=registry.get(r.expert);
+        const {l,r,m}=authorize(device,id,{upload:true}),manifest=m.manifest;
         if(l.result){
           const prior=decode(l.result);
           if(prior.sha256!==artifact.sha256||prior.tokens!==tokens)fail('DUPLICATE_DIFFERENT','Fusion result has changed');
           return prior;
         }
-        if(tokens!==manifest.expected_tokens||artifact.bytes>(manifest.result_bytes??e.bytes)+1024**2||e.checkpoint?.hash!==manifest.parent||manifest.schema!==e.schema_sha256)
+        const cfg=decode(r.config),head=registry.get(r.expert),e=cfg.parentVersion?registry.get(r.expert,cfg.parentVersion):head;
+        const task=cfg.tasks.find(t=>t.slot===l.slot);
+        if(l.round!==roundOf(cfg)||!task||!Number.isSafeInteger(tokens)||tokens!==task.tokens||tokens!==manifest.expected_tokens||
+          hashJSON(task.parameter_mask??null)!==hashJSON(manifest.parameter_mask??null)||
+          head.version!==(cfg.registryHead??registry.trainingBase(head.id).version)||e.checkpoint?.hash!==cfg.parent||
+          artifact.bytes>(manifest.result_bytes??e.bytes)+1024**2||e.checkpoint?.hash!==manifest.parent||manifest.schema!==e.schema_sha256)
           fail('STALE','Fusion result no longer matches its assignment');
-        const cfg=decode(r.config),round={id:`${r.id}:${l.round}`,algorithm:'fedavg',expert:e.id,parent:cfg.parent,schema:e.schema_sha256,frozen:e.checkpoint.frozen};
+        const round={id:`${r.id}:${l.round}`,algorithm:'fedavg',expert:e.id,parent:cfg.parent,schema:e.schema_sha256,frozen:e.checkpoint.frozen};
+        const lineage={parent:round.parent,parentVersion:cfg.registryHead===undefined?undefined:cfg.parentVersion,expectedHead:cfg.registryHead};
         const fields=['compute_ms','download_ms','upload_ms','wall_ms','model_load_ms','peak_allocated_bytes','peak_reserved_bytes','mlx_peak_bytes'];
         const snapshot=Object.fromEntries(fields.filter(k=>Number.isFinite(telemetry?.[k])&&telemetry[k]>=0&&telemetry[k]<=Number.MAX_SAFE_INTEGER).map(k=>[k,telemetry[k]]));
         if(snapshot.compute_ms>0)snapshot.compute_tokens_per_s=tokens*1000/snapshot.compute_ms;
@@ -462,10 +554,11 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
                 if(hashFile(file)!==x.sha256)fail('HASH_MISMATCH','accepted Fusion result is corrupt');
                 return {id:x.id,device:x.device,tokens:x.tokens,file,mask:x.parameter_mask};
               });
-              const reduced=aggregateTensorFiles({base,updates,output,schema:e.tensors,minDevices:cfg.tasks.length});
+              const requiredCoverage=cfg.plan?.partition==='layers'?e.tensors.filter(t=>t.trainable).map(t=>t.name):undefined;
+              const reduced=aggregateTensorFiles({base,updates,output,schema:e.tensors,minDevices:cfg.tasks.length,requiredCoverage});
               if(reduced.frozen!==round.frozen)fail('FROZEN_A_CHANGED','streamed reducer changed frozen weights');
               registry.change(e.id,'TRAINING','AGGREGATING');
-              const metadata={parent:round.parent,metrics:{total_tokens:reduced.tokens,updates:reduced.updates,algorithm:manifest.parameter_mask?'masked-fedavg':'fedavg'}};
+              const metadata={...lineage,metrics:{total_tokens:reduced.tokens,updates:reduced.updates,algorithm:manifest.parameter_mask?'masked-fedavg':'fedavg'}};
               const final=e.storage==='file'?registry.checkpointFile(e.id,output,metadata):registry.checkpoint(e.id,fs.readFileSync(output),metadata);
               advanced(r,cfg,final);
             });
@@ -484,7 +577,7 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         if(previous.length+1===cfg.tasks.length){
           const combined=agg([...previous.map(p=>toUpdate(p,registry.cas.get(p.sha256))),update]);
           registry.change(e.id,'TRAINING','AGGREGATING');
-          const final=registry.checkpoint(e.id,combined.payload,{parent:round.parent,metrics:combined.metrics});
+          const final=registry.checkpoint(e.id,combined.payload,{...lineage,metrics:combined.metrics});
           advanced(r,cfg,final);
         }
         return decode(pick(id).result);
@@ -492,24 +585,60 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
     },
     nextEvaluation(){
       const r=db.prepare("SELECT * FROM runs WHERE status='EVALUATING' ORDER BY created LIMIT 1").get();
-      return r?{...r,config:decode(r.config),expert:registry.get(r.expert)}:null;
+      if(!r)return null;
+      const config=decode(r.config),expert=registry.get(r.expert);
+      return {...r,config,expert,evaluation:pinOf(r,config,expert)};
     },
-    evaluating:id=>get(id)?.status==='EVALUATING',
-    finishEvaluation(id,data){
+    evaluating(id,pin){
+      const r=get(id);
+      if(r?.status!=='EVALUATING')return false;
+      const current=pinOf(r,decode(r.config),registry.get(r.expert));
+      return pin.checkpoint===current.checkpoint&&pin.version===current.version&&pin.attempt===current.attempt;
+    },
+    failEvaluation(id,pin,code){
       return tx(()=>{
-        const r=get(id),expert=registry.get(r.expert),cfg=decode(r.config);
-        if(r.status!=='EVALUATING'||r.checkpoint!==expert.checkpoint?.hash)fail('STALE','Fusion evaluation checkpoint has changed');
+        const r=get(id);
+        if(!r)fail('NOT_FOUND','Fusion run not found');
+        assertEvaluation(r,registry.get(r.expert),decode(r.config),pin);
+        mark(id,'PAUSED_EVALUATION',['TOKEN_MISMATCH','HASH_MISMATCH','NONFINITE'].includes(code)?code:'EVAL_FAILED');
+      });
+    },
+    finishEvaluation(id,data,pin){
+      return tx(()=>{
+        const r=get(id);
+        if(!r)fail('NOT_FOUND','Fusion run not found');
+        const expert=registry.get(r.expert),cfg=decode(r.config);
+        assertEvaluation(r,expert,cfg,pin);
+        const expected=cfg.validationContract?.supervised_tokens,expectedOrLegacy=expected??data?.control?.tokens;
+        for(const scores of [data?.control,data?.candidate]){
+          if(!Number.isSafeInteger(scores?.tokens)||scores.tokens<1||scores.tokens!==expectedOrLegacy)
+            fail('TOKEN_MISMATCH','Fusion Validation token count differs from the pinned split');
+          if(!Number.isFinite(scores.nll_sum)||scores.nll_sum<=0)fail('NONFINITE','Fusion Validation returned invalid loss');
+        }
         const evaluated=registry.assessExpert(expert.id,{version:expert.version,dataset_sha256:cfg.validation,
           control_nll:data.control.nll_sum/data.control.tokens,candidate_nll:data.candidate.nll_sum/data.candidate.tokens});
+        const assessment=evaluated.checkpoint.assessment;
+        cfg.lastEvaluated={version:evaluated.version,sha256:evaluated.checkpoint.hash,...assessment,supervised_tokens:expectedOrLegacy};
+        if(!assessment.passed){
+          db.prepare("UPDATE runs SET config=?,status='REJECTED_QUALITY',failure=NULL WHERE id=?").run(canonicalJSON(cfg),id);
+          return {status:'REJECTED_QUALITY'};
+        }
+        cfg.lastAccepted={version:evaluated.version,sha256:evaluated.checkpoint.hash};
+        cfg.acceptedRounds=(cfg.acceptedRounds??0)+1;
+        if(!cfg.bestValidated||assessment.candidate_nll<cfg.bestValidated.candidate_nll)cfg.bestValidated=cfg.lastEvaluated;
+        if(cfg.next){
+          cfg.acceptedPosition=cfg.next;
+          db.prepare('INSERT INTO fusion_accepted_progress_v1 VALUES (?,?,?,?)').run(expert.id,evaluated.version,cfg.next.epoch,cfg.next.index);
+        }
         if(cfg.plan&&cfg.round<cfg.plan.rounds){
-          const next=assignRound(evaluated,{...cfg,round:cfg.round+1},cfg.next);
+          const next=assignRound(evaluated,{...cfg,round:cfg.round+1,registryHead:evaluated.version},cfg.next);
           if(next){
             registry.change(expert.id,evaluated.status,'TRAINING');
-            db.prepare("UPDATE runs SET config=?,status='RUNNING' WHERE id=?").run(canonicalJSON(next),id);
+            db.prepare("UPDATE runs SET config=?,status='RUNNING',failure=NULL WHERE id=?").run(canonicalJSON(next),id);
             return {status:'RUNNING',round:next.round};
           }
         }
-        mark(id,evaluated.status);
+        db.prepare('UPDATE runs SET config=?,status=?,failure=NULL WHERE id=?').run(canonicalJSON(cfg),evaluated.status,id);
         return {status:evaluated.status};
       });
     },
@@ -521,12 +650,16 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
           mark(id,'PAUSED_EVALUATION');return {status:'PAUSED_EVALUATION'};
         }
         if(r.status==='PAUSED_EVALUATION'&&action==='resume'){
-          mark(id,'EVALUATING');return {status:'EVALUATING'};
+          const cfg=decode(r.config);
+          cfg.evaluation={...pinOf(r,cfg,registry.get(r.expert)),attempt:randomUUID()};
+          db.prepare("UPDATE runs SET config=?,status='EVALUATING',failure=NULL WHERE id=?").run(canonicalJSON(cfg),id);
+          return {status:'EVALUATING'};
         }
         if(['EVALUATING','PAUSED_EVALUATION'].includes(r.status)&&action==='stop'){
           registry.change(r.expert,'EVALUATING','REJECTED');mark(id,'STOPPED');return {status:'STOPPED'};
         }
         if(action==='resume'&&r.status==='PAUSED'){
+          if(r.failure==='LEGACY_PARENT_REPLAN')fail('STALE','stop this legacy attempt and start from the last accepted checkpoint');
           registry.change(r.expert,'PAUSED','TRAINING');mark(id,'RUNNING');return {status:'RUNNING'};
         }
         if(!['pause','stop'].includes(action)||!['PAUSED','RUNNING'].includes(r.status))fail('INVALID_TRANSITION','invalid Fusion run command');

@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createGovernor} from '../compute/governor/governor.mjs';
 import {validatePolicy,DEFAULT_POLICY,nominalMonthlyHours} from '../compute/governor/policy.mjs';
-import {parseNvidiaLine,parseNotificationState} from '../compute/governor/sensors.mjs';
+import {memorySample,parseNvidiaLine,parseNotificationState} from '../compute/governor/sensors.mjs';
 const OK={on_battery:false,idle_s:3600,game:false,fullscreen:false,ram_free_bytes:8*2**30};
 function gov(o={}){let t=Date.parse('2026-11-26T10:00:00+03:00'),m=0;const g=createGovernor({stateDir:o.dir||tmp('kc-gov-'),now:()=>t,mono:()=>m,...o});g.setEnabled(true);g.setSensors(OK);return {g,adv:ms=>{t+=ms;m+=ms;},set:ms=>{t=ms;}};}
 test('defaults are gentle: 10% GPU/CPU, 4 h/day, idle only, mains only, pause for games and local AI; nothing in background',()=>{
@@ -70,4 +70,83 @@ test('sensor parsers: nvidia-smi CSV and Windows notification state',()=>{
   assert.equal(parseNvidiaLine('GPU, [N/A], 1, 2, [N/A], [N/A]').temperature_c,null,'unsupported field → null, never invented');assert.equal(parseNvidiaLine('garbage'),null);
   assert.deepEqual(parseNotificationState(3),{game:true,fullscreen:true,source:'SHQueryUserNotificationState'});
   assert.equal(parseNotificationState(5).game,false);
+});
+
+const MAC_PAGE=16*1024;
+const MAC_VM=`Mach Virtual Memory Statistics: (page size of ${MAC_PAGE} bytes)
+Pages free:                          40000.
+Pages speculative:                   12000.
+Pages inactive:                     580000.
+Pages purgeable:                    260000.
+File-backed pages:                  300000.
+Pages occupied by compressor:       180000.
+Swapins:                              19000.
+Swapouts:                             31000.
+`;
+const macOS={freemem:()=>52000*MAC_PAGE,totalmem:()=>16*2**30,availableParallelism:()=>8};
+const macSample=(pressure,stats=MAC_VM)=>memorySample({platform:'darwin',system:macOS,read:async(file,args)=>{
+  if(file==='/usr/bin/vm_stat')return stats;
+  assert.deepEqual([file,args],['/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level']]);
+  if(pressure instanceof Error)throw pressure;
+  return pressure;
+}});
+test('macOS admits on available RAM with normal pressure and counts speculative cache once',async()=>{
+  const s=await macSample('1\n');
+  assert.equal(s.ram_free_bytes,52000*MAC_PAGE);
+  assert.equal(s.ram_available_bytes,340000*MAC_PAGE);
+  assert.equal(s.ram_reclaimable_bytes,288000*MAC_PAGE);
+  assert.equal(s.ram_source,'vm_stat');
+  assert.equal(s.memory_pressure,'normal');
+  const {g,adv}=gov();
+  g.setSensors({ram_free_bytes:s.ram_free_bytes});
+  assert.equal(g.decide({phase:'admission'}).reason,'low_memory');
+  g.setSensors(s);
+  for(const phase of ['preflight','admission','resident'])assert.equal(g.decide({phase}).run,true,phase);
+  adv(20001);
+  assert.equal(g.decide({phase:'resident'}).reason,'sensor_unavailable_memory');
+  const mostlySpeculative=await macSample('1',MAC_VM.replace('300000.','10000.'));
+  assert.equal(mostlySpeculative.ram_available_bytes,mostlySpeculative.ram_free_bytes);
+});
+test('macOS stops crediting cache under pressure and fails safe when counters are missing',async()=>{
+  const {g}=gov();
+  g.setSensors(await macSample('1'));
+  const warning=await macSample('2');
+  assert.equal(warning.memory_pressure,'warning');
+  assert.equal(warning.ram_available_bytes,warning.ram_free_bytes);
+  g.setSensors(warning);
+  assert.equal(g.decide({phase:'resident'}).reason,'memory_warning');
+  const critical=await macSample('4');
+  assert.equal(critical.memory_pressure,'critical');
+  g.setSensors(critical);
+  assert.equal(g.decide({phase:'preflight'}).reason,'memory_pressure');
+  assert.equal(g.decide().reason,'memory_pressure');
+  for(const s of [await macSample(Error('sysctl not accessible')),await macSample('0'),
+    await macSample('1','invalid'),await macSample('1',MAC_VM.replace('300000.','3000000.'))]){
+    assert.equal(s.ram_source,'os.freemem');
+    assert.equal(s.ram_available_bytes,s.ram_free_bytes);
+    assert.equal(s.ram_reclaimable_bytes,null);
+  }
+});
+test('memory pressure injection stops work and requires sustained fresh recovery',async()=>{
+  const {g,adv}=gov();
+  g.setSensors(await macSample('1'));
+  adv(5000);
+  g.setSensors(await macSample('2',MAC_VM.replace('31000.','41000.')));
+  assert.equal(g.sensors.swap_out_bytes_per_sec,2*MAC_PAGE*1000);
+  assert.equal(g.decide({phase:'compute'}).reason,'memory_warning');
+  g.setSensors(await macSample('4'));
+  assert.equal(g.decide({phase:'compute'}).reason,'memory_pressure');
+  adv(5000);g.setSensors(await macSample('1'));
+  adv(11000);g.setSensors(await macSample('1'));
+  assert.equal(g.decide({phase:'compute'}).reason,'memory_recovering','gap in samples restarts the recovery window');
+  adv(5000);g.setSensors(await macSample('1'));
+  assert.equal(g.decide({phase:'admission'}).reason,'memory_recovering');
+  adv(5000);g.setSensors(await macSample('1'));
+  assert.equal(g.decide({phase:'admission'}).run,true);
+});
+test('the macOS sampler has no effect on Windows and Linux memory collection',async()=>{
+  for(const platform of ['win32','linux']){
+    const s=await memorySample({platform,system:macOS,read:assert.fail});
+    assert.deepEqual(s,{ram_free_bytes:52000*MAC_PAGE,ram_total_bytes:16*2**30,logical_cpus:8});
+  }
 });

@@ -161,7 +161,7 @@ export function checkUpdateFile(base,file,rawSchema,maxNorm=1024,mask=null){
 
 // File-backed absolute-parameter FedAvg. IDs stabilize summation order and weights are
 // supplied by the coordinator's verified supervised-token assignments.
-export function aggregateTensorFiles({base,updates,output,schema:rawSchema,maxNorm=1024,minDevices=1}){
+export function aggregateTensorFiles({base,updates,output,schema:rawSchema,maxNorm=1024,minDevices=1,requiredCoverage}){
   if(!Array.isArray(updates)||!Number.isSafeInteger(minDevices)||minDevices<1||updates.length<minDevices||updates.length>16||!Number.isFinite(maxNorm)||maxNorm<=0)
     fail('INVALID_SCHEMA','invalid streamed reduction configuration');
   if(updates.some(u=>typeof u.id!=='string'||!u.id||typeof u.device!=='string'||!u.device||!Number.isSafeInteger(u.tokens)||u.tokens<=0)||
@@ -171,6 +171,11 @@ export function aggregateTensorFiles({base,updates,output,schema:rawSchema,maxNo
   if(!Number.isSafeInteger(total))fail('INVALID_SCHEMA','token weight overflow');
   const schema=normal(rawSchema),active=activeSchema(schema);
   if(!active.size)fail('INVALID_SCHEMA','missing trainable tensor');
+  if(requiredCoverage!==undefined){
+    if(!Array.isArray(requiredCoverage)||requiredCoverage.some(name=>!active.has(name)))fail('INVALID_SCHEMA','invalid required tensor coverage');
+    const covered=new Set(updates.flatMap(update=>[...activeSchema(schema,update.mask).keys()]));
+    if(requiredCoverage.some(name=>!covered.has(name)))fail('INVALID_SCHEMA','required trainable tensors are missing from accepted updates');
+  }
   const reference=openTensor(base,schema),sources=[];
   let fd;
   const temp=path.join(path.dirname(output),'.'+randomUUID()+'.partial');

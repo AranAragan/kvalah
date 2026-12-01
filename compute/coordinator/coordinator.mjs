@@ -17,6 +17,7 @@ import {normalizeConfig,configHash,optimizerHash} from '../protocol/config.mjs';
 import {newKeyPair,validPublicKey,signJSON,verifyBytes,keyFingerprint} from '../protocol/sign.mjs';
 import {auditSplitGroups,PREPROCESSING_VERSION} from '../datasets/engine.mjs';
 import {researchProvenance,verifiedConversionImport} from '../mlx-conversion.mjs';
+import {runtimeIdentity,unifiedBudget,UNIFIED_MEMORY_VERSION} from '../fusion/unified-memory.mjs';
 
 export const MAX_UPDATE_BYTES=8*1024*1024;
 const MAX_ADAPTER_L2=1024;
@@ -136,32 +137,45 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
     return {session_id:sid,state:d.state,server_time:now(),heartbeat_s:10};
   }
   function checkSession(d,sid){if(!d.session_id||sid!==d.session_id){event('warn','device.session_conflict',{device:d.id});fail('SESSION_SUPERSEDED','another session of this installation is active');}}
-  function heartbeat(id,{session_id,status,metrics,capabilities,runtime_version}={}){
+  function heartbeat(id,{session_id,status,metrics,capabilities,runtime_version}={},signedAt){
     const d=authDevice(id,{allowPending:true});checkSession(d,session_id);
     const s=status&&typeof status==='object'?{state:String(status.state||'').slice(0,40),pause_reason:status.pause_reason?String(status.pause_reason).slice(0,60):null,
       eligible:status.eligible===true,blocking_reason:typeof status.blocking_reason==='string'?status.blocking_reason.slice(0,60):null,drain:!!(P(d.status)||{}).drain}:P(d.status);
+    const received=now(),delay=received-signedAt,clean=sanitizeMetrics(metrics);
+    // Reserve 2 s for clock uncertainty. General heartbeats still work if Fusion telemetry is too old.
+    if(clean)clean.fusion_transport_age_ms=Number.isFinite(delay)&&delay>=-2000?Math.max(0,delay)+2000:null;
     db.prepare('update devices set last_heartbeat=?,status=?,metrics=?,capabilities=coalesce(?,capabilities),runtime_version=coalesce(?,runtime_version) where id=?')
-      .run(now(),J(s),J(sanitizeMetrics(metrics)),capabilities?J(sanitizeCaps(capabilities)):null,runtime_version?String(runtime_version).slice(0,40):null,id);
+      .run(received,J(s),J(clean),capabilities?J(sanitizeCaps(capabilities)):null,runtime_version?String(runtime_version).slice(0,160):null,id);
     return {ok:true,state:d.state,server_time:now()};
   }
   function sanitizeMetrics(m){
     if(!m||typeof m!=='object')return null;
     const fusion=['fusion_opt_in','fusion_duty_pct','fusion_temp_limit','fusion_cache_bytes','fusion_resident_bytes','fusion_worker_limit_bytes','fusion_masked_training',
-      'traffic_remaining','ram_available_bytes','ram_sample_age_ms','gpu_sample_age_ms','temperature_c','vram_free_bytes','vram_used_bytes',
-      'vram_total_bytes','gpu_utilization_pct','power_w','disk_free_bytes','resident_model'];
+      'fusion_ram_reserve_bytes','fusion_vram_reserve_bytes',
+      'traffic_remaining','ram_available_bytes','ram_free_bytes','ram_sample_age_ms','gpu_sample_age_ms','temperature_c','vram_free_bytes','vram_used_bytes',
+      'vram_total_bytes','gpu_utilization_pct','power_w','disk_free_bytes','resident_model','swap_in_bytes_per_sec','swap_out_bytes_per_sec'];
     const o={};
     for(const k of new Set([...fusion,...Object.keys(m).slice(0,40)])){
       const v=m[k];
       if(/^[a-z_0-9]{1,40}$/.test(k)&&(v===null||typeof v==='number'&&Number.isFinite(v)))o[k]=v;
     }
+    if(Object.hasOwn(m,'fusion_telemetry_version'))o.fusion_telemetry_version=m.fusion_telemetry_version===1?1:null;
+    if(m.unified_memory?.version===UNIFIED_MEMORY_VERSION){
+      const {available_bytes,reserve_bytes,total_bytes,pressure,source}=m.unified_memory;
+      o.unified_memory=unifiedBudget({available:available_bytes,reserve:reserve_bytes,total:total_bytes,pressure,source});
+    }
+    if(Object.hasOwn(m,'resident_model_digest'))o.resident_model_digest=isHex64(m.resident_model_digest)?m.resident_model_digest:null;
+    if(Object.hasOwn(m,'evaluation_resident_digest'))o.evaluation_resident_digest=isHex64(m.evaluation_resident_digest)?m.evaluation_resident_digest:null;
     return o;
   }
   function sanitizeCaps(c){
     if(!c||typeof c!=='object')return null;
     const variants=(Array.isArray(c.variants)?c.variants:[]).slice(0,8).map(v=>({profile_id:String(v.profile_id||'').slice(0,60),variant_id:String(v.variant_id||'').slice(0,40),files_digest:isHex64(v.files_digest)?v.files_digest:null}));
-    return {backend:String(c.backend||'').slice(0,20),device_name:String(c.device_name||'').slice(0,60),precision:String(c.precision||'').slice(0,12),
+    return {backend:String(c.backend||'').slice(0,20),device_name:String(c.device_name||'').slice(0,60),precision:String(c.precision||'').slice(0,60),
+      runtime:runtimeIdentity(c.runtime),runtime_version:typeof c.runtime_version==='string'?c.runtime_version.slice(0,160):null,
       memory_total_bytes:Number.isFinite(c.memory_total_bytes)?c.memory_total_bytes:null,memory_free_bytes:Number.isFinite(c.memory_free_bytes)?c.memory_free_bytes:null,
-      unified_memory:!!c.unified_memory,preflight_ok:c.preflight_ok===true,preflight_max_length:[256,512].includes(c.preflight_max_length)?c.preflight_max_length:null,
+      unified_memory:!!c.unified_memory,fusion_evaluation_v1:c.fusion_evaluation_v1===true,
+      preflight_ok:c.preflight_ok===true,preflight_max_length:[256,512].includes(c.preflight_max_length)?c.preflight_max_length:null,
       preflight_peak_bytes:Number.isSafeInteger(c.preflight_peak_bytes)&&c.preflight_peak_bytes>0?c.preflight_peak_bytes:null,variants};
   }
   function listDevices(){

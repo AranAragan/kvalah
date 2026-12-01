@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import {spawn,execFileSync} from 'node:child_process';
@@ -16,7 +17,8 @@ function findChrome(){
   }
   return null;
 }
-const chrome=process.platform==='linux'?findChrome():null;
+const configuredChrome=process.env.CHROME_PATH;
+const chrome=configuredChrome&&existsSync(configuredChrome)?configuredChrome:process.platform==='linux'?findChrome():null;
 
 // One browser per test file; one page per scenario.
 async function withBrowser(fn){
@@ -42,7 +44,8 @@ async function withBrowser(fn){
       await send('Page.navigate',{url:app.origin+'/#token='+app.token},sessionId);
       const ev=async expression=>{const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},sessionId);if(r.result?.exceptionDetails)throw Error(JSON.stringify(r.result.exceptionDetails));return r.result?.result?.value;};
       const waitFor=async(expr,ms=15000)=>{const end=Date.now()+ms;while(Date.now()<end){if(await ev('!!('+expr+')'))return;await sleep(150);}throw Error('timeout: '+expr+'\n'+await ev("document.querySelector('#devicesBody')?.innerText"));};
-      await waitFor("typeof window.openDevices==='function'");
+      await waitFor("typeof window.openDevices==='function'&&document.querySelector('#appVersion').textContent");
+      await ev("changeLanguage('en','user')");
       return {ev,waitFor};
     }
     return await fn(page);
@@ -154,18 +157,20 @@ test('Pool memory UI: empty list says why (Ollama not running, nothing in the fo
   }finally{await close();}
 });
 
-test('Sidebar activity indicator: live CPU/RAM/network, idle state, click opens Devices',{skip:!chrome&&'Chrome not found',timeout:150000},async()=>{
+test('System diagnostics shows live CPU, RAM and network and opens Devices',{skip:!chrome&&'Chrome not found',timeout:150000},async()=>{
   const root=await tempDir(),store=path.join(root,'ollama');
   const {app,close}=await app0({store,ollamaUrl:DEAD,root});
   try{
     await withBrowser(async page=>{
       const {ev,waitFor}=await page(app);
+      assert.equal(await ev("document.querySelector('#activity').checkVisibility()"),false);
+      await ev("document.querySelector('#openSystem').click();document.querySelector('[data-system-tab=diagnostics]').click()");
       await waitFor("/CPU \\d+% · RAM [\\d.]+\\/[\\d.]+ GB/.test(document.querySelector('#activityRes')?.textContent||'')");
       assert.equal(await ev("document.querySelector('#activityRole').textContent"),'Idle');
       assert.match(await ev("document.querySelector('#activityNet').textContent"),/↑ \d+ KB\/s ↓ \d+ KB\/s/);
       assert.ok(await ev("document.querySelector('#activity').classList.contains('idle')"));
       // Directly above "On your computer".
-      assert.ok(await ev("document.querySelector('#activity').nextElementSibling.classList.contains('device')"));
+      assert.ok(await ev("document.querySelector('#activity').closest('#systemDiagnostics').checkVisibility()"));
       for(const theme of ['light','dark']){
         await ev(`document.documentElement.dataset.theme='${theme}'`);
         const color=await ev("getComputedStyle(document.querySelector('#activityRole')).color");

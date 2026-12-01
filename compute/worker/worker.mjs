@@ -19,12 +19,14 @@ import {ComputeError} from '../protocol/errors.mjs';
 import {isPrivateAddress} from '../../lan.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
 import {createStreamStore,indexArtifact,STREAM_CHUNK,checkStreamLayout} from '../fusion/stream.mjs';
-import {availableVram,fitsFusionMemory} from '../fusion/admission.mjs';
+import {availableVram,fitsFusionMemory,validSampleAge} from '../fusion/admission.mjs';
+import {assessUnifiedMemory,unifiedBudgetFromSensors} from '../fusion/unified-memory.mjs';
 import {createStorageDownload} from '../fusion/storage-peer.mjs';
+import {createRemoteEvaluationWorker} from './evaluation.mjs';
 const sleep=(ms,signal)=>delay(ms,undefined,{signal}).catch(error=>{if(error.name!=='AbortError')throw error;});
 const jitter=ms=>ms*(0.8+Math.random()*0.4);
 const FINAL=['STALE','CONFLICT','DUPLICATE_DIFFERENT','LEASE_EXPIRED','INVALID_SCHEMA','INVALID_TENSOR','NONFINITE','UPDATE_NORM_LIMIT','TOKEN_MISMATCH','HASH_MISMATCH','NOT_OWNER','FORBIDDEN_SCOPE','UNSUPPORTED_PROTOCOL'];
-export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient}){
+export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient,memoryCalibrations=()=>[]}){
   fs.mkdirSync(path.join(stateDir,'tasks'),{recursive:true});
   const outbox=createOutbox(path.join(stateDir,'outbox'),{now});
   const scope=hashJSON([link.project_id,link.endpoint,link.fingerprint,identity.device_id]);
@@ -37,15 +39,22 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     onRequest:info=>{metrics.transfer_ms=(metrics.transfer_ms||0)+info.duration_ms;ev('rpc.transfer',info);}});
   const cache=createArtifactCache(path.join(stateDir,'cache-v1',scope),{limitBytes:()=>governor.policy.cache_limit_gib*2**30,onEvent:(code,details)=>ev(code,details)});
   const serverNow=()=>now()+(client.offset||0);
+  const nativeMlx=runtime?.backend==='mlx';
+  const advertisedCapabilities=()=>({...capabilities(),fusion_evaluation_v1:['cuda','mlx'].includes(runtime?.backend)});
   const entries=()=>outbox.pending().filter(e=>e.scope===scope);
   const fusionScope='fusion:'+scope;
   const fusionEntries=()=>outbox.pending().filter(e=>e.scope===fusionScope);
   let fusionWaiting=null;
   let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null,heartbeatRunning=false;
-  let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null;
+  let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null,sidecarLane=null,lastEvaluation=false;
   const runtimeMode=()=>governor.policy.runtime_mode??(governor.policy.keep_warm?'warm':'cold');
   const metrics={tasks_accepted:0,tasks_rejected:0,accepted_tokens:0,supervised_tokens:0,optimizer_steps:0,busy_ms:0,bytes_in:0,bytes_out:0,last_loss:null,tokens_per_s:null,model_load_s:null,peak_allocated_bytes:null,peak_reserved_bytes:null,mlx_peak_bytes:null,cpu_fraction:null};
   const acceptedIds=new Set();
+  const submittedCalibrations=new Set();
+  const residentDigest=()=>sidecar?.running&&metrics.resident_model===1?runtime.files_digest:null;
+  const evaluationResident=()=>sidecarLane==='fusion'?residentDigest():null;
+  const remoteEvaluation=createRemoteEvaluationWorker({stateDir,scope:'fusion-evaluation:'+scope,client,outbox,identity,runtime,governor,
+    capabilities,now,serverNow,networkDecision,trafficRemaining,ev,residentDigest:evaluationResident,residentBytes:()=>metrics.fusion_resident_bytes??0});
   for(const entry of outbox.all().filter(e=>e.scope===scope&&['accepted','committed','acked'].includes(e.state)).sort((a,b)=>a.closed_at-b.closed_at)){
     const id=entry.result?.update_id;
     if(!id||acceptedIds.has(id))continue;
@@ -60,8 +69,9 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   }
   outbox.gc();
   function setState(s,r=null,extra){if(s!==state||r!==reason){state=s;reason=r;onState({state:s,reason:r,task:current?publicTask(current):null,...extra});}}
-  const publicTask=t=>({task_id:t.manifest.task_id,round:t.manifest.round,experiment_id:t.manifest.experiment_id,run_id:t.manifest.run_id,step:t.step||0,steps:t.manifest.local_steps,expected_tokens:t.manifest.expected_supervised_tokens,lease:t.lease?.snapshot??null});
-  const ev=(code,details)=>onEvent({ts:now(),code,details});
+  const publicTask=t=>({task_id:t.manifest.task_id,round:t.manifest.round,experiment_id:t.manifest.experiment_id,run_id:t.manifest.run_id,step:t.step||0,steps:t.manifest.local_steps,expected_tokens:t.manifest.expected_supervised_tokens,lease:t.lease?.snapshot??null,
+    ...(t.evaluation?{kind:'evaluation-only'}:{})});
+  function ev(code,details){onEvent({ts:now(),code,details});}
   async function connect(){
     setState('CONNECTING');
     await client.syncTime();governor.setServerOffset(client.offset);
@@ -89,29 +99,44 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     if(!session||heartbeatRunning||stopping)return;
     heartbeatRunning=true;
     const b=client.bytes;metrics.bytes_in=b.in;metrics.bytes_out=b.out;
-    const caps=capabilities();
+    const caps=advertisedCapabilities();
     try{
       const admission=governor.decide({phase:'admission'}),network=networkDecision();
       const disk=fs.statfsSync(stateDir);
       const sensors=governor.sensors,gpu=sensors?.gpu;
-      const age=at=>Number.isFinite(at)?Math.max(0,now()-at):null;
+      const age=at=>Number.isFinite(at)?now()-at:null;
+      const unified=nativeMlx?unifiedBudgetFromSensors(sensors,governor.policy):null;
       const r=await client.post('/v2/devices/heartbeat',{session_id:session.session_id,status:{state,pause_reason:reason,
         eligible:admission.run&&network.run&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
           (state==='BLOCKED_BY_TRAFFIC_POLICY'?'traffic_cap':null)},
         metrics:{...metrics,traffic_remaining:trafficRemaining(),temperature_c:governor.sensors?.gpu?.temperature_c??null,
-          ram_available_bytes:governor.sensors?.ram_available_bytes??governor.sensors?.ram_free_bytes??null,
+          ram_available_bytes:sensors?.ram_available_bytes??sensors?.ram_free_bytes??null,
+          ...(sensors?.ram_source?{ram_free_bytes:sensors.ram_free_bytes??null}:{}),
+          ...(['mlx','cuda'].includes(runtime?.backend)?{resident_model_digest:residentDigest()}:{}),
+          evaluation_resident_digest:evaluationResident(),
+          ...(nativeMlx?{unified_memory:unified,
+            swap_in_bytes_per_sec:sensors.swap_in_bytes_per_sec??null,swap_out_bytes_per_sec:sensors.swap_out_bytes_per_sec??null}:{}),
           vram_used_bytes:gpu?.memory_used_bytes??null,vram_free_bytes:gpu?.memory_free_bytes??null,vram_total_bytes:gpu?.memory_total_bytes??null,
           ...(runtime?.backend==='cuda'?{gpu_sample_age_ms:age(gpu?.observed_at)}:{}),ram_sample_age_ms:age(sensors?.ram_observed_at),
           gpu_utilization_pct:gpu?.utilization_pct??null,power_w:gpu?.power_w??null,disk_free_bytes:disk.bavail*disk.bsize,
-          fusion_worker_limit_bytes:governor.policy.max_worker_mem_gib==null?null:governor.policy.max_worker_mem_gib*2**30,
+          fusion_worker_limit_bytes:governor.policy.max_worker_mem_gib==null?null:Math.floor(governor.policy.max_worker_mem_gib*2**30),
+          fusion_ram_reserve_bytes:Math.ceil(governor.policy.min_free_ram_gib*2**30),fusion_vram_reserve_bytes:Math.ceil(governor.policy.min_free_vram_gib*2**30),
           fusion_opt_in:Number(governor.policy.fusion_training===true),fusion_duty_pct:governor.policy.gpu_target_pct,
-          fusion_masked_training:1,
+          fusion_masked_training:1,fusion_telemetry_version:1,
           fusion_temp_limit:governor.policy.temp_limit_c,fusion_cache_bytes:Math.min(governor.policy.cache_limit_gib*2**30,disk.bavail*disk.bsize)},
         capabilities:caps,runtime_version:caps.runtime_version},{signal:abort.signal});
       session.state=r.state;
       if(!current&&session.state==='active'){
         await reconcileAccepted();
         if(client.features?.includes('fusion-work-v2'))await reconcileFusion();
+        if(nativeMlx&&client.features?.includes('fusion-unified-memory-v1')&&governor.policy.fusion_training){
+          const record=memoryCalibrations().find(x=>x.id&&!submittedCalibrations.has(x.id)&&x.profile?.digest===runtime.files_digest&&
+            hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null));
+          if(record)try{
+            await client.post('/v2/fusion/work/calibration',{session_id:session.session_id,record},{signal:abort.signal});
+            submittedCalibrations.add(record.id);
+          }catch(error){ev('fusion.calibration_retry',{code:error.code??'UNAVAILABLE'});}
+        }
       }
     }catch(e){
       if(e.code==='SESSION_SUPERSEDED'||e.code==='REVOKED'){ev('session.'+e.code.toLowerCase(),{message:e.message});await halt(e.code==='REVOKED'?'revoked':'session_superseded');}
@@ -345,7 +370,8 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   async function closeSidecar(){
     clearInterval(idleWatch);idleWatch=null;
     if(sidecar){
-      const sc=sidecar;sidecar=null;metrics.resident_model=0;metrics.fusion_resident_bytes=0;governor.setSensors?.({worker_memory_bytes:null});
+      const sc=sidecar;sidecar=null;sidecarLane=null;lastEvaluation=false;
+      metrics.resident_model=0;metrics.fusion_resident_bytes=0;governor.setSensors?.({worker_memory_bytes:null});
       sidecarClosing=sc.stop(10000).catch(()=>{});
     }
     await sidecarClosing;
@@ -361,31 +387,46 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     },1000);
     idleWatch.unref?.();
   }
-  async function train(m,p,dir,lease,fusionArgs=null){
+  async function train(m,p,dir,lease,fusionArgs=null,recheck=null){
     const logical=os.availableParallelism?.()||os.cpus().length,threads=governor.cpuThreads(logical);
-    let lastAcc=performance.now(),pausedSince=null,stopSent=false;
+    let lastAcc=performance.now(),pausedSince=null,stopSent=false,watchdog;
     const signal=AbortSignal.any([abort.signal,lease.signal]);
     const accountNow=(gpuMs=0)=>{const t=performance.now();governor.account({wallMs:t-lastAcc,gpuMs});lastAcc=t;};
-    const retain=runtimeMode()!=='cold';
+    const evaluation=current.evaluation;
+    const doingWork=evaluation?'EVALUATING':'TRAINING';
+    const lane=fusionArgs?'fusion':'compute';
+    const retain=runtimeMode()!=='cold'&&evaluation?.operation!=='preflight';
     let finished=false;
     try{
       setState('PREPARING','loading_model');
       if(fusionArgs)current.phase='LOADING_MODEL';
       clearInterval(idleWatch);idleWatch=null;
       await sidecarClosing;
-      if(sidecar&&(!sidecar.running||sidecarThreads!==threads||!retain))await closeSidecar();
+      if(sidecar&&(!sidecar.running||sidecarThreads!==threads||!retain||((evaluation||lastEvaluation)&&sidecarLane!==lane)))await closeSidecar();
       sidecarEvents=async e=>{
         if(e.type==='loaded'){
           metrics.model_load_s=e.model_load_s??null;metrics.model_cache_hits=(metrics.model_cache_hits||0)+(e.cache_hit?1:0);
           metrics.resident_model=retain?1:0;
           metrics.fusion_resident_bytes=fusionArgs&&retain&&Number.isSafeInteger(e.resident_bytes)?e.resident_bytes:0;
-          if(fusionArgs){current.phase='TRAINING';current.telemetry.model_load_ms=Number.isFinite(e.model_load_s)?e.model_load_s*1000:null;}
-          setState('TRAINING');
+          if(fusionArgs){current.phase=doingWork;current.telemetry.model_load_ms=Number.isFinite(e.model_load_s)?e.model_load_s*1000:null;}
+          setState(doingWork);
+        }
+        if(evaluation&&e.type==='evaluation_sample'){
+          try{evaluation.sample(e.residency);}
+          catch{stopSent=true;sidecar.kill();}
+        }
+        if(evaluation&&e.type==='evaluation_progress'){
+          evaluation.progress(e);
+          const memory=nativeMlx?(e.process_footprint_bytes??e.allocator_peak_bytes):e.allocator_peak_bytes;
+          if(Number.isFinite(memory))governor.setSensors?.({worker_memory_bytes:memory});
+          accountNow(e.compute_ms||0);
+          current.sleepMs=governor.afterStep(e.compute_ms||0);
+          onState({state,reason,task:publicTask(current),metrics:{...metrics}});
         }
         if(e.type==='step'){
           current.step=e.step;metrics.last_loss=e.loss;metrics.optimizer_steps++;metrics.busy_ms+=e.compute_ms||0;
           for(const k of ['peak_allocated_bytes','peak_reserved_bytes','mlx_peak_bytes'])if(Number.isFinite(e[k]))metrics[k]=Math.max(metrics[k]||0,e[k]);
-          const memory=e.peak_reserved_bytes??e.mlx_peak_bytes;
+          const memory=e.physical_footprint_bytes??e.peak_reserved_bytes??e.mlx_peak_bytes;
           if(Number.isFinite(memory))governor.setSensors?.({worker_memory_bytes:memory});
           if(e.compute_ms>0)metrics.tokens_per_s=Math.round(e.supervised_tokens/(e.compute_ms/1000)*10)/10;
           if(Number.isFinite(e.cpu_ms)&&e.wall_ms>0)metrics.cpu_fraction=Math.round(e.cpu_ms/e.wall_ms/logical*1000)/1000;
@@ -405,20 +446,72 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         sidecar=startSidecar({python:runtime.python,threads,extraEnv:runtime.extraEnv,onLog:l=>ev('sidecar.log',{line:l}),
           onEvent:e=>sidecarEvents?.(e)});
       }
+      sidecarLane=lane;
+      lastEvaluation=!!evaluation;
+      if(fusionArgs&&(runtime.backend==='mlx'||evaluation)){
+        const owned=sidecar;
+        watchdog=setInterval(()=>{
+          if(governor.sensors.memory_pressure==='critical'&&sidecar===owned&&!stopSent){
+            current.releaseReason='RESOURCE_POLICY_BLOCKED';stopSent=true;owned.kill();
+          }
+        },250);
+        watchdog.unref?.();
+      }
       async function permitLoop(e){
-        if(current.sleepMs>0){setState('TRAINING','throttle');await sleep(Math.min(current.sleepMs,2147483647),signal);accountNow();}
+        if(current.sleepMs>0){
+          evaluation?.governor('throttled','time_share');
+          setState(doingWork,'throttle');await sleep(Math.min(current.sleepMs,2147483647),signal);accountNow();
+          if(evaluation)current.sleepMs=0;
+        }
+        let cacheReleased=false;
+        const stepDecision=()=>{
+          const d=governor.decide({phase:e.step===0||evaluation&&runtime.backend==='cuda'?'preflight':'compute'});
+          if(d.run&&fusionArgs&&nativeMlx){
+            const s=governor.sensors,budget=unifiedBudgetFromSensors(s,governor.policy);
+            if(!budget||!validSampleAge(now()-(s.ram_observed_at??NaN)))return {run:false,reason:'sensor_unavailable_memory'};
+            if(budget.available_bytes<budget.reserve_bytes)return {run:false,reason:'low_memory'};
+          }
+          return d;
+        };
         for(;;){
-          if(stopping||lease.signal.aborted){if(!stopSent){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:stopping?'stopping':'lease_lost'});}return;}
+          if(stopSent)return;
+          if(stopping||lease.signal.aborted){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:stopping?'stopping':'lease_lost'});return;}
           if(fusionArgs&&!governor.policy.fusion_training){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:'policy:fusion_disabled'});return;}
-          const d=governor.decide({phase:e.step===0?'preflight':'compute'});
-          if(d.run){
-            if(fusionArgs){
-              try{await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});}
-              catch(error){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});return;}
+          let d=stepDecision();
+          if(d.run&&fusionArgs){
+            try{
+              if(evaluation)await evaluation.permit();
+              else await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});
             }
-            pausedSince=null;setState('TRAINING');sidecar.send({cmd:'permit',id:e.id});return;
+            catch(error){
+              if(stopSent||signal.aborted)continue;
+              if(!['UNAVAILABLE','RATE_LIMITED'].includes(error.code)){
+                stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});return;
+              }
+              d={run:false,reason:'coordinator_offline'};
+            }
+            if(stopSent||stopping||lease.signal.aborted||!governor.policy.fusion_training)continue;
+            if(d.run)d=stepDecision();
+          }
+          if(d.run){
+            if(e.step===0&&recheck)try{recheck();}catch(error){
+              stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:current.releaseReason??error.code});return;
+            }
+            if(evaluation){
+              if(pausedSince!==null)evaluation.governor('resumed',evaluation.reason??'policy');
+              evaluation.reason=null;
+              current.phase=e.step===0?'LOADING_MODEL':doingWork;
+            }
+            pausedSince=null;setState(doingWork);sidecar.send({cmd:'permit',id:e.id});return;
+          }
+          if(evaluation){
+            evaluation.governor('paused',d.reason);
+            current.phase='PAUSED';evaluation.reason=d.reason;
           }
           pausedSince??=performance.now();setState('PAUSED',d.reason);
+          if(!cacheReleased&&fusionArgs&&runtime.backend==='mlx'&&d.reason==='memory_warning'){
+            cacheReleased=true;sidecar.send({cmd:'release_mlx_cache',id:e.id});
+          }
           const hardBlock=['disabled','temperature','thermal_state','memory_pressure','low_memory','low_vram','worker_memory_limit','strict_operation_unbounded','cpu_zero','gpu_zero'].includes(d.reason);
           if(hardBlock||performance.now()-pausedSince>pauseHoldMs){
             if(fusionArgs)current.releaseReason=d.reason==='low_memory'?'INSUFFICIENT_RAM':d.reason==='low_vram'?'INSUFFICIENT_VRAM':'RESOURCE_POLICY_BLOCKED';
@@ -428,7 +521,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           lastAcc=performance.now();   // paused time is not budget time
         }
       }
-      const call=fusionArgs?sidecar.call('fusion_train',{...fusionArgs,retain_model:retain}):sidecar.call('train',{task:{task_id:m.task_id,lease_id:m.lease_id,run_id:m.run_id,round:m.round,round_attempt:m.round_attempt,dataset_shard_hash:m.dataset_shard_hash,mask_checksum:m.mask_checksum,model_files_digest:m.model_files_digest,
+      const call=fusionArgs?sidecar.call(evaluation?'fusion_evaluate':'fusion_train',{...fusionArgs,retain_model:retain}):sidecar.call('train',{task:{task_id:m.task_id,lease_id:m.lease_id,run_id:m.run_id,round:m.round,round_attempt:m.round_attempt,dataset_shard_hash:m.dataset_shard_hash,mask_checksum:m.mask_checksum,model_files_digest:m.model_files_digest,
         local_steps:m.local_steps,grad_accum:m.grad_accum,max_length:m.max_length,optimizer:m.optimizer,rank:m.rank,alpha:m.alpha,
         profile:p.id,targets:p.targets,layers:p.layers,expected_supervised_tokens:m.expected_supervised_tokens,base_adapter_hash:m.base_adapter_hash,frozen_A_hash:m.frozen_A_hash},
         paths:{task_dir:dir,model_dir:runtime.model_dir},backend:runtime.backend,retain_model:retain});
@@ -436,6 +529,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       finished=true;
       return result;
     }finally{
+      clearInterval(watchdog);
       accountNow();
       sidecarEvents=null;
       if(!finished||!retain||stopping)await closeSidecar();
@@ -517,8 +611,16 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       const vram=availableVram({free:g.memory_free_bytes,used:g.memory_used_bytes,total:g.memory_total_bytes}).bytes;
       const local=governor.policy.max_worker_mem_gib;
       const measured=runtime.backend==='cuda'?f.requirements.vram:f.requirements.ram;
-      if(runtime.backend==='cuda'&&(!Number.isFinite(g.observed_at)||now()-g.observed_at>20000||!Number.isFinite(g.temperature_c))){
-        current.releaseReason='TELEMETRY_STALE';throw new ComputeError('STOPPED','Fusion assignment needs fresh GPU telemetry');
+      const at=now();
+      if(!validSampleAge(at-(s?.ram_observed_at??NaN))||
+        (runtime.backend==='cuda'&&(!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
+        current.releaseReason='TELEMETRY_STALE';throw new ComputeError('STOPPED','Fusion assignment needs fresh resource telemetry');
+      }
+      if(runtime.backend==='mlx'){
+        const result=assessUnifiedMemory(f.requirements.unified_memory,unifiedBudgetFromSensors(s,governor.policy),
+          {warm:residentDigest()===f.model_sha256,workerLimit:local==null?null:Math.floor(local*2**30)});
+        if(result.code){current.releaseReason=result.code;throw new ComputeError('STOPPED','Fusion assignment exceeds local unified memory budget',result);}
+        return;
       }
       const resident=metrics.fusion_resident_bytes??0;
       if(!fitsFusionMemory(f.requirements,ram,vram,resident,runtime.backend)||
@@ -575,7 +677,11 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       const trained=await train(m,null,working,lease,{backend:runtime.backend,model_files_digest:runtime.files_digest,expert:f.spec,
         checkpoint_sha256:f.parent,rows_sha256:files.train.hash,max_length:f.max_length,training:f.training,expected_supervised_tokens:f.expected_tokens,
         ...(f.parameter_mask?{parameter_mask:f.parameter_mask}:{}),
-        paths:{model_dir:runtime.model_dir,checkpoint:files.expert.file,rows:files.train.file,result:resultPath}});
+        paths:{model_dir:runtime.model_dir,checkpoint:files.expert.file,rows:files.train.file,result:resultPath}},checkMemory);
+      if(nativeMlx&&governor.sensors.memory_pressure==='critical'){
+        current.releaseReason='RESOURCE_POLICY_BLOCKED';
+        throw new ComputeError('STOPPED','critical memory pressure before staging the Fusion update');
+      }
       if(trained.steps!==m.local_steps||trained.supervised_tokens!==f.expected_tokens||trained.frozen_unchanged!==true)
         throw new ComputeError('TOKEN_MISMATCH','Fusion result differs from its supervised budget');
       const saved=outbox.putFile(m,resultPath,trained.sha256,{tokens:trained.supervised_tokens,telemetry:{...current.telemetry,
@@ -600,17 +706,20 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       try{
         if(!session)await connect();
         if(session.state==='pending'){setState('CONNECTING','pending_approval');await sleep(5000,abort.signal);await heartbeat().catch(()=>{});continue;}
+        if(networkDecision().run&&await remoteEvaluation.reconcile(session.session_id,abort.signal)){backoff=2000;continue;}
         const pending=entries()[0];
         if(pending){await deliver(pending);continue;}
         const d=governor.decide({phase:'admission'});
         const network=networkDecision();
         if(d.run&&!network.run){if(network.reason==='traffic_cap')blockedByTraffic();else setState('PAUSED',network.reason);await sleep(2000,abort.signal);continue;}
         if(!d.run){setState('PAUSED',d.reason);await sleep(2000,abort.signal);continue;}
+        if(await remoteEvaluation.claim({session:session.session_id,signal:abort.signal,onJob:job=>{current=job;},
+          execute:(m,lease,args,check)=>train(m,null,null,lease,args,check),onPreparing:()=>setState('PREPARING','fetching_artifacts')})){backoff=2000;continue;}
         if(governor.policy.fusion_training&&client.features?.includes('fusion-work-v2')&&await claimFusion()){backoff=2000;continue;}
         if(runtime.profile_id&&trafficRemaining()<trainableCount(getProfile(runtime.profile_id))*4+64*1024){
           blockedByTraffic();await sleep(3000,abort.signal);continue;
         }
-        const r=await client.post('/v2/tasks/claim',{session_id:session.session_id,capabilities:capabilities(),available_payload_bytes:trafficRemaining()},{signal:abort.signal});
+        const r=await client.post('/v2/tasks/claim',{session_id:session.session_id,capabilities:advertisedCapabilities(),available_payload_bytes:trafficRemaining()},{signal:abort.signal});
         if(r.reason==='insufficient_traffic_budget'){
           blockedByTraffic();await sleep(10000,abort.signal);continue;
         }

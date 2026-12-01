@@ -4,6 +4,7 @@ import json
 import numpy as np
 
 from .errors import SidecarError
+from .fusion_optimizer import ADAMW_BETAS, ADAMW_EPS, ADAMW_WEIGHT_DECAY
 from .sft import check_row
 
 
@@ -87,7 +88,11 @@ class MLXFusion:
     def optimizer(self,cfg):
         import mlx.optimizers as opt
         self.lm.train()
-        self.opt=(opt.AdamW if cfg["optimizer"]=="adamw" else opt.SGD)(learning_rate=cfg["lr"])
+        if cfg["optimizer"]=="adamw":
+            self.opt=opt.AdamW(learning_rate=cfg["lr"],betas=ADAMW_BETAS,eps=ADAMW_EPS,
+                              weight_decay=ADAMW_WEIGHT_DECAY,bias_correction=True)
+        else:
+            self.opt=opt.SGD(learning_rate=cfg["lr"])
         self.clip=cfg["clip"]
         self.grad=self.nn.value_and_grad(self.lm,self.objective)
 
@@ -140,7 +145,12 @@ class MLXFusion:
 
     def metrics(self):
         getter=getattr(self.mx,"get_peak_memory",None)
-        return {"mlx_peak_bytes":int(getter())} if getter else {}
+        result={"mlx_peak_bytes":int(getter())} if getter else {}
+        import sys
+        if sys.platform=="darwin":
+            from .darwin_memory import physical_footprint
+            result["physical_footprint_bytes"]=physical_footprint()
+        return result
 
     def release(self):
         self.clear()

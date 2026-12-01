@@ -132,6 +132,11 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
       frozen TEXT NOT NULL,parent TEXT,metrics TEXT,created INTEGER NOT NULL,PRIMARY KEY(expert,version));
     CREATE TABLE IF NOT EXISTS expert_validation(expert TEXT NOT NULL,version INTEGER NOT NULL,metrics TEXT NOT NULL,passed INTEGER NOT NULL,
       PRIMARY KEY(expert,version),FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
+    CREATE TABLE IF NOT EXISTS fusion_accepted_progress_v1 (expert TEXT NOT NULL,version INTEGER NOT NULL,epoch INTEGER NOT NULL,cursor INTEGER NOT NULL,
+      PRIMARY KEY(expert,version),FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
+    CREATE TABLE IF NOT EXISTS expert_branches_v1 (expert TEXT PRIMARY KEY REFERENCES experts(id),origin TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS expert_measurements_v1 (id TEXT PRIMARY KEY,expert TEXT NOT NULL,version INTEGER NOT NULL,measurement TEXT NOT NULL,
+      created INTEGER NOT NULL,FOREIGN KEY(expert,version) REFERENCES checkpoints(expert,version));
     CREATE TABLE IF NOT EXISTS expert_events(id INTEGER PRIMARY KEY,expert TEXT NOT NULL, status TEXT NOT NULL,created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS compositions(hash TEXT PRIMARY KEY,envelope TEXT NOT NULL,status TEXT NOT NULL,parent TEXT,created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS assessments(hash TEXT PRIMARY KEY REFERENCES compositions(hash),metrics TEXT NOT NULL,passed INTEGER NOT NULL);
@@ -162,9 +167,11 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
     const checkpoint=db.prepare('SELECT * FROM checkpoints WHERE expert=? AND version=?').get(id,version??row.version);
     if(version!==undefined&&!checkpoint)fail('NOT_FOUND','expert version not found');
     const assessment=checkpoint&&db.prepare('SELECT metrics,passed FROM expert_validation WHERE expert=? AND version=?').get(id,checkpoint.version);
+    const branch=db.prepare('SELECT origin FROM expert_branches_v1 WHERE expert=?').get(id);
     return {...JSON.parse(row.spec),id:row.id,status:row.status,version:checkpoint?.version??0,checkpoint:checkpoint&&{
       hash:checkpoint.hash,parent:checkpoint.parent,frozen:checkpoint.frozen,metrics:JSON.parse(checkpoint.metrics??'null'),
-      assessment:assessment?{...JSON.parse(assessment.metrics),passed:!!assessment.passed}:null}};
+      created_at:checkpoint.created,assessment:assessment?{...JSON.parse(assessment.metrics),passed:!!assessment.passed}:null},
+      branch:branch?JSON.parse(branch.origin):null};
   }
   function change(id,from,to){
     if(!Object.hasOwn(migrations,from)||!migrations[from].includes(to))fail('CONFLICT',`invalid expert transition ${from} → ${to}`);
@@ -172,22 +179,46 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
     if(res.changes!==1)fail('CONFLICT','expert status changed');
     db.prepare('INSERT INTO expert_events(expert,status,created) VALUES (?,?,?)').run(id,to,Date.now());
   }
-  function version(id,expert,bytes,expected,metrics){
+  function version(id,expert,bytes,expected,metrics,source=expert){
     const tensors=validateTensors(bytes,expert.tensors);
     const frozen=sha256(encode(Object.fromEntries(expert.tensors.filter(t=>!t.trainable).map(t=>[t.name,tensors[t.name]]))));
-    checkLineage(expert,frozen,expected);
-    return recordVersion(id,expert,cas.put(bytes),frozen,expected,metrics);
+    checkLineage(source,frozen,expected);
+    return recordVersion(id,expert,cas.put(bytes),frozen,expected,metrics,source);
   }
   function checkLineage(expert,frozen,expected){
     if(expert.checkpoint&&expert.checkpoint.frozen!==frozen)fail('CONFLICT','frozen expert tensors changed');
     if((expert.checkpoint?.hash??null)!==expected)fail('CONFLICT','stale expert checkpoint');
   }
-  function recordVersion(id,expert,hash,frozen,expected,metrics){
-    checkLineage(expert,frozen,expected);
+  function recordVersion(id,expert,hash,frozen,expected,metrics,source=expert){
+    checkLineage(source,frozen,expected);
     const number=expert.version+1;
     db.prepare('INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?)').run(id,number,hash,frozen,expected,metrics?canonicalJSON(metrics):null,Date.now());
     db.prepare('UPDATE experts SET version=? WHERE id=?').run(number,id);
     return get(id);
+  }
+  function trainingBase(id){
+    const row=db.prepare(`SELECT c.version FROM checkpoints c LEFT JOIN expert_validation v USING (expert,version)
+      WHERE c.expert=? AND (c.parent IS NULL OR v.passed=1) ORDER BY coalesce(v.passed,0) DESC,c.version DESC LIMIT 1`).get(id);
+    return row?get(id,row.version):get(id);
+  }
+  function acceptedPosition(expert){
+    const exact=db.prepare('SELECT epoch,cursor AS "index" FROM fusion_accepted_progress_v1 WHERE expert=? AND version=?').get(expert.id,expert.version);
+    if(exact)return {epoch:exact.epoch,index:exact.index};
+    if(expert.branch&&expert.version===1)return expert.branch.train_cursor;
+    if(!expert.checkpoint?.parent)return {epoch:0,index:0};
+    if(expert.checkpoint.assessment?.passed&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'").get()){
+      const row=db.prepare(`SELECT r.config FROM runs r JOIN leases l ON l.run=r.id WHERE r.expert=? AND r.status='VALIDATED'
+        AND r.checkpoint=? AND l.state='committed' AND json_extract(l.result,'$.version')=? ORDER BY r.rowid DESC LIMIT 1`)
+        .get(expert.id,expert.checkpoint.hash,expert.version);
+      if(row)return JSON.parse(row.config).committedPosition??null;
+    }
+    return null;
+  }
+  function checkpointBase(expert,{parentVersion,expectedHead}){
+    if(parentVersion===undefined)return expert;
+    const source=trainingBase(expert.id);
+    if(expert.version!==expectedHead||source.version!==parentVersion)fail('CONFLICT','Fusion training parent is no longer current');
+    return source;
   }
   function fileName(hash){
     if(!isHex64(hash))fail('INVALID_SCHEMA','invalid checkpoint hash');
@@ -224,7 +255,7 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
     return {hash,status:row.status,parent:row.parent,envelope:JSON.parse(row.envelope),assessment:assessment&&{...JSON.parse(assessment.metrics),passed:!!assessment.passed}};
   }
   return {
-    close:()=>db.close(), db,transaction:txn, publicKey:keys.publicKey, cas, get, weightFile,weightLayout,
+    close:()=>db.close(), db,transaction:txn, publicKey:keys.publicKey, cas, get, trainingBase, acceptedPosition, weightFile,weightLayout,
     weightPart:(hash,layout,index)=>readStoredPart(weightFile(hash),layout,index),
     stageWeight:(file,layout)=>txn(()=>rememberFile(file,layout)),
     change:(id,from,to)=>txn(()=>{
@@ -232,6 +263,27 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
       change(id,from,to);return get(id);
     }),
     list:()=>db.prepare('SELECT id FROM experts ORDER BY rowid').all().map(({id})=>get(id)),
+    versions(id){
+      get(id);
+      return db.prepare('SELECT version FROM checkpoints WHERE expert=? ORDER BY version DESC').all(id).map(({version})=>{
+        const expert=get(id,version);
+        const measurements=db.prepare('SELECT measurement,created FROM expert_measurements_v1 WHERE expert=? AND version=? ORDER BY created DESC LIMIT 16')
+          .all(id,version).map(r=>({...JSON.parse(r.measurement),created_at:r.created}));
+        return {version,...expert.checkpoint,train_cursor:acceptedPosition(expert),measurements};
+      });
+    },
+    recordMeasurement(id,version,measurement){
+      return txn(()=>{
+        const expert=get(id,version);
+        if(measurement.checkpoint_sha256!==expert.checkpoint.hash||!isHex64(measurement.validation_sha256)||
+          !isHex64(measurement.model_sha256)||!['cuda','mlx','torch-cpu-test'].includes(measurement.backend)||
+          !Number.isSafeInteger(measurement.tokens)||measurement.tokens<=0||!Number.isFinite(measurement.nll)||measurement.nll<=0)
+          fail('INVALID_SCHEMA','invalid historical Validation measurement');
+        const key=hashJSON({id,version,measurement});
+        db.prepare('INSERT OR IGNORE INTO expert_measurements_v1 VALUES (?,?,?,?,?)').run(key,id,version,canonicalJSON(measurement),Date.now());
+        return measurement;
+      });
+    },
     create(input){
       const spec=normalizeExpert(input),id=randomUUID();
       return txn(()=>{
@@ -240,37 +292,49 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
         return get(id);
       });
     },
-    clone(id,sourceVersion,{key,name}){
+    clone(id,sourceVersion,{key,name,training,cursor_mode='restart'}){
       return txn(()=>{
         const original=get(id,sourceVersion),newId=randomUUID();
-        const spec=normalizeExpert({...original,key,name});
+        if(!['continue','restart'].includes(cursor_mode))fail('INVALID_SCHEMA','invalid checkpoint branch cursor mode');
+        const spec=normalizeExpert({...original,key,name,training:{...original.training,...training}});
+        if(spec.schema_sha256!==original.schema_sha256)fail('CHECKPOINT_INCOMPATIBLE','branch tensor schema changed');
+        const cursor=cursor_mode==='restart'?{epoch:0,index:0}:acceptedPosition(original);
+        if(!cursor)fail('CHECKPOINT_INCOMPATIBLE','historical Train position is unknown; an explicit restart is required');
         db.prepare('INSERT INTO experts VALUES (?,?,?,0)').run(newId,canonicalJSON(spec),'CREATED');
         db.prepare('INSERT INTO expert_events(expert,status,created) VALUES (?,?,?)').run(newId,'CREATED',Date.now());
         if(!original.checkpoint)return get(newId);
         change(newId,'CREATED','PROVISIONING');
-        if(weightLayout(original.checkpoint.hash))recordVersion(newId,get(newId),original.checkpoint.hash,original.checkpoint.frozen,null,null);
+        const layout=weightLayout(original.checkpoint.hash);
+        if(layout){
+          if(hashFile(weightFile(layout.sha256),{expectedBytes:layout.bytes})!==original.checkpoint.hash)
+            fail('HASH_MISMATCH','historical expert checkpoint is corrupt');
+          recordVersion(newId,get(newId),original.checkpoint.hash,original.checkpoint.frozen,null,null);
+        }
         else version(newId,get(newId),cas.get(original.checkpoint.hash),null,null);
+        db.prepare('INSERT INTO expert_branches_v1 VALUES (?,?)').run(newId,canonicalJSON({source_expert:id,source_version:original.version,
+          parent_sha256:original.checkpoint.hash,cursor_mode,train_cursor:cursor,optimizer_state:'reset_per_job'}));
+        db.prepare('INSERT INTO fusion_accepted_progress_v1 VALUES (?,?,?,?)').run(newId,1,cursor.epoch,cursor.index);
         change(newId,'PROVISIONING','READY');
         return get(newId);
       });
     },
-    checkpoint(id,bytes,{parent=null,metrics=null}={}){
+    checkpoint(id,bytes,{parent=null,metrics=null,parentVersion,expectedHead}={}){
       return txn(()=>{
         const expert=get(id);
         if(!['PROVISIONING','TRAINING','AGGREGATING'].includes(expert.status))fail('CONFLICT','checkpoint cannot be written in this expert state');
-        return version(id,expert,bytes,parent,metrics);
+        return version(id,expert,bytes,parent,metrics,checkpointBase(expert,{parentVersion,expectedHead}));
       });
     },
-    checkpointFile(id,file,{parent=null,metrics=null}={}){
+    checkpointFile(id,file,{parent=null,metrics=null,parentVersion,expectedHead}={}){
       return txn(()=>{
         const expert=get(id);
         if(expert.storage!=='file'||!['PROVISIONING','TRAINING','AGGREGATING'].includes(expert.status))
           fail('CONFLICT','expert cannot accept a file-backed checkpoint in its current state');
-        const scanned=verifyTensorFile(file,expert.tensors);
+        const source=checkpointBase(expert,{parentVersion,expectedHead}),scanned=verifyTensorFile(file,expert.tensors);
         const layout=indexStoredFile(file,{maxBytes:MAX_FILE_EXPERT_BYTES+MAX_EXPERT_BYTES});
         if(scanned.sha256!==layout.sha256)fail('HASH_MISMATCH','checkpoint changed while indexing');
-        checkLineage(expert,scanned.frozen,parent);
-        return recordVersion(id,expert,rememberFile(file,layout),scanned.frozen,parent,metrics);
+        checkLineage(source,scanned.frozen,parent);
+        return recordVersion(id,expert,rememberFile(file,layout),scanned.frozen,parent,metrics,source);
       });
     },
     assessExpert(id,{version:expected,dataset_sha256,control_nll,candidate_nll}){
@@ -281,7 +345,7 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
         if(expert.status!=='EVALUATING'||expected!==expert.version||!expert.checkpoint)fail('CONFLICT','expert Validation refers to a stale checkpoint');
         requireCondition(dataset_sha256!==expert.dataset_sha256,'training manifest cannot be used as Validation');
         const passed=candidate_nll<=control_nll*0.99;
-        db.prepare('INSERT INTO expert_validation VALUES (?,?,?,?) ON CONFLICT(expert,version) DO UPDATE SET metrics=excluded.metrics,passed=excluded.passed')
+        db.prepare('INSERT INTO expert_validation VALUES (?,?,?,?)')
           .run(id,expected,canonicalJSON({dataset_sha256,control_nll,candidate_nll}),Number(passed));
         change(id,'EVALUATING',passed?'VALIDATED':'REJECTED');
         return get(id);
@@ -292,6 +356,31 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
       if(!e.checkpoint)fail('CONFLICT','expert has no trained or initialized checkpoint');
       const envelope=signed({kind:'expert',expert:e});
       return weightLayout(e.checkpoint.hash)?{envelope,weight_file:weightFile(e.checkpoint.hash)}:{envelope,weights:cas.get(e.checkpoint.hash)};
+    },
+    compareVersions(id,left,right){
+      const a=get(id,left),b=get(id,right);
+      if(!a.checkpoint||!b.checkpoint)fail('NOT_FOUND','choose two stored Fusion checkpoints');
+      const first=a.checkpoint.assessment,last=b.checkpoint.assessment;
+      return {left:{version:a.version,...a.checkpoint},right:{version:b.version,...b.checkpoint},
+        same_weights:a.checkpoint.hash===b.checkpoint.hash,same_frozen:a.checkpoint.frozen===b.checkpoint.frozen,
+        validation_nll_change:first&&last&&first.dataset_sha256===last.dataset_sha256&&first.control_nll===last.control_nll?
+          last.candidate_nll-first.candidate_nll:null};
+    },
+    writeExpertBundle(id,v,directory){
+      const artifact=this.exportExpert(id,v),digest=artifact.envelope.manifest.expert.checkpoint.hash;
+      fs.mkdirSync(directory,{mode:0o700});
+      const weights=path.join(directory,'weights.safetensors');
+      try{
+        if(artifact.weight_file)fs.copyFileSync(artifact.weight_file,weights,fs.constants.COPYFILE_EXCL);
+        else fs.writeFileSync(weights,artifact.weights,{flag:'wx',mode:0o600});
+        if(hashFile(weights)!==digest)fail('HASH_MISMATCH','exported expert checkpoint is corrupt');
+        fs.writeFileSync(path.join(directory,'manifest.json'),JSON.stringify(artifact.envelope,null,2),{flag:'wx',mode:0o600});
+      }catch(error){
+        for(const file of [weights,path.join(directory,'manifest.json')])fs.rmSync(file,{force:true});
+        fs.rmdirSync(directory);
+        throw error;
+      }
+      return {directory,sha256:digest};
     },
     importExpert(envelope,weights,trustedKey){
       const m=verifyEnvelope(envelope,trustedKey);
@@ -324,12 +413,14 @@ export function openFusion(root,{weightQuotaBytes=16*1024**3}={}){
     },
     assemble({base,experts,loop={},router={}}){
       base=validateBase(base);
-      const roles=Array.isArray(experts)&&experts.length<=4096;
+      const roles=Array.isArray(experts)&&experts.length<=4096&&experts.every(ref=>ref&&typeof ref.id==='string'&&positive(ref.version,Number.MAX_SAFE_INTEGER));
       requireCondition(roles,'invalid expert list');
-      const modelLoop={start:loop.start??0,end:loop.end??0,passes:loop.passes??1,...(loop.sha256?{sha256:loop.sha256}:null)};
+      requireCondition(router&&typeof router==='object'&&!Array.isArray(router)&&loop&&typeof loop==='object'&&!Array.isArray(loop),'invalid Router or Loop config');
+      const {start=0,end=0,passes=1}=loop;
+      const modelLoop={start,end,passes,...(loop.sha256?{sha256:loop.sha256}:null)};
       requireCondition(positive(modelLoop.passes,4)&&[modelLoop.start,modelLoop.end].every(x=>Number.isInteger(x)&&x>=0&&x<=base.layers)&&
         modelLoop.end>=modelLoop.start&&(modelLoop.passes===1||modelLoop.end>modelLoop.start),'invalid loop layout');
-      const topK=router.top_k??1,mode=router.mode??'token';
+      const {top_k:topK=1,mode='token'}=router;
       requireCondition([1,2,4].includes(topK)&&['static','domain','request','token','domain-informed','uniform','random'].includes(mode),'invalid router config');
       requireCondition(router.sha256===undefined||isHex64(router.sha256)&&cas.has(router.sha256),'unknown router weights');
       requireCondition(!loop.sha256||isHex64(loop.sha256)&&cas.has(loop.sha256)&&modelLoop.passes>1,'unknown Loop gates');

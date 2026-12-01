@@ -1,7 +1,8 @@
 // OS sensor adapters (spec §10). Missing sensors report null — never a made-up value — and the Governor
 // pauses fail-safe where the policy depends on them. No screen capture, input logging or app names.
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import os from 'node:os';
+import {promisify} from 'node:util';
 export function parseNvidiaLine(line){
   const f=line.split(',').map(s=>s.trim());if(f.length<6)return null;
   const n=v=>v&&Number.isFinite(Number(v))?Number(v):null;
@@ -34,4 +35,41 @@ export function startWindowsGameSensor(onSample){
   child.on('exit',()=>onSample({game:null,fullscreen:null}));
   return ()=>{try{child.kill();}catch{}};
 }
-export const memorySample=()=>({ram_free_bytes:os.freemem(),ram_total_bytes:os.totalmem(),logical_cpus:os.availableParallelism?.()||os.cpus().length});
+const exec=promisify(execFile);
+const darwinPressure=new Map([['1','normal'],['2','warning'],['4','critical']]);
+async function readDarwinSensor(file,args){
+  const {stdout}=await exec(file,args,{encoding:'utf8',timeout:500,maxBuffer:8192,env:{LC_ALL:'C'}});
+  return stdout;
+}
+
+function darwinPages(output,total){
+  const pageSize=Number(output.match(/\(page size of (\d+) bytes\)/)?.[1]);
+  if(![4096,16384].includes(pageSize))return null;
+  const counts=Object.fromEntries(Array.from(output.matchAll(/^(Pages free|Pages speculative|File-backed pages|Swapins|Swapouts):[ \t]+(\d+)\.[ \t]*\r?$/gm),
+    ([,field,pages])=>[field,Number(pages)]));
+  const speculative=counts['Pages speculative'];
+  // vm_stat prints speculative pages separately. Mach's free_count already includes them.
+  const free=(counts['Pages free']+speculative)*pageSize;
+  // File-backed pages may include speculative pages. Credit only the non-overlapping lower bound.
+  const reclaimable=Math.max(0,counts['File-backed pages']-speculative)*pageSize;
+  if(!Number.isSafeInteger(total)||!Number.isSafeInteger(free)||!Number.isSafeInteger(reclaimable)||free+reclaimable>total)return null;
+  const swapped=key=>Number.isSafeInteger(counts[key]*pageSize)?counts[key]*pageSize:null;
+  return {free,reclaimable,swap_in_bytes:swapped('Swapins'),swap_out_bytes:swapped('Swapouts')};
+}
+
+export async function memorySample({platform=process.platform,system=os,read=readDarwinSensor}={}){
+  const native=()=>({ram_free_bytes:system.freemem(),ram_total_bytes:system.totalmem(),logical_cpus:system.availableParallelism?.()||system.cpus().length});
+  if(platform!=='darwin')return native();
+  const [vm,pressure]=await Promise.allSettled([
+    read('/usr/bin/vm_stat',[]),
+    read('/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level'])
+  ]);
+  const sample=native();
+  // The sysctl returns the dispatch flags (1/2/4), not the kernel's internal enum.
+  const memory_pressure=darwinPressure.get(String(pressure.value??'').trim())??null;
+  const pages=typeof vm.value==='string'?darwinPages(vm.value,sample.ram_total_bytes):null;
+  const pressureSample={memory_pressure,swap_in_bytes:pages?.swap_in_bytes??null,swap_out_bytes:pages?.swap_out_bytes??null};
+  if(!pages||memory_pressure!=='normal')return {...sample,...pressureSample,ram_available_bytes:sample.ram_free_bytes,ram_reclaimable_bytes:null,ram_source:'os.freemem'};
+  return {...sample,...pressureSample,ram_free_bytes:pages.free,ram_available_bytes:pages.free+pages.reclaimable,
+    ram_reclaimable_bytes:pages.reclaimable,ram_source:'vm_stat'};
+}

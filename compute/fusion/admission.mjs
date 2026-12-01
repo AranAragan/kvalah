@@ -1,4 +1,6 @@
 const MiB=1024**2;
+export const FUSION_SAMPLE_MAX_AGE_MS=20000;
+export const validSampleAge=age=>Number.isFinite(age)&&age>=0&&age<=FUSION_SAMPLE_MAX_AGE_MS;
 
 // Estimate a full step at the admitted context. Accumulation backpropagates one row at
 // a time, so grad_accum does not multiply the live activation estimate.
@@ -42,6 +44,7 @@ export function applyFusionCalibration(footprint,backend,calibration){
   if(!field||!calibration)return footprint;
   const {verified,peak_bytes}=calibration;
   const observed=Number.isSafeInteger(peak_bytes)&&peak_bytes>0?Math.ceil(peak_bytes*1.10):0;
+  if(backend==='mlx')return {...footprint,ram:Math.max(footprint.ram,observed)};
   const samples=verified?.samples;
   if(verified?.source!=='local_fusion_preflight'||!Array.isArray(samples)||samples.length!==2||
     samples[0].residency!=='cold'||samples[1].residency!=='warm'||samples.some(s=>!Number.isSafeInteger(s.total_peak_bytes)||s.total_peak_bytes<=0))

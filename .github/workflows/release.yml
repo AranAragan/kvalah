@@ -57,6 +57,19 @@ jobs:
           name: dist-audit
           path: audit/*.zip
           if-no-files-found: error
+      - name: Archive Fusion P0 evidence and reproduction scripts
+        if: steps.version.outputs.version == '0.10.0-fusion.1.dev.6'
+        run: |
+          mkdir -p audit
+          zip -r "audit/kvalah-${TAG#v}-p0-audit.zip" \
+            docs/compute/fusion/{P0_ACCEPTANCE.md,MAC_MEMORY_FIX_REPORT.md,MLX_CUDA_PARITY_REPORT.md,p0-evidence} \
+            scripts/fusion-p0-replay.mjs compute/python/tests/check_expert_parity.py
+      - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.version == '0.10.0-fusion.1.dev.6'
+        with:
+          name: dist-fusion-audit
+          path: audit/kvalah-*-p0-audit.zip
+          if-no-files-found: error
 
   linux:
     needs: verify
@@ -111,7 +124,7 @@ jobs:
       - name: Verify the original macOS packages before upload
         run: |
           version=$(node -p 'require("./package.json").version')
-          bash scripts/verify-mac-packages.sh release "$version" arm64
+          bash scripts/verify-mac-packages.sh release "$version" arm64 launch
           bash scripts/verify-mac-packages.sh release "$version" x64
       - name: Self-update smoke test (unsigned builds)
         if: env.CSC_LINK == ''
@@ -237,6 +250,20 @@ jobs:
         run: |
           Get-ChildItem release/*.exe, release/win-unpacked/kvalah.exe -ErrorAction SilentlyContinue |
             ForEach-Object { $s = Get-AuthenticodeSignature $_.FullName; "{0}: {1} {2}" -f $_.Name, $s.Status, $s.SignerCertificate.Subject }
+      - name: Install and launch the Windows x64 package in a fresh profile
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem release/kvalah-*-win-x64-setup.exe | Select-Object -First 1
+          if (!$installer) { throw 'Windows x64 installer is missing' }
+          $target = Join-Path $env:RUNNER_TEMP 'kvalah-installed'
+          $setup = Start-Process -FilePath $installer.FullName -ArgumentList '/S', "/D=$target" -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Kvalah installer exited $($setup.ExitCode)" }
+          $env:KVALAH_TEST_ROOT = Join-Path $env:RUNNER_TEMP 'kvalah-smoke'
+          $env:KVALAH_SMOKE_TEST = '1'
+          $app = Start-Process -FilePath (Join-Path $target 'kvalah.exe') -WindowStyle Hidden -PassThru
+          if (!$app.WaitForExit(60000)) { $app.Kill(); throw 'Windows smoke timed out' }
+          if ($app.ExitCode -ne 0) { throw "Windows smoke exited $($app.ExitCode)" }
+          Get-Content -LiteralPath (Join-Path $env:KVALAH_TEST_ROOT 'smoke-result.json') -ErrorAction Stop
       - uses: actions/upload-artifact@v7
         with:
           name: dist-windows

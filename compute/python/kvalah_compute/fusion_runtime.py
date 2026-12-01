@@ -12,6 +12,7 @@ from safetensors.numpy import save_file
 
 from .canonical import sha256_file
 from .errors import SidecarError
+from .fusion_optimizer import ADAMW_BETAS, ADAMW_EPS, ADAMW_WEIGHT_DECAY
 from .sft import check_row
 
 
@@ -142,7 +143,11 @@ class TorchFusion:
     def optimizer(self,cfg):
         import torch
         self.model.train()
-        self.opt={"adamw":torch.optim.AdamW,"sgd":torch.optim.SGD}[cfg["optimizer"]](self.trainable,lr=cfg["lr"])
+        if cfg["optimizer"]=="adamw":
+            self.opt=torch.optim.AdamW(self.trainable,lr=cfg["lr"],betas=ADAMW_BETAS,
+                                       eps=ADAMW_EPS,weight_decay=ADAMW_WEIGHT_DECAY)
+        else:
+            self.opt=torch.optim.SGD(self.trainable,lr=cfg["lr"])
         self.clip=cfg["clip"]
 
     def objective(self,row):
@@ -180,6 +185,11 @@ class TorchFusion:
             for row in rows:
                 loss,pred,target=self.objective(row)
                 nll+=float(loss);count+=target.numel();correct+=int((pred.argmax(-1)==target).sum())
+                del loss,pred,target
+        if self.device=="cuda" and torch.cuda.memory_reserved()-torch.cuda.memory_allocated()>128*1024**2:
+            # Variable row lengths leave differently sized logit buffers in the allocator.
+            # Return unused buffers before the next resource-policy check.
+            torch.cuda.empty_cache()
         return {"nll_sum":nll,"tokens":count,"correct":correct}
 
     def arrays(self):
@@ -223,9 +233,17 @@ def acquire(msg,permit,emit):
     t0=time.perf_counter()
     if not warm:
         release()
+    if not warm or msg.get("evaluation_mode"):
         manifest=verify_model({"model_dir":str(model)})
         if manifest["files_digest"]!=msg["model_files_digest"]:
             raise SidecarError("MODEL_UNVERIFIED","Fusion model digest mismatch")
+        if msg.get("evaluation_mode") and mode=="mlx":
+            q=manifest.get("quantization") or {}
+            if q.get("bits")!=4 or q.get("group_size")!=64 or q.get("mode","affine")!="affine":
+                raise SidecarError("MODEL_UNVERIFIED","evaluation requires affine MLX 4-bit g64")
+    if not warm:
+        if msg.get("evaluation_mode"):
+            permit(cid,0)
         if mode=="mlx":
             from .fusion_mlx import MLXFusion
             backend=MLXFusion(model)
@@ -245,14 +263,33 @@ def acquire(msg,permit,emit):
 
 
 def run(msg,*,permit,emit,evaluation=False):
-    cid=msg["id"]
-    paths=msg["paths"]
-    if msg.get("backend")=="cuda":
+    if msg.get("backend")!="mlx":
+        return _run(msg,permit=permit,emit=emit,evaluation=evaluation)
+    import mlx.core as mx
+    previous=mx.set_cache_limit(0)
+    try:
+        return _run(msg,permit=permit,emit=emit,evaluation=evaluation)
+    finally:
+        mx.clear_cache()
+        mx.set_cache_limit(previous)
+
+
+def reset_allocator_peak(mode):
+    if mode=="cuda":
         import torch
         if torch.cuda.is_initialized():torch.cuda.reset_peak_memory_stats()
-    if msg.get("backend")=="mlx":
+    if mode=="mlx":
         import mlx.core as mx
         if hasattr(mx,"reset_peak_memory"):mx.reset_peak_memory()
+
+
+def _run(msg,*,permit,emit,evaluation):
+    if evaluation and "evaluation_mode" in msg:
+        from .fusion_remote_eval import run_remote
+        return run_remote(msg,permit,emit)
+    cid=msg["id"]
+    paths=msg["paths"]
+    reset_allocator_peak(msg.get("backend"))
     backend,warm=acquire(msg,permit,emit)
     spec=msg["expert"]
     schema=schema_for(spec,backend.width,len(backend.layers))
@@ -295,6 +332,7 @@ def run(msg,*,permit,emit,evaluation=False):
             nll,n=backend.step(rows[step*accum:(step+1)*accum]);seen+=n
             emit({"type":"step","id":cid,"step":step+1,"loss":nll/n,"supervised_tokens":n,"supervised_tokens_total":seen,
                   "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics()})
+        permit(cid,steps+1)
         arrays=backend.arrays()
         from safetensors import safe_open
         with safe_open(src,framework="numpy") as parent:

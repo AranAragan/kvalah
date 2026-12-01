@@ -7,6 +7,7 @@ import os from 'node:os';
 import dgram from 'node:dgram';
 import {isIPv4} from 'node:net';
 import path from 'node:path';
+import app from '../package.json' with {type:'json'};
 import {createGovernor} from './governor/governor.mjs';
 import {DEFAULT_POLICY,nominalMonthlyHours} from './governor/policy.mjs';
 import {startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
@@ -27,6 +28,8 @@ import {parsePairing} from './worker/client.mjs';
 import {buildExpert,detectBase} from './fusion/builder.mjs';
 import {normalizeExpert} from './fusion/registry.mjs';
 import {hashJSON} from './protocol/hash.mjs';
+import {CALIBRATION_MAX_AGE_MS,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION,UNIFIED_MEMORY_VERSION,mlxMemoryProfile,runtimeIdentity,
+  unifiedBudgetFromSensors,verifyMlxCalibration} from './fusion/unified-memory.mjs';
 export const CONSENT_REVISION='kc2-consent-2026-11-1';
 export const VERSION='0.3.0';
 const PROD_PROFILE='ministral3b-ffa-r8-v1';
@@ -66,6 +69,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   let identity=null,worker=null,workerState=null,stopping=false,service=null,lastError=null;
   let revision=0,downloadOffer=null;
   let stopSensors=[];
+  const lastMemory=async()=>gov.sensors;
+  let refreshMemory=lastMemory;
   let inferenceRequests=0;
   const profile=()=>getProfile(st.profile_id);
   // ---------- sensors ----------
@@ -73,8 +78,19 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(stopSensors.length||!sensorsEnabled)return;
     stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null})));
     stopSensors.push(startWindowsGameSensor(s=>gov.setSensors(s)));
-    const t=setInterval(()=>gov.setSensors(memorySample()),5000);t.unref?.();gov.setSensors(memorySample());
-    stopSensors.push(()=>clearInterval(t));
+    let active=true,pending;
+    refreshMemory=()=>pending??=(async()=>{
+      const observed=now();
+      const sample=await memorySample({platform});
+      if(active){
+        // A failed pressure read cannot lift an already observed critical stop.
+        if(sample.memory_pressure===null&&gov.sensors.memory_pressure==='critical')sample.memory_pressure='critical';
+        gov.setSensors({...sample,ram_observed_at:observed});
+      }
+      return gov.sensors;
+    })().finally(()=>{pending=null;});
+    const timer=setInterval(refreshMemory,5000);timer.unref?.();refreshMemory();
+    stopSensors.push(()=>{active=false;clearInterval(timer);refreshMemory=lastMemory;});
   }
   function sensorsOff(){for(const f of stopSensors)try{f();}catch{}stopSensors=[];}
   // ---------- consent ----------
@@ -133,12 +149,15 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   async function ensureIdentity(){identity=(await getIdentity())||await createIdentity(path.join(dir,'identity'),secretBox);return identity;}
   function capabilities(){
     const p=st.runtime?.probe||{};
+    const runtime=runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
+      mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
     return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
+      runtime,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
       preflight_peak_bytes:st.preflight?.peak_reserved_bytes??st.preflight?.mlx_peak_bytes??null,
       variants:st.model?[{profile_id:st.profile_id,variant_id:st.model.variant_id,files_digest:st.model.files_digest}]:[],
-      runtime_version:`kvalah-compute/${VERSION} python/${p.python||'?'} ${p.torch?'torch/'+p.torch:''}${p.mlx?'mlx/'+p.mlx:''}`.trim()};
+      runtime_version:[`kvalah-compute/${VERSION}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
   }
   async function startWorker(){
     if(worker)return;
@@ -147,7 +166,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const extraEnv=testMode()?{KVALAH_COMPUTE_TEST:'1'}:{};
     worker=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
       runtime:{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
-      capabilities,startSidecar:lockedSidecar,
+      capabilities,startSidecar:lockedSidecar,memoryCalibrations:()=>(st.fusion_calibrations??[]).filter(r=>r.method===MLX_MEMORY_METHOD&&r.expires_at>now()),
       onState:s=>{workerState=s;const ds=worker?.state?.session?.state;if(ds&&st.link&&ds!==st.link.device_state){st.link={...st.link,device_state:ds};save();ev('info','link.state',{state:ds});}},
       onEvent:e=>{if(e.code==='sidecar.log')return;ev(/error|failed|rejected|lost/.test(e.code)?'warn':'info',e.code,e.details||{});
         if(e.code==='session.revoked'){st.link={...st.link,device_state:'revoked'};save();}}});
@@ -240,6 +259,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(st.link&&!consentFor(st.link))fail('CONSENT_REQUIRED','accept the active project consent before running preflight');
     sensorsOn();
     if(worker)await stopWorker();
+    await refreshMemory();
     const decision=()=>gov.decide({phase:'preflight',localAction:true});
     const p=profile(),d=decision();
     if(!d.run){if(!signal)await reconcile();fail('PAUSED','the resource policy does not allow work now: '+d.reason,{reason:d.reason});}
@@ -267,53 +287,86 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(!st.model?.architecture_ok)fail('MODEL_REQUIRED','verify the local MLX model');
     if(st.link&&!consentFor(st.link))fail('CONSENT_REQUIRED','accept the active project consent first');
     if(inferenceRequests)fail('PAUSED','the local Fusion runtime is busy');
-    const model=detectBase(st.model),context=input.max_length??64;
+    const model=detectBase(st.model,{packedMlx:true}),context=input.max_length??64;
     const layers=input.layers??[model.layers-1];
     if(![64,128,256,512,1024].includes(context)||context>model.context||!Array.isArray(layers)||layers.length>8)
       fail('INVALID_SCHEMA','unsupported Fusion probe context or layer count');
     const expert=normalizeExpert(buildExpert({model_id:model.id,key:'memory_probe',name:'Fusion Memory Probe',domain:'memory',
-      kind:input.kind??'ffa-lora',layers,rank:input.rank??4,intermediate:input.intermediate??256,training_mode:input.training_mode},model,
+      kind:input.kind??'ffa-lora',layers,rank:input.rank??4,intermediate:input.intermediate??256,training_mode:input.training_mode,training:input.training},model,
     {group_audited:true,tokenizer_hash:model.tokenizer_sha256,manifest_hash:'0'.repeat(64),license:'local memory probe'}));
     if(expert.bytes>128*1024**2)fail('LOW_MEMORY','expert exceeds the probe output allowance');
+    const mask=input.parameter_mask??null;
+    if(mask!==null&&(!Array.isArray(mask)||!mask.length||new Set(mask).size!==mask.length||mask.some(k=>!expert.tensors.some(t=>t.name===k&&t.trainable))))
+      fail('INVALID_SCHEMA','invalid Fusion probe parameter mask');
     inferenceRequests++;sensorsOn();
-    let sc,monitor;
+    let sc,monitor,phase;
+    const platformSamples=new Map();
+    function capture(sample){
+      const budget=unifiedBudgetFromSensors(sample,gov.policy);
+      if(phase){
+        const existing=platformSamples.get(phase);
+        if(existing){
+          existing.normal&&=budget?.pressure==='normal';
+          if(budget)existing.min=Math.min(existing.min,budget.available_bytes);
+        }else if(budget)platformSamples.set(phase,{start:budget.available_bytes,min:budget.available_bytes,normal:budget.pressure==='normal'});
+      }
+      return budget;
+    }
     try{
       if(worker)await stopWorker();
+      const sample=await refreshMemory();
       const decide=()=>gov.decide({phase:'preflight',localAction:true});
       const admission=decide();
-      if(!admission.run)fail('PAUSED','resource policy blocked the Fusion memory probe: '+admission.reason);
-      const sample=memorySample();
-      const reserve=Math.max(768*1024**2,gov.policy.min_free_ram_gib*2**30);
-      const limit=Math.floor(Math.min(sample.ram_free_bytes-reserve,.6*sample.ram_total_bytes,
+      const budget=capture(sample);
+      const memory=budget??{available_bytes:null,pressure:sample.memory_pressure??null};
+      if(!admission.run)fail('PAUSED','resource policy blocked the Fusion memory probe: '+admission.reason,{reason:admission.reason,...memory});
+      if(!budget||budget.pressure!=='normal')fail('PAUSED','fresh normal macOS memory telemetry is required',{reason:'sensor_unavailable_memory',...memory});
+      const limit=Math.floor(Math.min(budget.budget_bytes,.6*budget.total_bytes,
         (gov.policy.max_worker_mem_gib??Infinity)*2**30));
-      const ordinary=st.preflight?.files_digest===model.id?st.preflight.mlx_peak_bytes??0:0;
-      if(limit<Math.max(768*1024**2,ordinary,st.model.total_bytes??0)+expert.bytes)
-        fail('LOW_MEMORY','free unified memory does not cover the model and the policy reserve');
+      const required=Math.max(768*1024**2,st.model.total_bytes??0)+expert.bytes;
+      if(!Number.isSafeInteger(limit)||limit<required)
+        fail('BLOCKED_INSUFFICIENT_UNIFIED_MEMORY','available unified memory does not cover the model and the policy reserve',
+          {...memory,required_bytes:required,requirement_source:'model_files_and_probe_floor'});
+      platformSamples.set('cold',{start:budget.available_bytes,min:budget.available_bytes,normal:true});
       sc=lockedSidecar({python:st.runtime.python,threads:Math.max(1,gov.cpuThreads(os.availableParallelism?.()||2)),
-        onEvent:event=>{if(event.type==='permit_request'){
-          const d=decide();
-          sc.send({cmd:d.run?'permit':'stop',id:event.id,reason:d.reason});
+        onEvent:event=>{if(event.type==='memory_phase'){
+          phase=event.residency;
+        }else if(event.type==='permit_request'){
+          void refreshMemory().then(live=>{
+            const sampled=capture(live),d=decide();
+            const allow=d.run&&sampled?.pressure==='normal'&&sampled.available_bytes>=sampled.reserve_bytes;
+            sc.send({cmd:allow?'permit':'stop',id:event.id,reason:d.reason??(allow?null:'memory_budget')});
+          }).catch(()=>sc.kill());
         }}});
-      monitor=setInterval(()=>{
-        const live=memorySample();gov.setSensors(live);
-        const decision=decide();
-        if(!decision.run||live.ram_free_bytes<reserve)sc.kill();
+      monitor=setInterval(async()=>{
+        const live=capture(await refreshMemory());
+        if(monitor&&(!decide().run||live?.pressure!=='normal'||live.available_bytes<live.reserve_bytes))sc.kill();
       },750);
       monitor.unref?.();
       const run=await sidecarCall(sc,'fusion_memory_preflight',{backend:'mlx',model_files_digest:model.id,paths:{model_dir:st.model.model_dir},
-        max_length:context,memory_limit_bytes:limit,training:expert.training,expert:{kind:expert.kind,key:expert.key,layers:expert.layers,
+        max_length:context,memory_limit_bytes:limit,training:expert.training,parameter_mask:mask,expert:{kind:expert.kind,key:expert.key,layers:expert.layers,
           rank:expert.rank,alpha:expert.alpha,intermediate:input.intermediate??256,training_mode:input.training_mode}},signal);
       const c=capabilities(),device=(await getIdentity())?.device_id??null;
-      const profile={device,backend:'mlx',digest:model.id,precision:c.precision,runtime:c.runtime_version,
-        revision:st.model.pinned?.source_revision??model.source_revision??null,model_variant:st.model.variant_id,
-        expert_quantization:'nf4',expert_schema:expert.schema_sha256,context,training:expert.training,parameter_mask:null};
-      const record={...run,profile,source:'local_fusion_preflight',recorded_at:now(),expert:{kind:expert.kind,layers:expert.layers,
+      const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,
+        revision:PINNED[st.profile_id]?.['cuda-nf4']?.source_revision,variant:st.model.variant_id,architecture:model.architecture_sha256,
+        quantization:MLX_MEMORY_QUANTIZATION,schema:expert.schema_sha256,context,training:expert.training,mask});
+      const samples=run.samples.map(s=>{
+        const observed=platformSamples.get(s.residency);
+        return {...s,pressure:observed?.normal?'normal':null,system_available_start_bytes:observed?.start??null,
+          system_available_min_bytes:observed?.min??null,additional_peak_bytes:Math.max(s.additional_peak_bytes,(observed?.start??0)-(observed?.min??0))};
+      });
+      const record={...run,version:UNIFIED_MEMORY_VERSION,samples,profile,source:'local_fusion_preflight',recorded_at:now(),expert:{kind:expert.kind,layers:expert.layers,
         rank:expert.rank,intermediate:expert.kind==='ffn'?input.intermediate??256:null}};
-      st.fusion_calibrations=[record,...(st.fusion_calibrations??[]).filter(x=>hashJSON(x.profile)!==hashJSON(profile))].slice(0,32);
+      if(profile&&samples.every(s=>s.pressure==='normal')){
+        record.expires_at=record.recorded_at+CALIBRATION_MAX_AGE_MS;
+        record.id=verifyMlxCalibration(record,device,now()).id;
+      }
+      st.fusion_calibrations=[record,...(st.fusion_calibrations??[]).filter(x=>x.method!==record.method||hashJSON(x.profile)!==hashJSON(profile))].slice(0,32);
       save();
       return record;
     }finally{
       clearInterval(monitor);
+      monitor=null;
       inferenceRequests--;
       if(sc)await sc.stop(10000).catch(()=>sc.kill());
       if(!shuttingDown)await reconcile();
@@ -403,7 +456,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- Training Lab (local coordinator) ----------
   function svc(){
     service??=createCoordinatorService({dir:path.join(dir,'coordinator'),startSidecar:lockedSidecar,log:m=>log('[coordinator] '+m),
-      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,
+      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,runtime:capabilities().runtime,
         threads:gov.cpuThreads(os.availableParallelism?.()||2),extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}}:null,
       canRunHeavy:(phase='preflight')=>gov.decide({phase,localAction:true}),
       verifiedCalibration:p=>p.device===identity?.device_id?(st.fusion_calibrations??[]).find(r=>
@@ -458,6 +511,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const selected=fusionBuilderCache.model;
     const datasets=hasLab()?svc().coord.listDatasets().filter(d=>d.group_audited&&d.tokenizer_hash===selected?.tokenizer_sha256):[];
     return {model:selected,datasets,runs:service?.fusionRuns()??[],memory_profiles:service?.fusionMemoryProfiles()??[],
+      memory_calibrations:service?.fusionMemoryCalibrations()??[],
       local_memory_profiles:st.fusion_calibrations??[],
       composition_runs:service?.compositionRuns()??[],reason:fusionBuilderCache.reason};
   }
@@ -612,9 +666,14 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       worker:w?{state:w.state,reason:w.reason,task:w.task,metrics:w.metrics,last_accepted:w.last_accepted,outbox:w.outbox,last_rpc_error:w.last_rpc_error,session:w.session}:null,
       last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
   }
+  const memoryDetails=s=>({ram_free_bytes:s.ram_free_bytes??null,ram_available_bytes:s.ram_available_bytes??s.ram_free_bytes??null,
+    ram_reclaimable_bytes:s.ram_reclaimable_bytes??null,ram_total_bytes:s.ram_total_bytes??null,ram_observed_at:s.ram_observed_at??null,
+    ram_source:s.ram_source??null,memory_pressure:s.memory_pressure??null,
+    swap_in_bytes_per_sec:s.swap_in_bytes_per_sec??null,swap_out_bytes_per_sec:s.swap_out_bytes_per_sec??null,
+    unified_memory:platform==='darwin'?unifiedBudgetFromSensors(s,gov.policy):null});
   const redactSensors=s=>({on_battery:s.on_battery??null,idle_s:s.idle_s??null,thermal_state:s.thermal_state??null,game:s.game??null,fullscreen:s.fullscreen??null,
     gpu:s.gpu?{name:s.gpu.name,utilization_pct:s.gpu.utilization_pct,memory_used_bytes:s.gpu.memory_used_bytes,memory_total_bytes:s.gpu.memory_total_bytes,temperature_c:s.gpu.temperature_c,power_w:s.gpu.power_w}:null,
-    ram_free_bytes:s.ram_free_bytes??null,ram_total_bytes:s.ram_total_bytes??null,at:s.at??null});
+    ...memoryDetails(s),at:s.at??null});
   function diagnostics(){
     const status=derived(),w=worker?.state,s=gov.sensors;
     const safeId=v=>typeof v==='string'&&/^[a-z0-9_.:-]{1,80}$/i.test(v)?v:null;
@@ -626,16 +685,25 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     }));
     return {schema_version:1,created_at:now(),version:VERSION,platform,state:status.state,reason:safeId(status.reason),missing:setup(),
       model:st.model?{variant_id:st.model.variant_id,files_digest:st.model.files_digest,provenance:st.model.provenance}:null,
-      runtime:st.runtime?{backend:st.runtime.backend,python_version:st.runtime.probe?.python??null}:null,
+      runtime:st.runtime?{backend:st.runtime.backend,...capabilities().runtime}:null,
+      local_memory_profiles:(st.fusion_calibrations??[]).slice(0,8),
       preflight:st.preflight?{ok:!!st.preflight.ok,max_length:st.preflight.max_length??null,step_s:st.preflight.step_s??null,model_load_s:st.preflight.model_load_s??null}:null,
       decision:{run:gov.decide().run,reason:gov.decide().reason},budget:gov.budget(),
-      sensors:{ram_free_bytes:s.ram_free_bytes??null,ram_total_bytes:s.ram_total_bytes??null,memory_pressure:s.memory_pressure??null,at:s.at??null},
+      sensors:{...memoryDetails(s),at:s.at??null},
       worker:w?{state:w.state,reason:safeId(w.reason),outbox:w.outbox,task:w.task,metrics:w.metrics,last_rpc_error:w.last_rpc_error?eventDetails(w.last_rpc_error):null}:null,
       preparation:preparation.state,
       events:events.slice().reverse().map(e=>({seq:e.seq,ts:e.ts,severity:e.severity,code:e.code,details:eventDetails(e.details)}))};
   }
   async function boot(){
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
+    if(platform==='darwin'&&st.runtime?.backend==='mlx'&&st.runtime.probe?.backend_ok){
+      const sc=startSidecar({python:st.runtime.python,threads:1});
+      try{
+        const probe=await sc.call('probe',{backend:'mlx'}).promise;
+        st.runtime={...st.runtime,probe};save();
+      }catch(e){ev('warn','runtime.metadata_unavailable',{code:e.code});}
+      finally{await sc.stop(5000).catch(()=>sc.kill());}
+    }
     if(st.lab?.was_running&&st.lab.bind_ip)await labStart({bind_ip:st.lab.bind_ip,port:st.lab.port}).catch(e=>ev('warn','lab.autostart_failed',{message:e.message}));
     // Participation never auto-starts across app restarts without the consent record; with it, it resumes.
     await reconcile().catch(e=>{lastError={code:e.code,message:e.message};});
@@ -654,6 +722,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(method==='GET'&&r==='diagnostics')return diagnostics();
     if(method==='GET'&&r==='onboarding/detect')return describeHardware({platform,dir,candidates:discover()});
     if(method==='GET'&&r==='fusion/inputs')return fusionInputs();
+    if(method==='GET'&&r==='fusion/evaluation-runs')return svc().remoteEvaluationState();
     if(method!=='POST')fail('NOT_FOUND','not found');
     switch(r){
       case 'consent/accept':return acceptConsent(b);
@@ -669,6 +738,17 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       }
       case 'fusion/recommend':return svc().recommendFusion(b,fusionInputs().model);
       case 'fusion/memory-preflight':return fusionMemoryPreflight(b,request?.signal);
+      case 'fusion/memory-trust':return svc().trustFusionMemoryCalibration(b);
+      case 'fusion/evaluation-preview':return svc().remoteEvaluationPreview(b);
+      case 'fusion/evaluation-start':return svc().remoteEvaluationStart(b);
+      case 'fusion/evaluation-cancel':return svc().remoteEvaluationCancel(b);
+      case 'fusion/evaluation-export':return svc().remoteEvaluationExport(b);
+      case 'fusion/evaluation-trust':return svc().remoteEvaluationTrust(b);
+      case 'fusion/version-evaluate':{
+        sensorsOn();
+        try{await refreshMemory();return await svc().evaluateExpertVersion(b);}
+        finally{if(!worker&&!st.setup_requested&&!service?.info().running)sensorsOff();}
+      }
       case 'fusion/control':return svc().controlFusion(b.id,b.action);
       case 'fusion/composition-control':return svc().controlComposition(b.id,b.action);
       case 'fusion/compose':

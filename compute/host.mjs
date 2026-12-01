@@ -29,7 +29,8 @@ process.on('message',async m=>{
       onEvent:event=>{if(m.stream&&event.type==='fusion_text'&&!controller?.signal.aborted)
         process.send({type:'request-event',id:m.id,event});}});
       process.send({type:'response',id:m.id,ok:true,data});}
-    catch(e){process.send({type:'response',id:m.id,ok:false,error:{code:e.code||'INTERNAL',message:String(e.message||e).slice(0,500),status:e.status||(e.code?400:500)}});}
+    catch(e){process.send({type:'response',id:m.id,ok:false,error:{code:e.code||'INTERNAL',message:String(e.message||e).slice(0,500),status:e.status||(e.code?400:500),
+      ...(m.route==='fusion/memory-preflight'&&e.details?{details:e.details}:null)}});}
     finally{requests.delete(m.id);}
   }
 });
