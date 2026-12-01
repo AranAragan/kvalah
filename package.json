@@ -30,7 +30,7 @@
     "check": "node scripts/check-syntax.mjs",
     "dist": "electron-builder --publish never",
     "dist:win": "electron-builder --win --publish never",
-    "dist:mac": "electron-builder --mac --publish never",
+    "dist:mac": "node scripts/build-macos.mjs",
     "dist:linux": "electron-builder --linux --publish never",
     "compute": "node compute/cli.mjs"
   },

@@ -1,0 +1,48 @@
+name: macOS ARM64 package
+
+on:
+  push:
+    branches: [codex/fusion-dev8-macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - id: package
+        name: Build and verify the final ARM64 ZIP and DMG
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$CSC_LINK" && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            npm run dist:mac -- arm64 --distribution
+            echo 'kind=distribution' >> "$GITHUB_OUTPUT"
+          else
+            npm run dist:mac -- arm64
+            echo 'kind=development-ad-hoc' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64-${{ steps.package.outputs.kind }}-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            release/*-mac-arm64.zip
+            release/*-mac-arm64.dmg
+            release/*-mac-arm64.verified.sha256
+            release/*-mac-arm64.verification.json

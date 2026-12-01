@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Build macOS packages on macOS and verify Unix metadata, nested signing, notarization and LaunchServices startup from the final ARM64 ZIP before distribution.
+
 ## [0.10.0-fusion.1.dev.8] - 2026-12-01
 
 - Pin named Workers, model variants, Train shards, token budgets and quorum to a persisted round contract before dispatch.

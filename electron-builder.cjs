@@ -27,6 +27,10 @@ module.exports={
   appId:'kvalah.Desktop', // same AppUserModelID as desktop.cjs: keeps taskbar pins and toasts of existing installs
   productName:'kvalah',
   executableName:'kvalah',
+  beforePack:({electronPlatformName})=>{
+    if(electronPlatformName==='darwin'&&process.platform!=='darwin')
+      throw Error('macOS app bundles must be assembled and packaged on macOS');
+  },
   protocols:[{name:'Kvalah Compute invitation',schemes:['kvalah-compute']}],
   copyright:'Copyright (c) 2026 Enver Abdullaev',
   directories:{output:'release',buildResources:'packaging/electron'},
