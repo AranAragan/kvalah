@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "stage": "RUST-04",
+  "source_oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "statuses": [
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "INCONCLUSIVE",
+    "NOT RUN"
+  ],
+  "pass": "All 35 required groups independently reproduced; any missing required group prevents PASS.",
+  "groups": [
+    {
+      "id": 1,
+      "test": "coordinator-lifecycle",
+      "expect": "Start bounded isolated HTTPS after durable recovery; readiness changes on shutdown and fails when the writer cannot open; drain or safely cancel in-flight work.",
+      "required": true
+    },
+    {
+      "id": 2,
+      "test": "device-registry",
+      "expect": "Round-trip a synthetic legacy SQLite device, permissions, status, capabilities, consent, enrollment state and revocation. Admin actions are local and audited.",
+      "required": true
+    },
+    {
+      "id": 3,
+      "test": "enrollment",
+      "expect": "Node pair/start and pair/complete interoperate, with exact ID, HMAC proof, Ed25519 key proof, TLS pin and pending approval. Reject wrong, expired and consumed codes, replaced challenges, ID/key substitution and cross-key collisions.",
+      "required": true
+    },
+    {
+      "id": 4,
+      "test": "session-management",
+      "expect": "Existing device reconnects after restart. Old and missing sessions fail with SESSION_SUPERSEDED and SESSION_REQUIRED. Revocation survives restart.",
+      "required": true
+    },
+    {
+      "id": 5,
+      "test": "persistent-replay",
+      "expect": "Signature verified on the raw body before nonce claim; concurrent duplicate and replays across restart rejected. Match pinned Node ±120 s boundaries and rate window.",
+      "required": true
+    },
+    {
+      "id": 6,
+      "test": "heartbeat",
+      "expect": "Accept unmodified signed Node heartbeat and preserve admin drain. Older samples cannot replace fresher telemetry. Record clocks, provenance and exact stale/missing decisions.",
+      "required": true
+    },
+    {
+      "id": 7,
+      "test": "runtime-identity",
+      "expect": "Validate runtime fields, bind app/sidecar, protocol, platform, architecture and fingerprint to fresh evidence; mismatches and stale evidence fail closed.",
+      "required": true
+    },
+    {
+      "id": 8,
+      "test": "coordinator-api",
+      "expect": "Inventory every RUST-00 HTTPS route, compare method, scope, schemas, body caps, error ordering, correlation, storage effects and idempotency against Node. Exercise all common legacy v2 routes. Explicit non-advertisement and NOT_FOUND for out-of-scope Fusion routes.",
+      "required": true
+    },
+    {
+      "id": 9,
+      "test": "scheduler",
+      "expect": "Identical applicable Node decisions on fixed snapshots, clocks and inputs. Distinct workload admission, priority, bounded age, fairness, exclusions and available resource reservations.",
+      "required": true
+    },
+    {
+      "id": 10,
+      "test": "deterministic-placement",
+      "expect": "Reordering device registration, heartbeat snapshots and simultaneous availability does not alter the deterministic decisions for fixed inputs. Assert stable tie-breaks and compatible Node scoring.",
+      "required": true
+    },
+    {
+      "id": 11,
+      "test": "explicit-slot-binding",
+      "expect": "Use HETERO-01 with synthetic device identities: Mac slot 0, indices 4–7, 425 target tokens; ROG slot 1, indices 8–11, 287 target tokens, original parent and shard digests. Reordered input yields the same agreed bytes; duplicate or substituted Worker rejected.",
+      "required": true
+    },
+    {
+      "id": 12,
+      "test": "quorum",
+      "expect": "712 tokens and quorum 2; only distinct authorized Worker and slots count, partial or rejected work cannot promote the parent.",
+      "required": true
+    },
+    {
+      "id": 13,
+      "test": "lease-claim",
+      "expect": "Concurrent claim produces one durable assignment and one lease generation; retry returns the same eligible active task.",
+      "required": true
+    },
+    {
+      "id": 14,
+      "test": "lease-renew",
+      "expect": "Renew is session- and generation-fenced, bounded by round deadline, non-regressing on duplicate and delayed requests; upload and finalize multipliers match Node.",
+      "required": true
+    },
+    {
+      "id": 15,
+      "test": "lease-expiry",
+      "expect": "Check the equality boundary at expiry and deadline, release capacity, reject stale results and allow only valid retries of the original binding.",
+      "required": true
+    },
+    {
+      "id": 16,
+      "test": "fencing",
+      "expect": "SQLite writer exclusivity, nonce durability, task/assignment/device/session and generation checks prevent stale writers, Worker and sessions from mutating state.",
+      "required": true
+    },
+    {
+      "id": 17,
+      "test": "admission",
+      "expect": "Measure decisions and stable reasons for synthetic Windows CUDA, macOS MLX, Linux CPU and GPU fixtures: consent, workload, battery, runtime/model/backend, CPU, GPU duty, calibration key, memory/reserve/pressure, temperature and telemetry freshness.",
+      "required": true
+    },
+    {
+      "id": 18,
+      "test": "governor",
+      "expect": "Compare Node reasons and compatible daily/time share decisions with injected clocks and sensors; enforce safe cancellation, local/admin/offline pauses, thermal hysteresis, fresh normal-memory recovery, CPU and GPU limits.",
+      "required": true
+    },
+    {
+      "id": 19,
+      "test": "local-pause-precedence",
+      "expect": "Local pause and consent survive remote resume and reconnect. Recheck admission before computing. Critical pressure and thermal veto revoke active permissions and prevent resume.",
+      "required": true
+    },
+    {
+      "id": 20,
+      "test": "resource-broker",
+      "expect": "Integration and Loom interleavings cover mutually exclusive resource ownership, cancellation, expiry, bounded permits, release, reissue fencing and independent control progress.",
+      "required": true
+    },
+    {
+      "id": 21,
+      "test": "cancellation",
+      "expect": "Cancel and claim, renew, commit and reconnect are serialized. Cancelled work cannot acquire a permit or publish a result; committed effects remain intact.",
+      "required": true
+    },
+    {
+      "id": 22,
+      "test": "restart-recovery",
+      "expect": "Reopen after isolated crash, writer restart, stale heartbeat, incomplete CAS publication, loss of ACK, partial rounds and pending upload/outbox; effects and statuses recovered from RUST-03 storage.",
+      "required": true
+    },
+    {
+      "id": 23,
+      "test": "zero-duplicate-assignments",
+      "expect": "Zero concurrent live owners of a slot and zero duplicate task generations in failure tests and virtual runs.",
+      "required": true
+    },
+    {
+      "id": 24,
+      "test": "zero-duplicate-effects",
+      "expect": "Zero duplicated or lost acknowledged effects, zero unexpected Train cursor changes across retries, cancellation and restart. Confirm ACCEPTED, SEALED, AGGREGATING, EVALUATING, COMMITTED and REJECTED independently with a labeled test executor; no substitute mathematical result.",
+      "required": true
+    },
+    {
+      "id": 25,
+      "test": "node-worker-interoperability",
+      "expect": "Run unmodified Node Worker on both Node and Rust Coordinator in HTTPS loopback, from pairing to enrollment, heartbeat, signed claim, renew, artifact reads, update delivery and status. Check cancellation, reconnect, stale telemetry and rate limits. Clearly identify the synthetic or CPU executor.",
+      "required": true
+    },
+    {
+      "id": 26,
+      "test": "fault-injection",
+      "expect": "Record all 24 scenarios in §19 with their expected error, mutations and recovery. Use owned subprocess crash and actual SQLITE_BUSY and SQLITE_FULL in isolated storage tests.",
+      "required": true
+    },
+    {
+      "id": 27,
+      "test": "control-data-isolation",
+      "expect": "Under saturated authenticated transfer capacity, health and signed heartbeat/renew progress through a separate bounded control reservation; body and connection limits enforced.",
+      "required": true
+    },
+    {
+      "id": 28,
+      "test": "storage-integration",
+      "expect": "Use RUST-03 Storage Engine with existing SQLite rows, journal, attestations, CAS, replay and fencing; Node reopens a verified copy. Reads, writes and round effects survive ordinary interruption.",
+      "required": true
+    },
+    {
+      "id": 29,
+      "test": "historical-integrity",
+      "expect": "Rehash the inventory of historical archives and checkpoints before and after testing, including Frozen A where present. No historical bytes in test inputs published to CI.",
+      "required": true
+    },
+    {
+      "id": 30,
+      "test": "previous-regressions",
+      "expect": "Pass the full approved RUST-01, RUST-02 and RUST-03 suites and regression matrices on the final candidate. Preserve RUST-03 FINAL independently.",
+      "required": true
+    },
+    {
+      "id": 31,
+      "test": "security",
+      "expect": "Check dependency advisories and license policy, key and fixture scope, permissions, rate, resource caps, denial, and fuzz coverage of RUST-04 untrusted input on the pinned source.",
+      "required": true
+    },
+    {
+      "id": 32,
+      "test": "windows-native",
+      "expect": "Locked MSRV and normal Windows x64 native integration and regression with uploaded SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 33,
+      "test": "linux-native",
+      "expect": "Locked MSRV and normal Linux x64 native integration and regression with uploaded SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 34,
+      "test": "macos-arm64-native",
+      "expect": "Locked MSRV and normal macOS ARM64 native integration and regression with uploaded SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 35,
+      "test": "reproducible-evidence",
+      "expect": "Each required group references a script, pinned input, raw measurement and explicit status. Independently check ZIP, SHA-256, manifest, native origin, final source identities and absence of private evidence on public CI.",
+      "required": true
+    }
+  ],
+  "benchmarks": {
+    "B04": {
+      "required_correctness": [
+        "exact common decisions and reasons",
+        "zero unauthorized permits",
+        "zero duplicate assignments",
+        "zero unexpected cursor changes"
+      ],
+      "workload": "Paired Node/Rust fixed seed and clocks. Measure scheduling, admission, governor, broker and throughput. Document fail-closed extensions outside exact parity population."
+    },
+    "B05": {
+      "workload": "Paired real TLS sessions at 10 s heartbeat cadence plus a separate reconnect burst. Measure by endpoint with signed raw body, replay transaction, SQLite and concurrent update bulk transfer.",
+      "levels": [
+        1,
+        3,
+        16,
+        64,
+        128,
+        256,
+        512,
+        1000,
+        5000
+      ],
+      "parallel_tls_limit": 64,
+      "worker_processes": "Virtual logical identities; no extra Python processes during scalability",
+      "target_active_seconds_per_level": 35,
+      "abort_budget": {
+        "rss_mib": 1024,
+        "disk_mib": 1024,
+        "cpu_equivalent_cores": 4
+      },
+      "experimental_levels": [
+        1000,
+        5000
+      ],
+      "classification": "Performance or resource-bounded experiments may remain INCONCLUSIVE; safety/compatibility checks remain required."
+    }
+  }
+}
