@@ -92,6 +92,7 @@ jobs:
           python -m pip install --disable-pip-version-check numpy==2.3.5 safetensors==0.8.0 transformers==5.24.1 tokenizers==0.23.3
           python -c "import sys; print('KVALAH_RUST02_PYTHON='+sys.executable)" >> "$GITHUB_ENV"
           npm ci
+          node node_modules/electron/install.js
           if [ "$RUNNER_OS" = Linux ]; then
             sudo chown root:root node_modules/electron/dist/chrome-sandbox
             sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
