@@ -424,6 +424,7 @@ pub async fn active_interfaces() -> io::Result<Vec<Interface>> {
     Ok(interfaces)
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn netmask(prefix: u8) -> Option<Ipv4Addr> {
     if prefix > 32 {
         return None;
@@ -621,22 +622,22 @@ async fn inspect_platform() -> io::Result<Vec<Interface>> {
             name = line.split_once(':').map_or("", |(name, _)| name);
         } else if let Some(tuple) = line.trim().strip_prefix("inet ") {
             let fields: Vec<_> = tuple.split_ascii_whitespace().collect();
-            if let [address, "netmask", mask, ..] = fields.as_slice() {
-                if let (Ok(address), Some(mask)) = (
+            if let [address, "netmask", mask, ..] = fields.as_slice()
+                && let (Ok(address), Some(mask)) = (
                     address.parse::<Ipv4Addr>(),
                     mask.strip_prefix("0x")
                         .and_then(|mask| u32::from_str_radix(mask, 16).ok()),
-                ) {
-                    interfaces.push(Interface {
-                        name: name.into(),
-                        address,
-                        netmask: mask.into(),
-                        kind: types
-                            .get(name)
-                            .copied()
-                            .unwrap_or_else(|| type_from_name(name)),
-                    });
-                }
+                )
+            {
+                interfaces.push(Interface {
+                    name: name.into(),
+                    address,
+                    netmask: mask.into(),
+                    kind: types
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| type_from_name(name)),
+                });
             }
         }
     }
