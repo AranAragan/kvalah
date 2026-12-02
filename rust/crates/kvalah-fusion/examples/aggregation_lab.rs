@@ -1,11 +1,14 @@
 //! Local, file-based reducer driver for differential and historical tests.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey, pkcs8::DecodePrivateKey};
 use kvalah_core::{ErrorCode, KvalahError, Result, Sha256Digest};
-use kvalah_fusion::{aggregation as stream, experts};
+use kvalah_fusion::{aggregation as stream, experts, mesh};
 use kvalah_protocol::{
     hash::sha256,
     tensors::{self, Layout, TensorSpec},
 };
+use kvalah_security::PublicIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -85,6 +88,27 @@ struct ExpertRequest {
     previous: Option<experts::OptimizerState>,
     max_norm: f64,
 }
+#[derive(Deserialize)]
+struct MeshRequest {
+    plan: Value,
+    global_key: String,
+    at: kvalah_core::Timestamp,
+    base: PathBuf,
+}
+impl MeshRequest {
+    fn open(&self) -> Result<mesh::Plan> {
+        mesh::Plan::open(
+            &self.plan,
+            &PublicIdentity::from_spki_b64(&self.global_key)?,
+            self.at,
+        )
+    }
+}
+#[derive(Deserialize)]
+struct MeshBundle {
+    envelope: Value,
+    path: PathBuf,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -118,6 +142,20 @@ enum Job {
     ReduceRegions {
         request: Box<ExpertRequest>,
         partials: Vec<experts::PartialReduction>,
+        output: PathBuf,
+    },
+    MeshCollect {
+        request: MeshRequest,
+        region: String,
+        public_key: String,
+        fixture_signer: String,
+        updates: Vec<ExpertUpdate>,
+        output: PathBuf,
+    },
+    MeshMerge {
+        request: MeshRequest,
+        bundles: Vec<MeshBundle>,
+        previous: Option<experts::OptimizerState>,
         output: PathBuf,
     },
 }
@@ -370,6 +408,73 @@ fn execute(job: Job) -> Result<Value> {
             output_expert(
                 &output,
                 experts::reduce_regions(request.request(&base), partials)?,
+            )
+        }
+        Job::MeshCollect {
+            request,
+            region,
+            public_key,
+            fixture_signer,
+            updates,
+            output,
+        } => {
+            let plan = request.open()?;
+            let base = read_tensor(&request.base)?;
+            let raw = STANDARD
+                .decode(fixture_signer)
+                .map_err(|_| fail(ErrorCode::BadSignature, "invalid test key"))?;
+            let signer = SigningKey::from_pkcs8_der(&raw)
+                .map_err(|_| fail(ErrorCode::BadSignature, "invalid test key"))?;
+            let data = expert_updates(&updates)?;
+            let bundle = plan.collect(
+                &region,
+                &PublicIdentity::from_spki_b64(&public_key)?,
+                &base,
+                views(&updates, &data),
+                request.at,
+                |m| {
+                    let raw = serde_json::to_vec(m)
+                        .map_err(|_| fail(ErrorCode::InvalidSchema, "invalid test manifest"))?;
+                    let bytes =
+                        kvalah_protocol::canonical::canonical_json(&raw, Default::default())?;
+                    Ok(STANDARD.encode(signer.sign(&bytes).to_bytes()))
+                },
+            )?;
+            let mut file = stage(&output)?;
+            file.write_all(&bundle.bytes).map_err(disk)?;
+            publish(file, &output)?;
+            Ok(json!({"status":"PASS","envelope":bundle.envelope}))
+        }
+        Job::MeshMerge {
+            request,
+            bundles,
+            previous,
+            output,
+        } => {
+            let plan = request.open()?;
+            if bundles.len() > 16 {
+                return Err(fail(
+                    ErrorCode::InvalidSchema,
+                    "too many regional fixture files",
+                ));
+            }
+            let bundles = bundles
+                .into_iter()
+                .map(|b| {
+                    Ok(mesh::Bundle {
+                        envelope: b.envelope,
+                        bytes: read_tensor(&b.path)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            output_expert(
+                &output,
+                plan.merge(
+                    &read_tensor(&request.base)?,
+                    previous.as_ref(),
+                    &bundles,
+                    request.at,
+                )?,
             )
         }
     }

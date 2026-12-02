@@ -8,7 +8,7 @@ use kvalah_protocol::tensors::{Layout, verify_file};
 use kvalah_storage::Artifact;
 use std::{
     fs::File,
-    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
 };
 
 const MAX_QUOTA: u64 = 8 << 30;
@@ -125,10 +125,35 @@ fn read_buffer(file: File, bytes: u64) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn combined_parts(cas: &ReadCas, layout: &StreamLayout) -> Result<File> {
+fn combined_parts(
+    store: &Storage,
+    cas: &ReadCas,
+    lease: &str,
+    layout: &StreamLayout,
+) -> Result<File> {
     let mut input = spool()?;
-    for part in &layout.parts {
-        cas.download(*part, &mut input)?;
+    for (index, &part) in layout.parts.iter().enumerate() {
+        let id = lease.to_owned();
+        // Yield the storage writer between chunks so heartbeats and renewals can proceed.
+        let entry = store.read(Store::Fusion, move |db| {
+            db.query_row("SELECT p.hash,b.payload FROM kvalah_rust_fusion_upload_parts_v1 p
+                LEFT JOIN kvalah_rust_fusion_staged_bytes_v1 b USING(id,idx) WHERE p.id=? AND p.idx=?",
+                params![id,index], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<Vec<u8>>>(1)?)))
+                .optional().map_err(sql_error)
+        })?.wait()?;
+        let (stored, bytes) =
+            entry.ok_or_else(|| err(ErrorCode::Stale, "Fusion upload was retired"))?;
+        if stored != part.sha256.to_string() {
+            return Err(err(ErrorCode::HashMismatch, "staged Fusion part changed"));
+        }
+        match bytes {
+            Some(data) if data.len() as u64 == part.bytes && sha256(&data) == part.sha256 => {
+                input.write_all(&data).map_err(io_failure)?
+            }
+            Some(_) => return Err(err(ErrorCode::HashMismatch, "staged Fusion bytes differ")),
+            // Uploads started on the previous laboratory build used its immutable CAS.
+            None => cas.download(part, &mut input)?,
+        }
     }
     if input.metadata().map_err(io_failure)?.len() != layout.bytes {
         return Err(err(ErrorCode::HashMismatch, "staged update length differs"));
@@ -368,17 +393,13 @@ impl Coordinator {
                 Ok(Some((*part, layout.sha256)))
             })
             .await?;
-        if let Some((part, _)) = expected {
-            if sha256(&bytes) != part.sha256 {
-                return Err(err(
-                    ErrorCode::ChunkRetry,
-                    "part hash differs from declared bytes",
-                ));
-            }
-            self.store
-                .publish_fusion(part, Cursor::new(bytes))?
-                .resolve()
-                .await?;
+        if let Some((part, _)) = expected
+            && sha256(&bytes) != part.sha256
+        {
+            return Err(err(
+                ErrorCode::ChunkRetry,
+                "part hash differs from declared bytes",
+            ));
         }
         self.training_write(move |tx, coord| {
             let at = clock();
@@ -397,6 +418,11 @@ impl Coordinator {
                 params![id, index, hash.to_string()],
             )
             .map_err(sql_error)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO kvalah_rust_fusion_staged_bytes_v1 VALUES (?,?,?)",
+                params![id, index, bytes],
+            )
+            .map_err(sql_error)?;
             progress(tx, &l, &layout)
         })
         .await
@@ -407,11 +433,11 @@ impl Coordinator {
         device: DeviceId,
         id: String,
         body: Value,
+        receipt: Vec<u8>,
     ) -> Result<Value> {
         let authority = self.identity.clone();
         let clock = self.clock.clone();
         let context = (device.clone(), id.clone(), authority.clone(), clock.clone());
-        let receipt = body["receipt"].clone();
         let initial = self
             .training_write(move |tx, coord| {
                 let (device, id, authority, clock) = context;
@@ -423,7 +449,7 @@ impl Coordinator {
                 let key = PublicIdentity::from_spki_b64(&d.key)?;
                 if let Some(saved) = &l.result {
                     let digest: Sha256Digest = safe(&saved["sha256"])?;
-                    let submitted = training_evidence::verify_receipt(
+                    let submitted = training_evidence::verify_wire_receipt(
                         &l.manifest,
                         &receipt,
                         &key,
@@ -439,7 +465,7 @@ impl Coordinator {
                     return Ok((l, None));
                 }
                 let view = layout(tx, &id, at)?;
-                let verified = training_evidence::verify_receipt(
+                let verified = training_evidence::verify_wire_receipt(
                     &l.manifest,
                     &receipt,
                     &key,
@@ -490,8 +516,10 @@ impl Coordinator {
         };
         let round = l.round;
         let layout_for_check = view.clone();
+        let store = self.store.clone();
+        let upload_id = id.clone();
         let input = tokio::task::spawn_blocking(move || {
-            let mut update = combined_parts(&buffer, &layout_for_check)?;
+            let mut update = combined_parts(&store, &buffer, &upload_id, &layout_for_check)?;
             let base = weights.as_ref().unwrap_or(&buffer).open_verified(parent)?;
             reduce(
                 &round,
@@ -504,7 +532,27 @@ impl Coordinator {
             Ok::<_, KvalahError>(update)
         })
         .await
-        .map_err(|_| err(ErrorCode::Unavailable, "Fusion update validation stopped"))??;
+        .map_err(|_| err(ErrorCode::Unavailable, "Fusion update validation stopped"))?;
+        let input = match input {
+            Ok(file) => file,
+            Err(e) if e.code == ErrorCode::Stale => {
+                // A concurrent identical completion may already have retired this staging area.
+                let status = self
+                    .fusion_training_status(device.clone(), id.clone())
+                    .await?;
+                if let Some(digest) = status.get("receipt_sha256") {
+                    if *digest == json!(verified.digest()) {
+                        return Ok(status);
+                    }
+                    return Err(err(
+                        ErrorCode::DuplicateDifferent,
+                        "accepted training receipt differs",
+                    ));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if file {
             self.store.publish_fusion_weight(blob, input)?
         } else {

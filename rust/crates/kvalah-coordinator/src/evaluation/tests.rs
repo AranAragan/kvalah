@@ -229,6 +229,13 @@ async fn submit_update(
         serde_json::from_slice::<Value>(&staged).unwrap()["missing"],
         json!([])
     );
+    let count_staged = || {
+        let id = f["id"].as_str().unwrap().to_owned();
+        app.store.read(Store::Fusion, move |db| db.query_row(
+            "SELECT coalesce(sum(length(payload)),0) FROM kvalah_rust_fusion_staged_bytes_v1 WHERE id=?",
+            [id], |r| r.get::<_,u64>(0)).map_err(sql_error)).unwrap().resolve()
+    };
+    assert_eq!(count_staged().await.unwrap(), layout.bytes);
     let step_event = json!({"step":step,"loss":2.0,"supervised_tokens":tokens,"compute_ms":1.0});
     let reply = w
         .call(
@@ -247,7 +254,30 @@ async fn submit_update(
     let evidence =
         json!({"receipt":w.signed(record.clone()),"telemetry":{"wall_ms":12,"compute_ms":1}});
     let url = format!("{endpoint}/upload/complete");
+    let raw = serde_json::to_string_pretty(&evidence["receipt"]).unwrap();
+    let wire = format!(
+        r#"{{"receipt":{raw},"telemetry":{}}}"#,
+        evidence["telemetry"]
+    )
+    .into_bytes();
+    let (one, two) = tokio::join!(
+        w.send_bytes(app, "POST", &url, wire.clone(), app.now()),
+        w.send_bytes(app, "POST", &url, wire, app.now())
+    );
+    assert_eq!((one.0, two.0), (200, 200));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&one.1).unwrap()["receipt_sha256"],
+        serde_json::from_slice::<Value>(&two.1).unwrap()["receipt_sha256"]
+    );
     let accepted = w.call(app, "POST", &url, evidence.clone()).await;
+    assert_eq!(count_staged().await.unwrap(), 0);
+    let assignment = f["id"].as_str().unwrap().to_owned();
+    let raw = raw.into_bytes();
+    let saved: (String,Vec<u8>)=app.store.read(Store::Fusion, move |db|
+        db.query_row("SELECT wire_sha256,envelope FROM kvalah_rust_fusion_receipt_bytes_v1 WHERE assignment=?",[assignment],
+          |r|Ok((r.get(0)?,r.get(1)?))).map_err(sql_error)).unwrap().resolve().await.unwrap();
+    assert_eq!(saved.0, sha256(&raw).to_string());
+    assert_eq!(saved.1, raw);
     assert_eq!(w.call(app, "POST", &url, evidence).await, accepted);
     let mut changed = record;
     changed["metrics"]["compute_ms"] = json!(1.25);

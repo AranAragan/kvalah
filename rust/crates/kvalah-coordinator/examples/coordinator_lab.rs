@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use kvalah_coordinator::peer::{PeerReader, Registration, StoragePeer};
 use kvalah_coordinator::{
     Clock, Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, RoundStage,
     TrainingRequest, system_clock,
@@ -6,6 +7,7 @@ use kvalah_coordinator::{
 use kvalah_core::{DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256Digest};
 use kvalah_protocol::hash::sha256;
 use kvalah_scheduler::RoundContract;
+use kvalah_security::{PublicIdentity, SyntheticSecretStore};
 use kvalah_storage::{Backend, Profile};
 use kvalah_transport::{CancellationToken, Limits, server::LocalServer};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -37,11 +39,40 @@ struct Startup {
     cert: String,
     key: String,
     fixed_time: Option<u64>,
+    replica: Option<Replica>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replica {
+    id: String,
+    authority: String,
+    consent: bool,
+    quota: u64,
+    checkpoint: Value,
+    bytes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchPart {
+    peer: Registration,
+    grant: Value,
+    authority: String,
+    task: kvalah_core::AssignmentId,
+    device: DeviceId,
+    fixture_pkcs8: String,
+    layout: kvalah_storage::StreamLayout,
+    index: usize,
+    budget: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    ReadPeer {
+        request: Box<FetchPart>,
+    },
     Pair {
         alias: Option<String>,
     },
@@ -165,6 +196,46 @@ fn decode(input: &str) -> Result<Vec<u8>> {
 
 async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>) -> Result<Value> {
     match command {
+        Command::ReadPeer { request } => {
+            let r = *request;
+            if !url::Url::parse(&r.peer.endpoint)
+                .ok()
+                .is_some_and(|u| u.host() == Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST)))
+            {
+                return Err(error(
+                    ErrorCode::ForbiddenScope,
+                    "fixture peer must be on loopback",
+                ));
+            }
+            let keys = SyntheticSecretStore::from_pkcs8_b64(r.device.clone(), &r.fixture_pkcs8)?;
+            let peer = PeerReader::open(
+                r.peer,
+                r.grant,
+                PublicIdentity::from_spki_b64(&r.authority)?,
+                r.task,
+                r.device,
+                r.layout,
+            )?;
+            let bytes = peer
+                .part(
+                    r.index,
+                    &keys,
+                    system_clock()().try_into()?,
+                    &CancellationToken::new(),
+                    |size| {
+                        if size > r.budget {
+                            Err(error(
+                                ErrorCode::TrafficCap,
+                                "fixture transfer budget exhausted",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await?;
+            Ok(json!({"sha256":sha256(&bytes),"bytes":bytes.len()}))
+        }
         Command::Pair { alias } => app.create_pairing(alias.as_deref()).await,
         Command::Approve { device } => app.approve_device(device).await,
         Command::Revoke { device } => app.revoke_device(device).await,
@@ -315,6 +386,51 @@ async fn run() -> Result<()> {
     } else {
         system_clock()
     };
+    if let Some(r) = startup.replica {
+        let bytes = decode(&r.bytes)?;
+        let registration = Registration {
+            id: r.id,
+            endpoint: format!("https://{endpoint}"),
+            fingerprint: fp.clone(),
+            artifacts: vec![sha256(&bytes)],
+        };
+        let peer = StoragePeer::open(
+            isolated,
+            registration,
+            PublicIdentity::from_spki_b64(&r.authority)?,
+            r.consent,
+            r.quota,
+            clock,
+        )
+        .await?;
+        peer.replicate(&r.checkpoint, std::io::Cursor::new(bytes))
+            .await?;
+        let stop = CancellationToken::new();
+        let service = tokio::spawn(peer.serve(server, stop.clone()));
+        println!(
+            "{}",
+            json!({"ready":true,"endpoint":format!("https://{endpoint}"),"fingerprint":fp})
+        );
+        while let Some(line) = next(&mut input).await? {
+            if matches!(
+                serde_json::from_slice::<Command>(&line),
+                Ok(Command::Shutdown)
+            ) {
+                println!("{}", json!({"data":{"ok":true}}));
+                break;
+            }
+            println!(
+                "{}",
+                json!({"error":"FORBIDDEN_SCOPE","message":"storage-only laboratory peer"})
+            );
+        }
+        stop.cancel();
+        service
+            .await
+            .map_err(|_| error(ErrorCode::Unavailable, "storage listener stopped"))?
+            .map_err(|_| error(ErrorCode::Unavailable, "storage listener failed"))?;
+        return Ok(());
+    }
     let app = Coordinator::open(isolated, tie, clock).await?;
     let stop = CancellationToken::new();
     let service = tokio::spawn(app.clone().serve(server, stop.clone()));

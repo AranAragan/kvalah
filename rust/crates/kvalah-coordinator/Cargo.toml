@@ -23,7 +23,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 ring = "0.17"
 rusqlite = { version = "=0.42.0", default-features = false }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time"] }

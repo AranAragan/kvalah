@@ -53,7 +53,7 @@ pub struct Round {
     pub min_devices: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Assignment {
     pub id: String,
     pub device: String,

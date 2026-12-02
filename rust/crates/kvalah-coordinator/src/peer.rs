@@ -440,6 +440,136 @@ fn decode_checkpoint(raw: &[u8], authority: &PublicIdentity) -> Result<StreamLay
     Ok(layout)
 }
 
+/// A downloader pinned to a single registered replica, assignment, signer and checkpoint.
+pub struct PeerReader {
+    client: Arc<kvalah_transport::Client>,
+    source: Registration,
+    grant: Value,
+    authority: PublicIdentity,
+    task: AssignmentId,
+    device: DeviceId,
+    artifact: StreamLayout,
+}
+
+impl PeerReader {
+    pub fn open(
+        source: Registration,
+        grant: Value,
+        authority: PublicIdentity,
+        task: AssignmentId,
+        device: DeviceId,
+        artifact: StreamLayout,
+    ) -> Result<Self> {
+        artifact.validate()?;
+        let source = source.validate()?;
+        if !source.artifacts.contains(&artifact.sha256) {
+            return Err(err(
+                ErrorCode::ForbiddenScope,
+                "peer has no matching replica",
+            ));
+        }
+        let client = kvalah_transport::Client::new(
+            &source.endpoint,
+            &source.fingerprint,
+            kvalah_transport::Limits {
+                body_bytes: artifact.chunk_bytes as usize,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| err(ErrorCode::InvalidSchema, "invalid pinned storage endpoint"))?;
+        Ok(Self {
+            client,
+            source,
+            grant,
+            authority,
+            task,
+            device,
+            artifact,
+        })
+    }
+
+    pub async fn part(
+        &self,
+        index: usize,
+        keys: &(impl kvalah_security::SecretStore + Sync),
+        at: Timestamp,
+        cancel: &CancellationToken,
+        charge: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        use kvalah_security::Kc2Request;
+        let part = self
+            .artifact
+            .parts
+            .get(index)
+            .ok_or_else(|| err(ErrorCode::ForbiddenScope, "part outside replica"))?;
+        let encoded = canonical(&self.grant)?;
+        let proof = verify_envelope(&encoded, &self.authority)?;
+        proof.authorize_storage(
+            &StorageScope {
+                device: &self.device,
+                device_key: keys.identity(),
+                assignment: &self.task,
+                artifact: self.artifact.sha256,
+                peer: &self.source.id,
+                peer_fingerprint: &self.source.fingerprint,
+            },
+            at,
+        )?;
+        if cancel.is_cancelled() {
+            return Err(err(ErrorCode::Paused, "storage transfer cancelled"));
+        }
+        let nonce = hex_id::<16>("")?;
+        let path = format!("{BASE}/{}/parts/{}", self.artifact.sha256, part.sha256);
+        let mut request = kvalah_transport::signed_request(
+            keys,
+            &Kc2Request {
+                method: "GET",
+                target: &path,
+                body: &[],
+                timestamp: at,
+                nonce: &nonce,
+                device: &self.device,
+            },
+        )
+        .map_err(|_| err(ErrorCode::BadSignature, "could not sign storage request"))?;
+        request.headers_mut().insert(
+            "x-kc-fusion-grant",
+            URL_SAFE_NO_PAD
+                .encode(encoded)
+                .parse()
+                .map_err(|_| err(ErrorCode::InvalidSchema, "invalid storage grant header"))?,
+        );
+        charge(part.bytes)?;
+        let mut body = Vec::new();
+        let reply = self
+            .client
+            .request(kvalah_transport::Channel::Data, request, &mut body, cancel)
+            .await
+            .map_err(|e| match e.category {
+                kvalah_transport::Diagnostic::PinMismatch => {
+                    err(ErrorCode::Unauthorized, "storage peer TLS pin changed")
+                }
+                kvalah_transport::Diagnostic::Cancelled => {
+                    err(ErrorCode::Paused, "storage transfer cancelled")
+                }
+                _ => err(
+                    e.code.parse().unwrap_or(ErrorCode::Unavailable),
+                    "storage peer declined the transfer",
+                ),
+            })?;
+        if reply.status != 200 {
+            return Err(err(
+                ErrorCode::ChunkRetry,
+                "unexpected storage transfer response",
+            ));
+        }
+        if body.len() as u64 != part.bytes || sha256(&body) != part.sha256 {
+            return Err(err(ErrorCode::ChunkRetry, "storage part digest differs"));
+        }
+        Ok(body)
+    }
+}
+
 impl LabIdentity {
     pub fn sign_replica(&self, artifact: &StreamLayout) -> Result<Value> {
         artifact.validate()?;

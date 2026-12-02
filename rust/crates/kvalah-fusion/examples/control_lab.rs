@@ -45,6 +45,42 @@ struct Eval {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Job {
+    SignTraining {
+        assignment: String,
+        authority: String,
+        device: DeviceId,
+        fixture_signer: String,
+        at: Timestamp,
+        output: Sha256Digest,
+        record: Value,
+    },
+    VerifyTraining {
+        manifest: Value,
+        receipt: String,
+        worker_key: String,
+        output: Sha256Digest,
+        tokens: u64,
+    },
+    Scale {
+        input: Value,
+    },
+    Engram {
+        tokens: Vec<u32>,
+        order: usize,
+        buckets: u32,
+        seed: u32,
+    },
+    TrainingArchive {
+        assignment: String,
+        authority: String,
+        device: DeviceId,
+        parent: Sha256Digest,
+        shard: Sha256Digest,
+        result: Sha256Digest,
+        tokens: u64,
+        receipt: Option<Value>,
+        worker_key: String,
+    },
     Plan {
         planner: round::Planner,
         offset: usize,
@@ -68,6 +104,103 @@ enum Job {
 
 fn execute(job: Job) -> Result<Value> {
     match job {
+        Job::SignTraining {
+            assignment,
+            authority,
+            device,
+            fixture_signer,
+            at,
+            output,
+            record,
+        } => {
+            let keys =
+                kvalah_security::SyntheticSecretStore::from_pkcs8_b64(device, &fixture_signer)?;
+            let receipt = kvalah_fusion::training_evidence::sign_receipt(
+                assignment.as_bytes(),
+                &PublicIdentity::from_spki_b64(&authority)?,
+                &keys,
+                at,
+                output,
+                &record,
+            )?;
+            Ok(json!({"status":"PASS","receipt":receipt}))
+        }
+        Job::VerifyTraining {
+            manifest,
+            receipt,
+            worker_key,
+            output,
+            tokens,
+        } => {
+            let verified = kvalah_fusion::training_evidence::verify_wire_receipt(
+                &manifest,
+                receipt.as_bytes(),
+                &PublicIdentity::from_spki_b64(&worker_key)?,
+                output,
+                tokens,
+            )?;
+            Ok(json!({"status":"PASS","sha256":verified.digest()}))
+        }
+        Job::Scale { input } => Ok(
+            json!({"status":"PASS","estimate":kvalah_fusion::research::scale(&input)?,"capabilities":kvalah_fusion::research::capabilities()}),
+        ),
+        Job::Engram {
+            tokens,
+            order,
+            buckets,
+            seed,
+        } => Ok(
+            json!({"status":"PASS","bucket":kvalah_fusion::research::engram_bucket(&tokens,order,buckets,seed)?}),
+        ),
+        Job::TrainingArchive {
+            assignment,
+            authority,
+            device,
+            parent,
+            shard,
+            result,
+            tokens,
+            receipt,
+            worker_key,
+        } => {
+            let proof = kvalah_security::verify_envelope(
+                assignment.as_bytes(),
+                &PublicIdentity::from_spki_b64(&authority)?,
+            )?;
+            let m: Value = serde_json::from_slice(proof.canonical_payload()).map_err(|_| {
+                KvalahError::new(ErrorCode::InvalidSchema, "invalid training assignment")
+            })?;
+            if proof.kind() != &kvalah_security::EnvelopeKind::Manifest
+                || m["kind"] != "worker-task"
+                || m["device"] != json!(device)
+                || m["parent"] != json!(parent)
+                || m["expected_tokens"] != tokens
+                || !m["artifacts"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|a| a["kind"] == "train" && a["sha256"] == json!(shard))
+                })
+            {
+                return Err(KvalahError::new(
+                    ErrorCode::ForbiddenScope,
+                    "historical training assignment differs from recorded scope",
+                ));
+            }
+            let signed = receipt
+                .map(|r| {
+                    kvalah_fusion::training_evidence::verify_receipt(
+                        &m,
+                        &r,
+                        &PublicIdentity::from_spki_b64(&worker_key)?,
+                        result,
+                        tokens,
+                    )
+                    .map(|r| r.digest())
+                })
+                .transpose()?;
+            Ok(
+                json!({"status":"PASS","assignment_sha256":kvalah_protocol::hash::sha256(proof.canonical_payload()),"receipt_sha256":signed}),
+            )
+        }
         Job::Plan {
             planner,
             offset,

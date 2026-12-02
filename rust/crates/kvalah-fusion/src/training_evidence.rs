@@ -125,6 +125,7 @@ pub struct TrainingReceipt {
     id: String,
     digest: Sha256Digest,
     envelope: String,
+    original_wire: Option<Vec<u8>>,
 }
 
 impl TrainingReceipt {
@@ -159,8 +160,64 @@ impl TrainingReceipt {
             params![self.id, self.digest.to_string(), self.envelope, key],
         )
         .map_err(sql_error)?;
+        if let Some(wire) = self.original_wire {
+            tx.execute("INSERT INTO kvalah_rust_fusion_receipt_bytes_v1(assignment,wire_sha256,envelope) VALUES (?,?,?)",
+                params![self.id,sha256(&wire).to_string(),wire]).map_err(sql_error)?;
+        }
         Ok(())
     }
+}
+
+pub fn verify_wire_receipt(
+    manifest: &Value,
+    bytes: &[u8],
+    worker: &PublicIdentity,
+    sha: Sha256Digest,
+    tokens: u64,
+) -> Result<TrainingReceipt> {
+    let checked = kvalah_protocol::canonical::canonical_json(
+        bytes,
+        kvalah_protocol::canonical::Limits {
+            input_bytes: ENVELOPE,
+            output_bytes: ENVELOPE,
+            ..Default::default()
+        },
+    )?;
+    let value: Value = serde_json::from_slice(&checked)
+        .map_err(|_| error(ErrorCode::InvalidSchema, "invalid raw training receipt"))?;
+    let mut receipt = verify_receipt(manifest, &value, worker, sha, tokens)?;
+    receipt.original_wire = Some(bytes.to_vec());
+    Ok(receipt)
+}
+
+/// Sign a measured outcome only after verifying the Coordinator's unexpired assignment and the loaded runtime.
+pub fn sign_receipt(
+    envelope: &[u8],
+    authority: &PublicIdentity,
+    key: &impl kvalah_security::SecretStore,
+    now: kvalah_core::Timestamp,
+    output: Sha256Digest,
+    record: &Value,
+) -> Result<Value> {
+    let proof = verify_envelope(envelope, authority)?;
+    let f: Value = serde_json::from_slice(proof.canonical_payload())
+        .map_err(|_| error(ErrorCode::InvalidSchema, "invalid training manifest"))?;
+    if proof.kind() != &EnvelopeKind::Manifest
+        || f["kind"] != "worker-task"
+        || f["expires"].as_u64().is_none_or(|n| n <= now.get())
+    {
+        return Err(error(
+            ErrorCode::ForbiddenScope,
+            "training assignment unavailable for signing",
+        ));
+    }
+    let bytes = canonical(record, ENVELOPE)?;
+    let typed = kvalah_security::WorkerRecord::training(&bytes)?;
+    let tokens = f["expected_tokens"]
+        .as_u64()
+        .ok_or_else(|| error(ErrorCode::TokenMismatch, "missing assignment token count"))?;
+    validate_record(&f, record, output, tokens)?;
+    Ok(json!({"record":record,"signature":key.sign_record(&typed)?}))
 }
 
 pub fn verify_receipt(
@@ -180,6 +237,22 @@ pub fn verify_receipt(
     }
     let r: Value = serde_json::from_slice(trusted.canonical_payload())
         .map_err(|_| error(ErrorCode::InvalidSchema, "invalid training receipt"))?;
+    let id = validate_record(manifest, &r, sha, tokens)?;
+    Ok(TrainingReceipt {
+        id: id.to_owned(),
+        digest: sha256(&raw),
+        envelope: String::from_utf8(raw)
+            .map_err(|_| error(ErrorCode::InvalidSchema, "invalid receipt encoding"))?,
+        original_wire: None,
+    })
+}
+
+fn validate_record<'a>(
+    manifest: &'a Value,
+    r: &Value,
+    sha: Sha256Digest,
+    tokens: u64,
+) -> Result<&'a str> {
     let invalid = || {
         error(
             ErrorCode::InvalidSchema,
@@ -227,9 +300,5 @@ pub fn verify_receipt(
             "loaded training runtime differs from assignment",
         ));
     }
-    Ok(TrainingReceipt {
-        id: id.into(),
-        digest: sha256(&raw),
-        envelope: String::from_utf8(raw).map_err(|_| invalid())?,
-    })
+    Ok(id)
 }

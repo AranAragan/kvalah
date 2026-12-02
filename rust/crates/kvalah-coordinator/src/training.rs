@@ -383,7 +383,12 @@ impl Coordinator {
                 CREATE TABLE IF NOT EXISTS kvalah_rust_fusion_lease_sessions_v1(id TEXT PRIMARY KEY REFERENCES leases(id),session TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS kvalah_rust_fusion_uploads_v1(id TEXT PRIMARY KEY REFERENCES leases(id),layout TEXT NOT NULL,bytes INTEGER NOT NULL,expires INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS kvalah_rust_fusion_upload_parts_v1(id TEXT NOT NULL REFERENCES kvalah_rust_fusion_uploads_v1(id) ON DELETE CASCADE,
-                idx INTEGER NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(id,idx));").map_err(sql_error)
+                idx INTEGER NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(id,idx));
+                CREATE TABLE IF NOT EXISTS kvalah_rust_fusion_staged_bytes_v1(id TEXT NOT NULL,idx INTEGER NOT NULL,
+                payload BLOB NOT NULL CHECK(length(payload) BETWEEN 1 AND 4194304),PRIMARY KEY(id,idx),
+                FOREIGN KEY(id,idx) REFERENCES kvalah_rust_fusion_upload_parts_v1(id,idx) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS kvalah_rust_fusion_receipt_bytes_v1(assignment TEXT PRIMARY KEY REFERENCES fusion_training_receipts_v1(assignment),
+                wire_sha256 TEXT NOT NULL,envelope BLOB NOT NULL);").map_err(sql_error)
         })?.resolve().await?;
         self.training_enabled.store(true, Ordering::Release);
         Ok(())
@@ -418,8 +423,17 @@ impl Coordinator {
             return Ok(());
         }
         let clock = self.clock.clone();
-        self.training_write(move |tx, _| expire(tx, clock()))
-            .await?;
+        self.training_write(move |tx, _| {
+            let at = clock();
+            expire(tx, at)?;
+            tx.execute(
+                "DELETE FROM kvalah_rust_fusion_uploads_v1 WHERE expires<=?",
+                [at],
+            )
+            .map_err(sql_error)?;
+            Ok(())
+        })
+        .await?;
         self.resume_training_aggregation().await?;
         self.resume_training_planning().await
     }

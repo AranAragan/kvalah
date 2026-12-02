@@ -103,6 +103,51 @@ pub struct WorkerRecord {
 }
 
 impl WorkerRecord {
+    /// The training result is a separate signing domain from both evaluation records and manifests.
+    pub fn training(input: &[u8]) -> Result<Self> {
+        let canonical = canonical_json(
+            input,
+            Limits {
+                input_bytes: 64 * 1024,
+                output_bytes: 64 * 1024,
+                ..Default::default()
+            },
+        )?;
+        let v: Value =
+            serde_json::from_slice(&canonical).map_err(|_| err(ErrorCode::InvalidSchema))?;
+        let digest = |k: &str| {
+            v[k].as_str()
+                .and_then(|s| s.parse::<Sha256Digest>().ok())
+                .is_some()
+        };
+        if v["format"] != "kvalah-fusion-training-receipt/1"
+            || v.get("kind").is_some()
+            || v.get("method").is_some()
+            || v["status"] != "UPDATE_READY"
+            || v["frozen_unchanged"] != true
+            || v["assignment_id"]
+                .as_str()
+                .and_then(|s| s.parse::<kvalah_core::AssignmentId>().ok())
+                .is_none()
+            || !["parent_sha256", "train_sha256", "update_sha256"]
+                .iter()
+                .all(|k| digest(k))
+            || (!v["round_contract_sha256"].is_null() && !digest("round_contract_sha256"))
+            || v["steps"].as_u64().is_none_or(|n| n == 0)
+            || v["supervised_tokens"].as_u64().is_none_or(|n| n == 0)
+            || !v["runtime"].is_object()
+            || !v["metrics"].is_object()
+            || !v["governor_events"].is_array()
+        {
+            return Err(err(ErrorCode::ForbiddenScope));
+        }
+        let device = v["device_id"]
+            .as_str()
+            .ok_or_else(|| err(ErrorCode::ForbiddenScope))?
+            .parse()?;
+        Ok(Self { canonical, device })
+    }
+
     /// Only an identified Worker receipt or an identified evaluation calibration.
     pub fn parse(input: &[u8]) -> Result<Self> {
         let canonical = canonical_json(

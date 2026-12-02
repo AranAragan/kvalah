@@ -5,6 +5,8 @@ import path from 'node:path';
 import {checkEvaluationAssignment,evaluationProfile,evaluationRequirements,normalizeEvaluationReceipt} from '../../../compute/fusion/evaluation-protocol.mjs';
 import {newKeyPair,signJSON} from '../../../compute/protocol/sign.mjs';
 import {canonicalJSON,hashJSON,sha256} from '../../../compute/protocol/hash.mjs';
+import {estimateFusionScale} from '../../../compute/fusion/scale-plan.mjs';
+import {engramBucket} from '../../../compute/fusion/engram-address.mjs';
 
 const [binary,output]=process.argv.slice(2);
 const coordinator=newKeyPair(),worker=newKeyPair();
@@ -87,6 +89,24 @@ cases.push({name:'test-forbidden-for-selection',status:'PASS'});
 gate.candidate.split='validation';
 assert.equal(probe(gate).assessment.passed,true);
 cases.push({name:'separate-validation-allowed',status:'PASS'});
+const research={text_parameters:432_000,vision_parameters:10,router:16,loop:24,mhc:128,replicas:3,
+  expert_groups:[{width:16,inner:48,layers:3,instances:12,active:2,training_mode:'down',passes:2}],
+  engram_groups:[{heads:2,buckets:65536,dimension:8,width:32,trained_rows:128,passes:2}],
+  runtime:{context:256,batch:1,hidden_width:16,kv_width:8,logical_layers:32,boundaries:2,activation_bytes:2}};
+for(const input of [research,{...research,optimizer:'sgd'}, {...research,expert_dtype:'int4',engram_dtype:'int4'},
+  {...research,trained_rows:null,backbone_dtype:'int4',int4_metadata_bytes_per_group:4,engram_groups:research.engram_groups.map(g=>({...g,trained_rows:null}))}]){
+  const report=probe({op:'scale',input});
+  assert.deepEqual(report.estimate,estimateFusionScale(input));
+  assert.deepEqual(report.capabilities,['bounded-ffn','engram','mhc'].map(id=>({id,version:1,mode:'cpu_reference',available_for_training:false})));
+}
+for(const tokens of [[0,0],[7,0xffffffff],[28,35000,0x80000000]]){
+  const args={order:tokens.length,buckets:100_003,seed:0xe6db0001};
+  assert.equal(probe({op:'engram',tokens,...args}).bucket,engramBucket(tokens,args));
+}
+probe({op:'scale',input:{...research,runtime:{...research.runtime,activation_bytes:3}}},'INVALID_SCHEMA');
+probe({op:'engram',tokens:[5],order:2,buckets:8,seed:0},'INVALID_SCHEMA');
+cases.push({name:'cpu-reference-availability-and-scale',status:'PASS',plans:4,negative:1},
+  {name:'engram-address-parity',status:'PASS',vectors:3,negative:1});
 const result={status:'PASS',source:process.env.KVALAH_CANDIDATE_SHA??null,scope:'synthetic signed protocol envelopes and pinned Node oracle',cases};
 fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');
 console.log(JSON.stringify({status:result.status,cases:cases.length}));

@@ -7,6 +7,9 @@ import { performance } from 'node:perf_hooks';
 import { aggregateExpert, aggregateRegionalExperts, regionalExpertSums } from '../../../compute/fusion/aggregate.mjs';
 import { aggregateTensorFiles, verifyTensorFile } from '../../../compute/fusion/tensor-file.mjs';
 import { canonicalJSON, hashJSON, sha256 } from '../../../compute/protocol/hash.mjs';
+import { newKeyPair, signJSON } from '../../../compute/protocol/sign.mjs';
+import { signMeshPlan, collectMeshRegion, mergeMeshRegions } from '../../../compute/fusion/mesh.mjs';
+import { FORMAT } from '../../../compute/fusion/registry.mjs';
 import { decode, encode } from '../../../compute/protocol/safetensors.mjs';
 import { fedavg } from '../../../compute/protocol/aggregate.mjs';
 import { canonicalAdapter } from '../../../compute/protocol/canonical.mjs';
@@ -172,6 +175,48 @@ function compute() {
   }
 }
 
+function signedMesh() {
+  const {request,options,updates}=prepare('signed-mesh','fedadam',{lr:.1,beta1:.9,beta2:.99,eps:.001},base,null,1);
+  const global=newKeyPair(), at=1_000_000;
+  const authorized=assignments.map((a,i)=>({...a,group:i===1?'east':'west'}));
+  const regions=[...new Set(authorized.map(a=>a.group))].map(id=>({id,identity:newKeyPair()}));
+  const registry={get:()=>options.expert,signed(value){
+    const manifest={format:FORMAT,...value};
+    return {manifest,signature:signJSON(global.privateKey,manifest)};
+  }};
+  const envelope=signMeshPlan(registry,{round:options.round,assignments:authorized,
+    regions:regions.map(r=>({id:r.id,publicKey:r.identity.publicKey})),max_norm:options.maxNorm,ttl_ms:60_000},at);
+  const transport={plan:envelope,at,global_key:global.publicKey,base:request.base};
+  const paths=[], bundles=[];
+  for(const {id,identity} of regions) {
+    const localIds=new Set(authorized.filter(a=>a.group===id).map(a=>a.id));
+    const ref=collectMeshRegion({envelope,globalKey:global.publicKey,regionalIdentity:identity,region:id,base,
+      updates:options.updates.filter(u=>localIds.has(u.id))},at);
+    const dest=output('mesh-'+id);
+    const job={op:'mesh_collect',request:transport,region:id,public_key:identity.publicKey,fixture_signer:identity.privateKey,
+      updates:updates.filter(u=>localIds.has(u.identity.id))};
+    const rust=run({...job,output:dest});
+    assert.equal(rust.status,'PASS',rust.message);
+    assert.deepEqual(rust.envelope,ref.envelope);
+    assert.deepEqual(fs.readFileSync(dest),ref.bytes);
+    paths.push({envelope:ref.envelope,path:dest});
+    bundles.push({envelope:rust.envelope,bytes:fs.readFileSync(dest)});
+    if(paths.length===1) rejects('mesh-outside-signer','FORBIDDEN_SCOPE',{...job,public_key:global.publicKey});
+  }
+  const ref=mergeMeshRegions({envelope,globalKey:global.publicKey,base,bundles},at);
+  const job={op:'mesh_merge',request:transport,bundles:paths.toReversed()};
+  const merged=run({...job,output:output('mesh-global')});
+  assert.equal(merged.status,'PASS',merged.message);
+  assert.deepEqual(fs.readFileSync(output('mesh-global')),ref.payload);
+  assert.deepEqual(merged.state,state(ref.state));
+  assert.deepEqual(merged.metrics,ref.metrics);
+  cases.push({name:'signed-mesh-cross-runtime',status:'PASS',regions:paths.length,sha256:merged.sha256});
+  rejects('mesh-expired-plan','INVALID_SCHEMA',{...job,request:{...transport,at:at+60_000}});
+  const altered=Buffer.from(bundles[0].bytes);
+  altered[0]^=1;
+  rejects('mesh-digest-mismatch','HASH_MISMATCH',{...job,bundles:[{...paths[0],path:file('bad-regional-payload',altered).path}]});
+}
+
 function rejects(name, code, job) {
   const result = run({...job,output:output(name)});
   assert.equal(result.status,'REJECTED',name);
@@ -189,6 +234,7 @@ try {
     compareExpert(`${algorithm}-continued`,prepare(`${algorithm}-continued`,algorithm,config,first.payload,first.state,2));
   }
   regions();
+  signedMesh();
   const {request,updates}=prepare('reject','fedyogi',{},base,null,1);
   rejects('wrong-parent','CONFLICT',{op:'expert',request:{...request,round:{...request.round,parent:'0'.repeat(64)}},updates});
   rejects('wrong-update-schema','CONFLICT',{op:'expert',request,updates:[{...updates[0],identity:{...updates[0].identity,schema:'0'.repeat(64)}},...updates.slice(1)]});
