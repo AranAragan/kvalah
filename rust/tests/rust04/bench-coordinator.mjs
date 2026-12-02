@@ -17,8 +17,9 @@ import {onlyB} from '../../../compute/protocol/schema.mjs';
 import {FIXTURE,jsTokenizer} from '../../../test/compute-helpers.mjs';
 import {lab} from './lab.mjs';
 
-const [binary,output,mode='both',levels='1,3,16,64,128,256,512,1000,5000']=process.argv.slice(2);
+const [binary,output,mode='both',levels='1,3,16,64,128,256,512,1000,5000',engineFilter='both']=process.argv.slice(2);
 assert.ok(binary&&output&&['both','endpoints','scale'].includes(mode));
+assert.ok(engineFilter==='both'||(mode==='scale'&&['node','rust'].includes(engineFilter)));
 const requested=levels.split(',').map(Number);
 assert.ok(requested.every(n=>[1,3,16,64,128,256,512,1000,5000].includes(n)));
 const root=fs.realpathSync.native(os.tmpdir());
@@ -29,6 +30,7 @@ const cap={backend:'mock',runtime_version:'fixture',preflight_ok:true,
   variants:[{profile_id:profile,variant_id:'mock',files_digest:null}]};
 const reply={status:'RUNNING',source:process.env.KVALAH_CANDIDATE_SHA??null,
   provenance:'paired laboratory v2 HTTPS, signed raw requests and synthetic Worker identities',
+  engines:engineFilter,
   limits:{connections:64,parallel_devices:FANS,period_ms:PERIOD,window_ms:WINDOW,rss_bytes:GIB,disk_bytes:GIB,cpu_cores:4},
   endpoint_pairs:[],scalability:[]};
 
@@ -317,7 +319,8 @@ try{
     for(const n of requested){
       const row={virtual_workers:n};
       reply.scalability.push(row);
-      for(const engine of n%2?['node','rust']:['rust','node']){
+      const engines=engineFilter==='both'?(n%2?['node','rust']:['rust','node']):[engineFilter];
+      for(const engine of engines){
         const runtime=await appFor(engine,'scale-'+engine+'-'+n);
         try{row[engine]=await scale(runtime,n);}
         catch(error){await runtime.end().catch(()=>{});throw error;}

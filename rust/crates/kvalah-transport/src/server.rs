@@ -27,6 +27,7 @@ pub struct LocalServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
+    header_timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -69,9 +70,21 @@ impl LocalServer {
         Ok(Self {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
+            header_timeout: limits.response,
             limits,
         })
     }
+
+    /// Shorten the HTTP/1 header deadline, which also covers idle keep-alive,
+    /// independently of the time allowed for an authenticated handler.
+    pub fn with_header_timeout(mut self, deadline: Duration) -> Result<Self, TransportError> {
+        if deadline.is_zero() || deadline > self.limits.response {
+            return Err(TransportError::schema());
+        }
+        self.header_timeout = deadline;
+        Ok(self)
+    }
+
     pub fn address(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
@@ -122,6 +135,7 @@ impl LocalServer {
             ));
         }
         let limits = self.limits;
+        let header_timeout = self.header_timeout;
         let handler = Arc::new(handler);
         let ingress = Arc::new(ingress);
         let connections = Arc::new(Semaphore::new(capacity.connections));
@@ -142,7 +156,7 @@ impl LocalServer {
                         let _permit=permit;
                         let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
                         let mut options=http1::Builder::new();
-                        options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(lim.response);
+                        options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(header_timeout);
                         let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
                             let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
                             let policy=ingress(req.method(),req.uri());

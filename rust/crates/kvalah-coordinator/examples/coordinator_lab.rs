@@ -223,7 +223,15 @@ async fn run() -> Result<()> {
             ..Limits::default()
         },
     )
-    .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?;
+    .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?
+    // Retire the idle socket before the legacy Worker's 10-second heartbeat.
+    .with_header_timeout(Duration::from_secs(8))
+    .map_err(|_| {
+        error(
+            ErrorCode::InvalidSchema,
+            "invalid laboratory header timeout",
+        )
+    })?;
     let endpoint = server
         .address()
         .map_err(|_| error(ErrorCode::Unavailable, "unknown laboratory endpoint"))?;

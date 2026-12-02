@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {createCoordinator} from '../../../compute/coordinator/coordinator.mjs';
 import {buildDataset,parseJSONL} from '../../../compute/datasets/engine.mjs';
 import {canonicalJSON,hashJSON,sha256} from '../../../compute/protocol/hash.mjs';
@@ -61,7 +62,7 @@ function proof(identity,method,target,bytes,ts=time,n=nonce()){
   return {'x-kc-device':identity.device_id,'x-kc-ts':String(ts),'x-kc-nonce':n,
     'x-kc-sig':signBytes(identity.private_key,requestPayload({method,path:target,bodySha:sha256(bytes),ts,nonce:n,deviceId:identity.device_id}))};
 }
-function raw(method,target,body,headers={}){
+function raw(method,target,body,headers={},onSocket){
   const data=Buffer.isBuffer(body)?body:Buffer.from(JSON.stringify(body));
   return new Promise((resolve,reject)=>{
     const request=https.request(new URL(target,app.endpoint),{method,agent,headers:{'content-length':data.length,...headers}},response=>{
@@ -69,6 +70,7 @@ function raw(method,target,body,headers={}){
       response.on('error',reject);response.on('end',()=>resolve({status:response.statusCode,headers:response.headers,
         value:JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
     });
+    if(onSocket)request.once('socket',onSocket);
     request.setTimeout(3000,()=>request.destroy(Error('isolated HTTPS request timed out')));
     request.on('error',reject);request.end(data);
   });
@@ -286,6 +288,21 @@ try{
   await app.command({op:'revoke',device:rateId.device_id});
   await assert.rejects(limited.get('/v2/devices/state'),err('REVOKED'));
   pass('per_device_rate_refill_and_revocation');
+
+  agent.destroy();
+  transport();
+  const currentHeartbeat=Buffer.from(JSON.stringify(evidence(aSession)));
+  let retiredAt;
+  const beforeIdle=await raw('POST',target,currentHeartbeat,proof(first,'POST',target,currentHeartbeat),
+    socket=>socket.once('close',()=>{retiredAt=performance.now();}));
+  const idleAt=performance.now();
+  assert.equal(beforeIdle.status,200);
+  await sleep(9_500);
+  assert.ok(retiredAt,'HTTP/1 socket must retire before the next heartbeat');
+  await sleep(Math.max(0,10_000-(performance.now()-idleAt)));
+  await clock(time+10_000);
+  assert.equal((await raw('POST',target,currentHeartbeat,proof(first,'POST',target,currentHeartbeat))).status,200);
+  pass('idle_connection_retires_before_legacy_heartbeat',{target_ms:10_000,retired_ms:retiredAt-idleAt});
 }catch(e){
   observations.push({name:'exception',status:'FAIL',error:e.stack});
   process.exitCode=1;
