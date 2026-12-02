@@ -68,6 +68,10 @@ pub struct Config {
     pub test_backend: bool,
     /// Trusted application-owned scratch directory containing synthetic tokenization fixtures.
     pub test_tokenizer_dir: Option<PathBuf>,
+    /// Application-owned directory for verified CPU/mock Worker jobs.
+    pub test_worker_dir: Option<PathBuf>,
+    /// Trusted executable that hosts the application-owned Unix sidecar guard.
+    pub test_unix_guard: Option<PathBuf>,
 }
 impl Config {
     pub fn new(python: PathBuf, python_root: PathBuf) -> Self {
@@ -77,6 +81,8 @@ impl Config {
             threads: 1,
             test_backend: false,
             test_tokenizer_dir: None,
+            test_worker_dir: None,
+            test_unix_guard: None,
         }
     }
     fn command(&self) -> Result<Command, Error> {
@@ -87,9 +93,19 @@ impl Config {
         {
             return Err(Error::new("SETUP_REQUIRED"));
         }
-        let mut cmd = Command::new(python);
-        cmd.args(["-u", "-m", "kvalah_compute.sidecar"])
-            .current_dir(&self.python_root)
+        let mut cmd = if let Some(guard) = &self.test_unix_guard {
+            if !cfg!(unix) || !self.test_backend || !guard.is_absolute() || !guard.is_file() {
+                return Err(Error::new("SETUP_REQUIRED"));
+            }
+            let mut command = Command::new(guard);
+            command.arg("guard-sidecar").arg(python);
+            command
+        } else {
+            let mut command = Command::new(python);
+            command.args(["-u", "-m", "kvalah_compute.sidecar"]);
+            command
+        };
+        cmd.current_dir(&self.python_root)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -159,7 +175,17 @@ fn bounded<T>(items: &mut VecDeque<T>, value: T) {
 }
 struct Pending {
     tx: SyncSender<Reply>,
-    tokenize: bool,
+    permits: PermitMode,
+}
+
+enum PermitMode {
+    None,
+    Tokenize,
+    Worker {
+        max_step: u64,
+        next_min: u64,
+        waiting: Option<u64>,
+    },
 }
 #[derive(Default)]
 struct State {
@@ -243,10 +269,22 @@ impl Shared {
                 let _ = pending.tx.try_send(reply);
             }
             Some("permit_request") => {
-                if !state.pending.get(id).is_some_and(|p| p.tokenize) || m["step"] != 0 {
-                    return Err(Error::new("FORBIDDEN"));
+                let step = m["step"].as_u64().ok_or(Error::new("INVALID_SCHEMA"))?;
+                let pending = state.pending.get_mut(id).ok_or(Error::new("FORBIDDEN"))?;
+                match &mut pending.permits {
+                    PermitMode::Tokenize if step == 0 => {
+                        self.send(json!({"cmd":"permit","id":id}))?
+                    }
+                    PermitMode::Worker {
+                        max_step,
+                        next_min,
+                        waiting,
+                    } if step <= *max_step && step >= *next_min && waiting.is_none() => {
+                        *waiting = Some(step);
+                        bounded(&mut state.events, m);
+                    }
+                    _ => return Err(Error::new("FORBIDDEN")),
                 }
-                self.send(json!({"cmd":"permit","id":id}))?;
             }
             Some(kind) if !kind.is_empty() && kind.len() < 64 => {
                 // Only deliver events associated with known requests. Diagnostic results never
@@ -321,6 +359,7 @@ impl Drop for Owner {
 pub struct Supervisor {
     owner: Arc<Owner>,
     tokenizer: Option<PathBuf>,
+    worker_tree: Option<PathBuf>,
     test_backend: bool,
     pid: u32,
 }
@@ -328,6 +367,13 @@ impl Supervisor {
     pub fn spawn(config: Config) -> Result<Self, Error> {
         let tokenizer = match &config.test_tokenizer_dir {
             Some(p) if p.is_absolute() && p.is_dir() => {
+                Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
+            }
+            Some(_) => return Err(Error::new("SETUP_REQUIRED")),
+            None => None,
+        };
+        let worker_tree = match &config.test_worker_dir {
+            Some(p) if config.test_backend && p.is_absolute() && p.is_dir() => {
                 Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
             }
             Some(_) => return Err(Error::new("SETUP_REQUIRED")),
@@ -400,6 +446,7 @@ impl Supervisor {
         Ok(Self {
             owner,
             tokenizer,
+            worker_tree,
             pid,
             test_backend: config.test_backend,
         })
@@ -490,6 +537,64 @@ impl Supervisor {
     }
     pub fn begin(&self, cmd: &str, args: Value) -> Result<Request, Error> {
         self.validate(cmd, &args)?;
+        self.begin_frame(
+            cmd,
+            args,
+            if cmd == "tokenize" {
+                PermitMode::Tokenize
+            } else {
+                PermitMode::None
+            },
+        )
+    }
+
+    /// The caller has verified the signed task and artifacts. This entry
+    /// point can run only the laboratory profile and never accepts model paths.
+    pub fn begin_worker_train(
+        &self,
+        task: Value,
+        directory: &Path,
+        backend: &str,
+    ) -> Result<Request, Error> {
+        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let dir = directory
+            .canonicalize()
+            .map_err(|_| Error::new("FORBIDDEN"))?;
+        let max_step = task["local_steps"]
+            .as_u64()
+            .filter(|step| (1..=200).contains(step))
+            .ok_or(Error::new("INVALID_SCHEMA"))?;
+        if dir.parent() != Some(root.as_path())
+            || !matches!(backend, "mock" | "torch-cpu-test")
+            || task["profile"] != "tiny-test-ffa-r4"
+            || !task["model_files_digest"].is_null()
+            || !dir
+                .join("base.safetensors")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !m.is_symlink())
+            || !dir
+                .join("rows.json")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !m.is_symlink())
+        {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        let directory = dir.to_str().ok_or(Error::new("INVALID_SCHEMA"))?;
+        self.begin_frame(
+            "train",
+            json!({
+                "task":task,"paths":{"task_dir":directory,"model_dir":""},
+                "backend":backend,"retain_model":false
+            }),
+            PermitMode::Worker {
+                max_step,
+                next_min: 0,
+                waiting: None,
+            },
+        )
+    }
+
+    fn begin_frame(&self, cmd: &str, args: Value, permits: PermitMode) -> Result<Request, Error> {
         let shared = &self.owner.shared;
         let mut s = shared.state.lock().unwrap();
         if let Some(e) = &s.terminal {
@@ -508,13 +613,7 @@ impl Supervisor {
         frame["cmd"] = json!(cmd);
         frame["id"] = json!(id);
         shared.send(frame)?;
-        s.pending.insert(
-            id.clone(),
-            Pending {
-                tx,
-                tokenize: cmd == "tokenize",
-            },
-        );
+        s.pending.insert(id.clone(), Pending { tx, permits });
         Ok(Request {
             id,
             rx,
@@ -555,6 +654,38 @@ pub struct Request {
     done: bool,
 }
 impl Request {
+    pub fn try_reply(&mut self) -> Option<Result<Value, Error>> {
+        let reply = match self.rx.try_recv() {
+            Ok(reply) => reply,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Error::new("SIDECAR_EXIT")),
+        };
+        self.done = true;
+        Some(reply)
+    }
+
+    pub fn permit_step(&self, step: u64) -> Result<(), Error> {
+        let shared = &self.owner.shared;
+        let mut state = shared.state.lock().unwrap();
+        let pending = state
+            .pending
+            .get_mut(&self.id)
+            .ok_or(Error::new("FORBIDDEN"))?;
+        let PermitMode::Worker {
+            waiting, next_min, ..
+        } = &mut pending.permits
+        else {
+            return Err(Error::new("FORBIDDEN"));
+        };
+        if *waiting != Some(step) {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        shared.send(json!({"cmd":"permit","id":self.id}))?;
+        *next_min = step + 1;
+        *waiting = None;
+        Ok(())
+    }
+
     pub fn wait(self, timeout: Duration) -> Reply {
         self.wait_cancel(timeout, &AtomicBool::new(false))
     }

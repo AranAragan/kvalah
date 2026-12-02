@@ -44,6 +44,17 @@ impl PublicIdentity {
         self.digest
     }
 
+    pub fn spki_base64(&self) -> Result<String> {
+        let encoded = self
+            .key
+            .to_public_key_der()
+            .map_err(|_| err(ErrorCode::BadSignature))?;
+        if sha256(encoded.as_bytes()) != self.digest {
+            return Err(err(ErrorCode::BadSignature));
+        }
+        Ok(STANDARD.encode(encoded.as_bytes()))
+    }
+
     /// Display-only Node keyFingerprint. Never use the short ID as a trust anchor.
     pub fn fingerprint(&self) -> String {
         let hex = self.digest.to_string();
@@ -76,6 +87,14 @@ pub trait SecretStore {
     fn identity(&self) -> &PublicIdentity;
     fn sign_request(&self, request: &Kc2Request<'_>) -> Result<String>;
     fn sign_record(&self, record: &WorkerRecord) -> Result<String>;
+    fn sign_pairing(
+        &self,
+        _device: &DeviceId,
+        _challenge: &str,
+        _code_mac: &str,
+    ) -> Result<String> {
+        Err(err(ErrorCode::ForbiddenScope))
+    }
 }
 
 pub struct WorkerRecord {
@@ -169,5 +188,19 @@ impl SecretStore for SyntheticSecretStore {
             return Err(err(ErrorCode::ForbiddenScope));
         }
         Ok(STANDARD.encode(self.signing.sign(&record.canonical).to_bytes()))
+    }
+
+    fn sign_pairing(&self, device: &DeviceId, challenge: &str, code_mac: &str) -> Result<String> {
+        if device != &self.device
+            || challenge.len() != 32
+            || code_mac.len() != 44
+            || STANDARD.decode(challenge).ok().map(|v| v.len()) != Some(24)
+            || STANDARD.decode(code_mac).ok().map(|v| v.len()) != Some(32)
+        {
+            return Err(err(ErrorCode::ForbiddenScope));
+        }
+        let public = self.identity.spki_base64()?;
+        let payload = format!("KC2-PAIR\n{challenge}\n{code_mac}\n{public}\n{device}");
+        Ok(STANDARD.encode(self.signing.sign(payload.as_bytes()).to_bytes()))
     }
 }

@@ -77,6 +77,19 @@ pub struct OutboxEntry {
     pub created_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Declared,
+    Uploaded,
+    AwaitingAck,
+    Accepted,
+    Committed,
+    Rejected,
+    Quarantined,
+    Expired,
+}
+
 impl OutboxEntry {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() as u64 > MAX_ENTRY {
@@ -138,27 +151,36 @@ impl FileOutbox {
     }
 
     pub fn pending(&self) -> Result<Vec<OutboxEntry>> {
+        self.entries(|state| !terminal(state))
+    }
+
+    pub fn recoverable(&self) -> Result<Vec<OutboxEntry>> {
+        self.entries(|state| {
+            !terminal(state) || matches!(state, "accepted" | "acked" | "awaiting_ack")
+        })
+    }
+
+    fn entries(&self, include: impl Fn(&str) -> bool) -> Result<Vec<OutboxEntry>> {
         let mut result = Vec::new();
-        for item in self.root.entries().map_err(io_error)?.take(MAX_PENDING + 1) {
+        for (index, item) in self.root.entries().map_err(io_error)?.enumerate() {
+            if index >= MAX_PENDING {
+                return Err(err(ErrorCode::TooLarge, "outbox limit exceeded"));
+            }
             let name = item.map_err(io_error)?.file_name();
             let Some(key) = name.to_str().and_then(|s| s.parse().ok()) else {
                 continue;
             };
-            match self.raw(key) {
-                Ok((_, entry, _)) => {
-                    if !terminal(&entry.state) {
-                        result.push(entry);
-                    }
-                }
-                Err(e) if e.code == ErrorCode::HashMismatch => return Err(e),
-                Err(e) => return Err(e),
+            let (_, entry, _) = self.raw(key)?;
+            if include(&entry.state) {
+                result.push(entry);
             }
-        }
-        if result.len() > MAX_PENDING {
-            return Err(err(ErrorCode::TooLarge, "outbox limit exceeded"));
         }
         result.sort_by_key(|v| (v.created_at, v.key.to_string()));
         Ok(result)
+    }
+
+    pub fn record(&self, key: Sha256Digest) -> Result<Vec<u8>> {
+        Ok(self.raw(key)?.2)
     }
 
     pub fn put(&self, metadata: &[u8], mut payload: impl Read) -> Result<OutboxEntry> {
@@ -170,9 +192,14 @@ impl FileOutbox {
             ));
         }
         let name = entry.key.to_string();
-        if let Ok((_, prior, _)) = self.raw(entry.key) {
-            self.bytes(entry.key)?;
-            return Ok(prior);
+        match self.root.symlink_metadata(&name) {
+            Ok(_) => {
+                let (_, prior, _) = self.raw(entry.key)?;
+                self.bytes(entry.key)?;
+                return Ok(prior);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(e)),
         }
         if self
             .root
@@ -187,32 +214,41 @@ impl FileOutbox {
                 "durable outbox capacity reached",
             ));
         }
-        let dir = files::ensure_dir(&self.root, &name)?;
-        let tmp = files::random_name("update")?;
+        // Publish a complete directory, not a digest path visible before its
+        // metadata. A killed writer can leave only an unreferenced stage.
+        let stage = files::random_name("outbox-stage")?;
+        let dir = files::ensure_dir(&self.root, &stage)?;
         let result = (|| {
-            let mut file = files::create_file(&dir, &tmp)?;
+            let mut file = files::create_file(&dir, "update.safetensors")?;
             let (sha256, bytes) = files::stream(&mut payload, &mut file, entry.bytes)?;
             if (sha256, bytes) != (entry.payload_sha256, entry.bytes) {
                 return Err(err(ErrorCode::HashMismatch, "outbox supplied bytes differ"));
             }
             file.sync_all().map_err(io_error)?;
             drop(file);
-            match dir.hard_link(&tmp, &dir, "update.safetensors") {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    crate::cas::verify(
-                        &mut files::regular(&dir, "update.safetensors")?,
-                        Artifact { sha256, bytes },
-                    )?;
-                }
-                Err(e) => return Err(io_error(e)),
-            }
-            files::sync_directory(&dir)?;
             files::replace(&dir, "previous.json", metadata)?;
-            files::replace(&dir, "meta.json", metadata)?;
-            Ok(entry)
+            files::replace(&dir, "meta.json", metadata)
         })();
-        let _ = dir.remove_file(&tmp);
+        drop(dir);
+        let result = result.and_then(|()| match self.root.rename(&stage, &self.root, &name) {
+            Ok(()) => {
+                files::sync_directory(&self.root)?;
+                Ok(entry)
+            }
+            Err(_) if self.root.symlink_metadata(&name).is_ok() => {
+                let (_, prior, _) = self.raw(entry.key)?;
+                self.bytes(entry.key)?;
+                Ok(prior)
+            }
+            Err(rename) => Err(io_error(rename)),
+        });
+        if let Ok(dir) = files::subdir(&self.root, Path::new(&stage)) {
+            for member in ["meta.json", "previous.json", "update.safetensors"] {
+                let _ = dir.remove_file(member);
+            }
+            drop(dir);
+            let _ = self.root.remove_dir(&stage);
+        }
         result
     }
 
@@ -227,6 +263,104 @@ impl FileOutbox {
             },
         )?;
         Ok(file)
+    }
+
+    /// Legacy v2 status comes over pinned HTTPS. It must name the same task
+    /// and payload before it can advance this journal. Fusion acknowledgements
+    /// use the separately verified signed receipt path.
+    pub fn note_delivery(
+        &self,
+        key: Sha256Digest,
+        state: DeliveryState,
+        status: Option<&Value>,
+        at: Timestamp,
+    ) -> Result<()> {
+        let (dir, entry, original) = self.raw(key)?;
+        let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&original)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid delivery record"))?;
+        use DeliveryState::*;
+        if entry.state == "committed"
+            || matches!(entry.state.as_str(), "accepted" | "acked")
+                && !matches!(state, Accepted | Committed)
+            || matches!(entry.state.as_str(), "rejected" | "quarantined" | "expired")
+        {
+            return Ok(());
+        }
+        if let Some(status) = status {
+            let update = status["update_id"]
+                .as_str()
+                .filter(|value| {
+                    value.len() <= 128
+                        && value.starts_with("upd-")
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                .ok_or_else(|| err(ErrorCode::InvalidSchema, "invalid update ID"))?;
+            if status["task_id"].as_str() != Some(entry.task.task_id.as_str())
+                || status["payload_sha256"].as_str()
+                    != Some(entry.payload_sha256.to_string().as_str())
+                || fields.get("update_id").is_some_and(|v| {
+                    serde_json::from_str::<String>(v.get()).ok().as_deref() != Some(update)
+                })
+            {
+                return Err(err(
+                    ErrorCode::HashMismatch,
+                    "delivery status differs from the saved update",
+                ));
+            }
+            if state == Committed
+                && (status["state"] != "accepted" || status["round_state"] != "COMMITTED")
+            {
+                return Err(err(
+                    ErrorCode::InvalidTransition,
+                    "legacy status has no commit",
+                ));
+            }
+            let wire = match state {
+                Declared => "declared",
+                Uploaded => "uploaded",
+                Accepted | Committed => "accepted",
+                Rejected => "rejected",
+                Quarantined => "quarantined",
+                _ => {
+                    return Err(err(
+                        ErrorCode::InvalidTransition,
+                        "unexpected remote delivery state",
+                    ));
+                }
+            };
+            if status["state"] != wire {
+                return Err(err(
+                    ErrorCode::InvalidTransition,
+                    "legacy update state differs from status",
+                ));
+            }
+            fields.insert(
+                "update_id".into(),
+                to_raw_value(update).map_err(delivery_serialization)?,
+            );
+            fields.insert(
+                "result".into(),
+                to_raw_value(status).map_err(delivery_serialization)?,
+            );
+        } else if !matches!(state, AwaitingAck | Expired) {
+            return Err(err(
+                ErrorCode::InvalidTransition,
+                "delivery state requires remote status",
+            ));
+        }
+        fields.insert(
+            "state".into(),
+            to_raw_value(&state).map_err(delivery_serialization)?,
+        );
+        fields.insert(
+            "closed_at".into(),
+            to_raw_value(&at.get()).map_err(delivery_serialization)?,
+        );
+        let next = serde_json::to_vec(&fields).map_err(delivery_serialization)?;
+        files::replace(&dir, "previous.json", &original)?;
+        files::replace(&dir, "meta.json", &next)
     }
 
     /// Keep the original signed substrings and the exact payload. A committed
@@ -270,6 +404,13 @@ impl FileOutbox {
         files::replace(&dir, "meta.json", &next)?;
         Ok(ack.status)
     }
+}
+
+fn delivery_serialization(_: serde_json::Error) -> kvalah_core::KvalahError {
+    err(
+        ErrorCode::Internal,
+        "could not encode legacy delivery state",
+    )
 }
 
 fn terminal(s: &str) -> bool {

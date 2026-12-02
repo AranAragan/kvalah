@@ -19,6 +19,51 @@ fn profile(dir: &std::path::Path) -> Profile {
 fn start(p: &Profile) -> Storage {
     Storage::open(p.clone(), "isolated-test", 8).unwrap()
 }
+
+#[test]
+fn legacy_outbox_publishes_atomically_and_fences_acknowledgements() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let path = temp.path().join("outbox");
+    std::fs::create_dir(&path).unwrap();
+    let abandoned = path.join("outbox-stage-unfinished");
+    std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join("update.safetensors"), b"interrupted").unwrap();
+    let outbox = FileOutbox::open(&path).unwrap();
+    assert!(outbox.pending().unwrap().is_empty());
+    let bytes = b"synthetic fixture bytes";
+    let payload = sha256(bytes);
+    let key = sha256(format!("kc2-update|task-fixture|lease-fixture|{payload}").as_bytes());
+    let metadata = serde_json::to_vec(
+        &json!({"key":key,"task":{"task_id":"task-fixture","lease_id":"lease-fixture"},
+        "payload_sha256":payload,"bytes":bytes.len(),"state":"pending","created_at":1}),
+    )
+    .unwrap();
+    assert!(
+        outbox
+            .put(&metadata, b"different bytes".as_slice())
+            .is_err()
+    );
+    assert!(outbox.pending().unwrap().is_empty());
+    assert_eq!(outbox.put(&metadata, bytes.as_slice()).unwrap().key, key);
+    assert_eq!(outbox.put(&metadata, bytes.as_slice()).unwrap().key, key);
+    assert_eq!(outbox.pending().unwrap().len(), 1);
+    let status = json!({"update_id":"upd-fixture","task_id":"task-fixture","state":"accepted",
+        "round_state":"COMMITTED","payload_sha256":payload});
+    outbox
+        .note_delivery(key, DeliveryState::AwaitingAck, None, timestamp(2))
+        .unwrap();
+    assert_eq!(outbox.recoverable().unwrap().len(), 1);
+    outbox
+        .note_delivery(key, DeliveryState::Committed, Some(&status), timestamp(3))
+        .unwrap();
+    outbox
+        .note_delivery(key, DeliveryState::Accepted, Some(&status), timestamp(4))
+        .unwrap();
+    assert!(outbox.recoverable().unwrap().is_empty());
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&outbox.record(key).unwrap()).unwrap();
+    assert_eq!(persisted["state"], "committed");
+}
 fn seed(storage: &Storage) {
     storage.transaction(Store::Coordinator,|tx|{
         for id in ["dev-a","dev-b"] {

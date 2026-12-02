@@ -10,9 +10,16 @@ pub const HEARTBEAT_LIMIT_MS: u64 = 30_000;
 pub enum Workload {
     Training,
     Evaluation,
+    /// Established wire name for local inference.
+    #[serde(alias = "local_inference")]
     Inference,
+    DistributedInference,
+    #[serde(alias = "hybrid_inference")]
     Hybrid,
+    AgentTask,
     Offload,
+    ModelLoading,
+    ModelTransfer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

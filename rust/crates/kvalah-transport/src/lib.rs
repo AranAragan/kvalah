@@ -11,7 +11,7 @@ pub use tokio_util::sync::CancellationToken;
 
 /// Bind the stored identity to precisely the bytes that Hyper will send.
 pub fn signed_request(
-    store: &impl kvalah_security::SecretStore,
+    store: &(impl kvalah_security::SecretStore + ?Sized),
     request: &kvalah_security::Kc2Request<'_>,
 ) -> Result<Request<RequestBody>, TransportError> {
     let signature = store

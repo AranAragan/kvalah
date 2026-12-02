@@ -5,6 +5,8 @@ mod policy;
 
 pub use broker::Permit;
 pub use policy::{Policy, Profile};
+mod resources;
+pub use resources::{Demand, ResourcePermit, Resources};
 
 use broker::Broker;
 use kvalah_core::{ErrorCode, KvalahError, Result};
@@ -539,6 +541,59 @@ impl Governor {
 
     pub fn release(&mut self, permit: &Permit) -> bool {
         self.broker.release(permit)
+    }
+
+    pub fn reserve_resources(
+        &mut self,
+        request: PermitRequest<'_>,
+        demand: Demand,
+        capacity: Resources,
+        at: Moment,
+    ) -> Result<ResourcePermit> {
+        if !self.decide(at, Phase::Admission, false, None).run
+            || at.monotonic_ms < self.throttle_until
+        {
+            return Err(KvalahError::new(
+                ErrorCode::Paused,
+                "local policy is pausing compute",
+            ));
+        }
+        admit(request.requirement, request.device, at.wall_ms).map_err(|_| {
+            KvalahError::new(ErrorCode::ForbiddenScope, "workload admission refused")
+        })?;
+        self.broker.reserve_resources(
+            request.job,
+            request.requirement.workload,
+            demand,
+            capacity,
+            at.monotonic_ms,
+            request.deadline_ms,
+        )
+    }
+
+    /// Called by a local interactive dispatcher. Busy reservations are kept
+    /// until their runtime has acknowledged release of the underlying resource.
+    pub fn request_yield(&mut self, priority: u8) -> usize {
+        self.broker.request_yield(priority)
+    }
+
+    pub fn resource_active(&mut self, permit: &ResourcePermit, at: Moment) -> bool {
+        self.decide(at, Phase::Compute, false, None).run
+            && self.broker.resource_active(permit, at.monotonic_ms)
+    }
+
+    pub fn renew_resources(&mut self, permit: &ResourcePermit, at: Moment, deadline: u64) -> bool {
+        self.broker
+            .renew_resources(permit, at.monotonic_ms, deadline)
+    }
+
+    pub fn resident_model(&self, permit: &ResourcePermit) -> Option<kvalah_core::Sha256Digest> {
+        self.broker.resident_model(permit)
+    }
+
+    /// Release only after joining the execution owner and releasing its residency.
+    pub fn release_quiesced(&mut self, permit: &ResourcePermit) -> bool {
+        self.broker.release_quiesced(permit)
     }
 
     pub fn cancel(&mut self, permit: &Permit) -> bool {

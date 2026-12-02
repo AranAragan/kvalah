@@ -21,7 +21,8 @@ pub use cas::{Artifact, Cas, Reachability, ReadCas};
 pub use chunks::{ChunkPart, ChunkPlan, ChunkProgress, Chunks};
 pub use fence::{Backend, Profile, Selector, WriterLease};
 pub use outbox::{
-    Cursor, DurableAck, ExpertCommit, FileOutbox, OutboxEntry, ReceiptState, StepOutbox,
+    Cursor, DeliveryState, DurableAck, ExpertCommit, FileOutbox, OutboxEntry, ReceiptState,
+    StepOutbox,
 };
 pub use replay::{PersistentReplay, ReplayContext};
 pub use schema::{FusionFeature, Migration, Store, catalog, logical_digest};

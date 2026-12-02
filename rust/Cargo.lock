@@ -806,6 +806,7 @@ dependencies = [
  "kvalah-core",
  "kvalah-scheduler",
  "loom",
+ "proptest",
  "serde",
  "serde_json",
 ]
@@ -850,6 +851,7 @@ dependencies = [
  "kvalah-security",
  "kvalah-storage",
  "kvalah-transport",
+ "kvalah-worker",
  "libfuzzer-sys",
  "serde_json",
 ]
@@ -937,6 +939,29 @@ dependencies = [
  "tokio-util",
  "url",
  "x509-parser",
+]
+
+[[package]]
+name = "kvalah-worker"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.3",
+ "kvalah-core",
+ "kvalah-governor",
+ "kvalah-platform",
+ "kvalah-protocol",
+ "kvalah-python",
+ "kvalah-scheduler",
+ "kvalah-security",
+ "kvalah-storage",
+ "kvalah-transport",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

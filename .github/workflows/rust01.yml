@@ -184,6 +184,34 @@ jobs:
           node --disable-warning=ExperimentalWarning rust/tests/rust04/protocol-matrix.mjs "$coordinator" "$RUST01_EVIDENCE/coordinator-protocol.json"
           node --disable-warning=ExperimentalWarning rust/tests/rust04/worker-matrix.mjs "$coordinator" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/coordinator-worker.json"
           node rust/tests/rust04/bench-policy.mjs "rust/target/release/examples/policy_probe$ext" "$RUST01_EVIDENCE/coordinator-policy.json"
+      - name: Mixed native Worker matrix and recovery
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          (
+            cd rust
+            cargo build --locked --release -p kvalah-worker --example worker_lab --features fault-injection
+          )
+          worker="rust/target/release/examples/worker_lab$ext"
+          coordinator="rust/target/release/examples/coordinator_lab$ext"
+          export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+          export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs "$coordinator" "$worker" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-worker.json"
+          node --disable-warning=ExperimentalWarning rust/tests/rust05/lifecycle.mjs "$worker" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/worker-lifecycle.json"
+      - name: Native x64 Rust 1.89.0 build and tests
+        if: matrix.target != 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          (
+            cd rust
+            rustup toolchain install 1.89.0 --profile minimal --no-self-update
+            rustc +1.89.0 -vV
+            cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            cargo +1.89.0 test --workspace --locked --target-dir target/msrv
+            git diff --exit-code HEAD -- Cargo.lock
+            echo 'Rust 1.89.0 build and tests PASS'
+          ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
       - name: Native ARM64 Rust 1.89.0 build
         if: matrix.target == 'aarch64-apple-darwin'
         run: |
@@ -237,8 +265,9 @@ jobs:
           node tests/rust02/corpus.mjs fuzz/corpus
           node tests/rust03/corpus.mjs fuzz/corpus
           node tests/rust04/fuzz-corpus.mjs fuzz/corpus
+          node tests/rust05/fuzz-corpus.mjs fuzz/corpus
           mkdir -p target/fuzz-evidence
-          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk coordinator_target round_contract; do
+          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk coordinator_target round_contract worker_pairing; do
             cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
               -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
           done

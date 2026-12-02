@@ -12,6 +12,10 @@ pub use endpoint::PrivateListener;
 mod job_guard;
 mod usage;
 pub use usage::{ProcessUsage, process_usage};
+#[cfg(unix)]
+mod python_guard;
+#[cfg(unix)]
+pub use python_guard::guard_sidecar;
 
 /// The caller supplies a trusted, locally configured interpreter. Never search PATH or
 /// canonicalize away a venv's interpreter symlink (it determines sys.prefix).

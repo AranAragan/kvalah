@@ -23,6 +23,7 @@ kvalah-transport = { path = "../crates/kvalah-transport" }
 kvalah-python = { path = "../crates/kvalah-python" }
 kvalah-security = { path = "../crates/kvalah-security" }
 kvalah-storage = { path = "../crates/kvalah-storage" }
+kvalah-worker = { path = "../crates/kvalah-worker", features = ["fuzzing"] }
 kvalah-protocol.workspace = true
 libfuzzer-sys = { version = "0.4", optional = true }
 http = "1"
@@ -135,6 +136,14 @@ required-features = ["fuzzing"]
 [[bin]]
 name = "round_contract"
 path = "fuzz_targets/round_contract.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "worker_pairing"
+path = "fuzz_targets/worker_pairing.rs"
 test = false
 doc = false
 bench = false

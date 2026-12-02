@@ -1,0 +1,318 @@
+{
+  "source_oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "products": [
+    {
+      "product": "desktop_core",
+      "stage": "RUST-07",
+      "modules": [
+        {
+          "path": "server.mjs",
+          "git_blob": "8c5e2a01e87f5ddcad3d1d6958ed747edf6ce1f6",
+          "sha256": "3361c12dd1652faa5b115458df10473ac790a9f4b807a94d2c7e978c5129525b"
+        },
+        {
+          "path": "desktop.cjs",
+          "git_blob": "a1dda449ef3f0bcfcb367822266b1a2477b851e6",
+          "sha256": "1cc182841b45b80263c822ece10c912929179d80f46861a2c7f18602e5c95b4c"
+        },
+        {
+          "path": "compute-link.mjs",
+          "git_blob": "6462f4ddf2fcb23cc2a37ed8e6682faaa1167d44",
+          "sha256": "199068485e15412fdceae25afeec6ed126ad90ad3d056b4a336b34c6303331d3"
+        },
+        {
+          "path": "storage.mjs",
+          "git_blob": "7641b5f5481397b1de8fbb27d8cab7768dc21814",
+          "sha256": "40ebd8053b12b9a8a6132beadac910cbb70b416491d0b6f5d70b2250cf72d490"
+        },
+        {
+          "path": "permissions.mjs",
+          "git_blob": "13fba0277d4819210b999e050a19d226ae8fa724",
+          "sha256": "7b0adea8a1cec8d83704cb5c072adeec846f2fecf0af94fdb6577d9572a2a98b"
+        }
+      ],
+      "lab_contract": "shared-resource contracts only"
+    },
+    {
+      "product": "agent_runtime",
+      "stage": "RUST-07",
+      "modules": [
+        {
+          "path": "core.mjs",
+          "git_blob": "9a501b2894ab0b68b8bea3ba2bda83378f5fe191",
+          "sha256": "d92cf4fa3ddc2325b16b16f18c46bb757978e2cce7ead6a1d1fd20fd4ef414c4"
+        },
+        {
+          "path": "agent-state.mjs",
+          "git_blob": "51fb0911c8d287283332fe573475df2d844ac61d",
+          "sha256": "e13227e00b2f0fc60bce6a69ada94e6179d81f007c595fc433e67acad7526292"
+        },
+        {
+          "path": "subagent.mjs",
+          "git_blob": "781bb76a2c579163f8317c04e64d710275e3bc14",
+          "sha256": "fbcf34b559b57f92afd27c765ad9b18fede533cdbfdcf05fd8a8968c196537d2"
+        },
+        {
+          "path": "workflow.mjs",
+          "git_blob": "7a59bae78bfdd78fc39cedd3b5dd985c96592f05",
+          "sha256": "2a34f9f31bec8e73740907d1cab4010d3147e5533b1b24bc708f0441f4416593"
+        },
+        {
+          "path": "toolcalls.mjs",
+          "git_blob": "e822de3ce73d7acab18f1d8c1fad9920b22b436d",
+          "sha256": "87ade36768f1b29cf95ab0a1540f6564007c78c52dee8edc75d57ddfbd3ce5f4"
+        },
+        {
+          "path": "command-policy.mjs",
+          "git_blob": "102b09cef35b367a4db5fd9d498021793fd44fdb",
+          "sha256": "a6c8f113311dd06b6d8b19d6acbcd089e75e7d87a754a5be865bb851fa65104a"
+        },
+        {
+          "path": "search.mjs",
+          "git_blob": "89d100b6ee88a1dfc5ba6f65adf01e5022c79ba5",
+          "sha256": "cf47734725219fc17a2d41bfa2c6f9268a90b59af70de16d8f792f98fdf869d6"
+        },
+        {
+          "path": "git.mjs",
+          "git_blob": "35abdacb51af7ac5586a00e2a3937c22c9ce9abf",
+          "sha256": "99b3bb408efbe295ff3ba90a7b226fda5c145f465f0db262bad6a1b5788260ef"
+        },
+        {
+          "path": "patch.mjs",
+          "git_blob": "5caa7a493a26b5b73a6625418429757a1c950aa8",
+          "sha256": "2b75aa67d905a851f893955de2aa47035df01ecadd331354372b892645f0b4d6"
+        }
+      ],
+      "lab_contract": "shared-resource contracts only"
+    },
+    {
+      "product": "distributed_inference",
+      "stage": "RUST-07",
+      "modules": [
+        {
+          "path": "devices.mjs",
+          "git_blob": "94e03f556337546244ff996b9934016df5359a14",
+          "sha256": "d092fd5c1f9bbf3069ad0e8b9126db16e41b19eb07830d067e4c14aa175f1d60"
+        },
+        {
+          "path": "nodes.mjs",
+          "git_blob": "b0e9a5a19a8f4759d33c6ddab870ba501d51b976",
+          "sha256": "799db37df6348150b19e77d91c5f6aa094286f701d2670b13872d5e90607c344"
+        },
+        {
+          "path": "scheduler.mjs",
+          "git_blob": "f16e8be12691ba0136ca1b56b80396457632161a",
+          "sha256": "3cc467fa5e60a7d8959bdff2922fdf02cca33cc1bb50628568661182fcccdcf8"
+        },
+        {
+          "path": "lan.mjs",
+          "git_blob": "8cb3658b1de1f5f6daedf3c61290058e17d27488",
+          "sha256": "9cf2fdf2aad7e338dbbfa4a8d41cc3851fea156846b891aff38884c08a2c1c79"
+        },
+        {
+          "path": "netif.mjs",
+          "git_blob": "c65a930d0c3bdb5b968af1d5c95125d5c2d9ac0d",
+          "sha256": "9ef694be04af9e1ec609be38ec3dc48ce11fe530807ec1aa7e6626f1168a2fcc"
+        },
+        {
+          "path": "tunnel.mjs",
+          "git_blob": "297c6b877ffdb640284c98da41f4411306b6edef",
+          "sha256": "b4ce5d9ce62ffe92d220d51cf9e1cb8a473fe9a5bbcf4d522da9e2959609ee93"
+        },
+        {
+          "path": "llamacpp.mjs",
+          "git_blob": "d87e77319f77fa22fef509764e5359421eaa86be",
+          "sha256": "80a5d7211156da4966b539d5f250da7ac0eb284f45108af3647560e979c37c1f"
+        },
+        {
+          "path": "storage-inventory.mjs",
+          "git_blob": "c0268ff527df0cb7778a6ef401682f4cc1f8a969",
+          "sha256": "125d8d9483d6c78b7da1dce17ad5f93cf93fc5d607d55e7d1823424e0447e7ec"
+        }
+      ],
+      "lab_contract": "shared-resource contracts only"
+    },
+    {
+      "product": "hybrid",
+      "stage": "RUST-07",
+      "modules": [
+        {
+          "path": "providers.mjs",
+          "git_blob": "0fe3d32172fc9673eda5e9dca86c3efd1e66a2cd",
+          "sha256": "9e9b3cfc2a5ecff9f70452858fbdbd877120307ecc950c743e535cc96f6dc5c6"
+        },
+        {
+          "path": "server.mjs",
+          "git_blob": "8c5e2a01e87f5ddcad3d1d6958ed747edf6ce1f6",
+          "sha256": "3361c12dd1652faa5b115458df10473ac790a9f4b807a94d2c7e978c5129525b"
+        },
+        {
+          "path": "offload/compute/lan.mjs",
+          "git_blob": "a010017492f858962cf1cd88199c4ee0b0e8ebba",
+          "sha256": "e6e52c1a3bc53da1c48a98e3b6ccd9f976183991316912357be698b1db5ba60f"
+        }
+      ],
+      "lab_contract": "shared-resource contracts only"
+    },
+    {
+      "product": "compute",
+      "stage": "RUST-05",
+      "modules": [
+        {
+          "path": "compute/controller.mjs",
+          "git_blob": "c9ae971e9c22e965d3077b75af49720129558736",
+          "sha256": "e57e96c2c7f8c2907e2c5dfedf9a88c34b615468f45af73b07b0c0dbfaefc719"
+        },
+        {
+          "path": "compute/coordinator/api.mjs",
+          "git_blob": "30799ad537145e68ef1a63d1ecbfc00e51983130",
+          "sha256": "e9592b45a3f8074e832983c4dab4c887f0b46f59a17f175f68f0fa63a9b0db64"
+        },
+        {
+          "path": "compute/worker/worker.mjs",
+          "git_blob": "c1373bc836e2889b072cfcd51c23bf566e24ec8b",
+          "sha256": "c3dbdc250c59bc782eb75a72749842a8177ff52274877303c62b3b4d50963e6f"
+        },
+        {
+          "path": "compute/worker/client.mjs",
+          "git_blob": "1bca6f2142056bc512f18b865f266d1cae2a7411",
+          "sha256": "c05e4d0c826fc0c9627537846bf0a656143ef128eb420a7c883ba6bdc2ce8098"
+        },
+        {
+          "path": "compute/worker/identity.mjs",
+          "git_blob": "47048a95320a3b2835fb49550c3b5daf95725f9f",
+          "sha256": "db38edb22816e9d79e796b54e120e1f3bce117d8669e35b6c15e0dcc669122ba"
+        },
+        {
+          "path": "compute/worker/pair.mjs",
+          "git_blob": "1ae4558f8cf7820381d07f21934269db74c20dff",
+          "sha256": "1efd7da49ec718ef83500f8755d89604bdd25af543e69ad077b85e28e50785f7"
+        },
+        {
+          "path": "compute/worker/lease.mjs",
+          "git_blob": "198c6d4ec7686189c3e1f87ca27a7d1e39bd1ae4",
+          "sha256": "8062d677356c23892a7c023c53220249e1ac64d0ce6cf831978327ade39e8ac1"
+        },
+        {
+          "path": "compute/worker/artifacts.mjs",
+          "git_blob": "0dcdd8c96f7586f7582c9ba5c194241f57e1ad66",
+          "sha256": "e8633068d7337aee2a573ce9261fcf4b4a375a88c6d85a8f4d0dff88549760b1"
+        },
+        {
+          "path": "compute/worker/outbox.mjs",
+          "git_blob": "dbc85e3d301bfad3c67d5018cfbfd317f2df192f",
+          "sha256": "ec0655e253058b897b426926c298bb97fbbf4b58502f2b03c4fc151956d4f173"
+        }
+      ],
+      "lab_contract": "HTTPS v2 legacy Smoke and shared resources"
+    },
+    {
+      "product": "expert_fusion",
+      "stage": "RUST-06",
+      "modules": [
+        {
+          "path": "compute/fusion/registry.mjs",
+          "git_blob": "9701da789f72d75e487cf144e3e7975ed9ce0b6f",
+          "sha256": "6b61b151ca10c930f69f7112034d272969c1d88e3f55e8f8f6ccf2967b77bc00"
+        },
+        {
+          "path": "compute/fusion/queue.mjs",
+          "git_blob": "3ab5249e9cc3d23a244c6a2b3ae5d9fd1280e59a",
+          "sha256": "c269bbc58663657eb90b702c4765ff3dc646eadc5fff7260ef84394be04313ff"
+        },
+        {
+          "path": "compute/fusion/round-plan.mjs",
+          "git_blob": "e8692b7c9ad6841190cbcec9b8ddd3d3cdca6e91",
+          "sha256": "9839799b36bd0a0da0fcacfd45eb0b709f972dce68e7a4afb6874ea827f4d4a9"
+        },
+        {
+          "path": "compute/fusion/evaluation-queue.mjs",
+          "git_blob": "981921d763da47cf8a61ce8632fe56c76a49df72",
+          "sha256": "b1f366f4e9cf6a4ddca05c59ea13609226ca62828813f9fdffd7b4c56c3a97be"
+        },
+        {
+          "path": "compute/fusion/evaluation-protocol.mjs",
+          "git_blob": "5eab9a3a6691cf498e1c9399c782b9b948b5c25f",
+          "sha256": "d4d1e219d4e7271b22cd70bcd913044f99c10f8945a0234042816c716f9d2314"
+        },
+        {
+          "path": "compute/worker/evaluation.mjs",
+          "git_blob": "1553b2bd66415cd56df4b92438331b3ea4b4e1a9",
+          "sha256": "9d051df8d0676f32a2e53ad4c7aece1746387f42f7e15d65b06064862aa267b0"
+        }
+      ],
+      "lab_contract": "Fusion orchestration and remote evaluation gate"
+    },
+    {
+      "product": "offload",
+      "stage": "RUST-07",
+      "modules": [
+        {
+          "path": "offload/mcp/server.mjs",
+          "git_blob": "baac902abcf150e2e7cc8325d58708d4bf42037c",
+          "sha256": "15afc5e28a4f5aeae1c3703806fbef01720ba418a0efefae5cb872d03b8c70af"
+        },
+        {
+          "path": "offload/compute/lan.mjs",
+          "git_blob": "a010017492f858962cf1cd88199c4ee0b0e8ebba",
+          "sha256": "e6e52c1a3bc53da1c48a98e3b6ccd9f976183991316912357be698b1db5ba60f"
+        },
+        {
+          "path": "offload/compute/providers-lite.mjs",
+          "git_blob": "50216cb9b87d4a15db65f274c4fdce856b13f6ac",
+          "sha256": "c1a574d5d28a45c1b3bc8c361f7c0e620efbac15c8c4e628049fe627b5eda614"
+        }
+      ],
+      "lab_contract": "shared-resource contracts only"
+    },
+    {
+      "product": "headless_worker",
+      "stage": "RUST-05",
+      "modules": [
+        {
+          "path": "compute/cli.mjs",
+          "git_blob": "e5189671fef32baf195ef716161477092bfb7c9f",
+          "sha256": "9cce04096f9100d2196dd14b45ef6d2e6c6e5c454ce2fa62aa0d1273f13edada"
+        },
+        {
+          "path": "compute/worker/worker.mjs",
+          "git_blob": "c1373bc836e2889b072cfcd51c23bf566e24ec8b",
+          "sha256": "c3dbdc250c59bc782eb75a72749842a8177ff52274877303c62b3b4d50963e6f"
+        }
+      ],
+      "lab_contract": "HTTPS v2 legacy Smoke and shared resources"
+    }
+  ],
+  "inference_modes": {
+    "load_balancing": {
+      "implementation": [
+        "scheduler.mjs",
+        "nodes.mjs"
+      ],
+      "acceptance": "existing Node routing; mixed resource adapter pending RUST-07"
+    },
+    "task_parallelism": {
+      "implementation": [
+        "scheduler.mjs",
+        "subagent.mjs"
+      ],
+      "acceptance": "existing task queue and agent pipeline; distributed task parity pending RUST-07"
+    },
+    "model_parallelism": {
+      "implementation": [
+        "llamacpp.mjs",
+        "tunnel.mjs",
+        "devices.mjs"
+      ],
+      "acceptance": "existing llama.cpp RPC route; physical throughput and failure recovery NOT RUN"
+    },
+    "hybrid_local_cloud": {
+      "implementation": [
+        "providers.mjs",
+        "server.mjs",
+        "offload/compute/lan.mjs"
+      ],
+      "acceptance": "provider and local-only policies present; traffic and route parity pending RUST-07"
+    }
+  }
+}

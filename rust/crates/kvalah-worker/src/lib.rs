@@ -1,0 +1,620 @@
+//! Isolated Worker for the existing Coordinator HTTPS v2 protocol.
+mod delivery;
+mod execution;
+mod paths;
+mod task;
+mod wire;
+
+#[cfg(feature = "fuzzing")]
+pub use wire::validate_lab_pairing;
+pub use wire::{Enrollment, Keys};
+
+use kvalah_core::{DeviceId, ErrorCode, KvalahError, SessionId, Timestamp};
+use kvalah_governor::{Governor, Moment, Network, Phase, Policy, Resources, Sensors};
+use kvalah_protocol::{
+    dto::{DeviceSession, Registration},
+    legacy::TEST_PROFILE,
+};
+use kvalah_storage::Profile;
+use kvalah_transport::{CancellationToken, Diagnostic, TransportError, lifecycle::retry_delay};
+use paths::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+use wire::{Remote, WireResult, invalid, wall_ms};
+
+#[derive(Debug)]
+pub enum WorkerError {
+    Core(KvalahError),
+    Transport(TransportError),
+    Python(kvalah_python::Error),
+}
+
+impl WorkerError {
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Core(e) => e.code.name(),
+            Self::Transport(e) => &e.code,
+            Self::Python(e) => e.code(),
+        }
+    }
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+impl std::error::Error for WorkerError {}
+impl From<KvalahError> for WorkerError {
+    fn from(value: KvalahError) -> Self {
+        Self::Core(value)
+    }
+}
+impl From<TransportError> for WorkerError {
+    fn from(value: TransportError) -> Self {
+        Self::Transport(value)
+    }
+}
+impl From<kvalah_python::Error> for WorkerError {
+    fn from(value: kvalah_python::Error) -> Self {
+        Self::Python(value)
+    }
+}
+pub type Result<T> = std::result::Result<T, WorkerError>;
+
+fn failure(code: ErrorCode, message: &'static str) -> WorkerError {
+    KvalahError::new(code, message).into()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMode {
+    Auto,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum FaultPoint {
+    BeforeJournal = 1,
+    AfterJournal,
+    AfterPart,
+    AfterCommit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub python: PathBuf,
+    pub python_root: PathBuf,
+    pub app_version: String,
+    pub policy: Policy,
+    pub capacity: Resources,
+    pub disk_available_bytes: u64,
+    pub transfer_mode: TransferMode,
+    #[serde(skip)]
+    pub unix_guard: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub live: bool,
+    pub ready: bool,
+    pub connected: bool,
+    pub registration: Option<Registration>,
+    pub phase: String,
+    pub active_task: Option<String>,
+    pub last_error: Option<String>,
+    pub retry_at_ms: Option<u64>,
+    pub connection_failures: u64,
+    pub connection_epoch: u64,
+    pub last_heartbeat_at_ms: Option<u64>,
+    pub first_heartbeat_at_ms: Option<u64>,
+    pub first_ready_at_ms: Option<u64>,
+    pub runtime_checked_at_ms: Option<u64>,
+    pub runtime_error: Option<String>,
+    pub runtime: Option<Value>,
+    pub python_pid: Option<u32>,
+    pub optimizer_steps: u64,
+    pub training_invocations: u64,
+    pub resumed_steps: u64,
+    pub accepted: u64,
+    pub committed: u64,
+    pub chunks: u64,
+    pub full_uploads: u64,
+    pub heartbeat_rtt_ms: VecDeque<f64>,
+    pub renew_rtt_ms: VecDeque<f64>,
+    pub renew_phases: [u64; 3],
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub charged_payload_bytes: u64,
+    pub artifact_bytes: u64,
+    pub artifact_ms: f64,
+    pub journal_bytes: u64,
+    pub journal_ms: f64,
+    pub sidecar_step_cpu_ms: f64,
+    pub worker_cpu_us: Option<u64>,
+    pub worker_peak_rss_bytes: Option<u64>,
+    pub injected_fault: Option<FaultPoint>,
+}
+
+struct Runtime {
+    evidence: Value,
+    package_digest: String,
+    checked_ms: u64,
+    connection_epoch: u64,
+}
+
+struct State {
+    snapshot: Snapshot,
+    governor: Governor,
+    sensors: Sensors,
+    runtime: Option<Runtime>,
+}
+
+impl State {
+    fn runtime_fresh(&self, now: u64) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            runtime.connection_epoch == self.snapshot.connection_epoch
+                && now
+                    .checked_sub(runtime.checked_ms)
+                    .is_some_and(|age| age <= 120_000)
+        })
+    }
+}
+
+pub struct Worker {
+    store: Store,
+    link: Enrollment,
+    remote: Remote,
+    config: Config,
+    state: Mutex<State>,
+    session: Mutex<Option<DeviceSession>>,
+    recovery: Mutex<Option<TransportError>>,
+    wake: Notify,
+    stop: CancellationToken,
+    started: AtomicBool,
+    clock: Instant,
+    charged_payload_bytes: AtomicU64,
+    traffic_day: AtomicU64,
+    #[cfg(feature = "fault-injection")]
+    armed_fault: std::sync::atomic::AtomicU8,
+}
+
+impl Worker {
+    pub async fn pair(
+        profile: Profile,
+        config: Config,
+        device: DeviceId,
+        keys: Keys,
+        invitation: &str,
+        alias: &str,
+    ) -> Result<Arc<Self>> {
+        let store = Store::open(profile)?;
+        let link = wire::enroll(
+            invitation,
+            device,
+            keys.clone(),
+            alias,
+            &CancellationToken::new(),
+        )
+        .await?;
+        store.save_enrollment(&link)?;
+        Self::open(store, config, link, keys).await
+    }
+
+    pub async fn reopen(profile: Profile, config: Config, keys: Keys) -> Result<Arc<Self>> {
+        let store = Store::open(profile)?;
+        let link = store.enrollment()?;
+        Self::open(store, config, link, keys).await
+    }
+
+    async fn open(store: Store, config: Config, link: Enrollment, keys: Keys) -> Result<Arc<Self>> {
+        let remote = Remote::enrolled(&link, keys)?;
+        let now = wall_ms();
+        let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
+        let mut governor = Governor::new(config.policy.clone(), store.ledger()?)?;
+        governor.set_online(false);
+        Ok(Arc::new(Self {
+            store,
+            config,
+            link,
+            remote,
+            state: Mutex::new(State {
+                snapshot: Snapshot {
+                    phase: "CONNECTING".into(),
+                    ..Snapshot::default()
+                },
+                governor,
+                sensors: Sensors::default(),
+                runtime: None,
+            }),
+            session: Mutex::new(None),
+            recovery: Mutex::new(None),
+            wake: Notify::new(),
+            stop: CancellationToken::new(),
+            started: AtomicBool::new(false),
+            clock: Instant::now(),
+            charged_payload_bytes: AtomicU64::new(charged_payload_bytes),
+            traffic_day: AtomicU64::new(now / 86_400_000),
+            #[cfg(feature = "fault-injection")]
+            armed_fault: std::sync::atomic::AtomicU8::new(0),
+        }))
+    }
+
+    pub fn device(&self) -> &DeviceId {
+        &self.link.device
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let state = self.state.lock().unwrap();
+        let mut result = state.snapshot.clone();
+        let now = wall_ms();
+        if result
+            .last_heartbeat_at_ms
+            .is_some_and(|seen| now.saturating_sub(seen) >= 30_000)
+        {
+            result.connected = false;
+        }
+        result.ready = result.ready && result.connected && state.runtime_fresh(now);
+        result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
+        result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);
+        result.charged_payload_bytes = self.traffic_used();
+        if let Ok(usage) = kvalah_platform::process_usage() {
+            result.worker_cpu_us = Some(usage.cpu_us);
+            result.worker_peak_rss_bytes = Some(usage.peak_rss_bytes);
+        }
+        result
+    }
+
+    pub fn set_sensors(&self, mut sample: Sensors) {
+        if sample.ram_available_bytes.is_some() && sample.ram_observed_at.is_none() {
+            sample.ram_observed_at = Some(wall_ms());
+        }
+        let mut state = self.state.lock().unwrap();
+        state.governor.set_sensors(sample.clone());
+        state.sensors = sample;
+    }
+
+    pub fn enable_locally(&self, enabled: bool) {
+        self.state.lock().unwrap().governor.enable_locally(enabled);
+        self.wake.notify_one();
+    }
+
+    pub fn pause_locally(&self, paused: bool) {
+        self.state.lock().unwrap().governor.pause_locally(paused);
+        self.wake.notify_one();
+    }
+
+    pub fn pause_administratively(&self, paused: bool) {
+        self.state
+            .lock()
+            .unwrap()
+            .governor
+            .pause_administratively(paused);
+        self.wake.notify_one();
+    }
+
+    pub fn request_yield(&self, priority: u8) -> usize {
+        self.state.lock().unwrap().governor.request_yield(priority)
+    }
+
+    pub fn stop(&self) {
+        self.stop.cancel();
+        self.wake.notify_one();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_fault(&self, point: FaultPoint) {
+        self.armed_fault.store(point as u8, Ordering::Release);
+    }
+
+    fn inject_fault(&self, _point: FaultPoint) -> bool {
+        #[cfg(feature = "fault-injection")]
+        if self
+            .armed_fault
+            .compare_exchange(_point as u8, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.state.lock().unwrap().snapshot.injected_fault = Some(_point);
+            self.stop();
+            return true;
+        }
+        false
+    }
+
+    pub async fn run(self: &Arc<Self>) -> Result<()> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(failure(ErrorCode::Conflict, "Worker already started"));
+        }
+        self.state.lock().unwrap().snapshot.live = true;
+        tokio::join!(self.run_connection(), self.run_work());
+        self.remote.close();
+        let mut state = self.state.lock().unwrap();
+        state.snapshot.live = false;
+        state.snapshot.ready = false;
+        state.snapshot.connected = false;
+        state.snapshot.phase = "STOPPED".into();
+        Ok(())
+    }
+
+    fn moment(&self) -> Moment {
+        let now = wall_ms();
+        Moment {
+            wall_ms: now,
+            monotonic_ms: self.clock.elapsed().as_millis() as u64,
+            day: (now / 86_400_000) as u32,
+            minute: ((now / 60_000) % 1440) as u16,
+        }
+    }
+
+    fn phase(&self, phase: &str, task: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.snapshot.phase = phase.into();
+        state.snapshot.active_task = task;
+    }
+
+    fn session(&self) -> Result<SessionId> {
+        self.session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| matches!(s.state, Registration::Active))
+            .map(|s| s.session_id.clone())
+            .ok_or_else(|| failure(ErrorCode::SessionRequired, "session is not active"))
+    }
+
+    fn note_error(&self, error: &WorkerError) {
+        self.state.lock().unwrap().snapshot.last_error = Some(error.code().into());
+        let WorkerError::Transport(error) = error else {
+            return;
+        };
+        if error.terminal()
+            || matches!(
+                error.category,
+                Diagnostic::DnsError
+                    | Diagnostic::ConnectTimeout
+                    | Diagnostic::TlsError
+                    | Diagnostic::ConnectionReset
+                    | Diagnostic::ResponseTimeout
+                    | Diagnostic::Unavailable
+                    | Diagnostic::SessionRequired
+            )
+            || error.code == "CLOCK_SKEW"
+        {
+            let mut pending = self.recovery.lock().unwrap();
+            if !pending.as_ref().is_some_and(TransportError::terminal) {
+                *pending = Some(error.clone());
+            }
+            self.wake.notify_one();
+        }
+    }
+
+    fn offline(&self, error: &TransportError, retry_at: Option<u64>) {
+        let mut state = self.state.lock().unwrap();
+        state.governor.set_online(false);
+        state.snapshot.connected = false;
+        state.snapshot.ready = false;
+        state.snapshot.last_error = Some(error.code.clone());
+        state.snapshot.retry_at_ms = retry_at;
+        state.snapshot.connection_failures += 1;
+    }
+
+    async fn run_connection(&self) {
+        let mut failed = None;
+        let mut failures = 0;
+        let mut sync = true;
+        while !self.stop.is_cancelled() {
+            let error = self.recovery.lock().unwrap().take().or(failed.take());
+            if let Some(error) = error {
+                if error.terminal() {
+                    self.offline(&error, None);
+                    self.stop();
+                    return;
+                }
+                failures += 1;
+                if failures > 6 {
+                    self.offline(&error, None);
+                    return;
+                }
+                if error.code == "SESSION_REQUIRED" {
+                    self.session.lock().unwrap().take();
+                }
+                let sample = wire::random()
+                    .map(u16::from_le_bytes)
+                    .unwrap_or(u16::MAX / 2);
+                let delay = retry_delay(failures, sample, error.retry_after);
+                self.offline(
+                    &error,
+                    Some(wall_ms().saturating_add(delay.as_millis() as u64)),
+                );
+                tokio::select! { _ = self.stop.cancelled()=>return, _ = tokio::time::sleep(delay)=>{} }
+                sync = true;
+            }
+            if sync {
+                if let Err(error) = self.remote.synchronize(&self.stop).await {
+                    failed = Some(error);
+                    continue;
+                }
+                sync = false;
+            }
+            let current = self.session.lock().unwrap().clone();
+            let session = match current {
+                Some(session) => session,
+                None => match self.open_session().await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        failed = Some(error);
+                        continue;
+                    }
+                },
+            };
+            match self.heartbeat(&session).await {
+                Ok(()) => failures = 0,
+                Err(error) => {
+                    failed = Some(error);
+                    continue;
+                }
+            }
+            let cadence = Duration::from_secs(session.heartbeat_s.get());
+            tokio::select! {
+                _ = self.stop.cancelled()=>return,
+                _ = self.wake.notified()=>{},
+                _ = tokio::time::sleep(cadence)=>{},
+            }
+        }
+    }
+
+    async fn open_session(&self) -> WireResult<DeviceSession> {
+        let body = self
+            .remote
+            .post("/v2/devices/session", json!({}), &self.stop)
+            .await?;
+        let session: DeviceSession = serde_json::from_value(body).map_err(|_| invalid())?;
+        if !(1..=60).contains(&session.heartbeat_s.get()) {
+            return Err(invalid());
+        }
+        self.session.lock().unwrap().replace(session.clone());
+        Ok(session)
+    }
+
+    async fn heartbeat(&self, session: &DeviceSession) -> WireResult<()> {
+        let body = {
+            let mut state = self.state.lock().unwrap();
+            let at = self.moment();
+            // A new signed heartbeat is allowed to restore connection state.
+            let eligibility = state.governor.decide(at, Phase::Admission, false, None);
+            let probed = state.runtime_fresh(at.wall_ms);
+            let network = self
+                .traffic_capacity(&state)
+                .saturating_sub(self.traffic_used());
+            json!({
+                "session_id":session.session_id,
+                "capabilities":{
+                    "backend":"mock","preflight_ok":probed,"preflight_max_length":512,"runtime_version":"kvalah-compute-sidecar/0.4.0",
+                    "variants":[{"profile_id":TEST_PROFILE,"variant_id":"mock","files_digest":null}],
+                    "runtime": state.snapshot.runtime.as_ref().map(|v| &v["runtime"]),
+                },
+                "runtime_version":"kvalah-compute-sidecar/0.4.0",
+                "status":{"state":state.snapshot.phase,"eligible":eligibility.run && probed && network>0,
+                         "blocking_reason":eligibility.reason},
+                "metrics":{
+                    "ram_available_bytes":state.sensors.ram_available_bytes,
+                    "ram_sample_age_ms":state.sensors.ram_observed_at.and_then(|t| wall_ms().checked_sub(t)),
+                    "traffic_remaining":network,"disk_free_bytes":self.config.disk_available_bytes,
+                    "temperature_c":state.sensors.temperature_c,
+                    "fusion_ram_reserve_bytes":(self.config.policy.min_free_ram_gib*(1_u64<<30) as f64).ceil() as u64,
+                    "fusion_duty_pct":self.config.policy.gpu_target_pct,
+                }
+            })
+        };
+        let started = Instant::now();
+        let value = self
+            .remote
+            .post("/v2/devices/heartbeat", body, &self.stop)
+            .await?;
+        if value["ok"] != true {
+            return Err(invalid());
+        }
+        let registration: Registration =
+            serde_json::from_value(value["state"].clone()).map_err(|_| invalid())?;
+        if matches!(registration, Registration::Revoked) {
+            return Err(TransportError::new(Diagnostic::Unknown, "REVOKED"));
+        }
+        let mut current = self.session.lock().unwrap();
+        let active_session = current.as_mut().ok_or_else(invalid)?;
+        if active_session.session_id != session.session_id {
+            return Err(TransportError::new(
+                Diagnostic::SessionSuperseded,
+                "SESSION_SUPERSEDED",
+            ));
+        }
+        active_session.state = registration;
+        let mut state = self.state.lock().unwrap();
+        state.governor.set_online(true);
+        if !state.snapshot.connected && state.snapshot.first_heartbeat_at_ms.is_some() {
+            state.snapshot.connection_epoch += 1;
+        }
+        let ready = matches!(registration, Registration::Active) && state.runtime_fresh(wall_ms());
+        let snapshot = &mut state.snapshot;
+        snapshot.connected = true;
+        snapshot.ready = ready;
+        snapshot.registration = Some(registration);
+        snapshot.last_error = None;
+        snapshot.retry_at_ms = None;
+        snapshot.last_heartbeat_at_ms = Some(wall_ms());
+        snapshot.first_heartbeat_at_ms.get_or_insert_with(wall_ms);
+        if ready {
+            snapshot.first_ready_at_ms.get_or_insert_with(wall_ms);
+        }
+        sample_latency(&mut snapshot.heartbeat_rtt_ms, started);
+        Ok(())
+    }
+
+    fn traffic_used(&self) -> u64 {
+        if wall_ms() / 86_400_000 > self.traffic_day.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.charged_payload_bytes.load(Ordering::Acquire)
+    }
+
+    fn traffic_capacity(&self, state: &State) -> u64 {
+        state
+            .governor
+            .traffic_remaining(Some(Network::Lan))
+            .min(self.config.capacity.traffic_bytes)
+    }
+
+    fn available_transfer(&self) -> u64 {
+        self.traffic_capacity(&self.state.lock().unwrap())
+            .saturating_sub(self.traffic_used())
+    }
+
+    fn allow_transfer(&self, bytes: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let budget = self
+            .traffic_capacity(&state)
+            .saturating_sub(self.traffic_used());
+        if !state
+            .governor
+            .decide(self.moment(), Phase::Network, false, Some(Network::Lan))
+            .run
+            || bytes > budget
+        {
+            return Err(failure(ErrorCode::TrafficCap, "local transfer policy"));
+        }
+        Ok(())
+    }
+
+    async fn authorize_transfer(&self, bytes: u64) -> Result<()> {
+        self.allow_transfer(bytes)?;
+        let now = wall_ms();
+        let limit = self.traffic_capacity(&self.state.lock().unwrap());
+        let used = self
+            .store
+            .charge_transfer(bytes, Timestamp::try_from(now)?, limit)
+            .await?;
+        self.charged_payload_bytes.store(used, Ordering::Release);
+        self.traffic_day.store(now / 86_400_000, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn sample_latency(value: &mut VecDeque<f64>, started: Instant) {
+    if value.len() >= 128 {
+        value.pop_front();
+    }
+    value.push_back(started.elapsed().as_secs_f64() * 1000.0);
+}

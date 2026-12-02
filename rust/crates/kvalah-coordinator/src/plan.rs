@@ -1,16 +1,18 @@
 use super::*;
 use kvalah_core::{ExperimentId, Sha256Digest, TrainCursor};
+pub(crate) use kvalah_protocol::legacy::{
+    test_schema_digest as schema_digest, test_tensor_specs as tensor_specs,
+};
 use kvalah_protocol::{
     dto::Backend,
-    tensors::{Layout, TensorSpec, verify_file},
+    legacy::TEST_PROFILE as PROFILE,
+    tensors::{Layout, verify_file},
 };
 use kvalah_scheduler::{ConfirmedRound, RoundContract};
 use kvalah_storage::Artifact;
 use serde::Deserialize;
 use serde_json::json;
 use std::io::Cursor;
-
-const PROFILE: &str = "tiny-test-ffa-r4";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,41 +79,6 @@ impl RoundStage {
             Self::Cancelled => "CANCELLED",
         }
     }
-}
-
-pub(crate) fn tensor_specs(include_a: bool) -> Vec<TensorSpec> {
-    let mut out = Vec::new();
-    for layer in 0..2 {
-        for (target, width) in [("q_proj", 64), ("v_proj", 32)] {
-            let prefix = format!("layers.{layer}.self_attn.{target}");
-            if include_a {
-                out.push(TensorSpec {
-                    name: format!("{prefix}.A"),
-                    shape: vec![4, 64],
-                    dtype: "F32".into(),
-                    trainable: false,
-                });
-            }
-            out.push(TensorSpec {
-                name: format!("{prefix}.B"),
-                shape: vec![width, 4],
-                dtype: "F32".into(),
-                trainable: true,
-            });
-        }
-    }
-    out
-}
-
-pub(crate) fn schema_digest() -> Result<Sha256Digest> {
-    let schema = tensor_specs(true)
-        .into_iter()
-        .map(|s| (s.name, json!(s.shape)))
-        .collect::<serde_json::Map<_, _>>();
-    Ok(sha256(&canonical(
-        &json!({"profile":PROFILE,"rank":4,"alpha":8,"schema":schema,
-        "layout":"torch:A[r,in],B[out,r];le-f32"}),
-    )?))
 }
 
 pub(crate) fn artifact(conn: &Connection, digest: Sha256Digest) -> Result<Artifact> {
