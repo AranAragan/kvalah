@@ -1,3 +1,4 @@
+use kvalah_storage::Directory;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Error, Result};
@@ -66,6 +67,23 @@ async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if args
+        .first()
+        .is_some_and(|arg| arg.starts_with("--git-dir=") || arg == &"init")
+    {
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_TEMPLATE_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     let mut child = command.spawn()?;
@@ -99,6 +117,253 @@ fn names_valid(names: &[String]) -> bool {
                     .components()
                     .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
         })
+}
+
+pub(crate) struct Shadow {
+    directory: PathBuf,
+    project: PathBuf,
+}
+
+fn git_path(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{s}");
+        }
+        if let Some(s) = p.strip_prefix(r"\\?\") {
+            return s.into();
+        }
+    }
+    p.into_owned()
+}
+
+fn safe_shadow_config(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut section = false;
+    let mut bare = false;
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with(['#', ';']))
+    {
+        if line == "[core]" {
+            section = true;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+        if !section {
+            return false;
+        }
+        let allowed = match key.as_str() {
+            "repositoryformatversion" => value == "0",
+            "bare" => {
+                bare = value == "true";
+                bare
+            }
+            "filemode" | "ignorecase" | "symlinks" | "logallrefupdates" | "precomposeunicode" => {
+                matches!(value, "true" | "false")
+            }
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    bare
+}
+
+impl Shadow {
+    pub(crate) async fn open(
+        profile: &Path,
+        chat_id: &str,
+        project: &Path,
+        allow_legacy: bool,
+    ) -> Result<Self> {
+        if !crate::store::valid_id(chat_id) {
+            return Err(Error::other("bad chat id"));
+        }
+        let profile = profile.canonicalize()?;
+        let project = project.canonicalize()?;
+        let root = Directory::open(&profile)
+            .and_then(|dir| dir.child("shadow", true))
+            .map_err(Error::other)?;
+        let name = format!("{chat_id}.git");
+        let repo = root.child(&name, true).map_err(Error::other)?;
+        let directory = profile.join("shadow").join(&name);
+        let has_head = repo.read("HEAD", 4096).map_err(Error::other)?.is_some();
+        if !has_head {
+            if !repo.entries().map_err(Error::other)?.is_empty() {
+                return Err(Error::other("incomplete private Git checkpoint directory"));
+            }
+            let path = git_path(&directory);
+            let (ok, _, error) =
+                git(&profile, &["init", "--bare", "-q", "--template=", &path]).await?;
+            if !ok {
+                return Err(Error::other(format!(
+                    "Git checkpoint initialization failed: {}",
+                    crate::context::prefix(&error, 500)
+                )));
+            }
+            let info = repo.child("info", true).map_err(Error::other)?;
+            let excluded = b".kvalah/\nnode_modules/\n.venv/\nvenv/\n__pycache__/\n";
+            if info.read("exclude", 8192).map_err(Error::other)?.is_some() {
+                info.replace("exclude", excluded).map_err(Error::other)?;
+            } else {
+                info.create("exclude", excluded).map_err(Error::other)?;
+            }
+        }
+        if !repo
+            .read("config", 16384)
+            .map_err(Error::other)?
+            .as_deref()
+            .is_some_and(safe_shadow_config)
+        {
+            return Err(Error::other(
+                "Private Git checkpoint configuration is unsupported",
+            ));
+        }
+        if let Ok(info) = repo
+            .child("objects", false)
+            .and_then(|dir| dir.child("info", false))
+            && info
+                .read("alternates", 4096)
+                .map_err(Error::other)?
+                .is_some()
+        {
+            return Err(Error::other("Private Git checkpoint has external objects"));
+        }
+        let owner = crate::workspace::digest(git_path(&project).as_bytes());
+        match repo.read("kvalah-owner", 80).map_err(Error::other)? {
+            Some(previous) if previous == owner.as_bytes() => {}
+            Some(_) => {
+                return Err(Error::other(
+                    "Checkpoint belongs to a different project path",
+                ));
+            }
+            None if !has_head || allow_legacy => repo
+                .create("kvalah-owner", owner.as_bytes())
+                .map_err(Error::other)?,
+            None => return Err(Error::other("Checkpoint project ownership is unverified")),
+        }
+        Ok(Self { directory, project })
+    }
+
+    async fn invoke(&self, args: &[&str]) -> Result<String> {
+        let directory = format!("--git-dir={}", git_path(&self.directory));
+        let project = format!("--work-tree={}", git_path(&self.project));
+        let mut command = vec![directory.as_str(), project.as_str()];
+        command.extend_from_slice(args);
+        let (ok, stdout, stderr) = git(&self.project, &command).await?;
+        if !ok {
+            return Err(Error::other(format!(
+                "Git checkpoint operation failed: {}",
+                crate::context::prefix(&stderr, 800)
+            )));
+        }
+        if stdout.len() >= 2_000_000 {
+            return Err(Error::other("Git checkpoint exceeds output limit"));
+        }
+        Ok(stdout)
+    }
+
+    async fn verified_tree(&self, commit: &str) -> Result<()> {
+        let listing = self.invoke(&["ls-tree", "-rz", commit]).await?;
+        let mut checked = 0;
+        for item in listing.split_terminator('\0') {
+            let Some((meta, name)) = item.split_once('\t') else {
+                return Err(Error::other("Invalid Git checkpoint tree"));
+            };
+            let mode = meta.split_whitespace().next().unwrap_or("");
+            if !matches!(mode, "100644" | "100755") || !names_valid(&[name.to_owned()]) {
+                return Err(Error::other(
+                    "Private checkpoint contains an unsupported file entry",
+                ));
+            }
+            checked += 1;
+            if checked > 5000 {
+                return Err(Error::other(
+                    "Private checkpoint exceeds 5000 tracked files",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn snapshot(&self, label: &str) -> Result<String> {
+        self.invoke(&["add", "-A", "--", "."]).await?;
+        let index = self.invoke(&["write-tree"]).await?.trim().to_owned();
+        self.verified_tree(&index).await?;
+        self.invoke(&["commit", "-q", "--allow-empty", "--no-verify", "-m", label])
+            .await?;
+        let head = self.invoke(&["rev-parse", "HEAD"]).await?.trim().to_owned();
+        if !valid_commit(&head) {
+            return Err(Error::other("Invalid Git checkpoint id"));
+        }
+        Ok(head)
+    }
+
+    pub(crate) async fn restore(&self, commit: &str) -> Result<Value> {
+        if !valid_commit(commit) {
+            return Err(Error::other("Invalid Git checkpoint id"));
+        }
+        self.invoke(&["merge-base", "--is-ancestor", commit, "HEAD"])
+            .await?;
+        self.verified_tree(commit).await?;
+        let before = self
+            .snapshot(&format!(
+                "before rewind to {}",
+                &commit[..commit.len().min(10)]
+            ))
+            .await?;
+        let status = self
+            .invoke(&[
+                "diff",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                commit,
+                &before,
+                "--",
+                ".",
+            ])
+            .await?;
+        let mut fields = status.split_terminator('\0');
+        let mut files = vec![];
+        while let Some(mode) = fields.next() {
+            let name = fields
+                .next()
+                .ok_or_else(|| Error::other("Invalid checkpoint file list"))?;
+            if !names_valid(&[name.into()]) {
+                return Err(Error::other("Invalid checkpoint file path"));
+            }
+            if files.len() < 300 {
+                files.push(format!("{mode}\t{name}"));
+            }
+        }
+        self.invoke(&[
+            "restore",
+            &format!("--source={commit}"),
+            "--staged",
+            "--worktree",
+            "--",
+            ".",
+        ])
+        .await?;
+        Ok(json!({"restored":commit,"safety":before,"files":files}))
+    }
+}
+
+fn valid_commit(id: &str) -> bool {
+    (7..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub async fn execute(workspace: &Path, subdir: &Path, op: Operation) -> Result<Value> {

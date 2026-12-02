@@ -2,6 +2,7 @@ mod actor;
 mod backup;
 mod cas;
 mod chunks;
+pub mod desktop_inventory;
 mod directory;
 mod fence;
 mod files;

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     io::Cursor,
 };
 
@@ -100,6 +101,23 @@ pub struct Composition {
     pub parent: Option<Sha256Digest>,
     pub envelope: Value,
     pub assessment: Option<Value>,
+}
+
+#[derive(Debug)]
+pub struct PublishedWeight {
+    pub sha256: Sha256Digest,
+    pub file: File,
+}
+
+/// Verified open artifact handles for one exact published composition.
+#[derive(Debug)]
+pub struct PublishedInputs {
+    pub composition: Composition,
+    pub experts: Vec<(registry::Spec, PublishedWeight)>,
+    pub router: Router,
+    pub loop_config: Loop,
+    pub router_weights: Option<PublishedWeight>,
+    pub loop_weights: Option<PublishedWeight>,
 }
 
 #[derive(Serialize)]
@@ -435,28 +453,55 @@ impl CompositionRegistry {
     pub async fn published(&self, key: PublicIdentity, model: Sha256Digest) -> Result<Composition> {
         self.store
             .read(Store::Fusion, move |db| {
-                let id = active(db)?
-                    .ok_or_else(|| error(ErrorCode::NotFound, "no active Fusion composition"))?;
-                let c = find(db, id)?;
-                let m = verified(&c, &key)?;
-                if c.status != "PUBLISHED"
-                    || !c.assessment.as_ref().is_some_and(|v| v["passed"] == true)
-                    || m["base"]["backbone_sha256"] != json!(model)
-                {
-                    return Err(error(
-                        ErrorCode::ModelUnverified,
-                        "published composition differs from verified model",
-                    ));
-                }
-                let refs: Vec<Imported> = read_value(&m["experts"])?;
-                inference_weights(&read_value(&m["router"])?, refs.len())?;
-                for r in refs {
-                    ensure_ref(&r, &registry::find(db, &r.id, Some(r.version))?)?;
-                }
-                Ok(c)
+                Ok(checked_publication(db, &key, model)?.0)
             })?
             .resolve()
             .await
+    }
+
+    pub async fn open_published(
+        &self,
+        key: PublicIdentity,
+        model: Sha256Digest,
+    ) -> Result<PublishedInputs> {
+        let (composition, experts, router, loop_config) = self
+            .store
+            .read(Store::Fusion, move |db| {
+                checked_publication(db, &key, model)
+            })?
+            .resolve()
+            .await?;
+        let registry = registry::Registry::new(self.store.clone());
+        let mut opened = Vec::with_capacity(experts.len());
+        for version in experts {
+            let sha256 = version
+                .checkpoint
+                .as_ref()
+                .expect("verified expert ref")
+                .hash;
+            let file = registry.open_checkpoint(&version).await?;
+            opened.push((version.spec, PublishedWeight { sha256, file }));
+        }
+        let cas = self.store.fusion_cas()?.resolve().await?;
+        let open = |hash: Option<Sha256Digest>| -> Result<Option<PublishedWeight>> {
+            hash.map(|sha256| {
+                Ok(PublishedWeight {
+                    sha256,
+                    file: cas.open_digest(sha256, WEIGHT_LIMIT)?,
+                })
+            })
+            .transpose()
+        };
+        let router_weights = open(router.sha256)?;
+        let loop_weights = open(loop_config.sha256)?;
+        Ok(PublishedInputs {
+            composition,
+            experts: opened,
+            router,
+            loop_config,
+            router_weights,
+            loop_weights,
+        })
     }
 
     pub async fn rollback(&self, hash: Sha256Digest) -> Result<Composition> {
@@ -503,6 +548,43 @@ struct Imported {
     key: String,
     sha256: Sha256Digest,
     schema_sha256: Sha256Digest,
+}
+
+fn checked_publication(
+    db: &Connection,
+    key: &PublicIdentity,
+    model: Sha256Digest,
+) -> Result<(Composition, Vec<ExpertVersion>, Router, Loop)> {
+    let id =
+        active(db)?.ok_or_else(|| error(ErrorCode::NotFound, "no active Fusion composition"))?;
+    let c = find(db, id)?;
+    let m = verified(&c, key)?;
+    if c.status != "PUBLISHED"
+        || !c.assessment.as_ref().is_some_and(|v| v["passed"] == true)
+        || m["base"]["backbone_sha256"] != json!(model)
+    {
+        return Err(error(
+            ErrorCode::ModelUnverified,
+            "published composition differs from verified model",
+        ));
+    }
+    let recipe: Recipe = read_value(&m)?;
+    recipe.validate()?;
+    let refs: Vec<Imported> = read_value(&m["experts"])?;
+    inference_weights(&recipe.router, refs.len())?;
+    let mut experts = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let expert = registry::find(db, &reference.id, Some(reference.version))?;
+        ensure_ref(&reference, &expert)?;
+        if canonical(&expert.spec.base, LIMIT)? != canonical(&recipe.base, LIMIT)? {
+            return Err(error(
+                ErrorCode::ModelUnverified,
+                "published expert has a different base model",
+            ));
+        }
+        experts.push(expert);
+    }
+    Ok((c, experts, recipe.router, recipe.loop_config))
 }
 
 fn valid(e: &ExpertVersion) -> bool {

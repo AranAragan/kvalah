@@ -7,6 +7,10 @@ use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[cfg(test)]
+#[path = "provider_deadline_tests.rs"]
+mod deadline_tests;
+
 const FRAME_LIMIT: usize = 2 << 20;
 const ERROR_BODY_LIMIT: usize = 64 << 10;
 
@@ -105,6 +109,112 @@ impl Provider {
         })
     }
 
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    async fn probe(&self, suffix: &str, payload: Option<Value>) -> Result<Value, Failure> {
+        let url = format!("{}{suffix}", self.base);
+        let request = match payload {
+            Some(payload) => self.client.post(url).json(&payload),
+            None => self.client.get(url),
+        };
+        let mut response = request
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| Failure::ModelConnectionLost)?;
+        if !response.status().is_success() {
+            return Err(Failure::ModelProviderError);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Failure::ModelConnectionLost)?
+        {
+            if body.len().saturating_add(chunk.len()) > 8 << 20 {
+                return Err(Failure::ModelProviderError);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| Failure::ModelProviderError)
+    }
+
+    pub async fn models(&self) -> Result<Vec<Value>, Failure> {
+        let data = self
+            .probe(
+                if self.kind == Kind::Ollama {
+                    "/api/tags"
+                } else {
+                    "/models"
+                },
+                None,
+            )
+            .await?;
+        Ok(data
+            .get("data")
+            .or_else(|| data.get("models"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.get("id").or_else(|| entry.get("name"))?.as_str()?;
+                let mut item = json!({"name":name});
+                if let Some(size) = entry.get("size") {
+                    item["size"] = size.clone();
+                }
+                Some(item)
+            })
+            .collect())
+    }
+
+    pub async fn capabilities(&self, model: &str) -> Result<Vec<String>, Failure> {
+        if self.kind == Kind::Openai {
+            return Ok(vec!["tools".into(), "vision".into()]);
+        }
+        let data = self
+            .probe("/api/show", Some(json!({"model":model})))
+            .await?;
+        Ok(data["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub async fn health(&self) -> Result<Value, Failure> {
+        if self.kind == Kind::Openai {
+            return self
+                .models()
+                .await
+                .map(|models| json!({"online":true,"running":[],"models":models.len()}));
+        }
+        let data = self.probe("/api/ps", None).await?;
+        let running: Vec<_> = data["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                let mut view = json!({});
+                for (wire, field) in [
+                    ("name", "name"),
+                    ("size", "size"),
+                    ("size_vram", "vram"),
+                    ("context_length", "context"),
+                ] {
+                    if let Some(value) = m.get(wire) {
+                        view[field] = value.clone()
+                    }
+                }
+                view
+            })
+            .collect();
+        Ok(json!({"online":true,"running":running}))
+    }
+
     pub async fn generate(
         &self,
         input: &Value,
@@ -119,6 +229,15 @@ impl Provider {
                 .ok_or(Failure::InvalidSettings)?,
         };
         let deadline = Invocation::new(minutes, cancel)?;
+        self.generate_in(input, deadline, output).await
+    }
+
+    async fn generate_in(
+        &self,
+        input: &Value,
+        deadline: Invocation,
+        output: Sender<Value>,
+    ) -> Result<(), Failure> {
         let mut payload = payload(self.kind, input)?;
         let suffix = if self.kind == Kind::Ollama {
             "/api/chat"

@@ -50,6 +50,11 @@ export async function openNativeDesktop(profile,env=process.env,{inferenceOnly=f
     const promise=new Promise((resolve,reject)=>{
       pending.set(id,{resolve,reject,event});child.stdin.write(Buffer.concat([header,frame]));
     });
+    if(env.KVALAH_DESKTOP_TIMINGS==='1'&&command.op!=='generate'){
+      const started=performance.now();
+      const record=()=>console.error(JSON.stringify({event:'desktop_control_ipc',op:command.op,microseconds:(performance.now()-started)*1000}));
+      promise.then(record,record);
+    }
     return {id,promise};
   }
   const call=command=>request(command).promise;

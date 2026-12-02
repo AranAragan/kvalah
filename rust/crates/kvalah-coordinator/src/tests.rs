@@ -719,7 +719,7 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
         .await
         .unwrap();
     let reloaded = composition
-        .published(public, trained.base.backbone_sha256)
+        .published(public.clone(), trained.base.backbone_sha256)
         .await
         .unwrap();
     assert_eq!(
@@ -729,5 +729,31 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
     assert_eq!(
         reloaded.envelope["manifest"]["loop"]["sha256"],
         json!(gates)
+    );
+    let inputs = composition
+        .open_published(public.clone(), trained.base.backbone_sha256)
+        .await
+        .unwrap();
+    assert_eq!(inputs.composition.hash, qualified.hash);
+    assert_eq!(inputs.experts.len(), 2);
+    assert_eq!(inputs.router.sha256, Some(router));
+    assert_eq!(inputs.loop_config.sha256, Some(gates));
+    for weight in inputs
+        .experts
+        .into_iter()
+        .map(|(_, weight)| weight)
+        .chain(inputs.router_weights)
+        .chain(inputs.loop_weights)
+    {
+        let digest = kvalah_protocol::hash::sha256_reader(weight.file).unwrap();
+        assert_eq!(digest, weight.sha256);
+    }
+    assert_eq!(
+        composition
+            .open_published(public, sha256(b"another model"))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ModelUnverified
     );
 }

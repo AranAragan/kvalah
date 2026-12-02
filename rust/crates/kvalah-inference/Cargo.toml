@@ -7,14 +7,25 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = "1"
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+kvalah-platform = { path = "../kvalah-platform" }
+kvalah-storage = { path = "../kvalah-storage" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["sync", "time", "macros"] }
+sha2.workspace = true
+socket2 = "0.6"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "fs", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url.workspace = true
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "test-util"] }
 
 [lints]

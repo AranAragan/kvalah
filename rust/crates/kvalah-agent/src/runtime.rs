@@ -1,0 +1,591 @@
+//! The Rust turn state machine. Hosts provide authorized tools, transport and storage.
+use crate::{
+    context,
+    journal::{Journal, Outcome},
+    toolcalls,
+};
+use kvalah_core::Sha256Digest;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    future::Future,
+    io,
+    sync::LazyLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::mpsc::{self, Sender};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    Chat,
+    Native,
+    Text,
+}
+
+pub struct TurnConfig {
+    pub model: String,
+    pub context: usize,
+    pub max_steps: usize,
+    pub tool_mode: ToolMode,
+    pub tools: Vec<Value>,
+    pub temperature: f64,
+    pub thinking: Option<bool>,
+    pub response_minutes: u64,
+    pub ratio: f64,
+}
+
+#[derive(Debug)]
+pub struct TurnError {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl TurnError {
+    pub fn model(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.into()),
+            message: message.into(),
+        }
+    }
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+    fn cancelled(host: &impl TurnHost) -> Self {
+        Self::model("MODEL_CANCELLED", host.text("srv.replyStopped"))
+    }
+}
+impl std::fmt::Display for TurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for TurnError {}
+impl From<io::Error> for TurnError {
+    fn from(error: io::Error) -> Self {
+        Self::message(error.to_string())
+    }
+}
+
+pub trait TurnHost {
+    fn next_id(&self) -> String;
+    fn cancelled(&self) -> bool;
+    fn generate(
+        &self,
+        request: Value,
+        output: Sender<Value>,
+    ) -> impl Future<Output = Result<(), TurnError>> + Send;
+    fn execute(
+        &mut self,
+        call: &Value,
+        chat: &mut Value,
+    ) -> impl Future<Output = Result<Value, TurnError>> + Send;
+    fn persist(&self, chat: &Value) -> impl Future<Output = Result<(), TurnError>> + Send;
+    fn emit(&self, event: Value) -> impl Future<Output = Result<(), TurnError>> + Send;
+    fn forget_read(&mut self, _path: Option<&str>) {}
+    fn timing(&self, _phase: &str, _elapsed: Duration) {}
+    fn text(&self, key: &str) -> String {
+        match key {
+            "status.preparing" => "Готовлю запрос…",
+            "status.analyzing" => "Анализирую результат…",
+            "srv.toolsDisabled" => "В режиме чата инструменты недоступны.",
+            "srv.streamBroken" => "Поток ответа прерван.",
+            "srv.replyStopped" => "Генерация остановлена.",
+            "srv.lengthRetry" => "Ответ достиг ограничения длины. Продолжаю меньшими шагами.",
+            "srv.lengthPaused" => "Достигнуто ограничение длины ответа.",
+            "srv.toolCallMalformed" => "Исправляю формат вызова инструмента.",
+            "srv.toolCallMissing" => "Модель пропустила вызов инструмента.",
+            "srv.deniedStop" => "Задача остановлена после отказа в доступе.",
+            "srv.repeatedStop" => "Задача остановлена после повторяющейся ошибки.",
+            "srv.stepLimit" => "Достигнут предел шагов агента.",
+            "srv.notVerified" => "Для завершения задачи нужна успешная проверка текущей ревизии.",
+            _ => key,
+        }
+        .into()
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn messages(chat: &mut Value) -> &mut Vec<Value> {
+    if !chat["messages"].is_array() {
+        chat["messages"] = json!([]);
+    }
+    chat["messages"].as_array_mut().expect("array set")
+}
+
+fn key(call: &Value, cwd: &str) -> String {
+    Sha256Digest::from_bytes(
+        Sha256::digest(
+            json!({"cwd":cwd,"name":call["function"]["name"],"args":call["function"]["arguments"]})
+                .to_string(),
+        )
+        .into(),
+    )
+    .to_string()
+}
+
+fn journal(chat: &Value) -> Journal {
+    Journal {
+        memory: chat["taskMemory"].as_array().cloned().unwrap_or_default(),
+        epoch: chat["taskEpoch"].as_u64().unwrap_or(0),
+    }
+}
+
+fn present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+        _ => true,
+    }
+}
+
+fn record(chat: &mut Value, call: &Value, cwd: &str, key: &str, result: &Value) -> io::Result<()> {
+    let f = &call["function"];
+    let name = f["name"].as_str().unwrap_or("unknown");
+    let failed = ["error", "denied", "blocked"]
+        .iter()
+        .any(|key| present(&result[key]))
+        || result["passed"] == false
+        || result["exitCode"].as_i64().is_some_and(|c| c != 0);
+    let changed = match name {
+        "create_project" => true,
+        "write_file" | "edit_file" | "append_file" | "apply_patch" => {
+            !present(&result["unchanged"])
+        }
+        "run_shell" => !present(&result["autoApproved"]),
+        _ => false,
+    };
+    let text = result.to_string();
+    let outcome: Outcome = serde_json::from_value(json!({
+        "key":key,"name":name,"args":context::prefix(&f["arguments"].to_string(),1000),"cwd":cwd,
+        "failed":failed,"changed":changed,"time":now(),"result":context::prefix(&text,1800)
+    }))?;
+    let updated = journal(chat).record(outcome);
+    for (name, value) in updated.as_object().expect("journal update is object") {
+        chat[name] = value.clone();
+    }
+    if name == "run_shell" {
+        let command = f["arguments"]["command"].as_str().unwrap_or("").trim();
+        if command.ends_with("--version") {
+            if !chat["environmentFacts"].is_object() {
+                chat["environmentFacts"] = json!({});
+            }
+            chat["environmentFacts"][command] =
+                json!({"available":!failed,"result":context::prefix(&text,700)});
+        }
+    }
+    Ok(())
+}
+
+fn check_cancel(host: &impl TurnHost) -> Result<(), TurnError> {
+    if host.cancelled() {
+        Err(TurnError::cancelled(host))
+    } else {
+        Ok(())
+    }
+}
+
+async fn persist(host: &impl TurnHost, chat: &Value) -> Result<(), TurnError> {
+    let begin = Instant::now();
+    let result = host.persist(chat).await;
+    host.timing("persistence", begin.elapsed());
+    result
+}
+
+fn append_text(target: &mut Value, part: &str) -> io::Result<()> {
+    if !target.is_string() {
+        *target = Value::String(String::new());
+    }
+    let Value::String(full) = target else {
+        unreachable!("string assigned");
+    };
+    if full.len().saturating_add(part.len()) > 32 << 20 {
+        return Err(io::Error::other("Assistant reply exceeds storage limit"));
+    }
+    full.push_str(part);
+    Ok(())
+}
+
+async fn receive_reply(
+    chat: &mut Value,
+    assistant: usize,
+    request: Value,
+    host: &impl TurnHost,
+) -> Result<(Value, Vec<Value>), TurnError> {
+    let (sender, mut events) = mpsc::channel::<Value>(8);
+    let pump = async {
+        let mut calls = vec![];
+        let mut stop = None;
+        while let Some(event) = events.recv().await {
+            let current = &mut messages(chat)[assistant];
+            match event["type"].as_str() {
+                Some(kind @ ("content" | "thinking")) => {
+                    let Some(text) = event["text"].as_str() else {
+                        continue;
+                    };
+                    append_text(&mut current[kind], text)?;
+                    let event_type = if kind == "content" {
+                        "delta"
+                    } else {
+                        "thinking"
+                    };
+                    host.emit(json!({"type":event_type,"id":current["id"],"text":text}))
+                        .await?;
+                }
+                Some("tool_calls") => {
+                    if let Some(rows) = event["calls"].as_array() {
+                        calls.extend(
+                            rows.iter()
+                                .take(256usize.saturating_sub(calls.len()))
+                                .cloned(),
+                        );
+                    }
+                }
+                Some("done") => stop = Some(event),
+                _ => {}
+            }
+        }
+        stop.map(|e| (e, calls)).ok_or_else(|| {
+            TurnError::model("MODEL_STREAM_INTERRUPTED", host.text("srv.streamBroken"))
+        })
+    };
+    let generation = async {
+        let begin = Instant::now();
+        let result = host.generate(request, sender).await;
+        host.timing("provider_calls", begin.elapsed());
+        result
+    };
+    let (generation, output) = tokio::join!(generation, pump);
+    generation?;
+    output
+}
+
+fn provider_message(assistant: &Value) -> Value {
+    let mut value = json!({"id":assistant["id"],"role":"assistant","content":assistant["content"]});
+    if let Some(calls) = assistant.get("tool_calls") {
+        value["tool_calls"] = calls.clone();
+    }
+    value
+}
+
+async fn notice(host: &impl TurnHost, key: &str) -> Result<(), TurnError> {
+    host.emit(json!({"type":"warning","text":host.text(key)}))
+        .await
+}
+
+fn canonical_calls(calls: Vec<Value>, tools: &[Value], host: &impl TurnHost) -> Vec<Value> {
+    calls
+        .into_iter()
+        .take(256)
+        .map(|raw| {
+            let mut call = match toolcalls::normalize_call(&raw, tools) {
+                Ok(value) => value,
+                Err(error) => {
+                    let mut rejected = raw.as_object().map(|_| raw.clone()).unwrap_or(json!({}));
+                    if !rejected["function"].is_object() {
+                        rejected["function"] = json!({});
+                    }
+                    if !rejected["function"]["name"].is_string() {
+                        rejected["function"]["name"] = json!("unknown");
+                    }
+                    rejected["validationError"] = json!(error.to_string());
+                    rejected
+                }
+            };
+            if call["id"].as_str().is_none_or(str::is_empty) {
+                call["id"] = json!(host.next_id());
+            }
+            call
+        })
+        .collect()
+}
+
+async fn call_tools(
+    chat: &mut Value,
+    history: &mut Vec<Value>,
+    calls: Vec<Value>,
+    host: &mut impl TurnHost,
+) -> Result<Option<&'static str>, TurnError> {
+    let mut stop = None;
+    for (index, call) in calls.into_iter().enumerate() {
+        check_cancel(host)?;
+        let id = host.next_id();
+        let f = &call["function"];
+        let name = f["name"].as_str().unwrap_or("unknown");
+        let mut skipped = false;
+        let result = if stop.is_some() || index >= 6 {
+            skipped = true;
+            let reason = match stop {
+                Some("denied") => "Не выполнено: предыдущее действие было отклонено.",
+                Some(_) => "Не выполнено: предыдущее действие было заблокировано.",
+                None => {
+                    "Не выполнено: не более 6 действий за шаг. Повтори оставшиеся вызовы следующим шагом."
+                }
+            };
+            json!({"skipped":true,"reason":reason})
+        } else {
+            host.emit(
+                json!({"type":"tool","id":id,"name":name,"args":f["arguments"],"status":"running"}),
+            )
+            .await?;
+            let cwd = chat["project"]["path"].as_str().unwrap_or("").to_owned();
+            let identity = key(&call, &cwd);
+            let result = if journal(chat).blocked(&identity) {
+                stop = Some("repeated_error");
+                json!({"blocked":true,"error":"Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход."})
+            } else if let Some(e) = call["validationError"].as_str() {
+                json!({"error":e})
+            } else {
+                let begin = Instant::now();
+                let execution = host.execute(&call, chat).await;
+                host.timing("tool_execution", begin.elapsed());
+                match execution {
+                    Ok(result) => result,
+                    Err(error) if host.cancelled() => return Err(error),
+                    Err(error) => json!({"error":error.message}),
+                }
+            };
+            record(chat, &call, &cwd, &identity, &result)?;
+            if present(&result["denied"]) {
+                stop = Some("denied");
+            }
+            result
+        };
+        let mut row = json!({"id":id,"role":"tool","tool_name":name,"tool_call_id":call["id"],"args":f["arguments"],"content":result.to_string(),"time":now()});
+        if skipped {
+            row["skipped"] = json!(true);
+        }
+        history.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":row["content"]}));
+        messages(chat).push(row);
+        persist(host, chat).await?;
+        if !skipped {
+            host.emit(json!({"type":"tool_result","id":id,"result":result}))
+                .await?;
+        }
+    }
+    Ok(stop)
+}
+
+async fn steps(
+    chat: &mut Value,
+    mut history: Vec<Value>,
+    config: &TurnConfig,
+    host: &mut impl TurnHost,
+) -> Result<&'static str, TurnError> {
+    static FALSE_DENIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)нет доступа к файловой|не могу (?:напрямую )?(?:создавать|создать|выполнять команды)|cannot (?:create files|execute commands)").unwrap()
+    });
+    let tool_mode = config.tool_mode;
+    let offered = if tool_mode == ToolMode::Native {
+        config.tools.as_slice()
+    } else {
+        &[]
+    };
+    let names = toolcalls::names(&config.tools);
+    let mut repairs = 0;
+    let mut length_retries = 0;
+    let mut force_format = false;
+    for step in 0..config.max_steps.clamp(1, 60) {
+        check_cancel(host)?;
+        host.emit(json!({"type":"status","step":step+1,"text":host.text(if step==0{"status.preparing"}else{"status.analyzing"})})).await?;
+        let context_begin = Instant::now();
+        let compact =
+            context::compact_messages(&history, config.context, offered, chat, config.ratio)?;
+        for path in compact.truncated_reads {
+            host.forget_read(path.as_deref());
+        }
+        let messages_for_model = if tool_mode == ToolMode::Text {
+            toolcalls::to_text(&compact.messages)
+        } else {
+            compact.messages
+        };
+        host.timing("context_preparation", context_begin.elapsed());
+        let mut request = json!({"model":config.model,"messages":messages_for_model,"tools":offered,
+            "responseTimeoutMinutes":config.response_minutes,
+            "options":{"context":config.context,"maxTokens":context::predict_tokens(config.context),"temperature":config.temperature}});
+        if let Some(think) = config.thinking {
+            request["think"] = json!(think);
+        }
+        if force_format {
+            request["format"] = json!({"type":"object","properties":{"name":{"type":"string","enum":names},"arguments":{"type":"object"}},"required":["name","arguments"]});
+            force_format = false;
+        }
+        let assistant = json!({"id":host.next_id(),"role":"assistant","content":"","thinking":"","time":now(),"model":config.model});
+        let i = messages(chat).len();
+        messages(chat).push(assistant.clone());
+        host.emit(json!({"type":"assistant","message":assistant}))
+            .await?;
+        let (done, mut calls) = receive_reply(chat, i, request, host).await?;
+        check_cancel(host)?;
+        let row = &mut messages(chat)[i];
+        let stats = &done["stats"];
+        let rate = stats["tokens"]
+            .as_f64()
+            .zip(stats["evalSeconds"].as_f64())
+            .and_then(|(n, s)| (n > 0.0 && s > 0.0).then_some((n / s * 10.0).round() / 10.0));
+        row["stats"] = json!({"tokens":stats["tokens"],"tps":rate,"promptTokens":stats["promptTokens"],"seconds":(stats["seconds"].as_f64().unwrap_or(0.0)*10.0).round()/10.0,"context":config.context});
+        host.emit(json!({"type":"stats","id":row["id"],"stats":row["stats"]}))
+            .await?;
+        let mut malformed = false;
+        if tool_mode != ToolMode::Chat && calls.is_empty() {
+            let parsed = toolcalls::parse_text(row["content"].as_str().unwrap_or(""), &names);
+            malformed = parsed.malformed;
+            if !parsed.calls.is_empty() {
+                calls = parsed.calls;
+                row["content"] = json!(parsed.cleaned);
+                host.emit(json!({"type":"content","id":row["id"],"text":row["content"]}))
+                    .await?;
+            }
+        }
+        if done["reason"] == "length" {
+            row["truncated"] = json!(true);
+            history.push(provider_message(row));
+            if length_retries < 2 {
+                length_retries += 1;
+                notice(host, "srv.lengthRetry").await?;
+                history.push(json!({"role":"user","synthetic":true,
+                    "content":format!("Your previous answer was cut off by the generation limit ({} tokens). Nothing from it was executed. Continue with smaller steps: create large files in parts (write_file for the first part, then append_file), or use edit_file/apply_patch for focused changes.",context::predict_tokens(config.context))}));
+                continue;
+            }
+            notice(host, "srv.lengthPaused").await?;
+            return Ok("length");
+        }
+        if calls.is_empty() {
+            let content = row["content"].as_str().unwrap_or("");
+            history.push(provider_message(row));
+            if tool_mode != ToolMode::Chat
+                && repairs < 2
+                && (malformed || FALSE_DENIAL.is_match(content))
+            {
+                repairs += 1;
+                force_format = malformed && tool_mode == ToolMode::Text;
+                notice(
+                    host,
+                    if malformed {
+                        "srv.toolCallMalformed"
+                    } else {
+                        "srv.toolCallMissing"
+                    },
+                )
+                .await?;
+                let repair = if malformed {
+                    "Your tool call could not be parsed. Reply with one tool call containing name and arguments."
+                } else {
+                    "You have real tools in this request. Call get_environment and respect any denial."
+                };
+                history.push(json!({"role":"user","synthetic":true,"content":repair}));
+                continue;
+            }
+            return Ok("completed");
+        }
+        if tool_mode == ToolMode::Chat {
+            return Err(TurnError::message(host.text("srv.toolsDisabled")));
+        }
+        let calls = canonical_calls(calls, &config.tools, host);
+        row["tool_calls"] = json!(
+            calls
+                .iter()
+                .map(|call| {
+                    let mut clean = call.clone();
+                    clean
+                        .as_object_mut()
+                        .expect("object")
+                        .remove("validationError");
+                    clean
+                })
+                .collect::<Vec<_>>()
+        );
+        history.push(provider_message(row));
+        if let Some(reason) = call_tools(chat, &mut history, calls, host).await? {
+            let label = if reason == "denied" {
+                "srv.deniedStop"
+            } else {
+                "srv.repeatedStop"
+            };
+            messages(chat).push(json!({"id":host.next_id(),"role":"activity","content":host.text(label),"time":now(),"error":true}));
+            notice(host, label).await?;
+            return Ok(reason);
+        }
+    }
+    notice(host, "srv.stepLimit").await?;
+    Ok("step_limit")
+}
+
+/// Run from an already-validated user message. Backend ownership includes persistence
+/// and event ordering; renderer receives a terminal event after the record is saved.
+pub async fn run(
+    chat: &mut Value,
+    history: Vec<Value>,
+    config: &TurnConfig,
+    host: &mut impl TurnHost,
+) -> Result<String, TurnError> {
+    if let Some(status) = chat.get("taskStatus").filter(|s| *s != "running") {
+        chat["previousTaskStatus"] = status.clone();
+    }
+    chat["taskStatus"] = json!("running");
+    persist(host, chat).await?;
+    let begin = Instant::now();
+    let final_state = steps(chat, history, config, host).await;
+    host.timing("agent_loop_inclusive", begin.elapsed());
+    chat["updated"] = json!(now());
+    match final_state {
+        Ok(mut reason) => {
+            if reason == "completed"
+                && chat["workflow"]["revision"].as_u64().unwrap_or(0) > 0
+                && chat["workflow"]["phase"] != "completed"
+            {
+                reason = "awaiting_verification";
+                notice(host, "srv.notVerified").await?;
+            }
+            chat["taskStatus"] = json!(reason);
+            persist(host, chat).await?;
+            host.emit(json!({"type":"done","reason":reason})).await?;
+            Ok(reason.into())
+        }
+        Err(error) => {
+            let error = if host.cancelled() {
+                TurnError::cancelled(host)
+            } else {
+                error
+            };
+            chat["taskStatus"] = json!(if error.code.as_deref() == Some("MODEL_CANCELLED") {
+                "cancelled"
+            } else {
+                "error"
+            });
+            if chat["workflow"].is_object() {
+                chat["workflow"]["phase"] = json!("blocked");
+                chat["workflow"]["note"] = json!(error.message);
+            }
+            if let Some(row) = messages(chat)
+                .iter_mut()
+                .rfind(|r| r["role"] == "assistant")
+                && row["content"] == ""
+                && row["tool_calls"].is_null()
+            {
+                row["error"] = json!(true);
+            }
+            let mut activity = json!({"id":host.next_id(),"role":"activity","content":error.message,"time":now(),"error":true});
+            if let Some(code) = &error.code {
+                activity["code"] = json!(code);
+            }
+            messages(chat).push(activity);
+            persist(host, chat).await?;
+            let _ = host
+                .emit(json!({"type":"error","message":error.message,"code":error.code}))
+                .await;
+            Err(error)
+        }
+    }
+}

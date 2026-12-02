@@ -264,6 +264,55 @@ jobs:
           else
             node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
           fi
+      - name: Direct Rust Desktop HTTP, Agent, Hybrid and storage
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          node rust/tests/rust07completion/native-http.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-http.json"
+          node rust/tests/rust07completion/agent-parity.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent.json"
+          node rust/tests/rust07completion/native-peer-tasks.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-peer-tasks.json"
+          node rust/tests/rust07completion/compute-native.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute.json" "$KVALAH_RUST02_PYTHON"
+          (cd rust && cargo build --locked --release -p kvalah-python --example fusion_generation_lab)
+          node rust/tests/rust07completion/compute-fusion-cpu.mjs "$bin/examples/fusion_generation_lab$ext" "$KVALAH_RUST02_PYTHON" \
+            "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute-fusion-cpu.json"
+          (cd rust && cargo build --locked --release -p kvalah-storage --example desktop_inventory_probe)
+          node --disable-warning=ExperimentalWarning rust/tests/rust07completion/inventory.mjs \
+            "$bin/examples/desktop_inventory_probe$ext" "$RUST01_EVIDENCE/completion-inventory.json" "$bin/kvalah-desktop$ext"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
+          else
+            node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
+          fi
+      - name: Real CPU distributed RPC via three native Desktop processes
+        if: matrix.target != 'aarch64-apple-darwin'
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive=llama-b12651-bin-win-cpu-x64.zip
+            expected=b2d794fa7587aba29f654d717ff9b73e31caeabf50a7766692903008bbe0855d
+            ext=.exe
+          else
+            archive=llama-b12651-bin-ubuntu-x64.tar.gz
+            expected=17b242259181d5b1b1f7719aba27929700a8b0dab39bfaef1b971a992b397b38
+          fi
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            "https://github.com/ggml-org/llama.cpp/releases/download/b12651/$archive" -o "$fixture/$archive"
+          printf '%s  %s\n' "$expected" "$fixture/$archive" | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf \
+            -o "$fixture/stories260K.gguf"
+          printf '%s  %s\n' "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d" "$fixture/stories260K.gguf" | sha256sum -c -
+          mkdir "$fixture/engine"
+          if [ "$RUNNER_OS" = Windows ]; then unzip -q "$fixture/$archive" -d "$fixture/engine"; else tar -xzf "$fixture/$archive" -C "$fixture/engine"; fi
+          executable="$(find "$fixture/engine" -type f -name "llama-server$ext" -print -quit)"
+          test -n "$executable"
+          node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
+            "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$fixture/$archive"
       - name: Native x64 Rust 1.89.0 build and tests
         if: matrix.target != 'aarch64-apple-darwin'
         run: |

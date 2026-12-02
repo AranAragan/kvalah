@@ -8,6 +8,10 @@ use std::{
 
 mod endpoint;
 pub use endpoint::PrivateListener;
+mod filesystem;
+#[cfg(windows)]
+pub use filesystem::file_allocation;
+pub use filesystem::{VolumeSpace, volume_space};
 #[cfg(windows)]
 mod job_guard;
 mod usage;

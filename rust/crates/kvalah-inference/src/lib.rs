@@ -1,7 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod assets;
+pub mod engine;
+pub mod gguf;
 pub mod hybrid;
 pub mod inventory;
+pub mod lan;
+pub mod peer;
+pub mod peer_proxy;
 pub mod pool;
 pub mod provider;
 pub mod routing;
@@ -36,10 +42,17 @@ impl Invocation {
         if !(1..=MAX_RESPONSE_MINUTES).contains(&minutes) {
             return Err(Failure::InvalidSettings);
         }
-        Ok(Self {
-            end: Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
+        Ok(Self::with_window(
+            Duration::from_secs(u64::from(minutes) * 60),
             cancel,
-        })
+        ))
+    }
+
+    fn with_window(window: Duration, cancel: CancellationToken) -> Self {
+        Self {
+            end: Instant::now() + window,
+            cancel,
+        }
     }
 
     pub fn remaining(&self) -> Duration {

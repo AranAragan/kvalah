@@ -574,6 +574,33 @@ impl Supervisor {
             .wait(Duration::from_secs(45))
     }
 
+    /// Synthetic CPU generation. All model and weight paths belong to the
+    /// provisioned supervisor. The caller must grant each work permit.
+    pub fn begin_fusion_generation(
+        &self,
+        directory: &Path,
+        request: &crate::FusionGeneration,
+    ) -> Result<Request, Error> {
+        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let directory = directory
+            .canonicalize()
+            .map_err(|_| Error::new("FORBIDDEN"))?;
+        if !self.test_backend || directory.parent() != Some(root) {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        let (frame, max_step) = request.frame(model, &directory)?;
+        self.begin_frame(
+            "fusion_generate",
+            frame,
+            PermitMode::Worker {
+                max_step,
+                next_min: 0,
+                waiting: None,
+            },
+        )
+    }
+
     /// Paired Validation of the local tiny fixture. Paths are supplied by the supervisor.
     pub fn begin_fusion_validation(
         &self,

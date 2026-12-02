@@ -1,0 +1,905 @@
+//! Native Desktop bridge to the experimental loopback Coordinator.
+use super::{ApiError, ApiResult, App, Body, body, clock, ok, query};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hyper::{Method, Request, Response, StatusCode, body::Incoming};
+use kvalah_coordinator::{
+    Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, TrainingRequest, system_clock,
+};
+use kvalah_core::{DeviceId, ExperimentId, KvalahError, Sha256Digest};
+use kvalah_governor::{Policy, Resources};
+use kvalah_scheduler::RoundContract;
+use kvalah_security::SyntheticSecretStore;
+use kvalah_storage::{Backend, Directory, Profile};
+use kvalah_transport::{Limits, server::LocalServer};
+use kvalah_worker::{Config as WorkerConfig, Enrollment, Keys, TransferMode, Worker};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+const FIXTURE: &str = "compute-rust-fixture.json";
+const CONFIG: &str = "compute-rust-desktop.json";
+const STORE: &str = "compute-rust-lab";
+const WORKER_STORE: &str = "compute-rust-worker";
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Preferences {
+    enabled: bool,
+    fusion: bool,
+    policy: Policy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fixture {
+    format: String,
+    project: String,
+    signer: String,
+    cert: String,
+    key: String,
+    #[serde(default)]
+    worker: Option<WorkerFixture>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerFixture {
+    device: DeviceId,
+    signer: String,
+    python: PathBuf,
+}
+
+struct LocalWorker {
+    runtime: Arc<Worker>,
+    task: JoinHandle<kvalah_worker::Result<()>>,
+}
+
+impl LocalWorker {
+    async fn stop(self) -> io::Result<()> {
+        self.runtime.stop();
+        self.task
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
+    }
+}
+
+struct Lab {
+    coordinator: Arc<Coordinator>,
+    stop: CancellationToken,
+    task: JoinHandle<io::Result<()>>,
+    endpoint: String,
+    fingerprint: String,
+    project: String,
+    port: u16,
+}
+
+impl Lab {
+    async fn stop(self) -> io::Result<()> {
+        self.coordinator.stop();
+        self.stop.cancel();
+        self.task.await.map_err(io::Error::other)?
+    }
+
+    fn active(&self) -> bool {
+        self.coordinator.ready() && !self.task.is_finished()
+    }
+}
+
+struct Inner {
+    preferences: Preferences,
+    lab: Option<Lab>,
+    worker: Option<LocalWorker>,
+}
+
+impl Inner {
+    async fn stop_worker(&mut self) -> io::Result<()> {
+        if let Some(worker) = self.worker.take() {
+            worker.stop().await?;
+        }
+        Ok(())
+    }
+
+    async fn stop_lab(&mut self) -> io::Result<()> {
+        self.stop_worker().await?;
+        if let Some(lab) = self.lab.take() {
+            lab.stop().await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct DesktopCompute {
+    inner: Mutex<Inner>,
+    fixture_mode: bool,
+}
+
+fn bridge_error(error: KvalahError) -> ApiError {
+    let code = error.code;
+    ApiError {
+        code: Some(code.name()),
+        detail: Some(error.message),
+        ..ApiError::new(
+            StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            "srv.internal",
+        )
+    }
+}
+
+fn error(status: StatusCode, code: &'static str, detail: &'static str) -> ApiError {
+    ApiError {
+        code: Some(code),
+        detail: Some(detail.to_owned()),
+        ..ApiError::new(status, "srv.notFound")
+    }
+}
+
+fn invalid() -> ApiError {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_SCHEMA",
+        "Invalid native Compute request",
+    )
+}
+
+fn disabled() -> ApiError {
+    error(
+        StatusCode::CONFLICT,
+        "DISABLED",
+        "Kvalah Compute is switched off",
+    )
+}
+
+fn unavailable() -> ApiError {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "UNAVAILABLE",
+        "Provision the isolated native Compute laboratory before enabling this operation",
+    )
+}
+
+fn blocked() -> ApiError {
+    error(
+        StatusCode::NOT_IMPLEMENTED,
+        "NATIVE_COMPUTE_ROUTE_PENDING",
+        "This Compute operation is pending in the native Desktop backend",
+    )
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> ApiResult<T> {
+    serde_json::from_value(value).map_err(|_| invalid())
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> ApiResult<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(invalid)
+}
+
+fn experiment(value: &Value) -> ApiResult<ExperimentId> {
+    string(value, "id")?.parse().map_err(bridge_error)
+}
+
+fn device(value: &Value) -> ApiResult<DeviceId> {
+    string(value, "device")
+        .or_else(|_| string(value, "id"))?
+        .parse()
+        .map_err(bridge_error)
+}
+
+fn digest(value: &Value, key: &str) -> ApiResult<Sha256Digest> {
+    string(value, key)?.parse().map_err(bridge_error)
+}
+
+fn pairing_uri(lab: &Lab, code: &str) -> String {
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("e", &lab.endpoint)
+        .append_pair("fp", &lab.fingerprint.replace(':', ""))
+        .append_pair("c", code)
+        .finish();
+    format!("kvalah-compute://pair?{form}")
+}
+
+fn minute(value: &Value) -> ApiResult<u16> {
+    let digits = value
+        .as_str()
+        .filter(|hour| hour.len() == 5)
+        .ok_or_else(invalid)?;
+    let (hours, minutes) = digits.split_once(':').ok_or_else(invalid)?;
+    if hours.len() != 2
+        || minutes.len() != 2
+        || !hours
+            .bytes()
+            .chain(minutes.bytes())
+            .all(|digit| digit.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let hours = hours.parse::<u16>().map_err(|_| invalid())?;
+    let minutes = minutes.parse::<u16>().map_err(|_| invalid())?;
+    if hours >= 24 || minutes >= 60 {
+        return Err(invalid());
+    }
+    Ok(hours * 60 + minutes)
+}
+
+fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy> {
+    let revision = input["revision"].as_u64().ok_or_else(invalid)?;
+    if revision != u64::from(policy.revision) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "STALE",
+            "Native Compute policy revision changed",
+        ));
+    }
+    let mut value = serde_json::to_value(policy).map_err(|_| ApiError::internal())?;
+    if route == "policy/preset" {
+        let (percent, profile) = match input["id"].as_str() {
+            Some("gentle") => (10, "gentle"),
+            Some("balanced") => (25, "custom"),
+            Some("productive") => (50, "custom"),
+            _ => return Err(invalid()),
+        };
+        value["gpu_target_pct"] = json!(percent);
+        value["cpu_target_pct"] = json!(percent);
+        value["daily_hours"] = json!(4);
+        value["profile"] = json!(profile);
+    } else {
+        let patch = input["policy"].as_object().ok_or_else(invalid)?;
+        for (name, patch) in patch {
+            match name.as_str() {
+                "quiet_hours" if patch.is_object() => {
+                    let enabled = patch["enabled"].as_bool().ok_or_else(invalid)?;
+                    value[name] = if enabled {
+                        json!([minute(&patch["from"])?, minute(&patch["to"])?])
+                    } else {
+                        Value::Null
+                    };
+                }
+                "activity_mode" => {
+                    value["strict_activity"] = json!(match patch.as_str() {
+                        Some("strict") => true,
+                        Some("cooperative") => false,
+                        _ => return Err(invalid()),
+                    });
+                }
+                "revision" => return Err(invalid()),
+                _ if value.get(name).is_some() => value[name] = patch.clone(),
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    let mut next: Policy = decode(value)?;
+    next.revision = next.revision.checked_add(1).ok_or_else(invalid)?;
+    next.validate().map_err(bridge_error)?;
+    Ok(next)
+}
+
+fn smoke_readiness(catalog: &Value, selection: Option<&Vec<Value>>) -> Value {
+    let devices = catalog["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|device| {
+            let reason = match (device["state"].as_str(), device["online"] == true) {
+                (Some("active"), true) => "local_evaluator_required",
+                (Some("active"), false) => "device_offline",
+                (Some("pending"), _) => "pending_approval",
+                _ => "revoked",
+            };
+            json!({"id":device["id"],"alias":device["alias"],"online":device["online"],
+            "authorization":device["state"],"reason":reason,"verified":false})
+        })
+        .collect::<Vec<_>>();
+    json!({"ready":false,"reason":"local_evaluator_required","devices":devices,
+        "ids":selection.cloned().unwrap_or_default(),"target":selection.map_or(3,Vec::len),"unverified":true})
+}
+
+impl DesktopCompute {
+    pub fn open(profile: &Directory) -> io::Result<Self> {
+        let fixture_mode =
+            std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
+        let preferences = if fixture_mode {
+            match profile.read(CONFIG, 16 << 10).map_err(io::Error::other)? {
+                Some(bytes) => serde_json::from_slice::<Preferences>(&bytes)?,
+                None => Preferences::default(),
+            }
+        } else {
+            Preferences::default()
+        };
+        preferences.policy.validate().map_err(io::Error::other)?;
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                preferences,
+                lab: None,
+                worker: None,
+            }),
+            fixture_mode,
+        })
+    }
+
+    pub async fn shutdown(&self) -> io::Result<()> {
+        self.inner.lock().await.stop_lab().await
+    }
+
+    fn fixture(&self, app: &App) -> ApiResult<Fixture> {
+        if !self.fixture_mode {
+            return Err(unavailable());
+        }
+        let data = app
+            .data
+            .read(FIXTURE, 32 << 10)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let fixture: Fixture = serde_json::from_slice(&data).map_err(|_| invalid())?;
+        if fixture.format != "kvalah-desktop-cpu-fixture/1" {
+            return Err(invalid());
+        }
+        Ok(fixture)
+    }
+
+    fn save(app: &App, preferences: &Preferences) -> ApiResult<()> {
+        let bytes = serde_json::to_vec(preferences).map_err(|_| ApiError::internal())?;
+        app.data
+            .replace(CONFIG, &bytes)
+            .map_err(|_| ApiError::internal())
+    }
+
+    async fn start(&self, app: &App, preferences: &Preferences, input: &Value) -> ApiResult<Lab> {
+        let fixture = self.fixture(app)?;
+        if let Some(ip) = input.get("bind_ip")
+            && ip != "127.0.0.1"
+        {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN_SCOPE",
+                "The laboratory Coordinator binds only to IPv4 loopback",
+            ));
+        }
+        let port = match input.get("port") {
+            None => 8765,
+            Some(value) => value
+                .as_u64()
+                .filter(|p| *p == 0 || (1024..=65535).contains(p))
+                .ok_or_else(invalid)? as u16,
+        };
+        let identity = LabIdentity::from_pkcs8(fixture.project.clone(), &fixture.signer)
+            .map_err(bridge_error)?;
+        let cert = STANDARD.decode(fixture.cert).map_err(|_| invalid())?;
+        let key = STANDARD.decode(fixture.key).map_err(|_| invalid())?;
+        let fingerprint = Sha256::digest(&cert)
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|_| unavailable())?;
+        let server = LocalServer::new(
+            listener,
+            CertificateDer::from(cert),
+            PrivatePkcs8KeyDer::from(key).into(),
+            Limits {
+                max_headers: 40,
+                read: Duration::from_secs(60),
+                response: Duration::from_secs(10),
+                ..Limits::default()
+            },
+        )
+        .map_err(|_| invalid())?
+        .with_header_timeout(Duration::from_secs(8))
+        .map_err(|_| invalid())?;
+        let address = server.address().map_err(|_| unavailable())?;
+        let path = app.profile.join(STORE);
+        let profile = if path.try_exists().map_err(|_| unavailable())? {
+            app.data.child(STORE, false).map_err(bridge_error)?;
+            Profile::open(&path)
+        } else {
+            Profile::create(&path, Backend::Rust)
+        }
+        .map_err(bridge_error)?;
+        let coordinator = Coordinator::open(profile, identity, system_clock())
+            .await
+            .map_err(bridge_error)?;
+        if preferences.fusion {
+            coordinator
+                .enable_fusion_evaluation()
+                .await
+                .map_err(bridge_error)?;
+            coordinator
+                .enable_fusion_training()
+                .await
+                .map_err(bridge_error)?;
+        }
+        let stop = app.shutdown.child_token();
+        let task = tokio::spawn(coordinator.clone().serve(server, stop.clone()));
+        Ok(Lab {
+            coordinator,
+            stop,
+            task,
+            endpoint: format!("https://{address}"),
+            fingerprint,
+            project: fixture.project,
+            port: address.port(),
+        })
+    }
+
+    async fn join_shadow_worker(&self, app: &App, state: &mut Inner) -> ApiResult<()> {
+        if state
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.task.is_finished())
+        {
+            return Ok(());
+        }
+        state.stop_worker().await.map_err(|_| unavailable())?;
+        let lab = state
+            .lab
+            .as_ref()
+            .filter(|lab| lab.active())
+            .ok_or_else(unavailable)?;
+        let fixture = self.fixture(app)?.worker.ok_or_else(unavailable)?;
+        if !fixture.python.is_absolute() || !fixture.python.is_file() {
+            return Err(unavailable());
+        }
+        let keys: Keys = Arc::new(
+            SyntheticSecretStore::from_pkcs8_b64(fixture.device.clone(), &fixture.signer)
+                .map_err(bridge_error)?,
+        );
+        let python_root = app
+            .public
+            .parent()
+            .ok_or_else(unavailable)?
+            .join("compute")
+            .join("python")
+            .canonicalize()
+            .map_err(|_| unavailable())?;
+        let profile_path = app.profile.join(WORKER_STORE);
+        let exists = profile_path.try_exists().map_err(|_| unavailable())?;
+        let profile = if exists {
+            app.data.child(WORKER_STORE, false).map_err(bridge_error)?;
+            Profile::open(&profile_path).map_err(bridge_error)?
+        } else {
+            Profile::create(&profile_path, Backend::Rust).map_err(bridge_error)?
+        };
+        let config = WorkerConfig {
+            python: fixture.python,
+            python_root,
+            app_version: app.version.clone(),
+            policy: state.preferences.policy.clone(),
+            capacity: Resources {
+                cpu_millicores: 1000,
+                traffic_bytes: 1 << 30,
+                transfers: 1,
+                ..Resources::default()
+            },
+            disk_available_bytes: 0,
+            fusion_opt_in: false,
+            fusion_model: None,
+            transfer_mode: TransferMode::Auto,
+            unix_guard: if cfg!(unix) {
+                Some(std::env::current_exe().map_err(|_| unavailable())?)
+            } else {
+                None
+            },
+        };
+        let stored = app
+            .data
+            .child(WORKER_STORE, false)
+            .map_err(bridge_error)?
+            .read("worker-enrollment.json", 4096)
+            .map_err(bridge_error)?;
+        let runtime=if let Some(stored)=stored{
+            let stored:Enrollment=serde_json::from_slice(&stored).map_err(|_|invalid())?;
+            if stored.origin.trim_end_matches('/')!=lab.endpoint||!stored.pin.replace(':',"").eq_ignore_ascii_case(&lab.fingerprint.replace(':',""))
+                ||stored.device!=fixture.device||stored.project!=lab.project||stored.key_digest!=keys.identity().digest(){
+                return Err(error(StatusCode::CONFLICT,"NATIVE_WORKER_ENROLLMENT_MISMATCH","The stored laboratory Worker enrollment belongs to a different endpoint or identity"));
+            }
+            Worker::reopen(profile,config,keys).await
+        }else{
+            let alias="Native Desktop fixture";
+            let invite=lab.coordinator.create_pairing(Some(alias)).await.map_err(bridge_error)?;
+            let code=invite["code"].as_str().ok_or_else(ApiError::internal)?;
+            Worker::pair(profile,config,fixture.device,keys,&pairing_uri(lab,code),alias).await
+        }.map_err(|worker_error|ApiError {
+            detail:Some(format!("Native Worker: {}",worker_error.code())),..unavailable()
+        })?;
+        // Observe enrollment, heartbeats and the authenticated mock probe only.
+        // The per-job Worker admission is not yet wired to the Desktop ownership fence.
+        runtime.enable_locally(false);
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.run().await }
+        });
+        state.worker = Some(LocalWorker { runtime, task });
+        Ok(())
+    }
+
+    pub async fn handle(&self, app: &App, req: Request<Incoming>) -> ApiResult<Response<Body>> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        if path == "/api/compute" && method == Method::GET {
+            return Ok(ok(
+                json!({"connected":false,"socket":null,"error":"Native legacy Offload integration is pending","backend":"rust","offload":"unavailable"}),
+            ));
+        }
+        let Some(route) = path
+            .strip_prefix("/api/compute/v2/")
+            .or_else(|| path.strip_prefix("/api/compute/"))
+        else {
+            return Err(blocked());
+        };
+        let after = query(req.uri(), "after")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let input = if method == Method::POST {
+            body(req).await?
+        } else {
+            json!({"after":after})
+        };
+        let mut state = self.inner.lock().await;
+        let value = match (&method, route) {
+            (&Method::GET, "state") => return self.snapshot(app, &state).await.map(ok),
+            (&Method::POST, "feature") => {
+                let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
+                if !enabled && !self.fixture_mode {
+                    return Ok(ok(json!({"feature_enabled":false})));
+                }
+                if enabled {
+                    self.fixture(app)?;
+                } else {
+                    state.stop_lab().await.map_err(|_| unavailable())?;
+                }
+                let mut prefs = state.preferences.clone();
+                prefs.enabled = enabled;
+                Self::save(app, &prefs)?;
+                state.preferences = prefs;
+                json!({"feature_enabled":enabled})
+            }
+            _ if !state.preferences.enabled => return Err(disabled()),
+            (&Method::POST, "fusion-feature") => {
+                let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
+                if enabled {
+                    let lab = state
+                        .lab
+                        .as_ref()
+                        .filter(|lab| lab.active())
+                        .ok_or_else(unavailable)?;
+                    lab.coordinator
+                        .enable_fusion_evaluation()
+                        .await
+                        .map_err(bridge_error)?;
+                    lab.coordinator
+                        .enable_fusion_training()
+                        .await
+                        .map_err(bridge_error)?;
+                } else if state.lab.is_some() {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        "NATIVE_COMPUTE_REQUIRES_STOP",
+                        "Stop the Coordinator before disabling active Fusion protocols",
+                    ));
+                }
+                let mut prefs = state.preferences.clone();
+                prefs.fusion = enabled;
+                Self::save(app, &prefs)?;
+                state.preferences = prefs;
+                json!({"enabled":enabled})
+            }
+            (&Method::POST, "lab/start" | "lab/auto-start") => {
+                if state.lab.as_ref().is_some_and(Lab::active) {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        "CONFLICT",
+                        "A native Coordinator is already running",
+                    ));
+                }
+                state.stop_lab().await.map_err(|_| unavailable())?;
+                state.lab = Some(self.start(app, &state.preferences, &input).await?);
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::POST, "lab/stop") => {
+                state.stop_lab().await.map_err(|_| unavailable())?;
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::POST, "lab/join-self") => {
+                self.join_shadow_worker(app, &mut state).await?;
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::POST, "lab/worker-stop") => {
+                state.stop_worker().await.map_err(|_| unavailable())?;
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::GET, "diagnostics") => {
+                json!({
+                    "schema_version":1,"created_at":clock(),"owner":"rust","state":"IDLE",
+                    "reason":"NO_NATIVE_WORKER","coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
+                    "runtime":null,"model":null,"worker":worker_view(&state),"events":[],"capabilities":capabilities()
+                })
+            }
+            (&Method::GET, "events") => json!([]),
+            (&Method::POST, "policy" | "policy/preset") => {
+                if state.worker.is_some() {
+                    return Err(error(
+                        StatusCode::CONFLICT,
+                        "NATIVE_COMPUTE_REQUIRES_STOP",
+                        "Stop the laboratory Worker before replacing its scoped policy",
+                    ));
+                }
+                let mut prefs = state.preferences.clone();
+                prefs.policy = next_policy(&prefs.policy, route, &input)?;
+                Self::save(app, &prefs)?;
+                state.preferences = prefs;
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (_, r) if r.starts_with("fusion/") && !state.preferences.fusion => {
+                return Err(disabled());
+            }
+            _ => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                self.coordinator(lab, method, route, input).await?
+            }
+        };
+        Ok(ok(value))
+    }
+
+    async fn snapshot(&self, app: &App, state: &Inner) -> ApiResult<Value> {
+        if !state.preferences.enabled {
+            return Ok(
+                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities()}),
+            );
+        }
+        let lab = match state.lab.as_ref().filter(|lab| lab.active()) {
+            Some(lab) => {
+                let mut catalog = lab
+                    .coordinator
+                    .desktop_catalog()
+                    .await
+                    .map_err(bridge_error)?;
+                catalog["info"] = json!({"running":true,"endpoint":lab.endpoint,"bind_ip":"127.0.0.1",
+                    "port":lab.port,"fingerprint":lab.fingerprint,"project_id":lab.project});
+                catalog["self_device"] =
+                    json!(state.worker.as_ref().map(|worker| worker.runtime.device()));
+                catalog["smoke"] = smoke_readiness(&catalog, None);
+                catalog
+            }
+            None => Value::Null,
+        };
+        let mut policy =
+            serde_json::to_value(&state.preferences.policy).map_err(|_| ApiError::internal())?;
+        policy["fusion_training"] = Value::Bool(false);
+        policy["fusion_peer_downloads"] = Value::Bool(false);
+        policy["policy_version"] = json!(1);
+        let hours = |time: u16| format!("{:02}:{:02}", time / 60, time % 60);
+        let (from, to) = state
+            .preferences
+            .policy
+            .quiet_hours
+            .unwrap_or((23 * 60, 7 * 60));
+        policy["quiet_hours"] = json!({"enabled":state.preferences.policy.quiet_hours.is_some(),"from":hours(from),"to":hours(to)});
+        policy["activity_mode"] = json!(if state.preferences.policy.strict_activity {
+            "strict"
+        } else {
+            "cooperative"
+        });
+        let nominal = (f64::from(state.preferences.policy.gpu_target_pct)
+            * state.preferences.policy.daily_hours
+            * 3.0)
+            .round()
+            / 10.0;
+        Ok(json!({
+            "backend":"rust","feature_enabled":true,"expert_fusion_enabled":state.preferences.fusion,
+            "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":true,
+            "platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},
+            "state":"SETUP","reason":"NO_NATIVE_WORKER","missing":["runtime","model","link"],
+            "participation":false,"manual_pause":false,"preparation":{"state":"IDLE","reason":null},
+            "consent":{"required":false,"current":null,"history":[]},"policy":policy,
+            "nominal_monthly_hours":nominal,"budget":null,"month":null,"measured":null,
+            "governor":{"decision":{"run":false,"reason":"NO_NATIVE_WORKER"},"sensors":{},"broker":false},
+            "profile":{"id":"tiny-test-ffa-r4","available":["tiny-test-ffa-r4"],"variants":["mock","cpu-test"],"runtime_variants":[]},
+            "runtime":null,"model":null,"preflight":null,"link":null,"identity":null,"worker":worker_view(state),
+            "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],"legacy":null,"events":[],
+            "capabilities":capabilities()
+        }))
+    }
+
+    async fn coordinator(
+        &self,
+        lab: &Lab,
+        method: Method,
+        route: &str,
+        input: Value,
+    ) -> ApiResult<Value> {
+        let coordinator = &lab.coordinator;
+        let value = match (&method, route) {
+            (&Method::GET, "lab/catalog") => coordinator.desktop_catalog().await,
+            (&Method::POST, "lab/smoke-readiness") => coordinator
+                .desktop_catalog()
+                .await
+                .map(|catalog| smoke_readiness(&catalog, input["ids"].as_array())),
+            (&Method::GET, "lab/events") | (&Method::POST, "lab/events") => coordinator
+                .desktop_events(input["after"].as_u64().unwrap_or(0), input["tail"] == true)
+                .await
+                .map(|events| json!(events)),
+            (&Method::POST, "lab/pairing") => {
+                let mut invitation = coordinator
+                    .create_pairing(input["alias"].as_str())
+                    .await
+                    .map_err(bridge_error)?;
+                let code = invitation["code"].as_str().ok_or_else(ApiError::internal)?;
+                invitation["pairing"] = json!(pairing_uri(lab, code));
+                return Ok(invitation);
+            }
+            (&Method::POST, "lab/approve") => coordinator.approve_device(device(&input)?).await,
+            (&Method::POST, "lab/import-artifact") => {
+                let kind = string(&input, "kind")?;
+                let encoded = input["content"]
+                    .as_str()
+                    .filter(|value| value.len() <= 16 << 20)
+                    .ok_or_else(invalid)?;
+                let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+                coordinator
+                    .import_artifact(bytes, kind)
+                    .await
+                    .map(|artifact| json!(artifact))
+            }
+            (&Method::POST, "lab/drain") => {
+                coordinator
+                    .drain_device(device(&input)?, input["on"] != false)
+                    .await
+            }
+            (&Method::POST, "lab/revoke") => coordinator.revoke_device(device(&input)?).await,
+            (&Method::POST, "lab/device") => {
+                coordinator
+                    .device_report(device(&input)?)
+                    .await
+                    .map(|mut value| {
+                        if let Some(fields) = value.as_object_mut() {
+                            fields.remove("session_id");
+                        }
+                        value
+                    })
+            }
+            (&Method::POST, "lab/dry-run") => {
+                let contract: RoundContract = decode(input["contract"].clone())?;
+                contract
+                    .preview()
+                    .map(|r| json!({"digest":r.digest(),"contract":r.contract()}))
+            }
+            (&Method::POST, "lab/create") => {
+                let plan: ExperimentPlan = decode(input["plan"].clone())?;
+                coordinator.create_experiment(plan).await
+            }
+            (&Method::POST, "lab/experiment/start") => {
+                coordinator.start_experiment(experiment(&input)?).await
+            }
+            (&Method::POST, "lab/experiment/pause") => {
+                coordinator
+                    .pause_experiment(experiment(&input)?, true)
+                    .await
+            }
+            (&Method::POST, "lab/experiment/resume") => {
+                coordinator
+                    .pause_experiment(experiment(&input)?, false)
+                    .await
+            }
+            (&Method::POST, "lab/experiment/cancel") => {
+                coordinator.cancel_experiment(experiment(&input)?).await
+            }
+            (&Method::POST, "lab/experiment/finish") => {
+                coordinator.finish_after_round(experiment(&input)?).await
+            }
+            (&Method::POST, "lab/experiment/status") => {
+                let id = experiment(&input)?;
+                let rounds = coordinator
+                    .desktop_rounds(id.to_string())
+                    .await
+                    .map_err(bridge_error)?;
+                coordinator
+                    .experiment_status(id)
+                    .await
+                    .map(|status| json!({"status":status,"rounds":rounds}))
+            }
+            (&Method::GET, "fusion/state") => {
+                let catalog = coordinator.desktop_catalog().await.map_err(bridge_error)?;
+                let mut view = coordinator
+                    .desktop_fusion_catalog()
+                    .await
+                    .map_err(bridge_error)?;
+                view["builder"] = json!({"model":null,"datasets":catalog["datasets"],"reason":"NO_NATIVE_WORKER"});
+                return Ok(view);
+            }
+            (&Method::GET, "fusion/evaluation-runs") => coordinator.desktop_evaluations().await,
+            (&Method::POST, "fusion/evaluation-start") => {
+                let request: EvaluationRequest = decode(input["request"].clone())?;
+                coordinator.start_evaluation(request).await
+            }
+            (&Method::POST, "fusion/evaluation-cancel") => {
+                coordinator
+                    .cancel_desktop_evaluation(string(&input, "id")?.to_owned())
+                    .await
+            }
+            (&Method::POST, "fusion/evaluation-export") => {
+                coordinator
+                    .evaluation_evidence(string(&input, "id")?.to_owned())
+                    .await
+            }
+            (&Method::POST, "fusion/evaluation-trust") => {
+                coordinator
+                    .trust_evaluation_calibration(
+                        digest(&input, "id")?,
+                        input["trusted"].as_bool().ok_or_else(invalid)?,
+                    )
+                    .await
+            }
+            (&Method::POST, "fusion/assignment-control") if input["kind"] == "evaluation" => {
+                coordinator
+                    .control_evaluation(
+                        string(&input, "id")?.to_owned(),
+                        device(&input)?,
+                        string(&input, "action")?.to_owned(),
+                    )
+                    .await
+            }
+            (&Method::POST, "fusion/preview") => {
+                let request: TrainingRequest = decode(input["request"].clone())?;
+                coordinator.fusion_training_preview(request).await
+            }
+            (&Method::POST, "fusion/start") => {
+                let request: TrainingRequest = decode(input["request"].clone())?;
+                coordinator
+                    .start_fusion_training(request, digest(&input, "approved")?)
+                    .await
+            }
+            (&Method::POST, "fusion/memory-trust") => {
+                coordinator
+                    .trust_training_calibration(
+                        digest(&input, "id")?,
+                        input["trusted"].as_bool().ok_or_else(invalid)?,
+                    )
+                    .await
+            }
+            (&Method::POST, "fusion/training-evidence") => {
+                coordinator
+                    .training_round_evidence(string(&input, "id")?.to_owned())
+                    .await
+            }
+            _ => return Err(blocked()),
+        };
+        value.map_err(bridge_error)
+    }
+}
+
+fn capabilities() -> Value {
+    json!({
+        "owner":"rust","coordinator":"native_kc2_loopback_fixture",
+        "worker":"native_shadow_fixture","python_sidecar":"mock_probe","compute_onboarding":"pending",
+        "expert_fusion_model_execution":"pending","offload":"pending",
+        "native_admin_schema":1,"legacy_gui_experiment_creation":"pending","node_delegation":false
+    })
+}
+
+fn worker_view(state: &Inner) -> Value {
+    let Some(native) = &state.worker else {
+        return Value::Null;
+    };
+    let observed = native.runtime.snapshot();
+    json!({
+        "owner":"rust","mode":"shadow","device_id":native.runtime.device(),
+        "state":observed.phase,"live":observed.live,"connected":observed.connected,
+        "ready":false,"runtime_ready":observed.ready,"registration":observed.registration,
+        "runtime_checked_at_ms":observed.runtime_checked_at_ms,"runtime_error":observed.runtime_error,
+        "last_error":observed.last_error,"last_heartbeat_at_ms":observed.last_heartbeat_at_ms,
+        "connection_epoch":observed.connection_epoch,"training_invocations":observed.training_invocations,
+        "optimizer_steps":observed.optimizer_steps,"python_backend":"mock","task":observed.active_task
+    })
+}

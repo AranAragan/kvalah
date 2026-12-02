@@ -515,6 +515,14 @@ async function turnCheckpoint(chat,user,send){
   }catch(e){if(!chat.checkpointWarned){chat.checkpointWarned=true;send('warning',{text:tr('srv.checkpointsUnavailable',{error:e.message})});}}
 }
 async function chatTurn(req,res,input){
+  const timings=process.env.KVALAH_DESKTOP_TIMINGS==='1'?
+    {start:performance.now(),context_us:0,provider_us:0,tools_us:0,persistence_us:0}:null;
+  const elapsed=()=>timings?performance.now():0;
+  const mark=(phase,start)=>{if(timings)timings[phase]+=(performance.now()-start)*1000;};
+  const save=async record=>{
+    const start=elapsed();
+    try{return await persist(record);}finally{mark('persistence_us',start);}
+  };
   if(active.size)throw Error(tr('busy.stopFirst'));
   const chat=chats.find(c=>c.id===input.chatId);if(!chat)throw Error(tr('srv.chatNotFound'));
   const conf={...settings,model:input.model||settings.model,agent:input.agent!==false};
@@ -576,8 +584,10 @@ async function chatTurn(req,res,input){
     send('start',{runId:run.id,user,title:chat.title,model:conf.model,toolMode:conf.agent?conf.toolMode:null});
     if(chat.project)send('project',{project:chat.project});
     if(conf.agent)await turnCheckpoint(chat,user,send);
-    await persist(chat);
+    await save(chat);
+    const buildStarted=elapsed();
     const messages=await buildMessages(chat,caps,conf);
+    mark('context_us',buildStarted);
     const nativeTools=conf.agent&&conf.toolMode==='native'?activeTools():[];
     const ratio=()=>settings.tokenRatios?.[conf.model]||1;
     run.resultChars=Math.max(4000,Math.floor((conf.context-predictTokens(conf.context))*0.28*3/ratio()));
@@ -585,12 +595,15 @@ async function chatTurn(req,res,input){
     for(let step=0;step<conf.maxSteps;step++){
       if(run.controller.signal.aborted)throw Error(tr('srv.stoppedByUser'));
       send('status',{text:tr(step?'status.analyzing':'status.preparing'),step:step+1});
+      const compactStarted=elapsed();
       const compacted=composition?messages:compactMessages(messages,conf.context,nativeTools,chat,{ratio:ratio(),onTruncate:p=>{if(p)run.readHashes?.delete(p);else run.readHashes?.clear();}});
       const outgoing=conf.toolMode==='text'?toTextProtocol(compacted):compacted;
+      mark('context_us',compactStarted);
       assistant={id:randomUUID(),role:'assistant',content:'',thinking:'',time:Date.now(),model:conf.model};
       chat.messages.push(assistant);send('assistant',{message:assistant});
       let calls=[],last=null;
       const signal=run.controller.signal;
+      const generationStarted=elapsed();
       const unlease=await (composition?compute:computeGate).lease({label:'chat',signal});
       try{
         if(composition){
@@ -619,7 +632,7 @@ async function chatTurn(req,res,input){
           else if(event.type==='done')last=event;
         }
         }
-      }finally{await unlease(!!last);}
+      }finally{await unlease(!!last);mark('provider_us',generationStarted);}
       if(!last)throw Error(tr('srv.streamBroken'));
       const st=last.stats||{};
       assistant.stats={tokens:st.tokens,tps:st.tokens&&st.evalSeconds?Math.round(st.tokens/st.evalSeconds*10)/10:null,promptTokens:st.promptTokens,seconds:Math.round((st.seconds||0)*10)/10,context:conf.context,
@@ -667,17 +680,19 @@ async function chatTurn(req,res,input){
         if(!skipped){
           send('tool',{id,name,args:call.function?.arguments,status:'running'});
           const cwd=run.conf.workspace,requested=structuredClone(call);
+          const toolStarted=elapsed();
           try{
             if(await repeatBlocked(chat,requested,cwd,nativeDesktop)){result={blocked:true,error:'Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход.'};blocked=true;}
             else result=await execute(call,run,send);
           }catch(e){if(run.controller.signal.aborted)throw e;result={error:e.message};}
+          finally{mark('tools_us',toolStarted);}
           await rememberResult(chat,requested,cwd,result,nativeDesktop);
           if(result?.denied)denied=true;
         }
         const record={id,role:'tool',tool_name:name,tool_call_id:call.id,content:JSON.stringify(result??{}),time:Date.now(),args:call.function?.arguments,...(skipped?{skipped:true}:{})};
         chat.messages.push(record);messages.push({role:'tool',tool_name:name,tool_call_id:call.id,content:record.content});
         if(!skipped)send('tool_result',{id,result});
-        await persist(chat);
+        await save(chat);
       }
       if(denied||blocked){stopReason=denied?'denied':'repeated_error';const text=tr(denied?'srv.deniedStop':'srv.repeatedStop');chat.messages.push({id:randomUUID(),role:'activity',content:text,time:Date.now(),error:true});send('warning',{text});completed=true;break;}
     }
@@ -696,7 +711,15 @@ async function chatTurn(req,res,input){
     const msg=code==='MODEL_CANCELLED'?tr('srv.replyStopped'):code==='MODEL_TIMEOUT'?tr('srv.timeout',{minutes:e.minutes}):e.message;
     chat.messages.push({id:randomUUID(),role:'activity',content:msg,time:Date.now(),error:true,...(code?{code}:{})});
     send('error',{message:msg,code});
-  }finally{clearInterval(heartbeat);active.delete(run.id);chat.updated=Date.now();await persist(chat).catch(()=>{});await persistSettings().catch(()=>{});res.end();}
+  }finally{
+    clearInterval(heartbeat);active.delete(run.id);chat.updated=Date.now();await save(chat).catch(()=>{});await persistSettings().catch(()=>{});
+    if(timings){
+      const {start,...phases}=timings;
+      console.error(JSON.stringify({event:'agent_timings',owner:nativeDesktop?'node-rust-bridge':'node',
+        ...phases,runtime_us:(performance.now()-start)*1000,...(!nativeDesktop?{ipc_us:0}:{})}));
+    }
+    res.end();
+  }
 }
 function validToken(value){
   if(typeof value!=='string'||value.length!==TOKEN.length)return false;

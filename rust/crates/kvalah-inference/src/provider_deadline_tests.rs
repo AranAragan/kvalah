@@ -1,0 +1,188 @@
+use super::{Endpoint, Kind, Provider};
+use crate::{Failure, Invocation};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Bytes, Frame, Incoming},
+};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::mpsc};
+use tokio_util::sync::CancellationToken;
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+async fn fixture<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handler = Arc::new(handler);
+    let job = tokio::spawn(async move {
+        let mut children = tokio::task::JoinSet::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handler = handler.clone();
+            children.spawn(async move {
+                let service = hyper::service::service_fn(|req| async {
+                    Ok::<_, Infallible>(handler(req).await)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+            while children.try_join_next().is_some() {}
+        }
+    });
+    (base, job)
+}
+
+fn input() -> Value {
+    json!({"model":"fixture","messages":[{"role":"user","content":"test"}],
+       "options":{"context":4096,"maxTokens":16,"temperature":0}})
+}
+
+fn provider(kind: Kind, base: String, peer: bool) -> Provider {
+    Provider::open(Endpoint {
+        kind,
+        base,
+        api_key: String::new(),
+        peer_token: if peer {
+            "fixture credential".into()
+        } else {
+            String::new()
+        },
+        local_only: !peer,
+    })
+    .unwrap()
+}
+
+fn full(status: StatusCode, text: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .body(Full::new(Bytes::from_static(text.as_bytes())).boxed_unsync())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn compatibility_retry_and_forwarded_peer_budget_keep_one_native_deadline() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let sampled = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let (url, job) = fixture({
+        let attempts = attempts.clone();
+        let sampled = sampled.clone();
+        move |req| {
+            let sampled = sampled.clone();
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let remaining = req.headers()["x-kvalah-model-budget-ms"]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                sampled.lock().unwrap().push(remaining);
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    full(StatusCode::BAD_REQUEST, "unsupported stream_options")
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    full(StatusCode::OK, "data: [DONE]\n\n")
+                }
+            }
+        }
+    })
+    .await;
+    let client = provider(Kind::Openai, url, true);
+    let (send, _receive) = mpsc::channel(4);
+    let result = client
+        .generate_in(
+            &input(),
+            Invocation::with_window(Duration::from_millis(900), CancellationToken::new()),
+            send,
+        )
+        .await;
+    assert_eq!(result, Err(Failure::ModelTimeout));
+    let budgets = sampled.lock().unwrap();
+    assert_eq!(budgets.len(), 2);
+    assert!(budgets[1] + 50 < budgets[0] && budgets[0] <= 900);
+    job.abort();
+}
+
+#[tokio::test]
+async fn pauses_between_tokens_use_the_original_native_deadline() {
+    let (url, job) = fixture(|_| async {
+        let stream = futures_util::stream::unfold(0, |i| async move {
+            match i {
+                0 => Some((
+                    Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                        b"{\"message\":{\"content\":\"first\"}}\n",
+                    ))),
+                    1,
+                )),
+                1 => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Some((Ok(Frame::data(Bytes::from_static(b"{\"done\":true}\n"))), 2))
+                }
+                _ => None,
+            }
+        });
+        Response::new(StreamBody::new(stream).boxed_unsync())
+    })
+    .await;
+    let client = provider(Kind::Ollama, url, false);
+    let (send, mut receive) = mpsc::channel(4);
+    let result = client
+        .generate_in(
+            &input(),
+            Invocation::with_window(Duration::from_millis(800), CancellationToken::new()),
+            send,
+        )
+        .await;
+    assert_eq!(result, Err(Failure::ModelTimeout));
+    assert_eq!(receive.recv().await.unwrap()["text"], "first");
+    assert!(receive.recv().await.is_none());
+    job.abort();
+}
+
+#[tokio::test]
+async fn local_openai_retry_preserves_its_original_timer() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (url, job) = fixture({
+        let attempts = attempts.clone();
+        move |_| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 100 } else { 1200 }))
+                    .await;
+                if attempt == 0 {
+                    full(StatusCode::BAD_REQUEST, "response_format unsupported")
+                } else {
+                    full(StatusCode::OK, "data: [DONE]\n\n")
+                }
+            }
+        }
+    })
+    .await;
+    let client = provider(Kind::Openai, url, false);
+    let (send, _receive) = mpsc::channel(4);
+    let result = client
+        .generate_in(
+            &input(),
+            Invocation::with_window(Duration::from_millis(800), CancellationToken::new()),
+            send,
+        )
+        .await;
+    assert_eq!(result, Err(Failure::ModelTimeout));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    job.abort();
+}

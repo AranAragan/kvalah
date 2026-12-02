@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {APP} from '../../../test/helpers.mjs';
+
+export async function startNative(binary,{data,env={}}){
+  await fs.mkdir(data,{recursive:true});
+  await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+  const child=spawn(binary,[data,'--http'],{
+    env:{...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',...env},
+    stdio:['pipe','pipe','pipe'],windowsHide:true
+  });
+  const exit=once(child,'exit');
+  let log='';
+  child.stderr.on('data',chunk=>{log=(log+chunk).slice(-50000);});
+  const lines=createInterface({input:child.stdout});
+  const ready=await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{child.kill();reject(Error('Rust HTTP startup expired: '+log));},20000);
+    child.once('error',e=>{clearTimeout(timer);reject(e);});
+    child.once('exit',code=>{clearTimeout(timer);reject(Error('Rust HTTP exited '+code+': '+log));});
+    lines.once('line',line=>{
+      clearTimeout(timer);
+      try{resolve(JSON.parse(line));}catch(error){reject(error);}
+    });
+  });
+  lines.close();
+  child.stdout.resume();
+  assert.equal(ready.pid,child.pid);
+  assert.equal(ready.backend,'rust');
+  const request=(route,payload,options={})=>fetch(ready.origin+route,{
+    method:options.method??(payload===undefined?'GET':'POST'),
+    headers:{Origin:ready.origin,'X-Local-Token':ready.token,'Content-Type':'application/json',...options.headers},
+    ...(payload===undefined?{}:{body:JSON.stringify(payload)}),
+    signal:AbortSignal.timeout(15000)
+  });
+  async function api(route,payload,options){
+    const res=await request(route,payload,options);
+    const body=await res.json();
+    assert.equal(res.headers.get('x-kvalah-backend'),'rust');
+    return {status:res.status,body};
+  }
+  async function turn(input,onEvent=()=>{},route='/api/chat'){
+    const res=await request(route,input);
+    assert.equal(res.status,200,route);
+    assert.equal(res.headers.get('x-kvalah-backend'),'rust');
+    const events=[],decoder=new TextDecoder();
+    let buffer='';
+    for await(const bytes of res.body){
+      buffer+=decoder.decode(bytes,{stream:true});
+      let pos;
+      while((pos=buffer.indexOf('\n'))>=0){
+        const record=JSON.parse(buffer.slice(0,pos));
+        buffer=buffer.slice(pos+1);
+        events.push(record);
+        await onEvent(record,api);
+      }
+    }
+    assert.equal(buffer,'');
+    return events;
+  }
+  return {pid:child.pid,api,turn,log:()=>log,stop:async()=>{
+    if(child.exitCode===null)child.stdin.end();
+    const [code]=await exit;
+    assert.equal(code,0,log);
+  }};
+}

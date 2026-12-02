@@ -2,6 +2,7 @@
 //! Experimental KC2 Coordinator for isolated loopback profiles.
 
 mod api;
+mod desktop;
 mod enrollment;
 mod evaluation;
 mod lease;

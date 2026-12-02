@@ -1,8 +1,6 @@
 use crate::Failure;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -40,15 +38,7 @@ impl PoolPlan {
         {
             return Err(invalid);
         }
-        let mut magic = [0u8; 24];
-        File::open(&self.model)
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .map_err(|_| invalid)?;
-        let version = u32::from_le_bytes(magic[4..8].try_into().unwrap());
-        let tensors = u64::from_le_bytes(magic[8..16].try_into().unwrap());
-        if &magic[..4] != b"GGUF" || !(2..=3).contains(&version) || tensors == 0 {
-            return Err(invalid);
-        }
+        crate::gguf::inspect_file(&self.model).map_err(|_| invalid)?;
         let mut args = vec![
             "-m".into(),
             self.model.to_str().ok_or(invalid)?.into(),

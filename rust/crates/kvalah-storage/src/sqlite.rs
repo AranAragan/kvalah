@@ -91,6 +91,10 @@ impl ReadOnly {
     pub fn connection(&self) -> &Connection {
         &self.0
     }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.0
+    }
 }
 
 pub(crate) fn connect(file: &Path, flags: OpenFlags) -> Result<Connection> {

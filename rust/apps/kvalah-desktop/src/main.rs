@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+mod http;
 mod ownership;
 
 const LIMIT: usize = 32 << 20;
@@ -141,13 +142,35 @@ async fn read_frame(input: &mut BufReader<tokio::io::Stdin>) -> io::Result<Optio
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = profile(Path::new(
-        &args
+    let first = args
+        .next()
+        .ok_or_else(|| io::Error::other("missing lab profile"))?;
+    #[cfg(unix)]
+    if first == "guard-sidecar" {
+        let program = args
             .next()
-            .ok_or_else(|| io::Error::other("missing lab profile"))?,
-    ))?;
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| io::Error::other("absolute Sidecar path required"))?;
+        let owner = args
+            .next()
+            .and_then(|value| value.to_str()?.parse::<u32>().ok())
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| io::Error::other("missing Sidecar owner"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected Sidecar guard argument"));
+        }
+        return kvalah_platform::guard_sidecar(&program, owner);
+    }
+    let path = profile(Path::new(&first))?;
     let mut inference_only = false;
     if let Some(mode) = args.next() {
+        if mode == "--http" {
+            if args.next().is_some() {
+                return Err(io::Error::other("unexpected HTTP argument"));
+            }
+            return http::serve(&path).await;
+        }
         if mode == "--resource-owner" {
             let name = args
                 .next()

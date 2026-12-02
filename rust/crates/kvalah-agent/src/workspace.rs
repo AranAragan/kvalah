@@ -7,7 +7,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Component, Path};
 
 const MAX_BYTES: u64 = 16 << 20;
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     Sha256Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
 }
 pub struct Workspace {
@@ -27,7 +27,7 @@ impl Workspace {
             root: Directory::open(path).map_err(Error::other)?,
         })
     }
-    fn dir(&self, path: &Path, create: bool) -> Result<Option<Directory>> {
+    pub(crate) fn dir(&self, path: &Path, create: bool) -> Result<Option<Directory>> {
         let mut parent = None;
         for part in path.components() {
             let Component::Normal(name) = part else {
@@ -52,14 +52,21 @@ impl Workspace {
         Ok((self.dir(path.parent().ok_or_else(invalid)?, create)?, name))
     }
     pub fn read(&self, path: &Path) -> Result<Value> {
-        let (parent, name) = self.parent(path, false)?;
-        let bytes = parent
-            .as_ref()
-            .unwrap_or(&self.root)
-            .read(name, 2_000_000)
-            .map_err(Error::other)?
+        let bytes = self
+            .read_bytes(path, 2_000_000)?
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "file not found"))?;
         Ok(json!({"base64":STANDARD.encode(&bytes),"sha256":digest(&bytes)}))
+    }
+    pub fn read_bytes(&self, path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+        let (parent, name) = self.parent(path, false)?;
+        parent
+            .as_ref()
+            .unwrap_or(&self.root)
+            .read(name, max)
+            .map_err(Error::other)
+    }
+    pub(crate) fn root(&self) -> &Directory {
+        &self.root
     }
     pub fn create_project(&self, path: &Path) -> Result<Value> {
         let (parent, name) = self.parent(path, true)?;
@@ -101,7 +108,15 @@ impl Workspace {
         let bytes = next
             .map(|s| STANDARD.decode(s).map_err(Error::other))
             .transpose()?;
-        if bytes.as_ref().is_some_and(|b| b.len() as u64 > MAX_BYTES) {
+        self.change_bytes(path, expected, bytes.as_deref())
+    }
+    pub fn change_bytes(
+        &self,
+        path: &Path,
+        expected: Option<&str>,
+        bytes: Option<&[u8]>,
+    ) -> Result<Value> {
+        if bytes.is_some_and(|b| b.len() as u64 > MAX_BYTES) {
             return Err(Error::other("file exceeds edit limit"));
         }
         let (parent, name) = self.parent(path, expected.is_none() && bytes.is_some())?;
@@ -112,8 +127,8 @@ impl Workspace {
             return Err(Error::other("file changed since approved read"));
         }
         match bytes {
-            Some(b) if before.is_none() => dir.create(name, &b),
-            Some(b) => dir.replace(name, &b),
+            Some(b) if before.is_none() => dir.create(name, b),
+            Some(b) => dir.replace(name, b),
             None if before.is_some() => dir.remove(name),
             None => return Err(Error::new(ErrorKind::NotFound, "file not found")),
         }
