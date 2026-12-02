@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::Cursor;
 
+mod reduction;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LabVariant {

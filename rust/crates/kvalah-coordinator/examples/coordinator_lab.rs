@@ -89,6 +89,9 @@ enum Command {
     Finish {
         id: ExperimentId,
     },
+    Aggregate {
+        id: ExperimentId,
+    },
     Executor {
         id: ExperimentId,
         stage: RoundStage,
@@ -146,6 +149,7 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
         Command::Cancel { id } => app.cancel_experiment(id).await,
         Command::Retry { id } => app.retry_round(id).await,
         Command::Finish { id } => app.finish_after_round(id).await,
+        Command::Aggregate { id } => app.aggregate_compute(id).await,
         Command::Executor {
             id,
             stage,

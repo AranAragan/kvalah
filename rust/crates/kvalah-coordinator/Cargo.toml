@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 kvalah-core.workspace = true
+kvalah-fusion = { path = "../kvalah-fusion" }
 kvalah-protocol.workspace = true
 kvalah-scheduler = { path = "../kvalah-scheduler" }
 kvalah-security = { path = "../kvalah-security" }

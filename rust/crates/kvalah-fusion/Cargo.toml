@@ -1,0 +1,21 @@
+[package]
+name = "kvalah-fusion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kvalah-core.workspace = true
+kvalah-protocol.workspace = true
+kvalah-security = { path = "../kvalah-security" }
+kvalah-storage = { path = "../kvalah-storage" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

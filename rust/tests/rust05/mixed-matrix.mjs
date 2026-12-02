@@ -7,6 +7,9 @@ import {createCoordinatorService} from '../../../compute/coordinator/service.mjs
 import {buildDataset,parseJSONL} from '../../../compute/datasets/engine.mjs';
 import {createGovernor} from '../../../compute/governor/governor.mjs';
 import {canonicalJSON,hashJSON,sha256} from '../../../compute/protocol/hash.mjs';
+import {fedavg} from '../../../compute/protocol/aggregate.mjs';
+import {getProfile} from '../../../compute/protocol/schema.mjs';
+import {decode,encode} from '../../../compute/protocol/safetensors.mjs';
 import {createClient,pairingString} from '../../../compute/worker/client.mjs';
 import {createIdentity,fileSecretBox} from '../../../compute/worker/identity.mjs';
 import {pairWithCoordinator} from '../../../compute/worker/pair.mjs';
@@ -21,6 +24,7 @@ assert.ok(coordinator&&workerBinary&&python&&output);
 const base=fs.realpathSync.native(os.tmpdir());
 const root=fs.mkdtempSync(path.join(base,'kvalah-rust05-'));
 const profile='tiny-test-ffa-r4';
+const actualReducer=process.env.KVALAH_RUST06_REDUCER==='1';
 const results=[];
 
 async function nodeWorker(home,pairing,approve){
@@ -151,8 +155,19 @@ async function run(engine,faults,label){
       },'two accepted Rust Coordinator contributions',60000);
       assert.equal(accepted.round.accepted.length,2);
       assert.deepEqual(accepted.cursor,plan.cursor);
-      for(const stage of ['AGGREGATING','EVALUATING','COMMITTED'])
-        final=await rust.command({op:'executor',id:e.id,stage,checkpoint:stage==='COMMITTED'?parent:null});
+      if(actualReducer){
+        const cas=digest=>fs.readFileSync(path.join(home,'control','coordinator','cas',digest.slice(0,2),digest));
+        const updates=accepted.round.accepted.map(u=>({id:u.task_id,weight:u.weight,tensors:decode(cas(u.payload_sha)).tensors}));
+        const node=fedavg(decode(cas(parent)).tensors,updates,getProfile(profile));
+        const expected=encode(node.tensors,{kind:'kvalah-ffa-adapter',profile,round:'1'});
+        final=await rust.command({op:'aggregate',id:e.id});
+        assert.equal(final.round.checkpoint_hash,sha256(expected));
+        assert.deepEqual(cas(final.round.checkpoint_hash),expected);
+        assert.deepEqual(await rust.command({op:'aggregate',id:e.id}),final);
+      }else{
+        for(const stage of ['AGGREGATING','EVALUATING','COMMITTED'])
+          final=await rust.command({op:'executor',id:e.id,stage,checkpoint:stage==='COMMITTED'?parent:null});
+      }
       assert.deepEqual(final.cursor,plan.next_cursor);
     }else{
       final=await eventually(async()=>{
@@ -189,7 +204,8 @@ async function run(engine,faults,label){
       accepted:stock.tasks_accepted,reconcile:node.w.state.outbox,timings:node.timings,metrics:stock},
       rust:{process_startup_ms:processStartup,versions,continuity:checkpoints,payload_sha256:digest,
         trained_steps:2,publish_state:stored[0].record.state},
-      result:rust?{cursor:final.cursor,round:final.round.state,executor:'synthetic'}:{committed_rounds:final.committed_rounds}};
+      result:rust?{cursor:final.cursor,round:final.round.state,executor:actualReducer?'fedavg':'synthetic',
+        ...(actualReducer?{checkpoint_sha256:final.round.checkpoint_hash,oracle_equal:true}: {})}:{committed_rounds:final.committed_rounds}};
     console.log(engine,label,'mixed pair PASS');
     return observation;
   }catch(error){

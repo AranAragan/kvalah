@@ -751,6 +751,7 @@ dependencies = [
  "http",
  "icu_normalizer",
  "kvalah-core",
+ "kvalah-fusion",
  "kvalah-platform",
  "kvalah-protocol",
  "kvalah-scheduler",
@@ -797,6 +798,19 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kvalah-fusion"
+version = "0.1.0"
+dependencies = [
+ "kvalah-core",
+ "kvalah-protocol",
+ "kvalah-security",
+ "kvalah-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

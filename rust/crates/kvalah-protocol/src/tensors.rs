@@ -396,6 +396,34 @@ pub fn write_tensors(
     Ok(())
 }
 
+/// Write the canonical prefix and return the exact byte length including the
+/// payload. The caller must supply the tensor bytes in canonical name order.
+pub fn write_tensor_header(
+    mut writer: impl Write,
+    specs: &[TensorSpec],
+    layout: Layout,
+    metadata: Option<&Metadata>,
+    max_bytes: u64,
+) -> Result<u64> {
+    if specs.len() > MAX_TENSORS || specs.is_empty() || specs.iter().any(|s| s.dtype != "F32") {
+        return Err(invalid("invalid F32 tensor descriptors"));
+    }
+    let mut ordered: Vec<_> = specs.iter().collect();
+    ordered.sort_unstable_by(|a, b| name_order(&a.name, &b.name));
+    let (header, bytes) = tensor_header(
+        ordered
+            .iter()
+            .map(|s| (s.name.as_str(), s.shape.as_slice())),
+        layout,
+        metadata,
+    )?;
+    if bytes > max_bytes {
+        return Err(too_large());
+    }
+    writer.write_all(&header).map_err(io_failure)?;
+    Ok(bytes)
+}
+
 pub fn verify_file(
     reader: &mut (impl Read + Seek),
     size: u64,
