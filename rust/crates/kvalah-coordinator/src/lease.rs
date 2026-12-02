@@ -144,6 +144,7 @@ impl Coordinator {
                 .ok_or_else(||err(ErrorCode::InvalidSchema,"invalid traffic budget"))).transpose()?;
             if d.status["drain"]==true { return Ok((no_task("drained",30),false)); }
             if crate::evaluation::active(fusion, &device, at)? {return Ok((no_task("evaluation_in_progress",5),false));}
+            if crate::training::active(fusion, &device, at)? {return Ok((no_task("fusion_training_in_progress",5),false));}
             if d.caps["preflight_ok"]!=true { return Ok((no_task("preflight_required",30),false)); }
             let mut active=tx.prepare("SELECT e.id,e.current_round,r.attempt,r.deadline_at,e.config_hash,e.frozen_a_hash FROM experiments e
                 JOIN rounds r ON r.experiment_id=e.id AND r.idx=e.current_round

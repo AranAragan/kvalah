@@ -40,6 +40,59 @@ pub struct Selection {
     pub bytes: Vec<u8>,
 }
 
+/// Read a contiguous window from a previously audited, immutable manifest.
+pub fn train_window(
+    manifest: &Value,
+    start: usize,
+    count: usize,
+    mut read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+) -> Result<Vec<TrainRow>> {
+    let invalid = || {
+        error(
+            ErrorCode::DatasetInvalid,
+            "Train window differs from the registered manifest",
+        )
+    };
+    let stop = start.checked_add(count).ok_or_else(invalid)?;
+    let list: Vec<Reference> =
+        serde_json::from_value(manifest["shards"]["train"].clone()).map_err(|_| invalid())?;
+    let mut offset = 0_usize;
+    let mut selected = Vec::new();
+    for (index, reference) in list.iter().enumerate() {
+        let end = offset.checked_add(reference.rows).ok_or_else(invalid)?;
+        if end > start && offset < stop {
+            let raw = read(reference.sha256)?;
+            if raw.len() > MAX_PAYLOAD || sha256(&raw) != reference.sha256 {
+                return Err(invalid());
+            }
+            let data: Shard = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            if data.split != "train"
+                || data.index != index
+                || data.rows.len() != reference.rows
+                || data.dataset_id != manifest["dataset_id"]
+                || data.revision != manifest["revision"]
+            {
+                return Err(invalid());
+            }
+            selected.extend(
+                data.rows
+                    .into_iter()
+                    .skip(start.saturating_sub(offset))
+                    .take(stop.min(end) - offset.max(start))
+                    .map(|r| r.training),
+            );
+        }
+        offset = end;
+        if offset >= stop {
+            break;
+        }
+    }
+    if selected.len() != count {
+        return Err(invalid());
+    }
+    Ok(selected)
+}
+
 /// Recompute the immutable group audit from all three splits while retaining
 /// only the requested holdout rows. Never provide Train bytes to Evaluation.
 pub fn select_for_evaluation(

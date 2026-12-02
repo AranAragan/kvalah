@@ -12,8 +12,8 @@ use kvalah_storage::{FusionFeature, StreamLayout};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
-mod control;
-mod provision;
+pub(crate) mod control;
+pub(crate) mod provision;
 #[cfg(test)]
 mod tests;
 pub use provision::EvaluationRequest;
@@ -22,7 +22,7 @@ const LEASE_MS: u64 = 90_000;
 const DEADLINE_MS: u64 = 7_200_000;
 const MAX_ATTEMPTS: u64 = 3;
 
-fn exists(db: &Connection, table: &str) -> Result<bool> {
+pub(crate) fn exists(db: &Connection, table: &str) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
         [table],
@@ -66,7 +66,7 @@ fn record_value(value: &impl Serialize) -> Result<Value> {
         .map_err(|_| err(ErrorCode::InvalidSchema, "invalid evaluation state"))
 }
 
-fn uuid() -> Result<String> {
+pub(crate) fn uuid() -> Result<String> {
     let mut data = random::<16>()?;
     data[6] = (data[6] & 15) | 64;
     data[8] = (data[8] & 63) | 128;
@@ -81,12 +81,12 @@ fn uuid() -> Result<String> {
     ))
 }
 
-fn safe<T: DeserializeOwned>(value: &Value) -> Result<T> {
+pub(crate) fn safe<T: DeserializeOwned>(value: &Value) -> Result<T> {
     serde_json::from_value(value.clone())
         .map_err(|_| err(ErrorCode::InvalidSchema, "invalid evaluation identity"))
 }
 
-fn snapshot(tx: &Connection, id: &DeviceId, d: &Device, at: u64) -> Result<Value> {
+pub(crate) fn snapshot(tx: &Connection, id: &DeviceId, d: &Device, at: u64) -> Result<Value> {
     let signed=tx.query_row("SELECT EXISTS(SELECT 1 FROM kvalah_coordinator_heartbeat_v1 WHERE device_id=? AND session_id=?)",
         params![id.as_str(),d.session],|r|r.get::<_,bool>(0)).map_err(sql_error)?;
     let age = d.heartbeat.and_then(|last| at.checked_sub(last));
@@ -199,6 +199,63 @@ fn verify(
         (original - LEASE_MS).try_into()?,
         &m["memory_profile"]["runtime"],
     )
+}
+
+pub(crate) fn verified_validation(
+    tx: &Connection,
+    id: &str,
+    identity: &LabIdentity,
+) -> Result<(Value, Value)> {
+    let raw = tx
+        .query_row(
+            "SELECT r.device,r.assignment,r.config,l.receipt_sha256,l.receipt
+        FROM fusion_evaluation_runs_v1 r JOIN fusion_evaluation_leases_v1 l ON l.id=r.assignment
+        WHERE r.id=? AND r.status='COMPLETE' AND l.status='COMPLETE'",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| {
+            err(
+                ErrorCode::NotFound,
+                "completed signed Validation is unavailable",
+            )
+        })?;
+    let device: DeviceId = raw.0.parse()?;
+    let assignment = verify(&lease(tx, &raw.1)?, &raw.1, &device, identity)?;
+    if assignment.split() != Split::Validation || assignment.manifest()["operation"] != "evaluate" {
+        return Err(err(
+            ErrorCode::ForbiddenScope,
+            "only signed heldout Validation may drive the Quality Gate",
+        ));
+    }
+    let prior: Value = decode(&raw.2)?;
+    let key = prior["worker_signing_key"].as_str().ok_or_else(|| {
+        err(
+            ErrorCode::BadSignature,
+            "missing queued Validation identity",
+        )
+    })?;
+    if assignment.manifest()["worker_signing_key"] != key
+        || sha256(&canonical(&decode::<Value>(&raw.4)?)?).to_string() != raw.3
+    {
+        return Err(err(
+            ErrorCode::HashMismatch,
+            "stored Validation signature or receipt identity differs",
+        ));
+    }
+    let normalized =
+        assignment.verify_receipt(raw.4.as_bytes(), &PublicIdentity::from_spki_b64(key)?)?;
+    Ok((assignment.manifest().clone(), normalized))
 }
 
 fn approved(
@@ -436,7 +493,7 @@ impl Coordinator {
             tx.execute("INSERT INTO fusion_evaluation_leases_v1(id,run,device,session,status,expiry,deadline,envelope,progress)
                 VALUES (?,?,?,?,'LEASED',?,?,?,?)",params![id,run,device.as_str(),session,at+LEASE_MS,at+DEADLINE_MS,
                 record(&envelope)?,record(&json!({"phase":"DOWNLOADING","rows":0,"pass":null}))?]).map_err(sql_error)?;
-            if !f["runtime_evidence"].is_null(){Control::create(tx,&id,&device,at)?;}
+            if !f["runtime_evidence"].is_null(){Control::create(tx,&id,&device,"evaluation",at)?;}
             tx.execute("UPDATE fusion_evaluation_runs_v1 SET status='RUNNING',assignment=?,reason=NULL,updated=? WHERE id=?",
                 params![id,at,run]).map_err(sql_error)?;
             Ok(json!({"task":envelope,"public_key":identity.public}))

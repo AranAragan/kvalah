@@ -5,9 +5,12 @@ mod api;
 mod enrollment;
 mod evaluation;
 mod lease;
+mod legacy_fusion;
+pub mod peer;
 mod plan;
 #[cfg(test)]
 mod tests;
+mod training;
 mod updates;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -40,6 +43,7 @@ use zeroize::Zeroizing;
 pub use api::{Route, route};
 pub use evaluation::EvaluationRequest;
 pub use plan::{ExperimentPlan, LabVariant, RoundStage};
+pub use training::TrainingRequest;
 
 pub const MAX_JSON: usize = 64 * 1024;
 pub const MAX_UPDATE: usize = 8 * 1024 * 1024;
@@ -105,6 +109,9 @@ pub struct Coordinator {
     ready: AtomicBool,
     degraded: AtomicBool,
     evaluation_enabled: AtomicBool,
+    training_enabled: AtomicBool,
+    fusion_reducer: tokio::sync::Mutex<()>,
+    legacy_fusion_enabled: AtomicBool,
     challenges: Mutex<HashMap<String, u64>>,
     limits: Mutex<HashMap<String, api::Bucket>>,
 }
@@ -159,6 +166,9 @@ impl Coordinator {
             ready: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             evaluation_enabled: AtomicBool::new(false),
+            training_enabled: AtomicBool::new(false),
+            fusion_reducer: tokio::sync::Mutex::new(()),
+            legacy_fusion_enabled: AtomicBool::new(false),
             challenges: Mutex::default(),
             limits: Mutex::default(),
         });

@@ -5,7 +5,7 @@ const ADMIN_PAUSE_MS: u64 = 120_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub(super) enum State {
+pub(crate) enum State {
     Running,
     PauseRequested,
     Paused,
@@ -15,17 +15,17 @@ pub(super) enum State {
 }
 
 impl State {
-    pub(super) fn terminal(self) -> bool {
+    pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Cancelled | Self::RestartRequired)
     }
 }
 
 #[derive(Serialize)]
-pub(super) struct Control {
+pub(crate) struct Control {
     id: String,
     device: String,
     kind: String,
-    pub(super) state: State,
+    pub(crate) state: State,
     revision: u64,
     hold_until: Option<u64>,
     reason: Option<String>,
@@ -33,7 +33,7 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub(super) fn read(db: &Connection, id: &str, at: u64) -> Result<Option<Self>> {
+    pub(crate) fn read(db: &Connection, id: &str, at: u64) -> Result<Option<Self>> {
         let raw = db.query_row("SELECT device,kind,state,revision,hold_until,reason,changed_at FROM fusion_assignment_controls_v1 WHERE id=?",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,String>(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))
             .optional().map_err(sql_error)?;
@@ -82,13 +82,22 @@ impl Control {
         Ok(())
     }
 
-    pub(super) fn create(db: &Connection, id: &str, device: &DeviceId, at: u64) -> Result<()> {
-        db.execute("INSERT INTO fusion_assignment_controls_v1 VALUES (?,?,'evaluation','RUNNING',0,NULL,NULL,?)",
-            params![id,device.as_str(),at]).map_err(sql_error)?;
+    pub(crate) fn create(
+        db: &Connection,
+        id: &str,
+        device: &DeviceId,
+        kind: &str,
+        at: u64,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO fusion_assignment_controls_v1 VALUES (?,?,?,'RUNNING',0,NULL,NULL,?)",
+            params![id, device.as_str(), kind, at],
+        )
+        .map_err(sql_error)?;
         Ok(())
     }
 
-    pub(super) fn command(&mut self, db: &Connection, action: &str, at: u64) -> Result<()> {
+    pub(crate) fn command(&mut self, db: &Connection, action: &str, at: u64) -> Result<()> {
         let (from, to, reason) = match action {
             "pause" => (Some(State::Running), State::PauseRequested, "ADMIN_PAUSE"),
             "resume" => (Some(State::Paused), State::ResumeRequested, "ADMIN_RESUME"),
@@ -116,7 +125,7 @@ impl Control {
         self.update(db, to, Some(reason), at)
     }
 
-    pub(super) fn boundary(
+    pub(crate) fn boundary(
         mut self,
         db: &Connection,
         ack: &Value,
@@ -140,7 +149,7 @@ impl Control {
         record_value(&self)
     }
 
-    pub(super) fn restart(&mut self, db: &Connection, reason: &str, at: u64) -> Result<()> {
+    pub(crate) fn restart(&mut self, db: &Connection, reason: &str, at: u64) -> Result<()> {
         if !self.state.terminal() {
             self.revision += 1;
             self.update(db, State::RestartRequired, Some(reason), at)?;

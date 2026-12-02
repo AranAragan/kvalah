@@ -34,6 +34,14 @@ pub enum Route<'a> {
     EvaluationClaim,
     Evaluation(&'a str, &'static str),
     EvaluationPart(&'a str, &'a str),
+    TrainingClaim,
+    TrainingCalibration,
+    Training(&'a str, &'static str),
+    TrainingPart(&'a str, &'a str),
+    TrainingUploadPart(&'a str, usize),
+    FusionGrant,
+    FusionGrantPart(&'a str, &'a str),
+    FusionGrantResult(&'a str),
     Unknown,
 }
 
@@ -45,7 +53,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn uuid(id: &str) -> bool {
+pub(crate) fn uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -69,8 +77,11 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::POST, "/v2/tasks/claim") => Claim,
         (&Method::POST, "/v2/updates") => Declare,
         (&Method::POST, "/v2/fusion/evaluation/claim") => EvaluationClaim,
+        (&Method::POST, "/v2/fusion/work/claim") => TrainingClaim,
+        (&Method::POST, "/v2/fusion/work/calibration") => TrainingCalibration,
+        (&Method::GET, "/v2/fusion/assignment") => FusionGrant,
         _ => {
-            let components = path.split('/').take(8).collect::<Vec<_>>();
+            let components = path.split('/').take(9).collect::<Vec<_>>();
             match (method, &components[..]) {
                 (&Method::GET, ["", "v2", "artifacts", digest]) if hex_width(digest, 64) => {
                     Artifact(digest)
@@ -113,6 +124,44 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
                 {
                     EvaluationPart(id, digest)
                 }
+                (&Method::POST, ["", "v2", "fusion", "work", id, action]) if uuid(id) => {
+                    match *action {
+                        "renew" => Training(id, "renew"),
+                        "release" => Training(id, "release"),
+                        _ => Unknown,
+                    }
+                }
+                (&Method::POST, ["", "v2", "fusion", "work", id, "upload", action]) if uuid(id) => {
+                    match *action {
+                        "begin" => Training(id, "begin"),
+                        "complete" => Training(id, "complete"),
+                        _ => Unknown,
+                    }
+                }
+                (&Method::GET, ["", "v2", "fusion", "work", id, "status"]) if uuid(id) => {
+                    Training(id, "status")
+                }
+                (&Method::GET, ["", "v2", "fusion", "work", id, "parts", digest])
+                    if uuid(id) && hex_width(digest, 64) =>
+                {
+                    TrainingPart(id, digest)
+                }
+                (&Method::PUT, ["", "v2", "fusion", "work", id, "upload", "parts", index])
+                    if uuid(id) && index.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    index
+                        .parse()
+                        .ok()
+                        .map_or(Unknown, |index| TrainingUploadPart(id, index))
+                }
+                (&Method::GET, ["", "v2", "fusion", "parts", id, digest])
+                    if uuid(id) && hex_width(digest, 64) =>
+                {
+                    FusionGrantPart(id, digest)
+                }
+                (&Method::PUT, ["", "v2", "fusion", "results", id]) if uuid(id) => {
+                    FusionGrantResult(id)
+                }
                 _ => Unknown,
             }
         }
@@ -123,7 +172,8 @@ impl Route<'_> {
     fn ingress(self) -> Ingress {
         let body_limit = match self {
             Self::Content(_) => MAX_UPDATE,
-            Self::Part(_, _) => 4 * 1024 * 1024,
+            Self::Part(_, _) | Self::TrainingUploadPart(_, _) => 4 * 1024 * 1024,
+            Self::Training(_, "begin") => 256 * 1024,
             _ => MAX_JSON,
         };
         Ingress {
@@ -135,6 +185,11 @@ impl Route<'_> {
                     | Self::Artifact(_)
                     | Self::TransferComplete(_)
                     | Self::EvaluationPart(_, _)
+                    | Self::TrainingPart(_, _)
+                    | Self::TrainingUploadPart(_, _)
+                    | Self::Training(_, "complete")
+                    | Self::FusionGrantPart(_, _)
+                    | Self::FusionGrantResult(_)
             ),
             require_length: true,
         }
@@ -163,7 +218,8 @@ impl Coordinator {
                     _=work_stop.cancelled()=>break,
                     _=timer.tick()=>match async {
                         sync.tick().await?;
-                        sync.tick_evaluation().await
+                        sync.tick_evaluation().await?;
+                        sync.tick_fusion_training().await
                     }.await {
                         Ok(())=>sync.degraded.store(false,Ordering::Release),
                         Err(e) if e.code==ErrorCode::RateLimited=>(),
@@ -231,6 +287,9 @@ impl Coordinator {
             let mut features = vec!["chunked-update-v1"];
             if self.evaluation_enabled.load(Ordering::Acquire) {
                 features.push("fusion-evaluation-v1");
+            }
+            if self.training_enabled.load(Ordering::Acquire) {
+                features.extend(["fusion-work-v2", "fusion-unified-memory-v1"]);
             }
             return Ok(json_reply(
                 200,
@@ -307,6 +366,44 @@ impl Coordinator {
                     .body(Bytes::from(bytes))
                     .expect("fixed binary response"));
             }
+            TrainingClaim => self.fusion_training_claim(device, body()?).await?,
+            TrainingCalibration => self.fusion_training_calibration(device, body()?).await?,
+            Training(id, "status") => self.fusion_training_status(device, id.into()).await?,
+            Training(id, "renew") => {
+                let mut reply = self
+                    .fusion_training_renew(device, id.into(), body()?)
+                    .await?;
+                reply["correlation_id"] = json!(correlation);
+                reply
+            }
+            Training(id, "release") => {
+                self.fusion_training_release(device, id.into(), body()?)
+                    .await?
+            }
+            Training(id, "begin") => self.fusion_upload_begin(device, id.into(), body()?).await?,
+            Training(id, "complete") => {
+                self.fusion_upload_complete(device, id.into(), body()?)
+                    .await?
+            }
+            TrainingUploadPart(id, index) => {
+                let hash = param("sha256")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err(ErrorCode::ChunkRetry, "training chunk digest mismatch"))?;
+                self.fusion_upload_part(device, id.into(), index, hash, request.body().to_vec())
+                    .await?
+            }
+            TrainingPart(id, hash) => {
+                let bytes = self
+                    .fusion_training_part(device, id.into(), hash.parse()?)
+                    .await?;
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Bytes::from(bytes))
+                    .expect("fixed training part response"));
+            }
             Task(id, action) => self.task_action(device, id.into(), action, body()?).await?,
             Artifact(hash) => {
                 let bytes = self
@@ -319,6 +416,37 @@ impl Coordinator {
                     .header("x-kc-sha256", hash)
                     .body(Bytes::from(bytes))
                     .expect("fixed binary response"));
+            }
+            FusionGrant => self.legacy_fusion_assignment(device).await?,
+            FusionGrantPart(id, hash) => {
+                let bytes = self
+                    .legacy_fusion_part(device, id.into(), hash.parse()?)
+                    .await?;
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Bytes::from(bytes))
+                    .expect("fixed grant part response"));
+            }
+            FusionGrantResult(id) => {
+                let digest = param("sha256")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err(ErrorCode::InvalidSchema, "missing grant result hash"))?;
+                let tokens = param("tokens")
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| {
+                        err(ErrorCode::InvalidSchema, "missing grant result token count")
+                    })?;
+                self.legacy_fusion_result(
+                    device,
+                    id.into(),
+                    digest,
+                    tokens,
+                    request.body().to_vec(),
+                )
+                .await?
             }
             Declare => self.declare_update(device, body()?).await?,
             Status(id) => self.update_status(device, id.into()).await?,

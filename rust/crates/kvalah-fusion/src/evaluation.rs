@@ -104,7 +104,7 @@ fn normal_runtime(value: &Value) -> Option<Value> {
         .then_some(Value::Object(identity))
 }
 
-fn runtime_evidence(value: &Value) -> Option<Value> {
+pub(crate) fn runtime_evidence(value: &Value) -> Option<Value> {
     let runtime = normal_runtime(&value["runtime"])?;
     let backend = value["backend"].as_str()?;
     let fingerprint = digest(&value["fingerprint"])?;

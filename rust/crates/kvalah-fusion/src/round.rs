@@ -5,7 +5,7 @@ use kvalah_core::{
 use kvalah_protocol::hash::sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SHARD: usize = 16 * 1024 * 1024;
 pub const CONTROLLED_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1000;
@@ -287,6 +287,132 @@ pub fn adaptive_step_cap(max_steps: usize, wall_ms: f64, steps: usize, lease_ms:
         return max_steps;
     }
     ((lease_ms * 0.5 * steps as f64 / wall_ms).floor() as usize).clamp(1, max_steps.max(1))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerAssignment {
+    pub parameter_mask: Vec<String>,
+    pub result_bytes: u64,
+    #[serde(skip)]
+    depth: u64,
+}
+
+struct Placement<'a, F> {
+    model_layers: u64,
+    layers: Vec<(u64, LayerAssignment)>,
+    speeds: &'a [f64],
+    assess: F,
+    attempts: u32,
+}
+
+impl<F> Placement<'_, F>
+where
+    F: FnMut(usize, &LayerAssignment) -> Result<Option<f64>>,
+{
+    fn place(&mut self, index: usize, slots: &mut [LayerAssignment]) -> Result<bool> {
+        if index == self.layers.len() {
+            return Ok(true);
+        }
+        self.attempts += 1;
+        if self.attempts > 2048 {
+            return Ok(false);
+        }
+        let (layer, entry) = &self.layers[index];
+        let must_fill = self.layers.len() - index
+            == slots.iter().filter(|s| s.parameter_mask.is_empty()).count();
+        let mut candidates = Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if must_fill && !slot.parameter_mask.is_empty() {
+                continue;
+            }
+            let mut candidate = slot.clone();
+            candidate.result_bytes += entry.result_bytes;
+            candidate.depth = candidate.depth.max(self.model_layers - layer);
+            candidate
+                .parameter_mask
+                .extend(entry.parameter_mask.iter().cloned());
+            candidate.parameter_mask.sort_unstable();
+            if let Some(pressure) =
+                (self.assess)(i, &candidate)?.filter(|n| n.is_finite() && *n >= 0.0)
+            {
+                let rate = self.speeds[i].max(1.0);
+                let cost = (candidate.depth as f64
+                    + candidate.result_bytes as f64 / (1024.0 * 1024.0))
+                    / rate;
+                candidates.push((i, cost, pressure, candidate));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then(a.2.total_cmp(&b.2))
+                .then(a.0.cmp(&b.0))
+        });
+        for (i, _, _, candidate) in candidates {
+            let previous = std::mem::replace(&mut slots[i], candidate);
+            if self.place(index + 1, slots)? {
+                return Ok(true);
+            }
+            slots[i] = previous;
+        }
+        Ok(false)
+    }
+}
+
+pub fn partition_layers(
+    expert: &crate::registry::Spec,
+    speeds: &[f64],
+    assess: impl FnMut(usize, &LayerAssignment) -> Result<Option<f64>>,
+) -> Result<Option<Vec<LayerAssignment>>> {
+    let empty = LayerAssignment {
+        parameter_mask: Vec::new(),
+        result_bytes: 0,
+        depth: 0,
+    };
+    let mut layers = BTreeMap::new();
+    for tensor in expert.tensors.iter().filter(|spec| spec.trainable) {
+        let layer = tensor
+            .name
+            .split('.')
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n < expert.base.layers)
+            .ok_or_else(|| error(ErrorCode::InvalidTensor, "invalid expert placement tensor"))?;
+        let group = layers.entry(layer).or_insert_with(|| empty.clone());
+        let bytes = tensor
+            .shape
+            .iter()
+            .try_fold(4_u64, |a, b| a.checked_mul(*b))
+            .ok_or_else(|| error(ErrorCode::TooLarge, "expert placement byte size overflow"))?;
+        group.result_bytes = group
+            .result_bytes
+            .checked_add(bytes)
+            .filter(|n| *n <= expert.bytes)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::TooLarge,
+                    "expert placement exceeds tensor schema",
+                )
+            })?;
+        group.parameter_mask.push(tensor.name.clone());
+    }
+    if !(2..=3).contains(&speeds.len())
+        || layers.len() < speeds.len()
+        || speeds.iter().any(|n| !n.is_finite())
+    {
+        return Err(error(
+            ErrorCode::InvalidSchema,
+            "partition requires one trainable layer per Worker",
+        ));
+    }
+    let mut slots = vec![empty; speeds.len()];
+    let mut placement = Placement {
+        model_layers: expert.base.layers,
+        layers: layers.into_iter().collect(),
+        speeds,
+        assess,
+        attempts: 0,
+    };
+    Ok(placement.place(0, &mut slots)?.then_some(slots))
 }
 
 #[derive(Debug, Deserialize)]

@@ -971,7 +971,13 @@ fn register_row(db: &Connection, id: &str, spec: &Spec, at: Timestamp) -> Result
     Ok(())
 }
 
-fn change(db: &Connection, id: &str, from: Status, to: Status, at: Timestamp) -> Result<()> {
+pub(crate) fn change(
+    db: &Connection,
+    id: &str,
+    from: Status,
+    to: Status,
+    at: Timestamp,
+) -> Result<()> {
     if !from.next().contains(&to)
         || db
             .execute(
@@ -1025,7 +1031,7 @@ fn append(
     Ok(())
 }
 
-fn find(db: &Connection, id: &str, version: Option<u64>) -> Result<ExpertVersion> {
+pub(crate) fn find(db: &Connection, id: &str, version: Option<u64>) -> Result<ExpertVersion> {
     let (spec, status, current): (String, String, u64) = db
         .query_row(
             "SELECT spec,status,version FROM experts WHERE id=?",

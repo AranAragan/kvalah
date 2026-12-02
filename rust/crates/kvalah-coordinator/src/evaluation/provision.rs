@@ -34,13 +34,13 @@ pub struct EvaluationRequest {
     version: Option<u64>,
 }
 
-struct Model {
-    digest: Sha256Digest,
+pub(crate) struct Model {
+    pub(crate) digest: Sha256Digest,
     provenance: String,
-    manifest: Value,
+    pub(crate) manifest: Value,
 }
 
-fn model(tx: &Connection, variant: &str) -> Result<Model> {
+pub(crate) fn model(tx: &Connection, variant: &str) -> Result<Model> {
     let raw=tx.query_row("SELECT files_digest,provenance,manifest FROM model_variants WHERE profile_id=? AND variant_id=?",
         params![PROFILE,variant],|r|Ok((r.get::<_,Option<String>>(0)?,r.get(1)?,r.get::<_,String>(2)?)))
         .optional().map_err(sql_error)?.ok_or_else(||err(ErrorCode::ModelUnverified,"registered evaluation model is missing"))?;
@@ -66,7 +66,7 @@ pub(super) fn schema() -> Result<Sha256Digest> {
     )?))
 }
 
-fn official(model: &Model) -> Result<()> {
+pub(crate) fn official(model: &Model) -> Result<()> {
     let f = &model.manifest;
     if model.provenance != "verified"
         || f["pinned"]["source_repo"] != REPO
@@ -83,7 +83,7 @@ fn official(model: &Model) -> Result<()> {
     Ok(())
 }
 
-fn conversion(model: &Model) -> Result<&Value> {
+pub(crate) fn conversion(model: &Model) -> Result<&Value> {
     let p = &model.manifest["local_conversion"];
     if model.provenance != "locally_attested"
         || p["format"] != "kvalah-mlx-conversion/1"

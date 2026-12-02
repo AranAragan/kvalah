@@ -14,9 +14,9 @@ pub struct Decision {
 }
 
 #[derive(Serialize)]
-struct Unified<'a> {
+pub(crate) struct Unified<'a> {
     version: u8,
-    available_bytes: u64,
+    pub(crate) available_bytes: u64,
     reserve_bytes: u64,
     budget_bytes: u64,
     total_bytes: u64,
@@ -25,7 +25,7 @@ struct Unified<'a> {
 }
 
 impl<'a> Unified<'a> {
-    fn from_metrics(v: &'a Value) -> Option<Self> {
+    pub(crate) fn from_metrics(v: &'a Value) -> Option<Self> {
         let available = integer(&v["available_bytes"], 0)?;
         let reserve = integer(&v["reserve_bytes"], 0)?;
         let total = integer(&v["total_bytes"], 1)?;
@@ -50,7 +50,7 @@ impl<'a> Unified<'a> {
     }
 }
 
-fn vram(metrics: &Value, capabilities: &Value) -> Option<f64> {
+pub(crate) fn vram(metrics: &Value, capabilities: &Value) -> Option<f64> {
     let total = metrics["vram_total_bytes"]
         .as_f64()
         .or_else(|| capabilities["memory_total_bytes"].as_f64());
@@ -64,7 +64,7 @@ fn vram(metrics: &Value, capabilities: &Value) -> Option<f64> {
     (used > 0.0 && used <= total).then_some(total - used)
 }
 
-fn fit(
+pub(crate) fn fit(
     needs: &Requirements,
     metrics: &Value,
     gpu: Option<f64>,

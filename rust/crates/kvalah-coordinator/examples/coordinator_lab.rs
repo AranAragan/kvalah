@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kvalah_coordinator::{
-    Clock, Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, RoundStage, system_clock,
+    Clock, Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, RoundStage,
+    TrainingRequest, system_clock,
 };
 use kvalah_core::{DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256Digest};
 use kvalah_protocol::hash::sha256;
@@ -108,6 +109,25 @@ enum Command {
         device: DeviceId,
         action: String,
     },
+    EnableFusionTraining,
+    FusionTrainingPreview {
+        request: TrainingRequest,
+    },
+    StartFusionTraining {
+        request: TrainingRequest,
+        approved: Sha256Digest,
+    },
+    FinishFusionTraining {
+        id: String,
+        evaluation: String,
+    },
+    FusionTrainingEvidence {
+        id: String,
+    },
+    TrustTrainingCalibration {
+        id: Sha256Digest,
+        trusted: bool,
+    },
     Executor {
         id: ExperimentId,
         stage: RoundStage,
@@ -177,6 +197,21 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
         }
         Command::ControlEvaluation { id, device, action } => {
             app.control_evaluation(id, device, action).await
+        }
+        Command::EnableFusionTraining => {
+            app.enable_fusion_training().await?;
+            Ok(json!({"fusion_training_enabled":true}))
+        }
+        Command::FusionTrainingPreview { request } => app.fusion_training_preview(request).await,
+        Command::StartFusionTraining { request, approved } => {
+            app.start_fusion_training(request, approved).await
+        }
+        Command::FinishFusionTraining { id, evaluation } => {
+            app.finish_fusion_training(id, evaluation).await
+        }
+        Command::FusionTrainingEvidence { id } => app.training_round_evidence(id).await,
+        Command::TrustTrainingCalibration { id, trusted } => {
+            app.trust_training_calibration(id, trusted).await
         }
         Command::Executor {
             id,

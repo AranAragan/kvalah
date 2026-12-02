@@ -90,6 +90,144 @@ fn laboratory_decoder_bounds_its_scopes() {
 }
 
 #[tokio::test]
+async fn storage_peer_pins_the_parent_part_and_replays_no_traffic_after_restart() {
+    use crate::peer::{Registration, StoragePeer};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use kvalah_core::{DeviceId, Sha256Digest};
+    use kvalah_security::Kc2Request;
+    use kvalah_storage::StreamLayout;
+    use serde_json::json;
+    use std::{io::Cursor, sync::atomic::AtomicU64};
+
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = Profile::create(&temp.path().join("peer"), Backend::Rust).unwrap();
+    let signer = identity();
+    let seed = SigningKey::from_bytes(&[18; 32]).to_pkcs8_der().unwrap();
+    let worker = LabIdentity::from_pkcs8(
+        "proj-000000000001".into(),
+        &STANDARD.encode(seed.as_bytes()),
+    )
+    .unwrap();
+    let id: DeviceId = format!("dev-{}", "91".repeat(16)).parse().unwrap();
+    let authority = PublicIdentity::from_spki_b64(&signer.public).unwrap();
+    let bytes = b"test-only checkpoint fixture".to_vec();
+    let layout = StreamLayout::index(&mut Cursor::new(&bytes), 8192).unwrap();
+    let registration = Registration {
+        id: "replay-fixture".into(),
+        endpoint: "https://127.0.0.1:4000".into(),
+        fingerprint: ["AA"; 32].join(":"),
+        artifacts: vec![layout.sha256],
+    };
+    let clock = Arc::new(AtomicU64::new(500_000));
+    let now: Clock = {
+        let clock = clock.clone();
+        Arc::new(move || clock.load(Ordering::Acquire))
+    };
+    let reactor = |profile| {
+        StoragePeer::open(
+            profile,
+            registration.clone(),
+            authority.clone(),
+            true,
+            bytes.len() as u64,
+            now.clone(),
+        )
+    };
+    let peer = reactor(profile.clone()).await.unwrap();
+    let envelope = signer.sign_replica(&layout).unwrap();
+    assert_eq!(
+        peer.replicate(&envelope, Cursor::new(bytes.clone()))
+            .await
+            .unwrap(),
+        layout.sha256
+    );
+    let alt: Sha256Digest = sha256(b"outside replica scope");
+    let m = json!({"format":"kvalah-expert-fusion/v1","kind":"worker-task","device":id,
+        "id":"a9999999-0000-4000-a000-000000000001","expires":560_000,"parent":layout.sha256,
+        "artifacts":[{"kind":"expert","sha256":layout.sha256},{"kind":"train","sha256":alt}]});
+    let signed = json!({"manifest":m,"signature":signer.sign(&m).unwrap()});
+    let result = signer
+        .storage_sources(
+            vec![registration.clone()],
+            &signed,
+            &id,
+            &worker.public,
+            500_000.try_into().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    let grant = URL_SAFE_NO_PAD.encode(canonical(&result[0]["grant"]).unwrap());
+    let digest = layout.parts[0].sha256;
+    let request = |hash: Sha256Digest, nonce: &str, with_grant: &str| {
+        let target = format!("/v2/fusion/storage/{hash}/parts/{digest}");
+        let at = clock.load(Ordering::Acquire);
+        let preimage = Kc2Request {
+            method: "GET",
+            target: &target,
+            device: &id,
+            timestamp: at.try_into().unwrap(),
+            nonce,
+            body: b"",
+        }
+        .signing_bytes()
+        .unwrap();
+        Request::get(target)
+            .header("x-kc-fusion-grant", with_grant)
+            .header("x-kc-device", id.as_str())
+            .header("x-kc-ts", at)
+            .header("x-kc-nonce", nonce)
+            .header(
+                "x-kc-sig",
+                STANDARD.encode(worker.key.sign(&preimage).to_bytes()),
+            )
+            .body(Bytes::new())
+            .unwrap()
+    };
+    let fresh = "0".repeat(32);
+    assert_eq!(
+        peer.handle(request(alt, &fresh, &grant)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = peer.handle(request(layout.sha256, &fresh, &grant)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.into_body().as_ref(), bytes);
+    drop(peer);
+    let mut opened = None;
+    for _ in 0..30 {
+        match reactor(profile.clone()).await {
+            Ok(peer) => {
+                opened = Some(peer);
+                break;
+            }
+            Err(e) if e.code == ErrorCode::Conflict => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let peer = opened.expect("replica writer should reopen");
+    assert_eq!(
+        peer.handle(request(layout.sha256, &fresh, &grant))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        peer.handle(request(layout.sha256, &"1".repeat(32), &grant))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    clock.store(560_000, Ordering::Release);
+    assert_eq!(
+        peer.handle(request(layout.sha256, &"2".repeat(32), &grant))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_and_fork() {
     use kvalah_core::TrainCursor;
     use kvalah_fusion::{
@@ -106,7 +244,7 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
     let authority = identity();
     let public = PublicIdentity::from_spki_b64(&authority.public).unwrap();
     let storage = Storage::open(profile, "rust06-registry-check", 32).unwrap();
-    let registry = Registry::new(storage);
+    let registry = Registry::new(storage.clone());
     let id = "f0000000-0000-4000-a000-000000000001";
     let fork = "f0000000-0000-4000-a000-000000000002";
     let imported = "f0000000-0000-4000-a000-000000000003";
@@ -295,4 +433,137 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
         .unwrap();
     assert_eq!(hash(&imported), at_v2_hash);
     assert_eq!(imported.status, Status::Ready);
+
+    use kvalah_fusion::composition::{
+        CompositionRegistry, ExpertRef, ExpertScore, Loop, Recipe, Router, Routing, Scores,
+        jobs::{JobSpec, Queue, Stage},
+    };
+    let composition = CompositionRegistry::new(storage.clone());
+    let recipe = Recipe {
+        base: accepted.spec.base.clone(),
+        experts: vec![ExpertRef {
+            id: id.into(),
+            version: 2,
+        }],
+        router: Router {
+            mode: Routing::Uniform,
+            top_k: 1,
+            sha256: None,
+        },
+        loop_config: Loop {
+            start: 0,
+            end: 0,
+            passes: 1,
+            sha256: None,
+        },
+    };
+    let queue = Queue::restore(storage.clone()).await.unwrap();
+    let spec = || JobSpec {
+        recipe: recipe.clone(),
+        fit_loop: false,
+        steps: 4,
+        lr: 0.001,
+    };
+    let run = queue
+        .enqueue("synthetic-composition".into(), spec(), at)
+        .await
+        .unwrap();
+    assert_eq!(
+        queue
+            .enqueue("repeat-enqueue".into(), spec(), at)
+            .await
+            .unwrap()
+            .id,
+        run.id
+    );
+    assert!(
+        queue
+            .next(recipe.base.backbone_sha256)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(run.stages[0].stage, Stage::Validation);
+    let stale = queue.begin(run.id.clone(), 0).await.unwrap();
+    let restarted = Queue::restore(storage).await.unwrap();
+    let lease = restarted.begin(run.id.clone(), 0).await.unwrap();
+    assert_eq!(
+        restarted
+            .fail(stale, "late process".into(), false)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    let candidate = composition
+        .assemble(recipe.clone(), at, |m| identity().sign(m))
+        .await
+        .unwrap();
+    assert_eq!(candidate.envelope["manifest"]["stats"]["parameters"], 26);
+    assert_eq!(candidate.envelope["manifest"]["stats"]["trainable"], 6);
+    let scores = |split| Scores {
+        split,
+        dataset_sha256: validation,
+        control_nll: 2.0,
+        candidate_nll: 1.9,
+        experts: vec![ExpertScore {
+            key: "test_expert".into(),
+            control_nll: 2.0,
+            candidate_nll: 1.9,
+        }],
+    };
+    assert_eq!(
+        composition
+            .assess(candidate.hash, scores(Split::Test))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+    composition
+        .assess(candidate.hash, scores(Split::Validation))
+        .await
+        .unwrap();
+    let done = restarted
+        .finish(lease, json!({"candidate":candidate.hash}))
+        .await
+        .unwrap();
+    assert_eq!(done.state, "DONE");
+    composition
+        .publish(candidate.hash, public.clone(), at)
+        .await
+        .unwrap();
+    assert_eq!(
+        composition
+            .published(public.clone(), recipe.base.backbone_sha256)
+            .await
+            .unwrap()
+            .hash,
+        candidate.hash
+    );
+    let child = composition
+        .assemble(recipe.clone(), at, |m| identity().sign(m))
+        .await
+        .unwrap();
+    assert_eq!(child.parent, Some(candidate.hash));
+    composition
+        .assess(child.hash, scores(Split::Validation))
+        .await
+        .unwrap();
+    composition
+        .publish(child.hash, public.clone(), at)
+        .await
+        .unwrap();
+    assert_eq!(
+        composition.rollback(candidate.hash).await.unwrap().hash,
+        candidate.hash
+    );
+    assert_eq!(
+        composition
+            .published(public, recipe.base.backbone_sha256)
+            .await
+            .unwrap()
+            .hash,
+        candidate.hash
+    );
 }
