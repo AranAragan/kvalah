@@ -276,6 +276,9 @@ jobs:
           (cd rust && cargo build --locked --release -p kvalah-python --example fusion_generation_lab)
           node rust/tests/rust07completion/compute-fusion-cpu.mjs "$bin/examples/fusion_generation_lab$ext" "$KVALAH_RUST02_PYTHON" \
             "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute-fusion-cpu.json"
+          (cd rust && cargo build --locked --release -p kvalah-coordinator --example fusion_publication_lab)
+          node rust/tests/rust07completion/compute-fusion-http.mjs "$bin/kvalah-desktop$ext" "$bin/examples/fusion_publication_lab$ext" \
+            "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/completion-compute-fusion-http.json"
           (cd rust && cargo build --locked --release -p kvalah-storage --example desktop_inventory_probe)
           node --disable-warning=ExperimentalWarning rust/tests/rust07completion/inventory.mjs \
             "$bin/examples/desktop_inventory_probe$ext" "$RUST01_EVIDENCE/completion-inventory.json" "$bin/kvalah-desktop$ext"

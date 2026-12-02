@@ -61,7 +61,7 @@ export async function startNative(binary,{data,env={}}){
     assert.equal(buffer,'');
     return events;
   }
-  return {pid:child.pid,api,turn,log:()=>log,stop:async()=>{
+  return {pid:child.pid,api,turn,request,log:()=>log,stop:async()=>{
     if(child.exitCode===null)child.stdin.end();
     const [code]=await exit;
     assert.equal(code,0,log);

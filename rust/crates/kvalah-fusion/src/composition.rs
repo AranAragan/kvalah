@@ -464,6 +464,17 @@ impl CompositionRegistry {
         key: PublicIdentity,
         model: Sha256Digest,
     ) -> Result<PublishedInputs> {
+        self.open_published_bounded(key, model, usize::MAX, u64::MAX)
+            .await
+    }
+
+    pub async fn open_published_bounded(
+        &self,
+        key: PublicIdentity,
+        model: Sha256Digest,
+        max_experts: usize,
+        max_artifact_bytes: u64,
+    ) -> Result<PublishedInputs> {
         let (composition, experts, router, loop_config) = self
             .store
             .read(Store::Fusion, move |db| {
@@ -471,6 +482,12 @@ impl CompositionRegistry {
             })?
             .resolve()
             .await?;
+        if experts.len() > max_experts {
+            return Err(error(
+                ErrorCode::TooLarge,
+                "composition exceeds the runtime expert limit",
+            ));
+        }
         let registry = registry::Registry::new(self.store.clone());
         let mut opened = Vec::with_capacity(experts.len());
         for version in experts {
@@ -479,7 +496,9 @@ impl CompositionRegistry {
                 .as_ref()
                 .expect("verified expert ref")
                 .hash;
-            let file = registry.open_checkpoint(&version).await?;
+            let file = registry
+                .open_checkpoint_bounded(&version, max_artifact_bytes)
+                .await?;
             opened.push((version.spec, PublishedWeight { sha256, file }));
         }
         let cas = self.store.fusion_cas()?.resolve().await?;
@@ -487,7 +506,7 @@ impl CompositionRegistry {
             hash.map(|sha256| {
                 Ok(PublishedWeight {
                     sha256,
-                    file: cas.open_digest(sha256, WEIGHT_LIMIT)?,
+                    file: cas.open_digest(sha256, WEIGHT_LIMIT.min(max_artifact_bytes))?,
                 })
             })
             .transpose()

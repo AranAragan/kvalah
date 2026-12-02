@@ -16,9 +16,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 kvalah-agent = { path = "../../crates/kvalah-agent" }
 kvalah-coordinator = { path = "../../crates/kvalah-coordinator" }
 kvalah-core.workspace = true
+kvalah-fusion = { path = "../../crates/kvalah-fusion" }
 kvalah-governor = { path = "../../crates/kvalah-governor" }
 kvalah-inference = { path = "../../crates/kvalah-inference" }
 kvalah-platform = { path = "../../crates/kvalah-platform" }
+kvalah-python = { path = "../../crates/kvalah-python" }
 kvalah-scheduler = { path = "../../crates/kvalah-scheduler" }
 kvalah-security = { path = "../../crates/kvalah-security" }
 kvalah-storage = { path = "../../crates/kvalah-storage" }

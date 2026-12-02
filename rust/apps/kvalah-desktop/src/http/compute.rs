@@ -1,4 +1,6 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
+mod fusion_generation;
+
 use super::{ApiError, ApiResult, App, Body, body, clock, ok, query};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
@@ -17,7 +19,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Semaphore},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 const FIXTURE: &str = "compute-rust-fixture.json";
@@ -43,6 +49,8 @@ struct Fixture {
     key: String,
     #[serde(default)]
     worker: Option<WorkerFixture>,
+    #[serde(default)]
+    fusion_generation: Option<fusion_generation::Fixture>,
 }
 
 #[derive(Deserialize)]
@@ -76,12 +84,16 @@ struct Lab {
     fingerprint: String,
     project: String,
     port: u16,
+    fusion_generation: Option<fusion_generation::Fixture>,
+    generator: Arc<Semaphore>,
+    generation_ledger: Arc<std::sync::Mutex<kvalah_governor::Ledger>>,
 }
 
 impl Lab {
     async fn stop(self) -> io::Result<()> {
         self.coordinator.stop();
         self.stop.cancel();
+        let _generation = self.generator.acquire().await.map_err(io::Error::other)?;
         self.task.await.map_err(io::Error::other)?
     }
 
@@ -426,6 +438,9 @@ impl DesktopCompute {
             fingerprint,
             project: fixture.project,
             port: address.port(),
+            fusion_generation: fixture.fusion_generation,
+            generator: Arc::new(Semaphore::new(1)),
+            generation_ledger: Arc::default(),
         })
     }
 
@@ -624,11 +639,16 @@ impl DesktopCompute {
             }
             (&Method::GET, "events") => json!([]),
             (&Method::POST, "policy" | "policy/preset") => {
-                if state.worker.is_some() {
+                if state.worker.is_some()
+                    || state
+                        .lab
+                        .as_ref()
+                        .is_some_and(|lab| lab.generator.available_permits() == 0)
+                {
                     return Err(error(
                         StatusCode::CONFLICT,
                         "NATIVE_COMPUTE_REQUIRES_STOP",
-                        "Stop the laboratory Worker before replacing its scoped policy",
+                        "Stop the laboratory workload before replacing its scoped policy",
                     ));
                 }
                 let mut prefs = state.preferences.clone();
@@ -639,6 +659,18 @@ impl DesktopCompute {
             }
             (_, r) if r.starts_with("fusion/") && !state.preferences.fusion => {
                 return Err(disabled());
+            }
+            (&Method::POST, "fusion/generate") => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                let generation =
+                    fusion_generation::start(app, lab, state.preferences.policy.clone(), input)
+                        .await?;
+                drop(state);
+                return generation.response().await;
             }
             _ => {
                 let lab = state

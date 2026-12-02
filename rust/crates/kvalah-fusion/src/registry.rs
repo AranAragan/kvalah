@@ -445,6 +445,14 @@ impl Registry {
     }
 
     pub async fn open_checkpoint(&self, expert: &ExpertVersion) -> Result<File> {
+        self.open_checkpoint_bounded(expert, u64::MAX).await
+    }
+
+    pub(crate) async fn open_checkpoint_bounded(
+        &self,
+        expert: &ExpertVersion,
+        limit: u64,
+    ) -> Result<File> {
         let cp = expert
             .checkpoint
             .as_ref()
@@ -462,6 +470,12 @@ impl Registry {
                     "stored checkpoint layout has a different identity",
                 ));
             }
+            if layout.bytes > limit {
+                return Err(error(
+                    ErrorCode::TooLarge,
+                    "checkpoint exceeds its runtime limit",
+                ));
+            }
             self.store
                 .fusion_weights()?
                 .resolve()
@@ -475,7 +489,7 @@ impl Registry {
                 .fusion_cas()?
                 .resolve()
                 .await?
-                .open_digest(hash, BUFFER_LIMIT)
+                .open_digest(hash, BUFFER_LIMIT.min(limit))
         }
     }
 

@@ -20,6 +20,18 @@ fn rows(
 }
 
 impl Coordinator {
+    pub async fn desktop_open_publication(
+        &self,
+        model: kvalah_core::Sha256Digest,
+        max_experts: usize,
+        max_artifact_bytes: u64,
+    ) -> Result<kvalah_fusion::composition::PublishedInputs> {
+        let public = kvalah_security::PublicIdentity::from_spki_b64(&self.identity.public)?;
+        kvalah_fusion::composition::CompositionRegistry::new(self.store.clone())
+            .open_published_bounded(public, model, max_experts, max_artifact_bytes)
+            .await
+    }
+
     pub async fn desktop_catalog(&self) -> Result<Value> {
         let now = self.now();
         self.read(move |db| {
