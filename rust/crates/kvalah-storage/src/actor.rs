@@ -231,6 +231,48 @@ impl Storage {
         })
     }
 
+    /// Mutate one database while consulting another on the same fenced writer
+    /// turn. The context is read-only, so no cross-database commit is implied.
+    pub fn transaction_with_context<T: Send + 'static>(
+        &self,
+        store: Store,
+        context: Store,
+        operation: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T> + Send + 'static,
+    ) -> Result<Ticket<T>> {
+        if store == context {
+            return Err(err(
+                ErrorCode::InvalidSchema,
+                "context must be a separate store",
+            ));
+        }
+        self.submit(move |writer| {
+            let observe = &*writer.observe;
+            let mut conn = writer.connections.remove(&store).expect("opened store");
+            let context = &writer.connections[&context];
+            let result = (|| {
+                context
+                    .pragma_update(None, "query_only", true)
+                    .map_err(sql_error)?;
+                let result = (|| {
+                    observe(Phase::BeforeTransaction)?;
+                    let result = crate::write_transaction(&mut conn, store.timeout(), |tx| {
+                        let result = operation(tx, context)?;
+                        observe(Phase::BeforeCommit)?;
+                        Ok(result)
+                    })?;
+                    observe(Phase::AfterCommit)?;
+                    Ok(result)
+                })();
+                context
+                    .pragma_update(None, "query_only", false)
+                    .map_err(sql_error)?;
+                result
+            })();
+            writer.connections.insert(store, conn);
+            result
+        })
+    }
+
     pub fn read<T: Send + 'static>(
         &self,
         store: Store,
@@ -299,6 +341,37 @@ impl Storage {
     /// Open a read capability rooted in the verified laboratory profile.
     pub fn coordinator_cas(&self) -> Result<Ticket<crate::ReadCas>> {
         self.submit(|writer| coordinator_cas(writer.profile.root()).map(crate::ReadCas))
+    }
+
+    pub fn fusion_cas(&self) -> Result<Ticket<crate::ReadCas>> {
+        self.submit(|writer| fusion_cas(writer.profile.root()).map(crate::ReadCas))
+    }
+
+    pub fn fusion_weights(&self) -> Result<Ticket<crate::ReadCas>> {
+        self.submit(|writer| fusion_weights(writer.profile.root()).map(crate::ReadCas))
+    }
+
+    pub fn publish_fusion_weight(
+        &self,
+        artifact: Artifact,
+        input: impl Read + Send + 'static,
+    ) -> Result<Ticket<bool>> {
+        self.submit(move |writer| {
+            let weights = fusion_weights(writer.profile.root())?;
+            weights.reserve_flat(artifact, 16 << 30)?;
+            weights.publish_observed(artifact, input, &*writer.observe)
+        })
+    }
+
+    /// Publish to the legacy-compatible Fusion CAS before committing its SQL reference.
+    pub fn publish_fusion(
+        &self,
+        artifact: Artifact,
+        input: impl Read + Send + 'static,
+    ) -> Result<Ticket<bool>> {
+        self.submit(move |writer| {
+            fusion_cas(writer.profile.root())?.publish_observed(artifact, input, &*writer.observe)
+        })
     }
 
     pub fn backup(&self, destination: PathBuf) -> Result<Ticket<SnapshotManifest>> {
@@ -433,8 +506,7 @@ impl Storage {
                     "receipt key does not belong to an active device",
                 ));
             }
-            let fusion = files::ensure_dir(writer.profile.root(), "fusion")?;
-            let cas = Cas::from_dir(files::ensure_dir(&fusion, "artifacts")?)?;
+            let cas = fusion_cas(writer.profile.root())?;
             update.verify_receipt()?;
             cas.publish_observed(update.candidate, input, &*writer.observe)?;
             let mut file = cas.open_verified(update.candidate)?;
@@ -516,6 +588,16 @@ pub(crate) fn coordinator_cas(root: &cap_std::fs::Dir) -> Result<Cas> {
         &files::ensure_dir(root, "coordinator")?,
         "cas",
     )?)
+}
+
+fn fusion_cas(root: &cap_std::fs::Dir) -> Result<Cas> {
+    let fusion = files::ensure_dir(root, "fusion")?;
+    Cas::from_dir(files::ensure_dir(&fusion, "artifacts")?)
+}
+
+fn fusion_weights(root: &cap_std::fs::Dir) -> Result<Cas> {
+    let fusion = files::ensure_dir(root, "fusion")?;
+    Cas::from_flat_dir(files::ensure_dir(&fusion, "weights")?)
 }
 
 pub(crate) fn insert_artifact(

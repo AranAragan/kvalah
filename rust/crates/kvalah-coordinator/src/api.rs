@@ -31,6 +31,9 @@ pub enum Route<'a> {
     TransferBegin(&'a str),
     TransferComplete(&'a str),
     Part(&'a str, u64),
+    EvaluationClaim,
+    Evaluation(&'a str, &'static str),
+    EvaluationPart(&'a str, &'a str),
     Unknown,
 }
 
@@ -40,6 +43,17 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
 }
 
 pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
@@ -54,8 +68,9 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::POST, "/v2/devices/heartbeat") => Heartbeat,
         (&Method::POST, "/v2/tasks/claim") => Claim,
         (&Method::POST, "/v2/updates") => Declare,
+        (&Method::POST, "/v2/fusion/evaluation/claim") => EvaluationClaim,
         _ => {
-            let components = path.split('/').take(7).collect::<Vec<_>>();
+            let components = path.split('/').take(8).collect::<Vec<_>>();
             match (method, &components[..]) {
                 (&Method::GET, ["", "v2", "artifacts", digest]) if hex_width(digest, 64) => {
                     Artifact(digest)
@@ -82,6 +97,22 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
                 }
                 (&Method::GET, ["", "v2", "updates", id, "status"]) if valid_id(id) => Status(id),
                 (&Method::POST, ["", "v2", "updates", id, "commit"]) if valid_id(id) => Commit(id),
+                (&Method::POST, ["", "v2", "fusion", "evaluation", id, action]) if uuid(id) => {
+                    match *action {
+                        "renew" => Evaluation(id, "renew"),
+                        "release" => Evaluation(id, "release"),
+                        "receipt" => Evaluation(id, "receipt"),
+                        _ => Unknown,
+                    }
+                }
+                (&Method::GET, ["", "v2", "fusion", "evaluation", id, "status"]) if uuid(id) => {
+                    Evaluation(id, "status")
+                }
+                (&Method::GET, ["", "v2", "fusion", "evaluation", id, "parts", digest])
+                    if uuid(id) && hex_width(digest, 64) =>
+                {
+                    EvaluationPart(id, digest)
+                }
                 _ => Unknown,
             }
         }
@@ -99,7 +130,11 @@ impl Route<'_> {
             body_limit,
             transfer: matches!(
                 self,
-                Self::Content(_) | Self::Part(_, _) | Self::Artifact(_) | Self::TransferComplete(_)
+                Self::Content(_)
+                    | Self::Part(_, _)
+                    | Self::Artifact(_)
+                    | Self::TransferComplete(_)
+                    | Self::EvaluationPart(_, _)
             ),
             require_length: true,
         }
@@ -126,7 +161,10 @@ impl Coordinator {
             loop {
                 tokio::select! {
                     _=work_stop.cancelled()=>break,
-                    _=timer.tick()=>match sync.tick().await {
+                    _=timer.tick()=>match async {
+                        sync.tick().await?;
+                        sync.tick_evaluation().await
+                    }.await {
                         Ok(())=>sync.degraded.store(false,Ordering::Release),
                         Err(e) if e.code==ErrorCode::RateLimited=>(),
                         Err(_)=>sync.degraded.store(true,Ordering::Release),
@@ -161,7 +199,7 @@ impl Coordinator {
 
     pub async fn handle(&self, request: Request<Bytes>) -> Response<Bytes> {
         let correlation = hex_id::<6>("").unwrap_or_else(|_| "coordinator".into());
-        match self.dispatch(request).await {
+        match self.dispatch(request, &correlation).await {
             Ok(reply) => reply,
             Err(e) => {
                 let http = e.code.http_status();
@@ -177,7 +215,11 @@ impl Coordinator {
         }
     }
 
-    async fn dispatch(&self, request: Request<Bytes>) -> Result<Response<Bytes>> {
+    async fn dispatch(
+        &self,
+        request: Request<Bytes>,
+        correlation: &str,
+    ) -> Result<Response<Bytes>> {
         use Route::*;
         let target = target(request.uri())?;
         let path = path(&target);
@@ -186,9 +228,13 @@ impl Coordinator {
         }
         let route = route(request.method(), path);
         if route == Live {
+            let mut features = vec!["chunked-update-v1"];
+            if self.evaluation_enabled.load(Ordering::Acquire) {
+                features.push("fusion-evaluation-v1");
+            }
             return Ok(json_reply(
                 200,
-                &json!({"ok":true,"server_time":self.now(),"protocol_version":"2.0","features":["chunked-update-v1"]}),
+                &json!({"ok":true,"server_time":self.now(),"protocol_version":"2.0","features":features}),
             ));
         }
         if route == Ready {
@@ -234,6 +280,33 @@ impl Coordinator {
             Session => self.new_session(device).await?,
             Heartbeat => self.heartbeat(device, body()?, stamp).await?,
             Claim => self.claim(device, body()?).await?,
+            EvaluationClaim => self.evaluation_claim(device, body()?).await?,
+            Evaluation(id, "status") => {
+                self.evaluation_status(device, id.into(), session()).await?
+            }
+            Evaluation(id, "renew") => {
+                let mut reply = self.evaluation_renew(device, id.into(), body()?).await?;
+                reply["correlation_id"] = json!(correlation);
+                reply
+            }
+            Evaluation(id, "release") => {
+                self.evaluation_release(device, id.into(), body()?).await?
+            }
+            Evaluation(id, "receipt") => {
+                self.evaluation_receipt(device, id.into(), body()?).await?
+            }
+            EvaluationPart(id, hash) => {
+                let bytes = self
+                    .evaluation_part(device, id.into(), hash.parse()?, session())
+                    .await?;
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Bytes::from(bytes))
+                    .expect("fixed binary response"));
+            }
             Task(id, action) => self.task_action(device, id.into(), action, body()?).await?,
             Artifact(hash) => {
                 let bytes = self

@@ -136,13 +136,14 @@ impl Coordinator {
         let clock = self.clock.clone();
         let required_schema = schema_digest()?;
         let project = self.identity.project.clone();
-        let result=self.write(move |tx| {
+        let result=self.store.transaction_with_context(Store::Coordinator,Store::Fusion,move |tx,fusion| {
             let at=clock();
             let d=Device::get(tx,&device,false)?;
             let sid=d.check_session(session(&body))?;
             let bytes=body.get("available_payload_bytes").map(|v|v.as_u64().filter(|n|*n<=kvalah_core::MAX_SAFE_INTEGER)
                 .ok_or_else(||err(ErrorCode::InvalidSchema,"invalid traffic budget"))).transpose()?;
             if d.status["drain"]==true { return Ok((no_task("drained",30),false)); }
+            if crate::evaluation::active(fusion, &device, at)? {return Ok((no_task("evaluation_in_progress",5),false));}
             if d.caps["preflight_ok"]!=true { return Ok((no_task("preflight_required",30),false)); }
             let mut active=tx.prepare("SELECT e.id,e.current_round,r.attempt,r.deadline_at,e.config_hash,e.frozen_a_hash FROM experiments e
                 JOIN rounds r ON r.experiment_id=e.id AND r.idx=e.current_round
@@ -251,7 +252,7 @@ impl Coordinator {
                 return Ok((json!({"task":manifest.take()}),true));
             }
             Ok((no_task("no_compatible_task",15),false))
-        }).await?;
+        })?.resolve().await?;
         let (mut reply, signed) = result;
         if signed {
             reply["signature"] = json!(self.identity.sign(&reply["task"])?);

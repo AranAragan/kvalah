@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kvalah_coordinator::{
-    Clock, Coordinator, ExperimentPlan, LabIdentity, RoundStage, system_clock,
+    Clock, Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, RoundStage, system_clock,
 };
 use kvalah_core::{DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256Digest};
 use kvalah_protocol::hash::sha256;
@@ -92,6 +92,22 @@ enum Command {
     Aggregate {
         id: ExperimentId,
     },
+    EnableEvaluation,
+    StartEvaluation {
+        request: EvaluationRequest,
+    },
+    EvaluationEvidence {
+        id: String,
+    },
+    TrustEvaluationCalibration {
+        id: Sha256Digest,
+        trusted: bool,
+    },
+    ControlEvaluation {
+        id: String,
+        device: DeviceId,
+        action: String,
+    },
     Executor {
         id: ExperimentId,
         stage: RoundStage,
@@ -150,6 +166,18 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
         Command::Retry { id } => app.retry_round(id).await,
         Command::Finish { id } => app.finish_after_round(id).await,
         Command::Aggregate { id } => app.aggregate_compute(id).await,
+        Command::EnableEvaluation => {
+            app.enable_fusion_evaluation().await?;
+            Ok(json!({"evaluation_enabled":true}))
+        }
+        Command::StartEvaluation { request } => app.start_evaluation(request).await,
+        Command::EvaluationEvidence { id } => app.evaluation_evidence(id).await,
+        Command::TrustEvaluationCalibration { id, trusted } => {
+            app.trust_evaluation_calibration(id, trusted).await
+        }
+        Command::ControlEvaluation { id, device, action } => {
+            app.control_evaluation(id, device, action).await
+        }
         Command::Executor {
             id,
             stage,

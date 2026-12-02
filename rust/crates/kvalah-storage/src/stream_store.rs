@@ -4,6 +4,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use kvalah_core::{ErrorCode, Sha256Digest};
 use kvalah_protocol::hash::sha256;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -25,6 +26,41 @@ pub struct StreamLayout {
 }
 
 impl StreamLayout {
+    pub fn index(reader: &mut (impl Read + Seek), limit: u64) -> Result<Self> {
+        const CHUNK: u64 = 4 << 20;
+        let bytes = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
+        if bytes == 0 || bytes > limit.min(LIMIT) {
+            return Err(err(ErrorCode::TooLarge, "invalid streamed artifact size"));
+        }
+        reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        let mut parts = Vec::new();
+        let mut whole = Sha256::new();
+        let mut buffer = vec![0; CHUNK as usize];
+        for offset in (0..bytes).step_by(CHUNK as usize) {
+            let size = CHUNK.min(bytes - offset);
+            let block = &mut buffer[..size as usize];
+            reader.read_exact(block).map_err(io_error)?;
+            whole.update(&*block);
+            parts.push(Artifact {
+                sha256: sha256(block),
+                bytes: size,
+            });
+        }
+        if reader.seek(SeekFrom::End(0)).map_err(io_error)? != bytes {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "artifact size changed during indexing",
+            ));
+        }
+        reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        Ok(Self {
+            sha256: Sha256Digest::from_bytes(whole.finalize().into()),
+            bytes,
+            chunk_bytes: CHUNK,
+            parts,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         const ALLOWED: [u64; 5] = [256 << 10, 512 << 10, 1024 << 10, 2048 << 10, 4096 << 10];
         if self.bytes == 0
@@ -47,6 +83,26 @@ impl StreamLayout {
             ));
         }
         Ok(())
+    }
+
+    pub fn read_part(&self, reader: &mut (impl Read + Seek), index: usize) -> Result<Vec<u8>> {
+        self.validate()?;
+        let part = self
+            .parts
+            .get(index)
+            .ok_or_else(|| err(ErrorCode::ForbiddenScope, "part is outside this artifact"))?;
+        if reader.seek(SeekFrom::End(0)).map_err(io_error)? != self.bytes {
+            return Err(err(ErrorCode::HashMismatch, "artifact length differs"));
+        }
+        reader
+            .seek(SeekFrom::Start(self.chunk_bytes * index as u64))
+            .map_err(io_error)?;
+        let mut data = vec![0; part.bytes as usize];
+        reader.read_exact(&mut data).map_err(io_error)?;
+        if sha256(&data) != part.sha256 {
+            return Err(err(ErrorCode::HashMismatch, "artifact part digest differs"));
+        }
+        Ok(data)
     }
 }
 

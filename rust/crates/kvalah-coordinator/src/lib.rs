@@ -3,6 +3,7 @@
 
 mod api;
 mod enrollment;
+mod evaluation;
 mod lease;
 mod plan;
 #[cfg(test)]
@@ -37,6 +38,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub use api::{Route, route};
+pub use evaluation::EvaluationRequest;
 pub use plan::{ExperimentPlan, LabVariant, RoundStage};
 
 pub const MAX_JSON: usize = 64 * 1024;
@@ -98,10 +100,11 @@ pub struct Coordinator {
     store: Storage,
     cas: Arc<ReadCas>,
     replay: PersistentReplay,
-    identity: LabIdentity,
+    identity: Arc<LabIdentity>,
     clock: Clock,
     ready: AtomicBool,
     degraded: AtomicBool,
+    evaluation_enabled: AtomicBool,
     challenges: Mutex<HashMap<String, u64>>,
     limits: Mutex<HashMap<String, api::Bucket>>,
 }
@@ -151,10 +154,11 @@ impl Coordinator {
             store,
             cas: Arc::new(cas),
             replay,
-            identity,
+            identity: Arc::new(identity),
             clock,
             ready: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
+            evaluation_enabled: AtomicBool::new(false),
             challenges: Mutex::default(),
             limits: Mutex::default(),
         });

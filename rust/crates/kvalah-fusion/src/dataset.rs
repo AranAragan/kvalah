@@ -1,0 +1,172 @@
+use crate::{canonical, error, evaluation::Split, round::TrainRow};
+use kvalah_core::{ErrorCode, Result, Sha256Digest};
+use kvalah_protocol::hash::sha256;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_PAYLOAD: usize = 16 << 20;
+const MAX_ROWS: usize = 100_000;
+const SPLITS: [&str; 3] = ["train", "validation", "test"];
+
+#[derive(Deserialize)]
+struct Shard {
+    dataset_id: String,
+    revision: String,
+    split: String,
+    index: usize,
+    rows: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    id: String,
+    group_digest: Sha256Digest,
+    #[serde(flatten)]
+    training: TrainRow,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    sha256: Sha256Digest,
+    rows: usize,
+}
+
+pub struct Selection {
+    pub rows: usize,
+    pub tokens: u64,
+    pub context: usize,
+    pub tokenizer: Sha256Digest,
+    pub bytes: Vec<u8>,
+}
+
+/// Recompute the immutable group audit from all three splits while retaining
+/// only the requested holdout rows. Never provide Train bytes to Evaluation.
+pub fn select_for_evaluation(
+    manifest: &Value,
+    expected_hash: Sha256Digest,
+    selected: Split,
+    mut read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+) -> Result<Selection> {
+    let invalid = || {
+        error(
+            ErrorCode::DatasetInvalid,
+            "dataset split differs from its registered manifest",
+        )
+    };
+    if sha256(&canonical(manifest, MAX_PAYLOAD)?) != expected_hash
+        || manifest["license"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        || manifest["shards"]
+            .as_object()
+            .is_none_or(|m| m.len() != SPLITS.len())
+    {
+        return Err(invalid());
+    }
+    let context = manifest["max_length"]
+        .as_u64()
+        .filter(|n| (2..=8192).contains(n))
+        .ok_or_else(invalid)? as usize;
+    let tokenizer = manifest["tokenizer_hash"]
+        .as_str()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    let selected = match selected {
+        Split::Validation => "validation",
+        Split::Test => "test",
+    };
+    if manifest["split_counts"][selected]
+        .as_u64()
+        .is_none_or(|n| !(1..=4096).contains(&n))
+    {
+        return Err(invalid());
+    }
+    let mut group_split = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    let mut counts = BTreeMap::new();
+    let mut fingerprints = BTreeMap::new();
+    let mut output = Vec::new();
+    let mut output_tokens = 0;
+    let mut output_size = 128;
+    for split in SPLITS {
+        let refs: Vec<Reference> =
+            serde_json::from_value(manifest["shards"][split].clone()).map_err(|_| invalid())?;
+        if refs.len() > MAX_ROWS {
+            return Err(invalid());
+        }
+        let mut split_groups = BTreeSet::new();
+        let mut row_count = 0;
+        let mut token_count = 0;
+        for (index, reference) in refs.iter().enumerate() {
+            let raw = read(reference.sha256)?;
+            if raw.len() > MAX_PAYLOAD || sha256(&raw) != reference.sha256 {
+                return Err(invalid());
+            }
+            let shard: Shard = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+            if shard.split != split
+                || shard.index != index
+                || manifest["dataset_id"] != shard.dataset_id
+                || manifest["revision"] != shard.revision
+                || shard.rows.len() != reference.rows
+            {
+                return Err(invalid());
+            }
+            row_count += shard.rows.len();
+            for row in shard.rows {
+                if ids.len() == MAX_ROWS || !ids.insert(row.id) {
+                    return Err(invalid());
+                }
+                if group_split
+                    .insert(*row.group_digest.as_bytes(), split)
+                    .is_some_and(|prior| prior != split)
+                {
+                    return Err(error(
+                        ErrorCode::DatasetSplitOverlap,
+                        "dialogue group occurs in multiple splits",
+                    ));
+                }
+                split_groups.insert(row.group_digest.to_string());
+                token_count += row.training.supervised(context)?;
+                if selected == split {
+                    output_size += serde_json::to_vec(&row.training)
+                        .map_err(|_| invalid())?
+                        .len()
+                        + 1;
+                    if output_size > MAX_PAYLOAD || output.len() == 4096 {
+                        return Err(error(
+                            ErrorCode::TooLarge,
+                            "evaluation split exceeds its transfer budget",
+                        ));
+                    }
+                    output.push(row.training);
+                }
+            }
+        }
+        if manifest["split_counts"][split] != row_count {
+            return Err(invalid());
+        }
+        if selected == split {
+            if token_count == 0 || manifest["tokens_by_split"][split]["supervised"] != token_count {
+                return Err(error(
+                    ErrorCode::TokenMismatch,
+                    "evaluation split token count differs",
+                ));
+            }
+            output_tokens = token_count;
+        }
+        counts.insert(split, split_groups.len());
+        fingerprints.insert(split, sha256(&canonical(&split_groups, MAX_PAYLOAD)?));
+    }
+    if manifest["group_audit"] != json!({"version":1,"counts":counts,"fingerprints":fingerprints}) {
+        return Err(invalid());
+    }
+    Ok(Selection {
+        rows: output.len(),
+        tokens: output_tokens,
+        context,
+        tokenizer,
+        bytes: canonical(&json!({"split":selected,"rows":output}), MAX_PAYLOAD)?,
+    })
+}

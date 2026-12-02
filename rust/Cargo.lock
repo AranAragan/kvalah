@@ -808,6 +808,7 @@ dependencies = [
  "kvalah-protocol",
  "kvalah-security",
  "kvalah-storage",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

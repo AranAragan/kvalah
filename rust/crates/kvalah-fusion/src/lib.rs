@@ -1,6 +1,8 @@
 pub mod aggregation;
+pub mod dataset;
 pub mod evaluation;
 pub mod experts;
+pub mod registry;
 pub mod round;
 
 use kvalah_core::{ErrorCode, KvalahError};

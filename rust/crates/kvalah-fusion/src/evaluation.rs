@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub mod admission;
+
 const LIMIT: usize = 4 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -175,13 +177,22 @@ pub fn verify_assignment(
             "invalid signed evaluation manifest",
         )
     })?;
-    Assignment::validate(manifest, runtime)
+    Assignment::validate(manifest, runtime, true)
 }
 
 impl Assignment {
-    fn validate(manifest: Value, observed: &Value) -> Result<Self> {
+    /// Validate Coordinator-owned input before attaching the admission decision
+    /// and signing. Worker-supplied assignments use `verify_assignment`.
+    pub fn prepare(manifest: Value, observed: &Value) -> Result<Self> {
+        Self::validate(manifest, observed, false)
+    }
+
+    fn validate(manifest: Value, observed: &Value, issued: bool) -> Result<Self> {
         let f = &manifest;
         let invalid = || error(ErrorCode::InvalidSchema, "invalid evaluation contract");
+        if !matches!(f["operation"].as_str(), Some("evaluate" | "preflight")) {
+            return Err(invalid());
+        }
         let split = match f["split"].as_str() {
             None | Some("validation") => Split::Validation,
             Some("test") => Split::Test,
@@ -290,11 +301,13 @@ impl Assignment {
             layout.validate()?;
         }
         let memory = &f["memory_requirements"];
-        if integer(&memory["ram_bytes"], 1).is_none()
-            || integer(&memory["vram_bytes"], 0).is_none()
-            || f["backend"] == "mlx"
-                && (memory["unified_memory"]["version"] != 1
-                    || integer(&memory["unified_memory"]["cold"]["working_set_bytes"], 1).is_none())
+        if issued
+            && (integer(&memory["ram_bytes"], 1).is_none()
+                || integer(&memory["vram_bytes"], 0).is_none()
+                || f["backend"] == "mlx"
+                    && (memory["unified_memory"]["version"] != 1
+                        || integer(&memory["unified_memory"]["cold"]["working_set_bytes"], 1)
+                            .is_none()))
         {
             return Err(invalid());
         }
@@ -309,6 +322,82 @@ impl Assignment {
 
     pub fn manifest(&self) -> &Value {
         &self.manifest
+    }
+
+    pub fn split(&self) -> Split {
+        self.split
+    }
+
+    pub fn verify_preflight(
+        &self,
+        envelope: &[u8],
+        worker: &PublicIdentity,
+        now: Timestamp,
+    ) -> Result<Calibration> {
+        let f = self.manifest();
+        let device = f["device_id"]
+            .as_str()
+            .ok_or_else(|| error(ErrorCode::InvalidSchema, "missing evaluation device"))?;
+        let verified = verify_calibration(envelope, worker, device, now)?;
+        let r = verified.record();
+        if f["operation"] != "preflight"
+            || r["assignment_id"] != f["assignment_id"]
+            || r["evaluation_id"] != f["evaluation_id"]
+            || canonical(&r["profile"], LIMIT)? != canonical(&f["memory_profile"], LIMIT)?
+            || !f["runtime_evidence"].is_null()
+                && (r["split"] != json!(self.split)
+                    || r["rows_sha256"]
+                        != f.get("rows_sha256")
+                            .filter(|row| !row.is_null())
+                            .unwrap_or(&f["validation_sha256"])
+                            .clone()
+                    || runtime_evidence(&r["runtime_evidence"])
+                        != runtime_evidence(&f["runtime_evidence"]))
+        {
+            return Err(error(
+                ErrorCode::InvalidSchema,
+                "calibration is outside the evaluation preflight contract",
+            ));
+        }
+        Ok(verified)
+    }
+
+    pub fn progress(&self, input: &Value) -> Result<Value> {
+        let pass = &input["pass"];
+        let rows = if input["rows"].is_null() {
+            Some(0)
+        } else {
+            integer(&input["rows"], 0)
+        };
+        let cap = if self.manifest["operation"] == "preflight" {
+            2
+        } else {
+            self.rows
+        } * self.mode.passes().len() as u64;
+        if !matches!(
+            input["phase"].as_str(),
+            Some("DOWNLOADING" | "LOADING_MODEL" | "EVALUATING" | "PAUSED" | "DELIVERING")
+        ) || !pass.is_null()
+            && !pass
+                .as_str()
+                .is_some_and(|p| self.mode.passes().contains(&p))
+            || rows.is_none_or(|n| n > cap)
+        {
+            return Err(error(
+                ErrorCode::InvalidSchema,
+                "invalid evaluation progress",
+            ));
+        }
+        let reason = input["reason"].as_str().map(|s| {
+            let mut count = 0;
+            s.chars()
+                .take_while(|c| {
+                    count += c.len_utf16();
+                    count <= 100
+                })
+                .collect::<String>()
+        });
+        Ok(json!({"phase":input["phase"],"rows":rows,"pass":pass,"reason":reason}))
     }
 
     pub fn verify_receipt(&self, envelope: &[u8], worker: &PublicIdentity) -> Result<Value> {
@@ -499,6 +588,20 @@ pub struct Calibration {
     id: Sha256Digest,
     profile_key: Sha256Digest,
     record: Value,
+}
+
+impl Calibration {
+    pub fn id(&self) -> Sha256Digest {
+        self.id
+    }
+
+    pub fn profile_key(&self) -> Sha256Digest {
+        self.profile_key
+    }
+
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
 }
 
 pub fn verify_calibration(
@@ -748,12 +851,22 @@ pub struct ValidationReference {
 
 #[derive(Serialize)]
 pub struct Assessment {
-    pub dataset_sha256: Sha256Digest,
-    pub control_nll: f64,
-    pub candidate_nll: f64,
+    dataset_sha256: Sha256Digest,
+    control_nll: f64,
+    candidate_nll: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_candidate_nll: Option<f64>,
-    pub passed: bool,
+    max_candidate_nll: Option<f64>,
+    passed: bool,
+}
+
+impl Assessment {
+    pub fn passed(&self) -> bool {
+        self.passed
+    }
+
+    pub fn dataset(&self) -> Sha256Digest {
+        self.dataset_sha256
+    }
 }
 
 pub fn quality_gate(

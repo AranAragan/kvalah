@@ -30,6 +30,7 @@ pub struct Reachability {
 pub struct Cas {
     root: Dir,
     staging: Dir,
+    flat: bool,
 }
 
 /// Read-only capability for the application serving scoped artifacts.
@@ -43,6 +44,26 @@ impl ReadCas {
     pub fn download(&self, artifact: Artifact, sink: impl Write) -> Result<()> {
         self.0.download(artifact, sink)
     }
+
+    pub fn open_digest(&self, hash: Sha256Digest, limit: u64) -> Result<File> {
+        let mut file = self.0.object(hash)?;
+        let bytes = file.metadata().map_err(io_error)?.len();
+        if bytes > limit {
+            return Err(err(ErrorCode::TooLarge, "artifact exceeds its scope"));
+        }
+        verify(
+            &mut file,
+            Artifact {
+                sha256: hash,
+                bytes,
+            },
+        )?;
+        Ok(file)
+    }
+
+    pub fn read_part(&self, layout: &crate::StreamLayout, index: usize) -> Result<Vec<u8>> {
+        layout.read_part(&mut self.0.object(layout.sha256)?, index)
+    }
 }
 
 impl Cas {
@@ -52,11 +73,24 @@ impl Cas {
 
     pub(crate) fn from_dir(root: Dir) -> Result<Self> {
         let staging = files::ensure_dir(&root, "tmp")?;
-        Ok(Self { root, staging })
+        Ok(Self {
+            root,
+            staging,
+            flat: false,
+        })
+    }
+
+    pub(crate) fn from_flat_dir(root: Dir) -> Result<Self> {
+        let mut cas = Self::from_dir(root)?;
+        cas.flat = true;
+        Ok(cas)
     }
 
     fn object(&self, digest: Sha256Digest) -> Result<File> {
         let name = digest.to_string();
+        if self.flat {
+            return files::regular(&self.root, &name);
+        }
         let prefix = files::subdir(&self.root, Path::new(&name[..2]))?;
         files::regular(&prefix, &name)
     }
@@ -109,7 +143,11 @@ impl Cas {
             file.sync_all().map_err(io_error)?;
             observe(Phase::AfterFileSync)?;
             let name = artifact.sha256.to_string();
-            let bucket = files::ensure_dir(&self.root, &name[..2])?;
+            let bucket = if self.flat {
+                self.root.try_clone().map_err(io_error)?
+            } else {
+                files::ensure_dir(&self.root, &name[..2])?
+            };
             observe(Phase::BeforePublication)?;
             let published = match self.staging.hard_link(&temporary, &bucket, &name) {
                 Ok(()) => true,
@@ -126,6 +164,44 @@ impl Cas {
         drop(file);
         self.staging.remove_file(&temporary).map_err(io_error)?;
         result
+    }
+
+    pub(crate) fn reserve_flat(&self, artifact: Artifact, quota: u64) -> Result<()> {
+        let limit = || {
+            err(
+                ErrorCode::DiskSpace,
+                "Fusion checkpoint storage quota is exhausted",
+            )
+        };
+        match self.open_verified(artifact) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.code == ErrorCode::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let mut total = artifact.bytes;
+        for (i, entry) in self.root.entries().map_err(io_error)?.enumerate() {
+            let entry = entry.map_err(io_error)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| err(ErrorCode::InvalidSchema, "invalid checkpoint path"))?;
+            if name == "tmp" {
+                continue;
+            }
+            let _: Sha256Digest = name.parse()?;
+            let size = files::regular(&self.root, &name)?
+                .metadata()
+                .map_err(io_error)?
+                .len();
+            total = total.checked_add(size).ok_or_else(limit)?;
+            if total > quota || i >= MAX_INVENTORY {
+                return Err(limit());
+            }
+        }
+        if total > quota {
+            return Err(limit());
+        }
+        Ok(())
     }
 
     pub fn inspect(&self, references: &HashSet<Sha256Digest>) -> Result<Reachability> {
