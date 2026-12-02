@@ -24,7 +24,7 @@ export function workerConfig(python,mode='auto',pythonRoot='compute/python'){
       traffic_bytes:2**30,transfers:1}};
 }
 
-export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synthetic Worker',fault}){
+export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synthetic Worker',fault,evaluationFixture,sample=sensors}){
   const child=spawn(binary,[pairing?'new':'open',path.resolve(profile)],{stdio:['pipe','pipe','pipe'],windowsHide:true});
   const exited=once(child,'exit');
   let diagnostics='';
@@ -39,7 +39,7 @@ export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synt
     return reply;
   };
   child.stdin.write(JSON.stringify({device:keys.device,pkcs8:keys.pkcs8,config,enabled:true,
-    sensors:sensors(),pairing,alias,fault})+'\n');
+    sensors:sample(),pairing,alias,fault,evaluation_fixture:evaluationFixture})+'\n');
   let started;
   try{
     started=await read();
@@ -60,9 +60,9 @@ export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synt
     queue=work.catch(()=>{});
     return work;
   }
-  return {pid:started.pid,profile,command,
+  return {pid:started.pid,profile,command,diagnostics:()=>diagnostics,
     async sample(){
-      await command({op:'sensors',sample:sensors()});
+      await command({op:'sensors',sample:sample()});
       return (await command({op:'status'})).status;
     },
     async stop(){

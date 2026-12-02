@@ -1,10 +1,14 @@
 //! Isolated Worker for the existing Coordinator HTTPS v2 protocol.
 mod delivery;
 mod execution;
+#[cfg(feature = "fault-injection")]
+mod fusion_evaluation;
 mod paths;
 mod task;
 mod wire;
 
+#[cfg(feature = "fault-injection")]
+pub use fusion_evaluation::EvaluationFixture;
 #[cfg(feature = "fuzzing")]
 pub use wire::validate_lab_pairing;
 pub use wire::{Enrollment, Keys};
@@ -191,6 +195,8 @@ pub struct Worker {
     traffic_day: AtomicU64,
     #[cfg(feature = "fault-injection")]
     armed_fault: std::sync::atomic::AtomicU8,
+    #[cfg(feature = "fault-injection")]
+    fixture_evaluation: std::sync::OnceLock<fusion_evaluation::FixtureLane>,
 }
 
 impl Worker {
@@ -251,6 +257,8 @@ impl Worker {
             traffic_day: AtomicU64::new(now / 86_400_000),
             #[cfg(feature = "fault-injection")]
             armed_fault: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "fault-injection")]
+            fixture_evaluation: std::sync::OnceLock::new(),
         }))
     }
 
@@ -500,7 +508,8 @@ impl Worker {
             let network = self
                 .traffic_capacity(&state)
                 .saturating_sub(self.traffic_used());
-            json!({
+            #[allow(unused_mut)]
+            let mut report = json!({
                 "session_id":session.session_id,
                 "capabilities":{
                     "backend":"mock","preflight_ok":probed,"preflight_max_length":512,"runtime_version":"kvalah-compute-sidecar/0.4.0",
@@ -518,7 +527,12 @@ impl Worker {
                     "fusion_ram_reserve_bytes":(self.config.policy.min_free_ram_gib*(1_u64<<30) as f64).ceil() as u64,
                     "fusion_duty_pct":self.config.policy.gpu_target_pct,
                 }
-            })
+            });
+            #[cfg(feature = "fault-injection")]
+            if let Some(fixture) = self.fixture_evaluation.get() {
+                fixture.heartbeat(&mut report, &state.sensors, probed);
+            }
+            report
         };
         let started = Instant::now();
         let value = self

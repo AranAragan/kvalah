@@ -420,7 +420,8 @@ impl Coordinator {
         let clock = self.clock.clone();
         self.training_write(move |tx, _| expire(tx, clock()))
             .await?;
-        self.resume_training_aggregation().await
+        self.resume_training_aggregation().await?;
+        self.resume_training_planning().await
     }
 
     pub(crate) async fn fusion_training_claim(

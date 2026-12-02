@@ -120,6 +120,8 @@ pub(crate) struct Remote {
     device: DeviceId,
     offset_ms: AtomicI64,
     pub chunked: AtomicBool,
+    #[cfg(feature = "fault-injection")]
+    pub evaluation: AtomicBool,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
 }
@@ -145,6 +147,8 @@ impl Remote {
             device,
             offset_ms: AtomicI64::new(0),
             chunked: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            evaluation: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
         })
@@ -182,6 +186,13 @@ impl Remote {
                 .is_some_and(|f| f.iter().any(|feature| feature == "chunked-update-v1")),
             Ordering::Release,
         );
+        #[cfg(feature = "fault-injection")]
+        self.evaluation.store(
+            reply["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == "fusion-evaluation-v1")),
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -196,6 +207,27 @@ impl Remote {
 
     pub async fn get(&self, path: &str, stop: &CancellationToken) -> WireResult<Value> {
         self.json(Method::GET, path, None, true, stop).await
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub async fn get_part(&self, path: &str, stop: &CancellationToken) -> WireResult<Vec<u8>> {
+        self.exchange(Method::GET, path, &[], true, Channel::Data, stop)
+            .await
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn sign_evaluation(&self, record: Value) -> kvalah_core::Result<Value> {
+        use kvalah_core::KvalahError;
+        let bytes = serde_json::to_vec(&record).map_err(|_| {
+            KvalahError::new(ErrorCode::InvalidSchema, "invalid evaluation receipt")
+        })?;
+        let parsed = kvalah_security::WorkerRecord::parse(&bytes)?;
+        Ok(json!({"record":record,"signature":self.keys.sign_record(&parsed)?}))
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn public_key(&self) -> &PublicIdentity {
+        self.keys.identity()
     }
 
     pub async fn download(

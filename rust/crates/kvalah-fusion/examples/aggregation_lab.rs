@@ -9,9 +9,11 @@ use kvalah_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[derive(Deserialize)]
@@ -27,6 +29,45 @@ struct StreamUpdate {
     tokens: u64,
     file: Artifact,
     mask: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+struct FileIo {
+    read: Cell<u64>,
+    written: Cell<u64>,
+}
+
+struct Metered<'a, T> {
+    stream: T,
+    measured: &'a FileIo,
+}
+
+impl<T: Read> Read for Metered<'_, T> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(bytes)?;
+        self.measured.read.set(self.measured.read.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl<T: Seek> Seek for Metered<'_, T> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.stream.seek(from)
+    }
+}
+
+impl<T: Write> Write for Metered<'_, T> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.stream.write(bytes)?;
+        self.measured
+            .written
+            .set(self.measured.written.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 #[derive(Deserialize)]
@@ -100,17 +141,20 @@ fn plain(path: &Path) -> Result<File> {
     File::open(path).map_err(disk)
 }
 
-fn file(item: Artifact) -> Result<stream::Source<File>> {
-    let reader = plain(&item.path)?;
-    let bytes = reader.metadata().map_err(disk)?.len();
+fn file(item: Artifact, measured: &FileIo) -> Result<stream::Source<Metered<'_, File>>> {
+    let stream = plain(&item.path)?;
+    let bytes = stream.metadata().map_err(disk)?.len();
     Ok(stream::Source {
-        reader,
+        reader: Metered { stream, measured },
         bytes,
         sha256: item.sha256,
     })
 }
 
-fn stream_updates(items: Vec<StreamUpdate>) -> Result<Vec<stream::Update<File>>> {
+fn stream_updates(
+    items: Vec<StreamUpdate>,
+    measured: &FileIo,
+) -> Result<Vec<stream::Update<Metered<'_, File>>>> {
     if items.len() > 16 {
         return Err(fail(
             ErrorCode::InvalidSchema,
@@ -124,7 +168,7 @@ fn stream_updates(items: Vec<StreamUpdate>) -> Result<Vec<stream::Update<File>>>
                 id: i.id,
                 device: i.device,
                 tokens: i.tokens,
-                file: file(i.file)?,
+                file: file(i.file, measured)?,
                 mask: i.mask,
             })
         })
@@ -182,12 +226,18 @@ fn stream_job(
     path: &Path,
     schema: &[TensorSpec],
     layout: Layout,
-    run: impl FnOnce(&mut File) -> Result<stream::Reduction>,
+    run: impl FnOnce(&FileIo, &mut Metered<'_, &mut File>) -> Result<stream::Reduction>,
 ) -> Result<Value> {
     let mut temp = stage(path)?;
-    let observation = run(temp.as_file_mut())?;
-    let verified =
-        tensors::verify_file(temp.as_file_mut(), observation.bytes, layout, Some(schema))?;
+    let measured = FileIo::default();
+    let mut sink = Metered {
+        stream: temp.as_file_mut(),
+        measured: &measured,
+    };
+    let observation = run(&measured, &mut sink)?;
+    let started = Instant::now();
+    let verified = tensors::verify_file(&mut sink, observation.bytes, layout, Some(schema))?;
+    let verify_output_ms = started.elapsed().as_secs_f64() * 1000.0;
     if verified.frozen != observation.frozen {
         return Err(fail(
             ErrorCode::FrozenAChanged,
@@ -195,7 +245,11 @@ fn stream_job(
         ));
     }
     publish(temp, path)?;
-    Ok(json!({"status":"PASS", "sha256": verified.sha256, "reduction": observation}))
+    Ok(
+        json!({"status":"PASS", "sha256": verified.sha256, "reduction": observation,
+        "file_metrics":{"read_bytes":measured.read.get(),"write_bytes":measured.written.get(),
+        "verify_output_ms":verify_output_ms}}),
+    )
 }
 
 impl ExpertRequest {
@@ -248,9 +302,19 @@ fn execute(job: Job) -> Result<Value> {
             updates,
             round,
             output,
-        } => stream_job(&output, &round.profile.specs(), Layout::Legacy, |sink| {
-            stream::compute(file(base)?, stream_updates(updates)?, sink, &round)
-        }),
+        } => stream_job(
+            &output,
+            &round.profile.specs(),
+            Layout::Legacy,
+            |measured, sink| {
+                stream::compute(
+                    file(base, measured)?,
+                    stream_updates(updates, measured)?,
+                    sink,
+                    &round,
+                )
+            },
+        ),
         Job::File {
             base,
             updates,
@@ -260,10 +324,10 @@ fn execute(job: Job) -> Result<Value> {
             max_norm,
             required_coverage,
             output,
-        } => stream_job(&output, &schema, Layout::Fusion, |sink| {
+        } => stream_job(&output, &schema, Layout::Fusion, |measured, sink| {
             stream::file_backed(
-                file(base)?,
-                stream_updates(updates)?,
+                file(base, measured)?,
+                stream_updates(updates, measured)?,
                 sink,
                 &stream::FusionRound {
                     schema: &schema,
@@ -323,13 +387,20 @@ fn main() -> io::Result<()> {
         if line.len() as u64 > MAX {
             return Err(io::Error::other("reducer fixture frame too large"));
         }
-        let result = serde_json::from_slice::<Job>(&line)
-            .map_err(|_| fail(ErrorCode::InvalidSchema, "invalid reducer fixture"))
-            .and_then(execute);
-        let value = match result {
+        let job = serde_json::from_slice::<Job>(&line)
+            .map_err(|_| fail(ErrorCode::InvalidSchema, "invalid reducer fixture"));
+        let usage_before = kvalah_platform::process_usage().ok();
+        let start = Instant::now();
+        let result = job.and_then(execute);
+        let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let usage_after = kvalah_platform::process_usage().ok();
+        let mut value = match result {
             Ok(value) => value,
             Err(error) => json!({"status":"REJECTED", "code":error.code, "message":error.message}),
         };
+        value["process_metrics"] = json!({"wall_ms":wall_ms,
+            "cpu_us":usage_before.as_ref().zip(usage_after.as_ref()).map(|(before,after)|after.cpu_us.saturating_sub(before.cpu_us)),
+            "peak_rss_bytes":usage_after.map(|r|r.peak_rss_bytes)});
         writeln!(out, "{value}")?;
         out.flush()?;
     }

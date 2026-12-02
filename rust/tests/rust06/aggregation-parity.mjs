@@ -17,6 +17,13 @@ const temporary = fs.realpathSync.native(os.tmpdir());
 const root = fs.mkdtempSync(path.join(temporary, 'kvalah-rust06-reducers-'));
 const cases = [];
 const elapsed = start => performance.now() - start;
+function observeNode(run) {
+  const start = performance.now(), cpu = process.cpuUsage();
+  const value = run();
+  const {user,system} = process.cpuUsage(cpu);
+  return {value, metrics:{wall_ms:elapsed(start),cpu_us:user+system,
+    cumulative_peak_rss_bytes:process.resourceUsage().maxRSS*1024}};
+}
 const bytes = name => fs.readFileSync(path.join(root, name));
 const file = (name, data) => {
   const target = path.join(root, name);
@@ -69,16 +76,15 @@ function state(value) {
 }
 
 function compareExpert(name, prepared) {
-  const start = performance.now();
-  const oracle = aggregateExpert(prepared.options);
-  const node = elapsed(start);
+  const {value:oracle,metrics:node} = observeNode(()=>aggregateExpert(prepared.options));
   const observed = run({op:'expert',request:prepared.request,updates:prepared.updates,output:output(name)});
   assert.equal(observed.status,'PASS',observed.message);
   assert.equal(observed.sha256,sha256(oracle.payload),name);
   assert.deepEqual(fs.readFileSync(output(name)),oracle.payload);
   assert.deepEqual(observed.state,state(oracle.state));
   assert.deepEqual(observed.metrics,oracle.metrics);
-  cases.push({name,status:'PASS',sha256:observed.sha256,node_wall_ms:node,rust_wall_ms:observed.rust_wall_ms});
+  cases.push({name,status:'PASS',sha256:observed.sha256,node_wall_ms:node.wall_ms,rust_wall_ms:observed.rust_wall_ms,
+    process_metrics:{node,rust_with_staging:observed.process_metrics}});
   return oracle;
 }
 
@@ -99,15 +105,14 @@ function regions() {
     partials.push(rust.partial);
     oracleParts.push({region,...node});
   }
-  const start = performance.now();
-  const node = aggregateRegionalExperts(options,oracleParts);
-  const nodeWall = elapsed(start);
+  const {value:node,metrics:nodeUsage} = observeNode(()=>aggregateRegionalExperts(options,oracleParts));
   const rust = run({op:'reduce_regions',request,partials:partials.toReversed(),output:output(name)});
   assert.equal(rust.status,'PASS',rust.message);
   assert.deepEqual(fs.readFileSync(output(name)),node.payload);
   assert.deepEqual(rust.state,state(node.state));
   assert.deepEqual(rust.metrics,node.metrics);
-  cases.push({name,status:'PASS',sha256:rust.sha256,rust_wall_ms:rust.rust_wall_ms,node_wall_ms:nodeWall});
+  cases.push({name,status:'PASS',sha256:rust.sha256,rust_wall_ms:rust.rust_wall_ms,node_wall_ms:nodeUsage.wall_ms,
+    process_metrics:{node:nodeUsage,rust_with_staging:rust.process_metrics}});
   rejects('duplicate-region','CONFLICT',{op:'reduce_regions',request,partials:[partials[0],...partials]});
   rejects('wrong-regional-token-weight','TOKEN_MISMATCH',{op:'reduce_regions',request,
     partials:[{...partials[0],tokens:partials[0].tokens+1},...partials.slice(1)]});

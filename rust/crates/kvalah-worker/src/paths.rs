@@ -74,6 +74,25 @@ impl Store {
         bounded(&directory.join("update.safetensors"), ARTIFACT_LIMIT)
     }
 
+    #[cfg(feature = "fault-injection")]
+    pub fn evaluation_outbox(&self) -> Result<FileOutbox> {
+        self.verify()?;
+        FileOutbox::open(&ensure_child(
+            self.profile.path(),
+            "fusion-evaluation-outbox",
+        )?)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn pin_evaluation_authority(&self, key: &str) -> Result<()> {
+        self.verify()?;
+        publish(
+            self.profile.path(),
+            "fusion-evaluation-authority",
+            key.as_bytes(),
+        )
+    }
+
     fn verify(&self) -> Result<()> {
         if self.profile.selector()?.backend != Backend::Rust {
             return Err(KvalahError::new(

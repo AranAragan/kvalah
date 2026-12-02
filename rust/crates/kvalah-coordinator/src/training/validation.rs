@@ -7,10 +7,25 @@ use kvalah_fusion::{
 
 impl Coordinator {
     pub async fn finish_fusion_training(&self, id: String, evaluation: String) -> Result<Value> {
+        let finished = self
+            .record_fusion_validation(id.clone(), evaluation)
+            .await?;
+        if finished["status"] == "VALIDATED"
+            && let Some(next) = self.continue_training_if_ready(&id).await?
+        {
+            return Ok(next);
+        }
+        Ok(finished)
+    }
+
+    pub(crate) async fn record_fusion_validation(
+        &self,
+        id: String,
+        evaluation: String,
+    ) -> Result<Value> {
         let authority = self.identity.clone();
         let clock = self.clock.clone();
-        let run = id.clone();
-        let finished=self.training_write(move|tx,_|{
+        self.training_write(move|tx,_|{
             let at=clock();
             let mut round=active_run(tx,&id)?;
             if round.config["lastEvaluated"]["evaluation_id"]==evaluation{
@@ -83,16 +98,13 @@ impl Coordinator {
                 round.config["lastEvaluated"]["candidate_nll"].as_f64().is_some_and(|c|c<n)) {
                 round.config["bestValidated"]=round.config["lastEvaluated"].clone();
             }
+            if passed && super::provision::can_continue(&round.config) {
+                round.config["nextRoundDue"] = json!(at);
+            }
             tx.execute("INSERT INTO expert_events(expert,status,created) VALUES (?,?,?)",params![round.expert,expert_status,at]).map_err(sql_error)?;
             tx.execute("UPDATE runs SET status=?,config=?,failure=NULL WHERE id=?",params![run_status,record(&round.config)?,id]).map_err(sql_error)?;
             Ok(json!({"id":id,"status":run_status,"assessment":round.config["lastEvaluated"],"accepted_position":round.config["acceptedPosition"]}))
-        }).await?;
-        if finished["status"] == "VALIDATED"
-            && let Some(next) = self.continue_training_if_ready(&run).await?
-        {
-            return Ok(next);
-        }
-        Ok(finished)
+        }).await
     }
 
     pub async fn training_round_evidence(&self, id: String) -> Result<Value> {

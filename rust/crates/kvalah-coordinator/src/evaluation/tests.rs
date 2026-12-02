@@ -244,14 +244,22 @@ async fn submit_update(
         "parent_sha256":f["parent"],"train_sha256":f["artifacts"][1]["sha256"],"round_contract_sha256":f["round_contract_sha256"],
         "update_sha256":layout.sha256,"supervised_tokens":tokens,"steps":f["training"]["local_steps"],"status":"UPDATE_READY",
         "frozen_unchanged":true,"metrics":{"compute_ms":1.0},"governor_events":[],"runtime":f["runtime_evidence"]});
-    let evidence = json!({"receipt":w.signed(record),"telemetry":{"wall_ms":12,"compute_ms":1}});
-    w.call(
+    let evidence =
+        json!({"receipt":w.signed(record.clone()),"telemetry":{"wall_ms":12,"compute_ms":1}});
+    let url = format!("{endpoint}/upload/complete");
+    let accepted = w.call(app, "POST", &url, evidence.clone()).await;
+    assert_eq!(w.call(app, "POST", &url, evidence).await, accepted);
+    let mut changed = record;
+    changed["metrics"]["compute_ms"] = json!(1.25);
+    w.fail(
         app,
         "POST",
-        &format!("{endpoint}/upload/complete"),
-        evidence,
+        &url,
+        json!({"receipt":w.signed(changed)}),
+        ErrorCode::DuplicateDifferent,
     )
-    .await
+    .await;
+    accepted
 }
 
 async fn pair_validation(
@@ -303,7 +311,9 @@ async fn controlled_training_two_rounds_enforce_quorum_late_delivery_and_quality
         let now = now.clone();
         Arc::new(move || now.load(Ordering::Acquire))
     };
-    let app = Coordinator::open(profile, signer(51), time).await.unwrap();
+    let app = Coordinator::open(profile.clone(), signer(51), time.clone())
+        .await
+        .unwrap();
     app.enable_fusion_evaluation().await.unwrap();
     app.enable_fusion_training().await.unwrap();
     let model = sha256(b"synthetic official model digest");
@@ -447,6 +457,15 @@ async fn controlled_training_two_rounds_enforce_quorum_late_delivery_and_quality
         .await
         .unwrap();
     assert_eq!(start["status"], "RUNNING");
+    let mut different_budget = req.clone();
+    different_budget.token_budget += 1;
+    assert_eq!(
+        app.start_fusion_training(different_budget, approved)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+    );
     let first = claim_training(&app, &one).await;
     let second = claim_training(&app, &two).await;
     assert_ne!(
@@ -487,15 +506,26 @@ async fn controlled_training_two_rounds_enforce_quorum_late_delivery_and_quality
     one.heartbeat(&app).await;
     two.heartbeat(&app).await;
     let v2 = pair_validation(&app, &one, e, 2, 1.8).await;
-    let continued = app
-        .finish_fusion_training(req.id.clone(), v2.clone())
+    // Simulate stopping after Validation commits but before planning the next round.
+    let validated = app
+        .record_fusion_validation(req.id.clone(), v2.clone())
         .await
         .unwrap();
+    assert_eq!(validated["status"], "VALIDATED");
+    drop(registry);
+    drop(app);
+    let app = Coordinator::open(profile, signer(51), time).await.unwrap();
+    app.enable_fusion_evaluation().await.unwrap();
+    app.enable_fusion_training().await.unwrap();
+    let registry = Registry::new(app.store.clone());
+    app.tick_fusion_training().await.unwrap();
+    app.tick_fusion_training().await.unwrap();
+    let continued = app.training_round_evidence(req.id.clone()).await.unwrap();
     assert_eq!(continued["status"], "RUNNING");
-    assert_eq!(continued["round"], 2);
-    assert_eq!(continued["contract"]["parent"], json!(expected));
+    assert_eq!(continued["config"]["round"], 2);
+    assert_eq!(continued["config"]["contract"]["parent"], json!(expected));
     assert_eq!(
-        continued["contract"]["slots"][0]["train_indices"],
+        continued["config"]["contract"]["slots"][0]["train_indices"],
         json!([2])
     );
     let old = one

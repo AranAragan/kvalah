@@ -52,6 +52,19 @@ struct ModelBinding {
     backend: memory::Backend,
 }
 
+pub(super) fn can_continue(config: &Value) -> bool {
+    let plan = &config["plan"];
+    config["lastEvaluated"]["passed"] == true
+        && config["round"]
+            .as_u64()
+            .zip(plan["rounds"].as_u64())
+            .is_some_and(|(round, limit)| round < limit)
+        && plan["tokens"]
+            .as_u64()
+            .zip(plan["tokenBudget"].as_u64())
+            .is_some_and(|(tokens, budget)| tokens < budget)
+}
+
 impl Coordinator {
     pub async fn fusion_training_preview(&self, input: TrainingRequest) -> Result<Value> {
         self.training_ready()?;
@@ -81,7 +94,9 @@ impl Coordinator {
             prior.map(|(expert,status,config,digest)|{
                 let f:Value=decode(&config)?;
                 if expert!=query.expert_id||digest!=approve.to_string()||f["devices"]!=json!(query.workers)
-                    ||f["dataset"]!=query.dataset_id {
+                    ||f["dataset"]!=query.dataset_id||f["plan"]["epochs"]!=query.epochs||f["plan"]["rounds"]!=query.rounds
+                    ||f["plan"]["tokenBudget"]!=query.token_budget||f["plan"]["partition"]!=value(&query.partition)?
+                    ||f["plan"]["adaptive"]!=query.adaptive {
                     return Err(err(ErrorCode::Conflict,"Fusion round ID already belongs to another contract"));
                 }
                 Ok(json!({"id":query.id,"status":status,"round":f["round"]}))
@@ -91,23 +106,41 @@ impl Coordinator {
         self.persist_training(materials, Some(approve)).await
     }
 
+    pub(super) async fn resume_training_planning(&self) -> Result<()> {
+        let at = self.now();
+        let next = self
+            .store
+            .read(Store::Fusion, move |tx| {
+                tx.query_row(
+                    "SELECT r.id FROM runs r JOIN kvalah_rust_fusion_runs_v1 f USING(id)
+                WHERE r.status='VALIDATED' AND json_extract(r.config,'$.nextRoundDue')<=?
+                ORDER BY json_extract(r.config,'$.nextRoundDue'),r.created,r.rowid LIMIT 1",
+                    [at],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_error)
+            })?
+            .resolve()
+            .await?;
+        if let Some(id) = next {
+            self.continue_training_if_ready(&id).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn continue_training_if_ready(&self, id: &str) -> Result<Option<Value>> {
+        let _planner = self.fusion_planner.lock().await;
         let lookup = id.to_owned();
+        let at = self.now();
         let next = self
             .store
             .read(Store::Fusion, move |tx| {
                 let r = active_run(tx, &lookup)?;
-                let generation = r.config["round"]
-                    .as_u64()
-                    .ok_or_else(|| err(ErrorCode::InvalidSchema, "training round index missing"))?;
                 let plan = &r.config["plan"];
-                let used = plan["tokens"].as_u64().unwrap_or(0);
-                let budget = plan["tokenBudget"].as_u64().unwrap_or(0);
-                let max_round = plan["rounds"].as_u64().unwrap_or(0);
                 if r.status != "VALIDATED"
-                    || r.config["lastEvaluated"]["passed"] != true
-                    || generation >= max_round
-                    || used >= budget
+                    || !can_continue(&r.config)
+                    || r.config["nextRoundDue"].as_u64().is_none_or(|due| due > at)
                 {
                     return Ok(None);
                 }
@@ -117,8 +150,8 @@ impl Coordinator {
                     dataset_id: safe(&r.config["dataset"])?,
                     workers: safe(&r.config["devices"])?,
                     epochs: safe(&plan["epochs"])?,
-                    rounds: max_round,
-                    token_budget: budget,
+                    rounds: safe(&plan["rounds"])?,
+                    token_budget: safe(&plan["tokenBudget"])?,
                     partition: safe(&plan["partition"])?,
                     adaptive: plan["adaptive"] == true,
                     allow_waiting: true,
@@ -137,7 +170,13 @@ impl Coordinator {
         .await;
         match attempt {
             Ok(next) => Ok(Some(next)),
-            Err(e) if e.code == ErrorCode::DatasetRequired => Ok(None),
+            Err(e) if e.code == ErrorCode::DatasetRequired => {
+                let owned = id.to_owned();
+                self.training_write(move|tx,_|{
+                    tx.execute("UPDATE runs SET config=json_remove(config,'$.nextRoundDue') WHERE id=? AND status='VALIDATED'",[&owned]).map_err(sql_error)?;
+                    Ok(None)
+                }).await
+            }
             Err(e)
                 if matches!(
                     e.code,
@@ -152,7 +191,8 @@ impl Coordinator {
             {
                 let owned = id.to_owned();
                 self.training_write(move|tx,_|{
-                    tx.execute("UPDATE runs SET failure='NEXT_ROUND_NOT_SEALED' WHERE id=? AND status='VALIDATED'",[&owned]).map_err(sql_error)?;
+                    tx.execute("UPDATE runs SET failure='NEXT_ROUND_NOT_SEALED',config=json_set(config,'$.nextRoundDue',?) WHERE id=? AND status='VALIDATED'",
+                        params![at.saturating_add(30_000),owned]).map_err(sql_error)?;
                     Ok(Some(json!({"id":owned,"status":"VALIDATED","failure":"NEXT_ROUND_NOT_SEALED","code":e.code})))
                 }).await
             }

@@ -135,6 +135,10 @@ impl Worker {
     }
 
     async fn work_once(&self) -> Result<u64> {
+        #[cfg(feature = "fault-injection")]
+        if let Some(fixture) = self.fixture_evaluation.get() {
+            return self.work_evaluation_fixture(fixture).await;
+        }
         self.reconcile().await?;
         let permitted = {
             let mut state = self.state.lock().unwrap();

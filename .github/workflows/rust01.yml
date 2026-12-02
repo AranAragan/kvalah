@@ -208,8 +208,11 @@ jobs:
           export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
           export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
           node rust/tests/rust06/aggregation-parity.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-aggregation.json"
+          node rust/tests/rust06/bench-b07.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-b07.json"
           node rust/tests/rust06/control-parity.mjs "$examples/control_lab$ext" "$RUST01_EVIDENCE/fusion-evaluation-protocol.json"
           node rust/tests/rust06/remote-evaluation.mjs "$examples/coordinator_lab$ext" "$RUST01_EVIDENCE/remote-evaluation.json"
+          node rust/tests/rust06/remote-evaluation-rust-worker.mjs "$examples/coordinator_lab$ext" \
+            "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/remote-evaluation-rust-worker.json"
           KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \
             "$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json"
       - name: Native x64 Rust 1.89.0 build and tests

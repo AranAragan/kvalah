@@ -404,6 +404,38 @@ impl FileOutbox {
         files::replace(&dir, "meta.json", &next)?;
         Ok(ack.status)
     }
+
+    /// A pinned Coordinator confirms the original signed evaluation envelope,
+    /// whose canonical bytes are the payload of this separately scoped journal.
+    pub fn acknowledge_evaluation(
+        &self,
+        key: Sha256Digest,
+        response: &Value,
+        at: Timestamp,
+    ) -> Result<ReceiptState> {
+        let (_, entry, metadata) = self.raw(key)?;
+        let saved: Value = serde_json::from_slice(&metadata)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid evaluation journal"))?;
+        if saved["scope"] != "fusion-evaluation"
+            || !saved["evaluation_id"].is_string()
+            || saved["evaluation_id"] != response["evaluation_id"]
+            || response["status"] != "COMPLETE"
+            || response["assignment_id"] != entry.task.task_id
+            || response["receipt_sha256"] != entry.payload_sha256.to_string()
+        {
+            return Err(err(
+                ErrorCode::DuplicateDifferent,
+                "evaluation acknowledgement differs from the saved receipt",
+            ));
+        }
+        let ack = DurableAck {
+            assignment: entry.task.task_id.parse()?,
+            sha256: entry.payload_sha256,
+            receipt_sha256: entry.payload_sha256,
+            status: ReceiptState::Committed,
+        };
+        self.acknowledge(key, &ack, at)
+    }
 }
 
 fn delivery_serialization(_: serde_json::Error) -> kvalah_core::KvalahError {

@@ -411,6 +411,7 @@ impl Coordinator {
         let authority = self.identity.clone();
         let clock = self.clock.clone();
         let context = (device.clone(), id.clone(), authority.clone(), clock.clone());
+        let receipt = body["receipt"].clone();
         let initial = self
             .training_write(move |tx, coord| {
                 let (device, id, authority, clock) = context;
@@ -418,20 +419,43 @@ impl Coordinator {
                 let d = Device::get(coord, &device, false)?;
                 let l = lease(tx, &id, &device, &authority)?;
                 authorized(tx, &l, &d, at, true)?;
-                if l.result.is_some() {
+                let tokens: u64 = safe(&l.manifest["expected_tokens"])?;
+                let key = PublicIdentity::from_spki_b64(&d.key)?;
+                if let Some(saved) = &l.result {
+                    let digest: Sha256Digest = safe(&saved["sha256"])?;
+                    let submitted = training_evidence::verify_receipt(
+                        &l.manifest,
+                        &receipt,
+                        &key,
+                        digest,
+                        tokens,
+                    )?;
+                    if saved["receipt_sha256"] != json!(submitted.digest()) {
+                        return Err(err(
+                            ErrorCode::DuplicateDifferent,
+                            "accepted training receipt differs",
+                        ));
+                    }
                     return Ok((l, None));
                 }
                 let view = layout(tx, &id, at)?;
+                let verified = training_evidence::verify_receipt(
+                    &l.manifest,
+                    &receipt,
+                    &key,
+                    view.sha256,
+                    tokens,
+                )?;
                 if progress(tx, &l, &view)?["missing"]
                     .as_array()
                     .is_some_and(|v| !v.is_empty())
                 {
                     return Err(err(ErrorCode::Conflict, "Fusion upload is incomplete"));
                 }
-                Ok((l, Some(view)))
+                Ok((l, Some((view, verified, d.key))))
             })
             .await?;
-        let (l, Some(view)) = initial else {
+        let (l, Some((view, verified, verified_key))) = initial else {
             self.aggregate_training(&initial.0.round.id).await?;
             return self.fusion_training_status(device, id).await;
         };
@@ -495,7 +519,7 @@ impl Coordinator {
             let d=Device::get(coord,&device,false)?;
             let l=lease(tx,&id,&device,&authority)?;
             authorized(tx,&l,&d,at,true)?;
-            let verified=training_evidence::verify_receipt(&l.manifest,&body["receipt"],&PublicIdentity::from_spki_b64(&d.key)?,blob.sha256,tokens)?;
+            if d.key!=verified_key{return Err(err(ErrorCode::BadSignature,"Worker signing key changed during upload"));}
             if let Some(result)=l.result{
                 if result["sha256"]!=json!(blob.sha256)||result["receipt_sha256"]!=json!(verified.digest()){
                     return Err(err(ErrorCode::DuplicateDifferent,"accepted training receipt differs"));

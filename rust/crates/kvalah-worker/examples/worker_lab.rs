@@ -22,6 +22,8 @@ struct Startup {
     sensors: Option<Sensors>,
     #[cfg(feature = "fault-injection")]
     fault: Option<kvalah_worker::FaultPoint>,
+    #[cfg(feature = "fault-injection")]
+    evaluation_fixture: Option<kvalah_worker::EvaluationFixture>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +130,12 @@ async fn run() -> Result<(), String> {
     #[cfg(feature = "fault-injection")]
     if let Some(point) = startup.fault {
         worker.arm_fault(point);
+    }
+    #[cfg(feature = "fault-injection")]
+    if let Some(fixture) = startup.evaluation_fixture {
+        worker
+            .enable_evaluation_fixture(fixture)
+            .map_err(|e| e.to_string())?;
     }
     let handle = tokio::spawn({
         let worker = worker.clone();

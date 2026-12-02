@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+kvalah-platform = { path = "../kvalah-platform" }
 tempfile = "3"
 
 [lints]
