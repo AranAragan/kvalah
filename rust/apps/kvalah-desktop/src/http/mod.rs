@@ -9,6 +9,7 @@ mod generation;
 mod hybrid;
 mod i18n;
 mod settings;
+mod turn_profile;
 
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::{
@@ -231,6 +232,12 @@ fn valid_token(value: Option<&hyper::header::HeaderValue>, expected: &str) -> bo
 }
 
 async fn dispatch(app: Arc<App>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let profile = if req.method() == Method::POST && req.uri().path() == "/api/chat" {
+        turn_profile::TurnProfile::enabled()
+    } else {
+        turn_profile::TurnProfile::default()
+    };
+    let authentication = profile.now();
     let authority = app.address.to_string();
     let alternate = format!("localhost:{}", app.address.port());
     let host = req
@@ -252,7 +259,8 @@ async fn dispatch(app: Arc<App>, req: Request<Incoming>) -> Result<Response<Body
     } else if api && mutation && !is_origin {
         Err(ApiError::new(StatusCode::FORBIDDEN, "srv.badOrigin"))
     } else {
-        route(app.clone(), req).await
+        profile.finished("authentication", authentication);
+        route(app.clone(), req, profile).await
     };
     let mut reply = outcome.unwrap_or_else(|error| error.json(&app));
     for (key, value) in [
@@ -278,7 +286,11 @@ fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-async fn route(app: Arc<App>, req: Request<Incoming>) -> ApiResult<Response<Body>> {
+async fn route(
+    app: Arc<App>,
+    req: Request<Incoming>,
+    profile: turn_profile::TurnProfile,
+) -> ApiResult<Response<Body>> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     match (&method, path.as_str()) {
@@ -396,7 +408,12 @@ async fn route(app: Arc<App>, req: Request<Incoming>) -> ApiResult<Response<Body
                 Ok(ok(health))
             }
         }
-        (&Method::POST, "/api/chat") => generation::start(app, body(req).await?),
+        (&Method::POST, "/api/chat") => {
+            let parsing = profile.now();
+            let request = body(req).await?;
+            profile.finished("request_body_and_json", parsing);
+            generation::start(app, request, profile)
+        }
         (&Method::POST, "/api/project/rewind") => agent::rewind(app, body(req).await?).await,
         (&Method::POST, "/api/hybrid") => hybrid::start(app, body(req).await?),
         (&Method::POST, "/api/cancel") => generation::cancel(&app, &body(req).await?),

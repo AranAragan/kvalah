@@ -36,6 +36,7 @@ pub struct Approval {
 struct Output {
     events: mpsc::Receiver<Value>,
     cancel: CancellationToken,
+    profile: super::turn_profile::TurnProfile,
 }
 
 impl Drop for Output {
@@ -45,11 +46,29 @@ impl Drop for Output {
 }
 
 pub fn stream_response(events: mpsc::Receiver<Value>, cancel: CancellationToken) -> Response<Body> {
-    let state = Output { events, cancel };
+    profile_stream(events, cancel, super::turn_profile::TurnProfile::default())
+}
+
+fn profile_stream(
+    events: mpsc::Receiver<Value>,
+    cancel: CancellationToken,
+    profile: super::turn_profile::TurnProfile,
+) -> Response<Body> {
+    let state = Output {
+        events,
+        cancel,
+        profile,
+    };
     let frames = stream::unfold(state, |mut state| async move {
         let event = state.events.recv().await?;
+        let serialization = state.profile.now();
         let mut bytes = serde_json::to_vec(&event).ok()?;
         bytes.push(b'\n');
+        if event["type"] == "start" {
+            state
+                .profile
+                .finished("first_event_serialization", serialization);
+        }
         Some((Ok::<_, Infallible>(Frame::data(Bytes::from(bytes))), state))
     });
     let mut response = Response::new(StreamBody::new(frames).boxed_unsync());
@@ -100,17 +119,28 @@ pub fn approve(app: &App, request: &Value) -> ApiResult<Response<Body>> {
     Ok(ok(json!({"ok":true})))
 }
 
-pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
+pub fn start(
+    app: Arc<App>,
+    request: Value,
+    profile: super::turn_profile::TurnProfile,
+) -> ApiResult<Response<Body>> {
+    let request_validation = profile.now();
     let chat_id = request["chatId"].as_str().unwrap_or_default();
     let run_id = id()?;
     let cancel = CancellationToken::new();
     let (mut config, mut chat, user) = {
+        let lock = profile.now();
         let mut runtime = app.runtime.lock().expect("Desktop state");
+        profile.finished("desktop_state_lock_wait", lock);
         if runtime.active.is_some() {
             return Err(ApiError::bad("busy.stopFirst"));
         }
+        let loading = profile.now();
         let idx = chats::index(&runtime, chat_id)?;
+        profile.finished("chat_memory_lookup", loading);
+        let loading = profile.now();
         let mut config = runtime.settings.clone();
+        profile.finished("settings_memory_load", loading);
         if let Some(model) = request["model"].as_str().filter(|s| !s.is_empty()) {
             config["model"] = json!(model)
         }
@@ -136,6 +166,7 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ApiError::bad("srv.emptyMessage"));
         }
+        profile.finished("request_validation_and_setup", request_validation);
         let user = json!({"id":id()?,"role":"user","content":text,"attachments":attachments,"time":clock()});
         let mut working = chat.clone();
         let title = chat["title"].as_str().unwrap_or_default();
@@ -155,7 +186,9 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
         working["model"] = config["model"].clone();
         working["updated"] = json!(clock());
         messages(&mut working).push(user.clone());
+        let persistence = profile.now();
         app.store.save(&working).map_err(|_| ApiError::internal())?;
+        profile.finished("initial_persistence", persistence);
         *chat = working.clone();
         runtime.active = Some(Run {
             id: run_id.clone(),
@@ -164,10 +197,15 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
         });
         (config, working, user)
     };
+    let stream = profile.now();
     let (send, recv) = mpsc::channel(16);
     let stop = cancel.clone();
     let selected_peer = request["nodeId"].as_str().map(str::to_owned);
+    let response = profile_stream(recv, cancel, profile.clone());
+    profile.finished("stream_creation", stream);
+    let scheduled = profile.now();
     tokio::spawn(async move {
+        profile.finished("task_schedule", scheduled);
         let began = Instant::now();
         let outcome = async {
             if let Some(peer) = selected_peer {
@@ -178,7 +216,10 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
                     .map_err(|_| ApiError::blocked("PEER_NOT_READY"))?;
                 config["model"] = config["_runtimePeer"]["model"].clone();
             }
-            turn(&app, &run_id, &mut chat, &config, user, &send, &stop).await
+            turn(
+                &app, &run_id, &mut chat, &config, user, &send, &stop, &profile,
+            )
+            .await
         }
         .await;
         if let Err(error) = &outcome
@@ -199,7 +240,9 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
             chat["taskStatus"] = json!(reason);
         }
         chat["updated"] = json!(clock());
+        let persistence = profile.now();
         let persisted = app.store.save(&chat).is_ok();
+        profile.finished("terminal_persistence", persistence);
         {
             let mut runtime = app.runtime.lock().expect("Desktop state");
             if let Ok(index) = chats::index(&runtime, chat["id"].as_str().unwrap_or_default()) {
@@ -222,9 +265,10 @@ pub fn start(app: Arc<App>, request: Value) -> ApiResult<Response<Body>> {
                 json!({"event":"desktop_turn","duration_us":began.elapsed().as_micros(),"pid":std::process::id()})
             );
         }
+        profile.report();
         let _ = send.send(event).await;
     });
-    Ok(stream_response(recv, cancel))
+    Ok(response)
 }
 
 fn messages(chat: &mut Value) -> &mut Vec<Value> {
@@ -363,8 +407,10 @@ pub struct Context<'a> {
     pub base: &'a str,
     pub caps: &'a [String],
     pub minutes: u32,
+    pub profile: &'a super::turn_profile::TurnProfile,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn turn(
     app: &App,
     run: &str,
@@ -373,6 +419,7 @@ async fn turn(
     user: Value,
     send: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
+    profile: &super::turn_profile::TurnProfile,
 ) -> ApiResult<String> {
     let minutes = config["modelResponseTimeoutMinutes"].as_u64().unwrap_or(10) as u32;
     let model = config["model"]
@@ -380,11 +427,15 @@ async fn turn(
         .ok_or_else(|| ApiError::bad("srv.badProvider"))?;
     let endpoint = settings::endpoint(config);
     let base = endpoint.base.clone();
+    let setup = profile.now();
     let provider = Provider::open(endpoint).map_err(|e| ApiError::model(e, minutes))?;
+    profile.finished("provider_initialization", setup);
+    let probe = profile.now();
     let caps = tokio::select! {
         ()=cancel.cancelled()=>return Err(ApiError::model(Failure::ModelCancelled,minutes)),
         caps=provider.capabilities(model)=>caps.map_err(|e|ApiError::model(e,minutes))?
     };
+    profile.finished("provider_capabilities", probe);
     let vision = caps.iter().any(|cap| cap == "vision");
     if !vision
         && user["attachments"]
@@ -406,6 +457,7 @@ async fn turn(
             base: &base,
             caps: &caps,
             minutes,
+            profile,
         },
         chat,
         user,

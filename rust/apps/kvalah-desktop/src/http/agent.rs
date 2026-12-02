@@ -29,6 +29,7 @@ struct Events<'a> {
     provider_us: AtomicU64,
     context_us: AtomicU64,
     config: &'a Value,
+    profile: &'a super::turn_profile::TurnProfile,
 }
 
 fn micros(since: Instant) -> u64 {
@@ -183,6 +184,7 @@ impl TurnHost for Host<'_> {
         } else {
             Workload::Inference
         };
+        let waiting = self.events.profile.now();
         let permit = if self.remote {
             None
         } else {
@@ -190,10 +192,15 @@ impl TurnHost for Host<'_> {
                 .await
                 .map_err(|e| to_turn(e, self.events.app))?
         };
+        self.events.profile.finished("resource_admission", waiting);
+        let generating = self.events.profile.now();
         let result = self
             .provider
             .generate(&request, self.events.cancel.clone(), output)
             .await;
+        self.events
+            .profile
+            .finished("provider_generation", generating);
         generation::release(permit, self.provider, result.is_ok())
             .await
             .map_err(|e| to_turn(e, self.events.app))?;
@@ -215,7 +222,11 @@ impl TurnHost for Host<'_> {
     }
     async fn persist(&self, chat: &Value) -> Result<(), TurnError> {
         let began = Instant::now();
+        let persistence = self.events.profile.now();
         let result = self.events.app.store.save(chat);
+        self.events
+            .profile
+            .finished("intermediate_persistence", persistence);
         self.events
             .persist_us
             .fetch_add(micros(began), Ordering::Relaxed);
@@ -335,6 +346,7 @@ pub async fn run(
         base,
         caps,
         minutes,
+        profile,
     } = context;
     let started = Instant::now();
     let name = config["model"].as_str().unwrap_or_default();
@@ -347,13 +359,18 @@ pub async fn run(
         _ => ToolMode::Text,
     };
     let tools = if agent {
+        let opening = profile.now();
         if !chat["project"].is_object() {
             create_project(app, chat)?;
         }
         let mut tools = workspace(app, chat, config)?;
+        profile.finished("workspace_open", opening);
+        let preparation = profile.now();
         tools
             .prepare(chat, user["content"].as_str().unwrap_or_default(), &id()?)
             .map_err(|e| from_turn(e.into()))?;
+        profile.finished("workflow_preparation", preparation);
+        let checkpoint = profile.now();
         if let Some(user_id) = user["id"].as_str() {
             match tools
                 .turn_checkpoint(chat, user_id, user["content"].as_str().unwrap_or_default())
@@ -371,10 +388,12 @@ pub async fn run(
                 }
             }
         }
+        profile.finished("workspace_checkpoint", checkpoint);
         Some(tools)
     } else {
         None
     };
+    let preparation = profile.now();
     let distributed = app
         .devices
         .get()
@@ -401,7 +420,9 @@ pub async fn run(
         response_minutes: u64::from(minutes),
         ratio: config["tokenRatios"][name].as_f64().unwrap_or(1.0),
     };
+    profile.finished("agent_configuration", preparation);
     let context_started = Instant::now();
+    let context_profile = profile.now();
     let mut history = generation::history(app, chat, caps.iter().any(|v| v == "vision"));
     let instruction = super::i18n::reply_instruction(
         config["language"].as_str().unwrap_or_default(),
@@ -427,6 +448,7 @@ pub async fn run(
     }
     let setup_us = micros(started);
     let context_us = micros(context_started);
+    profile.finished("context_preparation", context_profile);
     let mut host = Host {
         events: Events {
             app,
@@ -438,6 +460,7 @@ pub async fn run(
             persist_us: AtomicU64::new(0),
             provider_us: AtomicU64::new(0),
             context_us: AtomicU64::new(context_us),
+            profile,
         },
         tools,
         provider,

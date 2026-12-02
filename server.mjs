@@ -514,7 +514,9 @@ async function turnCheckpoint(chat,user,send){
     (chat.checkpoints??=[]).push({id:user.id,commit,time:Date.now(),label:String(user.content||'').slice(0,80)});chat.checkpoints=chat.checkpoints.slice(-50);
   }catch(e){if(!chat.checkpointWarned){chat.checkpointWarned=true;send('warning',{text:tr('srv.checkpointsUnavailable',{error:e.message})});}}
 }
-async function chatTurn(req,res,input){
+async function chatTurn(req,res,input,intervals){
+  const measure=()=>intervals?performance.now():0;
+  const record=(name,start)=>{if(intervals)intervals.push([name,Math.round((performance.now()-start)*1000)]);};
   const timings=process.env.KVALAH_DESKTOP_TIMINGS==='1'?
     {start:performance.now(),context_us:0,provider_us:0,tools_us:0,persistence_us:0}:null;
   const elapsed=()=>timings?performance.now():0;
@@ -523,9 +525,14 @@ async function chatTurn(req,res,input){
     const start=elapsed();
     try{return await persist(record);}finally{mark('persistence_us',start);}
   };
+  const validation=measure();
   if(active.size)throw Error(tr('busy.stopFirst'));
+  const chatLookup=measure();
   const chat=chats.find(c=>c.id===input.chatId);if(!chat)throw Error(tr('srv.chatNotFound'));
+  record('chat_memory_lookup',chatLookup);
+  const settingsLoad=measure();
   const conf={...settings,model:input.model||settings.model,agent:input.agent!==false};
+  record('settings_memory_load',settingsLoad);
   const composition=fusionModel(conf.model);
   if(composition){
     if(!fusionEnabled()||!fusionLab.publishedModels().some(m=>m.name===conf.model))throw Error(tr('srv.notFound'));
@@ -533,8 +540,12 @@ async function chatTurn(req,res,input){
     conf.agent=false;conf.fusion=true;
     conf.context=Math.min(conf.context,8192);
   }
+  const providerSetup=measure();
   const backend=composition?null:provider();
+  record('provider_initialization',providerSetup);
+  const providerProbe=measure();
   const caps=composition?[]:await backend.capabilities(conf.model);
+  record('provider_capabilities',providerProbe);
   if(res.destroyed)throw Error(tr('srv.requestCancelled'));
   conf.toolMode=composition?'native':toolMode(caps);
   if(conf.agent&&conf.context<8192)throw Error(tr('srv.contextTooSmall'));
@@ -542,6 +553,7 @@ async function chatTurn(req,res,input){
   if(!text.trim()&&!(input.attachments?.length))throw Error(tr('srv.emptyMessage'));
   const attachments=(input.attachments||[]).slice(0,8).map(id=>chat.uploads?.find(a=>a.id===id)).filter(Boolean);
   if(attachments.some(a=>a.kind==='image')&&!caps.includes('vision'))throw Error(tr('srv.noVision'));
+  record('request_validation_and_setup',validation);
   const user={id:randomUUID(),role:'user',content:text,attachments,time:Date.now()};
   if(!Array.isArray(chat.taskMemory)){
     chat.taskMemory=[];
@@ -557,13 +569,21 @@ async function chatTurn(req,res,input){
   const run={id:randomUUID(),chatId:chat.id,controller:new AbortController(),conf,child:null,chat,goal:text,
     pathGrant:nativeDesktop?input=>nativeDesktop.call({op:'access',...input}):undefined};
   active.set(run.id,run);
+  const stream=measure();
   res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache','X-Accel-Buffering':'no'});
-  const send=(type,data)=>{if(!res.destroyed)res.write(JSON.stringify({type,...data})+'\n');};
+  record('stream_creation',stream);
+  const send=(type,data)=>{if(!res.destroyed){
+    const start=type==='start'?measure():0;
+    const frame=JSON.stringify({type,...data})+'\n';
+    if(type==='start')record('first_event_serialization',start);
+    res.write(frame);
+  }};
   const heartbeat=setInterval(()=>send('heartbeat',{}),15000);
   res.on('close',()=>{if(!res.writableEnded)run.controller.abort();});
   let assistant=null;
   try{
     if(conf.agent){
+      const workspaceOpen=measure();
       if(!chat.project){
         const previousTools=chat.messages.some(m=>m.role==='tool');
         chat.project=await createProject(settings.workspace,chat.title,nativeDesktop?.files);
@@ -576,17 +596,26 @@ async function chatTurn(req,res,input){
         if(chat.legacyWorkspace)await nativeDesktop.checkWorkspace(chat.legacyWorkspace);
       }
       await fs.mkdir(conf.workspace,{recursive:true});
+      record('workspace_open',workspaceOpen);
+      const workflow=measure();
       taskFor(chat,text);
       if(!chat.workflow.inspection)await inspectProject(chat,rulesBase(chat,settings.workspace));
       await saveWorkflow(chat);
+      record('workflow_preparation',workflow);
     }
     chat.previousTaskStatus=chat.taskStatus;chat.taskStatus='running';
     send('start',{runId:run.id,user,title:chat.title,model:conf.model,toolMode:conf.agent?conf.toolMode:null});
     if(chat.project)send('project',{project:chat.project});
+    const checkpoint=measure();
     if(conf.agent)await turnCheckpoint(chat,user,send);
+    record('workspace_checkpoint',checkpoint);
+    const initialSave=measure();
     await save(chat);
+    record('initial_persistence',initialSave);
     const buildStarted=elapsed();
+    const contextSetup=measure();
     const messages=await buildMessages(chat,caps,conf);
+    record('context_preparation',contextSetup);
     mark('context_us',buildStarted);
     const nativeTools=conf.agent&&conf.toolMode==='native'?activeTools():[];
     const ratio=()=>settings.tokenRatios?.[conf.model]||1;
@@ -604,7 +633,10 @@ async function chatTurn(req,res,input){
       let calls=[],last=null;
       const signal=run.controller.signal;
       const generationStarted=elapsed();
+      const admission=measure();
       const unlease=await (composition?compute:computeGate).lease({label:'chat',signal});
+      record('resource_admission',admission);
+      const generating=measure();
       try{
         if(composition){
           const show=text=>{assistant.content=text;send('content',{id:assistant.id,text});};
@@ -632,7 +664,7 @@ async function chatTurn(req,res,input){
           else if(event.type==='done')last=event;
         }
         }
-      }finally{await unlease(!!last);mark('provider_us',generationStarted);}
+      }finally{record('provider_generation',generating);await unlease(!!last);mark('provider_us',generationStarted);}
       if(!last)throw Error(tr('srv.streamBroken'));
       const st=last.stats||{};
       assistant.stats={tokens:st.tokens,tps:st.tokens&&st.evalSeconds?Math.round(st.tokens/st.evalSeconds*10)/10:null,promptTokens:st.promptTokens,seconds:Math.round((st.seconds||0)*10)/10,context:conf.context,
@@ -712,12 +744,15 @@ async function chatTurn(req,res,input){
     chat.messages.push({id:randomUUID(),role:'activity',content:msg,time:Date.now(),error:true,...(code?{code}:{})});
     send('error',{message:msg,code});
   }finally{
+    const terminalSave=measure();
     clearInterval(heartbeat);active.delete(run.id);chat.updated=Date.now();await save(chat).catch(()=>{});await persistSettings().catch(()=>{});
+    record('terminal_persistence',terminalSave);
     if(timings){
       const {start,...phases}=timings;
       console.error(JSON.stringify({event:'agent_timings',owner:nativeDesktop?'node-rust-bridge':'node',
         ...phases,runtime_us:(performance.now()-start)*1000,...(!nativeDesktop?{ipc_us:0}:{})}));
     }
+    if(intervals)console.error(JSON.stringify({event:'b09_phases',owner:'node',intervals_us:intervals}));
     res.end();
   }
 }
@@ -738,6 +773,8 @@ async function openFolder(chat,input){
   return project;
 }
 const server=http.createServer(async(req,res)=>{
+  const intervals=process.env.KVALAH_B09_PROFILE==='1'&&req.method==='POST'&&req.url==='/api/chat'?[]:null;
+  const authentication=intervals?performance.now():0;
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'");
@@ -932,9 +969,15 @@ const server=http.createServer(async(req,res)=>{
       (chat.uploads??=[]).push(a);await persist(chat);return json(res,a);
     }
     if(route==='/api/chat'&&req.method==='POST'){
+      if(intervals)intervals.push(['authentication',Math.round((performance.now()-authentication)*1000)]);
       if(chatStarting||active.size||labGeneration)throw Error(tr('busy.stopFirst'));
       chatStarting=true;
-      try{return await chatTurn(req,res,await body(req));}finally{chatStarting=false;}
+      try{
+        const parsing=intervals?performance.now():0;
+        const input=await body(req);
+        if(intervals)intervals.push(['request_body_and_json',Math.round((performance.now()-parsing)*1000)]);
+        return await chatTurn(req,res,input,intervals);
+      }finally{chatStarting=false;}
     }
     if(route==='/api/cancel'&&req.method==='POST'){const b=await body(req),run=active.get(b.id);run?.controller.abort();return json(res,{ok:true});}
     if(route==='/api/shutdown'&&req.method==='POST'){
