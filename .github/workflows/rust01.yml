@@ -217,6 +217,28 @@ jobs:
             "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/remote-evaluation-rust-worker.json"
           KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \
             "$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json"
+      - name: Signed managed CPU training and paired Quality Gate
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --disable-pip-version-check torch==2.11.0
+          else
+            python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          fi
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          export KVALAH_COMPUTE_PYTHON="$KVALAH_RUST02_PYTHON" CUDA_VISIBLE_DEVICES=-1
+          (cd rust && cargo clippy --locked --all-targets -p kvalah-coordinator -p kvalah-worker --features kvalah-coordinator/local-cpu-validation,kvalah-worker/fault-injection -- -D warnings)
+          (cd rust && cargo build --locked --release --examples -p kvalah-coordinator -p kvalah-worker --features kvalah-coordinator/local-cpu-validation,kvalah-worker/fault-injection)
+          for coordinator in Node Rust; do
+            for worker in Node Rust; do
+              for fixture in smoke repeat-token; do
+                node --disable-warning=ExperimentalWarning rust/tests/rust06/managed-workers.mjs \
+                  "rust/target/release/examples/coordinator_lab$ext" "rust/target/release/examples/worker_lab$ext" \
+                  "$coordinator" "$worker" "$RUST01_EVIDENCE/managed-$coordinator-$worker-$fixture.json" "$fixture"
+              done
+            done
+          done
       - name: Native x64 Rust 1.89.0 build and tests
         if: matrix.target != 'aarch64-apple-darwin'
         run: |

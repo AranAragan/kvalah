@@ -1,7 +1,7 @@
 use crate::{
     FaultPoint, Result, Runtime, Worker, failure, sample_latency, task::Task, wire::wall_ms,
 };
-use kvalah_core::{ErrorCode, RuntimeFingerprint, Timestamp};
+use kvalah_core::{ErrorCode, RuntimeFingerprint, Sha256Digest, Timestamp};
 use kvalah_governor::{Demand, PermitRequest, Phase, ResourcePermit, Resources};
 use kvalah_protocol::dto::Backend;
 use kvalah_python::{Config as PythonConfig, Request, Supervisor, identity};
@@ -22,6 +22,17 @@ const PREPARE: u8 = 0;
 const COMPUTE: u8 = 1;
 const UPLOAD: u8 = 2;
 const RESULT_RESERVE: u64 = 128 * 1024;
+
+pub(super) struct TrainingDemand<'a> {
+    pub job: &'a str,
+    pub backend: Backend,
+    pub model: Option<Sha256Digest>,
+    pub context: u16,
+    pub ram: u64,
+    pub disk: u64,
+    pub traffic: u64,
+    pub remaining_ms: u64,
+}
 
 #[derive(Clone, Copy)]
 struct Deadline {
@@ -140,6 +151,13 @@ impl Worker {
             return self.work_evaluation_fixture(fixture).await;
         }
         self.reconcile().await?;
+        if let Some(lane) = self
+            .training
+            .as_ref()
+            .filter(|_| self.fusion_consent.load(Ordering::Acquire))
+        {
+            return self.work_fusion(lane).await;
+        }
         let permitted = {
             let mut state = self.state.lock().unwrap();
             let d = state
@@ -319,11 +337,15 @@ impl Worker {
         }
     }
 
-    async fn supervisor(&self) -> Result<Supervisor> {
+    pub(super) async fn supervisor(&self) -> Result<Supervisor> {
         let mut cfg =
             PythonConfig::new(self.config.python.clone(), self.config.python_root.clone());
         cfg.test_backend = true;
         cfg.test_worker_dir = Some(self.store.tasks.clone());
+        cfg.fusion_model_dir = self
+            .training
+            .as_ref()
+            .map(|lane| lane.model.directory.clone());
         cfg.test_unix_guard = self.config.unix_guard.clone();
         cfg.threads = self
             .config
@@ -337,7 +359,7 @@ impl Worker {
         Ok(supervisor)
     }
 
-    async fn finish_python(&self, supervisor: Supervisor) -> Result<()> {
+    pub(super) async fn finish_python(&self, supervisor: Supervisor) -> Result<()> {
         let result =
             tokio::task::spawn_blocking(move || supervisor.shutdown(Duration::from_millis(600)))
                 .await
@@ -353,7 +375,7 @@ impl Worker {
         Ok(result?)
     }
 
-    async fn checked_probe(
+    pub(super) async fn checked_probe(
         &self,
         supervisor: &Supervisor,
         stop: &CancellationToken,
@@ -368,7 +390,16 @@ impl Worker {
                     "could not hash the installed Sidecar",
                 )
             })?;
-        let mut request = supervisor.begin("probe", json!({"backend":"mock"}))?;
+        let fusion = self
+            .training
+            .as_ref()
+            .filter(|_| self.fusion_consent.load(Ordering::Acquire));
+        let backend = if fusion.is_some() {
+            "torch-cpu-test"
+        } else {
+            "mock"
+        };
+        let mut request = supervisor.begin("probe", json!({"backend":backend}))?;
         let start = Instant::now();
         let probe = loop {
             if let Some(response) = request.try_reply() {
@@ -389,7 +420,7 @@ impl Worker {
         let evidence = identity::checked_probe(
             &probe,
             self.config.python.to_str().unwrap_or(""),
-            "mock",
+            backend,
             &self.config.app_version,
         )
         .filter(|_| probe["package_sha256"] == expected)
@@ -399,6 +430,18 @@ impl Worker {
                 "loaded Sidecar identity does not match the configured runtime",
             )
         })?;
+        if let Some(lane) = fusion {
+            let python = supervisor.clone();
+            let model = tokio::task::spawn_blocking(move || python.verify_fusion_model())
+                .await
+                .map_err(|_| failure(ErrorCode::Unavailable, "model verification interrupted"))??;
+            if model["files_digest"] != json!(lane.model.files_digest) {
+                return Err(failure(
+                    ErrorCode::ModelUnverified,
+                    "configured Fusion model files changed",
+                ));
+            }
+        }
         Ok(Runtime {
             evidence,
             package_digest: expected,
@@ -413,6 +456,17 @@ impl Worker {
         self.finish_python(sidecar).await?;
         let runtime = probe?;
         let mut state = self.state.lock().unwrap();
+        let selected = if self.fusion_consent.load(Ordering::Acquire) {
+            "torch-cpu-test"
+        } else {
+            "mock"
+        };
+        if runtime.evidence["backend"] != selected {
+            return Err(failure(
+                ErrorCode::RuntimeMismatch,
+                "local backend selection changed during probe",
+            ));
+        }
         state.snapshot.runtime_checked_at_ms = Some(runtime.checked_ms);
         state.snapshot.runtime_error = None;
         state.snapshot.runtime = Some(runtime.evidence.clone());
@@ -422,6 +476,19 @@ impl Worker {
     }
 
     fn permit(&self, task: &Task, lease: &Lease) -> Result<ResourcePermit> {
+        self.training_permit(TrainingDemand {
+            job: task.manifest.task_id.as_str(),
+            backend: Backend::Mock,
+            model: None,
+            context: task.fields.max_length,
+            ram: (128 << 20) + task.fields.base_adapter_bytes + task.fields.dataset_shard_bytes,
+            disk: RESULT_RESERVE,
+            traffic: RESULT_RESERVE,
+            remaining_ms: lease.remaining(self),
+        })
+    }
+
+    pub(super) fn training_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let fingerprint = state
@@ -435,18 +502,17 @@ impl Worker {
         let cpu_budget = self.config.policy.cpu_target_pct;
         let reserve_ram =
             (self.config.policy.min_free_ram_gib * (1_u64 << 30) as f64).ceil() as u64;
-        let ram_bytes =
-            (128 << 20) + task.fields.base_adapter_bytes + task.fields.dataset_shard_bytes;
+        let ram_bytes = req.ram;
         let requirement = Requirement {
             workload: Workload::Training,
-            backend: Backend::Mock,
+            backend: req.backend.clone(),
             runtime: Some(fingerprint),
-            model: None,
-            context: task.fields.max_length,
+            model: req.model,
+            context: req.context,
             ram_bytes,
             vram_bytes: 0,
-            disk_bytes: RESULT_RESERVE,
-            traffic_bytes: RESULT_RESERVE,
+            disk_bytes: req.disk,
+            traffic_bytes: req.traffic,
             calibration: None,
         };
         let device = DeviceSnapshot {
@@ -456,10 +522,10 @@ impl Worker {
             allowed_workloads: vec![Workload::Training],
             heartbeat_at: state.snapshot.last_heartbeat_at_ms,
             transport_age_ms: Some(0),
-            backend: Some(Backend::Mock),
+            backend: Some(req.backend),
             runtime: Some(fingerprint),
-            runtime_observed_at: Some(at.wall_ms),
-            model: None,
+            runtime_observed_at: state.snapshot.runtime_checked_at_ms,
+            model: req.model,
             calibration_key: None,
             preflight_ok: true,
             preflight_context: Some(512),
@@ -472,7 +538,11 @@ impl Worker {
             ram_reserve: Some(reserve_ram),
             vram_free: None,
             vram_reserve: None,
-            worker_limit: None,
+            worker_limit: self
+                .config
+                .policy
+                .max_worker_mem_gib
+                .map(|v| (v * (1_u64 << 30) as f64) as u64),
             memory_pressure: state
                 .sensors
                 .memory_pressure
@@ -506,10 +576,10 @@ impl Worker {
         Ok(state.governor.reserve_resources(
             PermitRequest {
                 resource: "local-compute",
-                job: task.manifest.task_id.as_str(),
+                job: req.job,
                 requirement: &requirement,
                 device: &device,
-                deadline_ms: at.monotonic_ms + lease.remaining(self).min(120_000),
+                deadline_ms: at.monotonic_ms + req.remaining_ms.min(120_000),
             },
             demand,
             capacity,

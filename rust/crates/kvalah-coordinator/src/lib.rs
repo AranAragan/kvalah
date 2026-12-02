@@ -44,6 +44,8 @@ pub use api::{Route, route};
 pub use evaluation::EvaluationRequest;
 pub use plan::{ExperimentPlan, LabVariant, RoundStage};
 pub use training::TrainingRequest;
+#[cfg(feature = "local-cpu-validation")]
+pub use training::cpu_validation::CpuValidatorConfig;
 
 pub const MAX_JSON: usize = 64 * 1024;
 pub const MAX_UPDATE: usize = 8 * 1024 * 1024;

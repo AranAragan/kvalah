@@ -7,12 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-fault-injection = ["dep:kvalah-fusion"]
+fault-injection = []
 fuzzing = []
 
 [dependencies]
 kvalah-core.workspace = true
-kvalah-fusion = { path = "../kvalah-fusion", optional = true }
+kvalah-fusion = { path = "../kvalah-fusion" }
 kvalah-protocol.workspace = true
 kvalah-governor = { path = "../kvalah-governor" }
 kvalah-platform = { path = "../kvalah-platform" }

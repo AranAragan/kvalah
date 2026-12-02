@@ -120,6 +120,7 @@ impl FixtureLane {
 impl Worker {
     pub fn enable_evaluation_fixture(&self, binding: EvaluationFixture) -> Result<()> {
         if self.started.load(Ordering::Acquire)
+            || self.fusion_consent.load(Ordering::Acquire)
             || binding.runtime["backend"] != "cuda"
             || binding.runtime["runtime"]["kvalah"] != self.config.app_version
             || binding.runtime["runtime"]["torch"] != "synthetic-fixture"

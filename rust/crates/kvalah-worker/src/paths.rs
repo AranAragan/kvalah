@@ -62,8 +62,11 @@ impl Store {
     }
 
     pub fn prepare(&self, task: &Task, base: &[u8], rows: &[u8]) -> Result<PathBuf> {
+        self.prepare_files(task.manifest.task_id.as_str(), base, rows)
+    }
+    pub fn prepare_files(&self, id: &str, base: &[u8], rows: &[u8]) -> Result<PathBuf> {
         self.verify()?;
-        let dir = ensure_child(&self.tasks, task.manifest.task_id.as_str())?;
+        let dir = ensure_child(&self.tasks, id)?;
         publish(&dir, "base.safetensors", base)?;
         publish(&dir, "rows.json", rows)?;
         Ok(dir)
@@ -72,6 +75,53 @@ impl Store {
     pub fn result(&self, directory: &Path) -> Result<Vec<u8>> {
         self.verify()?;
         bounded(&directory.join("update.safetensors"), ARTIFACT_LIMIT)
+    }
+
+    pub fn training_outbox(&self) -> Result<FileOutbox> {
+        self.verify()?;
+        FileOutbox::open(&ensure_child(
+            self.profile.path(),
+            "fusion-training-outbox",
+        )?)
+    }
+
+    pub fn training_step(
+        &self,
+        id: &kvalah_core::AssignmentId,
+        step: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.verify()?;
+        let dir = ensure_child(&self.tasks, id.as_str())?;
+        publish(&dir, &format!("step-{step:03}.json"), bytes)
+    }
+
+    pub fn pin_training_authority(&self, key: &str) -> Result<()> {
+        self.verify()?;
+        publish(
+            self.profile.path(),
+            "fusion-training-authority",
+            key.as_bytes(),
+        )
+    }
+
+    pub fn fusion_consent(&self, initial: bool) -> Result<bool> {
+        self.verify()?;
+        let path = self.profile.path().join("fusion-consent.json");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => serde_json::from_slice(&bounded(&path, 8)?).map_err(|_| unsafe_file()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(initial),
+            Err(e) => Err(disk(e)),
+        }
+    }
+
+    pub fn save_fusion_consent(&self, enabled: bool) -> Result<()> {
+        self.verify()?;
+        replace(
+            self.profile.path(),
+            "fusion-consent.json",
+            if enabled { b"true" } else { b"false" },
+        )
     }
 
     #[cfg(feature = "fault-injection")]

@@ -152,6 +152,11 @@ enum Command {
         id: String,
         evaluation: String,
     },
+    #[cfg(feature = "local-cpu-validation")]
+    FinishCpuValidation {
+        id: String,
+        config: Box<kvalah_coordinator::CpuValidatorConfig>,
+    },
     FusionTrainingEvidence {
         id: String,
     },
@@ -277,6 +282,8 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
         Command::StartFusionTraining { request, approved } => {
             app.start_fusion_training(request, approved).await
         }
+        #[cfg(feature = "local-cpu-validation")]
+        Command::FinishCpuValidation { id, config } => app.finish_cpu_validation(id, *config).await,
         Command::FinishFusionTraining { id, evaluation } => {
             app.finish_fusion_training(id, evaluation).await
         }

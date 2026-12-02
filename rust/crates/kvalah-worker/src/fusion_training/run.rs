@@ -1,0 +1,477 @@
+use super::*;
+use crate::execution::TrainingDemand;
+use kvalah_governor::ResourcePermit;
+use kvalah_protocol::dto::Backend;
+use kvalah_python::{Request, Supervisor};
+use kvalah_scheduler::MemoryPressure;
+use kvalah_storage::OutboxEntry;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const METRICS: &[&str] = &[
+    "compute_ms",
+    "model_load_ms",
+    "peak_allocated_bytes",
+    "peak_reserved_bytes",
+    "mlx_peak_bytes",
+    "physical_footprint_bytes",
+    "grad_norm_before_clip",
+    "grad_norm_after_clip",
+    "optimizer_state_bytes",
+];
+fn measured(v: &Value) -> Value {
+    let mut out = json!({});
+    for &k in METRICS {
+        if v[k].as_f64().is_some_and(|v| v.is_finite() && v >= 0.) {
+            out[k] = v[k].clone();
+        }
+    }
+    out
+}
+
+pub(super) struct Progress {
+    pub(super) signing_lease: Option<Value>,
+    started: Instant,
+    expires: Instant,
+    control: Value,
+    pub(super) events: Vec<Value>,
+    pub(super) governor: Vec<Value>,
+    reason: Option<String>,
+    total: u64,
+    reported: usize,
+}
+
+impl Progress {
+    fn new(job: &Assignment, now: u64) -> Result<Self> {
+        let expires: u64 = field(&job.value["expires"])?;
+        let started = Instant::now();
+        Ok(Self {
+            signing_lease: None,
+            started,
+            expires: started + Duration::from_millis(expires.saturating_sub(now).min(1_350_000)),
+            control: Value::Null,
+            events: vec![],
+            governor: vec![],
+            reason: None,
+            total: 0,
+            reported: 0,
+        })
+    }
+    fn remaining(&self, w: &Worker, job: &Assignment) -> Result<u64> {
+        let ms = self
+            .expires
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let left = ms.min(job.deadline.saturating_sub(w.remote.now()));
+        if left == 0 {
+            return Err(failure(ErrorCode::LeaseExpired, "managed permit expired"));
+        }
+        Ok(left)
+    }
+    fn observe(&mut self, reason: Option<String>) {
+        if self.reason == reason {
+            return;
+        }
+        if self.governor.len() < 128 {
+            self.governor.push(json!({"kind":if reason.is_some(){"paused"}else{"resumed"},
+                "reason":reason.as_ref().or(self.reason.as_ref()),"at_ms":self.started.elapsed().as_secs_f64()*1000.}));
+        }
+        self.reason = reason;
+    }
+}
+
+fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
+    let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+    let rows = v["rows"].as_array().ok_or_else(invalid)?;
+    let accum: usize = field(&job.value["training"]["grad_accum"])?;
+    if v["split"] != "train"
+        || !(1..=128).contains(&accum)
+        || rows.len() != accum * job.steps as usize
+    {
+        return Err(invalid());
+    }
+    let mut budgets = Vec::new();
+    for group in rows.chunks_exact(accum) {
+        let mut count = 0u64;
+        for row in group {
+            let ids = row["input_ids"].as_array().ok_or_else(invalid)?;
+            let mask = row["target_mask"].as_array().ok_or_else(invalid)?;
+            if ids.len() != mask.len()
+                || !(2..=usize::from(job.context)).contains(&ids.len())
+                || ids.iter().any(|n| n.as_u64().is_none())
+            {
+                return Err(invalid());
+            }
+            for (i, m) in mask.iter().enumerate() {
+                let bit = m
+                    .as_u64()
+                    .or_else(|| m.as_bool().map(u64::from))
+                    .filter(|b| *b <= 1)
+                    .ok_or_else(invalid)?;
+                if i != 0 {
+                    count += bit;
+                }
+            }
+        }
+        if count == 0 {
+            return Err(invalid());
+        }
+        budgets.push(count);
+    }
+    if budgets.iter().sum::<u64>() != job.tokens {
+        return Err(failure(
+            ErrorCode::TokenMismatch,
+            "Train masks differ from assignment",
+        ));
+    }
+    Ok(budgets)
+}
+
+impl Worker {
+    async fn refresh_fusion(
+        &self,
+        job: &Assignment,
+        p: &mut Progress,
+        phase: &str,
+        at_boundary: bool,
+        local_ready: bool,
+    ) -> Result<()> {
+        self.training_allowed()?;
+        p.remaining(self, job)?;
+        let mut body = json!({"phase":phase,"step":p.events.len()});
+        if at_boundary && p.events.len() as u64 == job.steps {
+            body["signing_lease"] = json!(true);
+        }
+        if at_boundary {
+            let state = match p.control["state"].as_str() {
+                Some("PAUSE_REQUESTED") => Some("PAUSED"),
+                Some("RESUME_REQUESTED") if local_ready => Some("RUNNING"),
+                _ => None,
+            };
+            if let Some(state) = state {
+                body["boundary"] = json!({"revision":p.control["revision"],"state":state});
+            }
+        }
+        let sent = &p.events[p.reported..p.events.len().min(p.reported + 32)];
+        if !sent.is_empty() {
+            body["step_events"] = json!(sent);
+        }
+        let start = Instant::now();
+        let reply = self
+            .remote
+            .post(&job.url("renew"), body, &self.stop)
+            .await?;
+        let expires: u64 = field(&reply["expires"])?;
+        if expires > job.deadline || expires <= self.remote.now() {
+            return Err(failure(
+                ErrorCode::LeaseExpired,
+                "invalid managed lease renewal",
+            ));
+        }
+        if let Some(renewed) = reply.get("signing_lease").filter(|v| !v.is_null()) {
+            let proof = verify_envelope(&bytes(renewed)?, &job.authority)?;
+            let fresh: Value =
+                serde_json::from_slice(proof.canonical_payload()).map_err(|_| invalid())?;
+            let mut expected = job.value.clone();
+            expected["expires"] = json!(expires);
+            if proof.kind() != &EnvelopeKind::Manifest || fresh != expected {
+                return Err(failure(
+                    ErrorCode::ForbiddenScope,
+                    "renewed receipt authority changes the assignment",
+                ));
+            }
+            p.signing_lease = Some(renewed.clone());
+        }
+        if !sent.is_empty() {
+            let expected: Vec<_> = sent.iter().map(|e| &e["step"]).collect();
+            if reply["step_ack"] != json!(expected) {
+                return Err(failure(
+                    ErrorCode::Unavailable,
+                    "unconfirmed step telemetry",
+                ));
+            }
+            p.reported += sent.len();
+        }
+        p.expires = Instant::now()
+            + Duration::from_millis(expires.saturating_sub(self.remote.now()).min(1_350_000));
+        match reply["control"]["state"].as_str() {
+            Some("CANCELLED" | "RESTART_REQUIRED") => {
+                return Err(failure(
+                    ErrorCode::Stopped,
+                    "managed assignment closed by Coordinator",
+                ));
+            }
+            Some("RUNNING" | "RESUME_REQUESTED" | "PAUSED" | "PAUSE_REQUESTED") => {
+                p.control = reply["control"].clone()
+            }
+            _ => return Err(invalid()),
+        }
+        let mut s = self.state.lock().unwrap();
+        s.snapshot.renew_phases[usize::from(phase == "TRAINING")] += 1;
+        crate::sample_latency(&mut s.snapshot.renew_rtt_ms, start);
+        Ok(())
+    }
+
+    pub(super) async fn prepare_fusion(
+        &self,
+        lane: &Lane,
+        job: &Assignment,
+    ) -> Result<Option<OutboxEntry>> {
+        let mut p = Progress::new(job, self.remote.now())?;
+        self.refresh_fusion(job, &mut p, "DOWNLOADING", false, false)
+            .await?;
+        let req = &job.value["requirements"];
+        let ram: u64 = field(&req["ram"])?;
+        // Node omits result_bytes for full-tensor rounds. All trainable tensors
+        // are included in the signed parent, and the Node upload protocol reserves
+        // one additional MiB for the safetensors header.
+        let tensor_bytes = match job.value.get("result_bytes").filter(|v| !v.is_null()) {
+            Some(n) => field::<u64>(n)?,
+            None => job.expert.bytes,
+        };
+        let output = tensor_bytes.checked_add(1 << 20).ok_or_else(invalid)?;
+        if req["vram"] != 0 || ram == 0 || output == 0 || output > ARTIFACT_LIMIT {
+            return Err(invalid());
+        }
+        let disk = job.expert.bytes + job.train.bytes + output.saturating_mul(2);
+        self.allow_transfer(disk)?;
+        let permit = self.training_permit(TrainingDemand {
+            job: job.id.as_str(),
+            backend: Backend::TorchCpuTest,
+            model: Some(lane.model.files_digest),
+            context: job.context,
+            ram,
+            disk,
+            traffic: disk,
+            remaining_ms: p.remaining(self, job)?,
+        })?;
+        let outcome = async {
+            let base = self.fusion_bytes(job, &job.expert).await?;
+            let train = self.fusion_bytes(job, &job.train).await?;
+            let budgets = row_budgets(job, &train)?;
+            let dir = self.store.prepare_files(job.id.as_str(), &base, &train)?;
+            let download_ms = p.started.elapsed().as_secs_f64() * 1000.;
+            {
+                let mut s = self.state.lock().unwrap();
+                s.snapshot.artifact_bytes += job.expert.bytes + job.train.bytes;
+                s.snapshot.artifact_ms += download_ms;
+            }
+            let python = self.supervisor().await?;
+            let result = self
+                .run_fusion_process(&python, job, &dir, &permit, &mut p, &budgets)
+                .await;
+            let cleanup = self.finish_python(python).await;
+            if cleanup.is_err() {
+                self.stop();
+            }
+            cleanup?;
+            let result = result?;
+            let mut metrics = measured(&result);
+            metrics["download_ms"] = json!(download_ms);
+            metrics["compute_ms"] = json!(
+                p.events
+                    .iter()
+                    .filter_map(|s| s["compute_ms"].as_f64())
+                    .sum::<f64>()
+            );
+            metrics["wall_ms"] = json!(p.started.elapsed().as_secs_f64() * 1000.);
+            let update = self.store.result(&dir)?;
+            self.stage_fusion(lane, job, &result, &p, &metrics, &update)
+        }
+        .await;
+        if self.state.lock().unwrap().snapshot.python_pid.is_none() {
+            self.state
+                .lock()
+                .unwrap()
+                .governor
+                .release_quiesced(&permit);
+        }
+        outcome
+    }
+
+    async fn run_fusion_process(
+        &self,
+        python: &Supervisor,
+        job: &Assignment,
+        dir: &Path,
+        permit: &ResourcePermit,
+        p: &mut Progress,
+        budgets: &[u64],
+    ) -> Result<Value> {
+        let actual = self.checked_probe(python, &self.stop).await?;
+        if job.value["runtime_evidence"] != actual.evidence {
+            return Err(failure(
+                ErrorCode::RuntimeMismatch,
+                "assigned and loaded runtimes differ",
+            ));
+        }
+        let mut args = json!({"expert":job.value["spec"],"model_files_digest":job.value["model_sha256"],"checkpoint_sha256":job.expert.sha256,
+            "rows_sha256":job.train.sha256,"max_length":job.context,"training":job.value["training"],"expected_supervised_tokens":job.tokens});
+        if !job.value["parameter_mask"].is_null() {
+            args["parameter_mask"] = job.value["parameter_mask"].clone();
+        }
+        p.remaining(self, job)?;
+        let mut request = python.begin_fusion_train(dir, args)?;
+        self.state.lock().unwrap().snapshot.training_invocations += 1;
+        match self
+            .fusion_steps(python, &mut request, job, permit, p, budgets)
+            .await
+        {
+            Ok(mut result) => {
+                result["loaded_runtime"] = actual.evidence;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = tokio::task::spawn_blocking(move || request.cancel()).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn fusion_steps(
+        &self,
+        python: &Supervisor,
+        request: &mut Request,
+        job: &Assignment,
+        permit: &ResourcePermit,
+        p: &mut Progress,
+        budgets: &[u64],
+    ) -> Result<Value> {
+        let mut waiting = None;
+        let mut next_poll = Instant::now();
+        let mut step_started = self.moment().monotonic_ms;
+        loop {
+            let reply = request.try_reply();
+            for e in python
+                .take_events()
+                .into_iter()
+                .filter(|e| e["id"] == request.id)
+            {
+                match e["type"].as_str() {
+                    Some("permit_request") => {
+                        waiting = Some(field::<u64>(&e["step"])?);
+                        next_poll = Instant::now();
+                    }
+                    Some("step") => {
+                        let i = p.events.len();
+                        let count = *budgets.get(i).ok_or_else(invalid)?;
+                        if e["step"] != i + 1
+                            || e["supervised_tokens"] != count
+                            || e["supervised_tokens_total"] != p.total + count
+                            || e["loss"].as_f64().is_none_or(|v| !v.is_finite() || v < 0.)
+                        {
+                            return Err(failure(
+                                ErrorCode::TokenMismatch,
+                                "Sidecar observation differs from Train mask",
+                            ));
+                        }
+                        let mut obs = measured(&e);
+                        for k in ["step", "supervised_tokens", "loss"] {
+                            obs[k] = e[k].clone();
+                        }
+                        let compute = obs["compute_ms"].as_f64().ok_or_else(invalid)? as u64;
+                        self.store
+                            .training_step(&job.id, i as u64 + 1, &canonical(&obs)?)?;
+                        p.events.push(obs);
+                        p.total += count;
+                        let at = self.moment();
+                        let wall = at.monotonic_ms.saturating_sub(step_started);
+                        let ledger = {
+                            let mut s = self.state.lock().unwrap();
+                            s.governor.account(
+                                at,
+                                wall,
+                                0,
+                                e["cpu_ms"].as_f64().unwrap_or_default() as u64,
+                                0,
+                                None,
+                            );
+                            s.governor.after_step(compute.min(wall), step_started, at)?;
+                            s.snapshot.optimizer_steps += 1;
+                            s.governor.ledger().clone()
+                        };
+                        self.store.save_ledger(&ledger)?;
+                    }
+                    _ => (),
+                }
+            }
+            if let Some(reply) = reply {
+                return Ok(reply?);
+            }
+            if self.stop.is_cancelled() || !self.fusion_consent.load(Ordering::Acquire) {
+                return Err(failure(ErrorCode::Stopped, "managed consent withdrawn"));
+            }
+            let remaining = p.remaining(self, job)?;
+            let local = || -> Result<Option<String>> {
+                let mut s = self.state.lock().unwrap();
+                let at = self.moment();
+                if s.sensors.memory_pressure == Some(MemoryPressure::Critical)
+                    || !s.governor.renew_resources(
+                        permit,
+                        at,
+                        at.monotonic_ms + remaining.min(120_000),
+                    )
+                {
+                    return Err(failure(ErrorCode::Paused, "managed resources withdrawn"));
+                }
+                let phase = if waiting == Some(0) {
+                    Phase::Preflight
+                } else {
+                    Phase::Compute
+                };
+                let d = s.governor.decide(at, phase, false, None);
+                Ok(if !d.run || !s.governor.resource_active(permit, at) {
+                    Some(format!("{:?}", d.reason))
+                } else {
+                    None
+                })
+            };
+            if Instant::now() >= next_poll {
+                let reason = local()?;
+                match self
+                    .refresh_fusion(job, p, "TRAINING", waiting.is_some(), reason.is_none())
+                    .await
+                {
+                    Ok(()) => {
+                        let reason = if p.control["state"] != "RUNNING" {
+                            Some("admin_pause".into())
+                        } else {
+                            local()?
+                        };
+                        let allowed = reason.is_none();
+                        p.observe(reason);
+                        if let Some(step) = waiting.filter(|_| allowed) {
+                            p.remaining(self, job)?;
+                            self.training_allowed()?;
+                            request.permit_step(step)?;
+                            waiting = None;
+                            step_started = self.moment().monotonic_ms;
+                            self.phase("TRAINING", Some(job.id.to_string()));
+                        } else if waiting.is_some() {
+                            self.phase("PAUSED", Some(job.id.to_string()));
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            "UNAVAILABLE" | "RATE_LIMITED" | "SESSION_REQUIRED"
+                        ) =>
+                    {
+                        p.observe(Some(e.code().into()));
+                        self.note_error(&e);
+                    }
+                    Err(e) => return Err(e),
+                }
+                next_poll = Instant::now()
+                    + Duration::from_millis(if waiting.is_some() {
+                        1000
+                    } else {
+                        (remaining / 3).clamp(250, 8000)
+                    });
+            }
+            tokio::select! {_=self.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(30))=>{}}
+        }
+    }
+}

@@ -3,12 +3,14 @@ mod delivery;
 mod execution;
 #[cfg(feature = "fault-injection")]
 mod fusion_evaluation;
+mod fusion_training;
 mod paths;
 mod task;
 mod wire;
 
 #[cfg(feature = "fault-injection")]
 pub use fusion_evaluation::EvaluationFixture;
+pub use fusion_training::FusionModel;
 #[cfg(feature = "fuzzing")]
 pub use wire::validate_lab_pairing;
 pub use wire::{Enrollment, Keys};
@@ -107,6 +109,12 @@ pub struct Config {
     pub policy: Policy,
     pub capacity: Resources,
     pub disk_available_bytes: u64,
+    /// Local operator consent and verified CPU model for managed Fusion work.
+    /// Older and legacy-only profiles leave both unset.
+    #[serde(default)]
+    pub fusion_opt_in: bool,
+    #[serde(default)]
+    pub fusion_model: Option<FusionModel>,
     pub transfer_mode: TransferMode,
     #[serde(skip)]
     pub unix_guard: Option<PathBuf>,
@@ -192,6 +200,8 @@ pub struct Worker {
     started: AtomicBool,
     clock: Instant,
     charged_payload_bytes: AtomicU64,
+    training: Option<fusion_training::Lane>,
+    fusion_consent: AtomicBool,
     traffic_day: AtomicU64,
     #[cfg(feature = "fault-injection")]
     armed_fault: std::sync::atomic::AtomicU8,
@@ -231,10 +241,18 @@ impl Worker {
         let remote = Remote::enrolled(&link, keys)?;
         let now = wall_ms();
         let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
+        let training = config
+            .fusion_model
+            .as_ref()
+            .map(|model| fusion_training::Lane::open(model, &store))
+            .transpose()?;
+        let consent = training.is_some() && store.fusion_consent(config.fusion_opt_in)?;
         let mut governor = Governor::new(config.policy.clone(), store.ledger()?)?;
         governor.set_online(false);
         Ok(Arc::new(Self {
             store,
+            training,
+            fusion_consent: AtomicBool::new(consent),
             config,
             link,
             remote,
@@ -264,6 +282,32 @@ impl Worker {
 
     pub fn device(&self) -> &DeviceId {
         &self.link.device
+    }
+
+    pub fn set_fusion_consent(&self, enabled: bool) -> Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if enabled && self.fixture_evaluation.get().is_some() {
+            return Err(failure(
+                ErrorCode::Conflict,
+                "evaluation fixture owns the selected runtime",
+            ));
+        }
+        if enabled && self.training.is_none() {
+            return Err(failure(
+                ErrorCode::ModelRequired,
+                "configure a Fusion model before granting consent",
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        self.store.save_fusion_consent(enabled)?;
+        if self.fusion_consent.swap(enabled, Ordering::AcqRel) != enabled {
+            state.runtime = None;
+            state.snapshot.runtime = None;
+            state.snapshot.runtime_checked_at_ms = None;
+            state.snapshot.ready = false;
+            self.wake.notify_one();
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -531,6 +575,13 @@ impl Worker {
             #[cfg(feature = "fault-injection")]
             if let Some(fixture) = self.fixture_evaluation.get() {
                 fixture.heartbeat(&mut report, &state.sensors, probed);
+            }
+            if let Some(lane) = self
+                .training
+                .as_ref()
+                .filter(|_| self.fusion_consent.load(Ordering::Acquire))
+            {
+                lane.heartbeat(&mut report, &state, &self.config, probed);
             }
             report
         };

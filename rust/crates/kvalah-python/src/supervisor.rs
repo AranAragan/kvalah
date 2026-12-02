@@ -70,6 +70,8 @@ pub struct Config {
     pub test_tokenizer_dir: Option<PathBuf>,
     /// Application-owned directory for verified CPU/mock Worker jobs.
     pub test_worker_dir: Option<PathBuf>,
+    /// Locally configured CPU Fusion model. Requests cannot supply an alternate model path.
+    pub fusion_model_dir: Option<PathBuf>,
     /// Trusted executable that hosts the application-owned Unix sidecar guard.
     pub test_unix_guard: Option<PathBuf>,
 }
@@ -82,6 +84,7 @@ impl Config {
             test_backend: false,
             test_tokenizer_dir: None,
             test_worker_dir: None,
+            fusion_model_dir: None,
             test_unix_guard: None,
         }
     }
@@ -363,6 +366,7 @@ pub struct Supervisor {
     owner: Arc<Owner>,
     tokenizer: Option<PathBuf>,
     worker_tree: Option<PathBuf>,
+    fusion_model: Option<PathBuf>,
     test_backend: bool,
     pid: u32,
 }
@@ -377,6 +381,18 @@ impl Supervisor {
         };
         let worker_tree = match &config.test_worker_dir {
             Some(p) if config.test_backend && p.is_absolute() && p.is_dir() => {
+                Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
+            }
+            Some(_) => return Err(Error::new("SETUP_REQUIRED")),
+            None => None,
+        };
+        let fusion_model = match &config.fusion_model_dir {
+            Some(p)
+                if worker_tree.is_some()
+                    && config.test_backend
+                    && p.is_absolute()
+                    && p.is_dir() =>
+            {
                 Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
             }
             Some(_) => return Err(Error::new("SETUP_REQUIRED")),
@@ -450,6 +466,7 @@ impl Supervisor {
             owner,
             tokenizer,
             worker_tree,
+            fusion_model,
             pid,
             test_backend: config.test_backend,
         })
@@ -547,6 +564,117 @@ impl Supervisor {
                 PermitMode::Tokenize
             } else {
                 PermitMode::None
+            },
+        )
+    }
+
+    pub fn verify_fusion_model(&self) -> Reply {
+        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        self.begin_frame("verify_model", json!({"model_dir":model}), PermitMode::None)?
+            .wait(Duration::from_secs(45))
+    }
+
+    /// Paired Validation of the local tiny fixture. Paths are supplied by the supervisor.
+    pub fn begin_fusion_validation(
+        &self,
+        directory: &Path,
+        mut args: Value,
+        rows: u64,
+    ) -> Result<Request, Error> {
+        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let dir = directory
+            .canonicalize()
+            .map_err(|_| Error::new("FORBIDDEN"))?;
+        let object = args.as_object_mut().ok_or(Error::new("INVALID_SCHEMA"))?;
+        if !(1..=4096).contains(&rows)
+            || dir.parent() != Some(root)
+            || !object.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "expert"
+                        | "model_files_digest"
+                        | "checkpoint_sha256"
+                        | "rows_sha256"
+                        | "max_length"
+                )
+            })
+            || !["rows.json", "base.safetensors"].iter().all(|n| {
+                dir.join(n)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !m.is_symlink())
+            })
+        {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        object.insert("backend".into(), json!("torch-cpu-test"));
+        object.insert("split".into(), json!("validation"));
+        object.insert("retain_model".into(), json!(false));
+        object.insert("paths".into(),json!({"model_dir":model,"checkpoint":dir.join("base.safetensors"),"rows":dir.join("rows.json")}));
+        self.begin_frame(
+            "fusion_evaluate",
+            args,
+            PermitMode::Worker {
+                max_step: 2 * rows,
+                next_min: 0,
+                waiting: None,
+            },
+        )
+    }
+
+    /// Only the application-owned job and model directories can reach the Sidecar.
+    pub fn begin_fusion_train(&self, directory: &Path, mut args: Value) -> Result<Request, Error> {
+        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let dir = directory
+            .canonicalize()
+            .map_err(|_| Error::new("FORBIDDEN"))?;
+        let obj = args.as_object_mut().ok_or(Error::new("INVALID_SCHEMA"))?;
+        let max_step = obj
+            .get("training")
+            .and_then(|t| t["local_steps"].as_u64())
+            .filter(|n| (1..=200).contains(n))
+            .ok_or(Error::new("INVALID_SCHEMA"))?;
+        if dir.parent() != Some(root.as_path())
+            || !obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "expert"
+                        | "model_files_digest"
+                        | "checkpoint_sha256"
+                        | "rows_sha256"
+                        | "max_length"
+                        | "training"
+                        | "expected_supervised_tokens"
+                        | "parameter_mask"
+                )
+            })
+            || !["rows.json", "base.safetensors"].iter().all(|name| {
+                dir.join(name)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !m.is_symlink())
+            })
+            || ["update.safetensors", "update.partial"]
+                .iter()
+                .any(|name| dir.join(name).symlink_metadata().is_ok())
+        {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        obj.insert("backend".into(), json!("torch-cpu-test"));
+        obj.insert("retain_model".into(), json!(false));
+        obj.insert(
+            "paths".into(),
+            json!({"model_dir":model,"checkpoint":dir.join("base.safetensors"),
+            "rows":dir.join("rows.json"),"result":dir.join("update.safetensors")}),
+        );
+        // The existing Fusion Sidecar requests one final permit before exporting the update.
+        self.begin_frame(
+            "fusion_train",
+            args,
+            PermitMode::Worker {
+                max_step: max_step + 1,
+                next_min: 0,
+                waiting: None,
             },
         )
     }

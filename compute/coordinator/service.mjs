@@ -295,7 +295,8 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     if(!dataset?.group_audited||!dataset.license)fail('DATASET_REQUIRED','registered audited Train and Validation are required');
     const queue=managed(),expert=fusionRegistry.get(input.expert_id);
     if(dataset.manifest_hash!==expert.dataset_sha256)fail('DATASET_INVALID','dataset was not pinned to this expert');
-    if(!Array.isArray(input.devices)||input.devices.some(id=>!coord.listDevices().some(d=>d.id===id&&d.state==='active')))
+    const approvedDevices=coord.listDevices().filter(d=>d.state==='active');
+    if(!Array.isArray(input.devices)||input.devices.some(id=>!approvedDevices.some(d=>d.id===id)))
       fail('NOT_FOUND','assigned Fusion device is not approved');
     const m=coord.datasetManifest(dataset.id);
     const model=detectBase({...rt,architecture_ok:true});
@@ -304,7 +305,9 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
       .map(v=>({backend:'mlx',digest:v.files_digest}));
     return {queue,manifest:m,expert,options:{expertId:expert.id,dataset:dataset.id,trainCount:m.split_counts.train,
       devices:input.devices,quorum:input.quorum,modelDigest:rt.files_digest,backend:rt.backend,modelVariants:variants,
-      controlled:input.devices.length>0,requireRuntime:rt.backend!=='torch-cpu-test',allowWaiting:input.allow_waiting===true,
+      controlled:input.devices.length>0,requireRuntime:rt.backend!=='torch-cpu-test'||input.require_runtime===true||
+        (input.devices.length>0&&input.devices.every(id=>approvedDevices.find(d=>d.id===id)?.capabilities?.fusion_reliable_v1===true)),
+      allowWaiting:input.allow_waiting===true,
       previewId:input.preview_id,previewHash:input.preview_sha256,
       maxLength:m.max_length,modelLayout,schedule:{rounds:input.rounds,epochs:input.epochs,tokenBudget:input.supervised_token_budget,sampling:input.sampling,
         adaptive:input.adaptive_steps,partition:input.partition}}};

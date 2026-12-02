@@ -405,6 +405,65 @@ impl FileOutbox {
         Ok(ack.status)
     }
 
+    /// Confirm an authenticated Fusion status only for this exact scoped assignment and payload.
+    pub fn acknowledge_training(
+        &self,
+        key: Sha256Digest,
+        reply: &Value,
+        at: Timestamp,
+    ) -> Result<ReceiptState> {
+        let (_, entry, raw) = self.raw(key)?;
+        let record: Value = serde_json::from_slice(&raw)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid training outbox"))?;
+        let id: AssignmentId = entry.task.task_id.parse()?;
+        let receipt = &record["receipt"];
+        let signed: Sha256Digest = record["receipt_sha256"]
+            .as_str()
+            .ok_or_else(|| err(ErrorCode::InvalidSchema, "missing receipt digest"))?
+            .parse()?;
+        let bytes = serde_json::to_vec(receipt).map_err(delivery_serialization)?;
+        let digest = sha256(&canonical_json(&bytes, Limits::default())?);
+        let status = match reply["status"].as_str() {
+            Some("accepted") => ReceiptState::Accepted,
+            Some("committed")
+                if serde_json::from_value::<Sha256Digest>(reply["checkpoint"].clone()).is_ok() =>
+            {
+                ReceiptState::Committed
+            }
+            _ => {
+                return Err(err(
+                    ErrorCode::InvalidTransition,
+                    "Fusion acknowledgement is incomplete",
+                ));
+            }
+        };
+        if record["scope"] != "fusion-training"
+            || digest != signed
+            || reply["id"] != id.as_str()
+            || receipt["record"]["assignment_id"] != id.as_str()
+            || receipt["record"]["update_sha256"] != entry.payload_sha256.to_string()
+            || reply["sha256"] != entry.payload_sha256.to_string()
+            || reply
+                .get("receipt_sha256")
+                .is_some_and(|h| h != &signed.to_string())
+        {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "Fusion acknowledgement differs from journal",
+            ));
+        }
+        self.acknowledge(
+            key,
+            &DurableAck {
+                assignment: id,
+                sha256: entry.payload_sha256,
+                receipt_sha256: signed,
+                status,
+            },
+            at,
+        )
+    }
+
     /// A pinned Coordinator confirms the original signed evaluation envelope,
     /// whose canonical bytes are the payload of this separately scoped journal.
     pub fn acknowledge_evaluation(

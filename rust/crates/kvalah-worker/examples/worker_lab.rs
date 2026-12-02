@@ -34,6 +34,7 @@ enum Command {
     Pause { value: bool },
     AdminPause { value: bool },
     Enable { value: bool },
+    FusionConsent { value: bool },
     Yield { priority: u8 },
     Stop,
 }
@@ -155,6 +156,12 @@ async fn run() -> Result<(), String> {
             Ok(Some(Command::Pause { value })) => worker.pause_locally(value),
             Ok(Some(Command::AdminPause { value })) => worker.pause_administratively(value),
             Ok(Some(Command::Enable { value })) => worker.enable_locally(value),
+            Ok(Some(Command::FusionConsent { value })) => {
+                if let Err(error) = worker.set_fusion_consent(value) {
+                    println!("{}", json!({"error":error.code()}));
+                    continue;
+                }
+            }
             Ok(Some(Command::Yield { priority })) => {
                 println!("{}", json!({"yielding":worker.request_yield(priority)}));
                 continue;

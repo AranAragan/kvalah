@@ -194,7 +194,7 @@ pub fn verify_wire_receipt(
 pub fn sign_receipt(
     envelope: &[u8],
     authority: &PublicIdentity,
-    key: &impl kvalah_security::SecretStore,
+    key: &(impl kvalah_security::SecretStore + ?Sized),
     now: kvalah_core::Timestamp,
     output: Sha256Digest,
     record: &Value,

@@ -12,6 +12,8 @@ use kvalah_storage::{FusionFeature, StreamLayout};
 use serde::Deserialize;
 use serde_json::json;
 
+#[cfg(feature = "local-cpu-validation")]
+pub mod cpu_validation;
 mod provision;
 mod upload;
 mod validation;
@@ -597,6 +599,15 @@ impl Coordinator {
                     )?
                     .code)
                 })?;
+            }
+            if body["signing_lease"] == true
+                && reply["control"]["state"] == "RUNNING"
+                && body["step"] == l.manifest["training"]["local_steps"]
+            {
+                let mut current = l.manifest.clone();
+                current["expires"] = json!(expires);
+                reply["signing_lease"] =
+                    json!({"signature":authority.sign(&current)?,"manifest":current});
             }
             Ok(reply)
         })

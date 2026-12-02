@@ -24,6 +24,21 @@ impl Coordinator {
         evaluation: String,
     ) -> Result<Value> {
         let authority = self.identity.clone();
+        let lookup = evaluation.clone();
+        self.apply_fusion_validation(id, evaluation, move |tx| {
+            crate::evaluation::verified_validation(tx, &lookup, &authority)
+        })
+        .await
+    }
+
+    // Callers supply either a verified signed remote receipt or measurements
+    // from the local, pinned CPU Sidecar. Both go through the same transaction.
+    pub(super) async fn apply_fusion_validation(
+        &self,
+        id: String,
+        evaluation: String,
+        load: impl FnOnce(&Connection) -> Result<(Value, Value)> + Send + 'static,
+    ) -> Result<Value> {
         let clock = self.clock.clone();
         self.training_write(move|tx,_|{
             let at=clock();
@@ -32,7 +47,7 @@ impl Coordinator {
                 return Ok(json!({"id":id,"status":round.status,"assessment":round.config["lastEvaluated"]}));
             }
             if round.status!="EVALUATING"{return Err(err(ErrorCode::Stale,"Fusion candidate is not awaiting Validation"));}
-            let (assignment,result)=crate::evaluation::verified_validation(tx,&evaluation,&authority)?;
+            let (assignment,result)=load(tx)?;
             let pin=&round.config["evaluation"];
             let validation=&round.config["validationContract"];
             let digest:Sha256Digest=safe(&pin["checkpoint"])?;
@@ -92,6 +107,9 @@ impl Coordinator {
             documented["version"]=json!(version);
             documented["sha256"]=json!(digest);
             documented["evaluation_id"]=json!(evaluation);
+            if let Some(proof)=result.get("local_cpu_attestation"){
+                documented["local_cpu_attestation"]=proof.clone();
+            }
             documented["supervised_tokens"]=json!(tokens);
             round.config["lastEvaluated"]=documented;
             if passed&&round.config["bestValidated"]["candidate_nll"].as_f64().is_none_or(|n|
