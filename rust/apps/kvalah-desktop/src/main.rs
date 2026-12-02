@@ -51,6 +51,14 @@ enum Command {
     SubagentStep {
         input: kvalah_agent::subagent::Step,
     },
+    RepeatBlocked {
+        journal: kvalah_agent::journal::Journal,
+        key: String,
+    },
+    RecordOutcome {
+        journal: kvalah_agent::journal::Journal,
+        outcome: kvalah_agent::journal::Outcome,
+    },
     Route {
         candidates: Vec<kvalah_inference::routing::Endpoint>,
         task: kvalah_inference::routing::Task,
@@ -261,6 +269,12 @@ async fn main() -> io::Result<()> {
             ),
             Command::Hybrid { budget } => json!({"id":id,"result":budget.decision()}),
             Command::SubagentStep { input } => result(id, input.decide()),
+            Command::RepeatBlocked { journal, key } => {
+                json!({"id":id,"result":journal.blocked(&key)})
+            }
+            Command::RecordOutcome { journal, outcome } => {
+                json!({"id":id,"result":journal.record(outcome)})
+            }
             Command::Route { candidates, task } => {
                 json!({"id":id,"result":kvalah_inference::routing::choose(candidates,task)})
             }

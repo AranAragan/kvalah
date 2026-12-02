@@ -252,14 +252,18 @@ jobs:
           bin="rust/target/release/kvalah-desktop$ext"
           node rust/tests/rust07/desktop.mjs "$bin" "$RUST01_EVIDENCE/desktop07.json"
           node rust/tests/rust07/agent.mjs "$bin" "$RUST01_EVIDENCE/agent07.json"
+          node rust/tests/rust07/journal.mjs "$bin" "$RUST01_EVIDENCE/journal07.json"
           node rust/tests/rust07/device-recovery.mjs "$bin" "$KVALAH_NODE_ORACLE_DIR/nodes.mjs" "$RUST01_EVIDENCE/recovery07.json"
           node rust/tests/rust07/ownership.mjs "$bin" "$RUST01_EVIDENCE/ownership07.json"
           node rust/tests/rust07/hybrid.mjs "$bin" "$RUST01_EVIDENCE/hybrid07.json"
           node rust/tests/rust07/benchmark.mjs "$bin" "$RUST01_EVIDENCE/streaming-b09.json"
           export KVALAH_RUST07_TEST_BINARY="$(node -p 'require("node:path").resolve(process.argv[1])' "$bin")"
           node --test test/distributed.test.mjs test/storage-inventory.test.mjs test/model-response-timeout.test.mjs | tee "$RUST01_EVIDENCE/desktop07-regressions.log"
-          display=(); if [ "$RUNNER_OS" = Linux ]; then display=(xvfb-run -a); fi
-          "${display[@]}" node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
+          else
+            node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
+          fi
       - name: Native x64 Rust 1.89.0 build and tests
         if: matrix.target != 'aarch64-apple-darwin'
         run: |
@@ -284,6 +288,24 @@ jobs:
             git diff --exit-code HEAD -- Cargo.lock
             echo 'Rust 1.89.0 build PASS'
           ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
+      - name: Preserve the tested native Desktop build
+        run: |
+          set -euo pipefail
+          executable=kvalah-desktop
+          if [ "$RUNNER_OS" = Windows ]; then executable=kvalah-desktop.exe; fi
+          tar -czf "$RUST01_EVIDENCE/desktop-test-build.tar.gz" -C rust/target/release "$executable"
+          node --input-type=module - "$executable" <<'NODE' > "$RUST01_EVIDENCE/desktop-test-build.json"
+          import {createHash} from 'node:crypto';
+          import {readFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+          const name = process.argv[2];
+          console.log(JSON.stringify({
+            source: process.env.RUST01_CANDIDATE, name, arch: process.arch, platform: process.platform,
+            profile: 'release', sha256: sha(join('rust/target/release', name)),
+            package_sha256: sha(join(process.env.RUST01_EVIDENCE, 'desktop-test-build.tar.gz'))
+          }));
+          NODE
       - uses: actions/upload-artifact@v7
         if: always()
         with:

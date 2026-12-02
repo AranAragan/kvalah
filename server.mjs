@@ -538,7 +538,10 @@ async function chatTurn(req,res,input){
   if(!Array.isArray(chat.taskMemory)){
     chat.taskMemory=[];
     for(const old of chat.messages.filter(m=>m.role==='tool').slice(-80)){
-      try{rememberResult(chat,{function:{name:old.tool_name,arguments:old.args||{}}},settings.workspace,JSON.parse(old.content));}catch{}
+      let result;
+      try{result=JSON.parse(old.content);}catch{continue;}
+      if(result===null&&['edit_file','write_file'].includes(old.tool_name))continue;
+      await rememberResult(chat,{function:{name:old.tool_name,arguments:old.args||{}}},settings.workspace,result,nativeDesktop);
     }
   }
   chat.messages.push(user);chat.model=conf.model;chat.updated=Date.now();
@@ -665,10 +668,10 @@ async function chatTurn(req,res,input){
           send('tool',{id,name,args:call.function?.arguments,status:'running'});
           const cwd=run.conf.workspace,requested=structuredClone(call);
           try{
-            if(repeatBlocked(chat,requested,cwd)){result={blocked:true,error:'Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход.'};blocked=true;}
+            if(await repeatBlocked(chat,requested,cwd,nativeDesktop)){result={blocked:true,error:'Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход.'};blocked=true;}
             else result=await execute(call,run,send);
           }catch(e){if(run.controller.signal.aborted)throw e;result={error:e.message};}
-          rememberResult(chat,requested,cwd,result);
+          await rememberResult(chat,requested,cwd,result,nativeDesktop);
           if(result?.denied)denied=true;
         }
         const record={id,role:'tool',tool_name:name,tool_call_id:call.id,content:JSON.stringify(result??{}),time:Date.now(),args:call.function?.arguments,...(skipped?{skipped:true}:{})};

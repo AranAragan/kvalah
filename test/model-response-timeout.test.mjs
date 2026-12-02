@@ -125,12 +125,16 @@ test('timeout 15 guarded Hybrid local provider keeps one budget through retry',a
   await assert.rejects(collect(p.chat(input)),{code:'MODEL_TIMEOUT',minutes:1});assert.equal(count,2);
 });
 test('timeout 16 interrupted stream preserves the partial answer in chat storage',async t=>{
-  const url=await listen(t,(req,res)=>{if(req.url==='/api/show')res.end('{"capabilities":[]}');else res.end(content('сохранено'));});
+  const parts=Array.from({length:40},(_,i)=>'сохранено '+i+'。');
+  const expected=parts.join('');
+  const url=await listen(t,(req,res)=>{if(req.url==='/api/show')res.end('{"capabilities":[]}');else res.end(parts.map(content).join(''));});
   const f=await appFixture(t,url),chat=(await f.app.api('/api/chats',{})).body;
   const events=await f.app.turn({chatId:chat.id,text:'test',agent:false});
-  assert.equal(events.at(-1).code,'MODEL_STREAM_INTERRUPTED');await f.restart();
+  assert.equal(events.at(-1).code,'MODEL_STREAM_INTERRUPTED');
+  assert.equal(events.filter(e=>e.type==='delta').map(e=>e.text).join(''),expected);
+  await f.restart();
   const record=(await f.app.api('/api/chats/get?id='+chat.id)).body;
-  assert.ok(record.messages.some(m=>m.role==='assistant'&&m.content==='сохранено'));
+  assert.ok(record.messages.some(m=>m.role==='assistant'&&m.content===expected));
 });
 test('timeout 17 cancellation releases the chat slot for a subsequent request',async t=>{
   let calls=0;const url=await listen(t,(req,res)=>{if(req.url==='/api/show')res.end('{"capabilities":[]}');else if(req.url==='/api/ps')res.end('{"models":[]}');else if(++calls===1)res.write(content('started'));else res.end(content('next')+done);});

@@ -16,23 +16,37 @@ export function callKey(call,cwd){
   return createHash('sha256').update(JSON.stringify(stable({cwd,name:call.function?.name,args}))).digest('hex');
 }
 export function failed(result){return !!(result?.error||result?.denied||result?.blocked||result?.passed===false||typeof result?.exitCode==='number'&&result.exitCode!==0);}
-export function repeatBlocked(chat,call,cwd){
+function nativeJournal(chat,native){
+  const epoch=chat.taskEpoch||0;
+  if(native&&Number.isSafeInteger(epoch)&&epoch>=0)return {memory:chat.taskMemory||[],epoch};
+}
+export function repeatBlocked(chat,call,cwd,native){
   const key=callKey(call,cwd);
+  const journal=nativeJournal(chat,native);
+  if(journal)return native.call({op:'repeat_blocked',journal,key});
   return (chat.taskMemory||[]).some(m=>m.key===key&&m.failed&&m.count>=2&&m.epoch===(chat.taskEpoch||0));
 }
-export function rememberResult(chat,call,cwd,result){
+export function rememberResult(chat,call,cwd,result,native){
   const key=callKey(call,cwd),name=call.function?.name;
   const memory=chat.taskMemory??=[];
-  const prior=memory.find(m=>m.key===key),epoch=chat.taskEpoch||0;
+  const epoch=chat.taskEpoch||0;
   const isFailure=failed(result);
-  const entry={key,name,args:JSON.stringify(call.function?.arguments??{}).slice(0,1000),cwd,failed:isFailure,count:isFailure&&prior?.epoch===epoch&&prior.failed?prior.count+1:isFailure?1:0,epoch,time:Date.now(),result:JSON.stringify(result).slice(0,1800)};
-  // Keep a bounded factual journal; raw tool results remain in chat history.
-  chat.taskMemory=[...memory.filter(m=>m.key!==key),entry].slice(-32);
+  const text=JSON.stringify(result);
+  const outcome={key,name,args:JSON.stringify(call.function?.arguments??{}).slice(0,1000),cwd,failed:isFailure,time:Date.now(),result:text.slice(0,1800)};
   let args=call.function?.arguments;if(typeof args==='string'){try{args=JSON.parse(args);}catch{}}
-  if(name==='run_shell'&&/--version\s*$/.test(args?.command||'')){
-    const facts=chat.environmentFacts??={};facts[prepareCommand(args.command).trim()]={available:!isFailure,result:JSON.stringify(result).slice(0,700)};
+  const changed=!isFailure&&(['write_file','edit_file'].includes(name)&&!result.unchanged||name==='create_project'||name==='run_shell'&&!commandPolicy(args?.command).automatic);
+  function apply(update){
+    Object.assign(chat,update);
+    if(name==='run_shell'&&/--version\s*$/.test(args?.command||'')){
+      const facts=chat.environmentFacts??={};facts[prepareCommand(args.command).trim()]={available:!isFailure,result:text.slice(0,700)};
+    }
   }
-  if(!isFailure&&(['write_file','edit_file'].includes(name)&&!result.unchanged||name==='create_project'||name==='run_shell'&&!commandPolicy(args?.command).automatic))chat.taskEpoch=epoch+1;
+  const journal=nativeJournal(chat,native);
+  if(journal)return native.call({op:'record_outcome',journal,outcome:{...outcome,changed}}).then(apply);
+  const prior=memory.find(m=>m.key===key);
+  const count=isFailure&&prior?.epoch===epoch&&prior.failed?prior.count+1:isFailure?1:0;
+  const entry={key,name,args:outcome.args,cwd,failed:isFailure,count,epoch,time:outcome.time,result:outcome.result};
+  apply({taskMemory:[...memory.filter(m=>m.key!==key),entry].slice(-32),...(changed?{taskEpoch:epoch+1}:{})});
 }
 export async function createProject(root,name,nativeFiles){
   const slug=String(name||'project').normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu,'-').replace(/^-+|-+$/g,'').slice(0,48)||'project';

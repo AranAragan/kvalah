@@ -73,7 +73,7 @@ export async function openNativeDesktop(profile,env=process.env,{inferenceOnly=f
       const {signal,...args}=input;
       const minutes=input.responseTimeoutMinutes??getMinutes?.()??DEFAULT_RESPONSE_MINUTES;
       if(signal?.aborted)throw modelError('MODEL_CANCELLED',tr('srv.replyStopped'));
-      let cancelled=false;
+      let cancelled=false,terminalError;
       const events=new Readable({objectMode:true,read(){releasePause(job.id);}});
       const job=request({op:'generate',endpoint:wire,input:{...args,responseTimeoutMinutes:minutes}},event=>{
         if(!cancelled&&!events.push(event)){held.add(job.id);child.stdout.pause();}
@@ -87,10 +87,19 @@ export async function openNativeDesktop(profile,env=process.env,{inferenceOnly=f
         if(error.code==='MODEL_TIMEOUT'){error.minutes=minutes;error.message=tr('srv.timeout',{minutes});}
         if(error.code==='MODEL_CANCELLED')error.message=tr('srv.replyStopped');
         if(error.code==='MODEL_STREAM_INTERRUPTED')error.message=tr('srv.streamBroken');
-        events.destroy(error);
+        if(error.code==='MODEL_CANCELLED'||signal?.aborted)events.destroy(error);
+        else {
+          // IPC can deliver content and the terminal frame in one read. EOF lets
+          // the consumer persist every accepted delta before observing the error.
+          terminalError=error;
+          events.push(null);
+        }
       });
       signal?.addEventListener('abort',cancel,{once:true});
-      try{yield* events;}finally{
+      try{
+        yield* events;
+        if(terminalError)throw terminalError;
+      }finally{
         signal?.removeEventListener('abort',cancel);cancel();await settled;
       }
     }};
