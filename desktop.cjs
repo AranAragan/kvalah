@@ -89,7 +89,7 @@ async function launchBackend(){
   fs.mkdirSync(dataDir,{recursive:true});
   // Migrate portable history only on the first native launch; never overwrite.
   const oldData=path.join(path.dirname(process.execPath),'data');
-  if(!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
+  if(!TEST_ROOT&&!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
     fs.cpSync(oldData,dataDir,{recursive:true,errorOnExist:false,force:false});
   }
   const workspace=TEST_ROOT?path.join(TEST_ROOT,'workspace'):path.join(app.getPath('documents'),'kvalah');

@@ -53,19 +53,32 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // Sidecar wrapper: waits for the GPU lock before the first command; releases on stop/exit.
   function lockedSidecar(opts){
     const inner=startSidecar(opts);let releaseP=null,released=false;
-    const release=()=>{if(released)return;released=true;releaseP?.then(r=>r());};
-    inner.exit?.then(release);
+    const controller=new AbortController();
+    const release=()=>{
+      if(released)return;
+      released=true;controller.abort();
+      releaseP?.then(r=>r()).catch(e=>log('local resource release: '+(e.code||e.message)));
+    };
+    inner.exit?.then(release,()=>{});
     return {...inner,
       call(cmd,args){
-        releaseP??=lock();
+        releaseP??=lock().then(async unlock=>{
+          if(process.env.KVALAH_DESKTOP_BACKEND!=='rust-lab')return unlock;
+          const kind=/eval|validat/i.test(cmd)?'evaluation':/train|step/i.test(cmd)?'training':'model_loading';
+          try{
+            const {acquireLocalOwnership}=await import('../rust/desktop/ownership.mjs');
+            const owner=await acquireLocalOwnership(kind,{signal:controller.signal});
+            return async()=>{try{await owner.release();}finally{unlock();}};
+          }catch(error){unlock();throw error;}
+        });
         const p=releaseP.then(()=>{
           if(released)throw Object.assign(Error('sidecar operation cancelled while waiting for the resource lock'),{code:'STOPPED'});
           return inner.call(cmd,args).promise;
         });
         return {promise:p};
       },
-      async stop(ms){try{return await inner.stop(ms);}finally{release();}},
-      kill(){inner.kill();release();},send:m=>inner.send(m),get running(){return inner.running;}};
+      async stop(ms){const result=await inner.stop(ms);if(!inner.exit)release();return result;},
+      kill(){inner.kill();},send:m=>inner.send(m),get running(){return inner.running;}};
   }
   let identity=null,worker=null,workerState=null,workerStarting=null,lastConnection=null,stopping=false,service=null,lastError=null;
   let revision=0,downloadOffer=null;

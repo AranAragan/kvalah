@@ -2,6 +2,7 @@ mod actor;
 mod backup;
 mod cas;
 mod chunks;
+mod directory;
 mod fence;
 mod files;
 mod outbox;
@@ -19,6 +20,7 @@ pub use backup::{
 };
 pub use cas::{Artifact, Cas, Reachability, ReadCas};
 pub use chunks::{ChunkPart, ChunkPlan, ChunkProgress, Chunks};
+pub use directory::Directory;
 pub use fence::{Backend, Profile, Selector, WriterLease};
 pub use outbox::{
     Cursor, DeliveryState, DurableAck, ExpertCommit, FileOutbox, OutboxEntry, ReceiptState,

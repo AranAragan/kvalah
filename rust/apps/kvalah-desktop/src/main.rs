@@ -1,0 +1,390 @@
+use kvalah_agent::store::ChatStore;
+use kvalah_inference::provider::{Endpoint, Provider};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+mod ownership;
+
+const LIMIT: usize = 32 << 20;
+const PROTOCOL: &str = "kvalah-desktop-lab/1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    id: u64,
+    command: Command,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    ProjectDirectory {
+        path: PathBuf,
+    },
+    Access {
+        root: PathBuf,
+        target: PathBuf,
+        mode: kvalah_agent::grants::Mode,
+        grants: Vec<kvalah_agent::grants::Grant>,
+    },
+    Attachment {
+        attachment_id: String,
+        preview: bool,
+        contents: Option<String>,
+    },
+    Inventory {
+        entries: Vec<kvalah_agent::inventory::Entry>,
+        complete: bool,
+        index_complete: bool,
+        used: Option<u64>,
+    },
+    Usage,
+    Hybrid {
+        budget: kvalah_inference::hybrid::Budget,
+    },
+    SubagentStep {
+        input: kvalah_agent::subagent::Step,
+    },
+    Route {
+        candidates: Vec<kvalah_inference::routing::Endpoint>,
+        task: kvalah_inference::routing::Task,
+    },
+    Git {
+        path: PathBuf,
+        operation: kvalah_agent::git::Operation,
+    },
+    FileRead {
+        path: PathBuf,
+    },
+    DirectoryList {
+        path: PathBuf,
+    },
+    FileChange {
+        path: PathBuf,
+        expected: Option<String>,
+        contents: Option<String>,
+    },
+    DeviceObservation {
+        observation: kvalah_inference::inventory::Observation,
+    },
+    PoolPlan {
+        plan: kvalah_inference::pool::PoolPlan,
+    },
+    Hello,
+    ListChats,
+    SaveChat {
+        chat: Value,
+    },
+    RemoveChat {
+        chat_id: String,
+    },
+    SaveSettings {
+        settings: Value,
+    },
+    Generate {
+        endpoint: Endpoint,
+        input: Value,
+    },
+    Cancel {
+        target: u64,
+    },
+}
+
+fn profile(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("laboratory profile required"));
+    }
+    let real = path.canonicalize()?;
+    let marker = real.join(".kvalah-desktop-lab");
+    if !fs::symlink_metadata(&marker)?.is_file() || fs::read(marker)? != PROTOCOL.as_bytes() {
+        return Err(io::Error::other("laboratory marker required"));
+    }
+    Ok(real)
+}
+
+fn result(id: u64, v: io::Result<Value>) -> Value {
+    match v {
+        Ok(value) => json!({"id":id,"result":value}),
+        Err(_) => json!({"id":id,"error":"DESKTOP_STORE_FAILED"}),
+    }
+}
+
+async fn read_frame(input: &mut BufReader<tokio::io::Stdin>) -> io::Result<Option<Vec<u8>>> {
+    let mut length = [0u8; 4];
+    if input.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
+    }
+    input.read_exact(&mut length[1..]).await?;
+    let n = u32::from_be_bytes(length) as usize;
+    if n == 0 || n > LIMIT {
+        return Err(io::Error::new(ErrorKind::InvalidData, "frame length"));
+    }
+    let mut bytes = vec![0; n];
+    input.read_exact(&mut bytes).await?;
+    Ok(Some(bytes))
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let path = profile(Path::new(
+        &args
+            .next()
+            .ok_or_else(|| io::Error::other("missing lab profile"))?,
+    ))?;
+    let mut inference_only = false;
+    if let Some(mode) = args.next() {
+        if mode == "--resource-owner" {
+            let name = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(|| io::Error::other("missing workload"))?;
+            if args.next().is_some() {
+                return Err(io::Error::other("unexpected ownership argument"));
+            }
+            let workload = serde_json::from_value(Value::String(name))?;
+            return ownership::serve(&path, workload);
+        }
+        if mode != "--inference" || args.next().is_some() {
+            return Err(io::Error::other("unexpected argument"));
+        }
+        inference_only = true;
+    }
+    let mut writer_lock = None;
+    let store = if inference_only {
+        None
+    } else {
+        let lock = kvalah_storage::Directory::open(&path)
+            .and_then(|dir| dir.lock_file(".kvalah-desktop-writer"))
+            .map_err(io::Error::other)?;
+        lock.try_lock()
+            .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
+        writer_lock = Some(lock);
+        Some(ChatStore::open(&path)?)
+    };
+    let chat_store = || {
+        store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("chat writer required"))
+    };
+    let workspace_path = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing lab"))?
+        .join("workspace");
+    let (out, mut rx) = mpsc::channel::<Value>(16);
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(frame) = rx.recv().await {
+            let bytes = serde_json::to_vec(&frame)?;
+            if bytes.len() > LIMIT {
+                return Err(io::Error::other("response frame too large"));
+            }
+            stdout
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .await?;
+            stdout.write_all(&bytes).await?;
+            stdout.flush().await?;
+        }
+        Ok::<_, io::Error>(())
+    });
+    let (finished, mut completed) = mpsc::unbounded_channel::<u64>();
+    let mut active = HashMap::<u64, CancellationToken>::new();
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut last_id = 0;
+    while let Some(bytes) = read_frame(&mut input).await? {
+        while let Ok(id) = completed.try_recv() {
+            active.remove(&id);
+        }
+        let req: Request = serde_json::from_slice(&bytes)?;
+        let id = req.id;
+        if id <= last_id || id > (1u64 << 53) - 1 {
+            return Err(io::Error::other("request id order"));
+        }
+        last_id = id;
+        if inference_only
+            && !matches!(
+                &req.command,
+                Command::Hello
+                    | Command::Usage
+                    | Command::Hybrid { .. }
+                    | Command::Route { .. }
+                    | Command::Generate { .. }
+                    | Command::Cancel { .. }
+            )
+        {
+            out.send(json!({"id":id,"error":"DESKTOP_SCOPE_DENIED"}))
+                .await
+                .map_err(io::Error::other)?;
+            continue;
+        }
+        let reply = match req.command {
+            Command::ProjectDirectory { path } => result(
+                id,
+                kvalah_agent::workspace::Workspace::open(&workspace_path)
+                    .and_then(|w| w.create_project(&path)),
+            ),
+            Command::Access {
+                root,
+                target,
+                mode,
+                grants,
+            } => {
+                json!({"id":id,"result":kvalah_agent::grants::allowed(&root,&target,mode,&grants)})
+            }
+            Command::Attachment {
+                attachment_id,
+                preview,
+                contents,
+            } => result(
+                id,
+                chat_store().and_then(|s| s.attachment(&attachment_id, preview, contents)),
+            ),
+            Command::Inventory {
+                entries,
+                complete,
+                index_complete,
+                used,
+            } => result(
+                id,
+                kvalah_agent::inventory::summarize(entries, complete, index_complete, used),
+            ),
+            Command::Usage => result(
+                id,
+                kvalah_platform::process_usage()
+                    .map(|u| json!({"cpu_us":u.cpu_us,"peak_rss_bytes":u.peak_rss_bytes})),
+            ),
+            Command::Hybrid { budget } => json!({"id":id,"result":budget.decision()}),
+            Command::SubagentStep { input } => result(id, input.decide()),
+            Command::Route { candidates, task } => {
+                json!({"id":id,"result":kvalah_inference::routing::choose(candidates,task)})
+            }
+            Command::Git { path, operation } => {
+                let dir = workspace_path.clone();
+                let sender = out.clone();
+                tokio::spawn(async move {
+                    let reply =
+                        result(id, kvalah_agent::git::execute(&dir, &path, operation).await);
+                    let _ = sender.send(reply).await;
+                });
+                continue;
+            }
+            Command::FileRead { path } => result(
+                id,
+                kvalah_agent::workspace::Workspace::open(&workspace_path)
+                    .and_then(|w| w.read(&path)),
+            ),
+            Command::DirectoryList { path } => result(
+                id,
+                kvalah_agent::workspace::Workspace::open(&workspace_path)
+                    .and_then(|w| w.list(&path)),
+            ),
+            Command::FileChange {
+                path,
+                expected,
+                contents,
+            } => result(
+                id,
+                kvalah_agent::workspace::Workspace::open(&workspace_path)
+                    .and_then(|w| w.change(&path, expected.as_deref(), contents.as_deref())),
+            ),
+            Command::DeviceObservation { observation } => match observation.checked() {
+                Ok(value) => json!({"id":id,"result":value}),
+                Err(error) => json!({"id":id,"error":error}),
+            },
+            Command::PoolPlan { plan } => match plan.args() {
+                Ok(args) => json!({"id":id,"result":args}),
+                Err(error) => json!({"id":id,"error":error}),
+            },
+            Command::Hello => json!({"id":id,"result":{"protocol":PROTOCOL,"backend":"rust"}}),
+            Command::ListChats => result(id, chat_store().and_then(|s| s.list()).map(Value::Array)),
+            Command::SaveChat { chat } => result(
+                id,
+                chat_store()
+                    .and_then(|s| s.save(&chat))
+                    .map(|()| Value::Null),
+            ),
+            Command::RemoveChat { chat_id } => result(
+                id,
+                chat_store()
+                    .and_then(|s| s.remove(&chat_id))
+                    .map(|()| Value::Null),
+            ),
+            Command::SaveSettings { settings } => {
+                let valid = settings.is_object()
+                    && settings["modelResponseTimeoutMinutes"]
+                        .as_u64()
+                        .is_some_and(|v| {
+                            (1..=u64::from(kvalah_inference::MAX_RESPONSE_MINUTES)).contains(&v)
+                        });
+                if valid {
+                    result(
+                        id,
+                        chat_store()
+                            .and_then(|s| s.save_settings(&settings))
+                            .map(|()| Value::Null),
+                    )
+                } else {
+                    json!({"id":id,"error":"INVALID_SETTINGS"})
+                }
+            }
+            Command::Cancel { target } => {
+                if let Some(token) = active.get(&target) {
+                    token.cancel();
+                }
+                json!({"id":id,"result":null})
+            }
+            Command::Generate { endpoint, input } => {
+                if active.len() >= 8 {
+                    json!({"id":id,"error":"BUSY"})
+                } else {
+                    let cancel = CancellationToken::new();
+                    active.insert(id, cancel.clone());
+                    let target = out.clone();
+                    let finished = finished.clone();
+                    tokio::spawn(async move {
+                        let (tx, mut events) = mpsc::channel(8);
+                        let relay = target.clone();
+                        let pump = tokio::spawn(async move {
+                            while let Some(event) = events.recv().await {
+                                if relay.send(json!({"id":id,"event":event})).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let r = match Provider::open(endpoint) {
+                            Ok(p) => p.generate(&input, cancel, tx).await,
+                            Err(e) => {
+                                drop(tx);
+                                Err(e)
+                            }
+                        };
+                        let _ = pump.await;
+                        let response = match r {
+                            Ok(()) => json!({"id":id,"result":null}),
+                            Err(e) => json!({"id":id,"error":e}),
+                        };
+                        let _ = target.send(response).await;
+                        let _ = finished.send(id);
+                    });
+                    continue;
+                }
+            }
+        };
+        out.send(reply)
+            .await
+            .map_err(|_| io::Error::other("desktop pipe closed"))?;
+    }
+    for token in active.values() {
+        token.cancel();
+    }
+    drop(out);
+    writer.await??;
+    drop(writer_lock);
+    Ok(())
+}

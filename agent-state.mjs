@@ -34,12 +34,12 @@ export function rememberResult(chat,call,cwd,result){
   }
   if(!isFailure&&(['write_file','edit_file'].includes(name)&&!result.unchanged||name==='create_project'||name==='run_shell'&&!commandPolicy(args?.command).automatic))chat.taskEpoch=epoch+1;
 }
-export async function createProject(root,name){
+export async function createProject(root,name,nativeFiles){
   const slug=String(name||'project').normalize('NFKC').replace(/[^\p{L}\p{N}_-]+/gu,'-').replace(/^-+|-+$/g,'').slice(0,48)||'project';
   const folder='project-'+slug+'-'+randomUUID().slice(0,8);
-  const projects=await safePath(root,'projects');await fs.mkdir(projects,{recursive:true});
+  if(!nativeFiles){const projects=await safePath(root,'projects');await fs.mkdir(projects,{recursive:true});}
   const target=await safePath(root,path.join('projects',folder));
-  await fs.mkdir(target,{recursive:false});
+  if(nativeFiles)await nativeFiles.createProject(target);else await fs.mkdir(target,{recursive:false});
   return {name:String(name||'Новый проект').slice(0,120),path:await fs.realpath(target),created:Date.now()};
 }
 export function predictTokens(context){return Math.min(8192,Math.max(512,Math.floor(context/4)));}

@@ -9,13 +9,13 @@ import path from 'node:path';
 import {createKvalahOffload} from '../compute/index.mjs';
 import {startService,connectService} from '../compute/service.mjs';
 import {renderPage} from '../compute/dashboard.mjs';
-import {smartMock,workspace} from './helpers.mjs';
+import {smartMock,workspace,testSocket} from './helpers.mjs';
 
 test('v04 UI-02: state has agents, queue, device load/speed, errors and cancelled; page renders those sections', async()=>{
   const root=await workspace({'a.txt':'x\n'});const dir=await mkdtemp(path.join(tmpdir(),'kv4u-'));
   const app=await createKvalahOffload({env:{KVALAH_MODEL:'mock',KVALAH_WORKSPACE:root,KVALAH_CACHE:'off'},provider:smartMock({delay:30})});
-  const svc=await startService({app,socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t')});
-  const c=await connectService({socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t'),client:'codex',workspace:root});
+  const svc=await startService({app,socketPath:testSocket(dir),tokenFile:path.join(dir,'t')});
+  const c=await connectService({socketPath:testSocket(dir),tokenFile:path.join(dir,'t'),client:'codex',workspace:root});
   try{
     await c.call('delegate',{kind:'summarize',instruction:'sum',context:'some text here'});
     const ac=new AbortController();const p=c.call('delegate',{kind:'summarize',instruction:'sum2',context:'other text'},{signal:ac.signal});p.catch(()=>{});ac.abort();await p.catch(()=>{});

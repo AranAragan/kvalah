@@ -37,7 +37,8 @@
   },
   "dependencies": {
     "electron-updater": "6.8.11",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "undici": "6.29.1"
   },
   "devDependencies": {
     "electron": "45.4.1",

@@ -245,6 +245,21 @@ jobs:
               done
             done
           done
+      - name: Desktop, Agent, Hybrid and paired inference in isolated profiles
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="rust/target/release/kvalah-desktop$ext"
+          node rust/tests/rust07/desktop.mjs "$bin" "$RUST01_EVIDENCE/desktop07.json"
+          node rust/tests/rust07/agent.mjs "$bin" "$RUST01_EVIDENCE/agent07.json"
+          node rust/tests/rust07/device-recovery.mjs "$bin" "$KVALAH_NODE_ORACLE_DIR/nodes.mjs" "$RUST01_EVIDENCE/recovery07.json"
+          node rust/tests/rust07/ownership.mjs "$bin" "$RUST01_EVIDENCE/ownership07.json"
+          node rust/tests/rust07/hybrid.mjs "$bin" "$RUST01_EVIDENCE/hybrid07.json"
+          node rust/tests/rust07/benchmark.mjs "$bin" "$RUST01_EVIDENCE/streaming-b09.json"
+          export KVALAH_RUST07_TEST_BINARY="$(node -p 'require("node:path").resolve(process.argv[1])' "$bin")"
+          node --test test/distributed.test.mjs test/storage-inventory.test.mjs test/model-response-timeout.test.mjs | tee "$RUST01_EVIDENCE/desktop07-regressions.log"
+          display=(); if [ "$RUNNER_OS" = Linux ]; then display=(xvfb-run -a); fi
+          "${display[@]}" node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
       - name: Native x64 Rust 1.89.0 build and tests
         if: matrix.target != 'aarch64-apple-darwin'
         run: |

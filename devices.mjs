@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import {randomUUID,randomBytes} from 'node:crypto';
 import {tr} from './i18n.mjs';
+import {DEFAULT_RESPONSE_MINUTES, MAX_RESPONSE_MINUTES} from './offload/compute/model-deadline.mjs';
 import {DEFAULT_PEER_PORT,DISCOVERY_PORT,linkRank,lanAddresses,broadcastAddresses,buildAnnouncement,buildProbe,parseAnnouncement,parseHostPort,isPrivateAddress,isLoopback,newPairingCode,codesEqual,newToken,tokenHash,hashesEqual,createLimiter} from './lan.mjs';
 import {createRegistry,NODE_KINDS} from './nodes.mjs';
 import {createPeerListener,createTunnelClient} from './tunnel.mjs';
@@ -32,7 +33,7 @@ const median=list=>{const s=[...list].sort((a,b)=>a-b);return s.length?s[Math.fl
 // Links slower than this make the pool crawl (each token crosses every link several times).
 const SLOW_RTT_MS=4,SLOW_MBPS=40;
 
-export async function createDevices({dataDir,version,getLocalBackend,localModels,onPoolStopped=()=>{},log=()=>{}}){
+export async function createDevices({dataDir,version,getLocalBackend,localModels,localRuntime,nativeDesktop,peerLease,onPoolStopped=()=>{},log=()=>{}}){
   const file=path.join(dataDir,'devices.json');
   const llamaRoot=path.join(dataDir,'llama.cpp');
   let state={};
@@ -47,32 +48,35 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
   const save=()=>{const text=JSON.stringify({...state,nodes:registry.serialize()},null,1);saving=saving.catch(()=>{}).then(async()=>{const tmp=file+'.tmp';await fs.writeFile(tmp,text,{mode:0o600});await fs.rename(tmp,file);});return saving;};
 
   // ---------- node registry (distributed tasks) ----------
+  const getMinutes=()=>getLocalBackend().modelResponseTimeoutMinutes??DEFAULT_RESPONSE_MINUTES;
   function providerFor(node){
     if(node.kind==='kvalah'){
       const headers={[PEER_HEADER]:node.token};
       const base=node.url+'/peer/llm';
-      const p=node.backend==='openai'?openaiProvider(base,'',{headers}):ollamaProvider(base,{headers,label:node.name});
+      const p=node.backend==='openai'?openaiProvider(base,'',{headers,getMinutes,peer:true}):ollamaProvider(base,{headers,label:node.name,getMinutes,peer:true});
       // Health check with failover: the fastest link (Thunderbolt > Ethernet > Wi-Fi) that answers wins.
       p.probe=async()=>{
         const links=linksOf(node);let lastError=null;
         for(let i=0;i<links.length;i++){
           const link=links[i],last=i===links.length-1;
           let r;
-          try{r=await fetch(link.url+'/peer/info',{headers,signal:AbortSignal.timeout(last?8000:2500)});}catch(e){lastError=e;continue;}
+          try{r=await fetch(link.url+'/peer/info',{headers,redirect:'error',signal:AbortSignal.timeout(last?8000:2500)});}catch(e){lastError=e;continue;}
           if(r.status===401)throw Error(tr('dev.err.unpaired'));
           if(!r.ok){lastError=Error('HTTP '+r.status);continue;}
           const info=await r.json();
+          if(info.id!==node.id)throw Error('Paired device identity changed');
           followLinks(node,link,info.links);
           return {models:info.models||[],backend:info.backend,info};
         }
         throw lastError||Error('unreachable');
       };
-      return p;
+      return nativeDesktop?nativeDesktop.provider({kind:p.kind,base:p.base,peerToken:node.token},p,getMinutes):p;
     }
-    if(node.kind==='openai')return openaiProvider(node.url,node.apiKey);
-    return ollamaProvider(node.url,{label:node.name});
+    const p=node.kind==='openai'?openaiProvider(node.url,node.apiKey,{getMinutes}):ollamaProvider(node.url,{label:node.name,getMinutes});
+    return nativeDesktop?nativeDesktop.provider({kind:p.kind,base:p.base,apiKey:node.kind==='openai'?node.apiKey:''},p,getMinutes):p;
   }
-  const registry=createRegistry({providerFor});
+  const registry=createRegistry({providerFor,onObserved:save,
+    observe:nativeDesktop?observation=>nativeDesktop.call({op:'device_observation',observation}):undefined});
   // Every address a paired device can be reached at, fastest link type first, the current one first
   // among equals.
   function linksOf(node){
@@ -87,7 +91,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     const links=Array.isArray(announced)?announced.filter(l=>l&&typeof l.address==='string'&&net.isIPv4(l.address)&&isPrivateAddress(l.address)).map(l=>({url:'http://'+l.address+':'+port,type:l.type})):node.links;
     const type=(links.find(l=>l.url===used.url)||used).type||'other';
     const changed=node.url!==used.url||node.link!==type||JSON.stringify(links)!==JSON.stringify(node.links||[]);
-    if(changed){try{registry.update(node.id,{url:used.url,link:type,links:[...links,...(links.some(l=>l.url===used.url)?[]:[{url:used.url,type}])]});save();}catch{}}
+    if(changed){try{registry.update(node.id,{url:used.url,link:type,links:[...links,...(links.some(l=>l.url===used.url)?[]:[{url:used.url,type}])]},{verifiedLink:true});save();}catch{}}
   }
   registry.load(state.nodes);delete state.nodes;
   let healthTimer=null;
@@ -97,13 +101,15 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
   }
 
   // ---------- local model info for peers ----------
-  let modelCache={at:0,list:[]};
-  async function cachedModels(){if(Date.now()-modelCache.at<10000)return modelCache.list;try{modelCache={at:Date.now(),list:(await localModels()).map(m=>m.name)};}catch{modelCache={at:Date.now(),list:[]};}return modelCache.list;}
+  let modelCache={at:0,list:[],verified:false};
+  async function cachedModels(){if(Date.now()-modelCache.at<10000)return modelCache.list;try{modelCache={at:Date.now(),list:(await localModels()).map(m=>m.name),verified:true};}catch{modelCache={at:Date.now(),list:[],verified:false};}return modelCache.list;}
   async function info(){
     const backend=getLocalBackend();
+    const measured=state.share.tasks&&backend.provider==='ollama'?await localRuntime?.():null;
     return {app:'kvalah',id:state.id,name:state.name,version,platform:process.platform,arch:process.arch,cpus:os.cpus().length,totalMem:os.totalmem(),freeMem:os.freemem(),
+      ...(Array.isArray(measured?.running)?{running:measured.running}:{}),
       share:{tasks:state.share.tasks,rpc:state.share.rpc},links:listenLinks(),backend:backend.provider==='openai'?'openai':'ollama',models:state.share.tasks?await cachedModels():[],
-      rpc:{running:!!rpcProc?.state.running,build:installedLlama?.build||null,devices:rpcDevices.filter(d=>d.lent).map(({name,description,totalMiB,freeMiB})=>({name,description,totalMiB,freeMiB}))},
+      runtimeVerified:state.share.tasks&&modelCache.verified,rpc:{running:!!rpcProc?.state.running,build:installedLlama?.build||null,devices:rpcDevices.filter(d=>d.lent).map(({name,description,totalMiB,freeMiB})=>({name,description,totalMiB,freeMiB}))},
       // Lets a host warn that this worker's GPUs are already used by its own pool.
       pool:{running:['starting','loading','running'].includes(pool.state)}};
   }
@@ -144,7 +150,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
       if(route==='/peer/unpair'&&req.method==='POST'){state.share.hosts=state.share.hosts.filter(h=>h!==host);await save();return peerJson(res,200,{ok:true});}
       if(route.startsWith('/peer/llm/')){
         if(!state.share.tasks)return peerJson(res,403,{error:'task sharing is off on this device'});
-        return proxyLlm(req,res,route.slice('/peer/llm/'.length)+url.search,host);
+        return await proxyLlm(req,res,route.slice('/peer/llm/'.length)+url.search,host);
       }
       peerJson(res,404,{error:'not found'});
     }catch(e){if(!res.headersSent)peerJson(res,400,{error:e.message});else res.destroy();}
@@ -152,7 +158,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
   peerHttp.requestTimeout=0;peerHttp.headersTimeout=20000;
   // Requests served for other devices right now (by host name), and their traffic, for the indicator.
   const serving=new Map(),proxyBytes={up:0,down:0};
-  function proxyLlm(req,res,rest,host={name:'?'}){
+  async function proxyLlm(req,res,rest,host={name:'?'}){
     const b=getLocalBackend(),pathOnly=rest.split('?')[0];
     let target,headers={'Content-Type':req.headers['content-type']||'application/json'};
     if(b.provider==='openai'){
@@ -166,15 +172,45 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
       target=new URL(rest,b.ollamaUrl.replace(/\/+$/,'')+'/');
     }
     const lib=target.protocol==='https:'?https:http;
+    const generation=pathOnly==='api/chat'||pathOnly==='chat/completions';
+    const budget=req.headers['x-kvalah-model-budget-ms'];
+    const timeoutMs=budget===undefined?getMinutes()*60000:Number(budget);
+    if(generation&&(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>MAX_RESPONSE_MINUTES*60000))
+      return peerJson(res,400,{error:'Invalid generation time budget'});
+    const stop=new AbortController();let up,release,deadlineTimer;
+    res.once('close',()=>{stop.abort();up?.destroy();});
+    if(generation)deadlineTimer=setTimeout(()=>{
+      if(!res.headersSent)peerJson(res,504,{code:'MODEL_TIMEOUT'});else res.destroy();
+      stop.abort();up?.destroy();
+    },timeoutMs);
+    try{
+      if(generation&&peerLease)release=await peerLease({signal:stop.signal,label:'paired inference'});
+      if(stop.signal.aborted){await release?.();clearTimeout(deadlineTimer);return;}
+    }catch(error){
+      clearTimeout(deadlineTimer);
+      if(!stop.signal.aborted)return peerJson(res,503,{code:'RESOURCE_UNAVAILABLE'});
+      return;
+    }
     serving.set(host.name,(serving.get(host.name)||0)+1);
-    let done=false;const finish=()=>{if(done)return;done=true;const n=(serving.get(host.name)||1)-1;if(n>0)serving.set(host.name,n);else serving.delete(host.name);};
+    let done=false;const finish=()=>{if(done)return;done=true;clearTimeout(deadlineTimer);const n=(serving.get(host.name)||1)-1;if(n>0)serving.set(host.name,n);else serving.delete(host.name);};
     req.on('data',c=>{proxyBytes.down+=c.length;});
-    const up=lib.request(target,{method:req.method,headers},r=>{res.writeHead(r.statusCode,{'Content-Type':r.headers['content-type']||'application/json','Cache-Control':'no-store'});
+    let terminal=false,streamLine='';
+    try{up=lib.request(target,{method:req.method,headers},r=>{res.writeHead(r.statusCode,{'Content-Type':r.headers['content-type']||'application/json','Cache-Control':'no-store'});
+      if(release)r.on('data',chunk=>{
+        if(terminal)return;
+        streamLine+=chunk.toString('utf8');
+        for(let pos;(pos=streamLine.indexOf('\n'))>=0;){
+          const line=streamLine.slice(0,pos).trim();streamLine=streamLine.slice(pos+1);
+          if(line==='data: [DONE]'){terminal=true;break;}
+          if(b.provider!=='openai'&&line.startsWith('{'))try{if(JSON.parse(line).done===true){terminal=true;break;}}catch{}
+        }
+        if(streamLine.length>2*1024*1024)streamLine='';
+      });
       // A streamed line with content is about one generated token.
       r.on('data',c=>{proxyBytes.up+=c.length;const text=c.toString('utf8');const n=(text.match(/"content":"[^"]|"thinking":"[^"]|"reasoning_content":"[^"]/g)||[]).length;if(n)meter.addTokens(n);});
-      r.on('end',finish);r.pipe(res);});
+      r.on('end',finish);r.pipe(res);});}catch(error){finish();await release?.();throw error;}
     up.on('error',e=>{if(!res.headersSent)peerJson(res,502,{error:'local model server unreachable: '+e.message});else res.destroy();});
-    res.on('close',()=>{finish();up.destroy();});
+    up.once('close',()=>{finish();if(release)Promise.resolve(release(terminal)).catch(error=>log('warn','peer resource release: '+error.message));});
     req.pipe(up);
   }
 
@@ -197,6 +233,19 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     catch(e){shareError=/EADDRINUSE/.test(e.message)?tr('dev.err.portBusy',{port:state.share.port}):e.message;}
   }
   function stopListener(){listener?.close();listener=null;}
+  async function startManaged(executable,args,options,workload,signal){
+    signal?.throwIfAborted();
+    if(!nativeDesktop||!workload)return llama.managedProcess(executable,args,options);
+    const {acquireLocalOwnership}=await import('./rust/desktop/ownership.mjs');
+    const owner=await acquireLocalOwnership(workload,{signal});
+    try{
+      signal?.throwIfAborted();
+      return llama.managedProcess(executable,args,{...options,onExit:state=>{
+        owner.release().catch(error=>log('warn','resource release: '+error.message));
+        options.onExit?.(state);
+      }});
+    }catch(error){await owner.release();throw error;}
+  }
   async function resolveLlama(){
     if(state.llama.path){const found=await llama.locate(state.llama.path,{build:null,backend:'custom'});installedLlama=found;return found;}
     installedLlama=await llama.installed(llamaRoot);return installedLlama;
@@ -217,7 +266,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
         if(skipped.length&&keep.length)lend=keep.map(d=>d.name);
       }catch{}
     }
-    rpcProc=llama.managedProcess(l.rpcServer,llama.rpcServerArgs({port:rpcPort,cache:true,devices:lend}),{onExit:s=>{if(rpcProc?.state===s&&!stopping)rpcError=s.error||('ggml-rpc-server exited ('+s.exitCode+')');}});
+    rpcProc=await startManaged(l.rpcServer,llama.rpcServerArgs({port:rpcPort,cache:true,devices:lend}),{onExit:s=>{if(rpcProc?.state===s&&!stopping)rpcError=s.error||('ggml-rpc-server exited ('+s.exitCode+')');}},'distributed_inference');
   }
   let stopping=false;
   function stopRpc(){if(rpcProc){stopping=true;rpcProc.stop();stopping=false;}rpcProc=null;rpcPort=null;}
@@ -366,8 +415,13 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     try{return (await llama.resolveOllamaModel(ollamaModel,{dir,ollamaUrl:ollamaUrl()})).path;}
     catch(e){throw Error(tr('dev.err.ollamaModelNotFound',{name:ollamaModel,paths:(e.tried||[]).join('\n')||dir,dir:path.join(dir,'blobs')}));}
   }
+  let pendingPool=null;
   async function startPool(input){
-    if(['starting','loading','running'].includes(pool.state))throw Error(tr('dev.err.poolRunning'));
+    if(pendingPool||['starting','loading','running'].includes(pool.state))throw Error(tr('dev.err.poolRunning'));
+    const controller=new AbortController();pendingPool=controller;
+    try{return await launchPool(input,controller.signal);}finally{pendingPool=null;}
+  }
+  async function launchPool(input,signal){
     const workers=[...new Set((Array.isArray(input.workers)?input.workers:[]).map(String))];
     const localGpu=input.localGpu!==false,ctx=Number(input.ctx)||8192,skipIgpu=input.skipIgpu!==false;
     const file=String(input.model||'').trim().replace(/^"(.*)"$/,'$1'),ollamaModel=String(input.ollamaModel||'').trim();
@@ -375,6 +429,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     if(!workers.length&&!localGpu)throw Error(tr('dev.err.selectDevice'));
     const model=await resolvePoolModel(file,ollamaModel);
     const l=await resolveLlama();
+    signal.throwIfAborted();
     if(!l?.llamaServer)throw Error(tr('dev.err.llamaMissing'));
     pool={state:'starting',error:'',warnings:[],devices:[],port:null,apiKey:null,proc:null,tunnels:[],startedAt:Date.now()};
     try{
@@ -392,6 +447,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
         const u=new URL(node.url);
         const t=createTunnelClient({host:u.hostname.replace(/^\[|\]$/g,''),port:Number(u.port),token:node.token});
         const p=await t.listen();pool.tunnels.push({t,name:node.name,id,link:node.link||'other',url:node.url});
+        signal.throwIfAborted();
         rpc.push('127.0.0.1:'+p);names.push(node.name);
         // Link quality decides the speed of the pool: measure it once per start (about 4 MB).
         const m=await measureLink(node,{bytes:4*2**20}).catch(()=>null);
@@ -423,12 +479,17 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
       pool.probe=String(probeResult.output||'').slice(-2000);
       if(localGpu&&!pool.devices.some(d=>d.local&&d.kind==='gpu'))log('warn','llama-server --list-devices: '+pool.probe.split('\n').filter(x=>/metal|mtl|device|fail|error|blas/i.test(x)).slice(-12).join(' | ').slice(0,1500));
       pool.port=await freeLocalPort();pool.apiKey=randomBytes(24).toString('hex');
-      const args=llama.llamaServerArgs({model,rpc,port:pool.port,ctx,localGpu,alias:'pool',apiKey:pool.apiKey,devices:deviceList});
+      const plan={model,rpc,port:pool.port,ctx,localGpu,alias:'pool',apiKey:pool.apiKey,devices:deviceList};
+      const args=nativeDesktop?await nativeDesktop.call({op:'pool_plan',plan}):llama.llamaServerArgs(plan);
+      signal.throwIfAborted();
       pool.state='loading';
-      const proc=llama.managedProcess(l.llamaServer,args,{onLine:line=>{if(/ggml_metal|metal|vulkan|cuda|failed|error|unable|abort/i.test(line))log('warn','llama-server: '+line.slice(0,300));},onExit:s=>{if(pool.proc===proc&&pool.state!=='stopped'){pool.state='error';{const lines=proc.log(200);const log=llama.explainServerLog(lines)||s.error||('exit code '+s.exitCode);pool.error=tr('dev.err.poolExited',{log})+(lines.some(l=>/unknown model architecture/i.test(l))?'\n\n'+tr('dev.err.unsupportedArch',{build:l.build||'(custom)'}):'');}closeTunnels();onPoolStopped(poolBaseSaved);}}});
-      pool.proc=proc;const poolBaseSaved=poolBase();
+      let proc;
+      const poolBaseSaved=poolBase();
+      proc=await startManaged(l.llamaServer,args,{onLine:line=>{if(/ggml_metal|metal|vulkan|cuda|failed|error|unable|abort/i.test(line))log('warn','llama-server: '+line.slice(0,300));},onExit:s=>{if(proc&&pool.proc===proc&&pool.state!=='stopped'){pool.state='error';{const lines=proc.log(200);const log=llama.explainServerLog(lines)||s.error||('exit code '+s.exitCode);pool.error=tr('dev.err.poolExited',{log})+(lines.some(l=>/unknown model architecture/i.test(l))?'\n\n'+tr('dev.err.unsupportedArch',{build:l.build||'(custom)'}):'');}closeTunnels();onPoolStopped(poolBaseSaved);}}},localGpu?'distributed_inference':null,signal);
+      if(signal.aborted){proc.stop();signal.throwIfAborted();}
+      pool.proc=proc;pool.ownsLocal=!!(nativeDesktop&&localGpu);
       waitReady(proc).catch(()=>{});
-    }catch(e){closeTunnels();pool.state='error';pool.error=e.message;throw e;}
+    }catch(e){closeTunnels();pool.state=signal.aborted?'stopped':'error';pool.error=signal.aborted?'':e.message;throw e;}
   }
   async function waitReady(proc){
     // Loading prints progress and uploads tensors to the workers. No progress for 3 minutes: a warning;
@@ -506,6 +567,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     return out;
   }
   function stopPool(){
+    pendingPool?.abort();
     const base=poolBase();
     pool.state='stopped';pool.proc?.stop();pool.proc=null;closeTunnels();pool.port=null;pool.apiKey=null;pool.ctx=null;pool.devices=[];
     onPoolStopped(base);
@@ -594,6 +656,7 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
   scheduleHealth();
   return {
     handle,registry,
+    ownsPool:(base,key)=>pool.ownsLocal&&pool.state==='running'&&pool.proc?.state.running&&base?.replace(/\/+$/,'')===poolBase()&&key===pool.apiKey,
     get tasks(){return state.tasks;},
     tasksEnabled:()=>state.tasks.enabled===true,
     addTokens:n=>meter.addTokens(n),
