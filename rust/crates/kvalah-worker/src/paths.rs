@@ -124,17 +124,15 @@ impl Store {
 }
 
 fn is_plain(meta: &fs::Metadata) -> bool {
-    if meta.is_symlink() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
+        !meta.is_symlink() && meta.file_attributes() & 0x400 == 0
     }
-    true
+    #[cfg(not(windows))]
+    {
+        !meta.is_symlink()
+    }
 }
 
 fn ensure_child(parent: &Path, name: &str) -> Result<PathBuf> {
