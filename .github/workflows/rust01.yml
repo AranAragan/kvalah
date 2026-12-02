@@ -83,6 +83,12 @@ jobs:
               lock !== gitLock(process.env.RUST01_CANDIDATE) ||
               gitLock('76599d18ae4961f756ec72a06d94ed9ebf9eb95a') !== process.env.RUST01_ORIGINAL_LOCK) process.exitCode = 1;
           NODE
+      - name: Check out the immutable Node oracle separately from the candidate
+        run: |
+          oracle="$RUNNER_TEMP/kvalah-node-oracle"
+          git -c core.autocrlf=false worktree add --detach "$oracle" 6bf57cad12c1d6c706d7967d25963472eb0afad6
+          npm ci --prefix "$oracle/offload" --ignore-scripts
+          echo "KVALAH_NODE_ORACLE_DIR=$oracle" >> "$GITHUB_ENV"
       - run: npm ci --prefix offload --ignore-scripts
       - uses: actions/setup-python@v6
         with:
@@ -161,7 +167,7 @@ jobs:
           "${display[@]}" node node_modules/electron/cli.js rust/desktop/tests/fallback.cjs "$RUST01_EVIDENCE/node-fallback.json"
       - name: Native B01
         run: |
-          python rust/tests/parity/benchmark.py "$PWD" "rust/target/release/${{ matrix.binary }}" \
+          python rust/tests/parity/benchmark.py "$KVALAH_NODE_ORACLE_DIR" "rust/target/release/${{ matrix.binary }}" \
             "$RUST01_EVIDENCE/b01.json" --pairs 5 --iterations 1500 2>&1 | tee "$RUST01_EVIDENCE/b01.log"
       - name: Storage schemas, crash recovery and Node reopen
         run: |

@@ -152,7 +152,7 @@ def main():
     if not 1 <= args.pairs <= 20 or not 1 <= args.iterations <= 100_000:
         parser.error("benchmark repeats exceed local bounds")
     root = args.oracle.resolve()
-    fixture = root / "rust/tests/fixtures/benchmark.json"
+    fixture = Path(__file__).resolve().parent.parent / "fixtures/benchmark.json"
     node_runner = Path(__file__).with_name("bench-node.mjs")
     commands = {
         "node": ["node", str(node_runner), str(root), str(fixture), str(args.iterations)],

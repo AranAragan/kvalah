@@ -7,7 +7,7 @@ import { ORACLE, TREE, BUILD, loadOracle, verifySource } from './oracle.mjs';
 
 const casesPath = fileURLToPath(new URL('../fixtures/cases.json', import.meta.url));
 const goldenPath = new URL('../fixtures/golden.json', import.meta.url);
-const root = fileURLToPath(new URL('../../../', import.meta.url));
+const root = process.env.KVALAH_NODE_ORACLE_DIR || fileURLToPath(new URL('../../../', import.meta.url));
 const raw = readFileSync(casesPath);
 const cases = JSON.parse(raw);
 const golden = JSON.parse(readFileSync(goldenPath));
