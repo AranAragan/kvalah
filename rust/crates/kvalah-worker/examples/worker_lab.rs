@@ -72,10 +72,15 @@ async fn run() -> Result<(), String> {
     #[cfg(unix)]
     if mode == "guard-sidecar" {
         let path = args.next().map(PathBuf::from).ok_or("SETUP_REQUIRED")?;
+        let owner = args
+            .next()
+            .and_then(|value| value.to_str()?.parse().ok())
+            .ok_or("SETUP_REQUIRED")?;
         if args.next().is_some() {
             return Err("INVALID_SCHEMA".into());
         }
-        return kvalah_platform::guard_sidecar(&path).map_err(|_| "SIDECAR_REAP_FAILED".into());
+        return kvalah_platform::guard_sidecar(&path, owner)
+            .map_err(|_| "SIDECAR_REAP_FAILED".into());
     }
     let profile = args.next().map(PathBuf::from).ok_or("SETUP_REQUIRED")?;
     if args.next().is_some() || !profile.is_absolute() {

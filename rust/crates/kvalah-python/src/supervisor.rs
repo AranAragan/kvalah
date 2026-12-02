@@ -98,7 +98,10 @@ impl Config {
                 return Err(Error::new("SETUP_REQUIRED"));
             }
             let mut command = Command::new(guard);
-            command.arg("guard-sidecar").arg(python);
+            command
+                .arg("guard-sidecar")
+                .arg(python)
+                .arg(std::process::id().to_string());
             command
         } else {
             let mut command = Command::new(python);

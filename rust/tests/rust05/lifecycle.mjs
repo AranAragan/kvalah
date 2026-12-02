@@ -57,7 +57,15 @@ async function fixture(){
   assert.ok(pids.every(running));
   const cutoff=performance.now();
   await specimen.crash();
-  await eventually(()=>pids.every(pid=>!running(pid)),'terminated owned process tree after Worker SIGKILL',8000);
+  try{
+    await eventually(()=>pids.every(pid=>!running(pid)),'terminated owned process tree after Worker SIGKILL',8000);
+  }catch(error){
+    const processTable=process.platform==='win32'?null:spawnSync('ps',
+      ['-p',pids.join(','),'-o','pid=,ppid=,pgid=,stat='],{encoding:'utf8'}).stdout.trim();
+    observations.push({name:'owned_processes_after_sigkill',status:'FAIL',
+      alive:pids.map(running),process_table:processTable});
+    throw error;
+  }
   assert.ok(running(noise.pid));
   noise.kill();
   noise=null;
