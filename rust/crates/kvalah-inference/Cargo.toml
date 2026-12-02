@@ -15,6 +15,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 kvalah-platform = { path = "../kvalah-platform" }
 kvalah-storage = { path = "../kvalah-storage" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -23,6 +24,7 @@ subtle = "2"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "fs", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

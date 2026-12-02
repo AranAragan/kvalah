@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+const GIT_STDOUT_LIMIT: usize = 2_000_000;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
@@ -98,7 +100,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     let (status, out, err) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::try_join!(
             child.wait(),
-            capture(stdout, 2_000_000),
+            capture(stdout, GIT_STDOUT_LIMIT),
             capture(stderr, 20_000)
         )
     })
@@ -295,12 +297,65 @@ impl Shadow {
         Ok(())
     }
 
+    async fn verify_staged_checkpoint(&self) -> Result<()> {
+        let listing = self.invoke(&["ls-files", "--stage", "-z"]).await?;
+        if listing.len() >= GIT_STDOUT_LIMIT || (!listing.is_empty() && !listing.ends_with('\0')) {
+            return Err(Error::other("Incomplete Git checkpoint index"));
+        }
+        for (index, item) in listing.split_terminator('\0').enumerate() {
+            let (metadata, name) = item
+                .split_once('\t')
+                .ok_or_else(|| Error::other("Invalid Git checkpoint index"))?;
+            let mut fields = metadata.split_whitespace();
+            if index >= 5000
+                || !matches!(fields.next(), Some("100644" | "100755"))
+                || !fields.next().is_some_and(valid_commit)
+                || fields.next() != Some("0")
+                || fields.next().is_some()
+                || !names_valid(&[name.to_owned()])
+            {
+                return Err(Error::other(
+                    "Private checkpoint contains an unsupported index entry",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn loose_head(&self) -> Option<String> {
+        let repo = Directory::open(&self.directory).ok()?;
+        let data = repo.read("HEAD", 4096).ok()??;
+        let head = std::str::from_utf8(&data).ok()?.trim();
+        if valid_commit(head) {
+            return Some(head.to_owned());
+        }
+        let name = head.strip_prefix("ref: refs/heads/")?;
+        if !names_valid(&[name.to_owned()]) {
+            return None;
+        }
+        let mut directory = repo.child("refs", false).ok()?.child("heads", false).ok()?;
+        let mut names = name.split('/').peekable();
+        let leaf = loop {
+            let part = names.next()?;
+            if names.peek().is_none() {
+                break part;
+            }
+            directory = directory.child(part, false).ok()?;
+        };
+        let commit = String::from_utf8(directory.read(leaf, 128).ok()??).ok()?;
+        valid_commit(commit.trim()).then(|| commit.trim().to_owned())
+    }
+
     pub(crate) async fn snapshot(&self, label: &str) -> Result<String> {
         self.invoke(&["add", "-A", "--", "."]).await?;
-        let index = self.invoke(&["write-tree"]).await?.trim().to_owned();
-        self.verified_tree(&index).await?;
+        self.verify_staged_checkpoint().await?;
         self.invoke(&["commit", "-q", "--allow-empty", "--no-verify", "-m", label])
             .await?;
+        // Read the checked loose ref after Git updates it. Repositories with
+        // another ref layout still resolve HEAD through Git.
+        if let Some(head) = self.loose_head() {
+            return Ok(head);
+        }
         let head = self.invoke(&["rev-parse", "HEAD"]).await?.trim().to_owned();
         if !valid_commit(&head) {
             return Err(Error::other("Invalid Git checkpoint id"));
@@ -464,6 +519,41 @@ pub async fn execute(workspace: &Path, subdir: &Path, op: Operation) -> Result<V
             Ok(
                 json!({"committed":true,"commit":head.trim(),"output":out.chars().take(2000).collect::<String>()}),
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_ref_and_verified_tree_match_the_staged_files() {
+        let local = tempfile::tempdir().unwrap();
+        let project = local.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("example.txt"), "first snapshot").unwrap();
+        let shadow = Shadow::open(local.path(), "fixture-chat", &project, false)
+            .await
+            .unwrap();
+        let first = shadow.snapshot("checkpoint fixture").await.unwrap();
+        assert_eq!(
+            shadow.invoke(&["rev-parse", "HEAD"]).await.unwrap().trim(),
+            first
+        );
+        assert_eq!(
+            shadow.invoke(&["show", "HEAD:example.txt"]).await.unwrap(),
+            "first snapshot"
+        );
+        shadow.verified_tree(&first).await.unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("example.txt", project.join("link")).unwrap();
+            assert!(shadow.snapshot("invalid index mode").await.is_err());
+            assert_eq!(
+                shadow.invoke(&["rev-parse", "HEAD"]).await.unwrap().trim(),
+                first
+            );
         }
     }
 }

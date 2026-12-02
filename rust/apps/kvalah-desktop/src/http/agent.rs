@@ -334,7 +334,7 @@ fn create_project(app: &App, chat: &mut Value) -> ApiResult<PathBuf> {
 pub async fn run(
     context: generation::Context<'_>,
     chat: &mut Value,
-    mut user: Value,
+    user: Value,
 ) -> ApiResult<String> {
     let generation::Context {
         app,
@@ -370,29 +370,47 @@ pub async fn run(
             .prepare(chat, user["content"].as_str().unwrap_or_default(), &id()?)
             .map_err(|e| from_turn(e.into()))?;
         profile.finished("workflow_preparation", preparation);
-        let checkpoint = profile.now();
-        if let Some(user_id) = user["id"].as_str() {
-            match tools
-                .turn_checkpoint(chat, user_id, user["content"].as_str().unwrap_or_default())
-                .await
-            {
-                Ok(point) => user["checkpoint"] = point["commit"].clone(),
-                Err(error) => {
-                    if chat["checkpointWarned"] != true {
-                        let text = app
-                            .text("srv.checkpointsUnavailable")
-                            .replace("{error}", &error.to_string());
-                        let _ = send.send(json!({"type":"warning","text":text})).await;
-                        chat["checkpointWarned"] = json!(true);
-                    }
-                }
-            }
-        }
-        profile.finished("workspace_checkpoint", checkpoint);
+        let accepted = profile.now();
+        app.store.save(chat).map_err(|_| ApiError::internal())?;
+        profile.finished("accepted_project_persistence", accepted);
         Some(tools)
     } else {
         None
     };
+    // The accepted turn is durable and cancellable at this point. The existing
+    // Desktop start event precedes the checkpoint in the Node contract as well.
+    send.send(json!({"type":"start","runId":run,"user":user,"title":chat["title"],"model":name,
+        "toolMode":match mode{ToolMode::Chat=>None,ToolMode::Native=>Some("native"),ToolMode::Text=>Some("text")} }))
+        .await.map_err(|_| ApiError::model(Failure::ModelCancelled, minutes))?;
+    if chat["project"].is_object() {
+        let _ = send
+            .send(json!({"type":"project","project":chat["project"]}))
+            .await;
+    }
+    if cancel.is_cancelled() {
+        return Err(ApiError::model(Failure::ModelCancelled, minutes));
+    }
+    if let (Some(tools), Some(user_id)) = (&tools, user["id"].as_str()) {
+        let checkpoint = profile.now();
+        if let Err(error) = tools
+            .turn_checkpoint(chat, user_id, user["content"].as_str().unwrap_or_default())
+            .await
+            && chat["checkpointWarned"] != true
+        {
+            let text = app
+                .text("srv.checkpointsUnavailable")
+                .replace("{error}", &error.to_string());
+            let _ = send.send(json!({"type":"warning","text":text})).await;
+            chat["checkpointWarned"] = json!(true);
+        }
+        profile.finished("workspace_checkpoint", checkpoint);
+        let checkpoint_save = profile.now();
+        app.store.save(chat).map_err(|_| ApiError::internal())?;
+        profile.finished("checkpoint_persistence", checkpoint_save);
+    }
+    if cancel.is_cancelled() {
+        return Err(ApiError::model(Failure::ModelCancelled, minutes));
+    }
     let preparation = profile.now();
     let distributed = app
         .devices
@@ -470,13 +488,6 @@ pub async fn run(
             .as_str()
             .is_some_and(|token| !token.is_empty()),
     };
-    let _=send.send(json!({"type":"start","runId":run,"user":user,"title":chat["title"],"model":name,
-        "toolMode":match mode{ToolMode::Chat=>None,ToolMode::Native=>Some("native"),ToolMode::Text=>Some("text")} })).await;
-    if chat["project"].is_object() {
-        let _ = send
-            .send(json!({"type":"project","project":chat["project"]}))
-            .await;
-    }
     let execution = Instant::now();
     let result = runtime::run(chat, history, &active, &mut host).await;
     if std::env::var_os("KVALAH_DESKTOP_TIMINGS").is_some() {

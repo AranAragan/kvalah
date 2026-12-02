@@ -183,7 +183,7 @@ pub struct ObservedPeer {
 struct Heard {
     record: ObservedPeer,
     at: Instant,
-    addresses: Vec<(IpAddr, LinkType, Instant)>,
+    addresses: Vec<(SocketAddr, LinkType, Instant)>,
 }
 
 type Seen = Arc<RwLock<HashMap<String, Heard>>>;
@@ -202,18 +202,19 @@ fn remember(seen: &Seen, announcement: Announcement, source: SocketAddr, at: Ins
     let mut addresses = seen
         .remove(&announcement.id)
         .map_or_else(Vec::new, |item| item.addresses);
-    addresses
-        .retain(|(ip, _, seen)| *ip != source.ip() && at.saturating_duration_since(*seen) < TTL);
+    addresses.retain(|(endpoint, _, seen)| {
+        endpoint.ip() != source.ip() && at.saturating_duration_since(*seen) < TTL
+    });
     if addresses.len() >= 16 {
         addresses.remove(0);
     }
-    addresses.push((source.ip(), link, at));
+    addresses.push((SocketAddr::new(source.ip(), announcement.port), link, at));
     let best = addresses
         .iter()
         .min_by_key(|(_, link, _)| *link)
         .expect("source inserted");
     let record = ObservedPeer {
-        address: SocketAddr::new(best.0, announcement.port),
+        address: best.0,
         link: best.1,
         announcement,
     };
@@ -361,7 +362,8 @@ impl Discovery {
                     .filter(|(_, _, heard)| now.saturating_duration_since(*heard) < TTL)
                     .min_by_key(|(_, kind, _)| *kind)
                 {
-                    record.address.set_ip(*address);
+                    record.address = *address;
+                    record.announcement.port = address.port();
                     record.link = *kind;
                 }
                 record
@@ -369,6 +371,21 @@ impl Discovery {
             .collect();
         outputs.sort_by(|a, b| a.announcement.id.cmp(&b.announcement.id));
         outputs
+    }
+
+    /// Return only fresh, actually observed UDP source addresses and their original ports.
+    pub fn endpoint_candidates(&self, id: &str) -> Vec<(SocketAddr, LinkType)> {
+        let now = Instant::now();
+        let seen = self.seen.read().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<_> = seen
+            .get(id)
+            .into_iter()
+            .flat_map(|item| &item.addresses)
+            .filter(|(_, _, heard)| now.saturating_duration_since(*heard) < TTL)
+            .map(|(address, link, _)| (*address, *link))
+            .collect();
+        candidates.sort_by_key(|(_, link)| *link);
+        candidates
     }
 
     pub async fn close(mut self) -> io::Result<()> {

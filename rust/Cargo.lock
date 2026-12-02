@@ -1152,6 +1152,7 @@ dependencies = [
  "kvalah-platform",
  "kvalah-storage",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1160,6 +1161,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "zeroize",
 ]
 
 [[package]]

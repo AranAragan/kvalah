@@ -2,7 +2,7 @@ use super::{ApiError, ApiResult, App, Body, body, clock, generation, ok, setting
 use crate::ownership::Lease;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use kvalah_inference::{
-    lan::{self, Announcement, Discovery, Modes},
+    lan::{self, Announcement, Discovery, LinkType, Modes},
     peer::{
         self, PeerClient, PeerConfig, PeerIdentity, PeerListener, PeerProvider, PeerService,
         PeerWorkloads, RegisteredPeer, WorkloadRequest,
@@ -290,6 +290,7 @@ impl Devices {
                             .filter(|node| node["enabled"] != false && node["kind"] == "kvalah")
                             .collect();
                         if !enabled.is_empty() {
+                            let _ = dev.discover(&app, true).await;
                             for offset in 0..enabled.len().min(8) {
                                 let _ = dev.check(enabled[(next + offset) % enabled.len()]).await;
                             }
@@ -479,29 +480,54 @@ impl Devices {
         let token = node["token"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing pairing token"))?;
-        let original = node["url"].as_str().unwrap_or_default().to_owned();
-        let preferred = node["link"].as_str().unwrap_or("other").to_owned();
-        let mut targets = vec![(original, preferred)];
-        for link in node["links"].as_array().into_iter().flatten().take(8) {
-            if let Some(url) = link["url"].as_str()
-                && !targets.iter().any(|(known, _)| known == url)
-            {
-                targets.push((
-                    url.to_owned(),
-                    link["type"].as_str().unwrap_or("other").to_owned(),
+        let pinned = if node["endpointProofKey"].is_null() {
+            None
+        } else {
+            Some(
+                node["endpointProofKey"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("invalid endpoint proof key"))?,
+            )
+        };
+        let original = node["url"].as_str().unwrap_or_default();
+        let preferred = node["link"].as_str().unwrap_or("other");
+        let mut targets = vec![(original.to_owned(), preferred)];
+        let own_id = self.service.identity().id;
+        if pinned.is_some() {
+            if let Some(discovery) = self.discovery.lock().await.as_ref() {
+                targets.extend(discovery.endpoint_candidates(id).into_iter().take(8).map(
+                    |(address, link)| {
+                        let name = match link {
+                            LinkType::Thunderbolt => "thunderbolt",
+                            LinkType::Ethernet => "ethernet",
+                            LinkType::Wifi => "wifi",
+                            LinkType::Vpn => "vpn",
+                            LinkType::Other => "other",
+                        };
+                        (format!("http://{address}"), name)
+                    },
                 ));
             }
+            targets.extend(
+                node["links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(8)
+                    .filter_map(|link| {
+                        Some((
+                            link["url"].as_str()?.to_owned(),
+                            link["type"].as_str().unwrap_or("other"),
+                        ))
+                    }),
+            );
         }
-        let classify = |kind: &str| match kind {
-            "thunderbolt" => 0,
-            "ethernet" => 1,
-            "wifi" => 2,
-            "vpn" => 3,
-            _ => 4,
-        };
-        targets.sort_by_key(|(_, kind)| classify(kind));
+        let mut attempted = std::collections::HashSet::new();
         let stop = tokio::time::Instant::now() + Duration::from_secs(8);
         for (url, kind) in targets {
+            if !attempted.insert(url.clone()) {
+                continue;
+            }
             let probe = async {
                 let address = PeerClient::resolve(&url).await?;
                 let peer = RegisteredPeer {
@@ -509,12 +535,18 @@ impl Devices {
                     id: id.into(),
                     token: token.to_owned(),
                 };
-                let info = self.client.info(&peer).await?;
+                // Upgrade registrations only through their already trusted URL.
+                // For enrolled keys, even the prior address must prove its identity again.
+                let info = if let Some(key) = pinned {
+                    self.client.confirm_endpoint(&peer, &own_id, key).await?
+                } else {
+                    self.client.info(&peer).await?
+                };
                 Ok::<_, io::Error>((peer, info))
             };
             let limit = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(stop);
             if let Ok(Ok((peer, info))) = tokio::time::timeout_at(limit, probe).await {
-                return Ok((peer, info, kind));
+                return Ok((peer, info, kind.to_owned()));
             }
             if tokio::time::Instant::now() >= stop {
                 break;
@@ -554,6 +586,11 @@ impl Devices {
                 updated["backend"] = info["backend"].clone();
                 updated["url"] = json!(format!("http://{}", peer.address));
                 updated["link"] = json!(link);
+                if node["endpointProofKey"].is_null()
+                    && let Some(key) = PeerClient::endpoint_key(&info)
+                {
+                    updated["endpointProofKey"] = json!(key);
+                }
                 let mut links: Vec<_> = info["links"]
                     .as_array()
                     .into_iter()
@@ -578,10 +615,7 @@ impl Devices {
                 // Do not write a completion from a probe which was in flight
                 // through a concurrent revoke or pairing credential rotation.
                 updated["links"] = json!(links);
-                if !self
-                    .service
-                    .record_node_observation(id, &node["token"], &updated)?
-                {
+                if !self.service.record_node_observation(id, node, &updated)? {
                     return Ok(());
                 }
             }
@@ -631,10 +665,7 @@ impl Devices {
         if online {
             let mut update = node.clone();
             update["lastConfirmed"] = last.clone();
-            if !self
-                .service
-                .record_node_observation(id, &node["token"], &update)?
-            {
+            if !self.service.record_node_observation(id, node, &update)? {
                 return Ok(());
             }
         }
@@ -822,7 +853,7 @@ pub async fn handle(
                 let name=paired.device["name"].as_str().unwrap_or("Kvalah");
                 let node=json!({"id":peer.id,"name":name,"kind":"kvalah","url":format!("http://{}",peer.address),
                     "backend":paired.device["backend"],"enabled":true,"tasks":true,"memory":paired.device["share"]["rpc"]==true,"maxParallel":1,
-                    "token":peer.token,"added":clock()});
+                    "token":peer.token,"added":clock(),"endpointProofKey":PeerClient::endpoint_key(&paired.device)});
                 dev.service.replace_node(&peer.id,Some(node.clone()))?;
                 dev.check(&node).await?;
             }

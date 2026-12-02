@@ -1,4 +1,5 @@
 //! Peer HTTP and KVRPC1 on one listener. Raw engine RPC binds to loopback.
+mod rebind;
 use crate::{MAX_RESPONSE_MINUTES, lan};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
@@ -233,9 +234,7 @@ impl PeerClient {
             id: id.to_owned(),
             token: token.to_owned(),
         };
-        if self.info(&peer).await?["id"] != peer.id {
-            return Err(io::Error::other("peer identity changed"));
-        }
+        let device = self.info(&peer).await?;
         Ok(Paired { peer, device })
     }
 
@@ -245,6 +244,35 @@ impl PeerClient {
             return Err(io::Error::other("peer identity changed"));
         }
         Ok(info)
+    }
+
+    pub fn endpoint_key(info: &Value) -> Option<&str> {
+        info["endpointProofKey"]
+            .as_str()
+            .filter(|key| rebind::valid_key(key))
+    }
+
+    /// Verify a candidate at its actual socket address before giving it an existing bearer token.
+    pub async fn confirm_endpoint(
+        &self,
+        peer: &RegisteredPeer,
+        local_id: &str,
+        pinned_key: &str,
+    ) -> io::Result<Value> {
+        if !valid_token(&peer.token) || !rebind::valid_key(pinned_key) {
+            return Err(io::Error::other("invalid stored endpoint authority"));
+        }
+        let challenge =
+            rebind::Challenge::new(&peer.id, local_id, peer.address, &token_hash(&peer.token))?;
+        let reply = self
+            .0
+            .post(format!("http://{}/peer/endpoint-proof", peer.address))
+            .json(&challenge)
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        let proof: rebind::Proof = serde_json::from_value(bounded_json(reply).await?)?;
+        challenge.verify(proof, pinned_key)
     }
 
     pub async fn activity(&self, peer: &RegisteredPeer) -> io::Result<Value> {
@@ -509,6 +537,7 @@ struct ShareState {
     code: String,
     hosts: Vec<Host>,
     limiter: PairLimiter,
+    proof_nonces: HashMap<String, Instant>,
 }
 
 pub struct PeerService {
@@ -518,6 +547,7 @@ pub struct PeerService {
     config: Mutex<PeerConfig>,
     state: Mutex<ShareState>,
     workloads: Arc<dyn PeerWorkloads>,
+    endpoint_key: rebind::EndpointKey,
 }
 
 impl PeerService {
@@ -584,6 +614,7 @@ impl PeerService {
         {
             return Err(io::Error::other("invalid pairing host roster"));
         }
+        let endpoint_key = rebind::EndpointKey::open(&profile)?;
         let service = Self {
             profile,
             _writer: writer,
@@ -594,8 +625,10 @@ impl PeerService {
                 code,
                 hosts,
                 limiter: PairLimiter::default(),
+                proof_nonces: HashMap::new(),
             }),
             workloads,
+            endpoint_key,
         };
         let mut state = service
             .state
@@ -712,7 +745,7 @@ impl PeerService {
     pub fn record_node_observation(
         &self,
         id: &str,
-        expected_token: &Value,
+        expected: &Value,
         changes: &Value,
     ) -> io::Result<bool> {
         if !lan::valid_id(id) {
@@ -723,13 +756,22 @@ impl PeerService {
             .lock()
             .map_err(|_| io::Error::other("peer state unavailable"))?;
         let mut nodes = read_nodes(&state)?;
-        let Some(current) = nodes
-            .iter_mut()
-            .find(|node| node["id"] == id && node["token"] == *expected_token)
-        else {
+        let Some(current) = nodes.iter_mut().find(|node| {
+            node["id"] == id
+                && ["token", "url", "endpointProofKey"]
+                    .iter()
+                    .all(|field| node[field] == expected[field])
+        }) else {
             return Ok(false);
         };
-        for key in ["lastConfirmed", "backend", "url", "link", "links"] {
+        for key in [
+            "lastConfirmed",
+            "backend",
+            "url",
+            "link",
+            "links",
+            "endpointProofKey",
+        ] {
             if let Some(value) = changes.get(key) {
                 current[key] = value.clone();
             }
@@ -866,6 +908,7 @@ impl PeerService {
         }
         facts["app"] = json!("kvalah");
         facts["id"] = json!(identity.id);
+        facts["endpointProofKey"] = json!(self.endpoint_key.public_key());
         facts["name"] = json!(identity.name);
         facts["version"] = json!(self.identity.version);
         facts["platform"] = json!(self.identity.platform);
@@ -935,7 +978,51 @@ impl PeerService {
         Ok(PairResult::Paired(token))
     }
 
-    async fn route(&self, request: Request<Incoming>, remote: IpAddr) -> PeerResponse {
+    fn endpoint_proof(
+        &self,
+        challenge: &rebind::Challenge,
+        local: SocketAddr,
+        remote: IpAddr,
+        config: &PeerConfig,
+    ) -> io::Result<rebind::Proof> {
+        let unauthorized =
+            || io::Error::new(io::ErrorKind::PermissionDenied, "invalid endpoint proof");
+        if challenge.claim.server != self.identity.id || challenge.claim.endpoint != local {
+            return Err(unauthorized());
+        }
+        {
+            let mut roster = self.state.lock().map_err(|_| unauthorized())?;
+            let host = roster
+                .hosts
+                .iter()
+                .position(|host| host.id == challenge.claim.client)
+                .ok_or_else(unauthorized)?;
+            challenge.authorize(&roster.hosts[host].hash)?;
+            let now = Instant::now();
+            let lifetime = Duration::from_millis(2 * rebind::WINDOW_MS);
+            roster
+                .proof_nonces
+                .retain(|_, seen| now.duration_since(*seen) < lifetime);
+            if roster.proof_nonces.len() >= 4096
+                || roster.proof_nonces.contains_key(&challenge.claim.nonce)
+            {
+                return Err(unauthorized());
+            }
+            roster
+                .proof_nonces
+                .insert(challenge.claim.nonce.clone(), now);
+            roster.hosts[host].address = remote;
+            roster.hosts[host].last_seen = now_ms();
+        }
+        self.endpoint_key.prove(challenge, self.info(config))
+    }
+
+    async fn route(
+        &self,
+        request: Request<Incoming>,
+        remote: IpAddr,
+        local: SocketAddr,
+    ) -> PeerResponse {
         let config = match self.config.lock() {
             Ok(config) => config.clone(),
             Err(_) => {
@@ -948,6 +1035,24 @@ impl PeerService {
         let path = request.uri().path();
         if request.uri().scheme().is_some() || request.uri().authority().is_some() {
             return error(StatusCode::BAD_REQUEST, "invalid peer request");
+        }
+        if path == "/peer/endpoint-proof" && request.method() == Method::POST {
+            let invalid = || error(StatusCode::UNAUTHORIZED, "invalid endpoint proof");
+            let body = timeout(
+                Duration::from_secs(3),
+                Limited::new(request.into_body(), 4096).collect(),
+            )
+            .await;
+            let Ok(Ok(body)) = body else {
+                return invalid();
+            };
+            let Ok(challenge) = serde_json::from_slice(&body.to_bytes()) else {
+                return invalid();
+            };
+            return match self.endpoint_proof(&challenge, local, remote, &config) {
+                Ok(proof) => response(StatusCode::OK, json!(proof)),
+                Err(_) => invalid(),
+            };
         }
         if path == "/peer/pair" && request.method() == Method::POST {
             let body = timeout(
@@ -1280,9 +1385,10 @@ async fn peer_connection(
 ) -> io::Result<()> {
     socket.set_nodelay(true)?;
     if !timeout(HANDSHAKE_TIMEOUT, select_protocol(&socket)).await?? {
+        let local = socket.local_addr()?;
         let handler = service_fn(move |request| {
             let service = service.clone();
-            async move { Ok::<_, Infallible>(service.route(request, remote).await) }
+            async move { Ok::<_, Infallible>(service.route(request, remote, local).await) }
         });
         return http1::Builder::new()
             .max_headers(64)

@@ -272,6 +272,7 @@ jobs:
           node rust/tests/rust07completion/native-http.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-http.json"
           node rust/tests/rust07completion/agent-parity.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent.json"
           node rust/tests/rust07completion/native-peer-tasks.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-peer-tasks.json"
+          node rust/tests/rust07final/lan-rebind.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
           node rust/tests/rust07completion/compute-native.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute.json" "$KVALAH_RUST02_PYTHON"
           (cd rust && cargo build --locked --release -p kvalah-python --example fusion_generation_lab)
           node rust/tests/rust07completion/compute-fusion-cpu.mjs "$bin/examples/fusion_generation_lab$ext" "$KVALAH_RUST02_PYTHON" \
@@ -288,7 +289,6 @@ jobs:
             node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
           fi
       - name: Real CPU distributed RPC via three native Desktop processes
-        if: matrix.target != 'aarch64-apple-darwin'
         env:
           CUDA_VISIBLE_DEVICES: '-1'
         run: |
@@ -299,23 +299,40 @@ jobs:
             archive=llama-b12651-bin-win-cpu-x64.zip
             expected=b2d794fa7587aba29f654d717ff9b73e31caeabf50a7766692903008bbe0855d
             ext=.exe
+          elif [ "$RUNNER_OS" = macOS ]; then
+            archive=llama-b12651-bin-macos-arm64.tar.gz
+            expected=264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2
           else
             archive=llama-b12651-bin-ubuntu-x64.tar.gz
             expected=17b242259181d5b1b1f7719aba27929700a8b0dab39bfaef1b971a992b397b38
           fi
+          verify_digest() {
+            if [ "$RUNNER_OS" = macOS ]; then printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+            else printf '%s  %s\n' "$1" "$2" | sha256sum -c -; fi
+          }
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
             "https://github.com/ggml-org/llama.cpp/releases/download/b12651/$archive" -o "$fixture/$archive"
-          printf '%s  %s\n' "$expected" "$fixture/$archive" | sha256sum -c -
+          verify_digest "$expected" "$fixture/$archive"
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
             https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf \
             -o "$fixture/stories260K.gguf"
-          printf '%s  %s\n' "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d" "$fixture/stories260K.gguf" | sha256sum -c -
+          verify_digest "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d" "$fixture/stories260K.gguf"
           mkdir "$fixture/engine"
           if [ "$RUNNER_OS" = Windows ]; then unzip -q "$fixture/$archive" -d "$fixture/engine"; else tar -xzf "$fixture/$archive" -C "$fixture/engine"; fi
           executable="$(find "$fixture/engine" -type f -name "llama-server$ext" -print -quit)"
           test -n "$executable"
+          archive_for_install="$fixture/$archive"
+          if [ "$RUNNER_OS" = macOS ]; then
+            rpc="$(find "$fixture/engine" -type f -name 'ggml-rpc-server' -print -quit)"
+            test -n "$rpc"
+            test "$(lipo -archs "$executable")" = arm64
+            test "$(lipo -archs "$rpc")" = arm64
+            # Use the verified bundle in explicit CPU fixture mode. The
+            # normal macOS installer selects the Metal-capable asset plan.
+            archive_for_install=""
+          fi
           node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
-            "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$fixture/$archive"
+            "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$archive_for_install"
       - name: Native x64 Rust 1.89.0 build and tests
         if: matrix.target != 'aarch64-apple-darwin'
         run: |
