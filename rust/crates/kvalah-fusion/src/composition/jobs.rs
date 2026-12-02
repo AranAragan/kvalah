@@ -184,7 +184,8 @@ impl Queue {
                 let m=&composition.envelope["manifest"];
                 let refs:Vec<ExpertRef>=read_value(&m["experts"])?;
                 if composition.assessment.is_none()||canonical(&m["base"],LIMIT)?!=canonical(&run.spec.recipe.base,LIMIT)?
-                    ||canonical(&refs,LIMIT)?!=canonical(&run.spec.recipe.experts,LIMIT)?{
+                    ||canonical(&refs,LIMIT)?!=canonical(&run.spec.recipe.experts,LIMIT)?
+                    ||!matches_parameters(&run,m)?{
                     return Err(error(ErrorCode::Stale,"composition evaluation finished for another candidate"));
                 }
                 Some(digest.to_string())
@@ -234,6 +235,30 @@ impl Queue {
             job(db,&id)
         })?.resolve().await
     }
+}
+
+fn matches_parameters(run: &Job, manifest: &Value) -> Result<bool> {
+    let mut recipe = run.spec.recipe.clone();
+    for progress in &run.stages {
+        let expected = match progress.stage {
+            Stage::Router => &mut recipe.router.sha256,
+            Stage::Loop => &mut recipe.loop_config.sha256,
+            Stage::Validation => continue,
+        };
+        let digest = progress.result.as_ref().and_then(|r| r.get("sha256"));
+        *expected = Some(read_value(digest.ok_or_else(|| {
+            error(
+                ErrorCode::Stale,
+                "composition parameter stage has no saved output",
+            )
+        })?)?);
+    }
+    let router: Router = read_value(&manifest["router"])?;
+    let loop_config: Loop = read_value(&manifest["loop"])?;
+    Ok(
+        canonical(&router, LIMIT)? == canonical(&recipe.router, LIMIT)?
+            && canonical(&loop_config, LIMIT)? == canonical(&recipe.loop_config, LIMIT)?,
+    )
 }
 
 fn assert_attempt(db: &Connection, attempt: &Attempt) -> Result<Job> {

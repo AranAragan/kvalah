@@ -485,7 +485,7 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
     );
     assert_eq!(run.stages[0].stage, Stage::Validation);
     let stale = queue.begin(run.id.clone(), 0).await.unwrap();
-    let restarted = Queue::restore(storage).await.unwrap();
+    let restarted = Queue::restore(storage.clone()).await.unwrap();
     let lease = restarted.begin(run.id.clone(), 0).await.unwrap();
     assert_eq!(
         restarted
@@ -560,10 +560,174 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
     );
     assert_eq!(
         composition
-            .published(public, recipe.base.backbone_sha256)
+            .published(public.clone(), recipe.base.backbone_sha256)
             .await
             .unwrap()
             .hash,
         candidate.hash
+    );
+
+    registry
+        .transition(fork.into(), Status::Ready, Status::Training, at)
+        .await
+        .unwrap();
+    let other = registry
+        .append_buffer(fork.into(), make_weights(1.0, 0.375), write(1, Some(1)))
+        .await
+        .unwrap();
+    registry
+        .transition(fork.into(), Status::Training, Status::Evaluating, at)
+        .await
+        .unwrap();
+    registry
+        .assess(fork.into(), 2, hash(&other), assess(7.25), cursor(8), at)
+        .await
+        .unwrap();
+    let mut trained = recipe.clone();
+    trained.experts.push(ExpertRef {
+        id: fork.into(),
+        version: 2,
+    });
+    trained.router.mode = Routing::Token;
+    trained.loop_config = Loop {
+        start: 0,
+        end: 1,
+        passes: 2,
+        sha256: None,
+    };
+    let queue = Queue::restore(storage.clone()).await.unwrap();
+    let job = queue
+        .enqueue(
+            "fit-router-loop".into(),
+            JobSpec {
+                recipe: trained.clone(),
+                fit_loop: true,
+                steps: 4,
+                lr: 0.001,
+            },
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        job.stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
+        [Stage::Router, Stage::Loop, Stage::Validation]
+    );
+    assert!(queue.begin(job.id.clone(), 1).await.is_err());
+    let save = |tensors: &[Tensor<'_>]| {
+        let mut bytes = Vec::new();
+        write_tensors(&mut bytes, tensors, Layout::Legacy, None, 8192).unwrap();
+        let artifact = kvalah_storage::Artifact {
+            sha256: sha256(&bytes),
+            bytes: bytes.len() as u64,
+        };
+        let saved = storage
+            .publish_fusion(artifact, std::io::Cursor::new(bytes))
+            .unwrap();
+        async move {
+            saved.resolve().await.unwrap();
+            artifact.sha256
+        }
+    };
+    let router_values = 0.25_f32.to_le_bytes().repeat(2);
+    let router = save(&[
+        Tensor {
+            name: "router.layers.0.test_expert",
+            shape: &[2],
+            data: &router_values,
+        },
+        Tensor {
+            name: "router.layers.0.continue_expert",
+            shape: &[2],
+            data: &router_values,
+        },
+    ])
+    .await;
+    let gates = save(&[Tensor {
+        name: "loop.gates",
+        shape: &[1],
+        data: &0.5_f32.to_le_bytes(),
+    }])
+    .await;
+    let first = queue.begin(job.id.clone(), 0).await.unwrap();
+    queue.finish(first, json!({"sha256":router})).await.unwrap();
+    let stale = queue.begin(job.id.clone(), 1).await.unwrap();
+    let recovered = Queue::restore(storage.clone()).await.unwrap();
+    assert_eq!(
+        recovered
+            .finish(stale, json!({"sha256":gates}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    let second = recovered.begin(job.id.clone(), 1).await.unwrap();
+    recovered
+        .finish(second, json!({"sha256":gates}))
+        .await
+        .unwrap();
+    trained.router.sha256 = Some(router);
+    trained.loop_config.sha256 = Some(gates);
+    let scores = || Scores {
+        split: Split::Validation,
+        dataset_sha256: validation,
+        control_nll: 2.0,
+        candidate_nll: 1.9,
+        experts: ["test_expert", "continue_expert"]
+            .into_iter()
+            .map(|key| ExpertScore {
+                key: key.into(),
+                control_nll: 2.0,
+                candidate_nll: 1.9,
+            })
+            .collect(),
+    };
+    let mut alternate = trained.clone();
+    alternate.loop_config.passes = 1;
+    alternate.loop_config.sha256 = None;
+    let wrong = composition
+        .assemble(alternate, at, |m| identity().sign(m))
+        .await
+        .unwrap();
+    composition.assess(wrong.hash, scores()).await.unwrap();
+    let validation_attempt = recovered.begin(job.id.clone(), 2).await.unwrap();
+    assert_eq!(
+        recovered
+            .finish(validation_attempt, json!({"candidate":wrong.hash}))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stale
+    );
+    let final_queue = Queue::restore(storage).await.unwrap();
+    let qualified = composition
+        .assemble(trained.clone(), at, |m| identity().sign(m))
+        .await
+        .unwrap();
+    composition.assess(qualified.hash, scores()).await.unwrap();
+    let valid = final_queue.begin(job.id.clone(), 2).await.unwrap();
+    assert_eq!(
+        final_queue
+            .finish(valid, json!({"candidate":qualified.hash}))
+            .await
+            .unwrap()
+            .state,
+        "DONE"
+    );
+    composition
+        .publish(qualified.hash, public.clone(), at)
+        .await
+        .unwrap();
+    let reloaded = composition
+        .published(public, trained.base.backbone_sha256)
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded.envelope["manifest"]["router"]["sha256"],
+        json!(router)
+    );
+    assert_eq!(
+        reloaded.envelope["manifest"]["loop"]["sha256"],
+        json!(gates)
     );
 }

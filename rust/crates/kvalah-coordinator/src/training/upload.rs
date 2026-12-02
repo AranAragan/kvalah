@@ -317,8 +317,6 @@ impl Coordinator {
         id: String,
         input: Value,
     ) -> Result<Value> {
-        let view: StreamLayout = safe(&input["artifact"])?;
-        view.validate()?;
         let authority = self.identity.clone();
         let clock = self.clock.clone();
         self.training_write(move|tx,coord|{
@@ -326,6 +324,8 @@ impl Coordinator {
             let d=Device::get(coord,&device,false)?;
             let l=lease(tx,&id,&device,&authority)?;
             authorized(tx,&l,&d,at,true)?;
+            let view:StreamLayout=safe(&input["artifact"])?;
+            view.validate()?;
             if input["tokens"]!=l.manifest["expected_tokens"]{return Err(err(ErrorCode::TokenMismatch,"update tokens differ from the assigned shard"));}
             if view.bytes>result_limit(&l){return Err(err(ErrorCode::TooLarge,"update exceeds declared expert result size"));}
             if let Some(result)=&l.result{
@@ -433,7 +433,7 @@ impl Coordinator {
         device: DeviceId,
         id: String,
         body: Value,
-        receipt: Vec<u8>,
+        original: bytes::Bytes,
     ) -> Result<Value> {
         let authority = self.identity.clone();
         let clock = self.clock.clone();
@@ -445,13 +445,25 @@ impl Coordinator {
                 let d = Device::get(coord, &device, false)?;
                 let l = lease(tx, &id, &device, &authority)?;
                 authorized(tx, &l, &d, at, true)?;
+                #[derive(serde::Deserialize)]
+                struct Submitted<'a> {
+                    #[serde(borrow)]
+                    receipt: &'a serde_json::value::RawValue,
+                }
+                let submitted: Submitted<'_> = serde_json::from_slice(&original).map_err(|_| {
+                    err(
+                        ErrorCode::InvalidSchema,
+                        "missing original training receipt",
+                    )
+                })?;
+                let receipt = submitted.receipt.get().as_bytes();
                 let tokens: u64 = safe(&l.manifest["expected_tokens"])?;
                 let key = PublicIdentity::from_spki_b64(&d.key)?;
                 if let Some(saved) = &l.result {
                     let digest: Sha256Digest = safe(&saved["sha256"])?;
                     let submitted = training_evidence::verify_wire_receipt(
                         &l.manifest,
-                        &receipt,
+                        receipt,
                         &key,
                         digest,
                         tokens,
@@ -467,7 +479,7 @@ impl Coordinator {
                 let view = layout(tx, &id, at)?;
                 let verified = training_evidence::verify_wire_receipt(
                     &l.manifest,
-                    &receipt,
+                    receipt,
                     &key,
                     view.sha256,
                     tokens,

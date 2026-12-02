@@ -382,26 +382,8 @@ impl Coordinator {
             }
             Training(id, "begin") => self.fusion_upload_begin(device, id.into(), body()?).await?,
             Training(id, "complete") => {
-                #[derive(serde::Deserialize)]
-                struct Submitted<'a> {
-                    #[serde(borrow)]
-                    receipt: &'a serde_json::value::RawValue,
-                }
-                let body = body()?;
-                let input: Submitted<'_> =
-                    serde_json::from_slice(request.body()).map_err(|_| {
-                        err(
-                            ErrorCode::InvalidSchema,
-                            "missing original training receipt",
-                        )
-                    })?;
-                self.fusion_upload_complete(
-                    device,
-                    id.into(),
-                    body,
-                    input.receipt.get().as_bytes().to_vec(),
-                )
-                .await?
+                self.fusion_upload_complete(device, id.into(), body()?, request.body().clone())
+                    .await?
             }
             TrainingUploadPart(id, index) => {
                 let hash = param("sha256")

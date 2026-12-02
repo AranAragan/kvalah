@@ -498,6 +498,13 @@ async fn controlled_training_two_rounds_enforce_quorum_late_delivery_and_quality
     );
     let first = claim_training(&app, &one).await;
     let second = claim_training(&app, &two).await;
+    for stage in ["begin", "complete"] {
+        let endpoint = format!("{TRAIN}/{}/upload/{stage}", first["id"].as_str().unwrap());
+        two.fail(&app, "POST", &endpoint, json!({}), ErrorCode::NotOwner)
+            .await;
+        one.fail(&app, "POST", &endpoint, json!({}), ErrorCode::InvalidSchema)
+            .await;
+    }
     assert_ne!(
         first["artifacts"][1]["sha256"],
         second["artifacts"][1]["sha256"]
