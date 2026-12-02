@@ -7,7 +7,27 @@ pub struct VolumeSpace {
     pub available: u128,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+pub fn volume_space(directory: &File) -> io::Result<VolumeSpace> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut raw = MaybeUninit::<libc::statfs>::uninit();
+    // Match the block counts and allocation unit returned by Node's statfs
+    // while keeping the scan tied to its already-open directory.
+    // SAFETY: the descriptor is valid and raw has the Darwin statfs layout.
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), raw.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatfs completed successfully and initialized the output.
+    let facts = unsafe { raw.assume_init() };
+    let unit = u128::from(facts.f_bsize);
+    Ok(VolumeSpace {
+        total: u128::from(facts.f_blocks) * unit,
+        free: u128::from(facts.f_bfree) * unit,
+        available: u128::from(facts.f_bavail) * unit,
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn volume_space(directory: &File) -> io::Result<VolumeSpace> {
     use std::{mem::MaybeUninit, os::fd::AsRawFd};
     let mut raw = MaybeUninit::<libc::statvfs>::uninit();

@@ -78,6 +78,7 @@ jobs:
       - name: Write macOS package hashes
         run: |
           cat release/*-mac-arm64.verified.sha256 > release/macos-arm64-SHA256SUMS.txt
+          (cd release && shasum -a 256 -c macos-arm64-SHA256SUMS.txt)
           node --input-type=module <<'NODE'
           import { execFileSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
@@ -96,6 +97,14 @@ jobs:
           path: |
             release/*-mac-arm64.dmg
             release/*-mac-arm64.zip
+            release/macos-arm64-SHA256SUMS.txt
+            release/macos-arm64-source.json
+          if-no-files-found: error
+      - name: Upload ARM64 package verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-macos-arm64-verification
+          path: |
             release/macos-arm64-SHA256SUMS.txt
             release/macos-arm64-source.json
           if-no-files-found: error

@@ -73,8 +73,10 @@ async function throughHttp() {
     const [first, second, reference] = await Promise.all([get(), get(), scanStorage(root)]);
     assert.deepEqual(first, second);
     for (const key of compared) assert.deepEqual(first[key], reference[key], 'native HTTP ' + key);
+    assert.equal(first.volume?.total_bytes, reference.volume?.total_bytes, 'native HTTP volume capacity');
     return { status: 'PASS', process_owner: 'kvalah-desktop', http_owner: 'Rust', executable_sha256: await digest(binary),
-      backend_reported: true, unauthorized_denied: true, concurrent_cached_snapshot: true, matching_groups: true };
+      backend_reported: true, unauthorized_denied: true, concurrent_cached_snapshot: true, matching_groups: true,
+      volume_total_bytes: first.volume?.total_bytes ?? null };
   } finally {
     lines.close();
     child.stdin.end();
@@ -143,7 +145,11 @@ try {
       assert.deepEqual(actual[key], ref[key], `${scenario} ${key}`);
     }
     assert.equal(typeof actual.measured_at, 'number');
-    assert.equal(actual.volume?.total_bytes, ref.volume?.total_bytes);
+    if (process.platform === 'darwin') {
+      assert.ok(ref.volume?.total_bytes > 0, `${scenario}: Node must measure the test volume`);
+      assert.ok(actual.volume?.total_bytes > 0, `${scenario}: Rust must measure the test volume`);
+    }
+    assert.equal(actual.volume?.total_bytes, ref.volume?.total_bytes, `${scenario}: volume capacity`);
     assert.ok(actual.volume == null || actual.volume.total_bytes === actual.volume.free_bytes + actual.volume.used_bytes);
     assert.deepEqual(await Promise.all([digest(coordinatorDb), digest(fusionDb)]), expectedHash);
     assert.ok(!stdout.includes('private-fixture.bin') && !stdout.includes('shared.bin'));
@@ -153,6 +159,7 @@ try {
       metadata_and_groups_equal: true,
       hashes_unchanged: true,
       volume_measured: actual.volume != null,
+      volume_total_bytes: actual.volume?.total_bytes ?? null,
       directory_link_observed: maxEntries === 18000 && directoryLink,
       complete: actual.complete,
       classifications_complete: actual.classifications_complete,
