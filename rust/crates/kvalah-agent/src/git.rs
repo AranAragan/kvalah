@@ -109,17 +109,29 @@ async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     .map_err(|_| Error::other("git timeout"))??;
     if let Some(start) = trace {
         let (scope, args) = if args.first().is_some_and(|v| v.starts_with("--git-dir=")) {
-            ("checkpoint", &args[2..])
+            ("checkpoint", args.get(2..).unwrap_or_default())
         } else {
             ("project", args)
         };
-        let op = match args.first().copied() {
-            Some(
-                op @ ("rev-parse" | "ls-files" | "ls-tree" | "status" | "diff" | "add" | "commit"
-                | "restore" | "merge-base" | "init"),
-            ) => op,
-            _ => "other",
-        };
+        let op = args
+            .first()
+            .copied()
+            .filter(|op| {
+                matches!(
+                    *op,
+                    "rev-parse"
+                        | "ls-files"
+                        | "ls-tree"
+                        | "status"
+                        | "diff"
+                        | "add"
+                        | "commit"
+                        | "restore"
+                        | "merge-base"
+                        | "init"
+                )
+            })
+            .unwrap_or("other");
         eprintln!(
             "{}",
             json!({"event":"b09_git","scope":scope,"op":op,"elapsed_us":start.elapsed().as_micros(),"success":status.success()})
