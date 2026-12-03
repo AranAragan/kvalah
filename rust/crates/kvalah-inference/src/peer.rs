@@ -41,6 +41,16 @@ const MAX_HELLO: usize = 200;
 const MAX_CONNECTIONS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+pub const OBSERVATION_AUTHORITY_FIELDS: [&str; 8] = [
+    "kind",
+    "url",
+    "token",
+    "endpointProofKey",
+    "apiKey",
+    "enabled",
+    "tasks",
+    "model",
+];
 const PAIR_WINDOW: Duration = Duration::from_secs(600);
 const PAIR_PER_ADDRESS: usize = 5;
 const PAIR_GLOBAL: usize = 30;
@@ -271,6 +281,15 @@ impl PeerClient {
             .send()
             .await
             .map_err(io::Error::other)?;
+        if matches!(
+            reply.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid endpoint proof",
+            ));
+        }
         let proof: rebind::Proof = serde_json::from_value(bounded_json(reply).await?)?;
         challenge.verify(proof, pinned_key)
     }
@@ -758,7 +777,7 @@ impl PeerService {
         let mut nodes = read_nodes(&state)?;
         let Some(current) = nodes.iter_mut().find(|node| {
             node["id"] == id
-                && ["token", "url", "endpointProofKey"]
+                && OBSERVATION_AUTHORITY_FIELDS
                     .iter()
                     .all(|field| node[field] == expected[field])
         }) else {

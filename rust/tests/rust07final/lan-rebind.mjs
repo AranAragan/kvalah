@@ -33,6 +33,7 @@ const announcer = unicast ? await boundSocket() : null;
 const env = {
   KVALAH_PEER_BIND: loopback, KVALAH_DISCOVERY_TARGET: unicast ? loopback : '127.255.255.255',
   KVALAH_DISCOVERY_PORT: String(discoveryPort), CUDA_VISIBLE_DEVICES: '-1',
+  KVALAH_RUST07_LAN_TRACE: '1',
   OLLAMA_URL: 'http://127.0.0.1:1',
 };
 const ports = new Set();
@@ -135,25 +136,31 @@ try {
 
   const expired = await waitFor(async () => !(await device(viewer)).discovered.some(row => row.id === id), 42_000);
   observations.stale_discovery = { expired: true, elapsed_ms: expired.elapsed, registration_retained: true };
+  // Restart immediately before changing the port so a periodic check cannot hide an event-driven regression.
+  await viewer.stop(); viewer = await boot('viewer');
+  await device(viewer);
   peer = await boot('peer');
   assert.equal((await device(peer)).self.id, id);
   const reopened = await sharing(peer, moved);
   assert.ok(reopened.share.hosts.some(row => row.id === viewerId));
-  // Passive GET polling deliberately leaves recovery to the regular background lifecycle.
+  // Passive GET polling makes no explicit authenticated recovery requests.
   const restored = await waitFor(async () => {
     await announce(reopened.self, moved);
     const row = node(await device(viewer));
     return row?.status.connected && row.status.info.id === id && row.url === address(moved) && row;
-  }, 24_000);
+  }, 10_000);
   assert.equal(node((await localRegistration()).profile).endpointProofKey, pinned);
   assert.equal(createHash('sha256').update(node((await localRegistration()).profile).token).digest('hex'), credential);
   assert.equal((await device(viewer)).nodes.filter(row => row.id === id).length, 1);
+  assert.ok(viewer.log().split(/\r?\n/).some(line => line.includes('"stage":"endpoint_persisted"')
+    && line.includes('"rebound":true')));
   observations.port_change_and_peer_restart = { background_reconnected: true, elapsed_ms: restored.elapsed,
     same_id: true, same_credential: true, persisted_endpoint: true, duplicate_registrations: 0 };
 
   await viewer.stop(); viewer = null;
   viewer = await boot('viewer');
   assert.equal((await device(viewer)).self.id, viewerId);
+  assert.equal(node((await localRegistration()).profile).url, address(moved));
   assert.equal(node(await device(viewer, '/check', {})).status.connected, true);
   observations.desktop_restart = { persisted_endpoint: true, authenticated_without_pairing: true };
   await device(peer, '/hosts/revoke', { id: viewerId });

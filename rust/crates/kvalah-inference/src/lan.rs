@@ -2,13 +2,14 @@
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, task::JoinHandle};
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub const DISCOVERY_PORT: u16 = 47318;
@@ -188,11 +189,11 @@ struct Heard {
 
 type Seen = Arc<RwLock<HashMap<String, Heard>>>;
 
-fn remember(seen: &Seen, announcement: Announcement, source: SocketAddr, at: Instant) {
+fn remember(seen: &Seen, announcement: Announcement, source: SocketAddr, at: Instant) -> bool {
     let mut seen = seen.write().unwrap_or_else(|e| e.into_inner());
     seen.retain(|_, item| at.saturating_duration_since(item.at) < TTL);
     if seen.len() >= MAX_OBSERVED_PEERS && !seen.contains_key(&announcement.id) {
-        return;
+        return false;
     }
     let link = announcement
         .links
@@ -202,13 +203,17 @@ fn remember(seen: &Seen, announcement: Announcement, source: SocketAddr, at: Ins
     let mut addresses = seen
         .remove(&announcement.id)
         .map_or_else(Vec::new, |item| item.addresses);
+    let endpoint = SocketAddr::new(source.ip(), announcement.port);
+    let changed = !addresses.iter().any(|(address, kind, heard)| {
+        *address == endpoint && *kind == link && at.saturating_duration_since(*heard) < TTL
+    });
     addresses.retain(|(endpoint, _, seen)| {
         endpoint.ip() != source.ip() && at.saturating_duration_since(*seen) < TTL
     });
     if addresses.len() >= 16 {
         addresses.remove(0);
     }
-    addresses.push((SocketAddr::new(source.ip(), announcement.port), link, at));
+    addresses.push((endpoint, link, at));
     let best = addresses
         .iter()
         .min_by_key(|(_, link, _)| *link)
@@ -226,6 +231,7 @@ fn remember(seen: &Seen, announcement: Announcement, source: SocketAddr, at: Ins
             addresses,
         },
     );
+    changed
 }
 
 pub struct Discovery {
@@ -239,6 +245,16 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn bind(id: String, address: SocketAddr, cancel: CancellationToken) -> io::Result<Self> {
+        Self::bind_reporting(id, address, cancel, None)
+    }
+
+    /// Notify the owner of newly observed addresses. The queue does not confer authority.
+    pub fn bind_reporting(
+        id: String,
+        address: SocketAddr,
+        cancel: CancellationToken,
+        endpoint_events: Option<mpsc::Sender<String>>,
+    ) -> io::Result<Self> {
         if !valid_id(&id)
             || !address.is_ipv4()
             || !(address.ip().is_unspecified() || private_ip(address.ip()))
@@ -286,7 +302,12 @@ impl Discovery {
                         }
                     }
                     Some(Message::Announce(packet)) => {
-                        remember(&cache, packet, source, Instant::now())
+                        let id = packet.id.clone();
+                        if remember(&cache, packet, source, Instant::now())
+                            && let Some(events) = endpoint_events.as_ref()
+                        {
+                            let _ = events.try_send(id);
+                        }
                     }
                     None => {}
                 }
@@ -383,10 +404,13 @@ impl Discovery {
             .into_iter()
             .flat_map(|item| &item.addresses)
             .filter(|(_, _, heard)| now.saturating_duration_since(*heard) < TTL)
-            .map(|(address, link, _)| (*address, *link))
+            .copied()
             .collect();
-        candidates.sort_by_key(|(_, link)| *link);
+        candidates.sort_by_key(|(_, link, heard)| (*link, Reverse(*heard)));
         candidates
+            .into_iter()
+            .map(|(address, link, _)| (address, link))
+            .collect()
     }
 
     pub async fn close(mut self) -> io::Result<()> {
@@ -704,6 +728,42 @@ pub fn broadcast_targets(interfaces: &[Interface], port: u16) -> Vec<SocketAddr>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reannouncing_an_endpoint_only_updates_its_liveness() {
+        let cache: Seen = Arc::new(RwLock::new(HashMap::new()));
+        let source = "192.168.1.4:47318".parse().unwrap();
+        let start = Instant::now();
+        let mut announcement = Announcement {
+            id: "worker-fixture".into(),
+            name: "Fixture".into(),
+            version: "1".into(),
+            platform: "fixture".into(),
+            port: 47317,
+            modes: Modes {
+                tasks: false,
+                rpc: true,
+            },
+            links: Vec::new(),
+        };
+        assert!(remember(&cache, announcement.clone(), source, start));
+        assert!(!remember(
+            &cache,
+            announcement.clone(),
+            source,
+            start + Duration::from_secs(10)
+        ));
+        announcement.port = 49123;
+        assert!(remember(
+            &cache,
+            announcement.clone(),
+            source,
+            start + Duration::from_secs(11)
+        ));
+        let saved = &cache.read().unwrap()[&announcement.id];
+        assert_eq!(saved.addresses.len(), 1);
+        assert_eq!(saved.addresses[0].0.port(), 49123);
+    }
 
     #[tokio::test]
     async fn discovery_keeps_reachable_interface_when_another_has_no_route() {

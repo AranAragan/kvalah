@@ -4,8 +4,8 @@ use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use kvalah_inference::{
     lan::{self, Announcement, Discovery, LinkType, Modes},
     peer::{
-        self, PeerClient, PeerConfig, PeerIdentity, PeerListener, PeerProvider, PeerService,
-        PeerWorkloads, RegisteredPeer, WorkloadRequest,
+        self, OBSERVATION_AUTHORITY_FIELDS, PeerClient, PeerConfig, PeerIdentity, PeerListener,
+        PeerProvider, PeerService, PeerWorkloads, RegisteredPeer, WorkloadRequest,
     },
     peer_proxy::{AcquirePermit, LoopbackProxy, Permit},
     provider::Provider,
@@ -13,14 +13,15 @@ use kvalah_inference::{
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 mod runtime;
@@ -99,9 +100,36 @@ pub struct Devices {
     client: PeerClient,
     listener: tokio::sync::Mutex<Option<PeerListener>>,
     discovery: tokio::sync::Mutex<Option<Discovery>>,
-    statuses: Mutex<HashMap<String, Value>>,
+    endpoint_events: mpsc::Sender<String>,
+    endpoint_receiver: Mutex<Option<mpsc::Receiver<String>>>,
+    check_gates: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    statuses: Mutex<HashMap<String, DeviceStatus>>,
     observation: Arc<Mutex<Value>>,
     engine: Arc<runtime::Runner>,
+}
+
+struct DeviceStatus {
+    binding: [Value; OBSERVATION_AUTHORITY_FIELDS.len()],
+    observed: Instant,
+    value: Value,
+}
+
+impl DeviceStatus {
+    fn matches(&self, node: &Value) -> bool {
+        OBSERVATION_AUTHORITY_FIELDS
+            .iter()
+            .zip(&self.binding)
+            .all(|(key, value)| &node[*key] == value)
+    }
+}
+
+fn trace_lan(stage: &str, id: &str, facts: impl FnOnce() -> Value) {
+    if std::env::var_os("KVALAH_RUST07_LAN_TRACE").is_some() {
+        eprintln!(
+            "{}",
+            json!({"event":"lan_recovery","stage":stage,"peer":id,"at_ms":clock(),"facts":facts()})
+        );
+    }
 }
 
 fn config(app: &App, tasks: bool, rpc: bool) -> PeerConfig {
@@ -153,11 +181,15 @@ impl Devices {
         };
         let service =
             PeerService::open(&app.profile, identity, config(app, false, false), surface)?;
+        let (endpoint_events, endpoint_receiver) = mpsc::channel(64);
         Ok(Self {
             service: Arc::new(service),
             client: PeerClient::new()?,
             listener: tokio::sync::Mutex::new(None),
             discovery: tokio::sync::Mutex::new(None),
+            endpoint_events,
+            endpoint_receiver: Mutex::new(Some(endpoint_receiver)),
+            check_gates: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             observation,
             engine,
@@ -208,18 +240,29 @@ impl Devices {
     }
 
     async fn discover(&self, app: &App, probe: bool) -> io::Result<Vec<Value>> {
+        let targets = if probe {
+            Self::discovery_targets().await?
+        } else {
+            Vec::new()
+        };
         let mut state = self.discovery.lock().await;
         if state.is_none() {
-            *state = Some(Discovery::bind(
+            *state = Some(Discovery::bind_reporting(
                 self.service.identity().id,
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, Self::discovery_port())),
                 app.shutdown.child_token(),
+                Some(self.endpoint_events.clone()),
             )?);
         }
-        let discovery = state.as_ref().expect("discovery opened");
         if probe {
-            discovery.probe(&Self::discovery_targets().await?).await?;
+            state
+                .as_ref()
+                .expect("discovery opened")
+                .probe(&targets)
+                .await?;
+            drop(state);
             tokio::time::sleep(Duration::from_millis(1200)).await;
+            state = self.discovery.lock().await;
         }
         let paired = self
             .service
@@ -227,7 +270,8 @@ impl Devices {
             .into_iter()
             .filter_map(|node| node["id"].as_str().map(str::to_owned))
             .collect::<std::collections::HashSet<_>>();
-        Ok(discovery.known().into_iter().map(|record|json!({
+        let known = state.as_ref().map(Discovery::known).unwrap_or_default();
+        Ok(known.into_iter().map(|record|json!({
             "id":record.announcement.id,"name":record.announcement.name,"address":record.address.ip().to_string(),
             "port":record.announcement.port,"version":record.announcement.version,"platform":record.announcement.platform,
             "modes":record.announcement.modes,"links":record.announcement.links.iter().map(|link|json!({"address":link.address,"type":link.kind})).collect::<Vec<_>>(),
@@ -258,13 +302,33 @@ impl Devices {
     pub fn background(&self, app: &Arc<App>) {
         let owner = Arc::downgrade(app);
         let shutdown = app.shutdown.clone();
+        if let Some(events) = self
+            .endpoint_receiver
+            .lock()
+            .expect("endpoint receiver")
+            .take()
+        {
+            tokio::spawn(Self::observe_endpoints(
+                owner.clone(),
+                shutdown.clone(),
+                events,
+            ));
+        }
         tokio::spawn(async move {
             if let Some(app) = owner.upgrade()
                 && let Some(dev) = app.devices.get()
-                && let Ok(view) = dev.service.desktop_view()
-                && view["share"]["enabled"] == true
             {
-                let _ = dev.share(&app, &json!({})).await;
+                let _ = dev.share(&app, &Value::Null, true).await;
+                if let Ok(nodes) = dev.service.nodes()
+                    && nodes.iter().any(Self::recoverable)
+                {
+                    let _ = dev.discover(&app, false).await;
+                    for node in nodes.iter().filter(|node| Self::recoverable(node)).take(8) {
+                        if let Some(id) = node["id"].as_str() {
+                            let _ = dev.endpoint_events.try_send(id.to_owned());
+                        }
+                    }
+                }
             }
             let mut every = tokio::time::interval(Duration::from_secs(15));
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -305,6 +369,63 @@ impl Devices {
                 }
             }
         });
+    }
+
+    fn recoverable(node: &Value) -> bool {
+        node["enabled"] != false && node["kind"] == "kvalah" && !node["endpointProofKey"].is_null()
+    }
+
+    async fn observe_endpoints(
+        owner: Weak<App>,
+        shutdown: CancellationToken,
+        mut events: mpsc::Receiver<String>,
+    ) {
+        let mut probes = JoinSet::<String>::new();
+        let mut active = HashSet::new();
+        let mut pending = HashSet::new();
+        let mut retry_after = HashMap::new();
+        loop {
+            let id = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                finished = probes.join_next(), if !probes.is_empty() => {
+                    let Some(Ok(id)) = finished else { continue };
+                    active.remove(&id);
+                    if !pending.remove(&id) { continue; }
+                    id
+                },
+                Some(id) = events.recv(), if probes.len() < 4 => id,
+            };
+            if active.contains(&id) {
+                pending.insert(id);
+                continue;
+            }
+            let Some(app) = owner.upgrade() else { break };
+            let Some(dev) = app.devices.get() else { break };
+            let Ok(Some(node)) = dev.current_node(&id) else {
+                continue;
+            };
+            if !Self::recoverable(&node) {
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            retry_after.retain(|_, until| *until > now);
+            let ready = retry_after.get(&id).copied().unwrap_or(now);
+            retry_after.insert(id.clone(), ready + Duration::from_secs(2));
+            active.insert(id.clone());
+            trace_lan(
+                "endpoint_observed",
+                &id,
+                || json!({"deferred_ms":ready.saturating_duration_since(now).as_millis()}),
+            );
+            probes.spawn(async move {
+                tokio::time::sleep_until(ready).await;
+                if let Some(dev) = app.devices.get() {
+                    let _ = dev.check(&node).await;
+                }
+                id
+            });
+        }
     }
 
     async fn refresh_sharing(&self, app: &App) -> io::Result<()> {
@@ -364,12 +485,16 @@ impl Devices {
         Ok(())
     }
 
-    async fn share(&self, app: &App, input: &Value) -> io::Result<()> {
+    async fn share(&self, app: &App, input: &Value, restoring: bool) -> io::Result<()> {
+        let mut listener = self.listener.lock().await;
         let previous = self.service.desktop_view()?;
         let enabled = input["enabled"]
             .as_bool()
             .or(previous["share"]["enabled"].as_bool())
             .unwrap_or(false);
+        if restoring && (!enabled || listener.is_some()) {
+            return Ok(());
+        }
         let tasks = input["tasks"]
             .as_bool()
             .or(previous["share"]["tasks"].as_bool())
@@ -389,7 +514,6 @@ impl Devices {
             self.service.rename(name)?;
         }
         let port = port as u16;
-        let mut listener = self.listener.lock().await;
         if let Some(old) = listener.take() {
             old.close().await?;
         }
@@ -491,23 +615,36 @@ impl Devices {
         };
         let original = node["url"].as_str().unwrap_or_default();
         let preferred = node["link"].as_str().unwrap_or("other");
-        let mut targets = vec![(original.to_owned(), preferred)];
+        let mut targets = Vec::new();
         let own_id = self.service.identity().id;
+        let mut observed = Vec::new();
         if pinned.is_some() {
-            if let Some(discovery) = self.discovery.lock().await.as_ref() {
-                targets.extend(discovery.endpoint_candidates(id).into_iter().take(8).map(
-                    |(address, link)| {
-                        let name = match link {
-                            LinkType::Thunderbolt => "thunderbolt",
-                            LinkType::Ethernet => "ethernet",
-                            LinkType::Wifi => "wifi",
-                            LinkType::Vpn => "vpn",
-                            LinkType::Other => "other",
-                        };
-                        (format!("http://{address}"), name)
-                    },
-                ));
+            let candidates = self
+                .discovery
+                .lock()
+                .await
+                .as_ref()
+                .map(|discovery| discovery.endpoint_candidates(id))
+                .unwrap_or_default();
+            for (address, link) in candidates.into_iter().take(8) {
+                let kind = match link {
+                    LinkType::Thunderbolt => "thunderbolt",
+                    LinkType::Ethernet => "ethernet",
+                    LinkType::Wifi => "wifi",
+                    LinkType::Vpn => "vpn",
+                    LinkType::Other => "other",
+                };
+                observed.push((format!("http://{address}"), kind));
             }
+            // The previously verified endpoint remains preferred while it is still announced.
+            // Allow one newly observed address ahead of it, leaving the original as a bounded fallback.
+            if !observed.is_empty() && !observed.iter().any(|(url, _)| url == original) {
+                targets.push(observed.remove(0));
+            }
+        }
+        targets.push((original.to_owned(), preferred));
+        targets.extend(observed);
+        if pinned.is_some() {
             targets.extend(
                 node["links"]
                     .as_array()
@@ -523,30 +660,75 @@ impl Devices {
             );
         }
         let mut attempted = std::collections::HashSet::new();
+        let started = Instant::now();
         let stop = tokio::time::Instant::now() + Duration::from_secs(8);
         for (url, kind) in targets {
             if !attempted.insert(url.clone()) {
                 continue;
             }
-            let probe = async {
-                let address = PeerClient::resolve(&url).await?;
-                let peer = RegisteredPeer {
-                    address,
-                    id: id.into(),
-                    token: token.to_owned(),
+            let saved = url == original;
+            let tries = if saved && pinned.is_some() { 2 } else { 1 };
+            for attempt in 1..=tries {
+                let attempt_started = Instant::now();
+                let probe = async {
+                    let address = PeerClient::resolve(&url).await?;
+                    let peer = RegisteredPeer {
+                        address,
+                        id: id.into(),
+                        token: token.to_owned(),
+                    };
+                    trace_lan(
+                        "endpoint_resolved",
+                        id,
+                        || json!({"saved":saved,"attempt":attempt}),
+                    );
+                    // Only the previously stored address is eligible for legacy discovery.
+                    let info = if let Some(key) = pinned {
+                        self.client.confirm_endpoint(&peer, &own_id, key).await?
+                    } else {
+                        self.client.info(&peer).await?
+                    };
+                    Ok::<_, io::Error>((peer, info))
                 };
-                // Upgrade registrations only through their already trusted URL.
-                // For enrolled keys, even the prior address must prove its identity again.
-                let info = if let Some(key) = pinned {
-                    self.client.confirm_endpoint(&peer, &own_id, key).await?
-                } else {
-                    self.client.info(&peer).await?
+                let limit = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(stop);
+                let failure = match tokio::time::timeout_at(limit, probe).await {
+                    Ok(Ok((peer, info))) => {
+                        trace_lan(
+                            "identity_verified",
+                            id,
+                            || json!({"saved":saved,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis()}),
+                        );
+                        return Ok((peer, info, kind.to_owned()));
+                    }
+                    Err(_) => "timeout",
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        "identity_rejected"
+                    }
+                    Ok(Err(error))
+                        if error
+                            .get_ref()
+                            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                            .is_some_and(|network| {
+                                network.is_connect() || network.is_timeout()
+                            }) =>
+                    {
+                        "transport"
+                    }
+                    Ok(Err(_)) => "invalid_response",
                 };
-                Ok::<_, io::Error>((peer, info))
-            };
-            let limit = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(stop);
-            if let Ok(Ok((peer, info))) = tokio::time::timeout_at(limit, probe).await {
-                return Ok((peer, info, kind.to_owned()));
+                trace_lan(
+                    "proof_attempt_failed",
+                    id,
+                    || json!({"saved":saved,"attempt":attempt,"reason":failure,"elapsed_ms":attempt_started.elapsed().as_millis()}),
+                );
+                if attempt == tries || !matches!(failure, "timeout" | "transport") {
+                    break;
+                }
+                let retry = tokio::time::Instant::now() + Duration::from_millis(150);
+                if retry >= stop {
+                    break;
+                }
+                tokio::time::sleep_until(retry).await;
             }
             if tokio::time::Instant::now() >= stop {
                 break;
@@ -557,19 +739,68 @@ impl Devices {
         ))
     }
 
+    fn current_node(&self, id: &str) -> io::Result<Option<Value>> {
+        Ok(self
+            .service
+            .nodes()?
+            .into_iter()
+            .find(|node| node["id"] == id))
+    }
+
+    fn save_status(&self, id: &str, node: &Value, value: Value) {
+        self.statuses.lock().expect("peer status").insert(
+            id.to_owned(),
+            DeviceStatus {
+                binding: OBSERVATION_AUTHORITY_FIELDS.map(|key| node[key].clone()),
+                observed: Instant::now(),
+                value,
+            },
+        );
+    }
+
     async fn check(&self, node: &Value) -> io::Result<()> {
-        if matches!(node["kind"].as_str(), Some("ollama" | "openai")) {
-            return self.check_bare(node).await;
-        }
         let id = node["id"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing identity"))?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        let gate = {
+            let mut gates = self.check_gates.lock().expect("peer check gates");
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            match gates.get(id).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    gates.insert(id.to_owned(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        let _gate = gate.lock().await;
+        let Some(node) = self.current_node(id)? else {
+            return Ok(());
+        };
+        if node["enabled"] == false
+            || self
+                .statuses
+                .lock()
+                .expect("peer status")
+                .get(id)
+                .is_some_and(|status| {
+                    status.observed >= started
+                        && status.value["connected"] == true
+                        && status.matches(&node)
+                })
+        {
+            return Ok(());
+        }
+        if matches!(node["kind"].as_str(), Some("ollama" | "openai")) {
+            return self.check_bare(&node).await;
+        }
         let mut status = json!({"online":false,"connected":false,"stale":true,"ready":false,"runtimeVerified":false,"modelAvailable":false,"models":[],"registered":true,"checkedAt":clock()});
         if let Some(last) = node.get("lastConfirmed") {
             status["lastConfirmed"] = last.clone()
         }
-        match self.probe_registered(node).await {
+        match self.probe_registered(&node).await {
             Ok((peer, info, link)) => {
                 let ready = info["runtimeVerified"] == true;
                 let models = info["models"].as_array().cloned().unwrap_or_default();
@@ -615,19 +846,29 @@ impl Devices {
                 // Do not write a completion from a probe which was in flight
                 // through a concurrent revoke or pairing credential rotation.
                 updated["links"] = json!(links);
-                if !self.service.record_node_observation(id, node, &updated)? {
+                if !self.service.record_node_observation(id, &node, &updated)? {
+                    trace_lan("registration_superseded", id, || json!({}));
                     return Ok(());
                 }
+                trace_lan(
+                    "endpoint_persisted",
+                    id,
+                    || json!({"rebound":updated["url"] != node["url"],"elapsed_ms":started.elapsed().as_millis()}),
+                );
+                self.save_status(id, &updated, status);
+                trace_lan(
+                    "connected",
+                    id,
+                    || json!({"elapsed_ms":started.elapsed().as_millis()}),
+                );
             }
             Err(_) => {
                 status["error"] =
-                    json!("Peer unavailable or device identity could not be confirmed")
+                    json!("Peer unavailable or device identity could not be confirmed");
+                status["checkedAt"] = json!(clock());
+                self.save_status(id, &node, status);
             }
         }
-        self.statuses
-            .lock()
-            .expect("peer status")
-            .insert(id.into(), status);
         Ok(())
     }
 
@@ -674,10 +915,7 @@ impl Devices {
             "ready":online&&capable&&node["tasks"]!=false&&node["enabled"]!=false,"lastConfirmed":last,
             "latencyMs":start.elapsed().as_millis(),"models":if online{json!(models)}else{last["models"].clone()},
             "error":if online{""}else{"Provider unavailable"}});
-        self.statuses
-            .lock()
-            .expect("peer status")
-            .insert(id.into(), status);
+        self.save_status(id, node, status);
         Ok(())
     }
 
@@ -686,10 +924,15 @@ impl Devices {
             .as_str()
             .ok_or_else(|| io::Error::other("missing identity"))?;
         self.check(node).await?;
-        let (peer, _, _) = self.probe_registered(node).await?;
+        let Some(node) = self.current_node(id)? else {
+            return Ok(());
+        };
+        let (peer, _, _) = self.probe_registered(&node).await?;
         let observation = self.client.measure(&peer, 4 * 1024 * 1024).await;
-        if let Some(status) = self.statuses.lock().expect("peer status").get_mut(id) {
-            status["link"] = match observation {
+        if let Some(status) = self.statuses.lock().expect("peer status").get_mut(id)
+            && status.matches(&node)
+        {
+            status.value["link"] = match observation {
                 Ok(value) => value,
                 Err(_) => json!({"error":"Paired device measurement unavailable","at":clock()}),
             };
@@ -757,14 +1000,14 @@ impl Devices {
             let statuses = self.statuses.lock().expect("peer status");
             for node in &mut nodes {
                 let last = node["lastConfirmed"].clone();
-                let stored = node["id"].as_str().and_then(|key| statuses.get(key));
-                let fresh = stored.is_some_and(|s| {
-                    s["checkedAt"]
-                        .as_u64()
-                        .is_some_and(|checked| clock().saturating_sub(checked) < 60000)
-                });
-                node["status"] = if fresh {
-                    stored.expect("fresh observation").clone()
+                let stored = node["id"]
+                    .as_str()
+                    .and_then(|key| statuses.get(key))
+                    .filter(|status| {
+                        status.observed.elapsed() < Duration::from_secs(60) && status.matches(node)
+                    });
+                node["status"] = if let Some(status) = stored {
+                    status.value.clone()
                 } else {
                     json!({"online":null,"connected":false,"ready":false,"runtimeVerified":false,"modelAvailable":false,
                         "stale":!last.is_null(),"lastConfirmed":last,"registered":true,"models":last["models"].as_array().cloned().unwrap_or_default()})
@@ -842,7 +1085,7 @@ pub async fn handle(
     let result:io::Result<()>=async{
         match path{
             "/discover"=>{dev.discover(&app,true).await?;}
-            "/share"=>dev.share(&app,&input).await?,
+            "/share"=>dev.share(&app,&input,false).await?,
             "/code"=>{dev.service.rotate_pairing_code()?;}
             "/hosts/revoke"=>dev.service.revoke(input["id"].as_str().unwrap_or_default())?,
             "/pair"=>{
