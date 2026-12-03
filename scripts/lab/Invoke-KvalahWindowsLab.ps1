@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $relative = "Developer/kvalah-rust-lab/$Run"
-$options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
+$options = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','IPQoS=none','-o','ConnectTimeout=8','-o','ConnectionAttempts=2',
     '-o','ServerAliveInterval=10','-o','ServerAliveCountMax=3')
 $header = @'
 $ErrorActionPreference = 'Stop'
