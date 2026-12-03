@@ -266,6 +266,7 @@ async fn native_tools_mutate_only_after_plan_and_restore_byte_checkpoint() {
         true
     );
     assert_eq!(host.approved.lock().unwrap().as_slice(), ["request_access"]);
+    assert!(!profile.join("checkpoints").exists());
     tools
         .execute(
             &host,
@@ -278,6 +279,7 @@ async fn native_tools_mutate_only_after_plan_and_restore_byte_checkpoint() {
         .await
         .unwrap();
     let changed = tools.execute(&host, &edit, &mut chat).await.unwrap();
+    assert!(profile.join("checkpoints").is_dir());
     assert_eq!(
         fs::read(&file).unwrap(),
         b"\xef\xbb\xbfFirst\r\nChanged\r\n"

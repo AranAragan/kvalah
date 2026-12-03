@@ -10,6 +10,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
+use kvalah_core::ErrorCode;
 use kvalah_storage::Directory;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -19,7 +20,7 @@ use std::{
     future::Future,
     io,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 const MAX_EDIT: u64 = 16 << 20;
@@ -110,7 +111,8 @@ pub struct ToolWorkspace {
     project: PathBuf,
     profile: PathBuf,
     cap: Workspace,
-    checkpoints: Directory,
+    profile_dir: Directory,
+    checkpoints: OnceLock<Directory>,
     settings: Value,
     grants: Vec<Grant>,
     read_hashes: HashMap<PathBuf, String>,
@@ -175,19 +177,39 @@ impl ToolWorkspace {
         let profile = profile.canonicalize()?;
         relative(&project, &root)?;
         let cap = Workspace::open(&root)?;
-        let checkpoints = Directory::open(&profile)
-            .and_then(|dir| dir.child("checkpoints", true))
-            .map_err(io::Error::other)?;
+        let profile_dir = Directory::open(&profile).map_err(io::Error::other)?;
+        let checkpoints = match profile_dir.child("checkpoints", false) {
+            Ok(directory) => OnceLock::from(directory),
+            Err(error) if error.code == ErrorCode::NotFound => OnceLock::new(),
+            Err(error) => return Err(io::Error::other(error)),
+        };
         Ok(Self {
             root,
             project,
             profile,
             cap,
+            profile_dir,
             checkpoints,
             settings,
             grants: vec![],
             read_hashes: HashMap::new(),
         })
+    }
+
+    fn checkpoints(&self, create: bool) -> io::Result<Option<&Directory>> {
+        if let Some(directory) = self.checkpoints.get() {
+            return Ok(Some(directory));
+        }
+        // Read-only turns never need an undo directory. Before the first edit,
+        // open and synchronize it through the same confined directory handle.
+        match self.profile_dir.child("checkpoints", create) {
+            Ok(directory) => {
+                let _ = self.checkpoints.set(directory);
+                Ok(self.checkpoints.get())
+            }
+            Err(error) if !create && error.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
     }
 
     pub fn forget_read(&mut self, path: Option<&str>) {
@@ -620,7 +642,8 @@ impl ToolWorkspace {
         {
             record["beforeBase64"] = json!(STANDARD.encode(bytes));
         }
-        self.checkpoints
+        self.checkpoints(true)?
+            .ok_or_else(|| io::Error::other("Checkpoint directory missing"))?
             .create(&format!("{id}.json"), &serde_json::to_vec(&record)?)
             .map_err(io::Error::other)
     }
@@ -773,7 +796,8 @@ impl ToolWorkspace {
             .position(|v| v["id"] == id && v["undone"] != true)
             .ok_or_else(|| io::Error::other("Change not found."))?;
         let payload = self
-            .checkpoints
+            .checkpoints(false)?
+            .ok_or_else(|| io::Error::other("Checkpoint not found."))?
             .read(&format!("{id}.json"), 32 << 20)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("Checkpoint not found."))?;
