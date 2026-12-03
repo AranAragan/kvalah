@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { freePort } from '../../../test/helpers.mjs';
 import { startNative } from '../rust07completion/http-client.mjs';
+import { HEARTBEAT_INTERVAL_MS, labSession } from './lab-session.mjs';
 
 const MODEL_SHA = '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -86,19 +87,36 @@ async function quiesced(data) {
 async function worker([binary, engines, backend, address, host, discovery, mode, output]) {
   assert.ok(output);
   const lab = await setup(engines, backend, address, host, discovery, mode, output);
+  const control = labSession(process.stdin);
   const observations = { platform: process.platform, arch: process.arch, backend, starts: [], stops: [] };
-  const lines = createInterface({ input: process.stdin });
-  const expiry = setTimeout(() => lines.close(), 180_000);
   const send = value => process.stdout.write(JSON.stringify(value) + '\n');
-  let app, previousPort;
-  async function stop() {
-    if (!app) return;
-    try { observations.rpc_log = (await product(app)).rpc.log; }
-    finally { await app.stop(); app = null; }
-    observations.stops.push(await quiesced(lab.data));
+  let app, previousPort, stopping;
+  function stop() {
+    if (!app) return Promise.resolve();
+    if (stopping) return stopping;
+    const active = app;
+    stopping = (async () => {
+      if (!control.signal.aborted) {
+        try { observations.rpc_log = (await product(active, '', undefined, 1_000)).rpc.log; }
+        catch { observations.rpc_log = active.log().split(/\r?\n/).slice(-20); }
+      }
+      await active.stop();
+      observations.stops.push(await quiesced(lab.data));
+      app = null;
+    })().finally(() => { stopping = null; });
+    return stopping;
   }
+  const onControlLoss = () => { void stop().catch(() => {}); };
+  control.signal.addEventListener('abort', onControlLoss, { once: true });
+  const signals = (process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'])
+    .map(signal => [signal, () => control.stop(signal)]);
+  const onOutputError = () => control.stop('output_closed');
+  for (const [signal, handler] of signals) process.on(signal, handler);
+  process.stdout.on('error', onOutputError);
   async function start() {
-    app = await startNative(path.resolve(binary), lab);
+    control.signal.throwIfAborted();
+    app = await startNative(path.resolve(binary), { ...lab, signal: control.signal });
+    control.signal.throwIfAborted();
     let port = await freePort();
     while (port === previousPort) port = await freePort();
     previousPort = port;
@@ -118,7 +136,9 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
   }
   try {
     send(await start());
-    for await (const line of lines) {
+    for await (const line of control.lines) {
+      if (control.signal.aborted) break;
+      if (line === 'heartbeat') continue;
       if (line === 'offline') { await stop(); send({ offline: true }); }
       else if (line === 'restart' && !app) send(await start());
       else if (line === 'quit') break;
@@ -130,12 +150,23 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
     observations.error = error.message;
     throw error;
   } finally {
-    lines.close();
+    control.stop('completed');
+    observations.control_closed = control.signal.reason.message;
     process.stdin.pause();
-    clearTimeout(expiry);
-    try { await stop(); } finally {
+    try {
+      await stop();
+      if (observations.starts.length) observations.final_ownership = await quiesced(lab.data);
+    } catch (error) {
+      observations.status = 'FAIL';
+      observations.cleanup_error = error.message;
+      observations.disposable_profile_retained = true;
+      throw error;
+    } finally {
+      for (const [signal, handler] of signals) process.removeListener(signal, handler);
       await fs.writeFile(output, JSON.stringify(observations, null, 2) + '\n');
-      await fs.rm(lab.root, { recursive: true, force: true, maxRetries: 5 });
+      if (!observations.disposable_profile_retained) {
+        await fs.rm(lab.root, { recursive: true, force: true, maxRetries: 5 });
+      }
     }
   }
 }
@@ -145,7 +176,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   const lab = await setup(engines, backend, address, workerAddress, discovery, mode, output, model);
   const evidence = { status: 'FAIL', platform: process.platform, arch: process.arch, discovery: mode,
     scope: 'Physical LAN, direct product TCP and UDP. SSH carries worker control only.', model_sha256: MODEL_SHA };
-  let app, child, lines, exit;
+  let app, child, lines, exit, heartbeat;
   let stderr = '';
   async function remote() {
     const record = await Promise.race([
@@ -206,6 +237,9 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     child = spawn(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-5000); });
     child.stdin.on('error', () => {});
+    const pulse = () => { if (child.stdin.writable) child.stdin.write('heartbeat\n'); };
+    pulse();
+    heartbeat = setInterval(pulse, HEARTBEAT_INTERVAL_MS).unref();
     exit = once(child, 'close');
     lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     const offer = await remote();
@@ -275,6 +309,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     evidence.error = error.message;
     throw error;
   } finally {
+    clearInterval(heartbeat);
     if (child) child.stdin.end('quit\n');
     try {
       if (app) {

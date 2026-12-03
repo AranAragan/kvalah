@@ -19,14 +19,24 @@ export async function freeDiscoveryPort(){
   }
 }
 
-export async function startNative(binary,{data,env={},stderrLimit=50000}){
+export async function startNative(binary,{data,env={},stderrLimit=50000,signal}){
+  signal?.throwIfAborted();
   await fs.mkdir(data,{recursive:true});
   await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+  signal?.throwIfAborted();
   const child=spawn(binary,[data,'--http'],{
     env:{...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',...env},
     stdio:['pipe','pipe','pipe'],windowsHide:true
   });
   const exit=once(child,'exit');
+  exit.catch(()=>{});
+  child.stdin.on('error',()=>{});
+  const closeParentPipe=()=>{
+    if(child.exitCode===null&&!child.stdin.destroyed)child.stdin.end();
+  };
+  signal?.addEventListener('abort',closeParentPipe,{once:true});
+  child.once('close',()=>signal?.removeEventListener('abort',closeParentPipe));
+  if(signal?.aborted)closeParentPipe();
   let log='';
   child.stderr.on('data',chunk=>{log=(log+chunk).slice(-stderrLimit);});
   const lines=createInterface({input:child.stdout});
@@ -38,8 +48,11 @@ export async function startNative(binary,{data,env={},stderrLimit=50000}){
       clearTimeout(timer);
       try{resolve(JSON.parse(line));}catch(error){reject(error);}
     });
-  });
-  lines.close();
+  }).catch(async error=>{
+    closeParentPipe();
+    await exit.catch(()=>{});
+    throw error;
+  }).finally(()=>lines.close());
   child.stdout.resume();
   assert.equal(ready.pid,child.pid);
   assert.equal(ready.backend,'rust');
@@ -75,7 +88,7 @@ export async function startNative(binary,{data,env={},stderrLimit=50000}){
     return events;
   }
   return {pid:child.pid,api,turn,request,log:()=>log,stop:async()=>{
-    if(child.exitCode===null)child.stdin.end();
+    closeParentPipe();
     const [code]=await exit;
     assert.equal(code,0,log);
   }};
