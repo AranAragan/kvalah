@@ -179,6 +179,23 @@ fn bounded<T>(items: &mut VecDeque<T>, value: T) {
     }
     items.push_back(value);
 }
+
+fn local_model_directory(directory: &Path) -> Result<PathBuf, Error> {
+    if !directory.is_absolute()
+        || !directory
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_dir())
+        || !directory
+            .join("config.json")
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_file())
+    {
+        return Err(Error::new("MODEL_REQUIRED"));
+    }
+    directory
+        .canonicalize()
+        .map_err(|_| Error::new("MODEL_REQUIRED"))
+}
 struct Pending {
     tx: SyncSender<Reply>,
     permits: PermitMode,
@@ -187,6 +204,10 @@ struct Pending {
 enum PermitMode {
     None,
     Tokenize,
+    Preflight {
+        next: usize,
+        waiting: bool,
+    },
     Worker {
         max_step: u64,
         next_min: u64,
@@ -280,6 +301,12 @@ impl Shared {
                 match &mut pending.permits {
                     PermitMode::Tokenize if step == 0 => {
                         self.send(json!({"cmd":"permit","id":id}))?
+                    }
+                    PermitMode::Preflight { next, waiting }
+                        if [0, 0, 1].get(*next) == Some(&step) && !*waiting =>
+                    {
+                        *waiting = true;
+                        bounded(&mut state.events, m);
                     }
                     PermitMode::Worker {
                         max_step,
@@ -574,6 +601,40 @@ impl Supervisor {
             .wait(Duration::from_secs(45))
     }
 
+    /// The local controller, not a remote assignment, selects this directory.
+    pub fn begin_model_verification(&self, directory: &Path) -> Result<Request, Error> {
+        let directory = local_model_directory(directory)?;
+        self.begin_frame(
+            "verify_model",
+            json!({"model_dir":directory}),
+            PermitMode::None,
+        )
+    }
+
+    pub fn begin_preflight(
+        &self,
+        directory: &Path,
+        backend: &str,
+        files: kvalah_core::Sha256Digest,
+        vocab: Option<u64>,
+        task: Value,
+    ) -> Result<Request, Error> {
+        self.validate("probe", &json!({"backend":backend}))?;
+        if !matches!(task["max_length"].as_u64(), Some(256 | 512)) {
+            return Err(Error::new("INVALID_SCHEMA"));
+        }
+        let directory = local_model_directory(directory)?;
+        self.begin_frame(
+            "preflight",
+            json!({"model_dir":directory,"backend":backend,
+            "model_files_digest":files,"vocab_hint":vocab,"task":task}),
+            PermitMode::Preflight {
+                next: 0,
+                waiting: false,
+            },
+        )
+    }
+
     /// Synthetic CPU generation. All model and weight paths belong to the
     /// provisioned supervisor. The caller must grant each work permit.
     pub fn begin_fusion_generation(
@@ -829,18 +890,23 @@ impl Request {
             .pending
             .get_mut(&self.id)
             .ok_or(Error::new("FORBIDDEN"))?;
-        let PermitMode::Worker {
-            waiting, next_min, ..
-        } = &mut pending.permits
-        else {
-            return Err(Error::new("FORBIDDEN"));
-        };
-        if *waiting != Some(step) {
-            return Err(Error::new("FORBIDDEN"));
+        match &mut pending.permits {
+            PermitMode::Worker {
+                waiting, next_min, ..
+            } if *waiting == Some(step) => {
+                shared.send(json!({"cmd":"permit","id":self.id}))?;
+                *next_min = step + 1;
+                *waiting = None;
+            }
+            PermitMode::Preflight { next, waiting }
+                if *waiting && [0, 0, 1].get(*next) == Some(&step) =>
+            {
+                shared.send(json!({"cmd":"permit","id":self.id}))?;
+                *next += 1;
+                *waiting = false;
+            }
+            _ => return Err(Error::new("FORBIDDEN")),
         }
-        shared.send(json!({"cmd":"permit","id":self.id}))?;
-        *next_min = step + 1;
-        *waiting = None;
         Ok(())
     }
 

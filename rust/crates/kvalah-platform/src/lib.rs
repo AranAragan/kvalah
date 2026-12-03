@@ -90,6 +90,13 @@ impl OwnedProcess {
         self.child.as_ref().map(|c| c.id())
     }
 
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("child is already retired"))?
+            .try_wait()
+    }
+
     /// Last native cleanup operation. Contains no paths, command arguments or environment.
     pub fn termination_stage(&self) -> &'static str {
         self.termination_stage

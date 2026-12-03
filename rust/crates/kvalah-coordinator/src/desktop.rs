@@ -1,7 +1,7 @@
 //! Bounded local administrative views used by the native laboratory Desktop.
 use crate::{Coordinator, ErrorCode, Result, Store, decode, err, evaluation, sql_error};
 use evaluation::{control::Control, exists};
-use kvalah_core::{Sha256Digest, Timestamp};
+use kvalah_core::{DeviceId, Sha256Digest, Timestamp};
 use kvalah_fusion::{
     composition::{Composition, CompositionRegistry, Recipe},
     registry::Registry,
@@ -26,6 +26,97 @@ fn rows(
 }
 
 impl Coordinator {
+    pub async fn desktop_register_device_variant(
+        &self,
+        device: DeviceId,
+        profile: String,
+        variant: String,
+    ) -> Result<Value> {
+        let now = self.now();
+        self.write(move |db| {
+            let worker = db
+                .query_row(
+                    "SELECT state,last_heartbeat,capabilities FROM devices WHERE id=?",
+                    [device.as_str()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<u64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or_else(|| err(ErrorCode::NotFound, "registered Worker not found"))?;
+            if worker.0 != "active"
+                || worker
+                    .1
+                    .and_then(|at| now.checked_sub(at))
+                    .is_none_or(|age| age > 30_000)
+            {
+                return Err(err(
+                    ErrorCode::Stale,
+                    "model measurement needs a fresh active Worker",
+                ));
+            }
+            let caps: Value = decode(worker.2.as_deref().unwrap_or("null"))?;
+            let hash: Sha256Digest = caps["variants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["profile_id"] == profile && v["variant_id"] == variant)
+                .and_then(|v| v["files_digest"].as_str())
+                .ok_or_else(|| err(ErrorCode::NotFound, "Worker did not report this variant"))?
+                .parse()?;
+            put_variant(
+                db,
+                now,
+                &profile,
+                &variant,
+                hash,
+                "unverified",
+                json!({"reported_by":device}),
+            )
+        })
+        .await
+    }
+
+    /// Callers are trusted native controllers. HTTP clients cannot assert provenance directly.
+    pub async fn desktop_register_variant(
+        &self,
+        profile: String,
+        variant: String,
+        hash: Sha256Digest,
+        provenance: String,
+        manifest: Value,
+    ) -> Result<Value> {
+        let now = self.now();
+        let checked = evaluation::provision::Model {
+            digest: hash,
+            provenance: provenance.clone(),
+            manifest,
+        };
+        if provenance == "verified" && variant == "cuda-nf4" {
+            evaluation::provision::official(&checked)?;
+        }
+        if provenance == "locally_attested" {
+            evaluation::provision::conversion(&checked)?;
+        }
+        self.write(move |db| {
+            put_variant(
+                db,
+                now,
+                &profile,
+                &variant,
+                hash,
+                &provenance,
+                checked.manifest,
+            )
+        })
+        .await
+    }
+
     pub fn desktop_experts(&self) -> Registry {
         Registry::new(self.store.clone())
     }
@@ -258,4 +349,52 @@ impl Coordinator {
             .resolve()
             .await
     }
+}
+
+fn put_variant(
+    db: &Connection,
+    now: u64,
+    profile: &str,
+    variant: &str,
+    hash: Sha256Digest,
+    provenance: &str,
+    manifest: Value,
+) -> Result<Value> {
+    let scope_ok = match (profile, variant, provenance) {
+        ("ministral3b-ffa-r8-v1", "cuda-nf4", "unverified" | "verified") => true,
+        ("ministral3b-ffa-r8-v1", "mlx-4bit", "unverified" | "locally_attested") => true,
+        ("tiny-test-ffa-r4", "mock" | "mlx-test", "unverified") => true,
+        ("tiny-test-ffa-r4", "cpu-test", "unverified") => true,
+        ("tiny-test-ffa-r4", "cpu-test", "verified") => manifest["fixture"] == true,
+        _ => false,
+    };
+    if !scope_ok {
+        return Err(err(
+            ErrorCode::InvalidSchema,
+            "invalid profile, variant or provenance",
+        ));
+    }
+    if provenance == "unverified" {
+        let existing=db.query_row("SELECT files_digest,provenance FROM model_variants WHERE profile_id=? AND variant_id=?",params![profile,variant],
+            |row|Ok((row.get::<_,Option<String>>(0)?,row.get::<_,String>(1)?))).optional().map_err(sql_error)?;
+        if let Some((prior, status)) = existing
+            && status != "unverified"
+        {
+            if prior.as_deref() != Some(hash.to_string().as_str()) {
+                return Err(err(
+                    ErrorCode::Immutable,
+                    "unverified data cannot replace a verified model",
+                ));
+            }
+            return Ok(
+                json!({"profile_id":profile,"variant_id":variant,"files_digest":hash,"provenance":status}),
+            );
+        }
+    }
+    db.execute("INSERT INTO model_variants(profile_id,variant_id,files_digest,provenance,manifest,updated_at) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(profile_id,variant_id) DO UPDATE SET files_digest=excluded.files_digest,provenance=excluded.provenance,
+        manifest=excluded.manifest,updated_at=excluded.updated_at",params![profile,variant,hash.to_string(),provenance,crate::record(&manifest)?,now]).map_err(sql_error)?;
+    let view = json!({"profile_id":profile,"variant_id":variant,"files_digest":hash,"provenance":provenance});
+    crate::audit(db, now, "model.register", &view)?;
+    Ok(view)
 }

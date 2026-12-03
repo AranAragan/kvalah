@@ -143,7 +143,8 @@ try{
   assert.equal(unsupported.status,501);
   assert.equal(unsupported.body.code,'NATIVE_COMPUTE_ROUTE_PENDING');
   const participation=await app.api(versionRoute+'participation',{enabled:true});
-  assert.equal(participation.status,501);
+  assert.equal(participation.status,422);
+  assert.equal(participation.body.code,'SETUP_REQUIRED');
   assert.equal((await app.api(versionRoute+'state')).body.participation,false);
   peer.close();peer=null;
   const stopped=await app.api(versionRoute+'lab/stop',{});
@@ -187,7 +188,7 @@ try{
       admission_enabled:false,training_invocations:0},
     legacy_profile_unchanged:true,no_autostart:true,
     protected_output:true,imported_synthetic_dataset:true,artifact_sha256:artifact.body.sha256,physical_worker:false,started_jobs:0,inference:'NOT RUN',offload:'pending',
-    known_pending:['Native Worker per-job fencing through the Desktop Resource Broker','legacy experiment and model configuration','Fusion generation']});
+    known_pending:['this fixture does not opt into participation','legacy experiment and model configuration','Fusion generation']});
   await fs.writeFile(output,JSON.stringify(evidence,null,2)+'\n');
   console.log('PASS native Compute Desktop and pinned KC2 Coordinator without physical work');
 }finally{

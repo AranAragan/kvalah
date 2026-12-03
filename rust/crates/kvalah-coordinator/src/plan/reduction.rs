@@ -91,6 +91,34 @@ fn read_round(db: &Connection, id: &str) -> Result<Option<SealedRound>> {
 }
 
 impl Coordinator {
+    pub fn enable_desktop_smoke(&self) {
+        self.desktop_smoke_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) async fn tick_desktop_smoke(&self) -> Result<()> {
+        if !self
+            .desktop_smoke_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let next=self.read(|db| {
+            let next=db.query_row("SELECT e.id FROM experiments e JOIN rounds r ON e.id=r.experiment_id AND e.current_round=r.idx
+              JOIN kvalah_coordinator_plan_v1 p ON (p.experiment_id,p.idx,p.attempt)=(r.experiment_id,r.idx,r.attempt)
+              WHERE e.state='RUNNING' AND r.state IN ('SEALING','AGGREGATING')
+                AND json_extract(p.plan,'$.variant')='mock'
+                AND json_extract(e.config,'$.eval.initial')=0 AND json_extract(e.config,'$.eval.final')=0
+                AND json_extract(e.config,'$.eval.every')=0 ORDER BY e.created_at,e.id LIMIT 1",[],|r|r.get::<_,String>(0))
+                .optional().map_err(sql_error)?;
+            next.map(|id|id.parse()).transpose()
+        }).await?;
+        if let Some(id) = next {
+            self.aggregate_compute(id).await?;
+        }
+        Ok(())
+    }
+
     /// Complete a sealed legacy Smoke round with the deterministic reducer.
     /// A caller may retry after an interrupted CAS publication or lost ACK.
     pub async fn aggregate_compute(&self, id: ExperimentId) -> Result<Value> {

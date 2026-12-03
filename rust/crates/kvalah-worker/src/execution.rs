@@ -124,7 +124,7 @@ impl Worker {
                 }
             }
             if self.snapshot().ready {
-                let result = self.work_once().await;
+                let result = self.admitted_work().await;
                 match result {
                     Ok(delay) => idle = delay,
                     Err(error) => self.note_error(&error),
@@ -135,6 +135,56 @@ impl Worker {
                 _=tokio::time::sleep(Duration::from_millis(idle))=>{},
             }
         }
+    }
+
+    async fn admitted_work(&self) -> Result<u64> {
+        let Some(fence) = self.execution_fence.get() else {
+            return self.work_once().await;
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if self
+                .checked_context(state.snapshot.runtime.as_ref())
+                .is_none()
+            {
+                return Err(failure(
+                    ErrorCode::RuntimeMismatch,
+                    "Runtime changed after Desktop preflight",
+                ));
+            }
+            if !state
+                .governor
+                .decide(self.moment(), Phase::Admission, false, None)
+                .run
+            {
+                state.snapshot.phase = "PAUSED".into();
+                return Ok(500);
+            }
+        }
+        let permit = match fence() {
+            Ok(permit) => permit,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(500),
+            Err(_) => {
+                return Err(failure(
+                    ErrorCode::Unavailable,
+                    "Desktop execution ownership is unavailable",
+                ));
+            }
+        };
+        let result = self.work_once().await;
+        if self.snapshot().python_pid.is_some() {
+            return Err(failure(
+                ErrorCode::Unavailable,
+                "Python did not confirm quiescence",
+            ));
+        }
+        permit.quiesced().map_err(|_| {
+            failure(
+                ErrorCode::Unavailable,
+                "Desktop execution ownership could not be released",
+            )
+        })?;
+        result
     }
 
     fn probe_error(&self, error: &crate::WorkerError) {
@@ -527,8 +577,10 @@ impl Worker {
             runtime_observed_at: state.snapshot.runtime_checked_at_ms,
             model: req.model,
             calibration_key: None,
-            preflight_ok: true,
-            preflight_context: Some(512),
+            preflight_ok: self
+                .checked_context(state.snapshot.runtime.as_ref())
+                .is_some(),
+            preflight_context: self.checked_context(state.snapshot.runtime.as_ref()),
             ram_sample_age_ms: state
                 .sensors
                 .ram_observed_at

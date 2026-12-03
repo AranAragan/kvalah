@@ -18,6 +18,9 @@ fn member(name: &str) -> Result<&str> {
 }
 
 impl Directory {
+    pub fn open_file(&self, name: &str) -> Result<std::fs::File> {
+        files::regular(&self.0, member(name)?)
+    }
     pub fn lock_file(&self, name: &str) -> Result<std::fs::File> {
         let name = member(name)?;
         match files::create_file(&self.0, name) {

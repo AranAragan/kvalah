@@ -36,7 +36,7 @@ pub struct EvaluationRequest {
 
 pub(crate) struct Model {
     pub(crate) digest: Sha256Digest,
-    provenance: String,
+    pub(crate) provenance: String,
     pub(crate) manifest: Value,
 }
 

@@ -218,6 +218,7 @@ impl Coordinator {
                     _=work_stop.cancelled()=>break,
                     _=timer.tick()=>match async {
                         sync.tick().await?;
+                        sync.tick_desktop_smoke().await?;
                         sync.tick_evaluation().await?;
                         sync.tick_fusion_training().await
                     }.await {

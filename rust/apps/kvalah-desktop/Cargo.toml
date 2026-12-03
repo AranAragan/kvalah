@@ -20,6 +20,7 @@ kvalah-fusion = { path = "../../crates/kvalah-fusion" }
 kvalah-governor = { path = "../../crates/kvalah-governor" }
 kvalah-inference = { path = "../../crates/kvalah-inference" }
 kvalah-platform = { path = "../../crates/kvalah-platform" }
+kvalah-protocol.workspace = true
 kvalah-python = { path = "../../crates/kvalah-python" }
 kvalah-scheduler = { path = "../../crates/kvalah-scheduler" }
 kvalah-security = { path = "../../crates/kvalah-security" }
@@ -28,6 +29,8 @@ kvalah-transport = { path = "../../crates/kvalah-transport" }
 kvalah-worker = { path = "../../crates/kvalah-worker" }
 lopdf = { version = "0.47", default-features = false }
 quick-xml = "0.42"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true

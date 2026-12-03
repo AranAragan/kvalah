@@ -198,6 +198,8 @@ pub struct Worker {
     wake: Notify,
     stop: CancellationToken,
     started: AtomicBool,
+    execution_fence: std::sync::OnceLock<ExecutionFence>,
+    local_preflight: std::sync::OnceLock<(kvalah_core::Sha256Digest, u16)>,
     clock: Instant,
     charged_payload_bytes: AtomicU64,
     training: Option<fusion_training::Lane>,
@@ -208,6 +210,13 @@ pub struct Worker {
     #[cfg(feature = "fault-injection")]
     fixture_evaluation: std::sync::OnceLock<fusion_evaluation::FixtureLane>,
 }
+
+/// Optional Desktop-wide exclusion in addition to the Worker Governor's permits.
+pub trait ExecutionPermit: Send {
+    fn quiesced(self: Box<Self>) -> std::io::Result<()>;
+}
+
+pub type ExecutionFence = Arc<dyn Fn() -> std::io::Result<Box<dyn ExecutionPermit>> + Send + Sync>;
 
 impl Worker {
     pub async fn pair(
@@ -270,6 +279,8 @@ impl Worker {
             wake: Notify::new(),
             stop: CancellationToken::new(),
             started: AtomicBool::new(false),
+            execution_fence: std::sync::OnceLock::new(),
+            local_preflight: std::sync::OnceLock::new(),
             clock: Instant::now(),
             charged_payload_bytes: AtomicU64::new(charged_payload_bytes),
             traffic_day: AtomicU64::new(now / 86_400_000),
@@ -282,6 +293,61 @@ impl Worker {
 
     pub fn device(&self) -> &DeviceId {
         &self.link.device
+    }
+
+    pub fn enrollment(&self) -> &Enrollment {
+        &self.link
+    }
+
+    pub fn fence_execution(&self, fence: ExecutionFence) -> Result<()> {
+        if self.started.load(Ordering::Acquire) || self.execution_fence.set(fence).is_err() {
+            return Err(failure(
+                ErrorCode::Conflict,
+                "Worker ownership fence already initialized",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn refresh_connection(&self) {
+        self.wake.notify_one();
+    }
+
+    pub fn bind_local_preflight(
+        &self,
+        runtime: kvalah_core::Sha256Digest,
+        context: u16,
+    ) -> Result<()> {
+        if self.started.load(Ordering::Acquire)
+            || !matches!(context, 256 | 512)
+            || self.local_preflight.set((runtime, context)).is_err()
+        {
+            return Err(failure(
+                ErrorCode::Conflict,
+                "Worker preflight is invalid or already bound",
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_context(&self, evidence: Option<&Value>) -> Option<u16> {
+        self.local_preflight
+            .get()
+            .map_or(Some(512), |(fingerprint, context)| {
+                (evidence
+                    .and_then(|e| e["fingerprint"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    == Some(*fingerprint))
+                .then_some(*context)
+            })
+    }
+
+    pub fn admission(&self) -> kvalah_governor::Decision {
+        self.state
+            .lock()
+            .unwrap()
+            .governor
+            .decide(self.moment(), Phase::Admission, false, None)
     }
 
     pub fn set_fusion_consent(&self, enabled: bool) -> Result<()> {
@@ -548,7 +614,8 @@ impl Worker {
             let at = self.moment();
             // A new signed heartbeat is allowed to restore connection state.
             let eligibility = state.governor.decide(at, Phase::Admission, false, None);
-            let probed = state.runtime_fresh(at.wall_ms);
+            let checked_context = self.checked_context(state.snapshot.runtime.as_ref());
+            let probed = state.runtime_fresh(at.wall_ms) && checked_context.is_some();
             let network = self
                 .traffic_capacity(&state)
                 .saturating_sub(self.traffic_used());
@@ -556,7 +623,7 @@ impl Worker {
             let mut report = json!({
                 "session_id":session.session_id,
                 "capabilities":{
-                    "backend":"mock","preflight_ok":probed,"preflight_max_length":512,"runtime_version":"kvalah-compute-sidecar/0.4.0",
+                    "backend":"mock","preflight_ok":probed,"preflight_max_length":checked_context,"runtime_version":"kvalah-compute-sidecar/0.4.0",
                     "variants":[{"profile_id":TEST_PROFILE,"variant_id":"mock","files_digest":null}],
                     "runtime": state.snapshot.runtime.as_ref().map(|v| &v["runtime"]),
                 },

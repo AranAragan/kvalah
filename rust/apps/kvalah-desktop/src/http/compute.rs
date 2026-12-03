@@ -1,5 +1,10 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
 mod fusion_generation;
+mod mlx_conversion;
+mod model_assets;
+mod onboarding;
+mod participation;
+mod preparation;
 
 use super::{ApiError, ApiResult, App, Body, body, clock, id, ok, query};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -41,6 +46,8 @@ struct Preferences {
     enabled: bool,
     fusion: bool,
     policy: Policy,
+    participation: participation::Participation,
+    setup: preparation::Setup,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +70,12 @@ struct WorkerFixture {
     device: DeviceId,
     signer: String,
     python: PathBuf,
+    #[serde(default)]
+    sensors: Option<kvalah_governor::Sensors>,
+    #[serde(default)]
+    model_dir: Option<PathBuf>,
+    #[serde(default)]
+    model_assets: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -209,9 +222,15 @@ struct Inner {
     preferences: Preferences,
     lab: Option<Lab>,
     worker: Option<LocalWorker>,
+    setup_job: Option<onboarding::Job>,
 }
 
 impl Inner {
+    fn cancel_setup(&mut self) {
+        if let Some(job) = &self.setup_job {
+            job.stop.cancel();
+        }
+    }
     async fn stop_worker(&mut self) -> io::Result<()> {
         if let Some(worker) = self.worker.take() {
             worker.stop().await?;
@@ -220,6 +239,7 @@ impl Inner {
     }
 
     async fn stop_lab(&mut self) -> io::Result<()> {
+        self.cancel_setup();
         self.stop_worker().await?;
         if let Some(lab) = self.lab.take() {
             lab.stop().await?;
@@ -420,7 +440,7 @@ impl DesktopCompute {
         let fixture_mode =
             std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
         let preferences = if fixture_mode {
-            match profile.read(CONFIG, 16 << 10).map_err(io::Error::other)? {
+            match profile.read(CONFIG, 512 << 10).map_err(io::Error::other)? {
                 Some(bytes) => serde_json::from_slice::<Preferences>(&bytes)?,
                 None => Preferences::default(),
             }
@@ -433,13 +453,22 @@ impl DesktopCompute {
                 preferences,
                 lab: None,
                 worker: None,
+                setup_job: None,
             }),
             fixture_mode,
         })
     }
 
     pub async fn shutdown(&self) -> io::Result<()> {
-        self.inner.lock().await.stop_lab().await
+        let mut inner = self.inner.lock().await;
+        inner.cancel_setup();
+        let job = inner.setup_job.take();
+        let stopped = inner.stop_lab().await;
+        drop(inner);
+        if let Some(job) = job {
+            job.task.await.map_err(io::Error::other)?;
+        }
+        stopped
     }
 
     fn fixture(&self, app: &App) -> ApiResult<Fixture> {
@@ -460,6 +489,12 @@ impl DesktopCompute {
 
     fn save(app: &App, preferences: &Preferences) -> ApiResult<()> {
         let bytes = serde_json::to_vec(preferences).map_err(|_| ApiError::internal())?;
+        if bytes.len() > 512 << 10 {
+            return Err(participation::domain(
+                kvalah_core::ErrorCode::TooLarge,
+                "Compute settings exceed the local profile limit",
+            ));
+        }
         app.data
             .replace(CONFIG, &bytes)
             .map_err(|_| ApiError::internal())
@@ -521,6 +556,7 @@ impl DesktopCompute {
         let coordinator = Coordinator::open(profile, identity, system_clock())
             .await
             .map_err(bridge_error)?;
+        coordinator.enable_desktop_smoke();
         if preferences.fusion {
             coordinator
                 .enable_fusion_evaluation()
@@ -638,7 +674,11 @@ impl DesktopCompute {
         Ok(())
     }
 
-    pub async fn handle(&self, app: &App, req: Request<Incoming>) -> ApiResult<Response<Body>> {
+    pub async fn handle(
+        &self,
+        app: &Arc<App>,
+        req: Request<Incoming>,
+    ) -> ApiResult<Response<Body>> {
         let path = req.uri().path().to_owned();
         let method = req.method().clone();
         if path == "/api/compute" && method == Method::GET {
@@ -680,6 +720,96 @@ impl DesktopCompute {
                 json!({"feature_enabled":enabled})
             }
             _ if !state.preferences.enabled => return Err(disabled()),
+            (
+                &Method::POST,
+                "consent/accept" | "consent/revoke" | "link/forget" | "link/pair" | "link/refresh"
+                | "participation" | "pause" | "resume" | "onboarding/join",
+            ) => {
+                if self
+                    .participation_action(app, &mut state, route, input)
+                    .await?
+                {
+                    self.start_onboarding(app, &mut state)?;
+                }
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::GET, "onboarding/detect") => self.detect(app, &state.preferences)?,
+            (&Method::POST, "onboarding/cancel" | "onboarding/download" | "onboarding/retry") => {
+                self.onboarding_action(app, &mut state, route, &input)?;
+                if route == "onboarding/cancel"
+                    && let Some(job) = state.setup_job.take()
+                {
+                    drop(state);
+                    job.task.await.map_err(|_| unavailable())?;
+                    state = self.inner.lock().await;
+                }
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::POST, "runtime" | "profile" | "model" | "model/provenance" | "preflight") => {
+                self.configure(app, &mut state, route, input).await?;
+                return self.snapshot(app, &state).await.map(ok);
+            }
+            (&Method::POST, "lab/import-mlx-conversion") => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                mlx_conversion::register(app, &state, lab, input).await?
+            }
+            (&Method::POST, "lab/register-model") => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                let setup = &state.preferences.setup;
+                if let Some(device_id) = input["device_id"].as_str() {
+                    lab.coordinator
+                        .desktop_register_device_variant(
+                            device_id.parse().map_err(bridge_error)?,
+                            setup.profile_id.clone(),
+                            string(&input, "variant_id")?.into(),
+                        )
+                        .await
+                        .map_err(bridge_error)?
+                } else {
+                    let model = setup
+                        .model
+                        .as_ref()
+                        .filter(|m| m.architecture_ok)
+                        .ok_or_else(|| {
+                            participation::domain(
+                                kvalah_core::ErrorCode::ModelRequired,
+                                "Verify a compatible local model first",
+                            )
+                        })?;
+                    if input["variant_id"]
+                        .as_str()
+                        .is_some_and(|id| id != model.variant_id)
+                    {
+                        return Err(invalid());
+                    }
+                    let ctx = preparation::LocalContext::new(self, app, &state.preferences)?;
+                    let verified = preparation::verify_model(
+                        ctx,
+                        setup,
+                        model.model_dir.clone(),
+                        Some(&model.variant_id),
+                        app.shutdown.child_token(),
+                    )
+                    .await?;
+                    if verified.files_digest != model.files_digest || !verified.architecture_ok {
+                        return Err(participation::domain(
+                            kvalah_core::ErrorCode::HashMismatch,
+                            "Model changed since it was inspected",
+                        ));
+                    }
+                    lab.coordinator.desktop_register_variant(setup.profile_id.clone(),model.variant_id.clone(),model.files_digest,model.provenance.clone(),
+                        json!({"files":model.file_list,"architecture":model.architecture,"quantization":model.quantization,
+                            "pinned":model.pinned,"provenance_check":model.provenance_check})).await.map_err(bridge_error)?
+                }
+            }
             (&Method::POST, "fusion-feature") => {
                 let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
                 if enabled {
@@ -734,15 +864,17 @@ impl DesktopCompute {
                 return self.snapshot(app, &state).await.map(ok);
             }
             (&Method::GET, "diagnostics") => {
+                let setup = &state.preferences.setup;
                 json!({
-                    "schema_version":1,"created_at":clock(),"owner":"rust","state":"IDLE",
-                    "reason":"NO_NATIVE_WORKER","coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
-                    "runtime":null,"model":null,"worker":worker_view(&state),"events":[],"capabilities":capabilities()
+                    "schema_version":1,"created_at":clock(),"owner":"rust","state":setup.preparation["status"],
+                    "reason":setup.preparation["reason"],"coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
+                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities()
                 })
             }
             (&Method::GET, "events") => json!([]),
             (&Method::POST, "policy" | "policy/preset") => {
                 if state.worker.is_some()
+                    || state.setup_job.is_some()
                     || state
                         .lab
                         .as_ref()
@@ -831,17 +963,52 @@ impl DesktopCompute {
             * 3.0)
             .round()
             / 10.0;
+        let participation = &state.preferences.participation;
+        let setup = &state.preferences.setup;
+        let link = participation.link_view(state.worker.as_ref());
+        let mut missing = Vec::new();
+        if setup.runtime.is_none() {
+            missing.push("runtime");
+        }
+        if setup
+            .model
+            .as_ref()
+            .is_none_or(|model| !model.architecture_ok)
+        {
+            missing.push("model");
+        }
+        if link.is_null() {
+            missing.push("link");
+        }
+        if !setup.verified_preflight() {
+            missing.push("preflight");
+        }
+        let worker = worker_view(state);
+        let (phase, reason) = if !participation.enabled {
+            ("DISABLED", None)
+        } else if !participation.has_consent() {
+            ("CONSENT_PENDING", Some("CONSENT_REQUIRED"))
+        } else if participation.paused {
+            ("PAUSED", Some("manual_pause"))
+        } else if !missing.is_empty() {
+            ("SETUP_REQUIRED", missing.first().copied())
+        } else {
+            (
+                worker["state"].as_str().unwrap_or("READY"),
+                worker["last_error"].as_str(),
+            )
+        };
         Ok(json!({
             "backend":"rust","feature_enabled":true,"expert_fusion_enabled":state.preferences.fusion,
             "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":true,
             "platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},
-            "state":"SETUP","reason":"NO_NATIVE_WORKER","missing":["runtime","model","link"],
-            "participation":false,"manual_pause":false,"preparation":{"state":"IDLE","reason":null},
-            "consent":{"required":false,"current":null,"history":[]},"policy":policy,
+            "state":phase,"reason":reason,"missing":missing,
+            "participation":participation.enabled,"manual_pause":participation.paused,"preparation":setup.preparation,
+            "download_offer":setup.offer,"consent":participation.consent_view(),"policy":policy,
             "nominal_monthly_hours":nominal,"budget":null,"month":null,"measured":null,
-            "governor":{"decision":{"run":false,"reason":"NO_NATIVE_WORKER"},"sensors":{},"broker":false},
-            "profile":{"id":"tiny-test-ffa-r4","available":["tiny-test-ffa-r4"],"variants":["mock","cpu-test"],"runtime_variants":[]},
-            "runtime":null,"model":null,"preflight":null,"link":null,"identity":null,"worker":worker_view(state),
+            "governor":{"decision":state.worker.as_ref().and_then(|w|participation.link.as_ref().map(|_| json!(w.runtime.admission()))).unwrap_or_else(||json!({"run":false,"reason":"NO_NATIVE_WORKER"})),"sensors":{},"broker":true},
+            "profile":setup.profile_view(),
+            "runtime":setup.runtime,"model":setup.model,"preflight":setup.preflight,"link":link,"identity":participation.link.as_ref().map(|link|json!({"device_id":link.device_id})),"worker":worker,
             "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],"legacy":null,"events":[],
             "capabilities":capabilities()
         }))
@@ -1068,7 +1235,7 @@ impl DesktopCompute {
 fn capabilities() -> Value {
     json!({
         "owner":"rust","coordinator":"native_kc2_loopback_fixture",
-        "worker":"native_shadow_fixture","python_sidecar":"mock_probe","compute_onboarding":"pending",
+        "worker":"native_governed_mock","python_sidecar":"supervised_local_runtime","compute_onboarding":"native_lab",
         "expert_fusion_model_execution":"pending","offload":"pending",
         "native_admin_schema":1,"legacy_gui_experiment_creation":"pending","node_delegation":false
     })
@@ -1079,13 +1246,19 @@ fn worker_view(state: &Inner) -> Value {
         return Value::Null;
     };
     let observed = native.runtime.snapshot();
+    let preferences = &state.preferences;
+    let eligible = preferences.participation.enabled
+        && !preferences.participation.paused
+        && preferences.participation.has_consent()
+        && preferences.setup.mock_ready();
     json!({
-        "owner":"rust","mode":"shadow","device_id":native.runtime.device(),
+        "owner":"rust","mode":if eligible {"active"}else{"shadow"},"device_id":native.runtime.device(),
         "state":observed.phase,"live":observed.live,"connected":observed.connected,
-        "ready":false,"runtime_ready":observed.ready,"registration":observed.registration,
+        "ready":eligible && native.runtime.admission().run && observed.ready,"runtime_ready":observed.ready,"registration":observed.registration,
         "runtime_checked_at_ms":observed.runtime_checked_at_ms,"runtime_error":observed.runtime_error,
         "last_error":observed.last_error,"last_heartbeat_at_ms":observed.last_heartbeat_at_ms,
         "connection_epoch":observed.connection_epoch,"training_invocations":observed.training_invocations,
-        "optimizer_steps":observed.optimizer_steps,"python_backend":"mock","task":observed.active_task
+        "optimizer_steps":observed.optimizer_steps,"python_backend":observed.runtime.as_ref().map(|r|&r["backend"]),
+        "accepted":observed.accepted,"committed":observed.committed,"task":observed.active_task
     })
 }
