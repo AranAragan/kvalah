@@ -8,6 +8,7 @@ import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {APP,freePort,tempDir} from '../../../test/helpers.mjs';
+import {freeDiscoveryPort} from './http-client.mjs';
 
 const [desktop,cpuEngines,publicGguf,output,cacheArgument]=process.argv.slice(2);
 if(!output)throw Error('Usage: network-product.mjs NATIVE_DESKTOP CPU_ENGINE_DIRECTORY PUBLIC_GGUF RESULT_JSON [PINNED_ASSET]');
@@ -27,7 +28,7 @@ const synthetic=http.createServer((req,res)=>{
 synthetic.listen(0,'127.0.0.1');
 await once(synthetic,'listening');
 const modelUrl='http://127.0.0.1:'+synthetic.address().port;
-const discovery=await freePort();
+const discovery=await freeDiscoveryPort();
 
 async function waitFor(read,accept,wait=10000){
   const stop=performance.now()+wait;

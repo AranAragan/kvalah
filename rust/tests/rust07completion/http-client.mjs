@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {createSocket} from 'node:dgram';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {APP} from '../../../test/helpers.mjs';
+
+export async function freeDiscoveryPort(){
+  const socket=createSocket('udp4');
+  const listening=once(socket,'listening');
+  socket.bind(0,'0.0.0.0');
+  try{
+    await listening;
+    return socket.address().port;
+  }finally{
+    await new Promise(resolve=>socket.close(resolve));
+  }
+}
 
 export async function startNative(binary,{data,env={}}){
   await fs.mkdir(data,{recursive:true});

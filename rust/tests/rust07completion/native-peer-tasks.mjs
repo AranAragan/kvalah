@@ -5,12 +5,12 @@ import path from 'node:path';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
 import {freePort,mockModel,tempDir} from '../../../test/helpers.mjs';
-import {startNative} from './http-client.mjs';
+import {freeDiscoveryPort,startNative} from './http-client.mjs';
 
 const [exe,output]=process.argv.slice(2);
 const binary=await fs.realpath(exe);
 const root=await tempDir('kvalah-native-peer-tasks-');
-const discovery=await freePort(),share=await freePort();
+const discovery=await freeDiscoveryPort();
 const workerModel='mock:latest';
 const workerModelCalls=[];
 let hold=true,requestsClosed=0;
@@ -53,6 +53,7 @@ try{
   const hostLab=await profile('host',local.url);
   worker=await startNative(binary,workerLab);
   host=await startNative(binary,hostLab);
+  const share=await freePort();
   const shared=await checked(worker.api,'/api/devices/share',{enabled:true,port:share,tasks:true,rpc:false});
   const nodes=await checked(host.api,'/api/devices/pair',{address:'127.0.0.1:'+share,code:shared.share.code,id:shared.self.id});
   assert.equal(nodes.nodes[0].status.ready,true);
