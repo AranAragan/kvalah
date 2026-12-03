@@ -171,9 +171,20 @@ case "$action" in
     else
       printf '%s\n' 'CHANGED DURING RUN' > "$report/original-integrity.txt"
     fi
-    (cd "$report" && find . -type f ! -name SHA256SUMS.txt -exec /usr/bin/shasum -a 256 {} + | LC_ALL=C sort > SHA256SUMS.txt)
-    /usr/bin/tar -czf "$stage/results.tar.gz" -C "$report" .
+    (
+      cd "$report"
+      [[ ! -L upstream-rpc ]] || fail 'Unexpected RPC evidence symlink'
+      artifacts=()
+      for file in ./*.json ./*.log ./*.sha256 ./*.txt ./*.status ./upstream-rpc/*.json ./upstream-rpc/*.log; do
+        if [[ -f "$file" && ! -L "$file" && "$file" != './SHA256SUMS.txt' ]]; then
+          artifacts+=("$file")
+        fi
+      done
+      /usr/bin/shasum -a 256 "${artifacts[@]}" > SHA256SUMS.txt
+      /usr/bin/tar -czf "$stage/results.tar.gz" "${artifacts[@]}" ./SHA256SUMS.txt
+    )
     (cd "$stage" && /usr/bin/shasum -a 256 results.tar.gz > results.tar.gz.sha256)
     ;;
   *) fail 'Unknown lab action' ;;
 esac
+exit

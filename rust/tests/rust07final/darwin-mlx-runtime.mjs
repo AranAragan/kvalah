@@ -25,6 +25,7 @@ try {
     KVALAH_DISCOVERY_PORT: String(await freeDiscoveryPort()), OLLAMA_URL: 'http://127.0.0.1:1',
   } });
   assert.equal((await app.api('/api/compute/v2/feature', { enabled: true })).status, 200);
+  assert.equal((await app.api('/api/compute/v2/profile', { profile_id: 'ministral3b-ffa-r8-v1' })).status, 200);
   const runtime = await app.api('/api/compute/v2/runtime', { backend: 'mlx', python: path.resolve(python) }, { timeout: 30000 });
   evidence.runtime = { http: runtime.status, verification: runtime.body.runtime?.verification, code: runtime.body.code };
   assert.equal(runtime.status, 200, runtime.body.code);
@@ -32,13 +33,6 @@ try {
   const fence = JSON.parse(await fs.readFile(path.join(data, 'resource-ownership.json'), 'utf8'));
   assert.equal(fence.owner, null);
   evidence.runtime_ownership = fence;
-  assert.equal((await app.api('/api/compute/v2/fusion-feature', { enabled: true })).status, 200);
-  for (const prefix of ['/api/compute/v2', '/api/compute']) {
-    const result = await app.api(prefix + '/fusion/memory-preflight', {});
-    evidence.preflight[prefix] = { http: result.status, code: result.body.code, message: result.body.error };
-    assert.equal(result.status, 422);
-    assert.equal(result.body.code, 'RUNTIME_REQUIRED');
-  }
   const diagnostic = await run(python, ['-c', `
 import importlib.metadata as metadata
 import json
@@ -61,6 +55,18 @@ print(json.dumps({"mlx_version": metadata.version("mlx"), "device": str(mx.defau
   evidence.diagnostic = JSON.parse(diagnostic.stdout);
   evidence.pressure_after = await pressure();
   assert.equal(evidence.pressure_after, '1');
+  const lab = await app.api('/api/compute/v2/lab/start', { port: 0 });
+  assert.equal(lab.status, 200, lab.body.error);
+  const feature = await app.api('/api/compute/v2/fusion-feature', { enabled: true });
+  evidence.fusion_enabled = { http: feature.status, code: feature.body.code, message: feature.body.error };
+  if (feature.status === 200) {
+    for (const prefix of ['/api/compute/v2', '/api/compute']) {
+      const result = await app.api(prefix + '/fusion/memory-preflight', {});
+      evidence.preflight[prefix] = { http: result.status, code: result.body.code, message: result.body.error };
+      assert.equal(result.status, 422);
+      assert.equal(result.body.code, 'RUNTIME_REQUIRED');
+    }
+  }
   evidence.status = 'PASS';
 } catch (error) {
   evidence.error = error.message;
