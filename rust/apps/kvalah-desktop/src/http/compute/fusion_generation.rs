@@ -1,7 +1,7 @@
 //! Native transport for a bounded, locally provisioned CPU publication.
 use super::{
-    ApiError, ApiResult, App, Body, Lab, blocked, bridge_error, clock, decode, error, invalid, ok,
-    unavailable,
+    ApiError, ApiResult, App, Body, Lab, Preferences, blocked, bridge_error, clock, decode, error,
+    invalid, ok, unavailable,
 };
 use crate::{http::generation, ownership::Lease};
 use hyper::{Response, StatusCode};
@@ -10,7 +10,7 @@ use kvalah_fusion::{
     composition::{PublishedInputs, PublishedWeight, Routing},
     registry::ExpertKind,
 };
-use kvalah_governor::{Governor, Ledger, Moment, Phase, Policy, Sensors};
+use kvalah_governor::{Governor, Ledger, Moment, Phase, Sensors};
 use kvalah_python::{
     Config, FusionExpert, FusionGeneration, FusionLoop, FusionMessage, FusionRole, FusionRouting,
     Supervisor,
@@ -127,20 +127,94 @@ fn python_error(e: kvalah_python::Error) -> ApiError {
     )
 }
 
-pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) -> ApiResult<Run> {
-    let fixture = lab.fusion_generation.as_ref().ok_or_else(blocked)?;
-    let request: Request = decode(input)?;
+pub(crate) struct Launch {
+    pub events: mpsc::Receiver<Value>,
+    sender: mpsc::Sender<Value>,
+    pub done: tokio::task::JoinHandle<ApiResult<Value>>,
+    pub cancel: CancellationToken,
+}
+
+struct Source {
+    python: PathBuf,
+    model: PathBuf,
+    sha: Sha256Digest,
+    sensors: Sensors,
+    context: u64,
+}
+
+fn source(app: &App, lab: &Lab, prefs: &Preferences) -> ApiResult<Source> {
+    if let Some(fixture) = lab.fusion_generation.as_ref() {
+        app.data.child(MODEL, false).map_err(bridge_error)?;
+        return Ok(Source {
+            python: fixture.python.clone(),
+            model: app.profile.join(MODEL),
+            sha: fixture.model_files_digest,
+            sensors: fixture.sensors.clone(),
+            context: 256,
+        });
+    }
+    let runtime = prefs
+        .setup
+        .runtime
+        .as_ref()
+        .filter(|r| r.backend == "torch-cpu-test")
+        .ok_or_else(blocked)?;
+    let model = prefs
+        .setup
+        .model
+        .as_ref()
+        .filter(|m| m.architecture_ok && m.variant_id == "cpu-test")
+        .ok_or_else(blocked)?;
+    if !prefs.setup.verified_preflight() || prefs.participation.paused {
+        return Err(paused());
+    }
+    let context = super::preparation::LocalContext::new(&app.compute, app, prefs)?;
+    Ok(Source {
+        python: runtime.python.clone(),
+        model: model.model_dir.clone(),
+        sha: model.files_digest,
+        sensors: context.sensors,
+        context: prefs.setup.preflight["max_length"]
+            .as_u64()
+            .ok_or_else(invalid)?,
+    })
+}
+
+pub(super) fn model_digest(app: &App, lab: &Lab, prefs: &Preferences) -> ApiResult<Sha256Digest> {
+    source(app, lab, prefs).map(|source| source.sha)
+}
+
+pub(super) async fn launch(
+    app: &App,
+    lab: &Lab,
+    prefs: &Preferences,
+    input: Value,
+    chat: bool,
+) -> ApiResult<Launch> {
+    let source = source(app, lab, prefs)?;
+    let mut request: Request = decode(input)?;
+    if chat {
+        request.max_length = Some(
+            request
+                .max_length
+                .unwrap_or(source.context)
+                .min(source.context),
+        );
+    }
     if request.prompt.is_some() == request.messages.is_some()
-        || request.max_length.is_some_and(|n| !(2..=256).contains(&n))
+        || request
+            .max_length
+            .is_some_and(|n| !(2..=source.context).contains(&n))
         || request
             .max_new_tokens
             .is_some_and(|n| !(1..=64).contains(&n))
     {
         return Err(invalid());
     }
-    if app.runtime.lock().expect("Desktop state").active.is_some() {
+    if !chat && app.runtime.lock().expect("Desktop state").active.is_some() {
         return Err(paused());
     }
+    let policy = prefs.policy.clone();
     // This fixture has no authoritative local calendar or process memory feed.
     // Policies requiring either sensor are enforced by declining the run.
     if policy.quiet_hours.is_some() || policy.max_worker_mem_gib.is_some() {
@@ -157,7 +231,7 @@ pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) ->
         .map_err(|_| unavailable())?
         .clone();
     let mut governor = Governor::new(policy, ledger).map_err(bridge_error)?;
-    let mut sensors = fixture.sensors.clone();
+    let mut sensors = source.sensors;
     sensors.ram_observed_at = sensors.ram_available_bytes.map(|_| clock());
     governor.set_sensors(sensors);
     governor.enable_locally(true);
@@ -167,9 +241,7 @@ pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) ->
     {
         return Err(paused());
     }
-    app.data.child(MODEL, false).map_err(bridge_error)?;
-    let model = app.profile.join(MODEL);
-    kvalah_platform::interpreter(&fixture.python).map_err(|_| unavailable())?;
+    kvalah_platform::interpreter(&source.python).map_err(|_| unavailable())?;
     let python_root = app
         .public
         .parent()
@@ -179,7 +251,7 @@ pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) ->
         .map_err(|_| unavailable())?;
     let published = lab
         .coordinator
-        .desktop_open_publication(fixture.model_files_digest, 4, ARTIFACT_LIMIT)
+        .desktop_open_publication(source.sha, 16, ARTIFACT_LIMIT)
         .await
         .map_err(bridge_error)?;
     if request
@@ -192,14 +264,13 @@ pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) ->
             "The requested composition is no longer active",
         ));
     }
-    let mut config = Config::new(fixture.python.clone(), python_root);
+    let mut config = Config::new(source.python, python_root);
     config.test_backend = true;
-    config.fusion_model_dir = Some(model);
+    config.fusion_model_dir = Some(source.model);
     if cfg!(unix) {
         config.test_unix_guard = Some(std::env::current_exe().map_err(|_| unavailable())?);
     }
     let cancel = lab.stop.child_token();
-    let stream = request.stream;
     let (sender, receiver) = mpsc::channel(16);
     let events = sender.clone();
     let work = Work {
@@ -216,6 +287,27 @@ pub(super) async fn start(app: &App, lab: &Lab, policy: Policy, input: Value) ->
         let _guard = guard;
         execute(work)
     });
+    Ok(Launch {
+        events: receiver,
+        sender,
+        done: job,
+        cancel,
+    })
+}
+
+pub(super) async fn start(
+    app: &App,
+    lab: &Lab,
+    prefs: &Preferences,
+    input: Value,
+) -> ApiResult<Run> {
+    let stream = input["stream"] == true;
+    let Launch {
+        events: receiver,
+        sender,
+        done: job,
+        cancel,
+    } = launch(app, lab, prefs, input, false).await?;
     if stream {
         let stop = cancel.clone();
         tokio::spawn(async move {

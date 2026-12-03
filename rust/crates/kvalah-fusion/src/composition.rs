@@ -130,7 +130,7 @@ pub struct Scores {
     pub experts: Vec<ExpertScore>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct ExpertScore {
     pub key: String,
     pub control_nll: f64,

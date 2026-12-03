@@ -26,6 +26,61 @@ fn rows(
 }
 
 impl Coordinator {
+    pub async fn desktop_restore_compositions(
+        &self,
+    ) -> Result<kvalah_fusion::composition::jobs::Queue> {
+        kvalah_fusion::composition::jobs::Queue::restore(self.store.clone()).await
+    }
+
+    pub fn desktop_compositions(&self) -> CompositionRegistry {
+        CompositionRegistry::new(self.store.clone())
+    }
+
+    pub async fn desktop_put_composition_parameter(
+        &self,
+        bytes: Vec<u8>,
+        digest: Sha256Digest,
+    ) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > 64 << 20 || crate::sha256(&bytes) != digest {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "Composition parameter artifact differs from the Sidecar result",
+            ));
+        }
+        self.store
+            .publish_fusion(
+                kvalah_storage::Artifact {
+                    sha256: digest,
+                    bytes: bytes.len() as u64,
+                },
+                std::io::Cursor::new(bytes),
+            )?
+            .resolve()
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn desktop_composition_parameter(
+        &self,
+        digest: Sha256Digest,
+    ) -> Result<std::fs::File> {
+        self.store
+            .fusion_cas()?
+            .resolve()
+            .await?
+            .open_digest(digest, 64 << 20)
+    }
+    pub async fn desktop_export_expert(
+        &self,
+        id: String,
+        version: u64,
+    ) -> Result<(Value, std::fs::File)> {
+        let signer = self.identity.clone();
+        self.desktop_experts()
+            .export(id, version, |manifest| signer.sign(manifest))
+            .await
+    }
+
     pub async fn desktop_record_expert_measurement(
         &self,
         id: String,

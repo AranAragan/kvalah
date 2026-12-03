@@ -394,10 +394,13 @@ async fn route(
                 app.text("prov.openaiName")
             };
             if path == "/api/models" {
-                let models = provider
-                    .models()
-                    .await
-                    .map_err(|e| ApiError::model(e, 10))?;
+                let mut published = app.compute.published_chat_models(&app).await;
+                let mut models = match provider.models().await {
+                    Ok(models) => models,
+                    Err(error) if published.is_empty() => return Err(ApiError::model(error, 10)),
+                    Err(_) => Vec::new(),
+                };
+                models.append(&mut published);
                 Ok(ok(json!({"provider":kind,"label":label,"models":models})))
             } else {
                 let mut health = provider.health().await.unwrap_or_else(

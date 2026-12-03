@@ -1,6 +1,8 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
+mod composition;
 mod datasets;
 mod evaluation;
+mod expert_admin;
 mod fusion_admin;
 mod fusion_builder;
 mod fusion_generation;
@@ -209,6 +211,7 @@ struct Lab {
     fusion_generation: Option<fusion_generation::Fixture>,
     generator: Arc<Semaphore>,
     smoke_gate: Arc<Semaphore>,
+    compositions: Arc<composition::Manager>,
     generation_ledger: Arc<std::sync::Mutex<kvalah_governor::Ledger>>,
 }
 
@@ -423,6 +426,48 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 }
 
 impl DesktopCompute {
+    pub async fn published_chat_models(&self, app: &App) -> Vec<Value> {
+        let state = self.inner.lock().await;
+        if !state.preferences.enabled || !state.preferences.fusion {
+            return Vec::new();
+        }
+        let Some(lab) = state.lab.as_ref().filter(|lab| lab.active()) else {
+            return Vec::new();
+        };
+        let Ok(model) = fusion_generation::model_digest(app, lab, &state.preferences) else {
+            return Vec::new();
+        };
+        let coordinator = lab.coordinator.clone();
+        drop(state);
+        let Ok(published) = coordinator
+            .desktop_open_publication(model, 16, 1 << 20)
+            .await
+        else {
+            return Vec::new();
+        };
+        let hash = published.composition.hash.to_string();
+        vec![
+            json!({"name":format!("fusion:{hash}"),"label":format!("Expert Fusion · {}",&hash[..12]),"fusion":true}),
+        ]
+    }
+
+    pub async fn chat_generation(
+        &self,
+        app: &App,
+        input: Value,
+    ) -> ApiResult<fusion_generation::Launch> {
+        let state = self.inner.lock().await;
+        if !state.preferences.enabled || !state.preferences.fusion {
+            return Err(disabled());
+        }
+        let lab = state
+            .lab
+            .as_ref()
+            .filter(|lab| lab.active())
+            .ok_or_else(unavailable)?;
+        fusion_generation::launch(app, lab, &state.preferences, input, true).await
+    }
+
     pub fn open(profile: &Directory) -> io::Result<Self> {
         let fixture_mode =
             std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
@@ -561,10 +606,12 @@ impl DesktopCompute {
         }
         let stop = app.shutdown.child_token();
         let smoke_gate = Arc::new(Semaphore::new(1));
+        let compositions = Arc::new(composition::Manager::default());
         let task = tokio::spawn({
             let coordinator = coordinator.clone();
             let stop = stop.clone();
             let smoke_gate = smoke_gate.clone();
+            let manager = compositions.clone();
             let app = Arc::downgrade(app);
             async move {
                 let serve = async {
@@ -574,7 +621,8 @@ impl DesktopCompute {
                 };
                 tokio::join!(
                     serve,
-                    smoke::supervise(app, coordinator.clone(), smoke_gate, stop.clone())
+                    smoke::supervise(app.clone(), coordinator.clone(), smoke_gate, stop.clone()),
+                    composition::supervise(app, coordinator.clone(), manager, stop.clone()),
                 )
                 .0
             }
@@ -590,6 +638,7 @@ impl DesktopCompute {
             fusion_generation: fixture.fusion_generation,
             generator: Arc::new(Semaphore::new(1)),
             smoke_gate,
+            compositions,
             generation_ledger: Arc::default(),
         })
     }
@@ -979,16 +1028,17 @@ impl DesktopCompute {
                 return Err(disabled());
             }
             (&Method::GET, "fusion/inputs" | "fusion/state") => {
-                let coordinator = state
+                let lab = state
                     .lab
                     .as_ref()
                     .filter(|lab| lab.active())
-                    .ok_or_else(unavailable)?
-                    .coordinator
-                    .clone();
+                    .ok_or_else(unavailable)?;
+                let coordinator = lab.coordinator.clone();
+                let compositions = lab.compositions.clone();
                 let prefs = state.preferences.clone();
                 drop(state);
-                let builder = fusion_builder::inputs(&coordinator, &prefs).await?;
+                let mut builder = fusion_builder::inputs(&coordinator, &prefs).await?;
+                builder["composition_runs"] = json!(compositions.catalog(&coordinator).await?);
                 if route == "fusion/inputs" {
                     builder
                 } else {
@@ -998,6 +1048,40 @@ impl DesktopCompute {
                         .map_err(bridge_error)?;
                     view["builder"] = builder;
                     view
+                }
+            }
+            (
+                &Method::POST,
+                "fusion/estimate"
+                | "fusion/expert/create"
+                | "fusion/expert/export"
+                | "fusion/compose"
+                | "fusion/composition-control",
+            ) => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                let coordinator = lab.coordinator.clone();
+                let compositions = lab.compositions.clone();
+                let stop = lab.stop.child_token();
+                let prefs = state.preferences.clone();
+                drop(state);
+                match route {
+                    "fusion/estimate" => {
+                        expert_admin::estimate(&coordinator, &prefs, input).await?
+                    }
+                    "fusion/expert/create" => {
+                        expert_admin::create(app, &coordinator, &prefs, input).await?
+                    }
+                    "fusion/expert/export" => expert_admin::export(&coordinator, input).await?,
+                    "fusion/compose" => {
+                        compositions
+                            .start(app, &prefs, &coordinator, input, stop)
+                            .await?
+                    }
+                    _ => compositions.control(&coordinator, input).await?,
                 }
             }
             (
@@ -1056,8 +1140,7 @@ impl DesktopCompute {
                     .filter(|lab| lab.active())
                     .ok_or_else(unavailable)?;
                 let generation =
-                    fusion_generation::start(app, lab, state.preferences.policy.clone(), input)
-                        .await?;
+                    fusion_generation::start(app, lab, &state.preferences, input).await?;
                 drop(state);
                 return generation.response().await;
             }

@@ -107,12 +107,46 @@ impl Directory {
         result.and(cleanup)
     }
 
+    pub fn create_verified(
+        &self,
+        name: &str,
+        mut source: impl std::io::Read,
+        expected: kvalah_core::Sha256Digest,
+        limit: u64,
+    ) -> Result<()> {
+        let name = member(name)?;
+        let staging = files::random_name("verified")?;
+        let mut dest = files::create_file(&self.0, &staging)?;
+        let copied = files::stream(&mut source, &mut dest, limit).and_then(|(sha, _)| {
+            if sha != expected {
+                return Err(err(
+                    ErrorCode::HashMismatch,
+                    "exported file differs from the verified source",
+                ));
+            }
+            dest.sync_all().map_err(io_error)
+        });
+        drop(dest);
+        let published = copied.and_then(|()| {
+            self.0
+                .hard_link(&staging, &self.0, name)
+                .map_err(io_error)?;
+            files::sync_directory(&self.0)
+        });
+        published.and(self.0.remove_file(&staging).map_err(io_error))
+    }
+
     pub fn remove(&self, name: &str) -> Result<()> {
         match self.0.remove_file(member(name)?) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_error(e)),
             Ok(()) => files::sync_directory(&self.0),
         }
+    }
+
+    pub fn remove_empty_directory(&self, name: &str) -> Result<()> {
+        self.0.remove_dir(member(name)?).map_err(io_error)?;
+        files::sync_directory(&self.0)
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {

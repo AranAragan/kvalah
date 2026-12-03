@@ -38,6 +38,7 @@ pub struct Selection {
     pub context: usize,
     pub tokenizer: Sha256Digest,
     pub bytes: Vec<u8>,
+    pub groups: BTreeMap<[u8; 32], &'static str>,
 }
 
 /// Read a contiguous window from a previously audited, immutable manifest.
@@ -260,6 +261,7 @@ fn scan(
         tokens: output_tokens,
         context,
         tokenizer,
+        groups: group_split,
         bytes: selected
             .map(|split| canonical(&json!({"split":split,"rows":output}), MAX_PAYLOAD))
             .transpose()?

@@ -56,6 +56,7 @@ pub struct Attempt {
     generation: u64,
 }
 
+#[derive(Clone)]
 pub struct Queue {
     store: Storage,
 }
@@ -136,6 +137,23 @@ impl Queue {
     pub async fn get(&self, id: String) -> Result<Job> {
         self.store
             .read(Store::Fusion, move |db| job(db, &id))?
+            .resolve()
+            .await
+    }
+
+    pub async fn list(&self) -> Result<Vec<Job>> {
+        self.store
+            .read(Store::Fusion, |db| {
+                let mut stmt = db
+                    .prepare(
+                        "SELECT id FROM fusion_composition_runs ORDER BY created DESC,id LIMIT 128",
+                    )
+                    .map_err(sql_error)?;
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(sql_error)?
+                    .map(|row| job(db, &row.map_err(sql_error)?))
+                    .collect()
+            })?
             .resolve()
             .await
     }

@@ -518,6 +518,60 @@ impl Registry {
             .await
     }
 
+    pub async fn register_initialized(
+        &self,
+        id: String,
+        spec: Spec,
+        mut file: File,
+        at: Timestamp,
+    ) -> Result<ExpertVersion> {
+        validate_id(&id)?;
+        let weight = if spec.storage == WeightStorage::File {
+            let weight = file_artifact(&mut file, &spec)?;
+            self.store
+                .publish_fusion_weight(weight.artifact, file)?
+                .resolve()
+                .await?;
+            weight
+        } else {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(BUFFER_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| {
+                    error(
+                        ErrorCode::Unavailable,
+                        "Initial checkpoint could not be read",
+                    )
+                })?;
+            let weight = buffer_artifact(&bytes, &spec)?;
+            self.store
+                .publish_fusion(weight.artifact, Cursor::new(bytes))?
+                .resolve()
+                .await?;
+            weight
+        };
+        self.store
+            .transaction(Store::Fusion, move |db| {
+                register_row(db, &id, &spec, at)?;
+                change(db, &id, Status::Created, Status::Provisioning, at)?;
+                remember_layout(db, &weight)?;
+                append(
+                    db,
+                    &id,
+                    1,
+                    (weight.artifact.sha256, weight.frozen),
+                    None,
+                    json!({"kind":"canonical_init"}),
+                    at,
+                )?;
+                change(db, &id, Status::Provisioning, Status::Ready, at)?;
+                find(db, &id, None)
+            })?
+            .resolve()
+            .await
+    }
+
     pub async fn training_base(&self, id: String) -> Result<ExpertVersion> {
         self.store
             .read(Store::Fusion, move |db| training_base(db, &id))?

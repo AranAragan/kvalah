@@ -145,6 +145,15 @@ pub fn start(
             config["model"] = json!(model)
         }
         config["agent"] = json!(request["agent"] != false);
+        if config["model"]
+            .as_str()
+            .is_some_and(|model| model.starts_with("fusion:"))
+        {
+            if request["nodeId"].is_string() {
+                return Err(ApiError::blocked("FORBIDDEN_SCOPE"));
+            }
+            config["agent"] = json!(false);
+        }
         if config["agent"] == true && config["context"].as_u64().unwrap_or(0) < 8192 {
             return Err(ApiError::bad("srv.contextTooSmall"));
         }
@@ -425,6 +434,9 @@ async fn turn(
     let model = config["model"]
         .as_str()
         .ok_or_else(|| ApiError::bad("srv.badProvider"))?;
+    if let Some(hash) = model.strip_prefix("fusion:") {
+        return fusion_turn(app, chat, config, (run, hash), user, send, cancel).await;
+    }
     let endpoint = settings::endpoint(config);
     let base = endpoint.base.clone();
     let setup = profile.now();
@@ -463,4 +475,95 @@ async fn turn(
         user,
     )
     .await
+}
+
+async fn fusion_turn(
+    app: &App,
+    chat: &mut Value,
+    config: &Value,
+    identity: (&str, &str),
+    user: Value,
+    send: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+) -> ApiResult<String> {
+    let (run, hash) = identity;
+    if user["attachments"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|value| value["kind"] == "image"))
+    {
+        return Err(ApiError::bad("srv.noVision"));
+    }
+    let turns = history(app, chat, false)
+        .into_iter()
+        .filter(|message| {
+            matches!(
+                message["role"].as_str(),
+                Some("system" | "user" | "assistant")
+            ) && message.get("tool_calls").is_none()
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|message| json!({"role":message["role"],"content":message["content"]}))
+        .collect::<Vec<_>>();
+    let mut turns = turns.into_iter().rev().take(63).collect::<Vec<_>>();
+    turns.reverse();
+    if turns
+        .first()
+        .is_some_and(|line| line["role"] == "assistant")
+    {
+        turns.remove(0);
+    }
+    let mut work = app
+        .compute
+        .chat_generation(
+            app,
+            json!({"hash":hash,"messages":turns,"stream":true,
+        "max_length":config["context"].as_u64().unwrap_or(256),"max_new_tokens":64}),
+        )
+        .await?;
+    let _cancel_guard = work.cancel.clone().drop_guard();
+    let assistant_id = id()?;
+    let events = [
+        json!({"type":"start","runId":run,"user":user,"title":chat["title"],"model":config["model"],"toolMode":null}),
+        json!({"type":"message","message":{"id":assistant_id,"role":"assistant","content":"","time":clock()}}),
+    ];
+    for event in events {
+        if send.send(event).await.is_err() {
+            work.cancel.cancel();
+            break;
+        }
+    }
+    let result = loop {
+        tokio::select! {
+            _=cancel.cancelled()=>{
+                work.cancel.cancel();
+                let _=work.done.await;
+                return Ok("cancelled".into());
+            },
+            reply=&mut work.done=>break reply.map_err(|_|ApiError::internal())??,
+            Some(event)=work.events.recv()=>{
+                if event["type"]=="text" && send.send(json!({"type":"content","id":assistant_id,"text":event["text"]})).await.is_err(){
+                    work.cancel.cancel();
+                }
+            }
+        }
+    };
+    let content = result["text"].as_str().ok_or_else(ApiError::internal)?;
+    let reason = if result["stop_reason"] == "eos" {
+        "stop"
+    } else {
+        "length"
+    };
+    let stats = json!({"tokens":result["generated_tokens"],"promptTokens":result["prompt_tokens"],"seconds":result["elapsed_s"],
+        "expertSelections":result["expert_selections"],"stopReason":result["stop_reason"]});
+    messages(chat).push(json!({"id":assistant_id,"role":"assistant","content":content,"time":clock(),"stats":stats,
+        "fusion":{"hash":result["hash"],"expert_selections":result["expert_selections"],"stop_reason":result["stop_reason"]}}));
+    let _ = send
+        .send(json!({"type":"content","id":assistant_id,"text":content}))
+        .await;
+    let _ = send
+        .send(json!({"type":"stats","id":assistant_id,"stats":stats}))
+        .await;
+    Ok(reason.to_owned())
 }

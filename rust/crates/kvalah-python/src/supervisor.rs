@@ -228,6 +228,10 @@ enum PermitMode {
         last: u64,
         waiting: bool,
     },
+    Sequence {
+        steps: VecDeque<u64>,
+        waiting: bool,
+    },
     Worker {
         max_step: u64,
         next_min: u64,
@@ -333,6 +337,12 @@ impl Shared {
                         last,
                         waiting,
                     } if step == next.saturating_sub(1) && step <= *last && !*waiting => {
+                        *waiting = true;
+                        bounded(&mut state.events, m);
+                    }
+                    PermitMode::Sequence { steps, waiting }
+                        if steps.front() == Some(&step) && !*waiting =>
+                    {
                         *waiting = true;
                         bounded(&mut state.events, m);
                     }
@@ -759,6 +769,107 @@ impl Supervisor {
         )
     }
 
+    /// CPU composition jobs may use only verified sources staged by the caller.
+    pub fn begin_fusion_composition(
+        &self,
+        directory: &Path,
+        mut args: Value,
+        validation_rows: &[usize],
+    ) -> Result<(Request, usize), Error> {
+        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let scope = || Error::new("FORBIDDEN");
+        let invalid = || Error::new("INVALID_SCHEMA");
+        let path = directory.canonicalize().map_err(|_| scope())?;
+        if path.parent() != Some(root) || !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(scope());
+        }
+        let stage = args["stage"].as_str().map(str::to_owned);
+        let fit = matches!(stage.as_deref(), Some("router" | "loop"));
+        if stage.is_some() && !fit {
+            return Err(invalid());
+        }
+        let context = args["max_length"]
+            .as_u64()
+            .filter(|n| (2..=512).contains(n))
+            .ok_or_else(invalid)?;
+        let mut stream_digests = std::collections::BTreeSet::new();
+        let sources = args["experts"]
+            .as_array_mut()
+            .filter(|v| (1..=16).contains(&v.len()))
+            .ok_or_else(invalid)?;
+        let count = sources.len() as u64;
+        if !fit
+            && (validation_rows.len() != count as usize
+                || validation_rows.iter().any(|n| !(1..=32).contains(n)))
+        {
+            return Err(invalid());
+        }
+        for (i, source) in sources.iter_mut().enumerate() {
+            if !source["spec"].is_object() || !source["sha256"].is_string() {
+                return Err(invalid());
+            }
+            let name = format!("expert-{i}.safetensors");
+            private_work(&path, &name)?;
+            source["checkpoint"] = json!(path.join(name));
+            let lane = if fit { "train" } else { "validation" };
+            let field = format!("{lane}_sha256");
+            let digest = source[&field]
+                .as_str()
+                .ok_or_else(invalid)?
+                .parse::<kvalah_core::Sha256Digest>()
+                .map_err(|_| invalid())?;
+            stream_digests.insert(*digest.as_bytes());
+            let file = format!("{lane}-{i}.json");
+            private_work(&path, &file)?;
+            source[lane] = json!(path.join(file));
+        }
+        for (scope_name, key) in [("router", "router_weights"), ("loop", "loop_weights")] {
+            let digest = args[scope_name]["sha256"].clone();
+            if digest.is_null() {
+                args[key] = Value::Null;
+            } else {
+                let file = format!("{scope_name}.safetensors");
+                private_work(&path, &file)?;
+                args[key] = json!({"file":path.join(file),"sha256":digest});
+            }
+        }
+        let mut permits = (0..=count).collect::<VecDeque<_>>();
+        if fit {
+            let steps = args["steps"]
+                .as_u64()
+                .filter(|n| (2..=128).contains(n))
+                .ok_or_else(invalid)?;
+            let streams = stream_digests.len() as u64;
+            permits.extend((1..=steps).map(|step| streams + step));
+            let file = path.join("fitted.safetensors");
+            if file.symlink_metadata().is_ok()
+                || file.with_extension("partial").symlink_metadata().is_ok()
+            {
+                return Err(scope());
+            }
+            args["output"] = json!(file);
+        } else {
+            for (i, &rows) in validation_rows.iter().enumerate() {
+                permits.extend((0..rows as u64).map(|step| count + i as u64 + 1 + step));
+            }
+        }
+        args["backend"] = json!("torch-cpu-test");
+        args["paths"] = json!({"model_dir":model});
+        args["max_length"] = json!(context);
+        let total = permits.len();
+        let command = if fit { "fusion_fit" } else { "fusion_compare" };
+        let request = self.begin_frame(
+            command,
+            args,
+            PermitMode::Sequence {
+                steps: permits,
+                waiting: false,
+            },
+        )?;
+        Ok((request, total))
+    }
+
     /// Paired Validation of the local tiny fixture. Paths are supplied by the supervisor.
     pub fn begin_fusion_validation(
         &self,
@@ -1011,6 +1122,11 @@ impl Request {
             {
                 shared.send(json!({"cmd":"permit","id":self.id}))?;
                 *next += 1;
+                *waiting = false;
+            }
+            PermitMode::Sequence { steps, waiting } if *waiting && steps.front() == Some(&step) => {
+                shared.send(json!({"cmd":"permit","id":self.id}))?;
+                steps.pop_front();
                 *waiting = false;
             }
             PermitMode::Evaluation {
