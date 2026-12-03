@@ -284,8 +284,23 @@ async fn native_tools_mutate_only_after_plan_and_restore_byte_checkpoint() {
     tools
         .undo(&mut chat, applied["files"][0]["changeId"].as_str().unwrap())
         .unwrap();
-    tools.undo(&mut chat, id).unwrap();
+    let report = project.join(
+        chat["workflow"]["managedFiles"]["STATUS.md"]
+            .as_str()
+            .unwrap(),
+    );
+    let saved = report.with_extension("saved");
+    fs::rename(&report, &saved).unwrap();
+    fs::create_dir(&report).unwrap();
+    let undo = tools.undo(&mut chat, id).unwrap();
+    assert_eq!(undo["workflowReportPending"], true);
+    assert_eq!(chat["workflow"]["managedReportPending"], true);
+    assert!(tools.undo(&mut chat, id).is_err());
     assert_eq!(fs::read(&file).unwrap(), raw);
+    fs::remove_dir(&report).unwrap();
+    fs::rename(&saved, &report).unwrap();
+    tools.save_workflow(&mut chat).unwrap();
+    assert!(chat["workflow"].get("managedReportPending").is_none());
     assert!(!project.join("subfolder/created.txt").exists());
     let allowed = Fixture {
         allow: true,

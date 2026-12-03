@@ -63,16 +63,37 @@ try{
       assert.deepEqual(changed,after);
       assert.equal(git(['rev-list','--count','HEAD']),'2');
       const observed=(await runtime.api('/api/project?chatId='+room.id)).body;
+      const blockedReport=mode==='rust'&&!rows.some(row=>row.report_pending_persists);
+      let report,backup,reportPendingPersists=false;
+      if(blockedReport){
+        report=path.join(project,observed.workflow.managedFiles['STATUS.md']);
+        backup=report+'.fixture-saved';
+        await fs.rename(report,backup);
+        await fs.mkdir(report);
+      }
       const check=await runtime.api('/api/project/undo',{chatId:room.id,changeId:observed.workflow.changes.at(-1).id});
       assert.equal(check.status,200,JSON.stringify(check.body));
       const undone=await fs.readFile(file);
       assert.deepEqual(undone,before);
+      if(blockedReport){
+        assert.equal(check.body.workflowReportPending,true);
+        await fs.rmdir(report);
+        await fs.rename(backup,report);
+        await runtime.stop(); runtime=null;
+        runtime=await startNative(exe,{data,env});
+        const reopened=(await runtime.api('/api/project?chatId='+room.id)).body;
+        assert.equal(reopened.workflow.managedReportPending,true);
+        assert.equal(reopened.workflow.changes.at(-1).undone,true);
+        assert.equal((await runtime.api('/api/project/undo',{chatId:room.id,changeId:observed.workflow.changes.at(-1).id})).status,400);
+        assert.deepEqual(await fs.readFile(file),before);
+        reportPendingPersists=true;
+      }
       const timings=runtime.log().split(/\r?\n/).flatMap(line=>{
         try {const parsed=JSON.parse(line);return ['agent_timings','desktop_control_ipc'].includes(parsed.event)?[parsed]:[];}catch{return [];}
       });
       rows.push({mode,duration_ms:duration,http_first_event_ms:first,
         calls:events.filter(e=>e.type==='tool').map(e=>e.name),approvals,effects:[sum(before),sum(changed),sum(undone)],
-        provider_calls:upstream.requests.filter(row=>row.url==='/api/chat').length,commit_count:2,timings});
+        provider_calls:upstream.requests.filter(row=>row.url==='/api/chat').length,commit_count:2,timings,report_pending_persists:reportPendingPersists});
     }finally{await runtime?.stop();await upstream.close();}
   }
   const [reference,...compared]=rows;

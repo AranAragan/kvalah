@@ -532,6 +532,9 @@ impl ToolWorkspace {
                 )?;
             }
         }
+        if let Some(workflow) = w.as_object_mut() {
+            workflow.remove("managedReportPending");
+        }
         Ok(())
     }
 
@@ -795,9 +798,15 @@ impl ToolWorkspace {
             .map_err(|e| io::Error::other(format!("restore file: {e}")))?;
         chat["workflow"]["changes"][index]["undone"] = json!(true);
         workflow::dirty(chat, &format!("Restored file: {original}"));
-        self.save_workflow(chat)
-            .map_err(|e| io::Error::other(format!("save restored workflow: {e}")))?;
-        Ok(json!({"restored":original}))
+        // A derived status file may be held open after the requested content
+        // was restored. Let Desktop persist the completed undo and regenerate
+        // the report during normal workflow preparation.
+        let mut result = json!({"restored":original});
+        if self.save_workflow(chat).is_err() {
+            chat["workflow"]["managedReportPending"] = json!(true);
+            result["workflowReportPending"] = json!(true);
+        }
+        Ok(result)
     }
 
     async fn apply(
