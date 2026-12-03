@@ -26,6 +26,113 @@ fn rows(
 }
 
 impl Coordinator {
+    pub async fn desktop_record_expert_measurement(
+        &self,
+        id: String,
+        version: u64,
+        split: kvalah_fusion::evaluation::Split,
+        binding: Value,
+        mut measurement: Value,
+    ) -> Result<Value> {
+        let expert = self
+            .desktop_experts()
+            .get(id.clone(), Some(version))
+            .await?;
+        let cp = expert
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| err(ErrorCode::Conflict, "Expert has no checkpoint"))?;
+        let checkpoint = cp.hash.to_string();
+        if measurement["checkpoint_sha256"] != checkpoint
+            || binding["checkpoint_sha256"] != checkpoint
+            || binding["dataset_manifest_sha256"] != json!(expert.spec.dataset_sha256)
+            || binding["model_sha256"] != json!(expert.spec.base.backbone_sha256)
+            || measurement["model_sha256"] != binding["model_sha256"]
+            || binding["expected_tokens"] != measurement["tokens"]
+            || !measurement["tokens"].as_u64().is_some_and(|n| n > 0)
+            || !measurement["nll"]
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && n > 0.)
+        {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "Measurement differs from the immutable expert contract",
+            ));
+        }
+        let at = self.now();
+        let signer = self.identity.clone();
+        self.store.transaction(Store::Fusion,move|db|{
+            let stored:String=db.query_row("SELECT hash FROM checkpoints WHERE expert=? AND version=?",params![id,version],|r|r.get(0)).map_err(sql_error)?;
+            if stored!=checkpoint{return Err(err(ErrorCode::Stale,"Expert checkpoint changed during measurement"));}
+            let canonical=crate::canonical;
+            let sha=crate::sha256;
+            let record=crate::record;
+            if split==kvalah_fusion::evaluation::Split::Test{
+                let assignment=json!({"manifest":binding,"signature":signer.sign(&binding)?});
+                let receipt=json!({"format":"kvalah-expert-fusion/v1","kind":"local-evaluation-receipt","assignment_sha256":sha(&canonical(&assignment)?),
+                    "split":"test","measurement":measurement});
+                let document=json!({"format":"kvalah-fusion-local-test-evidence/1","identity_scope":"rust-coordinator",
+                    "coordinator_signing_key":signer.public,"assignment":assignment,
+                    "receipt":{"manifest":receipt,"signature":signer.sign(&receipt)?}});
+                let hash=sha(&canonical(&document)?);
+                db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('kvalah_rust_signing_public',?)",[&signer.public]).map_err(sql_error)?;
+                let key:String=db.query_row("SELECT value FROM settings WHERE key='kvalah_rust_signing_public'",[],|r|r.get(0)).map_err(sql_error)?;
+                if key!=signer.public{return Err(err(ErrorCode::BadSignature,"Laboratory signing identity changed"));}
+                db.execute("INSERT OR IGNORE INTO fusion_expert_test_measurements_v1 VALUES(?,?,?,?,?)",
+                    params![hash.to_string(),id,version,record(&document)?,at]).map_err(sql_error)?;
+                measurement["id"]=json!(hash);
+            } else {
+                let proof=json!({"binding":binding,"measurement":measurement});
+                measurement["coordinator_signature"]=json!(signer.sign(&proof)?);
+                let hash=sha(&canonical(&json!({"id":id,"version":version,"measurement":measurement}))?);
+                db.execute("INSERT OR IGNORE INTO expert_measurements_v1 VALUES(?,?,?,?,?)",
+                    params![hash.to_string(),id,version,record(&measurement)?,at]).map_err(sql_error)?;
+            }
+            Ok(measurement)
+        })?.resolve().await
+    }
+
+    pub async fn desktop_fusion_inputs(&self, tokenizer: Option<String>) -> Result<Value> {
+        let datasets=self.read(move|db|rows(db,"SELECT id,manifest_hash,manifest FROM datasets ORDER BY created_at DESC,id LIMIT 256",[],|r|{
+            let data=decode::<Value>(&r.get::<_,String>(2)?).unwrap_or_default();
+            Ok(json!({"id":r.get::<_,String>(0)?,"manifest_hash":r.get::<_,String>(1)?,"tokenizer_hash":data["tokenizer_hash"],
+                "group_audited":data["group_audit"].is_object(),"license":data["license"],"max_length":data["max_length"],
+                "split_counts":data["split_counts"],"tokens_by_split":data["tokens_by_split"],"profile_id":data["profile_id"],
+                "compatible":tokenizer.as_deref().is_some_and(|t|data["tokenizer_hash"]==t)}))
+        })).await?;
+        self.store.read(Store::Fusion,move|db|{
+            let training=if exists(db,"runs")?{rows(db,"SELECT id,expert,status,config,created,failure FROM runs ORDER BY created DESC LIMIT 128",[],|r|{
+                Ok(json!({"id":r.get::<_,String>(0)?,"expert_id":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,
+                    "config":decode::<Value>(&r.get::<_,String>(3)?).unwrap_or_default(),"created":r.get::<_,u64>(4)?,"failure":r.get::<_,Option<String>>(5)?}))
+            })?}else{Vec::new()};
+            let calibrations=if exists(db,"fusion_memory_calibrations_v1")?{rows(db,"SELECT id,profile_key,device,record,expires,trusted_at FROM fusion_memory_calibrations_v1 ORDER BY rowid DESC LIMIT 128",[],|r|{
+                Ok(json!({"id":r.get::<_,String>(0)?,"profile_key":r.get::<_,String>(1)?,"device_id":r.get::<_,String>(2)?,
+                    "record":decode::<Value>(&r.get::<_,String>(3)?).unwrap_or_default(),"expires":r.get::<_,u64>(4)?,"trusted_at":r.get::<_,Option<u64>>(5)?}))
+            })?}else{Vec::new()};
+            Ok(json!({"datasets":datasets.into_iter().filter(|d|d["compatible"]==true&&d["group_audited"]==true).collect::<Vec<_>>(),
+                "runs":training,"memory_calibrations":calibrations,"memory_profiles":[],"local_memory_profiles":[],"composition_runs":[]}))
+        })?.resolve().await
+    }
+
+    pub async fn desktop_dataset_id_for(&self, digest: Sha256Digest) -> Result<String> {
+        self.read(move |db| {
+            db.query_row(
+                "SELECT id FROM datasets WHERE manifest_hash=? ORDER BY id LIMIT 1",
+                [digest.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::DatasetRequired,
+                    "The pinned dataset is unavailable",
+                )
+            })
+        })
+        .await
+    }
+
     pub async fn desktop_register_device_variant(
         &self,
         device: DeviceId,

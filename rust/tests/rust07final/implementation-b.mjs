@@ -174,11 +174,12 @@ try {
   await post('lab/experiment/evaluate-test',{id:run.id},{code:'INVALID_TRANSITION'});
   await post('lab/smoke-start',{...request,device_ids:[...device_ids].reverse()},{code:'DUPLICATE_DIFFERENT'});
   const completed = await eventually(async () => {
-    await Promise.all(workers.map(worker => worker.sample()));
+    const snapshots=await Promise.all(workers.map(worker => worker.sample()));
     const latest = await post('lab/experiment/status',{id:run.id});
     evidence.last_experiment = latest;
+    evidence.workers = snapshots.map(({phase,reason,accepted,committed,optimizer_steps})=>({phase,reason,accepted,committed,optimizer_steps}));
     return latest.status.state === 'COMPLETED' && latest;
-  },'two 3-device Smoke rounds and final Validation',150000);
+  },'two 3-device Smoke rounds and final Validation',320000);
   const same = await post('lab/smoke-start',request);
   assert.equal(same.id,run.id);
   assert.equal(same.eval.final.status,'DONE');

@@ -437,7 +437,10 @@ impl Registry {
             if sha256(&canonical(&evidence, SPEC_LIMIT)?) != id {
                 return Err(error(ErrorCode::HashMismatch, "held-out Test evidence digest changed"));
             }
-            let public: String = db.query_row("SELECT json_extract(value,'$.publicKey') FROM settings WHERE key='signing'", [], |row| row.get(0))
+            let lookup=if evidence["identity_scope"]=="rust-coordinator" {
+                "SELECT value FROM settings WHERE key='kvalah_rust_signing_public'"
+            }else{"SELECT json_extract(value,'$.publicKey') FROM settings WHERE key='signing'"};
+            let public: String = db.query_row(lookup, [], |row| row.get(0))
                 .optional().map_err(sql_error)?.ok_or_else(|| error(ErrorCode::ModelUnverified, "legacy Test evidence signing identity missing"))?;
             if evidence["format"] != "kvalah-fusion-local-test-evidence/1" || evidence["coordinator_signing_key"] != public {
                 return Err(error(ErrorCode::BadSignature, "unexpected held-out Test signing identity"));

@@ -66,6 +66,42 @@ pub(super) fn can_continue(config: &Value) -> bool {
 }
 
 impl Coordinator {
+    pub async fn desktop_size_expert(
+        &self,
+        spec: Spec,
+        profile: String,
+        context: u64,
+    ) -> Result<Vec<Value>> {
+        let clock = self.clock.clone();
+        self.training_write(move|db,coord|{
+            let at=clock();
+            let mut stmt=coord.prepare("SELECT id,alias FROM devices WHERE state='active' ORDER BY id LIMIT 256").map_err(sql_error)?;
+            let mut workers=Vec::new();
+            for row in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(sql_error)? {
+                let (id,alias)=row.map_err(sql_error)?;
+                let id:DeviceId=id.parse()?;
+                let d=Device::get(coord,&id,false)?;
+                let model=match model_binding(coord,&d,&spec,&profile) {
+                    Ok(model)=>model,
+                    Err(e) if matches!(e.code,ErrorCode::ModelUnverified|ErrorCode::InvalidSchema) => continue,
+                    Err(e)=>return Err(e),
+                };
+                let req=memory::Request{expert:&spec,backend:model.backend,model:model.digest,layout:model.layout,
+                    steps:spec.training.local_steps,context,mask:None,weight_bytes:spec.bytes.saturating_add(64*1024),
+                    train_bytes:(spec.training.local_steps*spec.training.grad_accum*(context*12+100)).min(MAX_PAYLOAD as u64),result_bytes:spec.bytes};
+                let survey=snapshot(coord,&id,&d,at)?;
+                let calibration=if req.backend==memory::Backend::Mlx {
+                    memory::mlx_profile(&req,&survey).ok().map(|p|calibrated(db,&d,&id,&p,at)).transpose()?.flatten()
+                }else{None};
+                let busy=active(db,&id,at)?||other_load(db,coord,&id,at)?;
+                let fit=memory::assess(&req,&survey,calibration.as_ref().map(|(c,t)|(c,*t)),at.try_into()?,busy,None)?;
+                if fit.code.is_none(){workers.push(json!({"device_id":id,"alias":alias,"backend":req.backend,
+                    "required":fit.required,"available":fit.available,"calibrated":calibration.is_some()}));}
+            }
+            Ok(workers)
+        }).await
+    }
+
     pub async fn fusion_training_preview(&self, input: TrainingRequest) -> Result<Value> {
         self.training_ready()?;
         let materials = self.prepare_training(input, None).await?;

@@ -763,8 +763,18 @@ impl Supervisor {
     pub fn begin_fusion_validation(
         &self,
         directory: &Path,
+        args: Value,
+        rows: u64,
+    ) -> Result<Request, Error> {
+        self.begin_fusion_holdout(directory, args, rows, "validation")
+    }
+
+    pub fn begin_fusion_holdout(
+        &self,
+        directory: &Path,
         mut args: Value,
         rows: u64,
+        split: &str,
     ) -> Result<Request, Error> {
         let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
         let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
@@ -772,7 +782,8 @@ impl Supervisor {
             .canonicalize()
             .map_err(|_| Error::new("FORBIDDEN"))?;
         let object = args.as_object_mut().ok_or(Error::new("INVALID_SCHEMA"))?;
-        if !(1..=4096).contains(&rows)
+        if !matches!(split, "validation" | "test")
+            || !(1..=4096).contains(&rows)
             || dir.parent() != Some(root)
             || !object.keys().all(|k| {
                 matches!(
@@ -793,7 +804,7 @@ impl Supervisor {
             return Err(Error::new("FORBIDDEN"));
         }
         object.insert("backend".into(), json!("torch-cpu-test"));
-        object.insert("split".into(), json!("validation"));
+        object.insert("split".into(), json!(split));
         object.insert("retain_model".into(), json!(false));
         object.insert("paths".into(),json!({"model_dir":model,"checkpoint":dir.join("base.safetensors"),"rows":dir.join("rows.json")}));
         self.begin_frame(

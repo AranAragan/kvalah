@@ -21,7 +21,7 @@ const TOKENIZER_NAMES: [&str; 7] = [
     "tokenizer.model",
 ];
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationRequest {
     device_id: DeviceId,
@@ -175,7 +175,10 @@ fn catalog(tx: &Connection, id: &DeviceId, dataset: &str, backend: &Backend) -> 
 }
 
 impl Coordinator {
-    pub async fn start_evaluation(&self, request: EvaluationRequest) -> Result<Value> {
+    async fn evaluation_plan(
+        &self,
+        request: &EvaluationRequest,
+    ) -> Result<(Value, Value, Selection, Option<ExpertVersion>)> {
         self.evaluation_ready()?;
         if !matches!(request.backend, Backend::Cuda | Backend::Mlx) {
             return Err(err(
@@ -228,7 +231,78 @@ impl Coordinator {
                 .ok_or_else(|| err(ErrorCode::InvalidSchema, "choose an exact expert revision"))?;
             Some(registry.get(id, Some(version)).await?)
         };
-        let mut config = make_config(&request, &registered, &data, expert.as_ref())?;
+        let config = make_config(request, &registered, &data, expert.as_ref())?;
+        Ok((config, manifest, data, expert))
+    }
+
+    pub async fn preview_evaluation(&self, request: EvaluationRequest) -> Result<Value> {
+        let (mut config, manifest, data, expert) = self.evaluation_plan(&request).await?;
+        let mut artifacts = Vec::new();
+        if request.operation == EvaluationOperation::Evaluate {
+            let split = if request.split == Split::Test {
+                "test"
+            } else {
+                "validation"
+            };
+            for (kind, bytes) in [(split, data.bytes), ("manifest", canonical(&manifest)?)] {
+                let mut artifact = record_value(&StreamLayout::index(
+                    &mut Cursor::new(bytes),
+                    MAX_PAYLOAD as u64,
+                )?)?;
+                artifact["kind"] = json!(kind);
+                artifacts.push(artifact);
+            }
+        }
+        if let Some(expert) = expert.as_ref() {
+            let mut file = Registry::new(self.store.clone())
+                .open_checkpoint(expert)
+                .await?;
+            if request.operation == EvaluationOperation::Evaluate {
+                let layout =
+                    tokio::task::spawn_blocking(move || StreamLayout::index(&mut file, 32 << 30))
+                        .await
+                        .map_err(|_| {
+                            err(ErrorCode::Unavailable, "checkpoint indexing stopped")
+                        })??;
+                if config["checkpoint_sha256"] != json!(layout.sha256) {
+                    return Err(err(
+                        ErrorCode::HashMismatch,
+                        "Checkpoint differs from evaluation preview",
+                    ));
+                }
+                let mut artifact = record_value(&layout)?;
+                artifact["kind"] = json!("checkpoint");
+                artifacts.push(artifact);
+            }
+        }
+        config["artifacts"] = json!(artifacts);
+        let authority = self.identity.clone();
+        let clock = self.clock.clone();
+        self.evaluation_write(move |db, coord| {
+            let at = clock();
+            let device = Device::get(coord, &request.device_id, false)?;
+            let key = "00000000-0000-4000-8000-000000000000";
+            config["worker_signing_key"] = json!(device.key);
+            let assignment = prepare(config.clone(), &device, key, key, at)?;
+            let busy = active(db, &request.device_id, at)?
+                || training_busy(db, coord, &request.device_id, at)?;
+            let admission = assess(db, coord, &assignment, &device, at.try_into()?, busy, None)?;
+            let digest = sha256(&canonical(&config)?);
+            let mut preview = config;
+            preview["admission"] = record_value(&admission)?;
+            preview["profile_key"] = json!(sha256(&canonical(&preview["memory_profile"])?));
+            preview["contract_sha256"] = json!(digest);
+            preview["format"] = json!("kvalah-fusion-evaluation-preview/1");
+            preview["signature"] = json!(authority.sign(&preview)?);
+            Ok(preview)
+        })
+        .await
+    }
+
+    pub async fn start_evaluation(&self, request: EvaluationRequest) -> Result<Value> {
+        let (mut config, manifest, data, expert) = self.evaluation_plan(&request).await?;
+        let split = request.split;
+        let registry = Registry::new(self.store.clone());
         if request.operation == EvaluationOperation::Evaluate {
             let kind = if split == Split::Test {
                 "test"

@@ -14,6 +14,7 @@ use serde_json::json;
 
 #[cfg(feature = "local-cpu-validation")]
 pub mod cpu_validation;
+mod desktop;
 mod provision;
 mod upload;
 mod validation;

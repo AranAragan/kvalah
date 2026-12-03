@@ -1,6 +1,8 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
 mod datasets;
 mod evaluation;
+mod fusion_admin;
+mod fusion_builder;
 mod fusion_generation;
 mod mlx_conversion;
 mod model_assets;
@@ -882,8 +884,12 @@ impl DesktopCompute {
                             "Model changed since it was inspected",
                         ));
                     }
-                    lab.coordinator.desktop_register_variant(setup.profile_id.clone(),model.variant_id.clone(),model.files_digest,model.provenance.clone(),
-                        json!({"files":model.file_list,"architecture":model.architecture,"quantization":model.quantization,
+                    let synthetic_cpu = self.fixture_mode
+                        && setup.profile_id == preparation::TEST_PROFILE
+                        && model.variant_id == "cpu-test";
+                    lab.coordinator.desktop_register_variant(setup.profile_id.clone(),model.variant_id.clone(),model.files_digest,
+                        if synthetic_cpu {"verified".into()}else{model.provenance.clone()},
+                        json!({"files":model.file_list,"architecture":model.architecture,"quantization":model.quantization,"fixture":synthetic_cpu,
                             "pinned":model.pinned,"provenance_check":model.provenance_check})).await.map_err(bridge_error)?
                 }
             }
@@ -971,6 +977,77 @@ impl DesktopCompute {
             }
             (_, r) if r.starts_with("fusion/") && !state.preferences.fusion => {
                 return Err(disabled());
+            }
+            (&Method::GET, "fusion/inputs" | "fusion/state") => {
+                let coordinator = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?
+                    .coordinator
+                    .clone();
+                let prefs = state.preferences.clone();
+                drop(state);
+                let builder = fusion_builder::inputs(&coordinator, &prefs).await?;
+                if route == "fusion/inputs" {
+                    builder
+                } else {
+                    let mut view = coordinator
+                        .desktop_fusion_catalog()
+                        .await
+                        .map_err(bridge_error)?;
+                    view["builder"] = builder;
+                    view
+                }
+            }
+            (
+                &Method::POST,
+                "fusion/recommend"
+                | "fusion/version-evaluate"
+                | "fusion/memory-preflight"
+                | "fusion/preview"
+                | "fusion/start",
+            ) => {
+                let coordinator = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?
+                    .coordinator
+                    .clone();
+                let prefs = state.preferences.clone();
+                drop(state);
+                match route {
+                    "fusion/recommend" => {
+                        fusion_builder::recommend(&coordinator, &prefs, input).await?
+                    }
+                    "fusion/version-evaluate" => {
+                        fusion_admin::version_evaluate(app, &prefs, &coordinator, input).await?
+                    }
+                    "fusion/memory-preflight" => {
+                        fusion_admin::memory_preflight(&coordinator, input).await?
+                    }
+                    "fusion/start" => coordinator
+                        .start_fusion_training(
+                            fusion_admin::training_request(&input, &prefs, true)?,
+                            digest(
+                                &input,
+                                if input.get("request").is_some() {
+                                    "approved"
+                                } else {
+                                    "preview_sha256"
+                                },
+                            )?,
+                        )
+                        .await
+                        .map_err(bridge_error)?,
+                    _ => coordinator
+                        .fusion_training_preview(fusion_admin::training_request(
+                            &input, &prefs, false,
+                        )?)
+                        .await
+                        .map_err(bridge_error)?,
+                }
             }
             (&Method::POST, "fusion/generate") => {
                 let lab = state
@@ -1101,47 +1178,47 @@ impl DesktopCompute {
         input: Value,
     ) -> ApiResult<Value> {
         let coordinator = &lab.coordinator;
-        let value = match (&method, route) {
-            (&Method::GET, "lab/catalog") => coordinator.desktop_catalog().await,
-            (&Method::GET, "lab/events") | (&Method::POST, "lab/events") => coordinator
-                .desktop_events(input["after"].as_u64().unwrap_or(0), input["tail"] == true)
-                .await
-                .map(|events| json!(events)),
-            (&Method::POST, "lab/pairing") => {
-                let mut invitation = coordinator
-                    .create_pairing(input["alias"].as_str())
+        let value =
+            match (&method, route) {
+                (&Method::GET, "lab/catalog") => coordinator.desktop_catalog().await,
+                (&Method::GET, "lab/events") | (&Method::POST, "lab/events") => coordinator
+                    .desktop_events(input["after"].as_u64().unwrap_or(0), input["tail"] == true)
                     .await
-                    .map_err(bridge_error)?;
-                let code = invitation["code"].as_str().ok_or_else(ApiError::internal)?;
-                invitation["pairing"] = json!(pairing_uri(lab, code));
-                return Ok(invitation);
-            }
-            (&Method::POST, "lab/approve") => coordinator.approve_device(device(&input)?).await,
-            (&Method::POST, "lab/rename") => {
-                coordinator
-                    .rename_device(device(&input)?, string(&input, "alias")?)
-                    .await
-            }
-            (&Method::POST, "lab/import-artifact") => {
-                let kind = string(&input, "kind")?;
-                let encoded = input["content"]
-                    .as_str()
-                    .filter(|value| value.len() <= 16 << 20)
-                    .ok_or_else(invalid)?;
-                let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
-                coordinator
-                    .import_artifact(bytes, kind)
-                    .await
-                    .map(|artifact| json!(artifact))
-            }
-            (&Method::POST, "lab/drain") => {
-                coordinator
-                    .drain_device(device(&input)?, input["on"] != false)
-                    .await
-            }
-            (&Method::POST, "lab/revoke") => coordinator.revoke_device(device(&input)?).await,
-            (&Method::POST, "lab/device") => {
-                coordinator
+                    .map(|events| json!(events)),
+                (&Method::POST, "lab/pairing") => {
+                    let mut invitation = coordinator
+                        .create_pairing(input["alias"].as_str())
+                        .await
+                        .map_err(bridge_error)?;
+                    let code = invitation["code"].as_str().ok_or_else(ApiError::internal)?;
+                    invitation["pairing"] = json!(pairing_uri(lab, code));
+                    return Ok(invitation);
+                }
+                (&Method::POST, "lab/approve") => coordinator.approve_device(device(&input)?).await,
+                (&Method::POST, "lab/rename") => {
+                    coordinator
+                        .rename_device(device(&input)?, string(&input, "alias")?)
+                        .await
+                }
+                (&Method::POST, "lab/import-artifact") => {
+                    let kind = string(&input, "kind")?;
+                    let encoded = input["content"]
+                        .as_str()
+                        .filter(|value| value.len() <= 16 << 20)
+                        .ok_or_else(invalid)?;
+                    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+                    coordinator
+                        .import_artifact(bytes, kind)
+                        .await
+                        .map(|artifact| json!(artifact))
+                }
+                (&Method::POST, "lab/drain") => {
+                    coordinator
+                        .drain_device(device(&input)?, input["on"] != false)
+                        .await
+                }
+                (&Method::POST, "lab/revoke") => coordinator.revoke_device(device(&input)?).await,
+                (&Method::POST, "lab/device") => coordinator
                     .device_report(device(&input)?)
                     .await
                     .map(|mut value| {
@@ -1149,160 +1226,162 @@ impl DesktopCompute {
                             fields.remove("session_id");
                         }
                         value
-                    })
-            }
-            (&Method::POST, "lab/dry-run") => {
-                let contract: RoundContract = decode(input["contract"].clone())?;
-                contract
-                    .preview()
-                    .map(|r| json!({"digest":r.digest(),"contract":r.contract()}))
-            }
-            (&Method::POST, "lab/create") => {
-                let plan: ExperimentPlan = decode(input["plan"].clone())?;
-                coordinator.create_experiment(plan).await
-            }
-            (&Method::POST, "lab/experiment/start") => {
-                coordinator.start_experiment(experiment(&input)?).await
-            }
-            (&Method::POST, "lab/experiment/pause") => {
-                coordinator
-                    .pause_experiment(experiment(&input)?, true)
-                    .await
-            }
-            (&Method::POST, "lab/experiment/resume") => {
-                coordinator
-                    .pause_experiment(experiment(&input)?, false)
-                    .await
-            }
-            (&Method::POST, "lab/experiment/cancel") => {
-                coordinator.cancel_experiment(experiment(&input)?).await
-            }
-            (&Method::POST, "lab/experiment/finish") => {
-                coordinator.finish_after_round(experiment(&input)?).await
-            }
-            (&Method::POST, "lab/experiment/status") => {
-                let id = experiment(&input)?;
-                let rounds = coordinator
-                    .desktop_rounds(id.to_string())
-                    .await
-                    .map_err(bridge_error)?;
-                coordinator
-                    .experiment_status(id)
-                    .await
-                    .map(|status| json!({"status":status,"rounds":rounds}))
-            }
-            (&Method::GET, "fusion/state") => {
-                let catalog = coordinator.desktop_catalog().await.map_err(bridge_error)?;
-                let mut view = coordinator
-                    .desktop_fusion_catalog()
-                    .await
-                    .map_err(bridge_error)?;
-                view["builder"] = json!({"model":null,"datasets":catalog["datasets"],"reason":"NO_NATIVE_WORKER"});
-                return Ok(view);
-            }
-            (&Method::GET, "fusion/evaluation-runs") => coordinator.desktop_evaluations().await,
-            (&Method::POST, "fusion/evaluation-start") => {
-                let request: EvaluationRequest = decode(input["request"].clone())?;
-                coordinator.start_evaluation(request).await
-            }
-            (&Method::POST, "fusion/evaluation-cancel") => {
-                coordinator
-                    .cancel_desktop_evaluation(string(&input, "id")?.to_owned())
-                    .await
-            }
-            (&Method::POST, "fusion/evaluation-export") => {
-                coordinator
-                    .evaluation_evidence(string(&input, "id")?.to_owned())
-                    .await
-            }
-            (&Method::POST, "fusion/evaluation-trust") => {
-                coordinator
-                    .trust_evaluation_calibration(
-                        digest(&input, "id")?,
-                        input["trusted"].as_bool().ok_or_else(invalid)?,
-                    )
-                    .await
-            }
-            (&Method::POST, "fusion/assignment-control") if input["kind"] == "evaluation" => {
-                coordinator
-                    .control_evaluation(
-                        string(&input, "id")?.to_owned(),
-                        device(&input)?,
-                        string(&input, "action")?.to_owned(),
-                    )
-                    .await
-            }
-            (&Method::POST, "fusion/preview") => {
-                let request: TrainingRequest = decode(input["request"].clone())?;
-                coordinator.fusion_training_preview(request).await
-            }
-            (&Method::POST, "fusion/start") => {
-                let request: TrainingRequest = decode(input["request"].clone())?;
-                coordinator
-                    .start_fusion_training(request, digest(&input, "approved")?)
-                    .await
-            }
-            (&Method::POST, "fusion/memory-trust") => {
-                coordinator
-                    .trust_training_calibration(
-                        digest(&input, "id")?,
-                        input["trusted"].as_bool().ok_or_else(invalid)?,
-                    )
-                    .await
-            }
-            (&Method::POST, "fusion/training-evidence") => {
-                coordinator
-                    .training_round_evidence(string(&input, "id")?.to_owned())
-                    .await
-            }
-            (&Method::POST, "fusion/expert/history") => coordinator
-                .desktop_experts()
-                .versions(string(&input, "id")?.to_owned())
-                .await
-                .map(|versions| json!({"versions":versions})),
-            (&Method::POST, "fusion/test-evidence") => {
-                coordinator
+                    }),
+                (&Method::POST, "lab/dry-run") => {
+                    let contract: RoundContract = decode(input["contract"].clone())?;
+                    contract
+                        .preview()
+                        .map(|r| json!({"digest":r.digest(),"contract":r.contract()}))
+                }
+                (&Method::POST, "lab/create") => {
+                    let plan: ExperimentPlan = decode(input["plan"].clone())?;
+                    coordinator.create_experiment(plan).await
+                }
+                (&Method::POST, "lab/experiment/start") => {
+                    coordinator.start_experiment(experiment(&input)?).await
+                }
+                (&Method::POST, "lab/experiment/pause") => {
+                    coordinator
+                        .pause_experiment(experiment(&input)?, true)
+                        .await
+                }
+                (&Method::POST, "lab/experiment/resume") => {
+                    coordinator
+                        .pause_experiment(experiment(&input)?, false)
+                        .await
+                }
+                (&Method::POST, "lab/experiment/cancel") => {
+                    coordinator.cancel_experiment(experiment(&input)?).await
+                }
+                (&Method::POST, "lab/experiment/finish") => {
+                    coordinator.finish_after_round(experiment(&input)?).await
+                }
+                (&Method::POST, "lab/experiment/status") => {
+                    let id = experiment(&input)?;
+                    let rounds = coordinator
+                        .desktop_rounds(id.to_string())
+                        .await
+                        .map_err(bridge_error)?;
+                    coordinator
+                        .experiment_status(id)
+                        .await
+                        .map(|status| json!({"status":status,"rounds":rounds}))
+                }
+                (&Method::GET, "fusion/evaluation-runs") => coordinator.desktop_evaluations().await,
+                (&Method::POST, "fusion/evaluation-preview") => {
+                    coordinator
+                        .preview_evaluation(fusion_admin::evaluation_request(&input)?)
+                        .await
+                }
+                (&Method::POST, "fusion/control") => {
+                    coordinator
+                        .desktop_control_training(
+                            string(&input, "id")?.into(),
+                            string(&input, "action")?.into(),
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/evaluation-start") => {
+                    let request = fusion_admin::evaluation_request(&input)?;
+                    coordinator.start_evaluation(request).await
+                }
+                (&Method::POST, "fusion/evaluation-cancel") => {
+                    coordinator
+                        .cancel_desktop_evaluation(string(&input, "id")?.to_owned())
+                        .await
+                }
+                (&Method::POST, "fusion/evaluation-export") => {
+                    coordinator
+                        .evaluation_evidence(string(&input, "id")?.to_owned())
+                        .await
+                }
+                (&Method::POST, "fusion/evaluation-trust") => {
+                    coordinator
+                        .trust_evaluation_calibration(
+                            digest(&input, "id")?,
+                            input["trusted"].as_bool().ok_or_else(invalid)?,
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/assignment-control") if input["kind"] == "evaluation" => {
+                    coordinator
+                        .control_evaluation(
+                            string(&input, "id")?.to_owned(),
+                            device(&input)?,
+                            string(&input, "action")?.to_owned(),
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/assignment-control") if input["kind"] == "training" => {
+                    coordinator
+                        .desktop_control_training_assignment(
+                            string(&input, "id")?.into(),
+                            device(&input)?,
+                            string(&input, "action")?.into(),
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/memory-trust") => {
+                    coordinator
+                        .trust_training_calibration(
+                            digest(&input, "id")?,
+                            input["trusted"].as_bool().ok_or_else(invalid)?,
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/training-evidence") => {
+                    coordinator
+                        .training_round_evidence(string(&input, "id")?.to_owned())
+                        .await
+                }
+                (&Method::POST, "fusion/expert/history") => coordinator
                     .desktop_experts()
-                    .test_evidence(digest(&input, "id")?)
+                    .versions(string(&input, "id")?.to_owned())
                     .await
-            }
-            (&Method::POST, "fusion/expert/compare") => {
-                coordinator
+                    .map(|versions| json!({"versions":versions})),
+                (&Method::POST, "fusion/test-evidence") => {
+                    coordinator
+                        .desktop_experts()
+                        .test_evidence(digest(&input, "id")?)
+                        .await
+                }
+                (&Method::POST, "fusion/expert/compare") => {
+                    coordinator
+                        .desktop_experts()
+                        .compare(
+                            string(&input, "id")?.to_owned(),
+                            decode(input["left"].clone())?,
+                            decode(input["right"].clone())?,
+                        )
+                        .await
+                }
+                (&Method::POST, "fusion/expert/clone") => {
+                    return fork_expert(coordinator, decode(input)?).await;
+                }
+                (&Method::POST, "fusion/expert/archive") => coordinator
                     .desktop_experts()
-                    .compare(
+                    .transition(
                         string(&input, "id")?.to_owned(),
-                        decode(input["left"].clone())?,
-                        decode(input["right"].clone())?,
+                        decode(input["from"].clone())?,
+                        Status::Archived,
+                        Timestamp::try_from(clock()).map_err(bridge_error)?,
                     )
                     .await
-            }
-            (&Method::POST, "fusion/expert/clone") => {
-                return fork_expert(coordinator, decode(input)?).await;
-            }
-            (&Method::POST, "fusion/expert/archive") => coordinator
-                .desktop_experts()
-                .transition(
-                    string(&input, "id")?.to_owned(),
-                    decode(input["from"].clone())?,
-                    Status::Archived,
-                    Timestamp::try_from(clock()).map_err(bridge_error)?,
-                )
-                .await
-                .map(|expert| json!(expert)),
-            (&Method::POST, "fusion/models/assemble") => coordinator
-                .desktop_assemble(decode::<AssemblyRequest>(input)?.into())
-                .await
-                .map(|value| json!(value)),
-            (&Method::POST, "fusion/models/publish") => coordinator
-                .desktop_publish(digest(&input, "hash")?)
-                .await
-                .map(|value| json!(value)),
-            (&Method::POST, "fusion/models/rollback") => coordinator
-                .desktop_rollback(digest(&input, "hash")?)
-                .await
-                .map(|value| json!(value)),
-            _ => return Err(blocked()),
-        };
+                    .map(|expert| json!(expert)),
+                (&Method::POST, "fusion/models/assemble") => coordinator
+                    .desktop_assemble(decode::<AssemblyRequest>(input)?.into())
+                    .await
+                    .map(|value| json!(value)),
+                (&Method::POST, "fusion/models/publish") => coordinator
+                    .desktop_publish(digest(&input, "hash")?)
+                    .await
+                    .map(|value| json!(value)),
+                (&Method::POST, "fusion/models/rollback") => coordinator
+                    .desktop_rollback(digest(&input, "hash")?)
+                    .await
+                    .map(|value| json!(value)),
+                _ => return Err(blocked()),
+            };
         value.map_err(bridge_error)
     }
 }
