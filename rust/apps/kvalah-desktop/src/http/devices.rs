@@ -988,35 +988,32 @@ impl Devices {
     }
 
     async fn snapshot(&self, app: &App) -> io::Result<Value> {
-        let mut state = self.service.desktop_view()?;
         let discovered = self.discover(app, false).await;
         let listener = self.listener.lock().await;
-        state["share"]["listening"] = json!(listener.is_some());
-        state["share"]["addresses"]=json!(listener.iter().flat_map(|l|l.endpoints()).map(|address|
+        let listening = listener.is_some();
+        let addresses = json!(listener.iter().flat_map(|l|l.endpoints()).map(|address|
             json!({"address":address.ip().to_string(),"port":address.port(),"type":"other"})).collect::<Vec<_>>());
         drop(listener);
-        let mut nodes = state["nodes"].as_array().cloned().unwrap_or_default();
-        {
+        let mut state = {
             let statuses = self.statuses.lock().expect("peer status");
-            for node in &mut nodes {
-                let last = node["lastConfirmed"].clone();
+            self.service.desktop_view_with_status(|node| {
                 let stored = node["id"]
                     .as_str()
                     .and_then(|key| statuses.get(key))
                     .filter(|status| {
                         status.observed.elapsed() < Duration::from_secs(60) && status.matches(node)
                     });
-                node["status"] = if let Some(status) = stored {
-                    status.value.clone()
-                } else {
+                Some(stored.map(|status| status.value.clone()).unwrap_or_else(|| {
+                    let last = &node["lastConfirmed"];
                     json!({"online":null,"connected":false,"ready":false,"runtimeVerified":false,"modelAvailable":false,
                         "stale":!last.is_null(),"lastConfirmed":last,"registered":true,"models":last["models"].as_array().cloned().unwrap_or_default()})
-                };
-            }
-        }
+                }))
+            })?
+        };
+        state["share"]["listening"] = json!(listening);
+        state["share"]["addresses"] = addresses;
         let identity = self.service.identity();
         state["self"] = json!({"id":identity.id,"name":identity.name,"version":identity.version,"arch":identity.arch,"platform":identity.platform});
-        state["nodes"] = json!(nodes);
         state["discovered"] = json!(discovered.as_ref().cloned().unwrap_or_default());
         state["discoveryError"] =
             json!(discovered.err().map(|e| e.to_string()).unwrap_or_default());

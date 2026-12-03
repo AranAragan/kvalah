@@ -694,6 +694,14 @@ impl PeerService {
     /// Local Desktop view. Registered host credential hashes and remote
     /// connection credentials stay within the native profile owner.
     pub fn desktop_view(&self) -> io::Result<Value> {
+        self.desktop_view_with_status(|_| None)
+    }
+
+    /// Bind status to the same registration read before its authority is redacted.
+    pub fn desktop_view_with_status(
+        &self,
+        mut status_for: impl FnMut(&Value) -> Option<Value>,
+    ) -> io::Result<Value> {
         let state = self
             .state
             .lock()
@@ -704,6 +712,7 @@ impl PeerService {
         })).collect());
         let mut nodes = read_nodes(&state)?;
         for node in &mut nodes {
+            let status = status_for(node);
             if let Some(fields) = node.as_object_mut() {
                 let paired = fields
                     .remove("token")
@@ -713,6 +722,9 @@ impl PeerService {
                     .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
                 fields.insert("paired".into(), json!(paired));
                 fields.insert("apiKeySet".into(), json!(key_set));
+                if let Some(status) = status {
+                    fields.insert("status".into(), status);
+                }
             }
         }
         Ok(
