@@ -121,12 +121,35 @@ pub(crate) fn random_name(prefix: &str) -> Result<String> {
 }
 
 pub(crate) fn replace(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    replace_retrying(dir, name, bytes, || Ok(()))
+}
+
+pub(crate) fn replace_retrying(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+    mut before_retry: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let temporary = random_name("writing")?;
     let result = (|| {
         let mut file = create_file(dir, &temporary)?;
         file.write_all(bytes).map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
         drop(file);
+        // Windows can report access denied while another reader has the target
+        // open without sharing delete access. Keep the staged bytes and retry
+        // the same confined atomic rename, with a bounded delay.
+        if cfg!(windows) {
+            for delay in [4, 8, 16, 32, 64] {
+                match dir.rename(&temporary, dir, name) {
+                    Ok(()) => return sync_directory(dir),
+                    Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => (),
+                    Err(error) => return Err(io_error(error)),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                before_retry()?;
+            }
+        }
         dir.rename(&temporary, dir, name).map_err(io_error)?;
         sync_directory(dir)
     })();

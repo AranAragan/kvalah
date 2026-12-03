@@ -70,7 +70,11 @@ fn io_error(e: std::io::Error) -> KvalahError {
     };
     KvalahError::new(
         code,
-        format!("filesystem operation failed, kind {:?}", e.kind()),
+        format!(
+            "filesystem operation failed, kind {:?}, OS code {:?}",
+            e.kind(),
+            e.raw_os_error()
+        ),
     )
 }
 

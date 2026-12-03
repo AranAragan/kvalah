@@ -126,11 +126,11 @@ impl Workspace {
         if actual.as_deref() != expected {
             return Err(Error::other("file changed since approved read"));
         }
-        match bytes {
-            Some(b) if before.is_none() => dir.create(name, b),
-            Some(b) => dir.replace(name, b),
-            None if before.is_some() => dir.remove(name),
-            None => return Err(Error::new(ErrorKind::NotFound, "file not found")),
+        match (before.as_deref(), bytes) {
+            (None, Some(next)) => dir.create(name, next),
+            (Some(previous), Some(next)) => dir.replace_checked(name, previous, next),
+            (Some(_), None) => dir.remove(name),
+            (None, None) => return Err(Error::new(ErrorKind::NotFound, "file not found")),
         }
         .map_err(Error::other)?;
         Ok(Value::Null)

@@ -71,6 +71,21 @@ impl Directory {
         files::replace(&self.0, member(name)?, bytes)
     }
 
+    /// The caller has checked the current bytes. If publication must wait, a
+    /// retry is allowed only while the original checked contents still match.
+    pub fn replace_checked(&self, name: &str, previous: &[u8], bytes: &[u8]) -> Result<()> {
+        let name = member(name)?;
+        files::replace_retrying(&self.0, name, bytes, || {
+            if self.read(name, previous.len() as u64)?.as_deref() != Some(previous) {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "file changed while waiting to publish",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     pub fn create(&self, name: &str, bytes: &[u8]) -> Result<()> {
         use std::io::Write;
         let name = member(name)?;

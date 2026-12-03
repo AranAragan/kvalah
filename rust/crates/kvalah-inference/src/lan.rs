@@ -247,6 +247,10 @@ impl Discovery {
         }
         let transport = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         transport.set_reuse_address(true)?;
+        // Darwin also requires SO_REUSEPORT when multiple Desktop processes
+        // bind the shared broadcast port. Discovery remains unauthenticated.
+        #[cfg(target_os = "macos")]
+        transport.set_reuse_port(true)?;
         transport.set_broadcast(true)?;
         transport.set_nonblocking(true)?;
         transport.bind(&address.into())?;

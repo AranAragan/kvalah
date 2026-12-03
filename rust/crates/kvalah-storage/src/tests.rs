@@ -569,3 +569,67 @@ proptest::proptest! {
         proptest::prop_assert!(layout.part_length(count).is_err());
     }
 }
+#[cfg(windows)]
+#[test]
+fn windows_atomic_rename_under_open_target() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = kvalah_platform::private_tempdir().unwrap();
+    let directory = crate::files::root(root.path()).unwrap();
+    std::fs::write(root.path().join("target"), b"previous").unwrap();
+    std::fs::write(root.path().join("staged"), b"next").unwrap();
+    let mut held = Some(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(root.path().join("target"))
+            .unwrap(),
+    );
+    let failed = directory
+        .rename("staged", &directory, "target")
+        .unwrap_err();
+    eprintln!(
+        "confined Windows rename kind={:?}, code={:?}",
+        failed.kind(),
+        failed.raw_os_error()
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("target")).unwrap(),
+        b"previous"
+    );
+    let mut retries = 0;
+    crate::files::replace_retrying(&directory, "target", b"next", || {
+        retries += 1;
+        drop(held.take());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(std::fs::read(root.path().join("target")).unwrap(), b"next");
+
+    let mut held = Some(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(root.path().join("target"))
+            .unwrap(),
+    );
+    let protected = crate::files::replace_retrying(&directory, "target", b"stale", || {
+        drop(held.take());
+        std::fs::write(root.path().join("target"), b"newer").unwrap();
+        Err(crate::err(
+            ErrorCode::Conflict,
+            "revalidation refused changed contents",
+        ))
+    });
+    assert_eq!(protected.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(root.path().join("target")).unwrap(), b"newer");
+    assert!(
+        !Directory::open(root.path())
+            .unwrap()
+            .entries()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name.starts_with("writing-"))
+    );
+}

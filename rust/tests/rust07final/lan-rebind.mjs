@@ -39,7 +39,7 @@ async function boot(name) {
 
 async function device(app, suffix = '', input) {
   const response = await app.api('/api/devices' + suffix, input);
-  assert.equal(response.status, 200, 'Device route ' + suffix);
+  assert.equal(response.status, 200, JSON.stringify({ route: suffix, code: response.body.code, error: response.body.error }));
   return response.body;
 }
 

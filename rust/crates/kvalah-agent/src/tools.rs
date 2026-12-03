@@ -791,10 +791,12 @@ impl ToolWorkspace {
             snapshot["before"].as_str().map(|s| s.as_bytes().to_vec())
         };
         self.cap
-            .change_bytes(&relative(&file, &self.root)?, expected, before.as_deref())?;
+            .change_bytes(&relative(&file, &self.root)?, expected, before.as_deref())
+            .map_err(|e| io::Error::other(format!("restore file: {e}")))?;
         chat["workflow"]["changes"][index]["undone"] = json!(true);
         workflow::dirty(chat, &format!("Restored file: {original}"));
-        self.save_workflow(chat)?;
+        self.save_workflow(chat)
+            .map_err(|e| io::Error::other(format!("save restored workflow: {e}")))?;
         Ok(json!({"restored":original}))
     }
 
