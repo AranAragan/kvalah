@@ -389,6 +389,62 @@ jobs:
           name: rust01-${{ matrix.target }}-attempt-${{ github.run_attempt }}
           path: rust/target/rust01-evidence/
           if-no-files-found: error
+  macos-cpu-rpc:
+    name: Darwin ARM64 RPC with CPU-only llama.cpp
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - name: Build isolated CPU engines and run native Desktop RPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+          test "$(node -p process.arch)" = arm64
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          fixture="$(mktemp -d)"
+          evidence="$PWD/rust/target/macos-cpu-rpc-evidence"
+          mkdir -p "$evidence" "$fixture/src"
+          {
+            printf 'commit=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+            printf 'runner_os=%s\nrunner_arch=%s\nrun_id=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_RUN_ID"
+            shasum -a 256 rust/Cargo.lock
+          } > "$evidence/provenance.txt"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            'https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b12651' -o "$fixture/source.tar.gz"
+          printf '%s  %s\n' f98dbe546ef7633d38400648244b981e9ef36edf4ac140c3c9721fb37f483702 "$fixture/source.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$fixture/source.tar.gz" --strip-components=1 -C "$fixture/src"
+          cmake -S "$fixture/src" -B "$fixture/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_RPC=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF 2>&1 | tee "$evidence/configure.log"
+          cmake --build "$fixture/build" --parallel 3 --target llama-server ggml-rpc-server 2>&1 | tee "$evidence/engines.log"
+          engines="$fixture/build/bin"
+          test "$(lipo -archs "$engines/llama-server")" = arm64
+          test "$(lipo -archs "$engines/ggml-rpc-server")" = arm64
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            'https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf' \
+            -o "$fixture/stories260K.gguf"
+          printf '%s  %s\n' 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d "$fixture/stories260K.gguf" | shasum -a 256 -c -
+          (cd rust && cargo build --release --locked -p kvalah-desktop) 2>&1 | tee "$evidence/desktop.log"
+          shasum -a 256 "$engines/llama-server" "$engines/ggml-rpc-server" rust/target/release/kvalah-desktop >> "$evidence/provenance.txt"
+          node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop" \
+            "$engines" "$fixture/stories260K.gguf" "$evidence/completion-native-rpc.json" 2>&1 | tee "$evidence/native-rpc.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust07-macos-cpu-rpc-attempt-${{ github.run_attempt }}
+          path: rust/target/macos-cpu-rpc-evidence/
+          if-no-files-found: error
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
