@@ -208,14 +208,15 @@ impl Devices {
         ))
     }
 
-    pub async fn shutdown(&self, app: &App) -> io::Result<()> {
+    pub async fn shutdown(&self, app: &Arc<App>) -> io::Result<()> {
+        let mut stopped = Ok(());
         if let Some(listener) = self.listener.lock().await.take() {
-            listener.close().await?;
+            stopped = listener.close().await;
         }
         if let Some(discovery) = self.discovery.lock().await.take() {
-            discovery.close().await?;
+            stopped = stopped.and(discovery.close().await);
         }
-        self.engine.shutdown(app).await
+        stopped.and(self.engine.shutdown(app).await)
     }
 
     fn discovery_port() -> u16 {
@@ -485,8 +486,30 @@ impl Devices {
         Ok(())
     }
 
-    async fn share(&self, app: &App, input: &Value, restoring: bool) -> io::Result<()> {
+    async fn share(&self, app: &Arc<App>, input: &Value, restoring: bool) -> io::Result<()> {
+        let app = app.clone();
+        let input = input.clone();
+        // An accepted sharing transition owns its listener and engine through completion.
+        // A lost HTTP connection cannot drop the engine before it reports quiescence.
+        tokio::spawn(async move {
+            let dev = app
+                .devices
+                .get()
+                .ok_or_else(|| io::Error::other("devices unavailable"))?;
+            dev.share_owned(&app, &input, restoring).await
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn share_owned(&self, app: &App, input: &Value, restoring: bool) -> io::Result<()> {
         let mut listener = self.listener.lock().await;
+        if app.shutdown.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "sharing is shutting down",
+            ));
+        }
         let previous = self.service.desktop_view()?;
         let enabled = input["enabled"]
             .as_bool()

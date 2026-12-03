@@ -249,6 +249,7 @@ struct InstallState {
 
 #[derive(Default)]
 pub(super) struct Runner {
+    pool_stopping: tokio::sync::Mutex<()>,
     rpc: Mutex<Option<Engine>>,
     pool: Mutex<PoolState>,
     // Endpoint is stored separately so the hot generation path can check the
@@ -351,6 +352,12 @@ impl Runner {
         enabled: bool,
     ) -> io::Result<()> {
         let mut slot = self.rpc.lock().await;
+        if enabled && app.shutdown.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "RPC startup cancelled",
+            ));
+        }
         if enabled && slot.as_ref().is_some_and(|engine| engine.process.running()) {
             return Ok(());
         }
@@ -695,7 +702,18 @@ impl Runner {
         })
     }
 
-    pub(super) async fn stop_pool(&self, app: &App) -> io::Result<()> {
+    pub(super) async fn stop_pool(self: &Arc<Self>, app: &Arc<App>) -> io::Result<()> {
+        let runner = self.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _stop = runner.pool_stopping.lock().await;
+            runner.stop_pool_owned(&app).await
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn stop_pool_owned(&self, app: &App) -> io::Result<()> {
         let mut control = self.pool.lock().await;
         if let Some(pending) = &control.pending {
             pending.cancel();
@@ -855,15 +873,18 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) async fn shutdown(&self, app: &App) -> io::Result<()> {
-        self.stop_pool(app).await?;
+    pub(super) async fn shutdown(self: &Arc<Self>, app: &Arc<App>) -> io::Result<()> {
+        let pool = self.stop_pool(app).await;
         let pending = async {
             while self.pool.lock().await.pending.is_some() || self.install.lock().await.running {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), pending).await?;
-        self.apply_rpc(app, "", false).await
+        let pending = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .map_err(io::Error::other);
+        let rpc = self.apply_rpc(app, "", false).await;
+        pool.and(pending).and(rpc)
     }
 }
 

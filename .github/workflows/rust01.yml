@@ -296,6 +296,7 @@ jobs:
           ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
           node --test rust/tests/rust07final/lab-session.test.mjs
           node rust/tests/rust07final/lan-rebind.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
+          node rust/tests/rust07final/rpc-startup-ownership.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/rpc-startup-ownership.json"
       - name: Native Compute implementation routes over Desktop HTTP
         if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:
