@@ -157,6 +157,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   }
   const workerUrl = port => `http://${workerAddress}:${port}`;
   const startupTrace = () => app.log().split(/\r?\n/).filter(line => line.startsWith('{') && line.includes('"event":"rpc_startup"')).map(line => JSON.parse(line));
+  const ownership = async () => JSON.parse(await fs.readFile(path.join(lab.data, 'resource-ownership.json'), 'utf8'));
   async function registration(id) {
     return JSON.parse(await fs.readFile(path.join(lab.data, 'devices.json'), 'utf8')).nodes.find(row => row.id === id);
   }
@@ -170,9 +171,33 @@ async function host([binary, engines, backend, model, address, workerAddress, di
       if (cancel && event.type === 'start') assert.equal((await app.api('/api/cancel', { id: event.runId })).status, 200);
     });
     const last = events.at(-1);
-    return { type: last.type, code: last.code, reason: last.reason, first_text_ms: firstText ?? null,
+    return { type: last.type, code: last.code, reason: last.reason, error: last.type === 'error' ? last.message : undefined,
+      first_text_ms: firstText ?? null,
       completion_ms: performance.now() - started,
       text_bytes: Buffer.byteLength(events.filter(row => row.type === 'delta').map(row => row.text).join('')) };
+  }
+  async function boundedGeneration(base) {
+    const endpoint = new URL(base);
+    assert.equal(endpoint.hostname, '127.0.0.1');
+    assert.equal(endpoint.protocol, 'http:');
+    assert.equal(endpoint.pathname, '/v1');
+    const settings = JSON.parse(await fs.readFile(path.join(lab.data, 'settings.json'), 'utf8'));
+    assert.equal(settings.baseUrl, base);
+    const started = performance.now();
+    const response = await fetch(`${base}/chat/completions`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(25_000),
+      headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'pool', max_tokens: 8, temperature: 0,
+        messages: [{ role: 'user', content: 'Continue: Once upon a time' }] }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    const choice = body.choices?.[0];
+    const text = choice?.message?.content;
+    const tokens = body.usage?.completion_tokens;
+    assert.ok(text?.trim() && tokens > 0 && tokens <= 8);
+    return { completion_ms: performance.now() - started, text_bytes: Buffer.byteLength(text),
+      tokens, finish_reason: choice.finish_reason };
   }
   try {
     app = await startNative(path.resolve(binary), lab);
@@ -193,7 +218,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     evidence.direct_pairing = { pass: true, endpoint_proof_key_pinned: true };
     const seen = (await product(app, '/discover', {})).discovered.some(row => row.id === offer.id && row.address === workerAddress);
     evidence.discovery_from_remote_interface = seen;
-    await product(app, '/pool/start', { workers: [offer.id], localGpu: false, ctx: 512, model: lab.model });
+    await product(app, '/pool/start', { workers: [offer.id], localGpu: false, ctx: 2048, model: lab.model });
     const ready = await waitFor(async () => {
       const { pool } = await product(app);
       assert.notEqual(pool.state, 'error', pool.error);
@@ -202,10 +227,10 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     const active = ready.result;
     evidence.pool_ready_ms = ready.elapsed_ms;
     evidence.startup_trace = startupTrace();
+    assert.equal((await ownership()).owner, 'distributed_inference');
     assert.ok(active.placements.some(line => line.includes('assigned to device RPC0,')));
     assert.equal((await product(app, '/pool/use', {})).poolInUse, true);
-    const generated = await generation('Continue in a few words: Once upon a time');
-    assert.ok(generated.type === 'done' && generated.text_bytes > 0, JSON.stringify(generated));
+    const generated = await boundedGeneration(active.baseUrl);
     const { pool: after } = await product(app);
     const initial = active.tunnels[0].stats, final = after.tunnels[0].stats;
     evidence.pool = { context: active.ctx, placements: active.placements, generated,
@@ -213,16 +238,18 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     assert.ok(evidence.pool.bytes_up > 0 && evidence.pool.bytes_down > 0);
     evidence.cancellation = await generation('Tell a long story about a forest.', true);
     assert.ok(evidence.cancellation.reason === 'cancelled' || evidence.cancellation.code === 'MODEL_CANCELLED');
+    assert.equal((await ownership()).owner, 'distributed_inference');
     child.stdin.write('offline\n');
     assert.equal((await remote()).offline, true);
     evidence.worker_loss = await generation('A new request after the worker stopped.');
-    assert.equal(evidence.worker_loss.type, 'error');
+    assert.equal(evidence.worker_loss.code, 'MODEL_CONNECTION_LOST');
     await product(app, '/pool/stop', {});
     const restored = (await app.api('/api/state')).body.settings;
     assert.equal(restored.poolInUse, false);
     assert.equal(restored.provider, before.body.settings.provider);
     assert.equal(restored.model, before.body.settings.model);
     evidence.pool_settings_restored = true;
+    evidence.host_ownership_released = await quiesced(lab.data);
     assert.equal(peer(await product(app, '/check', {})).status.online, false);
     child.stdin.write('restart\n');
     const moved = await remote();

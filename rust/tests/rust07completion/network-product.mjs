@@ -149,6 +149,8 @@ try{
   assert.ok(active.pool.placements.some(line=>line.includes('assigned to device RPC0')));
   assert.ok(active.pool.placements.some(line=>line.includes('assigned to device RPC1')));
   if(metal)assert.ok(active.pool.observedDevices.some(device=>device.name==='MTL0'),JSON.stringify(active.pool.observedDevices));
+  const hostFence=async()=>JSON.parse(await fs.readFile(path.join(host.data,'resource-ownership.json'),'utf8'));
+  assert.equal((await hostFence()).owner,'distributed_inference');
   assert.ok(active.pool.ctx>1024&&active.pool.ctx<=4096);
   const selected=await host.api('/api/devices/pool/use',{});
   assert.equal(selected.poolInUse,true);
@@ -171,6 +173,7 @@ try{
   assert.equal(restored.poolInUse,false);
   assert.equal(restored.provider,before.provider);
   assert.equal(restored.model,before.model);
+  assert.equal((await hostFence()).owner,null);
   const states=[];
   for(const worker of [right,left]){
     await worker.stop();

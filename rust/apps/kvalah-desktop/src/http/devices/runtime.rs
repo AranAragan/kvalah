@@ -187,17 +187,14 @@ fn free_endpoint() -> io::Result<SocketAddr> {
 struct Engine {
     process: ManagedEngine,
     address: SocketAddr,
-    lease: Option<Lease>,
+    lease: Lease,
     build: Option<&'static str>,
 }
 
 impl Engine {
     async fn stop(self) -> io::Result<()> {
         self.process.shutdown().await?;
-        if let Some(lease) = self.lease {
-            lease.quiesced()?;
-        }
-        Ok(())
+        self.lease.quiesced()
     }
 }
 
@@ -396,7 +393,7 @@ impl Runner {
         let engine = Engine {
             process,
             address,
-            lease: Some(lease),
+            lease,
             build: inst.build,
         };
         if let Err(error) = engine
@@ -453,13 +450,11 @@ impl Runner {
         control.pending = None;
         match result {
             Ok(pool) if !cancel.is_cancelled() => {
-                if pool.engine.lease.is_some() {
-                    *self
-                        .owned_base
-                        .lock()
-                        .map_err(|_| io::Error::other("pool state unavailable"))? =
-                        Some((pool.base(), pool.engine.process.liveness()));
-                }
+                *self
+                    .owned_base
+                    .lock()
+                    .map_err(|_| io::Error::other("pool state unavailable"))? =
+                    Some((pool.base(), pool.engine.process.liveness()));
                 control.active = Some(pool);
                 Ok(())
             }
@@ -626,6 +621,12 @@ impl Runner {
             serde_json::from_value(json!({"model":model,"port":address.port(),"ctx":context,
             "localGpu":local_gpu,"rpc":endpoints,
             "devices":keep,"alias":"pool","apiKey":key}))?;
+        // A remote-only pool still owns the local llama.cpp coordinator.
+        // Its lifetime fence covers chat runs and is released after shutdown.
+        let lease = match lease {
+            Some(lease) => lease,
+            None => Lease::take(&app.profile, Workload::DistributedInference)?,
+        };
         let process = match ManagedEngine::start_pool(
             &path,
             plan,
@@ -638,9 +639,7 @@ impl Runner {
         ) {
             Ok(process) => process,
             Err(error) => {
-                if let Some(lease) = lease {
-                    lease.quiesced()?;
-                }
+                lease.quiesced()?;
                 return Err(error);
             }
         };

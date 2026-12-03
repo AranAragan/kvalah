@@ -27,7 +27,7 @@ The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `st
 
 ## Physical LAN
 
-Use the same revision for the Windows Desktop binary. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 512-token context and temporary profiles. It exercises signed pairing and endpoint recovery through the native Desktop HTTP API.
+Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.
 
 ```powershell
 & $lab Lan -Run $run -LocalDesktop $desktopExe -LocalEngine $cpuEngineDirectory `
