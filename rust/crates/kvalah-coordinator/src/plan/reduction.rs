@@ -108,13 +108,39 @@ impl Coordinator {
               JOIN kvalah_coordinator_plan_v1 p ON (p.experiment_id,p.idx,p.attempt)=(r.experiment_id,r.idx,r.attempt)
               WHERE e.state='RUNNING' AND r.state IN ('SEALING','AGGREGATING')
                 AND json_extract(p.plan,'$.variant')='mock'
-                AND json_extract(e.config,'$.eval.initial')=0 AND json_extract(e.config,'$.eval.final')=0
+                AND ((json_extract(e.config,'$.eval.initial')=0 AND json_extract(e.config,'$.eval.final')=0)
+                  OR (json_extract(e.config,'$.desktop_smoke_request') IS NOT NULL AND json_extract(e.eval,'$.initial.status')='DONE'))
                 AND json_extract(e.config,'$.eval.every')=0 ORDER BY e.created_at,e.id LIMIT 1",[],|r|r.get::<_,String>(0))
                 .optional().map_err(sql_error)?;
             next.map(|id|id.parse()).transpose()
         }).await?;
         if let Some(id) = next {
             self.aggregate_compute(id).await?;
+        }
+        let next = self.read(|db| {
+            let item = db.query_row("SELECT r.experiment_id,r.idx,r.attempt,r.checkpoint_hash FROM rounds r
+                JOIN experiments e ON e.id=r.experiment_id AND e.current_round=r.idx
+                JOIN kvalah_coordinator_cursor_v1 c ON c.experiment_id=e.id
+                WHERE e.state='PAUSED' AND r.state='COMMITTED' AND c.finish_after_round=0 AND r.idx=0
+                AND json_extract(e.config,'$.desktop_smoke_request') IS NOT NULL ORDER BY e.created_at,e.id LIMIT 1", [],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,String>(3)?)))
+                .optional().map_err(sql_error)?;
+            let Some((id, index, generation, parent)) = item else {return Ok(None);};
+            let mut plan = get_plan(db, &id, index, generation)?;
+            let mut contract: RoundContract = decode(&record(&plan.config["desktop_smoke_next_round"])?)?;
+            contract.parent = parent.parse()?;
+            let verified = contract.preview()?;
+            plan.contract = verified.contract().clone();
+            plan.confirmed_digest = verified.digest();
+            Ok(Some(plan))
+        }).await?;
+        if let Some(plan) = next {
+            match self.continue_round(plan).await {
+                Err(error) if error.code == ErrorCode::Stale => (),
+                result => {
+                    result?;
+                }
+            }
         }
         Ok(())
     }
@@ -234,8 +260,9 @@ impl Coordinator {
             db.execute("UPDATE rounds SET state='COMMITTED',committed_at=?,checkpoint_hash=?,aggregation_ms=? WHERE (experiment_id,idx,attempt)=(?,?,?)",
                 params![at,hash,at.saturating_sub(start),id,index,generation]).map_err(sql_error)?;
             let done=finish||index+1>=bounds(&plan.config,"rounds",1,3)?;
+            let final_eval=done&&plan.config["desktop_smoke_request"].is_string();
             db.execute("UPDATE experiments SET state=?,finished_at=? WHERE id=?",
-                params![if done {"COMPLETED"} else {"PAUSED"},done.then_some(at),id]).map_err(sql_error)?;
+                params![if final_eval {"EVALUATING"} else if done {"COMPLETED"} else {"PAUSED"},(done&&!final_eval).then_some(at),id]).map_err(sql_error)?;
             event(db,at,("info","round.committed"),(Some(id),None,None),&json!({"round":index,"checkpoint":hash,"tokens":result.total}))?;
             experiment_status(db,id)
         }).await

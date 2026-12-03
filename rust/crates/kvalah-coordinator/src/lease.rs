@@ -4,6 +4,7 @@ use crate::{
     plan::{ExperimentPlan, artifact, expire, get_plan, schema_digest},
 };
 use kvalah_core::{DeviceId, Sha256Digest};
+use kvalah_protocol::dto::Registration;
 use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, Workload, admit};
 use serde_json::json;
 
@@ -132,6 +133,53 @@ fn snapshot(d: &Device) -> DeviceSnapshot {
 }
 
 impl Coordinator {
+    pub async fn desktop_smoke_admission(
+        &self,
+        workers: Vec<DeviceId>,
+        parent_bytes: u64,
+        shard_bytes: u64,
+    ) -> Result<Vec<Value>> {
+        let at = self.now();
+        self.read(move |db| {
+            let bytes = parent_bytes.saturating_add(shard_bytes).saturating_add(768 * 4 + 65_536);
+            let requirement = Requirement {
+                workload: Workload::Training,
+                backend: kvalah_protocol::dto::Backend::Mock,
+                runtime: None,
+                model: None,
+                context: 256,
+                ram_bytes: parent_bytes,
+                vram_bytes: 0,
+                disk_bytes: bytes,
+                traffic_bytes: bytes,
+                calibration: None,
+            };
+            workers.into_iter().map(|id| {
+                let d = Device::get(db, &id, true)?;
+                let signed: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kvalah_coordinator_heartbeat_v1 WHERE device_id=? AND session_id=?)",
+                    params![id.as_str(), d.session], |r| r.get(0),
+                ).map_err(sql_error)?;
+                let online = d.heartbeat.is_some_and(|time| at.saturating_sub(time) <= 30_000);
+                let reason = if d.state != Registration::Active {
+                    json!(if d.state == Registration::Pending { "pending_approval" } else { "revoked" })
+                } else if !online || !signed {
+                    json!(if online { "waiting_heartbeat" } else { "device_offline" })
+                } else if backend(&d.caps) != Some(kvalah_protocol::dto::Backend::Mock) ||
+                    !d.caps["variants"].as_array().is_some_and(|variants| variants.iter().any(|variant|
+                        variant["profile_id"] == kvalah_protocol::legacy::TEST_PROFILE &&
+                        variant["variant_id"] == "mock" && variant["files_digest"].is_null())) {
+                    json!("model_mismatch")
+                } else {
+                    json!(admit(&requirement, &snapshot(&d), at).err())
+                };
+                Ok(json!({"id":id,"online":online,"authorization":d.state,"reason":reason,
+                    "variant":"mock","digest":null,"verified":false,"backend":d.caps["backend"],
+                    "runtime":d.caps["runtime_check"],"required_bytes":bytes}))
+            }).collect()
+        }).await
+    }
+
     pub(crate) async fn claim(&self, device: DeviceId, body: Value) -> Result<Value> {
         let clock = self.clock.clone();
         let required_schema = schema_digest()?;

@@ -415,8 +415,9 @@ impl Coordinator {
         let at = self.now();
         self.write(move |tx| {
             let id=id.as_str();
-            let state:String=tx.query_row("SELECT state FROM experiments WHERE id=?",[id],|r|r.get(0)).map_err(sql_error)?;
+            let (state, ready):(String, bool)=tx.query_row("SELECT state, COALESCE(json_extract(config,'$.desktop_smoke_request') IS NULL OR json_extract(eval,'$.initial.status')='DONE',0) FROM experiments WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sql_error)?;
             if state!="CREATED" { return Err(err(ErrorCode::InvalidTransition,"experiment already started")); }
+            if !ready {return Err(err(ErrorCode::InvalidTransition,"Smoke requires initial Validation before leasing work"));}
             let plan=get_plan(tx,id,0,1)?;
             open_round(tx,&plan,0,1,at)?;
             tx.execute("UPDATE experiments SET started_at=? WHERE id=?",params![at,id]).map_err(sql_error)?;
@@ -478,7 +479,7 @@ impl Coordinator {
         let at = self.now();
         self.write(move |tx| {
             let id=id.as_str();
-            let changed=tx.execute("UPDATE experiments SET state='CANCELLED',finished_at=? WHERE id=? AND state IN ('CREATED','RUNNING','PAUSED','BLOCKED')
+            let changed=tx.execute("UPDATE experiments SET state='CANCELLED',finished_at=? WHERE id=? AND state IN ('CREATED','RUNNING','PAUSED','BLOCKED','EVALUATING')
                 AND EXISTS (SELECT 1 FROM kvalah_coordinator_cursor_v1 WHERE experiment_id=?)",params![at,id,id]).map_err(sql_error)?;
             if changed!=1 {return Err(err(ErrorCode::InvalidTransition,"experiment is already finished"));}
             tx.execute("UPDATE rounds SET state='CANCELLED' WHERE experiment_id=? AND state IN ('OPEN','COLLECTING','BLOCKED','SEALING','AGGREGATING','EVALUATING')",[id]).map_err(sql_error)?;
@@ -703,7 +704,7 @@ pub(crate) fn cursor(db: &Connection, id: &str) -> Result<TrainCursor> {
     })
 }
 
-fn experiment_status(db: &Connection, id: &str) -> Result<Value> {
+pub(crate) fn experiment_status(db: &Connection, id: &str) -> Result<Value> {
     let (state, idx, run, config): (String, u64, String, String) = db
         .query_row(
             "SELECT state,current_round,run_id,config_hash FROM experiments WHERE id=?",

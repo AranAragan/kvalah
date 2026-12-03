@@ -1,10 +1,14 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
+mod datasets;
+mod evaluation;
 mod fusion_generation;
 mod mlx_conversion;
 mod model_assets;
 mod onboarding;
 mod participation;
 mod preparation;
+mod reports;
+mod smoke;
 
 use super::{ApiError, ApiResult, App, Body, body, clock, id, ok, query};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -202,6 +206,7 @@ struct Lab {
     port: u16,
     fusion_generation: Option<fusion_generation::Fixture>,
     generator: Arc<Semaphore>,
+    smoke_gate: Arc<Semaphore>,
     generation_ledger: Arc<std::sync::Mutex<kvalah_governor::Ledger>>,
 }
 
@@ -415,26 +420,6 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
     Ok(next)
 }
 
-fn smoke_readiness(catalog: &Value, selection: Option<&Vec<Value>>) -> Value {
-    let devices = catalog["devices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|device| {
-            let reason = match (device["state"].as_str(), device["online"] == true) {
-                (Some("active"), true) => "local_evaluator_required",
-                (Some("active"), false) => "device_offline",
-                (Some("pending"), _) => "pending_approval",
-                _ => "revoked",
-            };
-            json!({"id":device["id"],"alias":device["alias"],"online":device["online"],
-            "authorization":device["state"],"reason":reason,"verified":false})
-        })
-        .collect::<Vec<_>>();
-    json!({"ready":false,"reason":"local_evaluator_required","devices":devices,
-        "ids":selection.cloned().unwrap_or_default(),"target":selection.map_or(3,Vec::len),"unverified":true})
-}
-
 impl DesktopCompute {
     pub fn open(profile: &Directory) -> io::Result<Self> {
         let fixture_mode =
@@ -500,7 +485,12 @@ impl DesktopCompute {
             .map_err(|_| ApiError::internal())
     }
 
-    async fn start(&self, app: &App, preferences: &Preferences, input: &Value) -> ApiResult<Lab> {
+    async fn start(
+        &self,
+        app: &Arc<App>,
+        preferences: &Preferences,
+        input: &Value,
+    ) -> ApiResult<Lab> {
         let fixture = self.fixture(app)?;
         if let Some(ip) = input.get("bind_ip")
             && ip != "127.0.0.1"
@@ -568,7 +558,25 @@ impl DesktopCompute {
                 .map_err(bridge_error)?;
         }
         let stop = app.shutdown.child_token();
-        let task = tokio::spawn(coordinator.clone().serve(server, stop.clone()));
+        let smoke_gate = Arc::new(Semaphore::new(1));
+        let task = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let stop = stop.clone();
+            let smoke_gate = smoke_gate.clone();
+            let app = Arc::downgrade(app);
+            async move {
+                let serve = async {
+                    let result = coordinator.clone().serve(server, stop.clone()).await;
+                    stop.cancel();
+                    result
+                };
+                tokio::join!(
+                    serve,
+                    smoke::supervise(app, coordinator.clone(), smoke_gate, stop.clone())
+                )
+                .0
+            }
+        });
         Ok(Lab {
             coordinator,
             stop,
@@ -579,6 +587,7 @@ impl DesktopCompute {
             port: address.port(),
             fusion_generation: fixture.fusion_generation,
             generator: Arc::new(Semaphore::new(1)),
+            smoke_gate,
             generation_ledger: Arc::default(),
         })
     }
@@ -756,6 +765,74 @@ impl DesktopCompute {
                     .filter(|lab| lab.active())
                     .ok_or_else(unavailable)?;
                 mlx_conversion::register(app, &state, lab, input).await?
+            }
+            (
+                &Method::POST,
+                "lab/import-dataset"
+                | "lab/experiment/evaluate-test"
+                | "lab/export-peft"
+                | "lab/report",
+            ) => {
+                let coordinator = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?
+                    .coordinator
+                    .clone();
+                let preferences = state.preferences.clone();
+                drop(state);
+                match route {
+                    "lab/import-dataset" => {
+                        datasets::import(app, &preferences, &coordinator, input).await?
+                    }
+                    "lab/experiment/evaluate-test" => {
+                        evaluation::evaluate_test(app, &preferences, &coordinator, input).await?
+                    }
+                    "lab/export-peft" => {
+                        evaluation::export(app, &preferences, &coordinator, input).await?
+                    }
+                    _ => reports::export(&coordinator, input).await?,
+                }
+            }
+            (&Method::POST, "legacy/import") => {
+                drop(state);
+                reports::legacy_import(app, input).await?
+            }
+            (&Method::POST, "lab/smoke-readiness" | "lab/smoke-start") => {
+                let lab = state
+                    .lab
+                    .as_ref()
+                    .filter(|lab| lab.active())
+                    .ok_or_else(unavailable)?;
+                let coordinator = lab.coordinator.clone();
+                let preferences = state.preferences.clone();
+                let gate = lab.smoke_gate.clone();
+                let stop = lab.stop.child_token();
+                let project = lab.project.clone();
+                drop(state);
+                if route == "lab/smoke-start" {
+                    let _permit = tokio::select! {
+                        _=stop.cancelled()=>return Err(unavailable()),
+                        permit=gate.acquire()=>permit.map_err(|_|unavailable())?,
+                    };
+                    smoke::start(app, &preferences, &coordinator, &project, stop, input).await?
+                } else {
+                    let ids = input
+                        .get("ids")
+                        .filter(|ids| !ids.is_null())
+                        .cloned()
+                        .map(decode)
+                        .transpose()?;
+                    smoke::readiness(&coordinator, &preferences, ids).await?
+                }
+            }
+            (&Method::POST, "verify-report") => {
+                let path: PathBuf = decode(input["file"].clone())?;
+                drop(state);
+                tokio::task::spawn_blocking(move || reports::verify(&path))
+                    .await
+                    .map_err(|_| unavailable())??
             }
             (&Method::POST, "lab/register-model") => {
                 let lab = state
@@ -936,7 +1013,8 @@ impl DesktopCompute {
                     "port":lab.port,"fingerprint":lab.fingerprint,"project_id":lab.project});
                 catalog["self_device"] =
                     json!(state.worker.as_ref().map(|worker| worker.runtime.device()));
-                catalog["smoke"] = smoke_readiness(&catalog, None);
+                catalog["smoke"] =
+                    smoke::readiness(&lab.coordinator, &state.preferences, None).await?;
                 catalog
             }
             None => Value::Null,
@@ -1009,7 +1087,8 @@ impl DesktopCompute {
             "governor":{"decision":state.worker.as_ref().and_then(|w|participation.link.as_ref().map(|_| json!(w.runtime.admission()))).unwrap_or_else(||json!({"run":false,"reason":"NO_NATIVE_WORKER"})),"sensors":{},"broker":true},
             "profile":setup.profile_view(),
             "runtime":setup.runtime,"model":setup.model,"preflight":setup.preflight,"link":link,"identity":participation.link.as_ref().map(|link|json!({"device_id":link.device_id})),"worker":worker,
-            "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],"legacy":null,"events":[],
+            "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],
+            "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
             "capabilities":capabilities()
         }))
     }
@@ -1024,10 +1103,6 @@ impl DesktopCompute {
         let coordinator = &lab.coordinator;
         let value = match (&method, route) {
             (&Method::GET, "lab/catalog") => coordinator.desktop_catalog().await,
-            (&Method::POST, "lab/smoke-readiness") => coordinator
-                .desktop_catalog()
-                .await
-                .map(|catalog| smoke_readiness(&catalog, input["ids"].as_array())),
             (&Method::GET, "lab/events") | (&Method::POST, "lab/events") => coordinator
                 .desktop_events(input["after"].as_u64().unwrap_or(0), input["tail"] == true)
                 .await

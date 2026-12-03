@@ -196,6 +196,21 @@ fn local_model_directory(directory: &Path) -> Result<PathBuf, Error> {
         .canonicalize()
         .map_err(|_| Error::new("MODEL_REQUIRED"))
 }
+
+fn private_work(directory: &Path, member: &str) -> Result<PathBuf, Error> {
+    if !directory.is_absolute()
+        || !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !directory
+            .join(member)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        return Err(Error::new("FORBIDDEN"));
+    }
+    directory
+        .canonicalize()
+        .map_err(|_| Error::new("FORBIDDEN"))
+}
 struct Pending {
     tx: SyncSender<Reply>,
     permits: PermitMode,
@@ -206,6 +221,11 @@ enum PermitMode {
     Tokenize,
     Preflight {
         next: usize,
+        waiting: bool,
+    },
+    Evaluation {
+        next: u64,
+        last: u64,
         waiting: bool,
     },
     Worker {
@@ -305,6 +325,14 @@ impl Shared {
                     PermitMode::Preflight { next, waiting }
                         if [0, 0, 1].get(*next) == Some(&step) && !*waiting =>
                     {
+                        *waiting = true;
+                        bounded(&mut state.events, m);
+                    }
+                    PermitMode::Evaluation {
+                        next,
+                        last,
+                        waiting,
+                    } if step == next.saturating_sub(1) && step <= *last && !*waiting => {
                         *waiting = true;
                         bounded(&mut state.events, m);
                     }
@@ -635,6 +663,75 @@ impl Supervisor {
         )
     }
 
+    /// Desktop owns the scratch directory and copies the input into it before invoking Python.
+    pub fn begin_local_tokenize(
+        &self,
+        scratch: &Path,
+        model: &Path,
+        context: u64,
+    ) -> Result<Request, Error> {
+        if !matches!(context, 256 | 512) {
+            return Err(Error::new("INVALID_SCHEMA"));
+        }
+        let root = private_work(scratch, "rows.json")?;
+        let model = local_model_directory(model)?;
+        let output = root.join("tokenized.json");
+        if output.symlink_metadata().is_ok()
+            || root.join("tokenized.json.tmp").symlink_metadata().is_ok()
+        {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        self.begin_frame("tokenize",json!({"rows_path":root.join("rows.json"),"model_dir":model,"out_path":output,"max_length":context}),
+            PermitMode::Worker{max_step:0,next_min:0,waiting:None})
+    }
+
+    pub fn begin_local_evaluate(
+        &self,
+        scratch: &Path,
+        model: &Path,
+        backend: &str,
+        digest: Option<kvalah_core::Sha256Digest>,
+        task: Value,
+        count: u64,
+    ) -> Result<Request, Error> {
+        self.validate("probe", &json!({"backend":backend}))?;
+        if !matches!(backend, "mock" | "torch-cpu-test") || !(1..=4096).contains(&count) {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        let root = private_work(scratch, "rows.json")?;
+        private_work(&root, "adapter.safetensors")?;
+        let model = local_model_directory(model)?;
+        self.begin_frame(
+            "evaluate",
+            json!({"model_dir":model,"model_files_digest":digest,"backend":backend,"task":task,
+            "rows_path":root.join("rows.json"),"adapter_path":root.join("adapter.safetensors")} ),
+            PermitMode::Evaluation {
+                next: 0,
+                last: count,
+                waiting: false,
+            },
+        )
+    }
+
+    pub fn begin_local_peft_export(
+        &self,
+        scratch: &Path,
+        profile: Value,
+        meta: Value,
+    ) -> Result<Request, Error> {
+        let root = private_work(scratch, "adapter.safetensors")?;
+        let output = root.join("export");
+        if output.symlink_metadata().is_ok() {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        self.begin_frame(
+            "export_peft",
+            json!({"adapter_path":root.join("adapter.safetensors"),"out_dir":output,
+            "profile":profile,"meta":meta}),
+            PermitMode::None,
+        )
+    }
+
     /// Synthetic CPU generation. All model and weight paths belong to the
     /// provisioned supervisor. The caller must grant each work permit.
     pub fn begin_fusion_generation(
@@ -901,6 +998,15 @@ impl Request {
             PermitMode::Preflight { next, waiting }
                 if *waiting && [0, 0, 1].get(*next) == Some(&step) =>
             {
+                shared.send(json!({"cmd":"permit","id":self.id}))?;
+                *next += 1;
+                *waiting = false;
+            }
+            PermitMode::Evaluation {
+                next,
+                last,
+                waiting,
+            } if *waiting && step == next.saturating_sub(1) && step <= *last => {
                 shared.send(json!({"cmd":"permit","id":self.id}))?;
                 *next += 1;
                 *waiting = false;

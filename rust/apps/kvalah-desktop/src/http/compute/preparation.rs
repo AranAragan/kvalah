@@ -271,7 +271,7 @@ fn variant_for(profile: &str, backend: &str) -> Option<&'static str> {
     }
 }
 
-fn adapter(profile: &str, length: u64) -> Value {
+pub(super) fn adapter(profile: &str, length: u64) -> Value {
     if profile == TEST_PROFILE {
         json!({"layers":2,"targets":{"q_proj":[64,64],"v_proj":[64,32]},"rank":4,"alpha":8,"max_length":length})
     } else {

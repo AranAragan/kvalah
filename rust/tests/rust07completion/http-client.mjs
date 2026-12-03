@@ -34,7 +34,7 @@ export async function startNative(binary,{data,env={}}){
     method:options.method??(payload===undefined?'GET':'POST'),
     headers:{Origin:ready.origin,'X-Local-Token':ready.token,'Content-Type':'application/json',...options.headers},
     ...(payload===undefined?{}:{body:JSON.stringify(payload)}),
-    signal:AbortSignal.timeout(15000)
+    signal:AbortSignal.timeout(options.timeout??15000)
   });
   async function api(route,payload,options){
     const res=await request(route,payload,options);

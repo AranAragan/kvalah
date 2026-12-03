@@ -3,6 +3,7 @@
 
 mod api;
 mod desktop;
+mod desktop_data;
 mod enrollment;
 mod evaluation;
 mod lease;

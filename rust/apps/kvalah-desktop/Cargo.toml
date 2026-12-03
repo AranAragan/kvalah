@@ -13,6 +13,7 @@ getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 kvalah-agent = { path = "../../crates/kvalah-agent" }
 kvalah-coordinator = { path = "../../crates/kvalah-coordinator" }
 kvalah-core.workspace = true
@@ -29,6 +30,7 @@ kvalah-transport = { path = "../../crates/kvalah-transport" }
 kvalah-worker = { path = "../../crates/kvalah-worker" }
 lopdf = { version = "0.47", default-features = false }
 quick-xml = "0.42"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std"] }

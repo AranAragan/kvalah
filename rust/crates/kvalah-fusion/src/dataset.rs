@@ -45,8 +45,18 @@ pub fn train_window(
     manifest: &Value,
     start: usize,
     count: usize,
-    mut read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+    read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
 ) -> Result<Vec<TrainRow>> {
+    train_labeled_window(manifest, start, count, read)
+        .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+}
+
+pub fn train_labeled_window(
+    manifest: &Value,
+    start: usize,
+    count: usize,
+    mut read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+) -> Result<Vec<(String, TrainRow)>> {
     let invalid = || {
         error(
             ErrorCode::DatasetInvalid,
@@ -79,7 +89,7 @@ pub fn train_window(
                     .into_iter()
                     .skip(start.saturating_sub(offset))
                     .take(stop.min(end) - offset.max(start))
-                    .map(|r| r.training),
+                    .map(|r| (r.id, r.training)),
             );
         }
         offset = end;
@@ -99,6 +109,28 @@ pub fn select_for_evaluation(
     manifest: &Value,
     expected_hash: Sha256Digest,
     selected: Split,
+    read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+) -> Result<Selection> {
+    let split = match selected {
+        Split::Validation => "validation",
+        Split::Test => "test",
+    };
+    scan(manifest, expected_hash, Some(split), read)
+}
+
+/// At import, check all three snapshots without collecting any training or evaluation payload.
+pub fn validate_import(
+    manifest: &Value,
+    expected_hash: Sha256Digest,
+    read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
+) -> Result<()> {
+    scan(manifest, expected_hash, None, read).map(|_| ())
+}
+
+fn scan(
+    manifest: &Value,
+    expected_hash: Sha256Digest,
+    selected: Option<&str>,
     mut read: impl FnMut(Sha256Digest) -> Result<Vec<u8>>,
 ) -> Result<Selection> {
     let invalid = || {
@@ -126,14 +158,11 @@ pub fn select_for_evaluation(
         .ok_or_else(invalid)?
         .parse()
         .map_err(|_| invalid())?;
-    let selected = match selected {
-        Split::Validation => "validation",
-        Split::Test => "test",
-    };
-    if manifest["split_counts"][selected]
-        .as_u64()
-        .is_none_or(|n| !(1..=4096).contains(&n))
-    {
+    if selected.is_some_and(|split| {
+        manifest["split_counts"][split]
+            .as_u64()
+            .is_none_or(|n| !(1..=4096).contains(&n))
+    }) {
         return Err(invalid());
     }
     let mut group_split = BTreeMap::new();
@@ -152,6 +181,7 @@ pub fn select_for_evaluation(
         let mut split_groups = BTreeSet::new();
         let mut row_count = 0;
         let mut token_count = 0;
+        let mut processed = 0;
         for (index, reference) in refs.iter().enumerate() {
             let raw = read(reference.sha256)?;
             if raw.len() > MAX_PAYLOAD || sha256(&raw) != reference.sha256 {
@@ -182,7 +212,8 @@ pub fn select_for_evaluation(
                 }
                 split_groups.insert(row.group_digest.to_string());
                 token_count += row.training.supervised(context)?;
-                if selected == split {
+                processed += row.training.input_ids.len() as u64;
+                if selected == Some(split) {
                     output_size += serde_json::to_vec(&row.training)
                         .map_err(|_| invalid())?
                         .len()
@@ -200,7 +231,16 @@ pub fn select_for_evaluation(
         if manifest["split_counts"][split] != row_count {
             return Err(invalid());
         }
-        if selected == split {
+        if selected.is_none()
+            && (manifest["tokens_by_split"][split]["supervised"] != token_count
+                || manifest["tokens_by_split"][split]["processed"] != processed)
+        {
+            return Err(error(
+                ErrorCode::TokenMismatch,
+                "imported split token counts differ",
+            ));
+        }
+        if selected == Some(split) {
             if token_count == 0 || manifest["tokens_by_split"][split]["supervised"] != token_count {
                 return Err(error(
                     ErrorCode::TokenMismatch,
@@ -220,6 +260,9 @@ pub fn select_for_evaluation(
         tokens: output_tokens,
         context,
         tokenizer,
-        bytes: canonical(&json!({"split":selected,"rows":output}), MAX_PAYLOAD)?,
+        bytes: selected
+            .map(|split| canonical(&json!({"split":split,"rows":output}), MAX_PAYLOAD))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
