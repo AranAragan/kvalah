@@ -68,8 +68,8 @@ export async function startNative(binary,{data,env={},stderrLimit=50000,signal})
     assert.equal(res.headers.get('x-kvalah-backend'),'rust');
     return {status:res.status,body};
   }
-  async function turn(input,onEvent=()=>{},route='/api/chat'){
-    const res=await request(route,input);
+  async function turn(input,onEvent=()=>{},route='/api/chat',options={}){
+    const res=await request(route,input,options);
     assert.equal(res.status,200,route);
     assert.equal(res.headers.get('x-kvalah-backend'),'rust');
     const events=[],decoder=new TextDecoder();

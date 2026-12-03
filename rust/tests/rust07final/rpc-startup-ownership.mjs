@@ -17,6 +17,7 @@ if (process.platform === 'win32') {
   const profile = path.join(lab, 'data');
   const marker = path.join(engines, 'pid');
   await fs.mkdir(engines);
+  await fs.mkdir(path.join(lab, 'workspace'));
   await fs.writeFile(path.join(engines, 'ggml-rpc-server'),
     '#!/bin/sh\nprintf "%s\\n" "$$" > "$KVALAH_LAB_RPC_PID_FILE"\nexec /bin/sleep 60\n', { mode: 0o700 });
   const fence = () => fs.readFile(path.join(profile, 'resource-ownership.json'), 'utf8').then(JSON.parse);

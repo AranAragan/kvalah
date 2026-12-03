@@ -34,7 +34,7 @@ foreach ($value in @($RemoteWorkspace, $RustBin, $NodeBin, $Python)) {
     if ($value -notmatch '^(~/|/)[^\r\n]+$') { throw 'Provide the four remote lab paths as absolute or home-relative paths.' }
 }
 if ($Toolchain -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]*$') { throw 'Invalid Rust toolchain.' }
-$connection = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8',
+$connection = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'IPQoS=none', '-o', 'ConnectTimeout=8',
     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3')
 foreach ($pair in @(@('HostName', $HostName), @('HostKeyAlias', $HostKeyAlias))) {
     if ($pair[1]) {

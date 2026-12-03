@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import { isIPv4 } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { freePort } from '../../../test/helpers.mjs';
 import { startNative } from '../rust07completion/http-client.mjs';
 import { HEARTBEAT_INTERVAL_MS, labSession } from './lab-session.mjs';
@@ -42,7 +44,7 @@ async function waitFor(read, description, limit = 25_000) {
   throw Error(`Timed out waiting for ${description}`);
 }
 
-async function setup(engines, backend, address, other, discovery, mode, output, model) {
+async function setup(engines, backend, address, other, discovery, mode, output, model, expectedDigest = MODEL_SHA) {
   checkInterface(address);
   lanAddress(other);
   assert.notEqual(address, other);
@@ -57,18 +59,19 @@ async function setup(engines, backend, address, other, discovery, mode, output, 
     await fs.cp(path.resolve(engines), engine, { recursive: true, verbatimSymlinks: true });
     let localModel;
     if (model) {
-      const bytes = await fs.readFile(model);
-      assert.equal(digest(bytes), MODEL_SHA);
+      const hash = createHash('sha256');
+      for await (const bytes of createReadStream(model)) hash.update(bytes);
+      assert.equal(hash.digest('hex'), expectedDigest);
       const store = path.join(data, 'ollama-models');
       await fs.mkdir(store);
-      localModel = path.join(store, 'stories260K.gguf');
-      await fs.writeFile(localModel, bytes);
+      localModel = path.join(store, path.basename(model).endsWith('.gguf') ? path.basename(model) : 'fixture.gguf');
+      await fs.copyFile(model, localModel);
     }
     return { root, data, model: localModel, env: {
       KVALAH_PEER_BIND: undefined, KVALAH_DISCOVERY_PORT: discovery,
       KVALAH_DISCOVERY_TARGET: mode === 'unicast' ? other : undefined,
       KVALAH_RUST07_CPU_ENGINE_DIR: undefined, KVALAH_RUST07_CPU_MODEL_DIR: undefined,
-      KVALAH_RUST07_RPC_TRACE: '1',
+      KVALAH_RUST07_RPC_TRACE: '1', KVALAH_RUST07_LAN_TRACE: '1',
       CUDA_VISIBLE_DEVICES: backend === 'cuda' ? process.env.CUDA_VISIBLE_DEVICES : '-1',
       OLLAMA_URL: 'http://127.0.0.1:1',
     } };
@@ -171,7 +174,7 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
   }
 }
 
-async function host([binary, engines, backend, model, address, workerAddress, discovery, mode, output, executable, ...args]) {
+async function host([binary, engines, backend, model, address, workerAddress, discovery, mode, output, executable, ...args], inFlight) {
   assert.ok(executable && output);
   const lab = await setup(engines, backend, address, workerAddress, discovery, mode, output, model);
   const evidence = { status: 'FAIL', platform: process.platform, arch: process.arch, discovery: mode,
@@ -192,15 +195,18 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   async function registration(id) {
     return JSON.parse(await fs.readFile(path.join(lab.data, 'devices.json'), 'utf8')).nodes.find(row => row.id === id);
   }
-  async function generation(text, cancel = false) {
+  async function generation(text, cancel = false, afterFirstText) {
     const chat = await app.api('/api/chats', {});
     assert.equal(chat.status, 200);
     const started = performance.now();
     let firstText;
     const events = await app.turn({ chatId: chat.body.id, text, agent: false }, async event => {
-      if (event.type === 'delta' && event.text) firstText ??= performance.now() - started;
+      if (event.type === 'delta' && event.text && firstText === undefined) {
+        firstText = performance.now() - started;
+        afterFirstText?.();
+      }
       if (cancel && event.type === 'start') assert.equal((await app.api('/api/cancel', { id: event.runId })).status, 200);
-    });
+    }, '/api/chat', inFlight ? { timeout: 45_000 } : {});
     const last = events.at(-1);
     return { type: last.type, code: last.code, reason: last.reason, error: last.type === 'error' ? last.message : undefined,
       first_text_ms: firstText ?? null,
@@ -273,10 +279,20 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     evidence.cancellation = await generation('Tell a long story about a forest.', true);
     assert.ok(evidence.cancellation.reason === 'cancelled' || evidence.cancellation.code === 'MODEL_CANCELLED');
     assert.equal((await ownership()).owner, 'distributed_inference');
-    child.stdin.write('offline\n');
-    assert.equal((await remote()).offline, true);
-    evidence.worker_loss = await generation('A new request after the worker stopped.');
-    assert.equal(evidence.worker_loss.code, 'MODEL_CONNECTION_LOST');
+    if (inFlight) {
+      evidence.worker_loss = await generation('Tell a long story beginning Once upon a time.', false, () => {
+        evidence.worker_loss_during_stream = true;
+        child.stdin.write('offline\n');
+      });
+      assert.equal(evidence.worker_loss_during_stream, true);
+      assert.equal((await remote()).offline, true);
+      assert.equal(evidence.worker_loss.code, 'MODEL_STREAM_INTERRUPTED');
+    } else {
+      child.stdin.write('offline\n');
+      assert.equal((await remote()).offline, true);
+      evidence.worker_loss = await generation('A new request after the worker stopped.');
+      assert.equal(evidence.worker_loss.code, 'MODEL_CONNECTION_LOST');
+    }
     await product(app, '/pool/stop', {});
     const restored = (await app.api('/api/state')).body.settings;
     assert.equal(restored.poolInUse, false);
@@ -298,6 +314,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     assert.equal(updated.token, saved.token);
     assert.equal(updated.endpointProofKey, saved.endpointProofKey);
     assert.equal((await product(app)).nodes.filter(row => row.id === offer.id).length, 1);
+    evidence.lan_trace = app.log().split(/\r?\n/).filter(line => line.includes('"event":"lan_recovery"'));
     await app.stop(); app = null;
     app = await startNative(path.resolve(binary), lab);
     assert.equal(peer(await product(app, '/check', {})).status.connected, true);
@@ -314,6 +331,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     try {
       if (app) {
         evidence.startup_trace ??= startupTrace();
+        evidence.lan_trace ??= app.log().split(/\r?\n/).filter(line => line.includes('"event":"lan_recovery"'));
         await app.stop();
       }
       if (exit) {
@@ -333,7 +351,11 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   }
 }
 
-const [role, ...args] = process.argv.slice(2);
-if (role === 'worker') await worker(args);
-else if (role === 'host') await host(args);
-else throw Error('Select the physical LAN host or worker role');
+export { checkInterface, lanAddress, product, quiesced, setup, waitFor };
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const [role, ...args] = process.argv.slice(2);
+  if (role === 'worker') await worker(args);
+  else if (role === 'host' || role === 'host-inflight') await host(args, role === 'host-inflight');
+  else throw Error('Select the physical LAN host or worker role');
+}
