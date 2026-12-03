@@ -213,15 +213,21 @@ try {
 
   await post('lab/export-peft',{experiment_id:run.id,dir:'relative'},{code:'INVALID_SCHEMA'});
   const exported = await post('lab/export-peft',{experiment_id:run.id,dir:root},{timeout:45000});
+  const maxBytes = 1 << 20;
+  assert.ok(Number.isSafeInteger(exported.bytes) && exported.bytes > 0 && exported.bytes <= maxBytes);
   const adapter = await fs.readFile(path.join(exported.out_dir,'adapter_model.safetensors'));
-  const checkpoint = decode(await fs.readFile(cas(test.checkpoint))).tensors;
-  const peft = decode(adapter).tensors;
+  const checkpoint = decode(await fs.readFile(cas(test.checkpoint)),{maxBytes}).tensors;
+  const peft = decode(adapter,{maxBytes}).tensors;
   assert.equal(sha(adapter),exported.sha256);
+  assert.equal(Object.keys(peft).length,Object.keys(checkpoint).length);
+  const tensorBytes = tensor => Buffer.from(tensor.data.buffer,tensor.data.byteOffset,tensor.data.byteLength);
   for (const [name,value] of Object.entries(checkpoint)) {
     const i = name.lastIndexOf('.');
     const mapped = peft[profile.peft.module_prefix+name.slice(0,i)+'.lora_'+name.slice(i+1)+'.weight'];
+    assert.ok(mapped,'Missing exported PEFT tensor '+name);
     assert.deepEqual(mapped.shape,value.shape);
-    assert.deepEqual(Buffer.from(mapped.data.buffer),Buffer.from(value.data.buffer));
+    // decode() returns typed array views, which can share a Node Buffer pool with unrelated tensors.
+    assert.ok(tensorBytes(mapped).equals(tensorBytes(value)),'Different FP32 bytes for PEFT tensor '+name);
   }
   assert.equal(JSON.parse(await fs.readFile(path.join(exported.out_dir,'kvalah_compute.json'),'utf8')).checkpoint_sha256,test.checkpoint);
   pass('lab/export-peft',{tensor_count:Object.keys(peft).length,bytes:adapter.length,sha256:exported.sha256,bitwise:true});
