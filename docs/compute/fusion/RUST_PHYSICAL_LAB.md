@@ -27,6 +27,8 @@ Use `MlxTrainingPreflight -Python $mlxPython -MlxFixtureDirectory $remoteFixture
 
 The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `stories260K.gguf`. Their SHA-256 values must be `264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2` and `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. The standalone RPC probe records startup separately from the managed pool. A managed run requires both workers to receive layers, generate text, transfer RPC bytes, report connection loss and release ownership. Its peers run on one Mac and use loopback.
 
+The hosted ARM64 CPU job exercises the same pinned official archive with `GGML_METAL_DEVICES=0`. The upstream binary registers Metal before it parses `--device CPU`. The standalone diagnostic records default startup, `--device CPU` alone, and CPU startup with zero Metal devices. The managed CPU job keeps the same startup deadline. Leave `GGML_METAL_DEVICES` unset for the physical Metal check, which requires a real `MTL0` peer.
+
 ## Physical LAN
 
 Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import socket
@@ -23,13 +24,18 @@ def probe(binary, mode, out):
         guard.bind(("127.0.0.1", 0))
         port = guard.getsockname()[1]
     args = ["--host", "127.0.0.1", "--port", str(port), "--threads", "1"]
-    if mode == "explicit-cpu":
+    if mode != "default":
         args.extend(["--device", "CPU"])
+    env = os.environ.copy()
+    if mode == "cpu-without-metal":
+        env["GGML_METAL_DEVICES"] = "0"
+    else:
+        env.pop("GGML_METAL_DEVICES", None)
     log = out / f"official-rpc-{mode}.log"
     began = time.monotonic()
     ready = None
     with log.open("wb") as stream:
-        child = subprocess.Popen([str(binary), *args], cwd=binary.parent,
+        child = subprocess.Popen([str(binary), *args], cwd=binary.parent, env=env,
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             while child.poll() is None and time.monotonic() - began < 12:
@@ -48,8 +54,11 @@ def probe(binary, mode, out):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait()
-    return {"status": "PASS" if ready is not None else "FAIL", "tcp_ready_ms": ready,
-            "exit_before_stop": pre_stop, "args": args, "output": log.name}
+    metal_initialized = "ggml_metal_" in log.read_text(encoding="utf-8", errors="replace")
+    passed = ready is not None and not (mode == "cpu-without-metal" and metal_initialized)
+    return {"status": "PASS" if passed else "FAIL", "tcp_ready_ms": ready,
+            "exit_before_stop": pre_stop, "args": args, "output": log.name,
+            "metal_device_count_env": env.get("GGML_METAL_DEVICES"), "metal_initialized": metal_initialized}
 
 
 def main():
@@ -70,10 +79,12 @@ def main():
                     "help": capture([str(rpc), "--help"])},
             "server": {"sha256": hashlib.sha256(server.read_bytes()).hexdigest(),
                        "devices": capture([str(server), "--list-devices"])},
-            "startup": {mode: probe(rpc, mode, out) for mode in ("default", "explicit-cpu")}}
+            "startup": {mode: probe(rpc, mode, out) for mode in ("default", "explicit-cpu", "cpu-without-metal")}}
     (out / "official-rpc-startup.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     for mode, stat in data["startup"].items():
         print(f"{mode}: {stat['status']}, readiness={stat['tcp_ready_ms']}, exit={stat['exit_before_stop']}")
+    if data["startup"]["cpu-without-metal"]["status"] != "PASS":
+        raise SystemExit("The official ARM64 binary did not reach CPU readiness with zero Metal devices")
 
 
 if __name__ == "__main__":

@@ -353,8 +353,9 @@ jobs:
             test "$(lipo -archs "$executable")" = arm64
             test "$(lipo -archs "$rpc")" = arm64
             python3 rust/tests/rust07final/darwin-rpc-startup.py "$rpc" "$executable" "$RUST01_EVIDENCE"
-            # Use the verified bundle in explicit CPU fixture mode. The
-            # normal macOS installer selects the Metal-capable asset plan.
+            # The pinned official binary registers Metal before parsing --device CPU.
+            # Advertise zero Metal devices only in this hosted CPU check.
+            export GGML_METAL_DEVICES=0
             archive_for_install=""
           fi
           node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
