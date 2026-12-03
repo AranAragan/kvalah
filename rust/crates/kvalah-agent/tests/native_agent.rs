@@ -193,7 +193,9 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
     )
     .unwrap();
     let command = if cfg!(windows) {
-        "Write-Output 'started'; Start-Sleep -Seconds 10; Write-Output 'continued'"
+        // Exercise cancellation after a flushed transport frame. The PowerShell
+        // object formatter has its own buffering and is outside this assertion.
+        "[Console]::Out.WriteLine('started'); [Console]::Out.Flush(); Start-Sleep -Seconds 10; [Console]::Out.WriteLine('continued')"
     } else {
         "printf 'started\\n'; sleep 10; printf 'continued\\n'"
     };
@@ -206,7 +208,14 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
         ),
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|_| {
+        panic!(
+            "shell cancellation timed out; approved={}, cancelled={}, output={:?}",
+            !host.approved.lock().unwrap().is_empty(),
+            host.stopped.load(Ordering::Acquire),
+            host.shell.lock().unwrap().concat()
+        )
+    })
     .unwrap_err();
     assert_eq!(answer.code.as_deref(), Some("MODEL_CANCELLED"));
     assert_eq!(host.approved.lock().unwrap().as_slice(), ["run_shell"]);

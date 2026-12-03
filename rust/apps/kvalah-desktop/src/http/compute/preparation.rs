@@ -369,11 +369,23 @@ impl LocalContext {
     pub fn new(compute: &DesktopCompute, app: &App, prefs: &Preferences) -> ApiResult<Self> {
         let test = prefs.setup.profile_id == TEST_PROFILE;
         let sensors = if test {
-            compute
+            let sensors = compute
                 .fixture(app)?
                 .worker
                 .and_then(|w| w.sensors)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            measured_for_job(sensors)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let activity = kvalah_platform::apple_activity();
+            let mut sensors = Sensors {
+                on_battery: activity.on_battery,
+                idle_s: activity.idle_seconds,
+                ..Sensors::default()
+            };
+            if let Ok(sample) = super::mlx_preflight::Memory::sample() {
+                sample.install(&mut sensors);
+            }
+            sensors
         } else {
             Sensors::default()
         };
@@ -382,7 +394,7 @@ impl LocalContext {
             root: python_root(app)?,
             version: app.version.clone(),
             policy: prefs.policy.clone(),
-            sensors: measured_for_job(sensors),
+            sensors,
             test,
             paused: prefs.participation.paused,
         })

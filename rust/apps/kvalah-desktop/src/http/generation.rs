@@ -16,7 +16,10 @@ use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -216,6 +219,7 @@ pub fn start(
     tokio::spawn(async move {
         profile.finished("task_schedule", scheduled);
         let began = Instant::now();
+        let terminal_committed = AtomicBool::new(false);
         let outcome = async {
             if let Some(peer) = selected_peer {
                 let devices = app.devices.get().ok_or_else(ApiError::internal)?;
@@ -226,7 +230,15 @@ pub fn start(
                 config["model"] = config["_runtimePeer"]["model"].clone();
             }
             turn(
-                &app, &run_id, &mut chat, &config, user, &send, &stop, &profile,
+                &app,
+                &run_id,
+                &mut chat,
+                &config,
+                user,
+                &send,
+                &stop,
+                &profile,
+                &terminal_committed,
             )
             .await
         }
@@ -248,9 +260,13 @@ pub fn start(
         } else if let Ok(reason) = &outcome {
             chat["taskStatus"] = json!(reason);
         }
-        chat["updated"] = json!(clock());
         let persistence = profile.now();
-        let persisted = app.store.save(&chat).is_ok();
+        // The agent publishes its final status before returning. On paths
+        // without that acknowledgement this task still owns final publication.
+        let persisted = terminal_committed.load(Ordering::Relaxed) || {
+            chat["updated"] = json!(clock());
+            app.store.save(&chat).is_ok()
+        };
         profile.finished("terminal_persistence", persistence);
         {
             let mut runtime = app.runtime.lock().expect("Desktop state");
@@ -417,6 +433,7 @@ pub struct Context<'a> {
     pub caps: &'a [String],
     pub minutes: u32,
     pub profile: &'a super::turn_profile::TurnProfile,
+    pub terminal_committed: &'a AtomicBool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -429,6 +446,7 @@ async fn turn(
     send: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
     profile: &super::turn_profile::TurnProfile,
+    terminal_committed: &AtomicBool,
 ) -> ApiResult<String> {
     let minutes = config["modelResponseTimeoutMinutes"].as_u64().unwrap_or(10) as u32;
     let model = config["model"]
@@ -475,6 +493,7 @@ async fn turn(
             caps: &caps,
             minutes,
             profile,
+            terminal_committed,
         },
         chat,
         user,

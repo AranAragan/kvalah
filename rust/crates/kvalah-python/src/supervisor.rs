@@ -649,6 +649,51 @@ impl Supervisor {
         )
     }
 
+    /// Local Apple Silicon measurement. Paths and permits are bound by Desktop.
+    pub fn begin_mlx_memory_preflight(
+        &self,
+        directory: &Path,
+        files: kvalah_core::Sha256Digest,
+        mut args: Value,
+    ) -> Result<Request, Error> {
+        use std::collections::VecDeque;
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || self.test_backend {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        let directory = local_model_directory(directory)?;
+        let steps = args["training"]["local_steps"]
+            .as_u64()
+            .filter(|n| (1..=8).contains(n))
+            .ok_or(Error::new("INVALID_SCHEMA"))?;
+        if !matches!(
+            args["max_length"].as_u64(),
+            Some(64 | 128 | 256 | 512 | 1024)
+        ) || !args["memory_limit_bytes"]
+            .as_u64()
+            .is_some_and(|n| n >= 768 << 20)
+        {
+            return Err(Error::new("INVALID_SCHEMA"));
+        }
+        args["backend"] = json!("mlx");
+        args["model_files_digest"] = json!(files);
+        args["paths"] = json!({"model_dir":directory});
+        let mut permits = VecDeque::new();
+        for phase in 0..2 {
+            let first = 1 + phase * (steps + 1);
+            permits.push_back(0);
+            permits.extend(first..=first + steps);
+            permits.push_back(first + steps + 2);
+        }
+        self.begin_frame(
+            "fusion_memory_preflight",
+            args,
+            PermitMode::Sequence {
+                steps: permits,
+                waiting: false,
+            },
+        )
+    }
+
     pub fn begin_preflight(
         &self,
         directory: &Path,

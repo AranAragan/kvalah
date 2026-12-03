@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -152,6 +152,7 @@ struct Host<'a> {
     base: &'a str,
     minutes: u32,
     remote: bool,
+    terminal_committed: &'a AtomicBool,
 }
 
 impl TurnHost for Host<'_> {
@@ -236,6 +237,9 @@ impl TurnHost for Host<'_> {
         let began = Instant::now();
         let persistence = self.events.profile.now();
         let result = self.events.app.store.save(chat);
+        if result.is_ok() && chat["taskStatus"].is_string() && chat["taskStatus"] != "running" {
+            self.terminal_committed.store(true, Ordering::Relaxed);
+        }
         self.events
             .profile
             .finished("intermediate_persistence", persistence);
@@ -359,6 +363,7 @@ pub async fn run(
         caps,
         minutes,
         profile,
+        terminal_committed,
     } = context;
     let started = Instant::now();
     let name = config["model"].as_str().unwrap_or_default();
@@ -499,9 +504,10 @@ pub async fn run(
         remote: config["_runtimePeer"]["token"]
             .as_str()
             .is_some_and(|token| !token.is_empty()),
+        terminal_committed,
     };
     let execution = Instant::now();
-    let result = runtime::run(chat, history, &active, &mut host).await;
+    let result = runtime::run_persisted(chat, history, &active, &mut host).await;
     if std::env::var_os("KVALAH_DESKTOP_TIMINGS").is_some() {
         eprintln!(
             "{}",

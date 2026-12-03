@@ -10,6 +10,51 @@ use tokio::process::Command;
 
 const GIT_STDOUT_LIMIT: usize = 2_000_000;
 
+// On macOS /usr/bin/git launches the selected developer tool for every invocation.
+// Resolve that same selection once. Keep PATH precedence, including custom Git installs.
+#[cfg(target_os = "macos")]
+async fn git_program() -> &'static Path {
+    use std::os::unix::fs::PermissionsExt;
+    static RESOLVED: tokio::sync::OnceCell<Option<PathBuf>> = tokio::sync::OnceCell::const_new();
+    let available = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    RESOLVED
+        .get_or_init(|| async {
+            for entry in std::env::split_paths(&std::env::var_os("PATH")?) {
+                if !entry.is_absolute() {
+                    return None;
+                }
+                let candidate = entry.join("git");
+                if !available(&candidate) {
+                    continue;
+                }
+                if candidate != Path::new("/usr/bin/git") {
+                    return None;
+                }
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    Command::new("/usr/bin/xcrun")
+                        .args(["--find", "git"])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                let path = PathBuf::from(std::str::from_utf8(&result.stdout).ok()?.trim());
+                return (result.status.success() && path.is_absolute() && available(&path))
+                    .then_some(path);
+            }
+            None
+        })
+        .await
+        .as_deref()
+        .filter(|path| available(path))
+        .unwrap_or_else(|| Path::new("git"))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
@@ -40,7 +85,11 @@ async fn capture(mut stream: impl AsyncRead + Unpin, max: usize) -> Result<Strin
 
 async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     let trace = (std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1")).then(Instant::now);
-    let mut command = Command::new("git");
+    #[cfg(target_os = "macos")]
+    let program = git_program().await;
+    #[cfg(not(target_os = "macos"))]
+    let program = "git";
+    let mut command = Command::new(program);
     command
         .current_dir(root)
         .args([
@@ -546,10 +595,13 @@ pub async fn execute(workspace: &Path, subdir: &Path, op: Operation) -> Result<V
             }
             args.push("--");
             args.extend(files.iter().map(String::as_str));
-            let (ok, out, _) = git(&cwd, &args).await?;
-            args.insert(1, "--stat");
-            let (stat_ok, stat, _) = git(&cwd, &args).await?;
-            let (ls_ok, ls, _) = git(&cwd, &["ls-files", "--others", "--exclude-standard"]).await?;
+            let mut stat_args = args.clone();
+            stat_args.insert(1, "--stat");
+            let ((ok, out, _), (stat_ok, stat, _), (ls_ok, ls, _)) = tokio::try_join!(
+                git(&cwd, &args),
+                git(&cwd, &stat_args),
+                git(&cwd, &["ls-files", "--others", "--exclude-standard"]),
+            )?;
             if !(ok && stat_ok && ls_ok) {
                 return Err(Error::other("git diff failed"));
             }

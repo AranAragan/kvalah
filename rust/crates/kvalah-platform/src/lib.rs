@@ -12,6 +12,8 @@ mod filesystem;
 #[cfg(windows)]
 pub use filesystem::file_allocation;
 pub use filesystem::{VolumeSpace, volume_space};
+mod memory;
+pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]
 mod job_guard;
 mod usage;
@@ -347,4 +349,25 @@ mod process_tests {
         drop(member.stdin.take());
         assert!(member.wait().unwrap().success());
     }
+}
+/// Order staged file data before a subsequent APFS rename and full directory sync.
+pub fn sync_before_atomic_replace(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CStr, mem::MaybeUninit, os::fd::AsRawFd};
+        let mut stat = MaybeUninit::<libc::statfs>::uninit();
+        let descriptor = file.as_raw_fd();
+        // SAFETY: fstatfs writes its fixed-size result only on success.
+        if unsafe { libc::fstatfs(descriptor, stat.as_mut_ptr()) } == 0 {
+            let stat = unsafe { stat.assume_init() };
+            // The kernel writes a bounded, NUL-terminated filesystem name.
+            if unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) } == c"apfs"
+                // SAFETY: F_BARRIERFSYNC takes no additional argument.
+                && unsafe { libc::fcntl(descriptor, libc::F_BARRIERFSYNC) } == 0
+            {
+                return Ok(());
+            }
+        }
+    }
+    file.sync_all()
 }

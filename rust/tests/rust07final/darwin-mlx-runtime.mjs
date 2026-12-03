@@ -64,7 +64,7 @@ print(json.dumps({"mlx_version": metadata.version("mlx"), "device": str(mx.defau
       const result = await app.api(prefix + '/fusion/memory-preflight', {});
       evidence.preflight[prefix] = { http: result.status, code: result.body.code, message: result.body.error };
       assert.equal(result.status, 422);
-      assert.equal(result.body.code, 'RUNTIME_REQUIRED');
+      assert.equal(result.body.code, 'MODEL_REQUIRED');
     }
   }
   evidence.status = 'PASS';

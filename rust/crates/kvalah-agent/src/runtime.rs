@@ -535,6 +535,20 @@ pub async fn run(
     }
     chat["taskStatus"] = json!("running");
     persist(host, chat).await?;
+    run_persisted(chat, history, config, host).await
+}
+
+/// Continue a turn whose running state and current workspace checkpoint have
+/// already been published by the host.
+pub async fn run_persisted(
+    chat: &mut Value,
+    history: Vec<Value>,
+    config: &TurnConfig,
+    host: &mut impl TurnHost,
+) -> Result<String, TurnError> {
+    if chat["taskStatus"] != "running" {
+        return Err(io::Error::other("Agent turn was not prepared").into());
+    }
     let begin = Instant::now();
     let final_state = steps(chat, history, config, host).await;
     host.timing("agent_loop_inclusive", begin.elapsed());

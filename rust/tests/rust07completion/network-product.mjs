@@ -101,7 +101,7 @@ async function start(label){
       .catch(error=>{child.kill();throw error;});
     assert.equal(code,0,log);
   }
-  return {api,turn,stop,data,pid:child.pid};
+  return {api,turn,stop,data,pid:child.pid,log:()=>log};
 }
 
 let host,left,right;
@@ -188,6 +188,11 @@ try{
       error_after_worker_loss:failed.at(-1).code,settings_restored:true,all_native_leases_quiesced:true},
   },null,2)+'\n');
   console.log(`PASS three Rust Desktop processes, paired ${metal?'Metal':'CPU'} pool through product HTTP, GGUF, peer loss and broker release`);
+}catch(error){
+  await fs.writeFile(output+'.diagnostics.json',JSON.stringify({status:'FAIL',reason:error.message,
+    stderr:Object.fromEntries([['host',host],['left',left],['right',right]]
+      .filter(([,node])=>node).map(([label,node])=>[label,node.log()]))},null,2)+'\n');
+  throw error;
 }finally{
   await Promise.allSettled([host?.stop(),left?.stop(),right?.stop()]);
   synthetic.closeAllConnections();

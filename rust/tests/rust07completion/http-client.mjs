@@ -19,7 +19,7 @@ export async function freeDiscoveryPort(){
   }
 }
 
-export async function startNative(binary,{data,env={}}){
+export async function startNative(binary,{data,env={},stderrLimit=50000}){
   await fs.mkdir(data,{recursive:true});
   await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
   const child=spawn(binary,[data,'--http'],{
@@ -28,7 +28,7 @@ export async function startNative(binary,{data,env={}}){
   });
   const exit=once(child,'exit');
   let log='';
-  child.stderr.on('data',chunk=>{log=(log+chunk).slice(-50000);});
+  child.stderr.on('data',chunk=>{log=(log+chunk).slice(-stderrLimit);});
   const lines=createInterface({input:child.stdout});
   const ready=await new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>{child.kill();reject(Error('Rust HTTP startup expired: '+log));},20000);

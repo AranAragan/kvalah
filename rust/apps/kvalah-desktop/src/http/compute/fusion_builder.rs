@@ -244,6 +244,37 @@ pub(super) struct Draft {
     pub training: Option<Training>,
 }
 
+pub(super) fn expert_tensors(
+    kind: ExpertKind,
+    selected: &BTreeSet<u64>,
+    width: u64,
+    rank: u64,
+    inner: u64,
+    mode: &str,
+) -> (Vec<Value>, u64) {
+    let mut elements = 0;
+    let mut tensors = Vec::new();
+    for layer in selected {
+        let prefix = format!("layers.{layer}.fusion.");
+        let sizes = match kind {
+            ExpertKind::Ffn => vec![
+                ("gate.weight", inner, width, mode == "full"),
+                ("up.weight", inner, width, mode == "full"),
+                ("down.weight", width, inner, true),
+            ],
+            ExpertKind::FfaLora | ExpertKind::Lora => vec![
+                ("A", rank, width, kind == ExpertKind::Lora),
+                ("B", width, rank, true),
+            ],
+        };
+        for (suffix, rows, cols, trainable) in sizes {
+            elements += rows * cols;
+            tensors.push(json!({"name":format!("{prefix}{suffix}"),"shape":[rows,cols],"dtype":"F32","trainable":trainable}));
+        }
+    }
+    (tensors, elements)
+}
+
 pub(super) fn spec(
     input: &Draft,
     model: &Value,
@@ -281,26 +312,7 @@ pub(super) fn spec(
     {
         return Err(invalid());
     }
-    let mut elements = 0;
-    let mut tensors = Vec::new();
-    for layer in &selected {
-        let prefix = format!("layers.{layer}.fusion.");
-        let sizes = match input.kind {
-            ExpertKind::Ffn => vec![
-                ("gate.weight", inner, width, mode == "full"),
-                ("up.weight", inner, width, mode == "full"),
-                ("down.weight", width, inner, true),
-            ],
-            ExpertKind::FfaLora | ExpertKind::Lora => vec![
-                ("A", rank, width, input.kind == ExpertKind::Lora),
-                ("B", width, rank, true),
-            ],
-        };
-        for (suffix, rows, cols, trainable) in sizes {
-            elements += rows * cols;
-            tensors.push(json!({"name":format!("{prefix}{suffix}"),"shape":[rows,cols],"dtype":"F32","trainable":trainable}));
-        }
-    }
+    let (tensors, elements) = expert_tensors(input.kind, &selected, width, rank, inner, mode);
     let sha = input.model_id.to_string();
     let revision = model["source_revision"]
         .as_str()

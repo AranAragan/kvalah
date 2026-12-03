@@ -399,8 +399,10 @@ impl ManagedEngine {
     }
 
     pub async fn wait_rpc(&self, port: u16, limit: Duration) -> io::Result<()> {
-        let deadline = Instant::now() + limit;
+        let started = Instant::now();
+        let deadline = started + limit;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let trace = std::env::var_os("KVALAH_RUST07_RPC_TRACE").is_some();
         loop {
             self.waiting()?;
             let attempt = tokio::select! {
@@ -409,9 +411,21 @@ impl ManagedEngine {
                 attempt = tokio::time::timeout_at(deadline,TcpStream::connect(address)) => attempt,
             };
             if matches!(attempt, Ok(Ok(_))) {
+                if trace {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"rpc_worker_ready","elapsed_ms":started.elapsed().as_millis()})
+                    );
+                }
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                if trace {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"rpc_worker_deadline","elapsed_ms":started.elapsed().as_millis(),"engine_alive":self.running(),"tail":self.log(20)})
+                    );
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "RPC startup timeout",

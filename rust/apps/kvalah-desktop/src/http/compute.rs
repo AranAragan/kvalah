@@ -7,6 +7,7 @@ mod fusion_admin;
 mod fusion_builder;
 mod fusion_generation;
 mod mlx_conversion;
+mod mlx_preflight;
 mod model_assets;
 mod onboarding;
 mod participation;
@@ -38,7 +39,7 @@ use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -233,6 +234,7 @@ struct Inner {
     lab: Option<Lab>,
     worker: Option<LocalWorker>,
     setup_job: Option<onboarding::Job>,
+    mlx_probe: Option<(CancellationToken, watch::Receiver<bool>)>,
 }
 
 impl Inner {
@@ -250,11 +252,18 @@ impl Inner {
 
     async fn stop_lab(&mut self) -> io::Result<()> {
         self.cancel_setup();
+        self.cancel_mlx_probe();
         self.stop_worker().await?;
         if let Some(lab) = self.lab.take() {
             lab.stop().await?;
         }
         Ok(())
+    }
+
+    fn cancel_mlx_probe(&self) {
+        if let Some((stop, _)) = &self.mlx_probe {
+            stop.cancel();
+        }
     }
 }
 
@@ -486,6 +495,7 @@ impl DesktopCompute {
                 lab: None,
                 worker: None,
                 setup_job: None,
+                mlx_probe: None,
             }),
             fixture_mode,
         })
@@ -495,10 +505,19 @@ impl DesktopCompute {
         let mut inner = self.inner.lock().await;
         inner.cancel_setup();
         let job = inner.setup_job.take();
+        let mlx = inner.mlx_probe.take();
+        if let Some((stop, _)) = &mlx {
+            stop.cancel();
+        }
         let stopped = inner.stop_lab().await;
         drop(inner);
         if let Some(job) = job {
             job.task.await.map_err(io::Error::other)?;
+        }
+        if let Some((_, mut done)) = mlx {
+            done.wait_for(|finished| *finished)
+                .await
+                .map_err(io::Error::other)?;
         }
         stopped
     }
@@ -785,6 +804,12 @@ impl DesktopCompute {
                 "consent/accept" | "consent/revoke" | "link/forget" | "link/pair" | "link/refresh"
                 | "participation" | "pause" | "resume" | "onboarding/join",
             ) => {
+                if matches!(
+                    route,
+                    "pause" | "consent/revoke" | "link/forget" | "link/pair"
+                ) {
+                    state.cancel_mlx_probe();
+                }
                 if self
                     .participation_action(app, &mut state, route, input)
                     .await?
@@ -806,6 +831,12 @@ impl DesktopCompute {
                 return self.snapshot(app, &state).await.map(ok);
             }
             (&Method::POST, "runtime" | "profile" | "model" | "model/provenance" | "preflight") => {
+                if state.mlx_probe.is_some() {
+                    return Err(participation::domain(
+                        kvalah_core::ErrorCode::Conflict,
+                        "Cancel the active MLX preflight before replacing its settings",
+                    ));
+                }
                 self.configure(app, &mut state, route, input).await?;
                 return self.snapshot(app, &state).await.map(ok);
             }
@@ -965,6 +996,9 @@ impl DesktopCompute {
                         "Stop the Coordinator before disabling active Fusion protocols",
                     ));
                 }
+                if !enabled {
+                    state.cancel_mlx_probe();
+                }
                 let mut prefs = state.preferences.clone();
                 prefs.fusion = enabled;
                 Self::save(app, &prefs)?;
@@ -1000,13 +1034,15 @@ impl DesktopCompute {
                 json!({
                     "schema_version":1,"created_at":clock(),"owner":"rust","state":setup.preparation["status"],
                     "reason":setup.preparation["reason"],"coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
-                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities()
+                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(),
+                    "local_memory_profiles":mlx_preflight::record(app, setup)?
                 })
             }
             (&Method::GET, "events") => json!([]),
             (&Method::POST, "policy" | "policy/preset") => {
                 if state.worker.is_some()
                     || state.setup_job.is_some()
+                    || state.mlx_probe.is_some()
                     || state
                         .lab
                         .as_ref()
@@ -1027,6 +1063,48 @@ impl DesktopCompute {
             (_, r) if r.starts_with("fusion/") && !state.preferences.fusion => {
                 return Err(disabled());
             }
+            (&Method::POST, "fusion/memory-preflight/cancel") => {
+                state.cancel_mlx_probe();
+                json!({"cancel_requested":state.mlx_probe.is_some()})
+            }
+            (&Method::POST, "fusion/memory-preflight")
+                if input
+                    .get("request")
+                    .unwrap_or(&input)
+                    .get("device_id")
+                    .is_none() =>
+            {
+                use kvalah_core::ErrorCode;
+                if state.mlx_probe.is_some() || state.setup_job.is_some() {
+                    return Err(participation::domain(
+                        ErrorCode::Conflict,
+                        "A local preparation operation is already active",
+                    ));
+                }
+                let prefs = state.preferences.clone();
+                if prefs.participation.link.is_some() && !prefs.participation.has_consent() {
+                    return Err(participation::domain(
+                        ErrorCode::ConsentRequired,
+                        "Accept the active project consent before running preflight",
+                    ));
+                }
+                let stop = app.shutdown.child_token();
+                let _cancel_on_disconnect = stop.clone().drop_guard();
+                let (finished, done) = watch::channel(false);
+                state.mlx_probe = Some((stop.clone(), done));
+                drop(state);
+                let app = app.clone();
+                let result = tokio::spawn(async move {
+                    let input = input.get("request").cloned().unwrap_or(input);
+                    let result = mlx_preflight::run(&app, prefs, input, stop).await;
+                    app.compute.inner.lock().await.mlx_probe = None;
+                    finished.send_replace(true);
+                    result
+                })
+                .await
+                .map_err(|_| unavailable())??;
+                result
+            }
             (&Method::GET, "fusion/inputs" | "fusion/state") => {
                 let lab = state
                     .lab
@@ -1038,6 +1116,7 @@ impl DesktopCompute {
                 let prefs = state.preferences.clone();
                 drop(state);
                 let mut builder = fusion_builder::inputs(&coordinator, &prefs).await?;
+                builder["local_memory_profiles"] = json!(mlx_preflight::record(app, &prefs.setup)?);
                 builder["composition_runs"] = json!(compositions.catalog(&coordinator).await?);
                 if route == "fusion/inputs" {
                     builder
@@ -1247,6 +1326,7 @@ impl DesktopCompute {
             "governor":{"decision":state.worker.as_ref().and_then(|w|participation.link.as_ref().map(|_| json!(w.runtime.admission()))).unwrap_or_else(||json!({"run":false,"reason":"NO_NATIVE_WORKER"})),"sensors":{},"broker":true},
             "profile":setup.profile_view(),
             "runtime":setup.runtime,"model":setup.model,"preflight":setup.preflight,"link":link,"identity":participation.link.as_ref().map(|link|json!({"device_id":link.device_id})),"worker":worker,
+            "local_memory_profiles":mlx_preflight::record(app, setup)?,"local_memory_preflight_running":state.mlx_probe.is_some(),
             "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],
             "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
             "capabilities":capabilities()

@@ -20,7 +20,7 @@ const requestEvents = log => log.split(/\r?\n/).flatMap(line => {
   return [JSON.parse(line)];
 });
 const diagnostics = log => log.split(/\r?\n/).flatMap(line => line.startsWith('{')
-  && /"event":"b09_(git|rename_retry)"/.test(line) ? [JSON.parse(line)] : []);
+  && /"event":"b09_(git|rename_retry|storage)"/.test(line) ? [JSON.parse(line)] : []);
 const called = (name, args) => ({ tool_calls: [{ function: { name, arguments: args } }] });
 const replies = [
   called('inspect_project', { path: '.' }),
@@ -49,7 +49,7 @@ async function open(mode, group) {
   };
   const begin = performance.now();
   try {
-    const app = mode === 'rust' ? await startNative(binary, { data, env })
+    const app = mode === 'rust' ? await startNative(binary, { data, env, stderrLimit: 512_000 })
       : await startApp({ data, workspace, modelUrl: provider.url, env });
     return { mode, group, workspace, provider, app, startupMs: performance.now() - begin };
   } catch (error) {
