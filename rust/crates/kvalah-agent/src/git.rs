@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::io::{Error, Result};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
@@ -39,6 +39,7 @@ async fn capture(mut stream: impl AsyncRead + Unpin, max: usize) -> Result<Strin
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    let trace = (std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1")).then(Instant::now);
     let mut command = Command::new("git");
     command
         .current_dir(root)
@@ -106,6 +107,24 @@ async fn git(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     })
     .await
     .map_err(|_| Error::other("git timeout"))??;
+    if let Some(start) = trace {
+        let (scope, args) = if args.first().is_some_and(|v| v.starts_with("--git-dir=")) {
+            ("checkpoint", &args[2..])
+        } else {
+            ("project", args)
+        };
+        let op = match args.first().copied() {
+            Some(
+                op @ ("rev-parse" | "ls-files" | "ls-tree" | "status" | "diff" | "add" | "commit"
+                | "restore" | "merge-base" | "init"),
+            ) => op,
+            _ => "other",
+        };
+        eprintln!(
+            "{}",
+            json!({"event":"b09_git","scope":scope,"op":op,"elapsed_us":start.elapsed().as_micros(),"success":status.success()})
+        );
+    }
     Ok((status.success(), out, err))
 }
 
@@ -421,6 +440,46 @@ fn valid_commit(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+async fn repository_paths(cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let (ok, output, _) = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+    )
+    .await?;
+    if ok {
+        let mut lines = output.lines();
+        if let (Some(root), Some(common), None) = (lines.next(), lines.next(), lines.next()) {
+            let root = PathBuf::from(root);
+            let common = PathBuf::from(common);
+            if root.is_absolute() && common.is_absolute() {
+                return Ok(Some((root, common)));
+            }
+        }
+    }
+    // Preserve the existing interpretation of nonstandard path output and old Git versions.
+    let (ok, root, _) = git(cwd, &["rev-parse", "--show-toplevel"]).await?;
+    if !ok {
+        return Ok(None);
+    }
+    let (ok, common, _) = git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    if !ok {
+        return Err(Error::other("git metadata outside workspace"));
+    }
+    Ok(Some((
+        PathBuf::from(root.trim()),
+        PathBuf::from(common.trim()),
+    )))
+}
+
 pub async fn execute(workspace: &Path, subdir: &Path, op: Operation) -> Result<Value> {
     let cap = workspace.canonicalize()?;
     if !subdir
@@ -433,21 +492,14 @@ pub async fn execute(workspace: &Path, subdir: &Path, op: Operation) -> Result<V
     if !cwd.starts_with(&cap) {
         return Err(Error::other("outside workspace"));
     }
-    let (ok, root, _) = git(&cwd, &["rev-parse", "--show-toplevel"]).await?;
-    if !ok {
+    let Some((root, common)) = repository_paths(&cwd).await? else {
         return Ok(json!({"repository":false}));
-    }
-    let root = PathBuf::from(root.trim());
+    };
     if !root.canonicalize()?.starts_with(&cap) {
         return Err(Error::other("repository outside workspace"));
     }
     // Reject a worktree whose administrative files belong to an unrelated repository.
-    let (ok, common, _) = git(
-        &cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await?;
-    if !ok || !Path::new(common.trim()).canonicalize()?.starts_with(&cap) {
+    if !common.canonicalize()?.starts_with(&cap) {
         return Err(Error::other("git metadata outside workspace"));
     }
     match op {

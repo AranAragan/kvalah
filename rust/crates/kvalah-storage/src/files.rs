@@ -143,7 +143,14 @@ pub(crate) fn replace_retrying(
             for delay in [4, 8, 16, 32, 64] {
                 match dir.rename(&temporary, dir, name) {
                     Ok(()) => return sync_directory(dir),
-                    Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => (),
+                    Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                        if std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1") {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"event":"b09_rename_retry","error":error.raw_os_error(),"delay_ms":delay})
+                            );
+                        }
+                    }
                     Err(error) => return Err(io_error(error)),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(delay));

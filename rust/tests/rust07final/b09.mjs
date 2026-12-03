@@ -19,6 +19,8 @@ const requestEvents = log => log.split(/\r?\n/).flatMap(line => {
   if (!line.startsWith('{"event":"b09_phases"')) return [];
   return [JSON.parse(line)];
 });
+const diagnostics = log => log.split(/\r?\n/).flatMap(line => line.startsWith('{')
+  && /"event":"b09_(git|rename_retry)"/.test(line) ? [JSON.parse(line)] : []);
 const called = (name, args) => ({ tool_calls: [{ function: { name, arguments: args } }] });
 const replies = [
   called('inspect_project', { path: '.' }),
@@ -78,6 +80,7 @@ async function capture(app, mode, payload) {
   const metrics = { headers_ms, ttfb_ms: null, first_meaningful_event_ms: null, first_progress_ms: null,
     ttft_ms: null, completion_ms: null };
   const seen = [];
+  const toolStarts = new Map(), tool_ms = [];
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   for await (const chunk of response.body) {
@@ -89,6 +92,11 @@ async function capture(app, mode, payload) {
       const row = JSON.parse(pending.slice(0, separator));
       pending = pending.slice(separator + 1);
       seen.push(row);
+      if (row.type === 'tool') toolStarts.set(row.id,{name:row.name,observed});
+      if (row.type === 'tool_result' && toolStarts.has(row.id)) {
+        const tool=toolStarts.get(row.id);
+        tool_ms.push({name:tool.name,elapsed:observed-tool.observed});
+      }
       if (row.type === 'start') {
         assert.ok(row.runId && row.user?.id && row.model === payload.model);
         metrics.first_meaningful_event_ms ??= observed;
@@ -106,7 +114,7 @@ async function capture(app, mode, payload) {
   metrics.completion_ms = performance.now() - start;
   assert.equal(seen.at(-1).type, 'done', JSON.stringify(seen.at(-1)));
   assert.ok(metrics.first_meaningful_event_ms !== null && metrics.ttft_ms !== null);
-  return { seen, metrics };
+  return { seen, metrics, tool_ms };
 }
 
 async function run(runtime, step) {
@@ -125,15 +133,19 @@ async function run(runtime, step) {
   assert.equal(room.status, 200);
   assert.equal((await app.api('/api/project/open', { chatId: room.body.id, path: project })).status, 200);
   const previous = requestEvents(app.log()).length;
+  const earlier = diagnostics(app.log()).length;
   const input = { chatId: room.body.id, text: 'Внеси запланированное изменение в файл.', agent: true, model: 'mock:latest' };
   const priorCalls = provider.requests.filter(row => row.url === '/api/chat').length;
-  const { seen, metrics } = await capture(app, mode, input);
+  const { seen, metrics, tool_ms } = await capture(app, mode, input);
+  const completionDiagnostics = diagnostics(app.log()).slice(earlier);
   assert.ok(seen.some(row => row.type === 'tool_result' && row.result.committed));
   const modified = await fs.readFile(article);
   assert.deepEqual(modified, after);
   assert.equal(git('rev-list', '--count', 'HEAD'), '2');
   const state = await app.api('/api/project?chatId=' + room.body.id);
+  const undo = performance.now();
   const restored = await app.api('/api/project/undo', { chatId: room.body.id, changeId: state.body.workflow.changes.at(-1).id });
+  const undo_ms = performance.now()-undo;
   assert.equal(restored.status, 200, `${mode} ${stratum} group ${group} step ${step}: ${JSON.stringify(restored.body)}`);
   const reverted = await fs.readFile(article);
   assert.deepEqual(reverted, before);
@@ -145,6 +157,8 @@ async function run(runtime, step) {
   }
   assert.ok(profiler && profiler.owner === mode, 'Missing phase profiler for ' + mode);
   return { mode, group, process_startup_ms: startupMs, metrics, intervals_us: profiler.intervals_us,
+    tool_ms, undo_ms, completion_diagnostics:completionDiagnostics,
+    undo_diagnostics:diagnostics(app.log()).slice(earlier+completionDiagnostics.length),
     provider_calls: provider.requests.filter(row => row.url === '/api/chat').length - priorCalls,
     calls: seen.filter(row => row.type === 'tool').map(row => row.name),
     approvals: seen.filter(row => row.type === 'approval').map(row => row.name),

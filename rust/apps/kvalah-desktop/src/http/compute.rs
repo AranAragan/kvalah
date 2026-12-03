@@ -1473,7 +1473,7 @@ fn capabilities() -> Value {
     json!({
         "owner":"rust","coordinator":"native_kc2_loopback_fixture",
         "worker":"native_governed_mock","python_sidecar":"supervised_local_runtime","compute_onboarding":"native_lab",
-        "expert_fusion_model_execution":"pending","offload":"pending",
+        "expert_fusion_model_execution":"native_cpu_lab","native_smoke":true,"offload":"pending",
         "native_admin_schema":1,"legacy_gui_experiment_creation":"pending","node_delegation":false
     })
 }

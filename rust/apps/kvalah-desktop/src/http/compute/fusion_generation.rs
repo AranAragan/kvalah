@@ -1,7 +1,7 @@
 //! Native transport for a bounded, locally provisioned CPU publication.
 use super::{
-    ApiError, ApiResult, App, Body, Lab, Preferences, blocked, bridge_error, clock, decode, error,
-    invalid, ok, unavailable,
+    ApiError, ApiResult, App, Body, Lab, Preferences, bridge_error, clock, decode, error, invalid,
+    ok, unavailable,
 };
 use crate::{http::generation, ownership::Lease};
 use hyper::{Response, StatusCode};
@@ -153,18 +153,24 @@ fn source(app: &App, lab: &Lab, prefs: &Preferences) -> ApiResult<Source> {
             context: 256,
         });
     }
+    let missing = || {
+        super::participation::domain(
+            kvalah_core::ErrorCode::RuntimeRequired,
+            "Configure the runtime for the published composition",
+        )
+    };
     let runtime = prefs
         .setup
         .runtime
         .as_ref()
         .filter(|r| r.backend == "torch-cpu-test")
-        .ok_or_else(blocked)?;
+        .ok_or_else(missing)?;
     let model = prefs
         .setup
         .model
         .as_ref()
         .filter(|m| m.architecture_ok && m.variant_id == "cpu-test")
-        .ok_or_else(blocked)?;
+        .ok_or_else(missing)?;
     if !prefs.setup.verified_preflight() || prefs.participation.paused {
         return Err(paused());
     }

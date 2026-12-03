@@ -140,8 +140,8 @@ try{
   assert.equal((await app.api('/api/compute/fusion/evaluation-runs')).body.runs.length,0);
   assert.equal((await app.api('/api/compute/fusion/state')).body.experts.length,0);
   const unsupported=await app.api('/api/compute/fusion/generate',{});
-  assert.equal(unsupported.status,501);
-  assert.equal(unsupported.body.code,'NATIVE_COMPUTE_ROUTE_PENDING');
+  assert.equal(unsupported.status,422);
+  assert.equal(unsupported.body.code,'RUNTIME_REQUIRED');
   const participation=await app.api(versionRoute+'participation',{enabled:true});
   assert.equal(participation.status,422);
   assert.equal(participation.body.code,'SETUP_REQUIRED');

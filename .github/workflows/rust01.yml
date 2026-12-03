@@ -295,6 +295,22 @@ jobs:
           set -euo pipefail
           ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
           node rust/tests/rust07final/lan-rebind.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
+      - name: Native Compute implementation routes over Desktop HTTP
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          (cd rust && cargo build --locked --release -p kvalah-worker --features fault-injection --example worker_lab)
+          node rust/tests/rust07final/implementation-a.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-a.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-b.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-b.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-c.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-c.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-d.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-d.json" "$KVALAH_RUST02_PYTHON"
       - name: Real CPU distributed RPC via three native Desktop processes
         if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:
@@ -335,6 +351,7 @@ jobs:
             test -n "$rpc"
             test "$(lipo -archs "$executable")" = arm64
             test "$(lipo -archs "$rpc")" = arm64
+            python3 rust/tests/rust07final/darwin-rpc-startup.py "$rpc" "$executable" "$RUST01_EVIDENCE"
             # Use the verified bundle in explicit CPU fixture mode. The
             # normal macOS installer selects the Metal-capable asset plan.
             archive_for_install=""
@@ -355,13 +372,14 @@ jobs:
             echo 'Rust 1.89.0 build and tests PASS'
           ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
       - name: Native ARM64 Rust 1.89.0 build
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: ${{ !cancelled() && matrix.target == 'aarch64-apple-darwin' && steps.locked_build.outcome == 'success' }}
         run: |
           (
             cd rust
             rustup toolchain install 1.89.0 --profile minimal --no-self-update
             rustc +1.89.0 -vV
             cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            cargo +1.89.0 test --workspace --locked --target-dir target/msrv
             git diff --exit-code HEAD -- Cargo.lock
             echo 'Rust 1.89.0 build PASS'
           ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"

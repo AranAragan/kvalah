@@ -211,6 +211,7 @@ impl TurnHost for Host<'_> {
     }
     async fn execute(&mut self, call: &Value, chat: &mut Value) -> Result<Value, TurnError> {
         let began = Instant::now();
+        let timing = self.events.profile.now();
         let result = match &mut self.tools {
             Some(tools) => tools.execute(&self.events, call, chat).await,
             None => Err(TurnError::message(self.text("srv.toolsDisabled"))),
@@ -218,6 +219,17 @@ impl TurnHost for Host<'_> {
         self.events
             .tools_us
             .fetch_add(micros(began), Ordering::Relaxed);
+        let tool = match call["function"]["name"].as_str() {
+            Some("git_commit") => "tool_git_commit",
+            Some("git_diff") => "tool_git_diff",
+            Some("inspect_project") => "tool_inspect_project",
+            Some("search_code") => "tool_search_code",
+            Some("read_file") => "tool_read_file",
+            Some("edit_file") => "tool_edit_file",
+            Some("update_plan") => "tool_update_plan",
+            _ => "tool_other",
+        };
+        self.events.profile.finished(tool, timing);
         result
     }
     async fn persist(&self, chat: &Value) -> Result<(), TurnError> {
