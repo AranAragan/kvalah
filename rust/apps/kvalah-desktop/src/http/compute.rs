@@ -1094,7 +1094,7 @@ impl DesktopCompute {
                 state.mlx_probe = Some((stop.clone(), done));
                 drop(state);
                 let app = app.clone();
-                let result = tokio::spawn(async move {
+                tokio::spawn(async move {
                     let input = input.get("request").cloned().unwrap_or(input);
                     let result = mlx_preflight::run(&app, prefs, input, stop).await;
                     app.compute.inner.lock().await.mlx_probe = None;
@@ -1102,8 +1102,7 @@ impl DesktopCompute {
                     result
                 })
                 .await
-                .map_err(|_| unavailable())??;
-                result
+                .map_err(|_| unavailable())??
             }
             (&Method::GET, "fusion/inputs" | "fusion/state") => {
                 let lab = state
