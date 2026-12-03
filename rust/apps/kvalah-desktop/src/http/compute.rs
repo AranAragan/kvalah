@@ -1,13 +1,17 @@
 //! Native Desktop bridge to the experimental loopback Coordinator.
 mod fusion_generation;
 
-use super::{ApiError, ApiResult, App, Body, body, clock, ok, query};
+use super::{ApiError, ApiResult, App, Body, body, clock, id, ok, query};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use kvalah_coordinator::{
     Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, TrainingRequest, system_clock,
 };
-use kvalah_core::{DeviceId, ExperimentId, KvalahError, Sha256Digest};
+use kvalah_core::{DeviceId, ExperimentId, KvalahError, Sha256Digest, Timestamp};
+use kvalah_fusion::{
+    composition::{ExpertRef, Loop, Recipe, Router, Routing},
+    registry::{Base, CursorMode, Fork, SpecInput, Status, Training},
+};
 use kvalah_governor::{Policy, Resources};
 use kvalah_scheduler::RoundContract;
 use kvalah_security::SyntheticSecretStore;
@@ -59,6 +63,105 @@ struct WorkerFixture {
     device: DeviceId,
     signer: String,
     python: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct ForkRequest {
+    id: String,
+    version: Option<u64>,
+    key: String,
+    name: String,
+    #[serde(default)]
+    cursor_mode: CursorMode,
+    #[serde(default)]
+    training: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct AssemblyRequest {
+    base: Base,
+    experts: Vec<ExpertRef>,
+    #[serde(default)]
+    router: RouterInput,
+    #[serde(default, rename = "loop")]
+    loop_config: LoopInput,
+}
+
+#[derive(Default, Deserialize)]
+struct RouterInput {
+    mode: Option<Routing>,
+    top_k: Option<usize>,
+    sha256: Option<Sha256Digest>,
+}
+
+#[derive(Default, Deserialize)]
+struct LoopInput {
+    start: Option<u64>,
+    end: Option<u64>,
+    passes: Option<u64>,
+    sha256: Option<Sha256Digest>,
+}
+
+impl From<AssemblyRequest> for Recipe {
+    fn from(input: AssemblyRequest) -> Self {
+        Self {
+            base: input.base,
+            experts: input.experts,
+            router: Router {
+                mode: input.router.mode.unwrap_or(Routing::Token),
+                top_k: input.router.top_k.unwrap_or(1),
+                sha256: input.router.sha256,
+            },
+            loop_config: Loop {
+                start: input.loop_config.start.unwrap_or(0),
+                end: input.loop_config.end.unwrap_or(0),
+                passes: input.loop_config.passes.unwrap_or(1),
+                sha256: input.loop_config.sha256,
+            },
+        }
+    }
+}
+
+async fn fork_expert(coordinator: &Coordinator, request: ForkRequest) -> ApiResult<Value> {
+    let registry = coordinator.desktop_experts();
+    let source = registry
+        .get(request.id.clone(), request.version)
+        .await
+        .map_err(bridge_error)?;
+    let mut training =
+        serde_json::to_value(&source.spec.training).map_err(|_| ApiError::internal())?;
+    training
+        .as_object_mut()
+        .ok_or_else(ApiError::internal)?
+        .extend(request.training);
+    let training: Training = decode(training)?;
+    let id = id()?;
+    let now = Timestamp::try_from(clock()).map_err(bridge_error)?;
+    let expert = if source.checkpoint.is_some() {
+        registry
+            .fork(
+                Fork {
+                    id,
+                    source_id: request.id,
+                    source_version: source.version,
+                    key: request.key,
+                    name: request.name,
+                    training: Some(training),
+                    mode: request.cursor_mode,
+                },
+                now,
+            )
+            .await
+    } else {
+        let mut spec: SpecInput =
+            decode(serde_json::to_value(source.spec).map_err(|_| ApiError::internal())?)?;
+        spec.key = request.key;
+        spec.name = request.name;
+        spec.training = training;
+        registry.register(id, spec, now).await
+    }
+    .map_err(bridge_error)?;
+    serde_json::to_value(expert).map_err(|_| ApiError::internal())
 }
 
 struct LocalWorker {
@@ -772,6 +875,11 @@ impl DesktopCompute {
                 return Ok(invitation);
             }
             (&Method::POST, "lab/approve") => coordinator.approve_device(device(&input)?).await,
+            (&Method::POST, "lab/rename") => {
+                coordinator
+                    .rename_device(device(&input)?, string(&input, "alias")?)
+                    .await
+            }
             (&Method::POST, "lab/import-artifact") => {
                 let kind = string(&input, "kind")?;
                 let encoded = input["content"]
@@ -905,6 +1013,52 @@ impl DesktopCompute {
                     .training_round_evidence(string(&input, "id")?.to_owned())
                     .await
             }
+            (&Method::POST, "fusion/expert/history") => coordinator
+                .desktop_experts()
+                .versions(string(&input, "id")?.to_owned())
+                .await
+                .map(|versions| json!({"versions":versions})),
+            (&Method::POST, "fusion/test-evidence") => {
+                coordinator
+                    .desktop_experts()
+                    .test_evidence(digest(&input, "id")?)
+                    .await
+            }
+            (&Method::POST, "fusion/expert/compare") => {
+                coordinator
+                    .desktop_experts()
+                    .compare(
+                        string(&input, "id")?.to_owned(),
+                        decode(input["left"].clone())?,
+                        decode(input["right"].clone())?,
+                    )
+                    .await
+            }
+            (&Method::POST, "fusion/expert/clone") => {
+                return fork_expert(coordinator, decode(input)?).await;
+            }
+            (&Method::POST, "fusion/expert/archive") => coordinator
+                .desktop_experts()
+                .transition(
+                    string(&input, "id")?.to_owned(),
+                    decode(input["from"].clone())?,
+                    Status::Archived,
+                    Timestamp::try_from(clock()).map_err(bridge_error)?,
+                )
+                .await
+                .map(|expert| json!(expert)),
+            (&Method::POST, "fusion/models/assemble") => coordinator
+                .desktop_assemble(decode::<AssemblyRequest>(input)?.into())
+                .await
+                .map(|value| json!(value)),
+            (&Method::POST, "fusion/models/publish") => coordinator
+                .desktop_publish(digest(&input, "hash")?)
+                .await
+                .map(|value| json!(value)),
+            (&Method::POST, "fusion/models/rollback") => coordinator
+                .desktop_rollback(digest(&input, "hash")?)
+                .await
+                .map(|value| json!(value)),
             _ => return Err(blocked()),
         };
         value.map_err(bridge_error)

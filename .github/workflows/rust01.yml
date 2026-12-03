@@ -105,6 +105,7 @@ jobs:
             sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
           fi
       - name: Locked build, style and tests
+        id: locked_build
         run: |
           (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
           (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
@@ -271,8 +272,8 @@ jobs:
           bin="$PWD/rust/target/release"
           node rust/tests/rust07completion/native-http.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-http.json"
           node rust/tests/rust07completion/agent-parity.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent.json"
+          node rust/tests/rust07final/agent-context.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent-context.json"
           node rust/tests/rust07completion/native-peer-tasks.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-peer-tasks.json"
-          node rust/tests/rust07final/lan-rebind.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
           node rust/tests/rust07completion/compute-native.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute.json" "$KVALAH_RUST02_PYTHON"
           (cd rust && cargo build --locked --release -p kvalah-python --example fusion_generation_lab)
           node rust/tests/rust07completion/compute-fusion-cpu.mjs "$bin/examples/fusion_generation_lab$ext" "$KVALAH_RUST02_PYTHON" \
@@ -288,7 +289,14 @@ jobs:
           else
             node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
           fi
+      - name: Authenticated LAN endpoint recovery in native Desktop
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          node rust/tests/rust07final/lan-rebind.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
       - name: Real CPU distributed RPC via three native Desktop processes
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:
           CUDA_VISIBLE_DEVICES: '-1'
         run: |

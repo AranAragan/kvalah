@@ -6,6 +6,7 @@ import {tempDir} from '../../../test/helpers.mjs';
 import {createClient} from '../../../compute/worker/client.mjs';
 import {createIdentity,fileSecretBox} from '../../../compute/worker/identity.mjs';
 import {pairWithCoordinator} from '../../../compute/worker/pair.mjs';
+import {createCoordinator} from '../../../compute/coordinator/coordinator.mjs';
 import {buildDataset,parseJSONL} from '../../../compute/datasets/engine.mjs';
 import {canonicalJSON} from '../../../compute/protocol/hash.mjs';
 import {FIXTURE,jsTokenizer} from '../../../test/compute-helpers.mjs';
@@ -90,6 +91,19 @@ try{
   assert.equal(catalog.body.devices[0].online,true);
   assert.equal(catalog.body.devices[0].public_key,undefined);
   assert.equal(catalog.body.devices[0].session_id,undefined);
+  const rename=await app.api(versionRoute+'lab/rename',{id:identity.device_id,alias:'<Lab> Ｗorker'});
+  assert.deepEqual(rename,{status:200,body:{ok:true}});
+  const badAlias=await app.api(versionRoute+'lab/rename',{id:identity.device_id,alias:'<>'});
+  assert.equal(badAlias.body.code,'INVALID_SCHEMA');
+  assert.equal((await app.api(versionRoute+'lab/catalog')).body.devices[0].alias,'Lab Worker');
+  const oracle=createCoordinator({dir:path.join(root,'node-rename-reference')});
+  try {
+    oracle.db.prepare("INSERT INTO devices(id,public_key,alias,state,created_at) VALUES(?,?,?,'active',?)")
+      .run(identity.device_id,identity.public_key,'Laboratory fixture',1000);
+    assert.deepEqual(rename.body,oracle.renameDevice(identity.device_id,'<Lab> Ｗorker'));
+    assert.equal(oracle.listDevices()[0].alias,'Lab Worker');
+    assert.throws(()=>oracle.renameDevice(identity.device_id,'<>'),{code:'INVALID_SCHEMA'});
+  } finally { oracle.close(); }
   const events=await app.api(versionRoute+'lab/events',{tail:true});
   assert.ok(events.body.some(row=>row.code==='pairing.created'));
   assert.equal(JSON.stringify(events.body).includes(invite.body.code),false);
@@ -153,6 +167,7 @@ try{
   assert.equal(resumed.body.lab.info.fingerprint,state.lab.info.fingerprint);
   assert.equal(resumed.body.lab.datasets[0].manifest_hash,artifact.body.sha256);
   assert.equal(resumed.body.lab.devices.find(device=>device.id===identity.device_id).state,'active');
+  assert.equal(resumed.body.lab.devices.find(device=>device.id===identity.device_id).alias,'Lab Worker');
   assert.equal(resumed.body.worker,null);
   assert.equal((await app.api(versionRoute+'lab/join-self',{})).status,200);
   const reopenedWorker=await observeWorker();
@@ -165,7 +180,9 @@ try{
   assert.equal(await fs.readFile(fixtureFile,'utf8'),content);
   assert.equal(await fs.readFile(legacy,'utf8'),previous);
   Object.assign(evidence,{status:'PASS',native_process:true,fixture_gate:true,loopback_boundary:true,pin_verified:true,
-    signed_session:true,device_lifecycle:true,policy_revision:true,coordinator_reopened:true,rejected_changed_identity:true,
+    binary_sha256:createHash('sha256').update(await fs.readFile(executable)).digest('hex'),
+    signed_session:true,device_lifecycle:true,device_rename:{normalized:true,invalid_refused:true,retained_after_restart:true,matches_node:true},
+    policy_revision:true,coordinator_reopened:true,rejected_changed_identity:true,
     rust_worker:{signed_enrollment:true,native_mock_sidecar_probe:true,heartbeat:true,registration_reopened:true,
       admission_enabled:false,training_invocations:0},
     legacy_profile_unchanged:true,no_autostart:true,

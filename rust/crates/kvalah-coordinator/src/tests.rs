@@ -555,7 +555,11 @@ async fn fusion_registry_keeps_the_accepted_parent_and_cursor_through_rejection_
         .await
         .unwrap();
     assert_eq!(
-        composition.rollback(candidate.hash).await.unwrap().hash,
+        composition
+            .rollback(candidate.hash, public.clone())
+            .await
+            .unwrap()
+            .hash,
         candidate.hash
     );
     assert_eq!(

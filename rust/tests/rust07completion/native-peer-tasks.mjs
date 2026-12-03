@@ -62,9 +62,15 @@ try{
   const chat=await checked(host.api,'/api/chats',{});
   await checked(host.api,'/api/project/open',{chatId:chat.id,path:hostLab.workspace});
   let runId;
-  const first=host.turn({chatId:chat.id,text:'Посмотри оба файла',agent:true},e=>{if(e.type==='start')runId=e.runId;});
-  for(let i=0;i<250&&workerModelCalls.length<1;i++)await delay(20);
-  assert.ok(runId&&workerModelCalls.length===1);
+  const firstEvents=[];
+  const first=host.turn({chatId:chat.id,text:'Посмотри оба файла',agent:true},e=>{
+    firstEvents.push({type:e.type,code:e.code});
+    if(e.type==='start')runId=e.runId;
+  });
+  // The loopback Worker and the caller's NDJSON reader run on different sockets.
+  // Wait for both events before attempting to cancel the active child.
+  for(let i=0;i<250&&(!runId||workerModelCalls.length<1);i++)await delay(20);
+  assert.ok(runId&&workerModelCalls.length===1,JSON.stringify({firstEvents,workerModelCalls}));
   await checked(host.api,'/api/cancel',{id:runId});
   assert.equal((await first).at(-1).code,'MODEL_CANCELLED');
   for(let i=0;i<100&&requestsClosed<1;i++)await delay(20);

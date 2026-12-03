@@ -523,7 +523,7 @@ impl CompositionRegistry {
         })
     }
 
-    pub async fn rollback(&self, hash: Sha256Digest) -> Result<Composition> {
+    pub async fn rollback(&self, hash: Sha256Digest, key: PublicIdentity) -> Result<Composition> {
         self.store
             .transaction(Store::Fusion, move |db| {
                 let target = find(db, hash)?;
@@ -532,6 +532,11 @@ impl CompositionRegistry {
                 })?;
                 if target.status != "PUBLISHED" {
                     return Err(error(ErrorCode::Conflict, "choose a published composition"));
+                }
+                let manifest = verified(&target, &key)?;
+                for reference in read_value::<Vec<Imported>>(&manifest["experts"])? {
+                    let expert = registry::find(db, &reference.id, Some(reference.version))?;
+                    ensure_ref(&reference, &expert)?;
                 }
                 let mut seen = BTreeSet::new();
                 let mut parent = find(db, head)?.parent;

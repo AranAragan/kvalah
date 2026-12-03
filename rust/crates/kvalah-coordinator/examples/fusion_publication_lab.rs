@@ -39,7 +39,7 @@ struct Input {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let [data, fixtures] = args.as_slice() else {
+    let [data, fixtures, tail @ ..] = args.as_slice() else {
         return Err(
             "expected a temporary Desktop lab directory and synthetic weights directory".into(),
         );
@@ -50,6 +50,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut bytes = Vec::new();
     io::stdin().take(4096).read_to_end(&mut bytes)?;
+    if let [mode] = tail
+        && mode == Path::new("--assess-fixture")
+    {
+        return assess_fixture(data, serde_json::from_slice(&bytes)?).await;
+    }
+    if !tail.is_empty() {
+        return Err("unknown synthetic publication fixture mode".into());
+    }
     let input: Input = serde_json::from_slice(&bytes)?;
     let signing = SigningKey::from_pkcs8_der(&STANDARD.decode(input.signer)?)?;
     let public = PublicIdentity::from_spki_b64(
@@ -204,6 +212,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         json!({"hash":publication.hash,"router":router,"loop":gates,"experts":expert_hashes})
+    );
+    Ok(())
+}
+
+async fn assess_fixture(data: &Path, hash: Sha256Digest) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = Profile::open(&data.join("compute-rust-lab"))?;
+    let storage = Storage::open(profile, "rust07-fusion-publication-fixture", 16)?;
+    let registry = CompositionRegistry::new(storage);
+    let candidate = registry.get(hash).await?;
+    let m = &candidate.envelope["manifest"];
+    if m["base"]["revision"] != "synthetic-tiny-mistral" {
+        return Err("only the synthetic tiny model is supported in this fixture".into());
+    }
+    let results = m["experts"]
+        .as_array()
+        .ok_or("missing fixture experts")?
+        .iter()
+        .map(|expert| {
+            let key = expert["key"].as_str().ok_or("missing fixture expert key")?;
+            if !matches!(key, "fixture_code" | "fixture_math") {
+                return Err("unsupported fixture expert");
+            }
+            Ok(ExpertScore {
+                key: key.to_owned(),
+                control_nll: 2.0,
+                candidate_nll: 1.9,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let validated = registry
+        .assess(
+            hash,
+            Scores {
+                split: Split::Validation,
+                dataset_sha256: sha256(b"synthetic validation"),
+                control_nll: 2.0,
+                candidate_nll: 1.9,
+                experts: results,
+            },
+        )
+        .await?;
+    println!(
+        "{}",
+        json!({"hash":validated.hash,"status":validated.status,"synthetic_scores":true})
     );
     Ok(())
 }

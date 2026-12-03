@@ -254,6 +254,25 @@ impl Coordinator {
         }).await
     }
 
+    pub async fn rename_device(&self, id: DeviceId, alias: &str) -> Result<Value> {
+        let alias = clean_alias(alias)?;
+        let now = self.now();
+        self.write(move |tx| {
+            let affected = tx
+                .execute(
+                    "UPDATE devices SET alias=? WHERE id=?",
+                    params![alias, id.as_str()],
+                )
+                .map_err(sql_error)?;
+            if affected != 1 {
+                return Err(err(ErrorCode::NotFound, "device not found"));
+            }
+            audit(tx, now, "device.rename", &json!({"id":id,"alias":alias}))?;
+            Ok(json!({"ok":true}))
+        })
+        .await
+    }
+
     pub async fn device_report(&self, id: DeviceId) -> Result<Value> {
         let at = self.now();
         self.read(move |tx| {

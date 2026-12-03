@@ -134,7 +134,7 @@ async function run(runtime, step) {
   assert.equal(git('rev-list', '--count', 'HEAD'), '2');
   const state = await app.api('/api/project?chatId=' + room.body.id);
   const restored = await app.api('/api/project/undo', { chatId: room.body.id, changeId: state.body.workflow.changes.at(-1).id });
-  assert.equal(restored.status, 200);
+  assert.equal(restored.status, 200, `${mode} ${stratum} group ${group} step ${step}: ${JSON.stringify(restored.body)}`);
   const reverted = await fs.readFile(article);
   assert.deepEqual(reverted, before);
   let profiler;
@@ -183,6 +183,10 @@ try {
   const revision = execFileSync('git', ['rev-parse', 'HEAD'], {cwd: APP, encoding:'utf8', windowsHide:true}).trim();
   await fs.writeFile(output, JSON.stringify({ revision, binary_sha256: sha(await fs.readFile(binary)),
     platform: process.platform, arch: process.arch, stratum, process_group_size: batch, rows }, null, 2) + '\n');
+} catch (error) {
+  await fs.writeFile(output + '.incomplete.json', JSON.stringify({ stratum, requested_pairs: pairs,
+    completed_pairs: rows.length, error: error.message, rows }, null, 2) + '\n');
+  throw error;
 } finally {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 4 });
 }

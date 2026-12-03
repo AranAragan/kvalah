@@ -338,9 +338,10 @@ pub struct Registry {
     store: Storage,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CursorMode {
+    #[default]
     Restart,
     Continue,
 }
@@ -378,6 +379,96 @@ impl Registry {
             .read(Store::Fusion, move |db| find(db, &id, version))?
             .resolve()
             .await
+    }
+
+    pub async fn versions(&self, id: String) -> Result<Vec<Value>> {
+        self.store
+            .read(Store::Fusion, move |db| {
+                find(db, &id, None)?;
+                let mut query = db
+                    .prepare("SELECT version FROM checkpoints WHERE expert=? ORDER BY version DESC")
+                    .map_err(sql_error)?;
+                let versions = query
+                    .query_map([&id], |row| row.get::<_, u64>(0))
+                    .map_err(sql_error)?;
+                versions
+                    .map(|version| version_history(db, &id, version.map_err(sql_error)?))
+                    .collect()
+            })?
+            .resolve()
+            .await
+    }
+
+    pub async fn compare(&self, id: String, left: u64, right: u64) -> Result<Value> {
+        self.store
+            .read(Store::Fusion, move |db| {
+                let left = checkpoint_view(&find(db, &id, Some(left))?)?;
+                let right = checkpoint_view(&find(db, &id, Some(right))?)?;
+                let first = &left["assessment"];
+                let last = &right["assessment"];
+                let change = if first.is_object()
+                    && last.is_object()
+                    && first["dataset_sha256"] == last["dataset_sha256"]
+                    && first["control_nll"] == last["control_nll"]
+                {
+                    first["candidate_nll"]
+                        .as_f64()
+                        .zip(last["candidate_nll"].as_f64())
+                        .map(|(before, after)| after - before)
+                } else {
+                    None
+                };
+                Ok(
+                    json!({"left":left,"right":right,"same_weights":left["hash"]==right["hash"],
+                    "same_frozen":left["frozen"]==right["frozen"],"validation_nll_change":change}),
+                )
+            })?
+            .resolve()
+            .await
+    }
+
+    pub async fn test_evidence(&self, id: Sha256Digest) -> Result<Value> {
+        self.store.read(Store::Fusion, move |db| {
+            let (expert, version, bytes): (String, u64, String) = db.query_row(
+                "SELECT expert,version,evidence FROM fusion_expert_test_measurements_v1 WHERE id=?",
+                [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional().map_err(sql_error)?.ok_or_else(|| error(ErrorCode::NotFound, "held-out Test result not found"))?;
+            let evidence: Value = decode(&bytes)?;
+            if sha256(&canonical(&evidence, SPEC_LIMIT)?) != id {
+                return Err(error(ErrorCode::HashMismatch, "held-out Test evidence digest changed"));
+            }
+            let public: String = db.query_row("SELECT json_extract(value,'$.publicKey') FROM settings WHERE key='signing'", [], |row| row.get(0))
+                .optional().map_err(sql_error)?.ok_or_else(|| error(ErrorCode::ModelUnverified, "legacy Test evidence signing identity missing"))?;
+            if evidence["format"] != "kvalah-fusion-local-test-evidence/1" || evidence["coordinator_signing_key"] != public {
+                return Err(error(ErrorCode::BadSignature, "unexpected held-out Test signing identity"));
+            }
+            let key = PublicIdentity::from_spki_b64(&public)?;
+            for member in ["assignment", "receipt"] {
+                let checked = verify_envelope(&canonical(&evidence[member], SPEC_LIMIT)?, &key)?;
+                if checked.kind() != &EnvelopeKind::Manifest {
+                    return Err(error(ErrorCode::ForbiddenScope, "expected signed held-out Test manifest"));
+                }
+            }
+            let assignment = &evidence["assignment"]["manifest"];
+            let receipt = &evidence["receipt"]["manifest"];
+            let measurement = &receipt["measurement"];
+            let checkpoint = checkpoint_view(&find(db, &expert, Some(version))?)?;
+            let assignment_hash = sha256(&canonical(&evidence["assignment"], SPEC_LIMIT)?);
+            parse_digest(&assignment["rows_sha256"])?;
+            if assignment["kind"] != "local-evaluation-only" || assignment["split"] != "test"
+                || assignment["expert_id"] != expert || assignment["expert_version"] != version
+                || assignment["checkpoint_sha256"] != checkpoint["hash"]
+                || receipt["kind"] != "local-evaluation-receipt" || receipt["split"] != "test"
+                || receipt["assignment_sha256"] != assignment_hash.to_string()
+                || measurement["split"] != "test" || measurement["rows_sha256"] != assignment["rows_sha256"]
+                || measurement["tokens"] != assignment["expected_tokens"]
+                || !measurement["tokens"].as_u64().is_some_and(|tokens| tokens > 0)
+                || !measurement["nll"].as_f64().is_some_and(f64::is_finite)
+            {
+                return Err(error(ErrorCode::ForbiddenScope, "stored evidence does not describe this held-out checkpoint"));
+            }
+            Ok(evidence)
+        })?.resolve().await
     }
 
     pub async fn register(
@@ -808,6 +899,79 @@ fn encode(value: &impl Serialize) -> Result<String> {
 fn to_value(value: &impl Serialize) -> Result<Value> {
     serde_json::to_value(value)
         .map_err(|_| error(ErrorCode::InvalidSchema, "invalid expert definition"))
+}
+
+fn checkpoint_view(expert: &ExpertVersion) -> Result<Value> {
+    let checkpoint = expert
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| error(ErrorCode::NotFound, "expert version not found"))?;
+    let mut checkpoint = to_value(checkpoint)?;
+    checkpoint["version"] = json!(expert.version);
+    Ok(checkpoint)
+}
+
+fn version_history(db: &Connection, id: &str, version: u64) -> Result<Value> {
+    let expert = find(db, id, Some(version))?;
+    let mut record = checkpoint_view(&expert)?;
+    record["train_cursor"] = to_value(&position(db, &expert)?)?;
+    let mut measurements = db
+        .prepare(
+            "SELECT measurement,created FROM expert_measurements_v1
+        WHERE expert=? AND version=? ORDER BY created DESC LIMIT 16",
+        )
+        .map_err(sql_error)?;
+    let measurements = measurements
+        .query_map(params![id, version], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut values = Vec::new();
+    for row in measurements {
+        let (payload, time) = row.map_err(sql_error)?;
+        let mut measurement: Value = decode(&payload)?;
+        let map = measurement.as_object_mut().ok_or_else(|| {
+            error(
+                ErrorCode::InvalidSchema,
+                "invalid historical evaluation measurement",
+            )
+        })?;
+        map.insert("created_at".to_owned(), json!(time));
+        values.push(measurement);
+    }
+    record["measurements"] = json!(values);
+    let mut measurements = db
+        .prepare(
+            "SELECT id,evidence,created FROM fusion_expert_test_measurements_v1
+        WHERE expert=? AND version=? ORDER BY created DESC LIMIT 16",
+        )
+        .map_err(sql_error)?;
+    let measurements = measurements
+        .query_map(params![id, version], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })
+        .map_err(sql_error)?;
+    let mut values = Vec::new();
+    for row in measurements {
+        let (test_id, payload, time) = row.map_err(sql_error)?;
+        let evidence: Value = decode(&payload)?;
+        let mut measurement = evidence["receipt"]["manifest"]["measurement"].clone();
+        let map = measurement.as_object_mut().ok_or_else(|| {
+            error(
+                ErrorCode::InvalidSchema,
+                "invalid historical Test measurement",
+            )
+        })?;
+        map.insert("id".to_owned(), json!(test_id));
+        map.insert("created_at".to_owned(), json!(time));
+        values.push(measurement);
+    }
+    record["test_measurements"] = json!(values);
+    Ok(record)
 }
 
 fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {

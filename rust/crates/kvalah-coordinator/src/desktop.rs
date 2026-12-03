@@ -1,6 +1,12 @@
 //! Bounded local administrative views used by the native laboratory Desktop.
 use crate::{Coordinator, ErrorCode, Result, Store, decode, err, evaluation, sql_error};
 use evaluation::{control::Control, exists};
+use kvalah_core::{Sha256Digest, Timestamp};
+use kvalah_fusion::{
+    composition::{Composition, CompositionRegistry, Recipe},
+    registry::Registry,
+};
+use kvalah_security::PublicIdentity;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -20,6 +26,33 @@ fn rows(
 }
 
 impl Coordinator {
+    pub fn desktop_experts(&self) -> Registry {
+        Registry::new(self.store.clone())
+    }
+
+    pub async fn desktop_assemble(&self, recipe: Recipe) -> Result<Composition> {
+        let identity = self.identity.clone();
+        CompositionRegistry::new(self.store.clone())
+            .assemble(recipe, Timestamp::try_from(self.now())?, move |manifest| {
+                identity.sign(manifest)
+            })
+            .await
+    }
+
+    pub async fn desktop_publish(&self, hash: Sha256Digest) -> Result<Composition> {
+        let public = PublicIdentity::from_spki_b64(&self.identity.public)?;
+        CompositionRegistry::new(self.store.clone())
+            .publish(hash, public, Timestamp::try_from(self.now())?)
+            .await
+    }
+
+    pub async fn desktop_rollback(&self, hash: Sha256Digest) -> Result<Composition> {
+        let public = PublicIdentity::from_spki_b64(&self.identity.public)?;
+        CompositionRegistry::new(self.store.clone())
+            .rollback(hash, public)
+            .await
+    }
+
     pub async fn desktop_open_publication(
         &self,
         model: kvalah_core::Sha256Digest,
