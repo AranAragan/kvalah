@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Inspect', 'Prepare', 'Build', 'Test', 'Msrv', 'Bench', 'Metal', 'Mlx', 'Lan', 'Collect')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Inspect', 'Prepare', 'Build', 'Test', 'Msrv', 'Bench', 'Metal', 'Mlx', 'MlxTrainingPreflight', 'Lan', 'Collect')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')][string]$Run,
     [string]$SshTarget = $env:KVALAH_LAB_SSH_TARGET,
     [string]$RemoteWorkspace = $env:KVALAH_LAB_WORKSPACE,
@@ -15,6 +15,7 @@ param(
     [string]$SourceBundle,
     [string]$EngineArchive,
     [string]$GgufFixture,
+    [string]$MlxFixtureDirectory,
     [string]$LocalDesktop,
     [string]$LocalEngine,
     [string]$LocalLanIp,
@@ -88,6 +89,12 @@ switch ($Action) {
         $actual = (Get-FileHash -LiteralPath (Join-Path $folder 'results.tar.gz') -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($recorded -cne $actual) { throw 'Downloaded evidence checksum mismatch.' }
         Write-Output "Verified SHA-256 $actual"
+    }
+    'MlxTrainingPreflight' {
+        if ($MlxFixtureDirectory -notmatch '^(~/|/)[^\r\n]+$') {
+            throw 'Provide the independent remote MLX fixture directory under the lab target directory.'
+        }
+        Invoke-Remote 'mlx-training-preflight' $MlxFixtureDirectory
     }
     'Lan' {
         foreach ($value in @($LocalDesktop, $LocalEngine, $LocalLanIp, $MacLanIp, $GgufFixture, $OutputDirectory)) {

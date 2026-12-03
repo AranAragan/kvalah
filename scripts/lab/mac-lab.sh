@@ -129,6 +129,14 @@ case "$action" in
     [[ -x "$stage/bin/kvalah-desktop" ]] || fail 'Build the lab binaries before checking MLX'
     node rust/tests/rust07final/darwin-mlx-runtime.mjs "$stage/bin/kvalah-desktop" "$python" "$report/mlx-runtime.json"
     ;;
+  mlx-training-preflight)
+    [[ -x "$stage/bin/kvalah-desktop" ]] || fail 'Build the lab binaries before checking MLX'
+    fixture_path="$(cd -P "$(home_path "${9:?An independent MLX fixture directory is required}")" && pwd -P)"
+    [[ "$fixture_path" = "$root/rust/target/"* ]] || fail 'The MLX fixture must be inside the isolated lab target directory'
+    [[ "$(/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level)" = 1 ]] || fail 'Apple Unified Memory pressure is above normal'
+    node rust/tests/rust07final/darwin-mlx-preflight.mjs "$stage/bin/kvalah-desktop" "$python" \
+      "$fixture_path/conversion.provenance.json" "$report/mlx-training-preflight.json"
+    ;;
   bench)
     bin="$stage/bin/kvalah-desktop"
     [[ -x "$bin" ]] || fail 'Build the lab binaries before benchmarking'

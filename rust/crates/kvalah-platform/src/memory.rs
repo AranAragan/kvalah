@@ -138,6 +138,7 @@ pub fn unified_memory() -> io::Result<UnifiedMemory> {
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: the buffer and Mach int count use the SDK layout for HOST_VM_INFO64.
     // The host send right is released on both success and error before returning.
+    #[allow(deprecated)] // Apple Mach interfaces supplied by libSystem.
     let (status, released) = unsafe {
         let host = libc::mach_host_self();
         let status = libc::host_statistics64(

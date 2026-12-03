@@ -15,11 +15,12 @@ const root = await tempDir('kvalah-b09-');
 const before = Buffer.from('\ufeffHello\r\nСтарая строка\r\n');
 const after = Buffer.from('\ufeffHello\r\nНовая строка\r\n');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const requestEvents = log => log.split(/\r?\n/).flatMap(line => {
+const completeLines = log => log.slice(0, log.lastIndexOf('\n') + 1).split(/\r?\n/);
+const requestEvents = log => completeLines(log).flatMap(line => {
   if (!line.startsWith('{"event":"b09_phases"')) return [];
   return [JSON.parse(line)];
 });
-const diagnostics = log => log.split(/\r?\n/).flatMap(line => line.startsWith('{')
+const diagnostics = log => completeLines(log).flatMap(line => line.startsWith('{')
   && /"event":"b09_(git|rename_retry|storage)"/.test(line) ? [JSON.parse(line)] : []);
 const called = (name, args) => ({ tool_calls: [{ function: { name, arguments: args } }] });
 const replies = [
