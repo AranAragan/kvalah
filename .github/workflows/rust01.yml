@@ -426,11 +426,41 @@ jobs:
           cmake -S "$fixture/src" -B "$fixture/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DBUILD_SHARED_LIBS=OFF -DGGML_RPC=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF \
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
-            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF 2>&1 | tee "$evidence/configure.log"
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_NUMBER=12651 -DLLAMA_BUILD_COMMIT=f5e6915c28f10330885fcb9243a93ae98d3115ab 2>&1 | tee "$evidence/configure.log"
           cmake --build "$fixture/build" --parallel 3 --target llama-server ggml-rpc-server 2>&1 | tee "$evidence/engines.log"
           engines="$fixture/build/bin"
           test "$(lipo -archs "$engines/llama-server")" = arm64
           test "$(lipo -archs "$engines/ggml-rpc-server")" = arm64
+          python3 - "$engines/ggml-rpc-server" "$evidence/upstream-rpc.log" <<'PY' || true
+          import pathlib, socket, subprocess, sys, time
+          binary, log = sys.argv[1:]
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as socket_guard:
+              socket_guard.bind(('127.0.0.1', 0))
+              port = socket_guard.getsockname()[1]
+          with pathlib.Path(log).open('wb') as output:
+              process = subprocess.Popen([binary, '--host', '127.0.0.1', '--port', str(port),
+                                          '--threads', '1', '--device', 'CPU'], cwd=pathlib.Path(binary).parent,
+                                         stdout=output, stderr=subprocess.STDOUT)
+              deadline = time.monotonic() + 10
+              try:
+                  while process.poll() is None and time.monotonic() < deadline:
+                      try:
+                          with socket.create_connection(('127.0.0.1', port), timeout=0.2):
+                              print('CPU RPC listening before Desktop orchestration')
+                          break
+                      except OSError:
+                          time.sleep(0.05)
+                  else:
+                      print('CPU RPC did not reach TCP readiness before Desktop orchestration', process.poll())
+              finally:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+                      process.wait()
+          PY
           curl --fail --silent --show-error --location --retry 3 --max-time 180 \
             'https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf' \
             -o "$fixture/stories260K.gguf"

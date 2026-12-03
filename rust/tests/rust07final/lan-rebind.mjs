@@ -14,13 +14,24 @@ assert.ok(binaryInput && output);
 const binary = await fs.realpath(binaryInput);
 const lab = await tempDir('kvalah-rebind-');
 const loopback = '127.0.0.1';
-const socket = createSocket('udp4');
-socket.bind(0, loopback);
-await once(socket, 'listening');
+// Hosted Darwin runners failed to deliver the loopback broadcast fixture.
+// Send the same discovery record over loopback unicast on a dedicated port.
+const unicast = process.platform === 'darwin' || process.env.KVALAH_LAB_DISCOVERY_DATAGRAM === '1';
+async function boundSocket() {
+  const socket = createSocket('udp4');
+  socket.bind(0, loopback);
+  await once(socket, 'listening');
+  return socket;
+}
+const socket = await boundSocket();
 const discoveryPort = socket.address().port;
+const peerSocket = unicast ? await boundSocket() : null;
+const peerDiscoveryPort = peerSocket?.address().port;
+if (peerSocket) await new Promise(resolve => peerSocket.close(resolve));
 await new Promise(resolve => socket.close(resolve));
+const announcer = unicast ? await boundSocket() : null;
 const env = {
-  KVALAH_PEER_BIND: loopback, KVALAH_DISCOVERY_TARGET: '127.255.255.255',
+  KVALAH_PEER_BIND: loopback, KVALAH_DISCOVERY_TARGET: unicast ? loopback : '127.255.255.255',
   KVALAH_DISCOVERY_PORT: String(discoveryPort), CUDA_VISIBLE_DEVICES: '-1',
   OLLAMA_URL: 'http://127.0.0.1:1',
 };
@@ -34,7 +45,15 @@ let viewer, peer, unusedEndpoint;
 async function boot(name) {
   const workspace = path.join(lab, name, 'workspace');
   await fs.mkdir(workspace, { recursive: true });
-  return startNative(binary, { data: path.join(lab, name, 'data'), env });
+  const options = name === 'peer' && unicast ? { ...env, KVALAH_DISCOVERY_PORT: String(peerDiscoveryPort) } : env;
+  return startNative(binary, { data: path.join(lab, name, 'data'), env: options });
+}
+
+function announce(identity, port) {
+  if (!announcer) return;
+  const bytes = Buffer.from(JSON.stringify({ kvalah: 1, type: 'announce', id: identity.id, name: identity.name,
+    version: identity.version, platform: identity.platform, port, modes: { tasks: false, rpc: false }, links: [] }));
+  return new Promise((resolve, reject) => announcer.send(bytes, discoveryPort, loopback, error => error ? reject(error) : resolve()));
 }
 
 async function device(app, suffix = '', input) {
@@ -70,8 +89,10 @@ try {
   peer = await boot('peer');
   const offer = await sharing(peer, initial);
   const id = offer.self.id;
-  const seen = await waitFor(async () => (await device(viewer, '/discover', {})).discovered
-    .find(row => row.id === id && row.port === initial), 6000);
+  const seen = await waitFor(async () => {
+    await announce(offer.self, initial);
+    return (await device(viewer, '/discover', {})).discovered.find(row => row.id === id && row.port === initial);
+  }, 6000);
   assert.equal(seen.result.address, loopback);
   const paired = await device(viewer, '/pair', { address: address(initial), code: offer.share.code, id });
   const node = state => state.nodes.find(row => row.id === id);
@@ -116,9 +137,11 @@ try {
   observations.stale_discovery = { expired: true, elapsed_ms: expired.elapsed, registration_retained: true };
   peer = await boot('peer');
   assert.equal((await device(peer)).self.id, id);
-  assert.ok((await sharing(peer, moved)).share.hosts.some(row => row.id === viewerId));
+  const reopened = await sharing(peer, moved);
+  assert.ok(reopened.share.hosts.some(row => row.id === viewerId));
   // Passive GET polling deliberately leaves recovery to the regular background lifecycle.
   const restored = await waitFor(async () => {
+    await announce(reopened.self, moved);
     const row = node(await device(viewer));
     return row?.status.connected && row.status.info.id === id && row.url === address(moved) && row;
   }, 24_000);
@@ -142,6 +165,7 @@ try {
   status = 'PASS';
   console.log('PASS isolated signed LAN endpoint recovery, offline/revoke, and durable registration');
 } finally {
+  if (announcer) await new Promise(resolve => announcer.close(resolve));
   if (unusedEndpoint) {
     const closed = new Promise(resolve => unusedEndpoint.close(resolve));
     unusedEndpoint.closeAllConnections();
@@ -150,6 +174,7 @@ try {
   await Promise.allSettled([viewer?.stop(), peer?.stop()]);
   await fs.writeFile(output, JSON.stringify({ status, observations, platform: process.platform,
     arch: process.arch, binary_sha256: createHash('sha256').update(await fs.readFile(binary)).digest('hex'),
-    scope: 'local processes and UDP loopback', physical_interfaces: 'NOT_RUN', address_family_change: 'NOT_RUN' }, null, 2) + '\n');
+    scope: unicast ? 'local processes and synthetic unicast discovery' : 'local processes and UDP loopback broadcast',
+    physical_interfaces: 'NOT_RUN', address_family_change: 'NOT_RUN' }, null, 2) + '\n');
   await fs.rm(lab, { recursive: true, force: true, maxRetries: 5 });
 }
