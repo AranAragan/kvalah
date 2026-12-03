@@ -1,0 +1,38 @@
+# RUST-07 physical ARM64 lab
+
+The physical Mac has Apple M1 Pro, 16 GiB of Unified Memory and an isolated Git checkout. The Windows host drives builds and tests over the user's existing SSH configuration. Keep connection details in a private environment or OpenSSH configuration. SSH uses batch authentication and checks the existing host key on every connection.
+
+## Preparing a revision
+
+From the Rust migration branch, run `scripts/lab/Invoke-KvalahMacLab.ps1` with PowerShell 7.4 or later. Supply `KVALAH_LAB_SSH_TARGET`, `KVALAH_LAB_WORKSPACE`, `KVALAH_LAB_RUST_BIN`, `KVALAH_LAB_NODE_BIN` and `KVALAH_LAB_PYTHON` in the local shell. Use absolute paths or `~/` paths on the Mac. If mDNS is unavailable, set `KVALAH_LAB_SSH_HOSTNAME` and `KVALAH_LAB_SSH_HOST_KEY_ALIAS` to the private address and the identity already pinned in `known_hosts`.
+
+```powershell
+$lab = './scripts/lab/Invoke-KvalahMacLab.ps1'
+$run = (Get-Date -Format 'yyyyMMdd-HHmmss')
+& $lab Inspect -Run $run
+$revision = git rev-parse HEAD
+& $lab Prepare -Run $run -Revision $revision -EngineArchive $arm64Archive -GgufFixture $publicGguf
+& $lab Build -Run $run
+& $lab Test -Run $run
+& $lab Metal -Run $run
+& $lab Collect -Run $run -OutputDirectory $privateEvidenceDirectory
+```
+
+`Prepare` records the original checkout status and saves its tracked changes in a private patch. It creates a detached worktree pinned to the exact commit. If the Mac lacks that commit, pass `-SourceBundle` with a Git bundle of reviewed commits and prerequisites already on the Mac. The script compares the SHA-256 across the transfer before importing Git objects. It leaves the original branch, index and working files in place.
+
+The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `stories260K.gguf`. Their SHA-256 values must be `264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2` and `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. The standalone RPC probe records startup separately from the managed pool. A managed run requires both workers to receive layers, generate text, transfer RPC bytes, report connection loss and release ownership. Its peers run on one Mac and use loopback.
+
+## Physical LAN
+
+Use the same revision for the Windows Desktop binary. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 512-token context and temporary profiles. It exercises signed pairing and endpoint recovery through the native Desktop HTTP API.
+
+```powershell
+& $lab Lan -Run $run -LocalDesktop $desktopExe -LocalEngine $cpuEngineDirectory `
+    -LocalLanIp $windowsLanIp -MacLanIp $macLanIp -GgufFixture $publicGguf `
+    -OutputDirectory $privateEvidenceDirectory
+& $lab Collect -Run $run -OutputDirectory $privateEvidenceDirectory
+```
+
+The Windows Desktop uses the physical LAN address for RPC and observes discovery over UDP. SSH controls the test Worker and carries its short-lived pairing offer. If broadcast delivery is unavailable, repeat with `-DiscoveryMode unicast` as a distinct observation. Keep both results. The test measures a port change and process restart at the current IP. IP changes and interface transitions require separate observations.
+
+The remote archive includes reports and hashes. It excludes the private source patch, temporary profiles, pairing credentials, engine files and models. `Collect` verifies the received archive SHA-256. To verify individual files, unpack into an empty local directory and check `SHA256SUMS.txt` against the files. Compare the recorded source commit, binary SHA-256 and original checkout integrity across runs.

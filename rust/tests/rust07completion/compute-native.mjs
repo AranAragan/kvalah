@@ -16,7 +16,9 @@ import {startNative} from './http-client.mjs';
 
 const [executable,output,pythonExecutable=process.env.KVALAH_RUST02_PYTHON||process.env.KVALAH_COMPUTE_PYTHON]=process.argv.slice(2);
 assert.ok(pythonExecutable,'Provide the laboratory Python Sidecar interpreter');
-const python=await fs.realpath(pythonExecutable);
+// Preserve the virtual environment entry point when Python is a symlink.
+const python=path.resolve(pythonExecutable);
+assert.ok((await fs.stat(python)).isFile());
 const root=await tempDir('kvalah-native-compute-');
 const data=path.join(root,'data');
 const workspace=path.join(root,'workspace');

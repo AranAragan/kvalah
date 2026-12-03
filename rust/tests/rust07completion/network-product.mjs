@@ -10,10 +10,12 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {APP,freePort,tempDir} from '../../../test/helpers.mjs';
 import {freeDiscoveryPort} from './http-client.mjs';
 
-const [desktop,cpuEngines,publicGguf,output,cacheArgument]=process.argv.slice(2);
-if(!output)throw Error('Usage: network-product.mjs NATIVE_DESKTOP CPU_ENGINE_DIRECTORY PUBLIC_GGUF RESULT_JSON [PINNED_ASSET]');
-const binary=await fs.realpath(desktop),engines=await fs.realpath(cpuEngines);
-const cached=cacheArgument&&await fs.realpath(cacheArgument);
+const [desktop,engineDirectory,publicGguf,output,cacheArgument]=process.argv.slice(2);
+if(!output)throw Error('Usage: network-product.mjs NATIVE_DESKTOP ENGINE_DIRECTORY PUBLIC_GGUF RESULT_JSON [PINNED_CPU_ASSET|--metal]');
+const metal=cacheArgument==='--metal';
+assert.ok(!metal||(process.platform==='darwin'&&process.arch==='arm64'));
+const binary=await fs.realpath(desktop),engines=await fs.realpath(engineDirectory);
+const cached=!metal&&cacheArgument&&await fs.realpath(cacheArgument);
 const gguf=await fs.readFile(publicGguf);
 const modelSha=createHash('sha256').update(gguf).digest('hex');
 assert.equal(modelSha,'270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d');
@@ -46,6 +48,7 @@ async function start(label){
   await fs.mkdir(data,{recursive:true});
   await fs.mkdir(workspace,{recursive:true});
   await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+  if(metal)await fs.cp(engines,path.join(data,'llama.cpp','b12651-metal'),{recursive:true,verbatimSymlinks:true});
   const models=path.join(data,'ollama-models');
   const blobs=path.join(models,'blobs'),manifest=path.join(models,'manifests','registry.ollama.ai','library','public-fixture');
   await fs.mkdir(blobs,{recursive:true});
@@ -56,7 +59,7 @@ async function start(label){
   ]}));
   const child=spawn(binary,[data,'--http'],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:{
     ...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
-    KVALAH_RUST07_CPU_ENGINE_DIR:engines,KVALAH_RUST07_CPU_MODEL_DIR:models,
+    KVALAH_RUST07_CPU_ENGINE_DIR:metal?'':engines,KVALAH_RUST07_CPU_MODEL_DIR:models,
     ...(cached?{KVALAH_RUST07_CPU_ENGINE_ARCHIVE:cached}:{}),
     KVALAH_PEER_BIND:'127.0.0.1',KVALAH_DISCOVERY_PORT:String(discovery),KVALAH_DISCOVERY_TARGET:'127.255.255.255',
     CUDA_VISIBLE_DEVICES:'-1',OLLAMA_URL:modelUrl,
@@ -145,6 +148,7 @@ try{
   });
   assert.ok(active.pool.placements.some(line=>line.includes('assigned to device RPC0')));
   assert.ok(active.pool.placements.some(line=>line.includes('assigned to device RPC1')));
+  if(metal)assert.ok(active.pool.observedDevices.some(device=>device.name==='MTL0'),JSON.stringify(active.pool.observedDevices));
   assert.ok(active.pool.ctx>1024&&active.pool.ctx<=4096);
   const selected=await host.api('/api/devices/pool/use',{});
   assert.equal(selected.poolInUse,true);
@@ -175,12 +179,12 @@ try{
   assert.ok(states.every(x=>x.owner===null));
   await host.stop();
   await fs.writeFile(output,JSON.stringify({
-    status:'PASS',model_sha256:modelSha,controlled_cpu:true,physical:'NOT RUN',
+    status:'PASS',model_sha256:modelSha,controlled_cpu:!metal,worker_backend:metal?'Metal':'CPU',physical:'NOT RUN',
     ownership:{desktop:[host.pid,left.pid,right.pid],backend:'Rust',node_in_desktop_backend:false},
     installation:install,native_pool:{layers:active.pool.placements,text_bytes:Buffer.byteLength(text),requested_context:4096,actual_context:active.pool.ctx,traffic,
       error_after_worker_loss:failed.at(-1).code,settings_restored:true,all_native_leases_quiesced:true},
   },null,2)+'\n');
-  console.log('PASS three Rust Desktop processes, paired CPU pool through product HTTP, GGUF, peer loss and broker release');
+  console.log(`PASS three Rust Desktop processes, paired ${metal?'Metal':'CPU'} pool through product HTTP, GGUF, peer loss and broker release`);
 }finally{
   await Promise.allSettled([host?.stop(),left?.stop(),right?.stop()]);
   synthetic.closeAllConnections();

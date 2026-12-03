@@ -162,6 +162,7 @@ async fn main() -> io::Result<()> {
         EngineTuning {
             threads: Some(1),
             verbose: true,
+            ..EngineTuning::default()
         },
         cancel,
     )?;

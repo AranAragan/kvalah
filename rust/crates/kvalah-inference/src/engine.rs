@@ -87,6 +87,7 @@ enum Role {
 pub struct EngineTuning {
     pub threads: Option<u16>,
     pub verbose: bool,
+    pub disable_flash_attention: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -171,7 +172,7 @@ impl ManagedEngine {
         {
             return Err(io::Error::other("invalid local RPC endpoints"));
         }
-        let mut args = vec!["--list-devices".into()];
+        let mut args = Vec::new();
         if !rpc.is_empty() {
             args.extend([
                 "--rpc".into(),
@@ -181,6 +182,8 @@ impl ManagedEngine {
                     .join(","),
             ]);
         }
+        // llama.cpp enumerates devices immediately when it parses this flag.
+        args.push("--list-devices".into());
         let process = Self::start(binary, Role::Llama, args, cancel.clone())?;
         let logs = process.log.clone();
         let observed = tokio::select! {
@@ -223,6 +226,9 @@ impl ManagedEngine {
         }
         if tuning.verbose {
             args.push("--log-verbose".into());
+        }
+        if tuning.disable_flash_attention {
+            args.extend(["--flash-attn".into(), "off".into()]);
         }
         Self::start(binary, Role::Llama, args, stop)
     }

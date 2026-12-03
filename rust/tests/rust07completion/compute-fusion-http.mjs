@@ -12,9 +12,10 @@ import {eventually,keys} from '../rust04/lab.mjs';
 import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {startNative} from './http-client.mjs';
 
-const [desktop,seeder,pythonPath,output] = process.argv.slice(2).map(file=>path.resolve(file));
-assert.ok(desktop&&seeder&&pythonPath);
-const python=await fs.realpath(pythonPath);
+// Preserve the virtual environment entry point when Python is a symlink.
+const [desktop,seeder,python,output] = process.argv.slice(2).map(file=>path.resolve(file));
+assert.ok(desktop&&seeder&&python);
+assert.ok((await fs.stat(python)).isFile());
 const root=await fs.mkdtemp(path.join(os.tmpdir(),'kvalah-fusion-http-'));
 const data=path.join(root,'data');
 const model=path.join(data,'compute-rust-fusion-model');

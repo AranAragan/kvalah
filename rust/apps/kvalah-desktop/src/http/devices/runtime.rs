@@ -505,6 +505,7 @@ impl Runner {
         let nodes = dev.service.nodes()?;
         let mut tunnels = Vec::new();
         let mut warnings = Vec::new();
+        let mut disable_flash_attention = false;
         for id in requested {
             let Some(id) = id.as_str() else {
                 return Err(io::Error::other("invalid pool device"));
@@ -537,6 +538,9 @@ impl Runner {
             if build.is_none() || inst.build.is_none() {
                 warnings.push(format!("Unverified custom RPC build for {id}"));
             }
+            // The pinned Apple Silicon RPC server can abort when Metal receives FLASH_ATTN_EXT.
+            disable_flash_attention |=
+                build == Some(BUILD) && facts["platform"] == "darwin" && facts["arch"] == "arm64";
             let tunnel = TunnelClient::bind(peer.address, peer.token, cancel.clone()).await?;
             tunnels.push(PeerTunnel {
                 tunnel,
@@ -628,6 +632,7 @@ impl Runner {
             EngineTuning {
                 threads: inst.cpu_fixture.then_some(1),
                 verbose: true,
+                disable_flash_attention,
             },
             cancel.clone(),
         ) {
