@@ -50,6 +50,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24.20.0'
+          cache: npm
+          cache-dependency-path: offload/package-lock.json
+      - name: Cache locked Cargo registry inputs
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: rust01-registry-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
       - name: Verify native architecture and candidate
         env:
           EXPECTED_HOST: ${{ matrix.target }}
