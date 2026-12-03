@@ -87,11 +87,12 @@ case "$action" in
     build_lock="$lab/build.lock"
     mkdir "$build_lock"
     trap 'rmdir "$build_lock"' EXIT
-    mkdir "$stage/bin"
+    [[ ! -e "$stage/bin" && ! -L "$stage/bin" ]] || fail 'This run already contains built binaries'
     if ! cargo "+$toolchain" build --manifest-path rust/Cargo.toml --workspace --release --locked --offline > "$report/build.log" 2>&1; then
       tail -30 "$report/build.log" >&2
       exit 1
     fi
+    mkdir "$stage/bin"
     for exe in kvalah-desktop kvalah-daemon; do
       cp "$CARGO_TARGET_DIR/release/$exe" "$stage/bin/$exe"
       /usr/bin/lipo -verify_arch arm64 "$stage/bin/$exe"
@@ -117,6 +118,29 @@ case "$action" in
     check compute-native node rust/tests/rust07completion/compute-native.mjs "$bin" "$report/compute-native.json" "$python"
     check lan-rebind node rust/tests/rust07final/lan-rebind.mjs "$bin" "$report/lan-rebind.json"
     exit "$failures"
+    ;;
+  msrv)
+    cargo +1.89.0 test --manifest-path rust/Cargo.toml --workspace --locked --offline > "$report/msrv.log" 2>&1 || {
+      tail -30 "$report/msrv.log" >&2
+      exit 1
+    }
+    ;;
+  mlx)
+    [[ -x "$stage/bin/kvalah-desktop" ]] || fail 'Build the lab binaries before checking MLX'
+    node rust/tests/rust07final/darwin-mlx-runtime.mjs "$stage/bin/kvalah-desktop" "$python" "$report/mlx-runtime.json"
+    ;;
+  bench)
+    bin="$stage/bin/kvalah-desktop"
+    [[ -x "$bin" ]] || fail 'Build the lab binaries before benchmarking'
+    export KVALAH_CANDIDATE_SHA
+    KVALAH_CANDIDATE_SHA=$(git rev-parse HEAD)
+    for sample in cold warm; do
+      node rust/tests/rust07final/b09.mjs "$bin" "$report/b09-$sample.json" "$sample" 100 > "$report/b09-$sample.log" 2>&1 || {
+        tail -30 "$report/b09-$sample.log" >&2
+        exit 1
+      }
+    done
+    "$python" rust/tests/rust07final/b09_summary.py "$report/b09-summary.json" "$report/b09-cold.json" "$report/b09-warm.json"
     ;;
   metal|worker)
     [[ -x "$stage/bin/kvalah-desktop" ]] || fail 'Build the lab binaries before testing'

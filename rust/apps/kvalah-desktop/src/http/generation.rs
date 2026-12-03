@@ -440,7 +440,12 @@ async fn turn(
     let endpoint = settings::endpoint(config);
     let base = endpoint.base.clone();
     let setup = profile.now();
-    let provider = Provider::open(endpoint).map_err(|e| ApiError::model(e, minutes))?;
+    let provider = if config.get("_runtimePeer").is_some() || config["poolPrevious"].is_object() {
+        Provider::open(endpoint)
+    } else {
+        app.configured_provider(endpoint)
+    }
+    .map_err(|e| ApiError::model(e, minutes))?;
     profile.finished("provider_initialization", setup);
     let probe = profile.now();
     let caps = tokio::select! {

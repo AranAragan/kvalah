@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Inspect', 'Prepare', 'Build', 'Test', 'Metal', 'Lan', 'Collect')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Inspect', 'Prepare', 'Build', 'Test', 'Msrv', 'Bench', 'Metal', 'Mlx', 'Lan', 'Collect')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')][string]$Run,
     [string]$SshTarget = $env:KVALAH_LAB_SSH_TARGET,
     [string]$RemoteWorkspace = $env:KVALAH_LAB_WORKSPACE,

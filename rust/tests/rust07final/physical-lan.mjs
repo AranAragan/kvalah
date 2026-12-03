@@ -52,6 +52,7 @@ async function setup(engines, backend, address, other, discovery, mode, output, 
   const data = path.join(root, 'data');
   const engine = path.join(data, 'llama.cpp', `b12651-${backend}`);
   try {
+    await fs.mkdir(path.join(root, 'workspace'));
     await fs.cp(path.resolve(engines), engine, { recursive: true, verbatimSymlinks: true });
     let localModel;
     if (model) {
@@ -66,6 +67,7 @@ async function setup(engines, backend, address, other, discovery, mode, output, 
       KVALAH_PEER_BIND: undefined, KVALAH_DISCOVERY_PORT: discovery,
       KVALAH_DISCOVERY_TARGET: mode === 'unicast' ? other : undefined,
       KVALAH_RUST07_CPU_ENGINE_DIR: undefined, KVALAH_RUST07_CPU_MODEL_DIR: undefined,
+      KVALAH_RUST07_RPC_TRACE: '1',
       CUDA_VISIBLE_DEVICES: backend === 'cuda' ? process.env.CUDA_VISIBLE_DEVICES : '-1',
       OLLAMA_URL: 'http://127.0.0.1:1',
     } };
@@ -91,8 +93,8 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
   let app, previousPort;
   async function stop() {
     if (!app) return;
-    await app.stop();
-    app = null;
+    try { observations.rpc_log = (await product(app)).rpc.log; }
+    finally { await app.stop(); app = null; }
     observations.stops.push(await quiesced(lab.data));
   }
   async function start() {
@@ -154,6 +156,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     return JSON.parse(record.value);
   }
   const workerUrl = port => `http://${workerAddress}:${port}`;
+  const startupTrace = () => app.log().split(/\r?\n/).filter(line => line.startsWith('{') && line.includes('"event":"rpc_startup"')).map(line => JSON.parse(line));
   async function registration(id) {
     return JSON.parse(await fs.readFile(path.join(lab.data, 'devices.json'), 'utf8')).nodes.find(row => row.id === id);
   }
@@ -191,11 +194,14 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     const seen = (await product(app, '/discover', {})).discovered.some(row => row.id === offer.id && row.address === workerAddress);
     evidence.discovery_from_remote_interface = seen;
     await product(app, '/pool/start', { workers: [offer.id], localGpu: false, ctx: 512, model: lab.model });
-    const active = (await waitFor(async () => {
+    const ready = await waitFor(async () => {
       const { pool } = await product(app);
       assert.notEqual(pool.state, 'error', pool.error);
       return pool.state === 'running' && pool;
-    }, 'native RPC pool')).result;
+    }, 'native RPC pool', 75_000);
+    const active = ready.result;
+    evidence.pool_ready_ms = ready.elapsed_ms;
+    evidence.startup_trace = startupTrace();
     assert.ok(active.placements.some(line => line.includes('assigned to device RPC0,')));
     assert.equal((await product(app, '/pool/use', {})).poolInUse, true);
     const generated = await generation('Continue in a few words: Once upon a time');
@@ -244,7 +250,10 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   } finally {
     if (child) child.stdin.end('quit\n');
     try {
-      if (app) await app.stop();
+      if (app) {
+        evidence.startup_trace ??= startupTrace();
+        await app.stop();
+      }
       if (exit) {
         const [code] = await Promise.race([exit, sleep(22_000, undefined, { ref: false }).then(() => {
           child.kill(); throw Error('Worker shutdown timeout');

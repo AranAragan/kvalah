@@ -14,11 +14,14 @@ $revision = git rev-parse HEAD
 & $lab Prepare -Run $run -Revision $revision -EngineArchive $arm64Archive -GgufFixture $publicGguf
 & $lab Build -Run $run
 & $lab Test -Run $run
+& $lab Msrv -Run $run
 & $lab Metal -Run $run
 & $lab Collect -Run $run -OutputDirectory $privateEvidenceDirectory
 ```
 
 `Prepare` records the original checkout status and saves its tracked changes in a private patch. It creates a detached worktree pinned to the exact commit. If the Mac lacks that commit, pass `-SourceBundle` with a Git bundle of reviewed commits and prerequisites already on the Mac. The script compares the SHA-256 across the transfer before importing Git objects. It leaves the original branch, index and working files in place.
+
+Use `Mlx -Python $mlxPython` with an existing MLX interpreter for the runtime fingerprint and a single checked matrix operation. The diagnostic uses no model, optimizer or dataset. The script also records how the two Fusion memory-preflight routes respond when no remote evaluation profile is supplied.
 
 The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `stories260K.gguf`. Their SHA-256 values must be `264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2` and `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. The standalone RPC probe records startup separately from the managed pool. A managed run requires both workers to receive layers, generate text, transfer RPC bytes, report connection loss and release ownership. Its peers run on one Mac and use loopback.
 
@@ -36,3 +39,5 @@ Use the same revision for the Windows Desktop binary. Prepare a local copy of th
 The Windows Desktop uses the physical LAN address for RPC and observes discovery over UDP. SSH controls the test Worker and carries its short-lived pairing offer. If broadcast delivery is unavailable, repeat with `-DiscoveryMode unicast` as a distinct observation. Keep both results. The test measures a port change and process restart at the current IP. IP changes and interface transitions require separate observations.
 
 The remote archive includes reports and hashes. It excludes the private source patch, temporary profiles, pairing credentials, engine files and models. `Collect` verifies the received archive SHA-256. To verify individual files, unpack into an empty local directory and check `SHA256SUMS.txt` against the files. Compare the recorded source commit, binary SHA-256 and original checkout integrity across runs.
+
+Use `Bench` for the B09 CPU fixture. It runs 100 paired requests in each of the cold and warm strata with the checked-in confidence thresholds. Run it in a separate interval from builds and hardware tests. Record Desktop startup and request timing together when assessing changes to provider initialization.

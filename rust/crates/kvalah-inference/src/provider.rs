@@ -21,7 +21,7 @@ pub enum Kind {
     Openai,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Endpoint {
     pub kind: Kind,
@@ -34,6 +34,7 @@ pub struct Endpoint {
     pub local_only: bool,
 }
 
+#[derive(Clone)]
 pub struct Provider {
     kind: Kind,
     base: String,

@@ -437,6 +437,7 @@ impl ManagedEngine {
         let mut last = None;
         let mut progress = Instant::now();
         let mut warned = false;
+        let trace = std::env::var_os("KVALAH_RUST07_RPC_TRACE").is_some();
         let result = loop {
             self.waiting()?;
             let current = (
@@ -449,6 +450,18 @@ impl ManagedEngine {
             if last != Some(current) {
                 progress = Instant::now();
                 last = Some(current);
+                if trace {
+                    let mut tail = self.log(5);
+                    if !api_key.is_empty() {
+                        for line in &mut tail {
+                            *line = line.replace(api_key, "[redacted]");
+                        }
+                    }
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"rpc_startup","engine_lines":current.0,"tunnel_bytes":current.1,"tail":tail})
+                    );
+                }
             }
             let idle = progress.elapsed();
             warned |= idle > STALL_WARN;

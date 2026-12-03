@@ -20,7 +20,7 @@ use hyper_util::rt::TokioIo;
 use kvalah_agent::store::ChatStore;
 use kvalah_inference::{
     Failure, MAX_RESPONSE_MINUTES,
-    provider::{Kind, Provider},
+    provider::{Endpoint, Kind, Provider},
 };
 use kvalah_storage::Directory;
 use serde_json::{Value, json};
@@ -121,6 +121,7 @@ struct Runtime {
 struct App {
     runtime: Mutex<Runtime>,
     store: ChatStore,
+    configured_provider: Mutex<Option<(Endpoint, Provider)>>,
     inventory: Arc<kvalah_agent::inventory::Inventory>,
     devices: OnceLock<devices::Devices>,
     compute: compute::DesktopCompute,
@@ -138,6 +139,22 @@ struct App {
 }
 
 impl App {
+    fn configured_provider(&self, endpoint: Endpoint) -> Result<Provider, Failure> {
+        let mut cached = self
+            .configured_provider
+            .lock()
+            .expect("configured provider");
+        if let Some((previous, provider)) = cached.as_ref()
+            && *previous == endpoint
+        {
+            return Ok(provider.clone());
+        }
+        *cached = None;
+        let provider = Provider::open(endpoint.clone())?;
+        *cached = Some((endpoint, provider.clone()));
+        Ok(provider)
+    }
+
     fn language(&self) -> String {
         self.runtime.lock().expect("Desktop state").settings["language"]
             .as_str()
@@ -538,6 +555,11 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
         .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
         .and_then(|data| data["version"].as_str().map(str::to_owned))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let default_endpoint = settings::endpoint(&settings);
+    // Load platform trust roots and prepare the configured HTTP client at startup.
+    let configured_provider = Provider::open(default_endpoint.clone())
+        .ok()
+        .map(|provider| (default_endpoint, provider));
     let server = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = server.local_addr()?;
     let app = Arc::new(App {
@@ -548,6 +570,7 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
             approvals: HashMap::new(),
         }),
         store,
+        configured_provider: Mutex::new(configured_provider),
         inventory: Arc::new(kvalah_agent::inventory::Inventory::new(
             profile.to_path_buf(),
         )),

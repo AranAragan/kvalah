@@ -346,10 +346,7 @@ impl Discovery {
         {
             return Err(io::Error::other("invalid discovery targets"));
         }
-        for target in targets {
-            self.socket.send_to(wire, target).await?;
-        }
-        Ok(())
+        send_to_interfaces(targets, |target| self.socket.send_to(wire, target)).await
     }
 
     pub fn known(&self) -> Vec<ObservedPeer> {
@@ -405,6 +402,31 @@ impl Drop for Discovery {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+
+async fn send_to_interfaces<F>(
+    targets: &[SocketAddr],
+    mut send: impl FnMut(SocketAddr) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<usize>>,
+{
+    let mut first_error = None;
+    let mut sent = false;
+    for &target in targets {
+        match send(target).await {
+            Ok(_) => sent = true,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    // A virtual adapter without a broadcast route must not prevent discovery
+    // on the remaining physical interfaces. Preserve the error if none worked.
+    if sent {
+        return Ok(());
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -677,4 +699,34 @@ pub fn broadcast_targets(interfaces: &[Interface], port: u16) -> Vec<SocketAddr>
         targets.push(SocketAddr::from((Ipv4Addr::BROADCAST, port)));
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_keeps_reachable_interface_when_another_has_no_route() {
+        let virtual_adapter = "192.168.1.255:47318".parse().unwrap();
+        let wifi = "192.168.2.255:47318".parse().unwrap();
+        let mut attempted = Vec::new();
+        send_to_interfaces(&[virtual_adapter, wifi], |target| {
+            attempted.push(target);
+            std::future::ready(if target == virtual_adapter {
+                Err(io::ErrorKind::NetworkUnreachable.into())
+            } else {
+                Ok(128)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempted, [virtual_adapter, wifi]);
+
+        let error = send_to_interfaces(&[virtual_adapter, wifi], |_| {
+            std::future::ready(Err(io::ErrorKind::NetworkUnreachable.into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
+    }
 }

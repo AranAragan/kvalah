@@ -18,6 +18,7 @@ const data=path.join(root,'data');
 const workspace=path.join(root,'workspace');
 const fixture='Русский 日本語';
 const counts={chat:0,openai:0,local:0,cloud:0,cancelled:0};
+const openaiRequests=[];
 const exec=promisify(execFile);
 
 async function runningProcess(pid){
@@ -72,9 +73,12 @@ const provider=http.createServer(async (req,res)=>{
   if(req.url==='/api/tags')return res.end('{"models":[{"name":"fixture:latest","size":100}]}');
   if(req.url==='/api/ps')return res.end('{"models":[]}');
   if(req.url==='/v1/models')return res.end('{"data":[{"id":"fixture-openai"}]}');
-  if(req.url==='/v1/chat/completions'){
+  if(req.url==='/v1/chat/completions'||req.url==='/rotated/v1/chat/completions'){
     const input=JSON.parse((await Array.fromAsync(req)).map(x=>x.toString()).join(''));
-    if(input.model==='fixture-openai')counts.openai++;
+    if(input.model==='fixture-openai'){
+      counts.openai++;
+      openaiRequests.push([req.url,req.headers.authorization]);
+    }
     else counts.cloud++;
     res.setHeader('Content-Type','text/event-stream');
     const content=input.model==='fixture-openai'?fixture:'cloud fixture';
@@ -246,13 +250,25 @@ try{
   assert.equal(openai.filter(e=>e.type==='delta').map(e=>e.text).join(''),fixture);
   assert.equal(counts.cloud,0);
   assert.equal(counts.openai,1);
+  assert.deepEqual(openaiRequests.at(-1),['/v1/chat/completions','Bearer synthetic-test-value']);
+  await app.api('/api/settings',{workspace,context:16384,apiKey:'synthetic-rotated-value'});
+  for(let i=0;i<2;i++){
+    const rotated=await app.frames('/api/chat',{chatId:chat.id,text:'rotated fixture',agent:false});
+    assert.equal(rotated.at(-1).type,'done');
+    assert.deepEqual(openaiRequests.at(-1),['/v1/chat/completions','Bearer synthetic-rotated-value']);
+  }
+  await app.api('/api/settings',{workspace,context:16384,baseUrl:upstream+'/rotated/v1',clearApiKey:true});
+  const changed=await app.frames('/api/chat',{chatId:chat.id,text:'changed endpoint fixture',agent:false});
+  assert.equal(changed.at(-1).type,'done');
+  assert.deepEqual(openaiRequests.at(-1),['/rotated/v1/chat/completions',undefined]);
   const bare=await app.api('/api/devices/add',{url:upstream+'/v1',kind:'openai',name:'Synthetic OpenAI',apiKey:'test-key'});
   const endpoint=bare.nodes.find(node=>node.name==='Synthetic OpenAI');
   assert.equal(endpoint.status.ready,true);
   assert.equal(endpoint.apiKey,undefined);
   const delegated=await app.frames('/api/chat',{chatId:chat.id,text:'bare fixture',nodeId:endpoint.id,agent:false});
   assert.equal(delegated.at(-1).type,'done');
-  assert.equal(counts.openai,2);
+  assert.equal(counts.openai,5);
+  assert.deepEqual(openaiRequests.at(-1),['/v1/chat/completions','Bearer test-key']);
   await app.api('/api/devices/remove',{id:endpoint.id});
   await app.api('/api/settings',{workspace,context:16384,provider:'ollama',model:'fixture:latest',ollamaUrl:upstream,clearApiKey:true});
   const deterministic=await app.api('/api/hybrid',{route:'deterministic',path:'fixture.txt'});
@@ -284,7 +300,7 @@ try{
   await fs.writeFile(output,JSON.stringify({status:'PASS',direct_binary:true,native_pids:pids,platform:process.platform,
     route_ownership:owners,process_observation:processes,native_storage:true,auth:true,unicode_fragments:40,native_cancellation:true,native_cancel_before_first:true,
     native_attachments:['txt','docx','pdf'],
-    node_fallback:true,locales,upstream_requests:counts,simulated_cloud_charged_microusd:routed.at(-1).chargedMicrousd},null,2)+'\n');
+    node_fallback:true,configured_provider_rotation:true,locales,upstream_requests:counts,simulated_cloud_charged_microusd:routed.at(-1).chargedMicrousd},null,2)+'\n');
   console.log('PASS direct Rust HTTP, buffered NDJSON, guarded product Hybrid, native inventory and Node reopening');
 }finally{
   await app?.stop();
