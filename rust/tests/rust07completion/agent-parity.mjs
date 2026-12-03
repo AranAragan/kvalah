@@ -34,7 +34,12 @@ try{
       call('git_commit',{message:'Update lab description',files:['article.txt']}),
       {content:'Готово.'}
     ];
-    const upstream=await mockModel((_url,_body,index)=>replies[index]||replies.at(-1));
+    const fence=async()=>JSON.parse(await fs.readFile(path.join(data,'resource-ownership.json'),'utf8'));
+    const model_fences=[];
+    const upstream=await mockModel(async(url,_body,index)=>{
+      if(mode==='rust'&&url==='/api/chat')model_fences.push(await fence());
+      return replies[index]||replies.at(-1);
+    });
     const env={OLLAMA_URL:upstream.url,KVALAH_LANG:'ru',KVALAH_COMPUTE_LINK:'0',KVALAH_DESKTOP_TIMINGS:'1'};
     if(mode==='bridge'){
       await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
@@ -47,11 +52,16 @@ try{
       const opened=await runtime.api('/api/project/open',{chatId:room.id,path:project});
       assert.equal(opened.status,200,JSON.stringify(opened.body));
       const approvals=[];
+      let approval_fence=null;
       const started=performance.now();
       let first=null;
       const events=await runtime.turn({chatId:room.id,text:'Внеси запланированное изменение в файл.',agent:true,model:'mock:latest'},async(event,api)=>{
         first??=performance.now()-started;
         if(event.type!=='approval')return;
+        if(mode==='rust'){
+          approval_fence=await fence();
+          assert.equal(approval_fence.owner,null,'An idle model must yield before waiting for approval');
+        }
         approvals.push(event.name);await api('/api/approve',{id:event.id,runId:event.runId,allowed:event.name==='git_commit'});
       });
       const duration=performance.now()-started;
@@ -59,6 +69,12 @@ try{
       assert.equal(events.at(-1).type,'done',JSON.stringify(results));
       assert.ok(results.some(r=>r.committed),JSON.stringify(results));
       assert.deepEqual(approvals,['git_commit']);
+      if(mode==='rust'){
+        assert.equal(model_fences.length,8);
+        assert.ok(model_fences.every(row=>row.owner==='agent_task'));
+        assert.ok(model_fences.at(-1).generation>approval_fence.generation);
+        assert.equal((await fence()).owner,null);
+      }
       const changed=await fs.readFile(file);
       assert.deepEqual(changed,after);
       assert.equal(git(['rev-list','--count','HEAD']),'2');
@@ -93,7 +109,8 @@ try{
       });
       rows.push({mode,duration_ms:duration,http_first_event_ms:first,
         calls:events.filter(e=>e.type==='tool').map(e=>e.name),approvals,effects:[sum(before),sum(changed),sum(undone)],
-        provider_calls:upstream.requests.filter(row=>row.url==='/api/chat').length,commit_count:2,timings,report_pending_persists:reportPendingPersists});
+        provider_calls:upstream.requests.filter(row=>row.url==='/api/chat').length,commit_count:2,timings,report_pending_persists:reportPendingPersists,
+        ownership:mode==='rust'?{model_fences,approval_fence,terminal_owner:null}:null});
     }finally{await runtime?.stop();await upstream.close();}
   }
   const [reference,...compared]=rows;

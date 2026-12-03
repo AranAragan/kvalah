@@ -135,4 +135,28 @@ impl Workspace {
         .map_err(Error::other)?;
         Ok(Value::Null)
     }
+
+    pub(crate) fn create_reports(
+        &self,
+        first: (&Path, &[u8]),
+        second: (&Path, &[u8]),
+    ) -> Result<()> {
+        if first.0.parent() != second.0.parent()
+            || first.1.len() as u64 > MAX_BYTES
+            || second.1.len() as u64 > MAX_BYTES
+        {
+            return Err(invalid());
+        }
+        let (parent, first_name) = self.parent(first.0, true)?;
+        let second_name = second
+            .0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        parent
+            .as_ref()
+            .unwrap_or(&self.root)
+            .create_pair([(first_name, first.1), (second_name, second.1)])
+            .map_err(Error::other)
+    }
 }

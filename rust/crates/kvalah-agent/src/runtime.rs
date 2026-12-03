@@ -85,6 +85,9 @@ pub trait TurnHost {
     ) -> impl Future<Output = Result<Value, TurnError>> + Send;
     fn persist(&self, chat: &Value) -> impl Future<Output = Result<(), TurnError>> + Send;
     fn emit(&self, event: Value) -> impl Future<Output = Result<(), TurnError>> + Send;
+    fn finish(&self) -> impl Future<Output = Result<(), TurnError>> + Send {
+        std::future::ready(Ok(()))
+    }
     fn forget_read(&mut self, _path: Option<&str>) {}
     fn timing(&self, _phase: &str, _elapsed: Duration) {}
     fn text(&self, key: &str) -> String {
@@ -551,6 +554,8 @@ pub async fn run_persisted(
     }
     let begin = Instant::now();
     let final_state = steps(chat, history, config, host).await;
+    let released = host.finish().await;
+    let final_state = final_state.and_then(|reason| released.map(|()| reason));
     host.timing("agent_loop_inclusive", begin.elapsed());
     chat["updated"] = json!(now());
     match final_state {

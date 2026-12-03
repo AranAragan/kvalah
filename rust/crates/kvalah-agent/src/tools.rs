@@ -507,6 +507,7 @@ impl ToolWorkspace {
         if !w["managedFiles"].is_object() {
             w["managedFiles"] = json!({});
         }
+        let mut pending = Vec::with_capacity(2);
         for (name, body) in rendered {
             if w["managedFiles"][name].is_null() {
                 let direct = self.project.join(name);
@@ -525,8 +526,18 @@ impl ToolWorkspace {
             }
             let before = self.load(&path, MAX_EDIT)?;
             if before.as_deref() != Some(body.as_bytes()) {
+                pending.push((relative(&path, &self.root)?, before, body));
+            }
+        }
+        if let [(left, None, left_body), (right, None, right_body)] = pending.as_slice()
+            && left.parent() == right.parent()
+        {
+            self.cap
+                .create_reports((left, left_body.as_bytes()), (right, right_body.as_bytes()))?;
+        } else {
+            for (path, before, body) in pending {
                 self.cap.change_bytes(
-                    &relative(&path, &self.root)?,
+                    &path,
                     before.as_deref().map(digest).as_deref(),
                     Some(body.as_bytes()),
                 )?;

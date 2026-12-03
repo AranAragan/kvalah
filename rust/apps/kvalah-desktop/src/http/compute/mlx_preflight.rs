@@ -65,8 +65,11 @@ impl Memory {
 
     fn budget(self, now: u64, policy: &Policy, required: u64) -> ApiResult<Budget> {
         let reserve = reserve(policy);
-        self.require_normal(now, reserve)?;
-        let limit = (self.value.available_bytes - reserve)
+        self.require_normal(now, 0)?;
+        let limit = self
+            .value
+            .available_bytes
+            .saturating_sub(reserve)
             .min(self.value.total_bytes * 3 / 5)
             .min(
                 policy
@@ -213,7 +216,7 @@ impl Recipe {
         // activation and scratch allowance. This is admission, never a measured peak.
         let activations = context * span * (4 * width + 3 * base_ffn) * 4;
         let required = bytes
-            .checked_add(weights * 5 + activations.max(384 * MIB))
+            .checked_add(weights * 5 + activations.max(512 * MIB))
             .ok_or_else(invalid)?
             .max(768 * MIB);
         Ok(Self {

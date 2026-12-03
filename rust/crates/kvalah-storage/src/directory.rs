@@ -107,6 +107,40 @@ impl Directory {
         result.and(cleanup)
     }
 
+    /// Publish two new files in the same directory. Each link is exclusive.
+    /// If one link fails after another succeeded, sync the successful link
+    /// before returning the error. A successful pair uses one directory sync.
+    pub fn create_pair(&self, entries: [(&str, &[u8]); 2]) -> Result<()> {
+        use std::io::Write;
+        let [(first, first_bytes), (second, second_bytes)] = entries;
+        let [first, second] = [member(first)?, member(second)?];
+        if first == second {
+            return Err(err(
+                ErrorCode::InvalidSchema,
+                "duplicate publication member",
+            ));
+        }
+        let mut staged = Vec::with_capacity(2);
+        let created = (|| {
+            for (name, bytes) in [(first, first_bytes), (second, second_bytes)] {
+                let temporary = files::random_name("creating")?;
+                let mut file = files::create_file(&self.0, &temporary)?;
+                staged.push((name, temporary));
+                file.write_all(bytes).map_err(io_error)?;
+                kvalah_platform::sync_before_atomic_replace(&file).map_err(io_error)?;
+            }
+            let result = staged.iter().try_for_each(|(name, temporary)| {
+                self.0.hard_link(temporary, &self.0, name).map_err(io_error)
+            });
+            result.and(files::sync_directory(&self.0))
+        })();
+        let mut cleanup = Ok(());
+        for (_, temporary) in staged {
+            cleanup = cleanup.and(self.0.remove_file(temporary).map_err(io_error));
+        }
+        created.and(cleanup)
+    }
+
     pub fn create_verified(
         &self,
         name: &str,
@@ -154,5 +188,36 @@ impl Directory {
             .rename(member(from)?, &self.0, member(to)?)
             .map_err(io_error)?;
         files::sync_directory(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_publication_preserves_an_existing_destination() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let directory = Directory::open(temp.path()).unwrap();
+        directory.create("status", b"existing").unwrap();
+        assert!(
+            directory
+                .create_pair([("plan", b"first"), ("status", b"overwrite")])
+                .is_err()
+        );
+        assert_eq!(directory.read("plan", 64).unwrap().unwrap(), b"first");
+        assert_eq!(directory.read("status", 64).unwrap().unwrap(), b"existing");
+        assert_eq!(directory.entries().unwrap().len(), 2);
+        directory
+            .create_pair([("one", b"one"), ("two", b"two")])
+            .unwrap();
+        assert_eq!(
+            Directory::open(temp.path())
+                .unwrap()
+                .read("two", 64)
+                .unwrap()
+                .unwrap(),
+            b"two"
+        );
     }
 }

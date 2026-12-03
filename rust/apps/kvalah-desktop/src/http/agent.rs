@@ -1,4 +1,5 @@
 use super::{ApiError, ApiResult, App, generation, id, settings};
+use crate::ownership::Lease;
 use kvalah_agent::{
     runtime::{self, ToolMode, TurnConfig, TurnError, TurnHost},
     toolcalls,
@@ -16,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 struct Events<'a> {
@@ -30,6 +31,13 @@ struct Events<'a> {
     context_us: AtomicU64,
     config: &'a Value,
     profile: &'a super::turn_profile::TurnProfile,
+    idle_lease: Arc<Mutex<IdleLease>>,
+}
+
+#[derive(Default)]
+struct IdleLease {
+    parked: Option<(Arc<()>, Lease)>,
+    release_failed: bool,
 }
 
 fn micros(since: Instant) -> u64 {
@@ -37,6 +45,44 @@ fn micros(since: Instant) -> u64 {
 }
 
 impl Events<'_> {
+    async fn take_model(&self) -> Result<Option<Lease>, TurnError> {
+        let mut idle = self.idle_lease.lock().await;
+        if idle.release_failed {
+            return Err(to_turn(ApiError::internal(), self.app));
+        }
+        Ok(idle.parked.take().map(|(_, lease)| lease))
+    }
+
+    async fn release_model(&self) -> Result<(), TurnError> {
+        let started = self.profile.now();
+        let result = self.take_model().await?.map(Lease::quiesced).transpose();
+        self.profile.finished("resource_quiescence", started);
+        result
+            .map(|_| ())
+            .map_err(|_| to_turn(ApiError::internal(), self.app))
+    }
+
+    async fn park_model(&self, lease: Lease) {
+        let ticket = Arc::new(());
+        self.idle_lease.lock().await.parked = Some((ticket.clone(), lease));
+        let idle_lease = self.idle_lease.clone();
+        // An idle provider can retain the existing generation for a short,
+        // bounded interval between calls. Slow tools, approvals and a blocked
+        // response stream cannot hold the resource indefinitely.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut idle = idle_lease.lock().await;
+            if idle
+                .parked
+                .as_ref()
+                .is_some_and(|(parked, _)| Arc::ptr_eq(parked, &ticket))
+                && let Some((_, lease)) = idle.parked.take()
+            {
+                idle.release_failed = lease.quiesced().is_err();
+            }
+        });
+    }
+
     async fn emit(&self, event: Value) -> Result<(), TurnError> {
         if matches!(event["type"].as_str(), Some("done" | "error")) {
             return Ok(());
@@ -56,6 +102,7 @@ impl ToolHost for Events<'_> {
         self.cancel.is_cancelled()
     }
     async fn approve(&self, name: &str, args: Value) -> Result<Approval, TurnError> {
+        self.release_model().await?;
         if self.cancelled() {
             return Err(TurnError::model(
                 "MODEL_CANCELLED",
@@ -188,6 +235,8 @@ impl TurnHost for Host<'_> {
         let waiting = self.events.profile.now();
         let permit = if self.remote {
             None
+        } else if let Some(lease) = self.events.take_model().await? {
+            Some(lease)
         } else {
             generation::local_permit(self.events.app, self.base, self.events.cancel, kind)
                 .await
@@ -202,15 +251,40 @@ impl TurnHost for Host<'_> {
         self.events
             .profile
             .finished("provider_generation", generating);
-        generation::release(permit, self.provider, result.is_ok())
-            .await
-            .map_err(|e| to_turn(e, self.events.app))?;
+        if result.is_ok() && self.tools.is_some() {
+            if let Some(lease) = permit {
+                self.events.park_model(lease).await;
+            }
+        } else {
+            let releasing = self.events.profile.now();
+            generation::release(permit, self.provider, result.is_ok())
+                .await
+                .map_err(|e| to_turn(e, self.events.app))?;
+            self.events
+                .profile
+                .finished("resource_quiescence", releasing);
+        }
         self.events
             .provider_us
             .fetch_add(micros(began), Ordering::Relaxed);
         result.map_err(|failure| to_turn(ApiError::model(failure, self.minutes), self.events.app))
     }
     async fn execute(&mut self, call: &Value, chat: &mut Value) -> Result<Value, TurnError> {
+        let name = call["function"]["name"].as_str();
+        if !matches!(
+            name,
+            Some(
+                "inspect_project"
+                    | "search_code"
+                    | "read_file"
+                    | "update_plan"
+                    | "edit_file"
+                    | "git_diff"
+                    | "git_status"
+            )
+        ) {
+            self.events.release_model().await?;
+        }
         let began = Instant::now();
         let timing = self.events.profile.now();
         let result = match &mut self.tools {
@@ -220,7 +294,7 @@ impl TurnHost for Host<'_> {
         self.events
             .tools_us
             .fetch_add(micros(began), Ordering::Relaxed);
-        let tool = match call["function"]["name"].as_str() {
+        let tool = match name {
             Some("git_commit") => "tool_git_commit",
             Some("git_diff") => "tool_git_diff",
             Some("inspect_project") => "tool_inspect_project",
@@ -250,6 +324,9 @@ impl TurnHost for Host<'_> {
     }
     async fn emit(&self, event: Value) -> Result<(), TurnError> {
         self.events.emit(event).await
+    }
+    async fn finish(&self) -> Result<(), TurnError> {
+        self.events.release_model().await
     }
 }
 
@@ -496,6 +573,7 @@ pub async fn run(
             provider_us: AtomicU64::new(0),
             context_us: AtomicU64::new(context_us),
             profile,
+            idle_lease: Arc::new(Mutex::new(IdleLease::default())),
         },
         tools,
         provider,
