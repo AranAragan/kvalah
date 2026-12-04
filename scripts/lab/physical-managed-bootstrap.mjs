@@ -44,7 +44,7 @@ export function startPhysicalManagedWorker(settings, startup) {
     '-o','ConnectionAttempts=1',target,'powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',
     Buffer.from(cmd,'utf16le').toString('base64')];
   const result=spawnSync('ssh',args,{windowsHide:true,encoding:'utf8',timeout:18000,
-    input:JSON.stringify({...startup,source,python,binary_sha256,wall_ms:510000})+'\n'});
+    input:JSON.stringify({...startup,source,python,binary_sha256,wall_ms:570000})+'\n'});
   if(result.status!==0)throw Error('bootstrap BLOCKED: '+(result.stderr??'').slice(-800));
   const ready=JSON.parse(result.stdout.trim());
   assert.equal(ready.source,source);

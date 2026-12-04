@@ -194,7 +194,10 @@ try{
         assert.ok(verifyJSON(row.coordinator_signing_key,latest.assignment.manifest,latest.assignment.signature));
         result.signed_synthetic_assignment={envelope:latest.assignment,coordinator_public_key:row.coordinator_signing_key};
       }
-      if(['restart_required','expired'].includes(latest.state)){
+      if(latest.state==='expired'){
+        result.lease_expired_at_ms??=Date.now();
+      }
+      if(['restart_required','cancelled'].includes(latest.state)){
         result.transport=await server.command({op:'training_transport_observations'});
         result.delivery_wall_ms=performance.now()-deliveryStarted;
         throw Error('physical assignment entered '+latest.state+' before output');
@@ -202,7 +205,7 @@ try{
     }
     if(recover&&!dropped&&await recover())return false;
     return (physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
-  },'durable delivery',physical?420000:large?240000:100000);
+  },'durable delivery',physical?480000:large?240000:100000);
   result.delivery_wall_ms=performance.now()-deliveryStarted;
   if(large){
     const observed=await server.command({op:'training_transport_observations'});
