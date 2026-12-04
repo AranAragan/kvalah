@@ -1,6 +1,6 @@
 use super::*;
 use crate::execution::TrainingDemand;
-use kvalah_governor::ResourcePermit;
+use kvalah_governor::{Moment, ResourcePermit};
 use kvalah_protocol::dto::Backend;
 use kvalah_python::{Request, Supervisor};
 use kvalah_scheduler::MemoryPressure;
@@ -154,6 +154,22 @@ fn download_renew_backoff(error: &crate::WorkerError, transient: u32) -> Option<
     })
 }
 
+fn renew_training_resources(
+    state: &mut State,
+    permit: &ResourcePermit,
+    at: Moment,
+    remaining: u64,
+) -> Result<()> {
+    if state.sensors.memory_pressure == Some(MemoryPressure::Critical)
+        || !state
+            .governor
+            .renew_resources(permit, at, at.monotonic_ms + remaining.min(120_000))
+    {
+        return Err(failure(ErrorCode::Paused, "managed resources withdrawn"));
+    }
+    Ok(())
+}
+
 impl Worker {
     async fn refresh_fusion(
         &self,
@@ -273,7 +289,7 @@ impl Worker {
             remaining_ms: p.remaining(self, job)?,
         })?;
         let outcome = async {
-            let (base, train) = self.download_fusion(job, &mut p).await?;
+            let (base, train) = self.download_fusion(job, &permit, &mut p).await?;
             let budgets = row_budgets(job, &train)?;
             let dir = self.store.prepare_files(job.id.as_str(), &base, &train)?;
             self.retire_artifact(&job.expert, "training-checkpoint", ARTIFACT_LIMIT)
@@ -283,6 +299,7 @@ impl Worker {
             let download_ms = p.started.elapsed().as_secs_f64() * 1000.;
             {
                 let mut s = self.state.lock().unwrap();
+                renew_training_resources(&mut s, &permit, self.moment(), p.remaining(self, job)?)?;
                 s.snapshot.artifact_bytes += job.expert.bytes + job.train.bytes;
                 s.snapshot.artifact_ms += download_ms;
             }
@@ -358,6 +375,7 @@ impl Worker {
     async fn download_fusion(
         &self,
         job: &Assignment,
+        permit: &ResourcePermit,
         progress: &mut Progress,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let stop = self.stop.child_token();
@@ -391,13 +409,20 @@ impl Worker {
             loop {
                 tokio::time::sleep(Duration::from_secs(2).min(remaining()?)).await;
                 self.renew_downloading(job, progress, true, &stop).await?;
-                *expires.lock().unwrap() = progress.expires;
                 if progress.control["state"] == "PAUSED" {
                     return Err(failure(
                         ErrorCode::Paused,
                         "Coordinator paused the artifact transfer",
                     ));
                 }
+                let remaining = progress.remaining(self, job)?;
+                renew_training_resources(
+                    &mut self.state.lock().unwrap(),
+                    permit,
+                    self.moment(),
+                    remaining,
+                )?;
+                *expires.lock().unwrap() = progress.expires;
             }
         };
         let result = tokio::select! {
@@ -526,15 +551,7 @@ impl Worker {
             let local = || -> Result<Option<String>> {
                 let mut s = self.state.lock().unwrap();
                 let at = self.moment();
-                if s.sensors.memory_pressure == Some(MemoryPressure::Critical)
-                    || !s.governor.renew_resources(
-                        permit,
-                        at,
-                        at.monotonic_ms + remaining.min(120_000),
-                    )
-                {
-                    return Err(failure(ErrorCode::Paused, "managed resources withdrawn"));
-                }
+                renew_training_resources(&mut s, permit, at, remaining)?;
                 let phase = if waiting == Some(0) {
                     Phase::Preflight
                 } else {
