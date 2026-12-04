@@ -24,10 +24,15 @@ import {createIdentity,fileSecretBox} from '../../../compute/worker/identity.mjs
 import {checkedRuntimeProbe} from '../../../compute/fusion/runtime-evidence.mjs';
 import {verifyJSON} from '../../../compute/protocol/sign.mjs';
 import {sha256} from '../../../compute/protocol/hash.mjs';
+import {startPhysicalManagedWorker} from '../../../scripts/lab/physical-managed-bootstrap.mjs';
 
-const [coordinatorBin,workerBin,coordinator,implementation,output,fixture='smoke',privateBind]=process.argv.slice(2);
+const [coordinatorBin,workerBin,coordinator,implementation,output,fixture='smoke',privateBind,physicalConfig]=process.argv.slice(2);
 assert.ok(['Node','Rust'].includes(coordinator)&&['Node','Rust'].includes(implementation));
-assert.ok(['smoke','repeat-token'].includes(fixture));
+assert.ok(['smoke','repeat-token','large-upload'].includes(fixture));
+const large=fixture==='large-upload';
+if(large)assert.ok(privateBind&&coordinator==='Rust'&&implementation==='Rust');
+const physical=physicalConfig?JSON.parse(fs.readFileSync(physicalConfig,'utf8').replace(/^\uFEFF/,'')):null;
+if(physical)assert.ok(large&&physical.local_ip===privateBind);
 process.env.CUDA_VISIBLE_DEVICES='-1';
 process.env.KVALAH_COMPUTE_TEST='1';
 const extras={CUDA_VISIBLE_DEVICES:'-1',KVALAH_COMPUTE_TEST:'1'};
@@ -39,7 +44,7 @@ const positive=fixture==='repeat-token';
 const training={optimizer:'adamw',lr:positive?0.05:0.001,local_steps:positive?8:2,grad_accum:1,clip:1};
 const expectedTokens=positive?48:37;
 const result={coordinator,worker:implementation,fixture,execution:'synthetic tiny model, existing torch CPU Sidecar',
-  physical:false,commit:process.env.KVALAH_CANDIDATE_SHA??null,bind:privateBind?'private_ipv4':'loopback'};
+  physical:!!physical,commit:process.env.KVALAH_CANDIDATE_SHA??null,bind:privateBind?'private_ipv4':'loopback'};
 let server,client,timer,db;
 const report=()=>{if(output)fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');};
 async function until(fn,description,ms=60000){
@@ -70,7 +75,8 @@ try{
     }
     data=await catalog.importDataset({...dataset,dataset_id:'managed-tiny',revision:'1',profile_id:rt.profile_id,max_length:96,runtime:rt});
     const base=detectBase({...rt,architecture_ok:true});
-    expert=registry.create({...buildExpert({model_id:base.id,key:'cpu_expert',name:'CPU fixture',kind:'ffa-lora',domain:'fixture',
+    expert=registry.create({...buildExpert({model_id:base.id,key:'cpu_expert',name:'CPU fixture',
+      kind:large?'ffn':'ffa-lora',...(large?{intermediate:8192}:{}),domain:'fixture',
       layers:[0],rank:4,alpha:8,training},base,catalog.coord.listDatasets().find(d=>d.id===data.id)),storage:'file'});
     registry.change(expert.id,'CREATED','PROVISIONING');
     const parent=path.join(root,'parent.safetensors');
@@ -86,8 +92,9 @@ try{
   const rust=coordinator==='Rust';
   if(rust){
     server=await lab(coordinatorBin,profile,{mode:'open',
-      identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})}});
+      identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})},port:physical?.port??0});
     await server.command({op:'enable_fusion_training'});
+    if(large)await server.command({op:'arm_training_transport_fixture'});
     pairing=pairingString({...server,code:(await server.command({op:'pair'})).code});
     approve=id=>server.command({op:'approve',device:id});
     device=id=>server.command({op:'device',device:id});
@@ -103,15 +110,23 @@ try{
     const config={...workerConfig(rt.python,'auto',PY_ROOT),fusion_opt_in:false,fusion_model:{directory:path.resolve(rt.model_dir),files_digest:rt.files_digest,max_context:96}};
     // The Node lane uses one Sidecar thread. Set the same CPU budget for the Rust lab on CI hosts.
     config.policy.cpu_target_pct=5;
+    assert.equal(config.data_path_bps,undefined);
+    if(physical){
+      result.bootstrap=startPhysicalManagedWorker(physical,{device:id,config,pairing});
+      await until(async()=>{try{return await device(id);}catch(error){if(error.code!=='NOT_FOUND')throw error;}},'physical Worker enrollment');
+      sample=async()=>{const d=await device(id);return {ready:!!d?.capabilities?.preflight_ok,phase:d?.metrics?.worker_state??null};};
+    }else{
     client=await rustWorker(workerBin,local,{keys,config,pairing,fault:'after_commit'});
     sample=async()=>{const s=await client.sample();return {ready:s.ready,phase:s.phase,steps:s.optimizer_steps,invocations:s.training_invocations,
-      accepted:s.accepted,committed:s.committed,reason:s.last_error,runtime_error:s.runtime_error,fault:s.injected_fault};};
+      accepted:s.accepted,committed:s.committed,reason:s.last_error,runtime_error:s.runtime_error,fault:s.injected_fault,
+      download_renew_retries:s.download_renew_retries,journal_bytes:s.journal_bytes,artifact_bytes:s.staged_received_bytes};};
     recover=async()=>{
       const before=await sample();if(!before.fault)return false;
       assert.equal(before.fault,'after_commit');assert.equal(before.invocations,1);assert.equal(before.steps,training.local_steps);
       result.before_ack=before;
       await client.stop();client=await rustWorker(workerBin,local,{keys,config});dropped=true;return true;
     };
+    }
   }else{
     const identity=await createIdentity(path.join(local,'identity'),fileSecretBox);id=identity.device_id;
     const link=await pairWithCoordinator({pairing,identity,alias:'Synthetic CPU Worker'});
@@ -130,7 +145,7 @@ try{
     sample=async()=>({phase:client.state.state,reason:client.state.reason,steps:client.state.metrics.optimizer_steps,accepted:client.state.metrics.tasks_accepted});
   }
   await approve(id);
-  if(implementation==='Rust'){
+  if(implementation==='Rust'&&!physical){
     await until(async()=>{const state=await sample();const d=await device(id);
       return state.ready&&state.invocations===0&&d?.capabilities?.backend==='mock'&&!d?.metrics?.fusion_opt_in;},'initial opt-out');
     await client.command({op:'fusion_consent',value:true});
@@ -165,8 +180,24 @@ try{
     const worker=await sample();result.last={worker,status:row?.status,leases:rust?row.assignments.map(a=>({state:a.state,steps:a.steps.length})):
       db.prepare('SELECT state,progress FROM leases WHERE run=?').all(row?.id??'')};
     if(recover&&!dropped&&await recover())return false;
-    return dropped&&worker.accepted===1&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
-  },'durable delivery',100000);
+    return (physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
+  },'durable delivery',large?240000:100000);
+  if(large){
+    const observed=await server.command({op:'training_transport_observations'});
+    assert.equal(observed.renew_failure,true);
+    assert.ok(observed.renewals_after_failure>0);
+    assert.equal(observed.releases,0);
+    assert.equal(observed.lost_upload_ack,true);
+    if(!physical)assert.equal(result.before_ack.download_renew_retries,1);
+    const downloaded=observed.downloads.map(([sha])=>sha);
+    assert.equal(new Set(downloaded).size,downloaded.length);
+    const offered=observed.uploads.map(([index,bytes])=>{assert.ok(bytes>0&&bytes<=512*2**10);return index;});
+    assert.deepEqual(offered,[...offered.keys()]);
+    const bytes=observed.uploads.reduce((total,[,count])=>total+count,0);
+    assert.ok(bytes>4*2**20);
+    if(!physical)assert.equal(bytes,result.before_ack.journal_bytes);
+    result.transport={...observed,network:'automatic',uploaded_bytes:bytes,acknowledged_parts:offered.length};
+  }
   if(rust){
     authority=(await server.command({op:'fusion_training_evidence',id:runId})).coordinator_signing_key;
     const config={python:rt.python,python_root:path.resolve(PY_ROOT),model_dir:rt.model_dir,app_version:rt.appVersion,
@@ -213,7 +244,7 @@ try{
   assert.equal(result.quality.passed,result.round_status==='VALIDATED');
   assert.ok(Number.isFinite(result.quality.control_nll)&&Number.isFinite(result.quality.candidate_nll));
   assert.equal(result.accepted_cursor.index,result.quality.passed?training.local_steps:0);
-  assert.equal(result.quality.passed,positive);
+  if(!large)assert.equal(result.quality.passed,positive);
   delete result.last;report();console.log('Managed receipt verified',coordinator,implementation,result.round_status);
 }catch(e){result.error=e.message;report();throw e;}
 finally{

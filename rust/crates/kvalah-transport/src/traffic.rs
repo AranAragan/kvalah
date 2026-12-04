@@ -12,8 +12,15 @@ const MAX_FRAME: u64 = 32 * 1024;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RATE: u64 = 80_000;
 const MIN_RATE: u64 = 56_000;
+pub const AUTOMATIC_UPLOAD_PART_BYTES: u64 = 512 << 10;
 const MAX_AUTO_RATE: u64 = 25_000_000;
 const FRESH: Duration = Duration::from_secs(3);
+
+pub(crate) fn upload_body_budget(bytes: usize) -> Duration {
+    // Match the bounded Coordinator body window. New automatic layouts are
+    // small enough to receive a durable ACK in this window at the minimum rate.
+    Duration::from_secs(((bytes as u64).div_ceil(MIN_RATE) + 8).clamp(30, 60))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pacing {
@@ -38,6 +45,7 @@ struct Bucket {
     quiet: u8,
     preflight_at: Instant,
     deliveries: Vec<Delivery>,
+    references: Vec<PathRtt>,
     released: u64,
     reported: u64,
 }
@@ -46,6 +54,12 @@ struct Delivery {
     source: String,
     at: Instant,
     rate: u64,
+}
+
+struct PathRtt {
+    source: String,
+    at: Instant,
+    minimum: Duration,
 }
 
 impl TrafficController {
@@ -74,6 +88,7 @@ impl TrafficController {
                 quiet: 0,
                 preflight_at: now,
                 deliveries: Vec::new(),
+                references: Vec::new(),
                 released: 0,
                 reported: 0,
             })),
@@ -82,7 +97,7 @@ impl TrafficController {
         }
     }
 
-    pub(crate) fn is_automatic(&self) -> bool {
+    pub fn is_automatic(&self) -> bool {
         self.mode == Pacing::Automatic
     }
 
@@ -96,6 +111,7 @@ impl TrafficController {
             bucket.last_feedback = None;
             bucket.reference = None;
             bucket.deliveries.clear();
+            bucket.references.clear();
             bucket.reported = bucket.released;
             bucket.quiet = 0;
             bucket.preflight_at = now;
@@ -150,15 +166,40 @@ impl TrafficController {
     /// Measurements originate from a successful control request on this path.
     /// A single spike can reduce the data rate. Recovery requires a quiet streak.
     pub fn observe_control(&self, rtt: Duration) {
-        self.observe_tail(rtt, rtt);
+        self.observe_control_from("", rtt);
+    }
+
+    pub fn observe_control_from(&self, source: &str, rtt: Duration) {
+        self.observe_path(source, rtt, rtt);
     }
 
     pub fn observe_tail(&self, reference: Duration, tail: Duration) {
-        if self.mode == Pacing::Fixed || reference > tail || tail > Duration::from_secs(15) {
+        self.observe_tail_from("", reference, tail);
+    }
+
+    pub fn observe_tail_from(&self, source: &str, reference: Duration, tail: Duration) {
+        self.observe_path(source, reference, tail);
+    }
+
+    fn observe_path(&self, source: &str, reference: Duration, tail: Duration) {
+        if self.mode == Pacing::Fixed
+            || source.len() > 128
+            || reference > tail
+            || tail > Duration::from_secs(15)
+        {
             return;
         }
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         let now = Instant::now();
+        let queue = if self.is_automatic() {
+            bucket.expire_observations(now);
+            let Some(base) = bucket.path_minimum(source, reference, now) else {
+                return;
+            };
+            tail.saturating_sub(base)
+        } else {
+            Duration::ZERO
+        };
         if bucket
             .last_feedback
             .is_some_and(|at| now - at < FEEDBACK_INTERVAL)
@@ -166,7 +207,7 @@ impl TrafficController {
             return;
         }
         if self.is_automatic() {
-            bucket.observe_automatic(now, reference, tail, self.ceiling);
+            bucket.observe_automatic(now, queue, self.ceiling);
             return;
         }
         bucket.last_feedback = Some(now);
@@ -248,6 +289,7 @@ impl Bucket {
             self.rate = self.rate.min(INITIAL_RATE);
             self.reference = None;
             self.deliveries.clear();
+            self.references.clear();
             self.reported = self.released;
             self.last_feedback = None;
             self.quiet = 0;
@@ -256,12 +298,31 @@ impl Bucket {
         }
     }
 
-    fn observe_automatic(&mut self, now: Instant, reference: Duration, tail: Duration, cap: u64) {
+    fn path_minimum(&mut self, source: &str, rtt: Duration, now: Instant) -> Option<Duration> {
+        self.references.retain(|path| now - path.at <= FRESH);
+        if let Some(path) = self
+            .references
+            .iter_mut()
+            .find(|path| path.source == source)
+        {
+            path.at = now;
+            path.minimum = path.minimum.min(rtt);
+            return Some(path.minimum);
+        }
+        if self.references.len() >= 16 {
+            return None;
+        }
+        self.references.push(PathRtt {
+            source: source.to_owned(),
+            at: now,
+            minimum: rtt,
+        });
+        Some(rtt)
+    }
+
+    fn observe_automatic(&mut self, now: Instant, queue: Duration, cap: u64) {
         self.deliveries.retain(|entry| now - entry.at <= FRESH);
-        let base = self.reference.map_or(reference, |old| old.min(reference));
-        self.reference = Some(base);
         self.last_feedback = Some(now);
-        let queue = tail.saturating_sub(base);
         let observed = self
             .deliveries
             .iter()
@@ -297,6 +358,23 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_paths_keep_separate_rtt_baselines_in_one_shared_bucket() {
+        let pacer = TrafficController::automatic();
+        let pulse = |source, ms| {
+            pacer.bucket.lock().unwrap().last_feedback = None;
+            pacer.observe_control_from(source, Duration::from_millis(ms));
+        };
+        for _ in 0..3 {
+            pulse("near", 12);
+            pulse("far", 420);
+        }
+        assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
+        pulse("far", 492);
+        assert_eq!(pacer.rate_bytes_s(), MIN_RATE);
+        assert_eq!(pacer.bucket.lock().unwrap().references.len(), 2);
+    }
 
     #[tokio::test]
     async fn automatic_rate_counts_sent_bytes_once_and_expires_stale_feedback() {

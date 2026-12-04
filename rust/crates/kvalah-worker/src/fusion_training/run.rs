@@ -5,6 +5,7 @@ use kvalah_protocol::dto::Backend;
 use kvalah_python::{Request, Supervisor};
 use kvalah_scheduler::MemoryPressure;
 use kvalah_storage::OutboxEntry;
+use kvalah_transport::Diagnostic;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -129,6 +130,30 @@ fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
     Ok(budgets)
 }
 
+fn download_renew_backoff(error: &crate::WorkerError, transient: u32) -> Option<Duration> {
+    let crate::WorkerError::Transport(error) = error else {
+        return None;
+    };
+    let retryable = match error.code.as_str() {
+        "RATE_LIMITED" => {
+            error.category == Diagnostic::RateLimited || error.category == Diagnostic::QueueFull
+        }
+        "UNAVAILABLE" => matches!(
+            error.category,
+            Diagnostic::ConnectTimeout
+                | Diagnostic::DnsError
+                | Diagnostic::ConnectionReset
+                | Diagnostic::ResponseTimeout
+                | Diagnostic::Unavailable
+        ),
+        _ => false,
+    };
+    retryable.then(|| {
+        let backoff = Duration::from_millis(250 << transient.min(3));
+        backoff.max(error.retry_after.unwrap_or_default())
+    })
+}
+
 impl Worker {
     async fn refresh_fusion(
         &self,
@@ -220,7 +245,7 @@ impl Worker {
         job: &Assignment,
     ) -> Result<Option<OutboxEntry>> {
         let mut p = Progress::new(job, self.remote.now())?;
-        self.refresh_fusion(job, &mut p, "DOWNLOADING", false, false)
+        self.renew_downloading(job, &mut p, false, &self.stop)
             .await?;
         let req = &job.value["requirements"];
         let ram: u64 = field(&req["ram"])?;
@@ -294,6 +319,42 @@ impl Worker {
         outcome
     }
 
+    async fn renew_downloading(
+        &self,
+        job: &Assignment,
+        progress: &mut Progress,
+        at_boundary: bool,
+        stop: &kvalah_transport::CancellationToken,
+    ) -> Result<()> {
+        let mut failures = 0_u32;
+        loop {
+            let remaining = Duration::from_millis(progress.remaining(self, job)?);
+            let renewed = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(failure(ErrorCode::Stopped, "Training download cancelled")),
+                renewed = tokio::time::timeout(
+                    remaining, self.refresh_fusion(job, progress, "DOWNLOADING", at_boundary, false),
+                ) => renewed.map_err(|_| failure(ErrorCode::LeaseExpired, "Training download renewal timed out"))?,
+            };
+            match renewed {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let Some(delay) = download_renew_backoff(&error, failures) else {
+                        return Err(error);
+                    };
+                    failures = failures.saturating_add(1);
+                    self.state.lock().unwrap().snapshot.download_renew_retries += 1;
+                    let remaining = Duration::from_millis(progress.remaining(self, job)?);
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Err(failure(ErrorCode::Stopped, "Training download cancelled")),
+                        _ = tokio::time::sleep(delay.min(remaining)) => {}
+                    }
+                }
+            }
+        }
+    }
+
     async fn download_fusion(
         &self,
         job: &Assignment,
@@ -329,18 +390,7 @@ impl Worker {
         let renew = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(2).min(remaining()?)).await;
-                let budget = remaining()?;
-                tokio::time::timeout(
-                    budget,
-                    self.refresh_fusion(job, progress, "DOWNLOADING", true, false),
-                )
-                .await
-                .map_err(|_| {
-                    failure(
-                        ErrorCode::LeaseExpired,
-                        "Training download renewal timed out",
-                    )
-                })??;
+                self.renew_downloading(job, progress, true, &stop).await?;
                 *expires.lock().unwrap() = progress.expires;
                 if progress.control["state"] == "PAUSED" {
                     return Err(failure(
@@ -541,6 +591,40 @@ impl Worker {
                     });
             }
             tokio::select! {_=self.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(30))=>{}}
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_renew_tests {
+    use super::*;
+    use kvalah_transport::TransportError;
+
+    #[test]
+    fn only_transient_renew_failures_wait_for_retry() {
+        let unavailable = TransportError::new(Diagnostic::Unavailable, "UNAVAILABLE");
+        assert_eq!(
+            download_renew_backoff(&unavailable.into(), 9),
+            Some(Duration::from_secs(2))
+        );
+        let mut limited = TransportError::new(Diagnostic::RateLimited, "RATE_LIMITED");
+        limited.retry_after = Some(Duration::from_secs(3));
+        assert_eq!(
+            download_renew_backoff(&limited.into(), 0),
+            Some(Duration::from_secs(3))
+        );
+        for (category, code) in [
+            (Diagnostic::Cancelled, "UNAVAILABLE"),
+            (Diagnostic::SessionSuperseded, "SESSION_SUPERSEDED"),
+            (Diagnostic::Unknown, "NOT_OWNER"),
+            (Diagnostic::Unknown, "LEASE_EXPIRED"),
+            (Diagnostic::Unknown, "REVOKED"),
+            (Diagnostic::InvalidSignature, "BAD_SIGNATURE"),
+        ] {
+            assert_eq!(
+                download_renew_backoff(&TransportError::new(category, code).into(), 0),
+                None
+            );
         }
     }
 }

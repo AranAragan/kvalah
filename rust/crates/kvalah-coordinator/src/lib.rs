@@ -120,6 +120,8 @@ pub struct Coordinator {
     legacy_fusion_enabled: AtomicBool,
     challenges: Mutex<HashMap<String, u64>>,
     limits: Mutex<HashMap<String, api::Bucket>>,
+    #[cfg(feature = "local-cpu-validation")]
+    training_transport_fixture: Mutex<Option<api::TrainingTransportFixture>>,
 }
 
 impl Coordinator {
@@ -179,6 +181,8 @@ impl Coordinator {
             legacy_fusion_enabled: AtomicBool::new(false),
             challenges: Mutex::default(),
             limits: Mutex::default(),
+            #[cfg(feature = "local-cpu-validation")]
+            training_transport_fixture: Mutex::default(),
         });
         coordinator.recover().await?;
         coordinator.ready.store(true, Ordering::Release);

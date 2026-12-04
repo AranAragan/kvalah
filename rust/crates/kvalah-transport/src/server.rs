@@ -18,10 +18,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -225,6 +225,7 @@ impl LocalServer {
         }
         let limits = self.limits;
         let header_timeout = self.header_timeout;
+        let profile = std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
         let handler = Arc::new(handler);
         let ingress = Arc::new(ingress);
         let connections = Arc::new(Semaphore::new(capacity.connections));
@@ -255,11 +256,16 @@ impl LocalServer {
                     jobs.spawn(async move {
                         let _permit=permit;
                         let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
+                        let last_request = profile.then(|| Arc::new(Mutex::new(None)));
+                        let trace = last_request.clone();
                         let mut options=http1::Builder::new();
                         options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(header_timeout);
                         let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
                             let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
                             let policy=ingress(req.method(),req.uri());
+                            if let Some(trace) = &trace {
+                                *trace.lock().expect("connection diagnostics") = Some((policy.transfer, Instant::now()));
+                            }
                             async move {
                                 let reply=read_request(req,policy,limits,slots,&*handler).await;
                                 Ok::<_,std::convert::Infallible>(reply)
@@ -268,7 +274,24 @@ impl LocalServer {
                         let connection=options.serve_connection(TokioIo::new(stream),svc);
                         tokio::pin!(connection);
                         tokio::select! {
-                            _=&mut connection=>(),
+                            result=&mut connection=>{
+                                if let Some(trace) = &last_request {
+                                    let last = *trace.lock().expect("connection diagnostics");
+                                    let reason = match &result {
+                                        Ok(()) => "closed",
+                                        Err(error) if error.is_timeout() => "header_read_timeout",
+                                        Err(error) if error.is_incomplete_message() => "incomplete_message",
+                                        Err(_) => "http_error",
+                                    };
+                                    eprintln!("{}", serde_json::json!({
+                                        "server_connection_end":reason,
+                                        "data":last.map(|(data, _)| data),
+                                        "since_request_ms":last.map(|(_, at)| at.elapsed().as_secs_f64()*1000.0),
+                                        "header_read_timeout_ms":header_timeout.as_millis() as u64,
+                                        "error":result.err().map(|error| error.to_string()),
+                                    }));
+                                }
+                            },
                             _=stop.cancelled()=>{
                                 connection.as_mut().graceful_shutdown();
                                 let _=timeout(Duration::from_secs(2),connection).await;

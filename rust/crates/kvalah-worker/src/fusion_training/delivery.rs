@@ -2,7 +2,7 @@ use super::*;
 use crate::{FaultPoint, execution::now_timestamp};
 use kvalah_fusion::training_evidence::verify_receipt;
 use kvalah_storage::{DeliveryState, OutboxEntry, ReceiptState};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io::Cursor, time::Duration};
 
 impl Worker {
     pub(super) fn stage_fusion(
@@ -33,6 +33,15 @@ impl Worker {
             "parent_sha256":job.expert.sha256,"train_sha256":job.train.sha256,"round_contract_sha256":job.value["round_contract_sha256"],
             "runtime":result["loaded_runtime"],"steps":job.steps,"supervised_tokens":job.tokens,"update_sha256":digest,"metrics":metrics,
             "governor_events":governor,"frozen_unchanged":true,"status":"UPDATE_READY"});
+        let upload_layout = if self.remote.automatic_upload() {
+            Some(StreamLayout::index_preferred(
+                &mut Cursor::new(update),
+                ARTIFACT_LIMIT,
+                kvalah_transport::traffic::AUTOMATIC_UPLOAD_PART_BYTES,
+            )?)
+        } else {
+            None
+        };
         let authority = progress.signing_lease.as_ref().unwrap_or(&job.envelope);
         let receipt =
             self.remote
@@ -47,7 +56,7 @@ impl Worker {
         let key = sha256(format!("kc2-update|{}|{}|{digest}", job.id, job.id).as_bytes());
         let meta = json!({"key":key,"scope":"fusion-training","task":{"task_id":job.id,"lease_id":job.id},"state":"pending",
             "created_at":wire::wall_ms(),"payload_sha256":digest,"bytes":update.len(),"receipt_sha256":checked.digest(),
-            "assignment":job.envelope,"signing_lease":progress.signing_lease,"authority":job.authority.spki_base64()?,"receipt":receipt,"step_events":events,"telemetry":metrics});
+            "assignment":job.envelope,"signing_lease":progress.signing_lease,"authority":job.authority.spki_base64()?,"receipt":receipt,"step_events":events,"telemetry":metrics,"upload_layout":upload_layout});
         if self.inject_fault(FaultPoint::BeforeJournal) {
             return Ok(None);
         }
@@ -139,8 +148,15 @@ impl Worker {
                 }
             }
             let mut file = lane.outbox.bytes(entry.key)?;
-            let layout = StreamLayout::index(&mut file, ARTIFACT_LIMIT)?;
-            if layout.sha256 != entry.payload_sha256 {
+            // Records created before automatic layout selection may already have
+            // a registered 4 MiB descriptor. Keep their original geometry on replay.
+            let layout = if meta["upload_layout"].is_null() {
+                StreamLayout::index(&mut file, ARTIFACT_LIMIT)?
+            } else {
+                field::<StreamLayout>(&meta["upload_layout"])?
+            };
+            layout.validate()?;
+            if layout.sha256 != entry.payload_sha256 || layout.bytes != entry.bytes {
                 return Err(failure(ErrorCode::HashMismatch, "managed update changed"));
             }
             let upload = format!("{base}/upload");
@@ -166,13 +182,26 @@ impl Worker {
                     self.training_allowed()?;
                     self.authorize_transfer(part.bytes).await?;
                     let data = layout.read_part(&mut file, i)?;
-                    self.remote
-                        .upload(
+                    let deadline: u64 = field(&manifest["round_deadline_at"])?;
+                    let remaining = deadline.saturating_sub(self.remote.now());
+                    if remaining == 0 {
+                        return Err(failure(
+                            ErrorCode::LeaseExpired,
+                            "managed upload deadline elapsed",
+                        ));
+                    }
+                    tokio::time::timeout(
+                        Duration::from_millis(remaining),
+                        self.remote.upload(
                             &format!("{upload}/parts/{i}?sha256={}", part.sha256),
                             &data,
                             &self.stop,
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        failure(ErrorCode::LeaseExpired, "managed upload deadline elapsed")
+                    })??;
                 }
                 self.training_allowed()?;
                 status = self

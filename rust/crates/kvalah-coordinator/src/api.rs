@@ -46,6 +46,30 @@ pub enum Route<'a> {
     Unknown,
 }
 
+#[cfg(feature = "local-cpu-validation")]
+#[derive(Default, serde::Serialize)]
+pub(super) struct TrainingTransportFixture {
+    downloads: Vec<(String, usize)>,
+    uploads: Vec<(usize, usize)>,
+    renew_failure: bool,
+    renewals_after_failure: u64,
+    releases: u64,
+    lost_upload_ack: bool,
+}
+
+#[cfg(feature = "local-cpu-validation")]
+impl Coordinator {
+    /// Arm one bounded diagnostic series in a disposable CPU laboratory profile.
+    pub fn arm_training_transport_fixture(&self) {
+        *self.training_transport_fixture.lock().unwrap() =
+            Some(TrainingTransportFixture::default());
+    }
+
+    pub fn training_transport_observations(&self) -> Value {
+        json!(*self.training_transport_fixture.lock().unwrap())
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -357,7 +381,9 @@ impl Coordinator {
             Session => self.new_session(device).await?,
             Heartbeat => {
                 let heartbeat = body()?;
-                let reply = self.heartbeat(device, heartbeat.clone(), stamp).await?;
+                let reply = self
+                    .heartbeat(device.clone(), heartbeat.clone(), stamp)
+                    .await?;
                 let link = &heartbeat["metrics"]["network_link"];
                 if reply["state"] == "active"
                     && self.now().abs_diff(stamp) <= 20_000
@@ -368,7 +394,11 @@ impl Coordinator {
                     && let (Some(median), Some(tail)) =
                         (link["rtt_p50_ms"].as_u64(), link["rtt_p95_ms"].as_u64())
                 {
-                    pacer.observe_tail(Duration::from_millis(median), Duration::from_millis(tail));
+                    pacer.observe_tail_from(
+                        device.as_str(),
+                        Duration::from_millis(median),
+                        Duration::from_millis(tail),
+                    );
                 }
                 reply
             }
@@ -393,7 +423,7 @@ impl Coordinator {
                     && bytes <= 64 * 1024 * 1024
                 {
                     pacer.observe_delivery_from(source.as_str(), bytes, Duration::from_millis(ms));
-                    pacer.observe_control(Duration::from_millis(rtt));
+                    pacer.observe_control_from(source.as_str(), Duration::from_millis(rtt));
                 }
                 json!({"ok":true})
             }
@@ -429,15 +459,41 @@ impl Coordinator {
             TrainingCalibration => self.fusion_training_calibration(device, body()?).await?,
             Training(id, "status") => self.fusion_training_status(device, id.into()).await?,
             Training(id, "renew") => {
-                let mut reply = self
-                    .fusion_training_renew(device, id.into(), body()?)
-                    .await?;
+                let renew = body()?;
+                #[cfg(feature = "local-cpu-validation")]
+                if renew["phase"] == "DOWNLOADING"
+                    && let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut()
+                    && trace.downloads.len() >= 2
+                    && !trace.renew_failure
+                {
+                    trace.renew_failure = true;
+                    return Err(err(
+                        ErrorCode::Unavailable,
+                        "laboratory transient download renewal",
+                    ));
+                }
+                #[cfg(feature = "local-cpu-validation")]
+                let downloading = renew["phase"] == "DOWNLOADING";
+                let mut reply = self.fusion_training_renew(device, id.into(), renew).await?;
+                #[cfg(feature = "local-cpu-validation")]
+                if downloading
+                    && let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut()
+                    && trace.renew_failure
+                {
+                    trace.renewals_after_failure += 1;
+                }
                 reply["correlation_id"] = json!(correlation);
                 reply
             }
             Training(id, "release") => {
-                self.fusion_training_release(device, id.into(), body()?)
-                    .await?
+                let released = self
+                    .fusion_training_release(device, id.into(), body()?)
+                    .await?;
+                #[cfg(feature = "local-cpu-validation")]
+                if let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut() {
+                    trace.releases += 1;
+                }
+                released
             }
             Training(id, "begin") => self.fusion_upload_begin(device, id.into(), body()?).await?,
             Training(id, "complete") => {
@@ -448,13 +504,34 @@ impl Coordinator {
                 let hash = param("sha256")
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| err(ErrorCode::ChunkRetry, "training chunk digest mismatch"))?;
-                self.fusion_upload_part(device, id.into(), index, hash, request.body().to_vec())
-                    .await?
+                let stored = self
+                    .fusion_upload_part(device, id.into(), index, hash, request.body().to_vec())
+                    .await?;
+                #[cfg(feature = "local-cpu-validation")]
+                if let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut() {
+                    if trace.uploads.len() < 128 {
+                        trace.uploads.push((index, request.body().len()));
+                    }
+                    if !trace.lost_upload_ack {
+                        trace.lost_upload_ack = true;
+                        return Err(err(
+                            ErrorCode::Unavailable,
+                            "laboratory loss of durable part acknowledgement",
+                        ));
+                    }
+                }
+                stored
             }
             TrainingPart(id, hash) => {
                 let bytes = self
                     .fusion_training_part(device, id.into(), hash.parse()?)
                     .await?;
+                #[cfg(feature = "local-cpu-validation")]
+                if let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut()
+                    && trace.downloads.len() < 128
+                {
+                    trace.downloads.push((hash.to_owned(), bytes.len()));
+                }
                 return Ok(Response::builder()
                     .status(200)
                     .header(header::CONTENT_TYPE, "application/octet-stream")

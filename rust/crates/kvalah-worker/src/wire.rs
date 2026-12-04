@@ -200,6 +200,10 @@ impl Remote {
         self.wire.receive_progress()
     }
 
+    pub fn automatic_upload(&self) -> bool {
+        self.wire.automatic_pacing()
+    }
+
     pub fn network_report(&self) -> Value {
         let data = self.data.observation();
         json!({

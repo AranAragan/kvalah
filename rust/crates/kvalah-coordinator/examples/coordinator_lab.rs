@@ -228,6 +228,10 @@ enum Command {
         action: String,
     },
     EnableFusionTraining,
+    #[cfg(feature = "local-cpu-validation")]
+    ArmTrainingTransportFixture,
+    #[cfg(feature = "local-cpu-validation")]
+    TrainingTransportObservations,
     FusionTrainingPreview {
         request: TrainingRequest,
     },
@@ -365,6 +369,13 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
             app.enable_fusion_training().await?;
             Ok(json!({"fusion_training_enabled":true}))
         }
+        #[cfg(feature = "local-cpu-validation")]
+        Command::ArmTrainingTransportFixture => {
+            app.arm_training_transport_fixture();
+            Ok(json!({"armed":true}))
+        }
+        #[cfg(feature = "local-cpu-validation")]
+        Command::TrainingTransportObservations => Ok(app.training_transport_observations()),
         Command::FusionTrainingPreview { request } => app.fusion_training_preview(request).await,
         Command::StartFusionTraining { request, approved } => {
             app.start_fusion_training(request, approved).await

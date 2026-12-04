@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpSocket, TcpStream, lookup_host},
-    sync::Semaphore,
+    sync::{Semaphore, oneshot},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -76,10 +76,14 @@ pub(crate) fn full(bytes: Bytes) -> HttpBody {
     Full::new(bytes).map_err(|e| match e {}).boxed_unsync()
 }
 
-fn pace_body(body: HttpBody, pacer: TrafficController) -> HttpBody {
+fn pace_body(
+    body: HttpBody,
+    pacer: TrafficController,
+    completion: Option<(usize, oneshot::Sender<()>)>,
+) -> HttpBody {
     let frames = futures_util::stream::try_unfold(
-        (body.into_data_stream(), pacer, Bytes::new()),
-        |(mut input, pacer, mut pending)| async move {
+        (body.into_data_stream(), pacer, Bytes::new(), completion),
+        |(mut input, pacer, mut pending, mut completion)| async move {
             while pending.is_empty() {
                 match input.try_next().await? {
                     Some(bytes) => pending = bytes,
@@ -89,7 +93,15 @@ fn pace_body(body: HttpBody, pacer: TrafficController) -> HttpBody {
             let bytes = pending.len().min(pacer.frame_bytes());
             pacer.send(bytes).await;
             let frame = Frame::data(pending.split_to(bytes));
-            Ok(Some((frame, (input, pacer, pending))))
+            if let Some((remaining, _)) = completion.as_mut() {
+                *remaining -= bytes.min(*remaining);
+                if *remaining == 0
+                    && let Some((_, done)) = completion.take()
+                {
+                    let _ = done.send(());
+                }
+            }
+            Ok(Some((frame, (input, pacer, pending, completion))))
         },
     );
     StreamBody::new(frames).boxed_unsync()
@@ -308,6 +320,12 @@ impl Client {
         )
     }
 
+    pub fn automatic_pacing(&self) -> bool {
+        self.traffic
+            .as_ref()
+            .is_some_and(TrafficController::is_automatic)
+    }
+
     async fn connect(
         &self,
         timings: &mut Timings,
@@ -491,10 +509,16 @@ impl Client {
             .traffic
             .as_ref()
             .filter(|_| channel == Channel::Data && body.bytes > 0);
+        let (flushed, completion) = if upload.is_some_and(TrafficController::is_automatic) {
+            let (sender, receiver) = oneshot::channel();
+            (Some(receiver), Some((body.bytes, sender)))
+        } else {
+            (None, None)
+        };
         let mut req = Request::from_parts(
             parts,
             match upload {
-                Some(pacer) => pace_body(body.body, pacer.clone()),
+                Some(pacer) => pace_body(body.body, pacer.clone(), completion),
                 None => body.body,
             },
         );
@@ -533,13 +557,21 @@ impl Client {
         } else {
             self.limits.response
         };
-        let response = timeout(headers_budget, async {
-            socket.send.ready().await?;
-            socket.send.send_request(req).await
-        })
-        .await
-        .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
-        .map_err(|_| TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers))?;
+        let response = match flushed {
+            Some(flushed) => {
+                self.automatic_upload_headers(&mut socket.send, req, flushed, body.bytes)
+                    .await?
+            }
+            None => timeout(headers_budget, async {
+                socket.send.ready().await?;
+                socket.send.send_request(req).await
+            })
+            .await
+            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
+            .map_err(|_| {
+                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
+            })?,
+        };
         timings.headers = started.elapsed();
         let (meta, mut incoming) = response.into_parts();
         let status = meta.status.as_u16();
@@ -601,7 +633,7 @@ impl Client {
                             .write_all(&chunk)
                             .await
                             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
-                        if channel == Channel::Data {
+                        if channel == Channel::Data && body.bytes == 0 {
                             self.received
                                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                         }
@@ -650,6 +682,42 @@ impl Client {
             reused,
             correlation_id: id.to_owned(),
         })
+    }
+
+    async fn automatic_upload_headers(
+        &self,
+        socket: &mut SendRequest<HttpBody>,
+        request: Request<HttpBody>,
+        flushed: oneshot::Receiver<()>,
+        bytes: usize,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
+        let header_timeout =
+            || TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers);
+        let reset = || TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers);
+        timeout(self.limits.response, socket.ready())
+            .await
+            .map_err(|_| header_timeout())?
+            .map_err(|_| reset())?;
+        let reply = socket.send_request(request);
+        tokio::pin!(reply);
+        let response = timeout(crate::traffic::upload_body_budget(bytes), async {
+            tokio::select! {
+                biased;
+                reply = &mut reply => reply.map(Some).map_err(|_| reset()),
+                sent = flushed => sent.map(|_| None).map_err(|_| {
+                    TransportError::local(Diagnostic::ConnectionReset).during(Phase::Body)
+                }),
+            }
+        })
+        .await
+        .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body))??;
+        match response {
+            Some(reply) => Ok(reply),
+            None => timeout(self.limits.response, reply)
+                .await
+                .map_err(|_| header_timeout())?
+                .map_err(|_| reset()),
+        }
     }
 }
 
