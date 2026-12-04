@@ -641,6 +641,98 @@ fn cache_collection_respects_open_verified_readers_and_explicit_retirement() {
 }
 
 #[test]
+fn published_artifact_finishes_interrupted_cleanup_and_remains_protected_while_open() {
+    const PART: u64 = 256 << 10;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let first = vec![1; PART as usize];
+    let second = vec![2; PART as usize];
+    let index = |data: &[u8]| {
+        StreamLayout::index_with_parts(&mut std::io::Cursor::new(data), PART, PART).unwrap()
+    };
+    let a = index(&first);
+    let b = index(&second);
+    let cache = StreamStore::open_staging(temp.path(), PART).unwrap();
+    cache.receive(&a, |_, _| Ok(first.clone())).unwrap();
+    let mut reader = cache.contents(&a).unwrap();
+    let complete = temp.path().join(a.sha256.to_string());
+    let partial = temp.path().join(format!("{}.partial", a.sha256));
+    let journal = temp.path().join(format!("{}.json", a.sha256));
+    let ledger = serde_json::json!({"bytes": PART, "chunk_bytes": PART, "received": [0]});
+    std::fs::hard_link(&complete, &partial).unwrap();
+    std::fs::write(&journal, ledger.to_string()).unwrap();
+
+    let reopened = StreamStore::open_staging(temp.path(), PART).unwrap();
+    let receipt = reopened
+        .receive(&a, |_, _| {
+            panic!("a published part must not be redownloaded")
+        })
+        .unwrap();
+    assert_eq!(
+        (receipt.reused, receipt.received, receipt.wire_bytes),
+        (1, 0, 0)
+    );
+    assert!(!partial.exists());
+    assert!(!journal.exists());
+
+    // The process can also stop after removing the staging link.
+    std::fs::write(&journal, ledger.to_string()).unwrap();
+    drop(reopened.contents(&a).unwrap());
+    assert!(!journal.exists());
+    reopened.retire(&a).unwrap();
+    assert_eq!(
+        reopened
+            .receive(&b, |_, _| panic!(
+                "an open reader protects the published artifact"
+            ))
+            .unwrap_err()
+            .code,
+        ErrorCode::DiskSpace
+    );
+    let mut read = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut read).unwrap();
+    assert_eq!(read, first);
+    drop(reader);
+    reopened.receive(&b, |_, _| Ok(second.clone())).unwrap();
+    assert_eq!(reopened.contents(&a).unwrap_err().code, ErrorCode::NotFound);
+}
+
+#[test]
+fn an_unverified_published_file_does_not_discard_recovery_state() {
+    const PART: u64 = 256 << 10;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let data = vec![1; PART as usize];
+    let layout =
+        StreamLayout::index_with_parts(&mut std::io::Cursor::new(&data), PART, PART).unwrap();
+    let store = StreamStore::open_staging(temp.path(), PART).unwrap();
+    store.receive(&layout, |_, _| Ok(data.clone())).unwrap();
+    let complete = temp.path().join(layout.sha256.to_string());
+    let partial = temp.path().join(format!("{}.partial", layout.sha256));
+    let journal = temp.path().join(format!("{}.json", layout.sha256));
+    std::fs::write(&complete, vec![2; PART as usize]).unwrap();
+    std::fs::write(&partial, &data).unwrap();
+    let ledger = serde_json::json!({"bytes": PART, "chunk_bytes": PART, "received": [0]});
+    std::fs::write(&journal, ledger.to_string()).unwrap();
+    assert_eq!(
+        store.contents(&layout).unwrap_err().code,
+        ErrorCode::HashMismatch
+    );
+    assert_eq!(
+        store
+            .receive(&layout, |_, _| panic!(
+                "a bad final digest must be reported"
+            ))
+            .unwrap_err()
+            .code,
+        ErrorCode::HashMismatch
+    );
+    assert_eq!(std::fs::read(&partial).unwrap(), data);
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        ledger.to_string()
+    );
+}
+
+#[test]
 fn a_finer_signed_layout_reuses_only_durable_ranges_after_restart() {
     const PART: u64 = 256 << 10;
     let temp = kvalah_platform::private_tempdir().unwrap();

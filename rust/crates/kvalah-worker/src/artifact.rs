@@ -3,12 +3,39 @@ use kvalah_core::ErrorCode;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::{Artifact, StreamLayout};
 use kvalah_transport::{CancellationToken, Diagnostic, TransportError};
-use std::{fs::File, io::Read, sync::Arc, time::Duration};
+use std::{fs::File, future::Future, io::Read, sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep_until};
 
 fn wire_error(error: WorkerError) -> TransportError {
     match error {
         WorkerError::Transport(error) => error,
         other => TransportError::new(Diagnostic::Unknown, other.code()),
+    }
+}
+
+async fn with_live_authority<T>(
+    authority: &impl Fn() -> Result<Duration>,
+    transfer: impl Future<Output = std::result::Result<T, TransportError>>,
+) -> Result<T> {
+    let expiry = async {
+        loop {
+            let now = Instant::now();
+            let remaining = authority()?;
+            if remaining.is_zero() {
+                return Err(failure(ErrorCode::LeaseExpired, "artifact access expired"));
+            }
+            // Check the latest lease when the previous expiry is reached.
+            sleep_until(now + remaining).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        revoked = expiry => revoked,
+        result = transfer => {
+            let value = result?;
+            authority()?;
+            Ok(value)
+        }
     }
 }
 
@@ -62,13 +89,12 @@ impl Worker {
         stop: &CancellationToken,
         authority: &impl Fn() -> Result<Duration>,
     ) -> Result<Vec<u8>> {
-        let budget = authority()?;
         let size = part.bytes as usize;
         let path = path.as_str();
-        let bytes = self
+        let read = self
             .remote
             .data
-            .read(size, budget, stop, |read| async move {
+            .read(size, Duration::MAX, stop, |read| async move {
                 authority().map_err(wire_error)?;
                 self.authorize_transfer(part.bytes)
                     .await
@@ -79,9 +105,93 @@ impl Worker {
                     return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
                 }
                 Ok(chunk)
-            })
-            .await?;
-        Ok(bytes)
+            });
+        with_live_authority(authority, read).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvalah_transport::adaptive::DataTransfer;
+    use std::cell::Cell;
+    use tokio::time::sleep;
+
+    async fn authority_read(
+        renew: bool,
+        withdraw: bool,
+        hard_deadline: Duration,
+        read_time: Duration,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let expiry = Cell::new(started + Duration::from_secs(2));
+        let revoked = Cell::new(false);
+        let authority = || {
+            if revoked.get() {
+                return Err(failure(ErrorCode::ForbiddenScope, "test authority revoked"));
+            }
+            let remaining = expiry
+                .get()
+                .min(started + hard_deadline)
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Err(failure(ErrorCode::LeaseExpired, "test authority expired"))
+            } else {
+                Ok(remaining)
+            }
+        };
+        let stop = CancellationToken::new();
+        let mut fetches = 0;
+        let data = DataTransfer::default();
+        let read = data.read(1024, Duration::MAX, &stop, |_| {
+            fetches += 1;
+            async {
+                sleep(read_time).await;
+                Ok(())
+            }
+        });
+        let (result, ()) = tokio::join!(with_live_authority(&authority, read), async {
+            sleep(Duration::from_secs(1)).await;
+            if renew {
+                expiry.set(started + Duration::from_secs(8));
+            }
+            revoked.set(withdraw);
+        });
+        assert_eq!(fetches, 1, "a single in-flight part is enough");
+        result
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewed_lease_keeps_the_current_part() {
+        authority_read(true, false, Duration::from_secs(10), Duration::from_secs(4))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_in_flight_part_stops_on_expiry_revocation_or_round_deadline() {
+        let seconds = Duration::from_secs;
+        assert_eq!(
+            authority_read(false, false, seconds(10), seconds(4))
+                .await
+                .unwrap_err()
+                .code(),
+            "LEASE_EXPIRED"
+        );
+        assert_eq!(
+            authority_read(true, true, seconds(10), seconds(4))
+                .await
+                .unwrap_err()
+                .code(),
+            "FORBIDDEN_SCOPE"
+        );
+        assert_eq!(
+            authority_read(true, false, seconds(3), seconds(4))
+                .await
+                .unwrap_err()
+                .code(),
+            "LEASE_EXPIRED"
+        );
     }
 }
 

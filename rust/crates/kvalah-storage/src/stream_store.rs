@@ -245,7 +245,9 @@ impl StreamStore {
 
     pub fn contents(&self, layout: &StreamLayout) -> Result<File> {
         let _quota = self.lock_file()?;
-        self.verified_contents(layout)
+        let file = self.verified_contents(layout)?;
+        self.finish_publication(&layout.sha256.to_string(), None)?;
+        Ok(file)
     }
 
     fn verified_contents(&self, layout: &StreamLayout) -> Result<File> {
@@ -411,6 +413,7 @@ impl StreamStore {
         }
         match self.verified_contents(layout) {
             Ok(file) => {
+                self.finish_publication(&digest, timings.as_deref_mut())?;
                 return Ok((
                     StreamReceipt {
                         reused: layout.parts.len(),
@@ -541,15 +544,7 @@ impl StreamStore {
             }
             Err(e) => return Err(io_error(e)),
         }
-        timed(
-            timings.as_deref_mut().map(|p| &mut p.directory_sync_ms),
-            || files::sync_directory(&self.root),
-        )?;
-        self.root.remove_file(&partial).map_err(io_error)?;
-        self.root.remove_file(&ledger_name).map_err(io_error)?;
-        timed(timings.map(|p| &mut p.directory_sync_ms), || {
-            files::sync_directory(&self.root)
-        })?;
+        self.finish_publication(&digest, timings)?;
         let ready = if return_file {
             let file = files::regular(&self.root, &digest)?;
             file.try_lock_shared()
@@ -575,6 +570,43 @@ impl StreamStore {
         .map_err(io_error)?;
         timed(timings.map(|p| &mut p.ledger_replace_ms), || {
             self.write_ledger(name, ledger)
+        })
+    }
+
+    /// The quota lock is held and the final contents have been verified.
+    fn finish_publication(
+        &self,
+        digest: &str,
+        mut timings: Option<&mut StreamTimings>,
+    ) -> Result<()> {
+        let mut present = Vec::new();
+        for suffix in ["partial", "json"] {
+            let name = format!("{digest}.{suffix}");
+            match self.root.symlink_metadata(&name) {
+                Ok(metadata) if metadata.is_file() => present.push(name),
+                Ok(_) => {
+                    return Err(err(
+                        ErrorCode::HashMismatch,
+                        "invalid artifact recovery file",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        if present.is_empty() {
+            return Ok(());
+        }
+        // A crash may have happened before the link reached the directory.
+        timed(
+            timings.as_deref_mut().map(|p| &mut p.directory_sync_ms),
+            || files::sync_directory(&self.root),
+        )?;
+        for name in present {
+            self.root.remove_file(&name).map_err(io_error)?;
+        }
+        timed(timings.map(|p| &mut p.directory_sync_ms), || {
+            files::sync_directory(&self.root)
         })
     }
 
