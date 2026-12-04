@@ -79,7 +79,7 @@ async function pool(entries) {
     const { pool: status } = await product(app);
     assert.notEqual(status.state, 'error', status.error);
     return status.state === 'running' && status;
-  }, 75_000);
+  }, 'admitted physical inference pool', 75_000);
   const active = ready.result;
   assert.ok(entries.every((_, index) => active.placements.some(line => line.includes(`assigned to device RPC${index},`))));
   if (spec.local_gpu === true && spec.backend === 'cuda') {
