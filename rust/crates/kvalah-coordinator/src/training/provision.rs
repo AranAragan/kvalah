@@ -491,13 +491,19 @@ impl Coordinator {
         let tokenizer = base.spec.base.tokenizer_sha256;
         let cas = self.cas.clone();
         let mut parent = registry.open_checkpoint(&base).await?;
-        let preferred = if request.adaptive {
+        let automatic = self.automatic_transport.load(Ordering::Acquire);
+        let unmeasured = if automatic {
+            kvalah_transport::traffic::AUTOMATIC_START_PART_BYTES
+        } else {
+            4 << 20
+        };
+        let preferred = if request.adaptive || automatic {
             let devices = request.workers.clone();
             let at = self.now();
             self.read(move |db| {
                 devices.iter().try_fold(4_u64 << 20, |part, id| {
                     let q = Device::get(db, id, false)?.network_quality(at);
-                    Ok(part.min(q.preferred_part_bytes()))
+                    Ok(part.min(q.measured_part_bytes().unwrap_or(unmeasured)))
                 })
             })
             .await?

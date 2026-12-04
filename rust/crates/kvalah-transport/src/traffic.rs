@@ -12,7 +12,7 @@ const MAX_FRAME: u64 = 32 * 1024;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RATE: u64 = 80_000;
 const MIN_RATE: u64 = 56_000;
-pub const AUTOMATIC_UPLOAD_PART_BYTES: u64 = 512 << 10;
+pub const AUTOMATIC_START_PART_BYTES: u64 = 512 << 10;
 const MAX_AUTO_RATE: u64 = 25_000_000;
 const FRESH: Duration = Duration::from_secs(3);
 

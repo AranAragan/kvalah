@@ -77,14 +77,15 @@ async function worker(enroll, armFault) {
         await command({op:'fusion_consent',value:true});
         consent=true;
       }
-      const marker=JSON.stringify([status.phase,status.last_error,status.accepted,status.committed,status.optimizer_steps]);
+      const marker=JSON.stringify([status.phase,status.last_error,status.accepted,status.committed,status.optimizer_steps,status.data_transfer]);
       if(marker!==previous||status.injected_fault){
         previous=marker;
         emit('worker_state',{phase:status.phase,connected:status.connected,ready:status.ready,
           accepted:status.accepted,committed:status.committed,steps:status.optimizer_steps,
           invocations:status.training_invocations,error:status.last_error,fault:status.injected_fault,
-          task:status.active_task,bytes_out:status.bytes_out,renew_retries:status.download_renew_retries,
-          control_rtt_ms:status.heartbeat_rtt_ms,staged_bytes:status.staged_received_bytes});
+          task:status.active_task,bytes_out:status.bytes_out,bytes_in:status.bytes_in,renew_retries:status.download_renew_retries,
+          control_rtt_ms:status.heartbeat_rtt_ms,renew_rtt_ms:status.renew_rtt_ms,data_transfer:status.data_transfer,
+          staged_bytes:status.staged_received_bytes,staged_reused_parts:status.staged_reused_parts});
       }
       if(armFault&&status.injected_fault==='after_commit')return true;
       if(!armFault&&status.committed>0)return false;

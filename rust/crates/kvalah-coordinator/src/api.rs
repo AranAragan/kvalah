@@ -235,6 +235,13 @@ impl Coordinator {
         server: LocalServer,
         stop: CancellationToken,
     ) -> io::Result<()> {
+        let traffic = server.traffic().cloned();
+        self.automatic_transport.store(
+            traffic
+                .as_ref()
+                .is_some_and(kvalah_transport::traffic::TrafficController::is_automatic),
+            Ordering::Release,
+        );
         let sync = self.clone();
         let work_stop = stop.clone();
         let maintenance = tokio::spawn(async move {
@@ -257,7 +264,6 @@ impl Coordinator {
             }
         });
         let app = self.clone();
-        let traffic = server.traffic().cloned();
         let result = server
             .serve_bounded(
                 ServerCapacity {

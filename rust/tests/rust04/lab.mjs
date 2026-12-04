@@ -18,7 +18,10 @@ export async function lab(binary,profile,{mode='new',identity=keys(),port=0,fixe
   const child=spawn(binary,[mode,profile],{stdio:['pipe','pipe','pipe'],windowsHide:true});
   const closed=once(child,'exit');
   let stderr='';
-  child.stderr.setEncoding('utf8').on('data',data=>{stderr=(stderr+data).slice(-4096);});
+  child.stderr.setEncoding('utf8').on('data',data=>{
+    stderr=(stderr+data).slice(-4096);
+    if(process.env.KVALAH_LAB_PROFILE_PHASES)process.stderr.write(data);
+  });
   child.stdin.on('error',()=>{});
   const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
   async function response(){

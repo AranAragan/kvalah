@@ -1,4 +1,4 @@
-// The only network participants are the stock Coordinator and Worker on loopback.
+// The network participants are the stock Coordinator and Worker in isolated profiles.
 // The harness provisions synthetic data and observes their durable records.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -179,6 +179,8 @@ try{
   result.admission='ELIGIBLE';result.runtime=(await device(id)).capabilities.runtime_check.evidence;
   const initialSession=physical?(await device(id)).session_id:null;
   const running=await start(eligible);runId=runId??running.id;
+  const deliveryStarted=performance.now();
+  result.started_at_ms=Date.now();
   if(!rust)db=new DatabaseSync(path.join(fusion,'fusion.sqlite'),{readOnly:true});
   const read=()=>db.prepare('SELECT id,status,config FROM runs WHERE expert=? ORDER BY created DESC LIMIT 1').get(expert.id);
   await until(async()=>{
@@ -186,9 +188,22 @@ try{
     const row=rust?await server.command({op:'fusion_training_evidence',id:runId}):read();
     const worker=await sample();result.last={worker,status:row?.status,leases:rust?row.assignments.map(a=>({state:a.state,steps:a.steps.length})):
       db.prepare('SELECT state,progress FROM leases WHERE run=?').all(row?.id??'')};
+    if(physical&&row?.assignments.length){
+      const latest=row.assignments.at(-1);
+      if(!result.signed_synthetic_assignment){
+        assert.ok(verifyJSON(row.coordinator_signing_key,latest.assignment.manifest,latest.assignment.signature));
+        result.signed_synthetic_assignment={envelope:latest.assignment,coordinator_public_key:row.coordinator_signing_key};
+      }
+      if(['restart_required','expired'].includes(latest.state)){
+        result.transport=await server.command({op:'training_transport_observations'});
+        result.delivery_wall_ms=performance.now()-deliveryStarted;
+        throw Error('physical assignment entered '+latest.state+' before output');
+      }
+    }
     if(recover&&!dropped&&await recover())return false;
     return (physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
-  },'durable delivery',large?240000:100000);
+  },'durable delivery',physical?420000:large?240000:100000);
+  result.delivery_wall_ms=performance.now()-deliveryStarted;
   if(large){
     const observed=await server.command({op:'training_transport_observations'});
     assert.equal(observed.renew_failure,true);
@@ -196,8 +211,13 @@ try{
     assert.equal(observed.releases,0);
     assert.equal(observed.lost_upload_ack,true);
     if(!physical)assert.equal(result.before_ack.download_renew_retries,1);
-    const downloaded=observed.downloads.map(([sha])=>sha);
-    assert.equal(new Set(downloaded).size,downloaded.length);
+    const trace=(await server.command({op:'fusion_training_evidence',id:runId})).assignments[0];
+    assert.ok(trace);
+    const checkpoint=trace.assignment.manifest.artifacts.find(artifact=>artifact.kind==='expert');
+    const train=trace.assignment.manifest.artifacts.find(artifact=>artifact.kind==='train');
+    assert.equal(checkpoint.chunk_bytes,512*2**10);
+    const expected=[...checkpoint.parts,...train.parts].map(part=>[part.sha256,part.bytes]);
+    assert.deepEqual(observed.downloads,expected);
     const offered=observed.uploads.map(([index,bytes])=>{assert.ok(bytes>0&&bytes<=512*2**10);return index;});
     assert.deepEqual(offered,[...offered.keys()]);
     const bytes=observed.uploads.reduce((total,[,count])=>total+count,0);
