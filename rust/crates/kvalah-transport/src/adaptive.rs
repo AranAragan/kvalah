@@ -129,7 +129,14 @@ impl DataTransfer {
         let estimate =
             ((bytes as u64 * 2_000).div_ceil(rate)).saturating_add(rtt.saturating_mul(4));
         let backed_off = estimate.saturating_mul(1 << (attempt - 1));
-        Duration::from_millis(backed_off.clamp(8_000, 90_000))
+        // An isolated fast part on a long or unmeasured path is insufficient
+        // evidence to shorten the original 30-second read allowance.
+        let floor = if rtt < 150 && state.stable_parts >= 4 {
+            8_000
+        } else {
+            30_000
+        };
+        Duration::from_millis(backed_off.clamp(floor, 90_000))
     }
 
     /// The caller signs and authorizes each invocation and verifies the digest.
@@ -302,5 +309,20 @@ mod tests {
         assert_eq!(profile.commit_group(), 1);
         assert_eq!(profile.observation().goodput_bytes_s, None);
         assert_eq!(profile.observation().successful_parts, 4);
+    }
+
+    #[test]
+    fn a_fast_part_cannot_shorten_the_read_floor_on_a_high_rtt_link() {
+        let profile = DataTransfer::default();
+        profile.observe_rtt(Duration::from_millis(1_000));
+        let mut state = profile.0.lock().unwrap();
+        state.rates.push_back(64 * 1024 * 1024);
+        state.stable_parts = 5;
+        drop(state);
+        assert_eq!(
+            profile.read_timeout(1024 * 1024, 1),
+            Duration::from_secs(30)
+        );
+        assert!(profile.read_timeout(MAX_PART_BYTES, 4) <= Duration::from_secs(90));
     }
 }
