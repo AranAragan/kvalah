@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import {performance} from 'node:perf_hooks';
+import {fileURLToPath} from 'node:url';
 import {createGovernor} from '../../../compute/governor/governor.mjs';
 import {fusionEligibility} from '../../../compute/fusion/eligibility.mjs';
 import {scheduleExperts} from '../../../compute/fusion/scheduler.mjs';
+import {evaluateMargins, latencyMargin} from '../paired-benchmark.mjs';
 
 const [probe,out]=process.argv.slice(2);
-assert.ok(probe&&out);
+const nodeOnly=probe==='--node-trial';
+assert.ok(nodeOnly||(probe&&out));
 const at=2_000_000;
 const capacity=8*2**30;
 const model='a'.repeat(64);
@@ -110,53 +113,90 @@ function nodeGovernor(c){
     gpu:{temperature_c:s.temperature_c,memory_total_bytes:s.vram_total_bytes,memory_used_bytes:s.vram_used_bytes}});
   return g;
 }
-const repeats=140;
-const corpus={governor:governor.map(x=>x.case),admission:samples.map(x=>x.case),placement:placements.map(x=>x.case),repeats};
+const repeats=1000, warmup=32, pairs=20;
+const corpus={governor:governor.map(x=>x.case),admission:samples.map(x=>x.case),placement:placements.map(x=>x.case),repeats,warmup};
 function nodeTrial(){
   const timings={governor:[],admission:[],scheduling:[]};
+  const bySize=Object.fromEntries(placements.map(p=>[p.devices.length,[]]));
   const outcome={governor:[],admission:[],placements:[]};
   const cpu=process.cpuUsage();
-  for(let i=0;i<repeats;i++){
+  for(let i=0;i<repeats+warmup;i++){
+    const measured=i>=warmup;
     for(const test of governor){
       const gov=nodeGovernor(test.case);
       const start=performance.now();
       const value=gov.decide({phase:test.case.phase});
-      timings.governor.push(ns(start));
+      if(measured)timings.governor.push(ns(start));
       if(i===0)outcome.governor.push({run:value.run,reason:value.reason});
     }
     for(const test of samples){
       const start=performance.now();
       const {code}=fusionEligibility(test.d,settings);
-      timings.admission.push(ns(start));
+      if(measured)timings.admission.push(ns(start));
       if(i===0)outcome.admission.push(code);
     }
     for(const test of placements){
       const start=performance.now();
       const {assigned}=scheduleExperts(test.nodeJobs,test.devices,{now:at});
-      timings.scheduling.push(ns(start));
+      const elapsed=ns(start);
+      if(measured){
+        timings.scheduling.push(elapsed);
+        bySize[test.devices.length].push(elapsed);
+      }
       if(i===0)outcome.placements.push(assigned.map(({expert:_,...a})=>a));
     }
   }
   return {...outcome,cpu_us:process.cpuUsage(cpu),peak_rss_bytes:process.resourceUsage().maxRSS*1024,
-    samples:Object.fromEntries(Object.entries(timings).map(([k,v])=>[k,summarize(v)]))};
+    samples:{...Object.fromEntries(Object.entries(timings).map(([k,v])=>[k,summarize(v)])),
+      scheduling_by_size:Object.fromEntries(Object.entries(bySize).map(([k,v])=>[k,summarize(v)]))}};
+}
+if(nodeOnly){
+  console.log(JSON.stringify(nodeTrial()));
+  process.exit(0);
 }
 function rustTrial(){
   const child=spawnSync(probe,[],{input:JSON.stringify(corpus)+'\n',encoding:'utf8',timeout:40000,maxBuffer:4*1024**2,windowsHide:true});
   assert.equal(child.status,0,child.stderr||child.error?.message);
   return JSON.parse(child.stdout);
 }
+function isolatedNodeTrial(){
+  const child=spawnSync(process.execPath,[fileURLToPath(import.meta.url),'--node-trial'],
+    {encoding:'utf8',timeout:40000,maxBuffer:4*1024**2,windowsHide:true});
+  assert.equal(child.status,0,child.stderr||child.error?.message);
+  return JSON.parse(child.stdout);
+}
+function compare(pairs,select){
+  return Object.fromEntries([['p95_ns',1.10],['p99_ns',1.15]].map(([field,factor])=>[field,
+    evaluateMargins(pairs.map(pair=>latencyMargin(
+      select(pair.rust.samples)[field]/1e6,select(pair.node.samples)[field]/1e6,factor)))]));
+}
 const result={status:'RUNNING',source:process.env.KVALAH_CANDIDATE_SHA??null,
   performance_status:'INCONCLUSIVE',oracle:'Node Governor, fusionEligibility common subset, scheduleExperts',
+  protocol:{repeats,warmup,pairs,order:'alternating',bootstrap_seed:20261204,bootstrap_draws:20000},
   governor_cases:governor.map(t=>t.name),admission_cases:samples.map(t=>t.name),pairs:[]};
 try{
-  for(let i=0;i<5;i++){
-    const samples=i%2?{rust:rustTrial(),node:nodeTrial()}:{node:nodeTrial(),rust:rustTrial()};
+  for(let i=0;i<pairs;i++){
+    const samples=i%2?{rust:rustTrial(),node:isolatedNodeTrial()}:{node:isolatedNodeTrial(),rust:rustTrial()};
     result.pairs.push(samples);
     assert.deepEqual(samples.rust.governor,samples.node.governor);
     assert.deepEqual(samples.rust.admission,samples.node.admission);
     assert.deepEqual(samples.rust.placements,samples.node.placements);
     assert.equal(samples.rust.duplicate_assignments,0);
+    for(const size of [1,3,16,64]){
+      assert.equal(samples.rust.samples.scheduling_by_size[size].count,repeats);
+      assert.equal(samples.node.samples.scheduling_by_size[size].count,repeats);
+    }
+    console.log(`B04 ${i+1}/${pairs}`);
   }
+  result.performance={
+    governor:compare(result.pairs,source=>source.governor),
+    admission:compare(result.pairs,source=>source.admission),
+    ...Object.fromEntries([1,3,16,64].map(size=>[`scheduling_${size}`,
+      compare(result.pairs,source=>source.scheduling_by_size[size])])),
+  };
+  const verdicts=Object.values(result.performance).flatMap(Object.values).map(item=>item.status);
+  result.performance_status=verdicts.every(status=>status==='PASS')?'PASS':
+    verdicts.some(status=>status==='FAIL')?'FAIL':'INCONCLUSIVE';
   result.status='PASS';
 }catch(error){result.status='FAIL';result.error=error.stack;process.exitCode=1;}
 fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n');

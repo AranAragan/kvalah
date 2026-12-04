@@ -3,6 +3,7 @@ use kvalah_scheduler::{Candidate, DeviceSnapshot, PlacementJob, Requirement, adm
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead, Read},
     time::Instant,
 };
@@ -37,6 +38,8 @@ struct Corpus {
     admission: Vec<AdmissionCase>,
     placement: Vec<PlacementCase>,
     repeats: usize,
+    #[serde(default)]
+    warmup: usize,
 }
 
 fn summary(mut data: Vec<f64>) -> Value {
@@ -51,6 +54,7 @@ fn summary(mut data: Vec<f64>) -> Value {
 fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
     if corpus.repeats == 0
         || corpus.repeats > 1000
+        || corpus.warmup > 100
         || [
             corpus.governor.len(),
             corpus.admission.len(),
@@ -64,13 +68,15 @@ fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
     let mut gov_all = Vec::new();
     let mut adm_all = Vec::new();
     let mut schedule_all = Vec::new();
+    let mut schedule_by_size = BTreeMap::<usize, Vec<f64>>::new();
     let mut permits_all = Vec::new();
     let mut decisions = Vec::new();
     let mut admission = Vec::new();
     let mut placements = Vec::new();
     let mut duplicate = 0;
     let begin = Instant::now();
-    for repeat in 0..corpus.repeats {
+    for repeat in 0..corpus.warmup + corpus.repeats {
+        let measured = repeat >= corpus.warmup;
         for case in &corpus.governor {
             let mut g = Governor::new(case.policy.clone(), Ledger::default())?;
             g.enable_locally(case.enabled);
@@ -78,7 +84,9 @@ fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
             g.set_sensors(case.sensors.clone());
             let start = Instant::now();
             let result = g.decide(case.moment, case.phase, false, None);
-            gov_all.push(start.elapsed().as_nanos() as f64);
+            if measured {
+                gov_all.push(start.elapsed().as_nanos() as f64);
+            }
             if repeat == 0 {
                 decisions.push(result);
             }
@@ -86,7 +94,9 @@ fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
         for case in &corpus.admission {
             let start = Instant::now();
             let result = admit(&case.requirement, &case.view, case.at);
-            adm_all.push(start.elapsed().as_nanos() as f64);
+            if measured {
+                adm_all.push(start.elapsed().as_nanos() as f64);
+            }
             if repeat == 0 {
                 admission.push(result.err());
             }
@@ -94,7 +104,14 @@ fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
         for case in &corpus.placement {
             let start = Instant::now();
             let result = schedule(&case.jobs, &case.workers, case.at);
-            schedule_all.push(start.elapsed().as_nanos() as f64);
+            let elapsed = start.elapsed().as_nanos() as f64;
+            if measured {
+                schedule_all.push(elapsed);
+                schedule_by_size
+                    .entry(case.workers.len())
+                    .or_default()
+                    .push(elapsed);
+            }
             let mut assigned = std::collections::BTreeSet::new();
             duplicate += result
                 .iter()
@@ -136,13 +153,20 @@ fn execute(corpus: Corpus) -> Result<Value, Box<dyn std::error::Error>> {
             return Err("resource broker admitted two simultaneous owners".into());
         }
         assert!(governor.release(&permit));
-        permits_all.push(start.elapsed().as_nanos() as f64);
+        if measured {
+            permits_all.push(start.elapsed().as_nanos() as f64);
+        }
     }
+    let schedule_sizes = schedule_by_size
+        .into_iter()
+        .map(|(size, timings)| (size.to_string(), summary(timings)))
+        .collect::<BTreeMap<_, _>>();
     Ok(
         json!({"governor":decisions,"admission":admission,"placements":placements,
         "duplicate_assignments":duplicate,"elapsed_ms":begin.elapsed().as_secs_f64()*1000.0,
         "samples":{"governor":summary(gov_all),"admission":summary(adm_all),
-            "scheduling":summary(schedule_all),"permit_pair_release":summary(permits_all)}}),
+            "scheduling":summary(schedule_all),"permit_pair_release":summary(permits_all),
+            "scheduling_by_size":schedule_sizes}}),
     )
 }
 
