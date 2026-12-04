@@ -92,8 +92,16 @@ async function quiesced(data, allowMissing = false) {
   return { quiesced: true, generation: fence.generation };
 }
 
-async function worker([binary, engines, backend, address, host, discovery, mode, output]) {
+async function worker([binary, engines, backend, address, host, discovery, mode, output, ...ports]) {
   assert.ok(output);
+  assert.ok(ports.length === 0 || ports.length === 2, 'Specify both fixed TCP ports');
+  const fixedPorts = ports.map(value => {
+    assert.match(value, /^\d+$/);
+    const port = Number(value);
+    assert.ok(port >= 1024 && port <= 65535);
+    return port;
+  });
+  assert.equal(new Set(fixedPorts).size, fixedPorts.length, 'Fixed TCP ports must differ');
   const lab = await setup(engines, backend, address, host, discovery, mode, output);
   const control = labSession(process.stdin);
   const observations = { platform: process.platform, arch: process.arch, backend, starts: [], stops: [] };
@@ -125,8 +133,13 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
     control.signal.throwIfAborted();
     app = await startNative(path.resolve(binary), { ...lab, signal: control.signal });
     control.signal.throwIfAborted();
-    let port = await freePort();
-    while (port === previousPort) port = await freePort();
+    let port;
+    if (fixedPorts.length) {
+      port = fixedPorts[observations.starts.length % fixedPorts.length];
+    } else {
+      port = await freePort();
+      while (port === previousPort) port = await freePort();
+    }
     previousPort = port;
     const begin = performance.now();
     const state = await product(app, '/share', { enabled: true, tasks: false, rpc: true, port });

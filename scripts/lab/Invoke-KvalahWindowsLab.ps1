@@ -9,6 +9,7 @@ param(
     [ValidateSet('cpu','cuda')][string]$Backend = 'cuda',
     [ValidateSet('broadcast','unicast')][string]$DiscoveryMode = 'broadcast',
     [ValidateRange(1024,65535)][int]$DiscoveryPort = 48473,
+    [ValidateCount(2,2)][ValidateRange(1024,65535)][int[]]$PeerPorts,
     [string]$WorkerAddress,
     [string]$CoordinatorAddress,
     [string]$OutputDirectory,
@@ -97,13 +98,15 @@ exit $LASTEXITCODE
         $mine = Assert-LabIpv4 $WorkerAddress
         $peer = Assert-LabIpv4 $CoordinatorAddress
         if ($mine -eq $peer) { throw 'Worker and Coordinator must use distinct physical addresses' }
+        if ($PeerPorts -and $PeerPorts[0] -eq $PeerPorts[1]) { throw 'Lab peer ports must differ' }
         $worker = @'
 $payload = Join-Path $stage 'payload'
-& node.exe (Join-Path $payload 'source/rust/tests/rust07final/physical-lan.mjs') worker (Join-Path $payload 'bin/kvalah-desktop.exe') (Join-Path $payload 'engines/ENGINE') 'ENGINE' 'WORKER_IP' 'COORDINATOR_IP' 'DISCOVERY_PORT' 'DISCOVERY_MODE' (Join-Path $stage 'report/REPORT_NAME')
+& node.exe (Join-Path $payload 'source/rust/tests/rust07final/physical-lan.mjs') worker (Join-Path $payload 'bin/kvalah-desktop.exe') (Join-Path $payload 'engines/ENGINE') 'ENGINE' 'WORKER_IP' 'COORDINATOR_IP' 'DISCOVERY_PORT' 'DISCOVERY_MODE' (Join-Path $stage 'report/REPORT_NAME') PEER_PORTS
 exit $LASTEXITCODE
 '@
         $worker = $worker.Replace('ENGINE',$Backend).Replace('WORKER_IP',$mine).Replace('COORDINATOR_IP',$peer).
-            Replace('DISCOVERY_PORT',[string]$DiscoveryPort).Replace('DISCOVERY_MODE',$DiscoveryMode).Replace('REPORT_NAME',$Report)
+            Replace('DISCOVERY_PORT',[string]$DiscoveryPort).Replace('DISCOVERY_MODE',$DiscoveryMode).
+            Replace('REPORT_NAME',$Report).Replace('PEER_PORTS',($PeerPorts -join ' '))
         New-RemoteCommand $worker
     }
     'Collect' {

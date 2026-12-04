@@ -13,7 +13,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -508,6 +508,7 @@ impl Runner {
         let mut tunnels = Vec::new();
         let mut warnings = Vec::new();
         let mut disable_flash_attention = false;
+        let trace = std::env::var_os("KVALAH_RUST07_RPC_TRACE").is_some();
         for id in requested {
             let Some(id) = id.as_str() else {
                 return Err(io::Error::other("invalid pool device"));
@@ -524,7 +525,15 @@ impl Runner {
                         && node["memory"] == true
                 })
                 .ok_or_else(|| io::Error::other("pool worker is not a registered memory peer"))?;
+            let started = Instant::now();
             let (peer, facts, link) = dev.probe_registered(node).await?;
+            if trace {
+                eprintln!(
+                    "{}",
+                    json!({"event":"pool_peer_proof","slot":tunnels.len(),
+                    "elapsed_ms":started.elapsed().as_millis()})
+                );
+            }
             if facts["rpc"]["running"] != true {
                 return Err(io::Error::other("paired RPC worker is unavailable"));
             }
@@ -572,8 +581,18 @@ impl Runner {
         } else {
             None
         };
-        let observed_devices =
-            ManagedEngine::list_devices(&path, &endpoints, cancel.clone()).await?;
+        let probe_started = Instant::now();
+        let discovery = ManagedEngine::list_devices(&path, &endpoints, cancel.clone()).await;
+        if trace {
+            let stats = tunnels.iter().map(|t| t.tunnel.stats()).collect::<Vec<_>>();
+            eprintln!(
+                "{}",
+                json!({"event":"pool_device_probe","elapsed_ms":probe_started.elapsed().as_millis(),
+                "registered_tunnels":endpoints.len(),"devices":discovery.as_ref().ok(),
+                "ok":discovery.is_ok(),"tunnels":stats})
+            );
+        }
+        let observed_devices = discovery?;
         let remote_devices = observed_devices
             .iter()
             .filter(|entry| entry.name.starts_with("RPC"))

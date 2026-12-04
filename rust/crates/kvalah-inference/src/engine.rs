@@ -543,11 +543,20 @@ impl ManagedEngine {
 
     pub async fn shutdown(mut self) -> io::Result<ExitStatus> {
         self.stop.cancel();
-        self.owner
+        let status = self
+            .owner
             .take()
             .ok_or_else(|| io::Error::other("engine already joined"))?
             .await
-            .map_err(io::Error::other)?
+            .map_err(io::Error::other)??;
+        if std::env::var_os("KVALAH_RUST07_RPC_TRACE").is_some() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"engine_exit","status":status.to_string(),
+                    "captured_lines":self.log.lock().map_or(0, |log|log.sequence)})
+            );
+        }
+        Ok(status)
     }
 }
 
