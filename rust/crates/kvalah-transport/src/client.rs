@@ -196,6 +196,7 @@ struct ReadLimits {
     bytes: usize,
     absolute: Duration,
     progress: Duration,
+    managed_upload: bool,
 }
 struct Socket {
     send: SendRequest<HttpBody>,
@@ -399,6 +400,36 @@ impl Client {
                 bytes: self.limits.body_bytes,
                 absolute: self.limits.read,
                 progress: self.limits.read,
+                managed_upload: false,
+            },
+        )
+        .await
+    }
+
+    /// Send a registered Fusion result part within a bounded pacing window.
+    /// Ownership, the round deadline and replay are checked by the caller.
+    pub async fn request_managed_upload<W: AsyncWrite + Unpin>(
+        &self,
+        req: Request<RequestBody>,
+        output: &mut W,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, TransportError> {
+        if req.method() != hyper::Method::PUT
+            || !(1..=self.limits.body_bytes.min(crate::adaptive::MAX_PART_BYTES))
+                .contains(&req.body().bytes)
+        {
+            return Err(TransportError::schema());
+        }
+        self.request_bounded(
+            Channel::Data,
+            req,
+            output,
+            cancel,
+            ReadLimits {
+                bytes: self.limits.body_bytes,
+                absolute: self.limits.read,
+                progress: self.limits.read,
+                managed_upload: true,
             },
         )
         .await
@@ -429,6 +460,7 @@ impl Client {
                 bytes,
                 absolute: Duration::from_secs(90),
                 progress: read,
+                managed_upload: false,
             },
         )
         .await
@@ -559,7 +591,8 @@ impl Client {
         };
         let response = match flushed {
             Some(flushed) => {
-                self.automatic_upload_headers(&mut socket.send, req, flushed, body.bytes)
+                let budget = crate::traffic::upload_body_budget(body.bytes, read.managed_upload);
+                self.automatic_upload_headers(&mut socket.send, req, flushed, budget)
                     .await?
             }
             None => timeout(headers_budget, async {
@@ -689,7 +722,7 @@ impl Client {
         socket: &mut SendRequest<HttpBody>,
         request: Request<HttpBody>,
         flushed: oneshot::Receiver<()>,
-        bytes: usize,
+        body_budget: Duration,
     ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
         let header_timeout =
             || TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers);
@@ -700,7 +733,7 @@ impl Client {
             .map_err(|_| reset())?;
         let reply = socket.send_request(request);
         tokio::pin!(reply);
-        let response = timeout(crate::traffic::upload_body_budget(bytes), async {
+        let response = timeout(body_budget, async {
             tokio::select! {
                 biased;
                 reply = &mut reply => reply.map(Some).map_err(|_| reset()),
@@ -744,6 +777,35 @@ fn correlation_id() -> Result<String, TransportError> {
 #[cfg(test)]
 mod connect_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_fusion_part_fits_the_bounded_upload_window_at_the_automatic_floor() {
+        use crate::traffic::{Pacing, upload_body_budget};
+
+        let bytes = crate::adaptive::MAX_PART_BYTES;
+        let layout_part = Bytes::from(vec![42; bytes]);
+        let transmit = || async {
+            let bps = (56_000_u64 * 100).div_ceil(82) * 8;
+            let pacer = TrafficController::new(bps, Pacing::Fixed).unwrap();
+            assert_eq!(pacer.rate_bytes_s(), 56_000);
+            pace_body(full(layout_part.clone()), pacer, None)
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+        };
+        let ordinary = upload_body_budget(bytes, false);
+        assert_eq!(ordinary, Duration::from_secs(60));
+        assert!(timeout(ordinary, transmit()).await.is_err());
+
+        let start = Instant::now();
+        let budget = upload_body_budget(bytes, true);
+        assert_eq!(budget, Duration::from_secs(83));
+        let received = timeout(budget, transmit()).await.unwrap();
+        assert!(start.elapsed() > ordinary);
+        assert_eq!(received, layout_part);
+        assert_eq!(upload_body_budget(512 << 10, true), Duration::from_secs(30));
+    }
 
     #[tokio::test]
     async fn resolve_failure_and_connect_deadline_preserve_wire_error() {

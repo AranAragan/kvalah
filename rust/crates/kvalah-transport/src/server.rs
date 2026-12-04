@@ -63,6 +63,7 @@ pub struct Ingress {
     pub body_limit: usize,
     pub transfer: bool,
     pub require_length: bool,
+    pub managed_upload: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +194,7 @@ impl LocalServer {
                 body_limit,
                 transfer: false,
                 require_length: false,
+                managed_upload: false,
             },
             handler,
             stop,
@@ -336,17 +338,25 @@ where
     if policy.require_length && req.headers().contains_key(header::TRANSFER_ENCODING) {
         return problem(422, "INVALID_SCHEMA").map(full);
     }
-    if req
+    let length = req
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n > cap as u64)
-    {
+        .and_then(|v| v.parse::<usize>().ok());
+    if length.is_some_and(|n| n > cap) {
         return problem(413, "TOO_LARGE").map(full);
     }
+    let body_budget = if policy.managed_upload
+        && let Some(bytes) = length.filter(|n| (1..=crate::adaptive::MAX_PART_BYTES).contains(n))
+    {
+        limits
+            .read
+            .max(crate::traffic::upload_body_budget(bytes, true))
+    } else {
+        limits.read
+    };
     let (parts, body) = req.into_parts();
-    let reply = match timeout(limits.read, Limited::new(body, cap).collect()).await {
+    let reply = match timeout(body_budget, Limited::new(body, cap).collect()).await {
         Ok(Ok(input)) => match timeout(
             limits.response,
             handler(Request::from_parts(parts, input.to_bytes())),

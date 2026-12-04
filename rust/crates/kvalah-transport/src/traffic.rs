@@ -16,10 +16,15 @@ pub const AUTOMATIC_START_PART_BYTES: u64 = 512 << 10;
 const MAX_AUTO_RATE: u64 = 25_000_000;
 const FRESH: Duration = Duration::from_secs(3);
 
-pub(crate) fn upload_body_budget(bytes: usize) -> Duration {
-    // Match the bounded Coordinator body window. New automatic layouts are
-    // small enough to receive a durable ACK in this window at the minimum rate.
-    Duration::from_secs(((bytes as u64).div_ceil(MIN_RATE) + 8).clamp(30, 60))
+pub(crate) fn upload_body_budget(bytes: usize, registered_part: bool) -> Duration {
+    // Older Fusion outboxes can already be bound to a 4 MiB part. At the
+    // automatic floor the body alone needs about 75 seconds for that size.
+    let max = if registered_part {
+        (crate::adaptive::MAX_PART_BYTES as u64).div_ceil(MIN_RATE) + 8
+    } else {
+        60
+    };
+    Duration::from_secs(((bytes as u64).div_ceil(MIN_RATE) + 8).clamp(30, max))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

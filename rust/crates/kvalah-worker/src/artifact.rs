@@ -110,6 +110,24 @@ impl Worker {
     }
 }
 
+pub(super) async fn into_small_bytes(file: File, size: u64) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| failure(ErrorCode::DiskSpace, "cannot read a staged artifact"))?;
+        if bytes.len() as u64 != size {
+            return Err(failure(
+                ErrorCode::HashMismatch,
+                "staged artifact length changed",
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| failure(ErrorCode::Internal, "artifact read stopped"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,22 +211,4 @@ mod tests {
             "LEASE_EXPIRED"
         );
     }
-}
-
-pub(super) async fn into_small_bytes(file: File, size: u64) -> Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        let mut bytes = Vec::with_capacity(size as usize);
-        file.take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| failure(ErrorCode::DiskSpace, "cannot read a staged artifact"))?;
-        if bytes.len() as u64 != size {
-            return Err(failure(
-                ErrorCode::HashMismatch,
-                "staged artifact length changed",
-            ));
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| failure(ErrorCode::Internal, "artifact read stopped"))?
 }

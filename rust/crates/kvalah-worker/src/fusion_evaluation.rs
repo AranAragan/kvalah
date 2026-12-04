@@ -144,7 +144,7 @@ impl Worker {
     #[cfg(feature = "fault-injection")]
     pub fn enable_evaluation_fixture(&self, binding: EvaluationFixture) -> Result<()> {
         if self.started.load(Ordering::Acquire)
-            || self.fusion_consent.load(Ordering::Acquire)
+            || self.has_fusion_consent()
             || self.evaluation.is_some()
             || binding.runtime["backend"] != "cuda"
             || binding.runtime["runtime"]["kvalah"] != self.config.app_version

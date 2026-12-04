@@ -769,6 +769,48 @@ fn a_finer_signed_layout_reuses_only_durable_ranges_after_restart() {
     assert_eq!(got.reused, 2);
 }
 
+#[test]
+fn staged_receive_and_recovery_count_beyond_128_parts() {
+    const PART: usize = 256 << 10;
+    const PARTS: usize = 129;
+    const DURABLE: usize = 73;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let input: Vec<u8> = (0..(PART * (PARTS - 1) + 1))
+        .map(|offset| (offset / PART) as u8)
+        .collect();
+    let bytes = input.len() as u64;
+    let layout =
+        StreamLayout::index_with_parts(&mut std::io::Cursor::new(&input), bytes, PART as u64)
+            .unwrap();
+    assert_eq!(layout.parts.len(), PARTS);
+    let fetch = |index, part: Artifact| input[index * PART..][..part.bytes as usize].to_vec();
+    let store = StreamStore::open_staging(temp.path(), bytes).unwrap();
+    let error = store
+        .receive(&layout, |index, part| {
+            if index == DURABLE {
+                return Err(err(ErrorCode::Stopped, "test disconnection"));
+            }
+            Ok(fetch(index, part))
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Stopped);
+    drop(store);
+
+    let store = StreamStore::open_staging(temp.path(), bytes).unwrap();
+    let mut requested = Vec::new();
+    let receipt = store
+        .receive(&layout, |index, part| {
+            requested.push(index);
+            Ok(fetch(index, part))
+        })
+        .unwrap();
+    assert_eq!(requested, (DURABLE..PARTS).collect::<Vec<_>>());
+    assert_eq!(receipt.received, PARTS - DURABLE);
+    assert_eq!(receipt.reused, DURABLE);
+    assert_eq!(receipt.wire_bytes, bytes - (DURABLE * PART) as u64);
+    assert!(store.contents(&layout).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn cas_refuses_bucket_symlinks() {

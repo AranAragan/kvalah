@@ -204,11 +204,7 @@ impl Worker {
             return self.work_native_evaluation(lane).await;
         }
         self.reconcile().await?;
-        if let Some(lane) = self
-            .training
-            .as_ref()
-            .filter(|_| self.fusion_consent.load(Ordering::Acquire))
-        {
+        if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
             return self.work_fusion(lane).await;
         }
         let permitted = {
@@ -463,10 +459,7 @@ impl Worker {
                     "could not hash the installed Sidecar",
                 )
             })?;
-        let fusion = self
-            .training
-            .as_ref()
-            .filter(|_| self.fusion_consent.load(Ordering::Acquire));
+        let fusion = self.training.as_ref().filter(|_| self.has_fusion_consent());
         let backend = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
         } else if fusion.is_some() {
@@ -544,7 +537,7 @@ impl Worker {
         let mut state = self.state.lock().unwrap();
         let selected = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
-        } else if self.fusion_consent.load(Ordering::Acquire) {
+        } else if self.has_fusion_consent() {
             "torch-cpu-test"
         } else {
             "mock"

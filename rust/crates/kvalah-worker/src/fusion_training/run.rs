@@ -5,7 +5,7 @@ use kvalah_protocol::dto::Backend;
 use kvalah_python::{Request, Supervisor};
 use kvalah_scheduler::MemoryPressure;
 use kvalah_storage::OutboxEntry;
-use kvalah_transport::Diagnostic;
+use kvalah_transport::{CancellationToken, Diagnostic};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -36,6 +36,7 @@ pub(super) struct Progress {
     pub(super) signing_lease: Option<Value>,
     started: Instant,
     expires: Instant,
+    stop: CancellationToken,
     control: Value,
     pub(super) events: Vec<Value>,
     pub(super) governor: Vec<Value>,
@@ -45,13 +46,14 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    fn new(job: &Assignment, now: u64) -> Result<Self> {
+    fn new(job: &Assignment, now: u64, stop: CancellationToken) -> Result<Self> {
         let expires: u64 = field(&job.value["expires"])?;
         let started = Instant::now();
         Ok(Self {
             signing_lease: None,
             started,
             expires: started + Duration::from_millis(expires.saturating_sub(now).min(1_350_000)),
+            stop,
             control: Value::Null,
             events: vec![],
             governor: vec![],
@@ -61,6 +63,9 @@ impl Progress {
         })
     }
     fn remaining(&self, w: &Worker, job: &Assignment) -> Result<u64> {
+        if self.stop.is_cancelled() {
+            return Err(failure(ErrorCode::Stopped, "managed consent withdrawn"));
+        }
         let ms = self
             .expires
             .saturating_duration_since(Instant::now())
@@ -200,10 +205,7 @@ impl Worker {
             body["step_events"] = json!(sent);
         }
         let start = Instant::now();
-        let reply = self
-            .remote
-            .post(&job.url("renew"), body, &self.stop)
-            .await?;
+        let reply = self.remote.post(&job.url("renew"), body, &p.stop).await?;
         let expires: u64 = field(&reply["expires"])?;
         if expires > job.deadline || expires <= self.remote.now() {
             return Err(failure(
@@ -259,10 +261,10 @@ impl Worker {
         &self,
         lane: &Lane,
         job: &Assignment,
+        stop: &CancellationToken,
     ) -> Result<Option<OutboxEntry>> {
-        let mut p = Progress::new(job, self.remote.now())?;
-        self.renew_downloading(job, &mut p, false, &self.stop)
-            .await?;
+        let mut p = Progress::new(job, self.remote.now(), stop.clone())?;
+        self.renew_downloading(job, &mut p, false, stop).await?;
         let req = &job.value["requirements"];
         let ram: u64 = field(&req["ram"])?;
         // Node omits result_bytes for full-tensor rounds. All trainable tensors
@@ -378,7 +380,7 @@ impl Worker {
         permit: &ResourcePermit,
         progress: &mut Progress,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let stop = self.stop.child_token();
+        let stop = progress.stop.child_token();
         let expires = std::sync::Mutex::new(progress.expires);
         let remaining = || {
             let time = expires
@@ -444,7 +446,7 @@ impl Worker {
         p: &mut Progress,
         budgets: &[u64],
     ) -> Result<Value> {
-        let actual = self.checked_probe(python, &self.stop).await?;
+        let actual = self.checked_probe(python, &p.stop).await?;
         if job.value["runtime_evidence"] != actual.evidence {
             return Err(failure(
                 ErrorCode::RuntimeMismatch,
@@ -544,9 +546,6 @@ impl Worker {
             if let Some(reply) = reply {
                 return Ok(reply?);
             }
-            if self.stop.is_cancelled() || !self.fusion_consent.load(Ordering::Acquire) {
-                return Err(failure(ErrorCode::Stopped, "managed consent withdrawn"));
-            }
             let remaining = p.remaining(self, job)?;
             let local = || -> Result<Option<String>> {
                 let mut s = self.state.lock().unwrap();
@@ -607,7 +606,7 @@ impl Worker {
                         (remaining / 3).clamp(250, 8000)
                     });
             }
-            tokio::select! {_=self.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(30))=>{}}
+            tokio::select! {_=p.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(30))=>{}}
         }
     }
 }

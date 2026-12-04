@@ -26,6 +26,13 @@ pub struct Registration {
     pub endpoint: String,
     pub fingerprint: String,
     pub artifacts: Vec<Sha256Digest>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub layout_digests: HashMap<Sha256Digest, Sha256Digest>,
+}
+
+pub fn layout_digest(layout: &StreamLayout) -> Result<Sha256Digest> {
+    layout.validate()?;
+    Ok(sha256(&canonical(layout)?))
 }
 
 fn name_ok(value: &str) -> bool {
@@ -64,6 +71,11 @@ impl Registration {
             || target.password().is_some()
             || self.artifacts.is_empty()
             || self.artifacts.len() as u64 > MAX_ENTRIES
+            || self.layout_digests.len() as u64 > MAX_ENTRIES
+            || self
+                .layout_digests
+                .keys()
+                .any(|hash| !self.artifacts.contains(hash))
         {
             return Err(invalid());
         }
@@ -81,6 +93,7 @@ pub struct StoragePeer {
     clock: Clock,
     id: String,
     fingerprint: String,
+    layout_digests: HashMap<Sha256Digest, Sha256Digest>,
     limit: u64,
 }
 
@@ -129,6 +142,7 @@ impl StoragePeer {
             clock,
             id: config.id,
             fingerprint: config.fingerprint,
+            layout_digests: config.layout_digests,
             limit,
         }))
     }
@@ -141,6 +155,7 @@ impl StoragePeer {
     ) -> Result<Sha256Digest> {
         let attachment = decode_checkpoint(&canonical(envelope)?, &self.authority)?;
         let digest = attachment.sha256;
+        self.check_layout(&attachment, None)?;
         let allowed = self
             .store
             .read(Store::StoragePeer, move |db| in_scope(db, digest))?
@@ -211,6 +226,7 @@ impl StoragePeer {
                     body_limit: 0,
                     transfer: true,
                     require_length: true,
+                    managed_upload: false,
                 },
                 move |request| {
                     let peer = self.clone();
@@ -321,6 +337,10 @@ impl StoragePeer {
         let expires = manifest["expires"]
             .as_u64()
             .expect("validated grant lifetime");
+        let granted_layout: Option<Sha256Digest> = manifest
+            .get("layout_sha256")
+            .map(|v| decode(&v.to_string()))
+            .transpose()?;
         let nonce = claims.nonce.to_owned();
         let charge_key = sha256(format!("{device}:{nonce}").as_bytes());
         let clock = self.clock.clone();
@@ -376,6 +396,7 @@ impl StoragePeer {
         if layout.sha256 != hash {
             return Err(err(ErrorCode::HashMismatch, "replica layout was changed"));
         }
+        self.check_layout(&layout, granted_layout)?;
         let index = layout
             .parts
             .iter()
@@ -408,6 +429,19 @@ impl StoragePeer {
             .resolve()
             .await?;
         Ok(data)
+    }
+
+    fn check_layout(&self, layout: &StreamLayout, granted: Option<Sha256Digest>) -> Result<()> {
+        if let Some(expected) = self.layout_digests.get(&layout.sha256).copied().or(granted)
+            && (granted.is_some_and(|digest| digest != expected)
+                || layout_digest(layout)? != expected)
+        {
+            return Err(err(
+                ErrorCode::ForbiddenScope,
+                "storage grant and replica use different part layouts",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -449,6 +483,7 @@ pub struct PeerReader {
     task: AssignmentId,
     device: DeviceId,
     artifact: StreamLayout,
+    layout_digest: Sha256Digest,
 }
 
 impl PeerReader {
@@ -472,9 +507,14 @@ impl PeerReader {
         artifact: StreamLayout,
         bind: Option<std::net::Ipv4Addr>,
     ) -> Result<Self> {
-        artifact.validate()?;
+        let layout_digest = layout_digest(&artifact)?;
         let source = source.validate()?;
-        if !source.artifacts.contains(&artifact.sha256) {
+        if !source.artifacts.contains(&artifact.sha256)
+            || source
+                .layout_digests
+                .get(&artifact.sha256)
+                .is_some_and(|digest| *digest != layout_digest)
+        {
             return Err(err(
                 ErrorCode::ForbiddenScope,
                 "peer has no matching replica",
@@ -502,6 +542,7 @@ impl PeerReader {
             task,
             device,
             artifact,
+            layout_digest,
         })
     }
 
@@ -532,6 +573,17 @@ impl PeerReader {
             },
             at,
         )?;
+        if self
+            .grant
+            .get("manifest")
+            .and_then(|manifest| manifest.get("layout_sha256"))
+            .is_some_and(|digest| digest != &json!(self.layout_digest))
+        {
+            return Err(err(
+                ErrorCode::ForbiddenScope,
+                "storage grant layout differs",
+            ));
+        }
         let expires = self.grant["manifest"]["expires"]
             .as_u64()
             .ok_or_else(|| err(ErrorCode::LeaseExpired, "storage grant has no lifetime"))?;
@@ -634,27 +686,51 @@ impl LabIdentity {
             .as_str()
             .ok_or_else(|| err(ErrorCode::InvalidSchema, "missing storage assignment"))?
             .parse()?;
+        let expert = f["artifacts"].as_array().and_then(|list| {
+            list.iter()
+                .find(|a| a["kind"] == "expert" && a["sha256"] == json!(parent))
+        });
         if signed.kind() != &EnvelopeKind::Manifest
             || f["kind"] != "worker-task"
             || f["device"] != worker.as_str()
-            || !f["artifacts"].as_array().is_some_and(|list| {
-                list.iter()
-                    .any(|a| a["kind"] == "expert" && a["sha256"] == json!(parent))
-            })
+            || expert.is_none()
         {
             return Err(err(
                 ErrorCode::ForbiddenScope,
                 "storage grant would exceed the signed training assignment",
             ));
         }
+        let expert = expert.expect("matched authorized expert");
+        let expected_layout = if ["bytes", "chunk_bytes", "parts"]
+            .into_iter()
+            .any(|key| expert.get(key).is_some())
+        {
+            let layout: StreamLayout = decode(
+                &json!({
+                    "sha256":parent, "bytes":expert["bytes"],
+                    "chunk_bytes":expert["chunk_bytes"], "parts":expert["parts"]
+                })
+                .to_string(),
+            )?;
+            Some(layout_digest(&layout)?)
+        } else {
+            None
+        };
         PublicIdentity::from_spki_b64(key)?;
         let mut found = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for peer in peers {
             let p = peer.validate()?;
-            if p.artifacts.contains(&parent) && seen.insert(p.id.clone()) {
-                let manifest = json!({"format":"kvalah-expert-fusion/v1","kind":"storage-read","device":worker,"device_key":key,
+            if p.artifacts.contains(&parent)
+                && expected_layout
+                    .is_none_or(|digest| p.layout_digests.get(&parent) == Some(&digest))
+                && seen.insert(p.id.clone())
+            {
+                let mut manifest = json!({"format":"kvalah-expert-fusion/v1","kind":"storage-read","device":worker,"device_key":key,
                     "task":id,"artifact":parent,"peer":p.id,"fingerprint":p.fingerprint,"expires":expiry.min(at.get()+SKEW)});
+                if let Some(digest) = expected_layout {
+                    manifest["layout_sha256"] = json!(digest);
+                }
                 let grant = json!({"signature":self.sign(&manifest)?,"manifest":manifest});
                 found.push(json!({"id":p.id,"endpoint":p.endpoint,"fingerprint":p.fingerprint,"grant":grant}));
                 if found.len() == 4 {

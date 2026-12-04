@@ -2,6 +2,7 @@ use super::*;
 use crate::{FaultPoint, execution::now_timestamp};
 use kvalah_fusion::training_evidence::verify_receipt;
 use kvalah_storage::{DeliveryState, OutboxEntry, ReceiptState};
+use kvalah_transport::CancellationToken;
 use std::{collections::BTreeSet, io::Cursor, time::Duration};
 
 impl Worker {
@@ -73,7 +74,12 @@ impl Worker {
         Ok(Some(entry))
     }
 
-    pub(super) async fn deliver_fusion(&self, lane: &Lane, entry: &OutboxEntry) -> Result<()> {
+    pub(super) async fn deliver_fusion(
+        &self,
+        lane: &Lane,
+        entry: &OutboxEntry,
+        stop: &CancellationToken,
+    ) -> Result<()> {
         self.training_allowed()?;
         let meta: Value =
             serde_json::from_slice(&lane.outbox.record(entry.key)?).map_err(|_| invalid())?;
@@ -104,10 +110,7 @@ impl Worker {
         }
         let base = format!("{BASE}/{id}");
         self.phase("UPLOADING", Some(id.to_string()));
-        let mut status = self
-            .remote
-            .get(&format!("{base}/status"), &self.stop)
-            .await?;
+        let mut status = self.remote.get(&format!("{base}/status"), stop).await?;
         if status["id"] != id.as_str() {
             return Err(failure(
                 ErrorCode::NotOwner,
@@ -124,7 +127,7 @@ impl Worker {
                         &format!("{base}/renew"),
                         json!({"delivery":true,"phase":"UPLOADING",
                     "step":manifest["training"]["local_steps"],"step_events":batch}),
-                        &self.stop,
+                        stop,
                     )
                     .await?;
                 if matches!(
@@ -165,7 +168,7 @@ impl Worker {
                 .post(
                     &format!("{upload}/begin"),
                     json!({"artifact":layout,"tokens":tokens}),
-                    &self.stop,
+                    stop,
                 )
                 .await?;
             if begin["receipt"].is_object() {
@@ -192,10 +195,10 @@ impl Worker {
                     }
                     tokio::time::timeout(
                         Duration::from_millis(remaining),
-                        self.remote.upload(
+                        self.remote.upload_managed_part(
                             &format!("{upload}/parts/{i}?sha256={}", part.sha256),
                             &data,
-                            &self.stop,
+                            stop,
                         ),
                     )
                     .await
@@ -209,7 +212,7 @@ impl Worker {
                     .post(
                         &format!("{upload}/complete"),
                         json!({"receipt":meta["receipt"],"telemetry":meta["telemetry"]}),
-                        &self.stop,
+                        stop,
                     )
                     .await?;
                 if self.inject_fault(FaultPoint::AfterCommit) {

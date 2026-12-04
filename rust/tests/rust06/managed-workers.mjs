@@ -28,11 +28,13 @@ import {startPhysicalManagedWorker} from '../../../scripts/lab/physical-managed-
 
 const [coordinatorBin,workerBin,coordinator,implementation,output,fixture='smoke',privateBind,physicalConfig]=process.argv.slice(2);
 assert.ok(['Node','Rust'].includes(coordinator)&&['Node','Rust'].includes(implementation));
-assert.ok(['smoke','repeat-token','large-upload'].includes(fixture));
-const large=fixture==='large-upload';
+assert.ok(['smoke','repeat-token','large-upload','withdraw-consent'].includes(fixture));
+const withdrawConsent=fixture==='withdraw-consent';
+const large=fixture==='large-upload'||withdrawConsent;
 if(large)assert.ok(privateBind&&coordinator==='Rust'&&implementation==='Rust');
 const physical=physicalConfig?JSON.parse(fs.readFileSync(physicalConfig,'utf8').replace(/^\uFEFF/,'')):null;
 if(physical)assert.ok(large&&physical.local_ip===privateBind);
+if(withdrawConsent)assert.equal(physical,null);
 process.env.CUDA_VISIBLE_DEVICES='-1';
 process.env.KVALAH_COMPUTE_TEST='1';
 const extras={CUDA_VISIBLE_DEVICES:'-1',KVALAH_COMPUTE_TEST:'1'};
@@ -125,7 +127,8 @@ try{
     client=await rustWorker(workerBin,local,{keys,config,pairing,fault:'after_commit'});
     sample=async()=>{const s=await client.sample();return {ready:s.ready,phase:s.phase,steps:s.optimizer_steps,invocations:s.training_invocations,
       accepted:s.accepted,committed:s.committed,reason:s.last_error,runtime_error:s.runtime_error,fault:s.injected_fault,
-      download_renew_retries:s.download_renew_retries,journal_bytes:s.journal_bytes,artifact_bytes:s.staged_received_bytes};};
+      download_renew_retries:s.download_renew_retries,journal_bytes:s.journal_bytes,artifact_bytes:s.staged_received_bytes,
+      bytes_out:s.bytes_out,connected:s.connected};};
     recover=async()=>{
       const before=await sample();if(!before.fault)return false;
       assert.equal(before.fault,'after_commit');assert.equal(before.invocations,1);assert.equal(before.steps,training.local_steps);
@@ -177,7 +180,7 @@ try{
     }catch(e){result.last.admission=e.code+' '+e.message;return false;}
   },'Worker admission');
   result.admission='ELIGIBLE';result.runtime=(await device(id)).capabilities.runtime_check.evidence;
-  const initialSession=physical?(await device(id)).session_id:null;
+  const initialSession=physical||withdrawConsent?(await device(id)).session_id:null;
   const running=await start(eligible);runId=runId??running.id;
   const deliveryStarted=performance.now();
   result.started_at_ms=Date.now();
@@ -203,6 +206,28 @@ try{
         throw Error('physical assignment entered '+latest.state+' before output');
       }
     }
+    if(withdrawConsent&&!result.consent_recovery&&worker.phase==='UPLOADING'&&worker.bytes_out>=512*2**10){
+      assert.equal(worker.invocations,1);
+      // Observe the first PUT before its paced 512 KiB body can finish.
+      await delay(180);
+      await client.command({op:'fusion_consent',value:false});
+      const stopped=await until(async()=>{
+        const state=await sample();
+        return state.connected&&state.reason==='UNAVAILABLE'&&state;
+      },'in-flight upload interrupted by local consent withdrawal',3000);
+      assert.equal(stopped.invocations,worker.invocations);
+      assert.equal(stopped.steps,worker.steps);
+      assert.equal(stopped.journal_bytes,worker.journal_bytes);
+      assert.equal(stopped.committed,0);
+      const paused=await server.command({op:'training_transport_observations'});
+      assert.deepEqual(paused.uploads,[]);
+      assert.ok(initialSession);
+      assert.equal((await device(id)).session_id,initialSession);
+      await client.command({op:'fusion_consent',value:true});
+      result.consent_recovery={cancelled_pending_put:true,journal_bytes:stopped.journal_bytes,
+        preserved_live_session:true,optimizer_steps:stopped.steps};
+      return false;
+    }
     if(recover&&!dropped&&await recover())return false;
     return (physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
   },'durable delivery',physical?480000:large?240000:100000);
@@ -227,6 +252,10 @@ try{
     assert.ok(bytes>4*2**20);
     if(!physical)assert.equal(bytes,result.before_ack.journal_bytes);
     result.transport={...observed,network:'automatic',uploaded_bytes:bytes,acknowledged_parts:offered.length};
+  }
+  if(withdrawConsent){
+    assert.ok(result.consent_recovery);
+    assert.equal(result.before_ack.steps,result.consent_recovery.optimizer_steps);
   }
   if(physical){
     assert.ok(initialSession);

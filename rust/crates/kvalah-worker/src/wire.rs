@@ -126,6 +126,7 @@ pub(crate) struct Remote {
     offset_ms: AtomicI64,
     pub chunked: AtomicBool,
     pub training: AtomicBool,
+    paced_fusion_upload: AtomicBool,
     pub evaluation: AtomicBool,
     pub link_sampling: AtomicBool,
     pub bytes_in: AtomicU64,
@@ -176,6 +177,7 @@ impl Remote {
             offset_ms: AtomicI64::new(0),
             chunked: AtomicBool::new(false),
             training: AtomicBool::new(false),
+            paced_fusion_upload: AtomicBool::new(false),
             evaluation: AtomicBool::new(false),
             link_sampling: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
@@ -257,6 +259,12 @@ impl Remote {
             reply["features"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|f| f == "fusion-work-v2")),
+            Ordering::Release,
+        );
+        self.paced_fusion_upload.store(
+            reply["features"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|feature| feature == "fusion-paced-upload-v1")),
             Ordering::Release,
         );
         Ok(())
@@ -353,6 +361,29 @@ impl Remote {
                 .exchange(Method::PUT, target, data, true, Channel::Data, stop)
                 .await?,
         )
+    }
+
+    pub async fn upload_managed_part(
+        &self,
+        target: &str,
+        data: &[u8],
+        stop: &CancellationToken,
+    ) -> WireResult<Value> {
+        if !self.paced_fusion_upload.load(Ordering::Acquire) {
+            return self.upload(target, data, stop).await;
+        }
+        let request = self.signed(Method::PUT, target, data)?;
+        self.bytes_out
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        let mut reply = Vec::new();
+        let result = self
+            .wire
+            .request_managed_upload(request, &mut reply, stop)
+            .await;
+        self.bytes_in
+            .fetch_add(reply.len() as u64, Ordering::Relaxed);
+        result?;
+        decode_json(&reply)
     }
 
     async fn json(

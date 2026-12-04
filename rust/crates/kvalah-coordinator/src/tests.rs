@@ -117,6 +117,7 @@ async fn storage_peer_pins_the_parent_part_and_replays_no_traffic_after_restart(
         endpoint: "https://127.0.0.1:4000".into(),
         fingerprint: ["AA"; 32].join(":"),
         artifacts: vec![layout.sha256],
+        layout_digests: Default::default(),
     };
     let clock = Arc::new(AtomicU64::new(500_000));
     let now: Clock = {
@@ -224,6 +225,93 @@ async fn storage_peer_pins_the_parent_part_and_replays_no_traffic_after_restart(
             .await
             .status(),
         StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn storage_grants_select_only_replicas_with_the_exact_signed_geometry() {
+    use crate::peer::{PeerReader, Registration, StoragePeer, layout_digest};
+    use kvalah_core::{AssignmentId, DeviceId};
+    use kvalah_storage::StreamLayout;
+    use serde_json::json;
+    use std::io::Cursor;
+
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let signer = identity();
+    let authority = PublicIdentity::from_spki_b64(&signer.public).unwrap();
+    let device: DeviceId = format!("dev-{}", "35".repeat(16)).parse().unwrap();
+    let id: AssignmentId = "a9999999-0000-4000-a000-000000000002".parse().unwrap();
+    let bytes = vec![19; (4 << 20) + 1];
+    let layout =
+        |width| StreamLayout::index_with_parts(&mut Cursor::new(&bytes), 8 << 20, width).unwrap();
+    let coarse = layout(4 << 20);
+    let fine = layout(512 << 10);
+    assert_eq!(coarse.sha256, fine.sha256);
+    let registration = |id: &str, layout: &StreamLayout| Registration {
+        id: id.into(),
+        endpoint: "https://127.0.0.1:4000".into(),
+        fingerprint: ["AB"; 32].join(":"),
+        artifacts: vec![layout.sha256],
+        layout_digests: [(layout.sha256, layout_digest(layout).unwrap())].into(),
+    };
+    let old = registration("old", &coarse);
+    let new = registration("new", &fine);
+    let mut expert = json!(fine);
+    expert["kind"] = json!("expert");
+    let manifest = json!({"format":"kvalah-expert-fusion/v1","kind":"worker-task","device":device,
+        "id":id,"expires":560_000,"parent":fine.sha256,"artifacts":[expert]});
+    let assignment = json!({"manifest":manifest,"signature":signer.sign(&manifest).unwrap()});
+    let grant = |peers| {
+        signer.storage_sources(
+            peers,
+            &assignment,
+            &device,
+            &signer.public,
+            500_000.try_into().unwrap(),
+        )
+    };
+    assert!(grant(vec![old.clone()]).unwrap().is_empty());
+    let grants = grant(vec![old, new.clone()]).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["id"], new.id);
+    assert_eq!(
+        grants[0]["grant"]["manifest"]["layout_sha256"],
+        json!(layout_digest(&fine).unwrap())
+    );
+    assert!(
+        PeerReader::open(
+            new.clone(),
+            grants[0]["grant"].clone(),
+            authority.clone(),
+            id,
+            device,
+            coarse.clone(),
+        )
+        .is_err()
+    );
+    let profile = Profile::create(&temp.path().join("fine"), Backend::Rust).unwrap();
+    let peer = StoragePeer::open(
+        profile,
+        new,
+        authority,
+        true,
+        16 << 20,
+        Arc::new(|| 500_000),
+    )
+    .await
+    .unwrap();
+    let wrong = signer.sign_replica(&coarse).unwrap();
+    assert_eq!(
+        peer.replicate(&wrong, Cursor::new(bytes.clone()))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+    let expected = signer.sign_replica(&fine).unwrap();
+    assert_eq!(
+        peer.replicate(&expected, Cursor::new(bytes)).await.unwrap(),
+        fine.sha256
     );
 }
 

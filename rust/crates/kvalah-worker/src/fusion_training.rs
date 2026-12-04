@@ -215,7 +215,7 @@ impl Assignment {
 
 impl Worker {
     fn training_allowed(&self) -> Result<()> {
-        if self.stop.is_cancelled() || !self.fusion_consent.load(Ordering::Acquire) {
+        if self.stop.is_cancelled() || !self.has_fusion_consent() {
             return Err(failure(
                 ErrorCode::Stopped,
                 "managed training consent withdrawn",
@@ -238,13 +238,14 @@ impl Worker {
     }
 
     pub(super) async fn work_fusion(&self, lane: &Lane) -> Result<u64> {
+        let stop = self.fusion_stop()?;
         self.training_allowed()?;
         if !self.remote.training.load(Ordering::Acquire) {
             return Ok(2000);
         }
         for entry in lane.outbox.recoverable()? {
             let pending = entry.state != "accepted";
-            self.deliver_fusion(lane, &entry).await?;
+            self.deliver_fusion(lane, &entry, &stop).await?;
             if pending {
                 return Ok(250);
             }
@@ -262,7 +263,7 @@ impl Worker {
         }
         let reply=self.remote.post(&format!("{BASE}/claim"),json!({"session_id":self.session()?,"consent":true,
             "backend":BACKEND,"model_sha256":lane.model.files_digest,"available_bytes":self.available_transfer(),"worker_instance":lane.instance}),
-            &self.stop).await?;
+            &stop).await?;
         if reply["task"].is_null() {
             self.phase("IDLE", None);
             return Ok(1000);
@@ -270,9 +271,9 @@ impl Worker {
         let job = Assignment::verify(self, lane, reply)?;
         self.phase("PREPARING", Some(job.id.to_string()));
         // Queue an update before starting delivery. A failed ACK never enters the compute branch again.
-        let prepared = self.prepare_fusion(lane, &job).await;
+        let prepared = self.prepare_fusion(lane, &job, &stop).await;
         match prepared {
-            Ok(Some(entry)) => self.deliver_fusion(lane, &entry).await?,
+            Ok(Some(entry)) => self.deliver_fusion(lane, &entry, &stop).await?,
             Ok(None) => (),
             Err(error) => {
                 let reason = if error.code() == "RUNTIME_MISMATCH" {

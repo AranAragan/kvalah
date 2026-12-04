@@ -151,6 +151,7 @@ async fn serve(root: &Path, certs: &Path, port: u16, traffic: Option<TrafficCont
                 body_limit: 1024,
                 transfer: uri.path() != CONTROL,
                 require_length: true,
+                managed_upload: false,
             },
             move |req| {
                 let authenticated = check(&req);

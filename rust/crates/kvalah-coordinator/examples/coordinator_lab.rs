@@ -549,6 +549,7 @@ async fn run() -> Result<()> {
             endpoint: format!("https://{endpoint}"),
             fingerprint: fp.clone(),
             artifacts: vec![digest],
+            layout_digests: Default::default(),
         };
         let peer = StoragePeer::open(
             isolated,

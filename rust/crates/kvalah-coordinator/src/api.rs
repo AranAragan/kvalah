@@ -219,6 +219,7 @@ impl Route<'_> {
                     | Self::FusionGrantResult(_)
             ),
             require_length: true,
+            managed_upload: matches!(self, Self::TrainingUploadPart(_, _)),
         }
     }
 }
@@ -337,7 +338,11 @@ impl Coordinator {
                 features.push("fusion-evaluation-v1");
             }
             if self.training_enabled.load(Ordering::Acquire) {
-                features.extend(["fusion-work-v2", "fusion-unified-memory-v1"]);
+                features.extend([
+                    "fusion-work-v2",
+                    "fusion-unified-memory-v1",
+                    "fusion-paced-upload-v1",
+                ]);
             }
             return Ok(json_reply(
                 200,

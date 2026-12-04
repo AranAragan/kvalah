@@ -218,7 +218,7 @@ pub struct Worker {
     charged_payload_bytes: AtomicU64,
     training: Option<fusion_training::Lane>,
     evaluation: Option<fusion_evaluation::NativeLane>,
-    fusion_consent: AtomicBool,
+    fusion_consent: Mutex<Option<CancellationToken>>,
     traffic_day: AtomicU64,
     #[cfg(feature = "fault-injection")]
     armed_fault: std::sync::atomic::AtomicU8,
@@ -284,11 +284,12 @@ impl Worker {
         let consent = training.is_some() && store.fusion_consent(config.fusion_opt_in)?;
         let mut governor = Governor::new(config.policy.clone(), store.ledger()?)?;
         governor.set_online(false);
+        let stop = CancellationToken::new();
         Ok(Arc::new(Self {
             store,
             training,
             evaluation,
-            fusion_consent: AtomicBool::new(consent),
+            fusion_consent: Mutex::new(consent.then(|| stop.child_token())),
             config,
             link,
             remote,
@@ -304,7 +305,7 @@ impl Worker {
             session: Mutex::new(None),
             recovery: Mutex::new(None),
             wake: Notify::new(),
-            stop: CancellationToken::new(),
+            stop,
             started: AtomicBool::new(false),
             execution_fence: std::sync::OnceLock::new(),
             local_preflight: std::sync::OnceLock::new(),
@@ -397,8 +398,15 @@ impl Worker {
             ));
         }
         let mut state = self.state.lock().unwrap();
+        let mut consent = self.fusion_consent.lock().unwrap();
         self.store.save_fusion_consent(enabled)?;
-        if self.fusion_consent.swap(enabled, Ordering::AcqRel) != enabled {
+        if consent.is_some() != enabled {
+            if let Some(token) = consent.take() {
+                token.cancel();
+            }
+            if enabled {
+                *consent = Some(self.stop.child_token());
+            }
             state.runtime = None;
             state.snapshot.runtime = None;
             state.snapshot.runtime_checked_at_ms = None;
@@ -406,6 +414,20 @@ impl Worker {
             self.wake.notify_one();
         }
         Ok(())
+    }
+
+    fn has_fusion_consent(&self) -> bool {
+        self.fusion_consent.lock().unwrap().is_some()
+    }
+
+    fn fusion_stop(&self) -> Result<CancellationToken> {
+        self.fusion_consent
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|stop| !stop.is_cancelled())
+            .cloned()
+            .ok_or_else(|| failure(ErrorCode::Stopped, "managed training consent withdrawn"))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -733,11 +755,7 @@ impl Worker {
             if let Some(fixture) = self.fixture_evaluation.get() {
                 fixture.heartbeat(&mut report, &state.sensors, probed);
             }
-            if let Some(lane) = self
-                .training
-                .as_ref()
-                .filter(|_| self.fusion_consent.load(Ordering::Acquire))
-            {
+            if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
                 lane.heartbeat(&mut report, &state, &self.config, probed);
             }
             if let Some(lane) = &self.evaluation {
