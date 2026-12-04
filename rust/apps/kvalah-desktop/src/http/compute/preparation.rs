@@ -81,6 +81,11 @@ impl Setup {
                     && self.preflight["files_digest"] == json!(model.files_digest)
                     && self.preflight["backend"] == runtime.backend
                     && self.preflight["fingerprint"] == runtime.verification["fingerprint"]
+                    && (!cfg!(windows)
+                        || runtime.backend != "cuda"
+                        || runtime.probe["cuda_device_uuid"].is_string()
+                            && self.preflight["profile"]["cuda_device_uuid"]
+                                == runtime.probe["cuda_device_uuid"])
                     && clock()
                         .checked_sub(self.preflight["at"].as_u64().unwrap_or_default())
                         .is_some_and(|age| age < 7 * 86_400_000)
@@ -295,7 +300,7 @@ pub(super) fn architecture_matches(profile: &str, a: &Value) -> bool {
         && count("num_key_value_heads") == Some(1024)
 }
 
-fn python_error(e: kvalah_python::Error) -> ApiError {
+pub(super) fn python_error(e: kvalah_python::Error) -> ApiError {
     bridge_error(KvalahError::new(
         e.code().parse().unwrap_or(ErrorCode::Unavailable),
         format!("Python Sidecar: {}", e.code()),
@@ -385,6 +390,12 @@ impl LocalContext {
             if let Ok(sample) = super::mlx_preflight::Memory::sample() {
                 sample.install(&mut sensors);
             }
+            sensors
+        } else if cfg!(windows) {
+            #[cfg(windows)]
+            let sensors = super::windows_preflight::host_sensors();
+            #[cfg(not(windows))]
+            let sensors = Sensors::default();
             sensors
         } else {
             Sensors::default()
@@ -653,6 +664,17 @@ pub(super) async fn preflight(
         })
         .ok_or_else(|| domain(ErrorCode::ModelRequired, "Verify a compatible model first"))?
         .clone();
+    #[cfg(windows)]
+    if runtime.backend == "cuda" && !context.test {
+        return super::windows_preflight::prepare(
+            context,
+            runtime,
+            model,
+            decode(json!({"max_length":length,"rank":8,"alpha":16,"layers":[12,13,14,15]}))?,
+            cancel,
+        )
+        .await;
+    }
     if !matches!(runtime.backend.as_str(), "mock" | "torch-cpu-test") {
         return Err(domain(
             ErrorCode::MemoryTelemetry,

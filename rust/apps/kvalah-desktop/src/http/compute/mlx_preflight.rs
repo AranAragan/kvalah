@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, time::Instant};
 const RECORD: &str = "compute-local-mlx-preflight.json";
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-const FRESH_MS: u64 = 2_000;
+pub(super) const FRESH_MS: u64 = 2_000;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
@@ -131,7 +131,7 @@ impl Default for ProbeTraining {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub(super) struct Input {
     kind: Option<ExpertKind>,
     max_length: Option<u64>,
     layers: Option<Vec<u64>>,
@@ -144,14 +144,14 @@ struct Input {
     training: ProbeTraining,
 }
 
-struct Recipe {
-    frame: Value,
-    tensors: Sha256Digest,
+pub(super) struct Recipe {
+    pub frame: Value,
+    pub tensors: Sha256Digest,
     required: u64,
 }
 
 impl Recipe {
-    fn prepare(input: Input, model: &Value, bytes: u64) -> ApiResult<Self> {
+    pub fn prepare(input: Input, model: &Value, bytes: u64) -> ApiResult<Self> {
         let kind = input.kind.unwrap_or(ExpertKind::FfaLora);
         let width = model["width"].as_u64().ok_or_else(invalid)?;
         let model_layers = model["layers"]
@@ -268,20 +268,21 @@ fn sidecar_error(error: kvalah_python::Error) -> ApiError {
 fn stopped() -> ApiError {
     domain(
         ErrorCode::Stopped,
-        "Local MLX memory preflight cancelled or timed out",
+        "Local Fusion memory preflight cancelled or timed out",
     )
 }
 
-fn measure(
+pub(super) fn poll_probe<T>(
     sidecar: &Supervisor,
     mut request: PythonRequest,
     governor: &mut Governor,
     started: Instant,
     stop: &CancellationToken,
-    budget: &Budget,
-    max_wall_ms: u64,
-) -> ApiResult<Value> {
-    let mut samples: Vec<Observe> = Vec::new();
+    mut sample: impl FnMut(&mut Governor, Instant) -> ApiResult<T>,
+    mut observe: impl FnMut(T, bool) -> ApiResult<()>,
+) -> ApiResult<(Value, u64)> {
+    let mut phases = 0;
+    let max_wall_ms = (governor.policy().daily_hours * 3_600_000.0) as u64;
     let mut update_at = Instant::now();
     let mut next_permit_at = update_at;
     let mut granted_at: Option<u64> = None;
@@ -299,9 +300,9 @@ fn measure(
                 return Err(domain(ErrorCode::Paused, "Governor: DailyBudget"));
             }
             if now >= update_at {
-                let live = current(governor, started, budget.reserve)?;
-                if let Some(phase) = samples.last_mut() {
-                    phase.push(live);
+                let live = sample(governor, started)?;
+                if phases > 0 {
+                    observe(live, false)?;
                 }
                 update_at = now + SAMPLE_INTERVAL;
             }
@@ -312,20 +313,14 @@ fn measure(
             {
                 match event["type"].as_str() {
                     Some("memory_phase") => {
-                        if ["cold", "warm"].get(samples.len()).copied()
-                            != event["residency"].as_str()
-                        {
+                        if ["cold", "warm"].get(phases).copied() != event["residency"].as_str() {
                             return Err(invalid());
                         }
-                        let begin = current(governor, started, budget.reserve)?;
-                        samples.push(Observe {
-                            begin,
-                            lowest_available: begin.value.available_bytes,
-                            count: 1,
-                        });
+                        observe(sample(governor, started)?, true)?;
+                        phases += 1;
                     }
                     Some("permit_request") => {
-                        if waiting.is_some() || samples.is_empty() {
+                        if waiting.is_some() || phases == 0 {
                             return Err(invalid());
                         }
                         waiting = event["step"].as_u64();
@@ -342,8 +337,7 @@ fn measure(
                 }
             }
             if let Some(step) = waiting.filter(|_| now >= next_permit_at) {
-                let live = current(governor, started, budget.reserve)?;
-                samples.last_mut().ok_or_else(invalid)?.push(live);
+                observe(sample(governor, started)?, false)?;
                 if stop.is_cancelled() {
                     return Err(stopped());
                 }
@@ -353,8 +347,10 @@ fn measure(
             }
             if let Some(result) = request.try_reply() {
                 let result = result.map_err(sidecar_error)?;
-                let live = current(governor, started, budget.reserve)?;
-                samples.last_mut().ok_or_else(invalid)?.push(live);
+                if phases != 2 {
+                    return Err(invalid());
+                }
+                observe(sample(governor, started)?, false)?;
                 return Ok(result);
             }
             std::thread::sleep(Duration::from_millis(12));
@@ -369,7 +365,38 @@ fn measure(
         charged_ms = charged_ms.saturating_add(at.monotonic_ms.saturating_sub(since));
     }
     governor.account(at, 0, charged_ms, 0, 0, None);
-    let mut result = outcome?;
+    Ok((outcome?, charged_ms))
+}
+
+fn measure(
+    sidecar: &Supervisor,
+    request: PythonRequest,
+    governor: &mut Governor,
+    started: Instant,
+    stop: &CancellationToken,
+    budget: &Budget,
+) -> ApiResult<Value> {
+    let mut samples: Vec<Observe> = Vec::new();
+    let (mut result, charged_ms) = poll_probe(
+        sidecar,
+        request,
+        governor,
+        started,
+        stop,
+        |governor, started| current(governor, started, budget.reserve),
+        |live, phase_start| {
+            if phase_start {
+                samples.push(Observe {
+                    begin: live,
+                    lowest_available: live.value.available_bytes,
+                    count: 1,
+                });
+            } else {
+                samples.last_mut().ok_or_else(invalid)?.push(live);
+            }
+            Ok(())
+        },
+    )?;
     let measured = result["samples"]
         .as_array_mut()
         .filter(|rows| rows.len() == 2 && samples.len() == 2)
@@ -459,8 +486,8 @@ pub(super) async fn run(
             "backend":"mlx","variant_id":"mlx-4bit","quantization":{"bits":4,"group_size":64,"mode":"affine"},
             "context":frame["max_length"],"expert":frame["expert"],"training":frame["training"],
             "parameter_mask":frame["parameter_mask"],"schema_sha256":recipe.tensors});
-        let request = sidecar.begin_mlx_memory_preflight(&model.model_dir, model.files_digest, frame).map_err(sidecar_error)?;
-        let mut result = measure(sidecar, request, governor, started, stop, &budget, (policy.daily_hours * 3_600_000.0) as u64)?;
+        let request = sidecar.begin_memory_preflight(&model.model_dir, model.files_digest, "mlx", frame).map_err(sidecar_error)?;
+        let mut result = measure(sidecar, request, governor, started, stop, &budget)?;
         result["ok"] = json!(true);
         result["source"] = json!("rust_desktop_local_fusion_preflight");
         result["profile"] = binding;
@@ -482,7 +509,12 @@ pub(super) async fn run(
 }
 
 pub(super) fn record(app: &App, setup: &preparation::Setup) -> ApiResult<Vec<Value>> {
-    let Some(bytes) = app.data.read(RECORD, 64 << 10).map_err(bridge_error)? else {
+    let key = if setup.runtime.as_ref().is_some_and(|r| r.backend == "cuda") {
+        "compute-local-cuda-preflight.json"
+    } else {
+        RECORD
+    };
+    let Some(bytes) = app.data.read(key, 64 << 10).map_err(bridge_error)? else {
         return Ok(Vec::new());
     };
     let result: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -493,6 +525,10 @@ pub(super) fn record(app: &App, setup: &preparation::Setup) -> ApiResult<Vec<Val
         .is_some_and(|(runtime, model)| {
             result["profile"]["model_files_digest"] == json!(model.files_digest)
                 && result["profile"]["runtime_fingerprint"] == runtime.verification["fingerprint"]
+                && (runtime.backend != "cuda"
+                    || runtime.probe["cuda_device_uuid"].is_string()
+                        && result["profile"]["cuda_device_uuid"]
+                            == runtime.probe["cuda_device_uuid"])
         });
     Ok(if matches { vec![result] } else { Vec::new() })
 }

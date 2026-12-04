@@ -20,6 +20,8 @@ mod usage;
 pub use usage::{ProcessUsage, process_usage};
 #[cfg(unix)]
 mod python_guard;
+#[cfg(windows)]
+pub mod windows_sensors;
 #[cfg(unix)]
 pub use python_guard::guard_sidecar;
 

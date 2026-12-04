@@ -14,6 +14,8 @@ mod participation;
 mod preparation;
 mod reports;
 mod smoke;
+#[cfg(windows)]
+mod windows_preflight;
 
 use super::{ApiError, ApiResult, App, Body, body, clock, id, ok, query};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -834,7 +836,7 @@ impl DesktopCompute {
                 if state.mlx_probe.is_some() {
                     return Err(participation::domain(
                         kvalah_core::ErrorCode::Conflict,
-                        "Cancel the active MLX preflight before replacing its settings",
+                        "Cancel the active memory preflight before replacing its settings",
                     ));
                 }
                 self.configure(app, &mut state, route, input).await?;
@@ -1096,6 +1098,18 @@ impl DesktopCompute {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let input = input.get("request").cloned().unwrap_or(input);
+                    #[cfg(windows)]
+                    let result = if prefs
+                        .setup
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.backend == "cuda")
+                    {
+                        windows_preflight::run(&app, prefs, input, stop).await
+                    } else {
+                        mlx_preflight::run(&app, prefs, input, stop).await
+                    };
+                    #[cfg(not(windows))]
                     let result = mlx_preflight::run(&app, prefs, input, stop).await;
                     app.compute.inner.lock().await.mlx_probe = None;
                     finished.send_replace(true);

@@ -649,15 +649,21 @@ impl Supervisor {
         )
     }
 
-    /// Local Apple Silicon measurement. Paths and permits are bound by Desktop.
-    pub fn begin_mlx_memory_preflight(
+    /// Local disposable training measurement. Paths and permits are bound by Desktop.
+    pub fn begin_memory_preflight(
         &self,
         directory: &Path,
         files: kvalah_core::Sha256Digest,
+        backend: &str,
         mut args: Value,
     ) -> Result<Request, Error> {
         use std::collections::VecDeque;
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || self.test_backend {
+        let supported = match backend {
+            "mlx" => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "cuda" => cfg!(windows) && args["cuda_device_uuid"].is_string(),
+            _ => false,
+        };
+        if !supported || self.test_backend {
             return Err(Error::new("FORBIDDEN"));
         }
         let directory = local_model_directory(directory)?;
@@ -674,7 +680,7 @@ impl Supervisor {
         {
             return Err(Error::new("INVALID_SCHEMA"));
         }
-        args["backend"] = json!("mlx");
+        args["backend"] = json!(backend);
         args["model_files_digest"] = json!(files);
         args["paths"] = json!({"model_dir":directory});
         let mut permits = VecDeque::new();
