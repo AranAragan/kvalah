@@ -139,4 +139,4 @@ Read-only access inside `KVALAH_WORKSPACE` with descriptor-checked opening; secr
 ## Tests
 `npm test` runs the whole suite (unit, integration, MCP over the official SDK client in-memory and stdio, service IPC). `npm run check` syntax-checks every `.mjs`. CI matrix: Linux, macOS, Windows × Node 22.18 / 22.x / 24.11 / 24.x.
 
-License: MIT.
+License: [Kvalah Source Available License 1.0](LICENSE). Personal and internal commercial use are free; redistribution and providing the software as a product or hosted service to third parties require a separate written license. Previously published MIT copies and third-party components retain their applicable terms.

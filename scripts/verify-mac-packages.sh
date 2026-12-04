@@ -52,6 +52,7 @@ verify_bundle() {
   test "$executable" = kvalah
   test -x "$app/Contents/MacOS/$executable"
   test "$(/usr/bin/lipo -archs "$app/Contents/MacOS/$executable")" = "$native_arch"
+  node "$scripts_dir/verify-package-licenses.mjs" "$app/Contents/Resources/app"
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 }
 

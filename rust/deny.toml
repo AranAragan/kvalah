@@ -8,6 +8,11 @@ unsound = "all"
 allow = ["Apache-2.0", "BSD-3-Clause", "BSL-1.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.92
 
+# First-party workspace crates are private (publish = false) and use ../LICENSE.
+# Keep checking every external dependency against the allowlist above.
+[licenses.private]
+ignore = true
+
 # Vendored LLVM fuzzer runtime; this harness is excluded from production binaries.
 [[licenses.exceptions]]
 name = "libfuzzer-sys"

@@ -1,5 +1,15 @@
 # Kvalah development
 
+## Licensing
+
+New first-party Kvalah code and documentation use the Kvalah Source Available
+License in the root LICENSE file. Do not introduce MIT declarations or an MIT
+alternative for new first-party changes. Keep package metadata, bundled license
+copies, release generators and public documentation consistent with LICENSE.
+Preserve third-party licenses and notices, separately licensed assets, and the
+licenses of previously published revisions. See docs/LICENSING.md for the
+transition boundary and contribution policy.
+
 ## Physical laboratory
 
 A physical MacBook Pro M1 Pro with 16 GiB of Unified Memory is available through the user's existing OpenSSH configuration. Use batch mode and the pinned host key. Get the SSH alias, workspace and tool paths from the current session or private local environment.

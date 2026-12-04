@@ -39,7 +39,8 @@ module.exports={
   asar:false,
   npmRebuild:false,
   files:[
-    '*.mjs','*.cjs','package.json','LICENSE','public/**/*','offload/compute/model-deadline.mjs',
+    '*.mjs','*.cjs','package.json','LICENSE','LICENSE-MIT','public/**/*',
+    'offload/compute/model-deadline.mjs','offload/LICENSE','offload/LICENSE-MIT',
     'rust/desktop/backend.mjs','rust/desktop/ownership.mjs',
     // Kvalah Compute v0.2 (off by default): Node coordinator/worker + the Python sidecar sources and the
     // CC0 smoke fixture. No Python runtime, no model weights and no test-only scripts are shipped.

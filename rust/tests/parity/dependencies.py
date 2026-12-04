@@ -23,6 +23,26 @@ def portable(value, locations):
     return value
 
 
+def workspace_file_license(pkg, metadata):
+    """Recognize Kvalah's inherited root LICENSE, never a dependency's file."""
+    if (pkg["source"] is not None or not pkg["name"].startswith("kvalah-")
+            or pkg["id"] not in metadata["workspace_members"]
+            or not pkg.get("license_file")):
+        return None
+    workspace = Path(metadata["workspace_root"]).resolve()
+    manifest = Path(pkg["manifest_path"]).resolve()
+    if not manifest.is_relative_to(workspace):
+        return None
+    license_path = (manifest.parent / pkg["license_file"]).resolve()
+    if license_path != (workspace.parent / "LICENSE").resolve():
+        return None
+    with license_path.open(encoding="utf-8-sig") as handle:
+        title, version = handle.readline().strip(), handle.readline().strip()
+    if title != "Kvalah Source Available License" or not version.startswith("Version "):
+        return None
+    return f"{title} {version.removeprefix('Version ')}"
+
+
 def build_sbom(metadata, lock):
     packages = metadata["packages"]
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
@@ -40,21 +60,31 @@ def build_sbom(metadata, lock):
         info = {"type": "application" if name == "kvalah-ctl" else "library",
                 "bom-ref": reference, "name": name, "version": version}
         license_value = pkg["license"]
+        file_license = None
         if license_value:
             info["licenses"] = [{"expression": license_value.replace("/", " OR ")}]
+        else:
+            file_license = workspace_file_license(pkg, metadata)
+            if file_license:
+                license_value = file_license
+                info["licenses"] = [{"license": {"name": file_license}}]
         if source:
             info["purl"] = reference
             info["hashes"] = [{"alg": "SHA-256", "content": checksums[version_key]}]
         components.append(info)
         versions[name].append(version)
-        inventories.append({
+        inventory = {
             "name": name, "version": version, "source": source, "license": license_value,
             "declared_msrv": pkg["rust_version"], "checksum_sha256": checksums.get(version_key),
             "workspace_member": pkg["id"] in metadata["workspace_members"],
             "resolved_features_unified": node["features"],
             "dependency_edges": [{"target": refs[dep["pkg"]], "rules": dep["dep_kinds"]}
                                  for dep in node["deps"]],
-        })
+        }
+        if file_license:
+            # Repository-relative: audit artifacts must not expose local paths.
+            inventory["license_file"] = "LICENSE"
+        inventories.append(inventory)
     sbom = {
         "$schema": "https://cyclonedx.org/schema/bom-1.6.schema.json",
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
