@@ -193,9 +193,15 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
     )
     .unwrap();
     let command = if cfg!(windows) {
-        // Exercise cancellation after a flushed transport frame. The PowerShell
-        // object formatter has its own buffering and is outside this assertion.
-        "[Console]::Out.WriteLine('started'); [Console]::Out.Flush(); Start-Sleep -Seconds 10; [Console]::Out.WriteLine('continued')"
+        // Write to the inherited pipe. Console.Out can depend on the host's
+        // console attachment even when the child has redirected stdout.
+        "$stdout = [Console]::OpenStandardOutput(); \
+         [IO.File]::WriteAllText('fixture-shell-started', 'started'); \
+         $frame = [Text.Encoding]::UTF8.GetBytes(\"started`n\"); \
+         $stdout.Write($frame, 0, $frame.Length); $stdout.Flush(); \
+         Start-Sleep -Seconds 10; \
+         $frame = [Text.Encoding]::UTF8.GetBytes(\"continued`n\"); \
+         $stdout.Write($frame, 0, $frame.Length); $stdout.Flush()"
     } else {
         "printf 'started\\n'; sleep 10; printf 'continued\\n'"
     };
@@ -210,8 +216,9 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "shell cancellation timed out; approved={}, cancelled={}, output={:?}",
+            "shell cancellation timed out; approved={}, windows_shell_started={}, cancelled={}, output={:?}",
             !host.approved.lock().unwrap().is_empty(),
+            project.join("fixture-shell-started").is_file(),
             host.stopped.load(Ordering::Acquire),
             host.shell.lock().unwrap().concat()
         )
