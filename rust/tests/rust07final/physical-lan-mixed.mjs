@@ -14,9 +14,12 @@ const configuration = await fs.readFile(process.argv[2], 'utf8');
 const spec = JSON.parse(configuration.replace(/^\uFEFF/, ''));
 const scenario = spec.scenario ?? 'smoke';
 assert.ok(['smoke', 'before-token', 'in-flight', 'multi-loss'].includes(scenario));
-assert.equal(spec.workers.length, 2);
-assert.equal(new Set([spec.address, ...spec.workers.map(row => row.address)]).size, 3);
-assert.deepEqual(spec.workers.map(row => row.backend).sort(), ['cuda', 'metal']);
+assert.ok([1, 2].includes(spec.workers.length));
+assert.equal(new Set([spec.address, ...spec.workers.map(row => row.address)]).size, spec.workers.length + 1);
+const backends = spec.workers.map(row => row.backend);
+assert.ok(backends.every(backend => ['cuda', 'metal'].includes(backend)));
+assert.equal(new Set(backends).size, spec.workers.length);
+if (scenario === 'multi-loss') assert.equal(spec.workers.length, 2);
 assert.match(spec.model_sha256, /^[0-9a-f]{64}$/);
 assert.ok(Number.isInteger(spec.context) && spec.context >= 1024 && spec.context <= 32768);
 checkInterface(spec.address);
@@ -58,7 +61,8 @@ function remote(config) {
 const lab = await setup(spec.engine, spec.backend, spec.address, spec.workers[0].address,
   String(spec.discovery_port), spec.discovery, spec.output, spec.model, spec.model_sha256);
 const recorded = { status: 'FAIL', scenario, discovery: spec.discovery, model_sha256: spec.model_sha256,
-  context_requested: spec.context, runtime: 'native Rust Desktop', peers: [] };
+  context_requested: spec.context, runtime: 'native Rust Desktop', host_backend: spec.backend,
+  host_gpu_requested: spec.local_gpu === true, peers: [] };
 const controls = [];
 let app;
 
@@ -78,6 +82,9 @@ async function pool(entries) {
   }, 75_000);
   const active = ready.result;
   assert.ok(entries.every((_, index) => active.placements.some(line => line.includes(`assigned to device RPC${index},`))));
+  if (spec.local_gpu === true && spec.backend === 'cuda') {
+    assert.ok(active.placements.some(line => /assigned to device CUDA\d,/i.test(line)), 'No layer on the local CUDA GPU');
+  }
   assert.equal((await product(app, '/pool/use', {})).poolInUse, true);
   return { active, ready_ms: performance.now() - begin };
 }
@@ -85,10 +92,15 @@ async function pool(entries) {
 async function response(active) {
   const endpoint = new URL('/v1/chat/completions', active.baseUrl);
   assert.equal(endpoint.hostname, '127.0.0.1');
+  assert.equal(endpoint.protocol, 'http:');
+  const settings = JSON.parse(await fs.readFile(path.join(lab.data, 'settings.json'), 'utf8'));
+  assert.equal(settings.baseUrl, active.baseUrl);
+  assert.ok(typeof settings.apiKey === 'string' && settings.apiKey.length > 0);
   const started = performance.now();
   const reply = await fetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45_000),
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'pool', stream: true,
-      stream_options: { include_usage: true }, temperature: 0, seed: 42, max_tokens: 8,
+    headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'pool', stream: true,
+      stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: false }, temperature: 0, seed: 42, max_tokens: 8,
       messages: [{ role: 'user', content: 'Continue this phrase in a few words: Once upon a time' }] }) });
   assert.equal(reply.status, 200);
   const decoder = new TextDecoder();
@@ -118,14 +130,17 @@ async function response(active) {
     usage: usage ?? null, engine_timings: timings ?? null };
 }
 
-async function turn(afterFirst, cancel = false) {
+async function turn(afterFirst, cancel = false, afterStart) {
   const chat = await app.api('/api/chats', {});
   assert.equal(chat.status, 200);
   let first = false;
   const records = await app.turn({ chatId: chat.body.id, text: 'Tell a long story beginning Once upon a time.', agent: false },
     async event => {
       if (event.type === 'delta' && event.text && !first) { first = true; afterFirst?.(); }
-      if (cancel && event.type === 'start') assert.equal((await app.api('/api/cancel', { id: event.runId })).status, 200);
+      if (event.type === 'start') {
+        afterStart?.();
+        if (cancel) assert.equal((await app.api('/api/cancel', { id: event.runId })).status, 200);
+      }
     }, '/api/chat', { timeout: 45_000 });
   return { first_text: first, terminal: records.at(-1).type, code: records.at(-1).code, reason: records.at(-1).reason };
 }
@@ -135,7 +150,7 @@ try {
   await product(app, '/discover', {});
   for (const config of spec.workers) controls.push(remote(config));
   const entries = await Promise.all(controls.map(async control => ({ ...await control.receive(), control })));
-  assert.equal(new Set(entries.map(entry => entry.id)).size, 2);
+  assert.equal(new Set(entries.map(entry => entry.id)).size, spec.workers.length);
   for (const entry of entries) {
     assert.equal(entry.backend_observed, true);
     const state = await product(app, '/pair', { address: peerUrl(entry), code: entry.code, id: entry.id });
@@ -143,8 +158,11 @@ try {
     entry.pinned = authority(peer(await profile(), entry));
     recorded.peers.push({ name: entry.control.config.name, backend: entry.control.config.backend, signed: true });
   }
-  const discovered = await product(app, '/discover', {});
-  assert.ok(entries.every(entry => discovered.discovered.some(row => row.id === entry.id && row.address === entry.control.config.address)));
+  const discovery = await waitFor(async () => {
+    const { discovered } = await product(app, '/discover', {});
+    return entries.every(entry => discovered.some(row => row.id === entry.id && row.address === entry.control.config.address));
+  }, 'direct discovery of all physical workers');
+  recorded.discovery_after_pair_ms = discovery.elapsed_ms;
   const { active, ready_ms } = await pool(entries);
   recorded.pool_ms = ready_ms;
   recorded.generation = await response(active);
@@ -155,9 +173,9 @@ try {
     const lost = entries.slice(0, scenario === 'multi-loss' ? 2 : 1);
     const offline = () => lost.forEach(entry => entry.control.send('offline'));
     if (scenario === 'before-token') {
-      offline();
+      recorded.loss = await turn(undefined, false, offline);
       await Promise.all(lost.map(async entry => assert.equal((await entry.control.receive()).offline, true)));
-      recorded.loss = await turn();
+      assert.equal(recorded.loss.first_text, false);
       assert.equal(recorded.loss.code, 'MODEL_CONNECTION_LOST');
     } else {
       recorded.loss = await turn(offline);
