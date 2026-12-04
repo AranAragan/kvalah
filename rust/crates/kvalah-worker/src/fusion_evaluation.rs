@@ -1,27 +1,42 @@
-//! Remote Evaluation protocol exercised by the loopback Worker with a CPU fixture.
-//! This feature does not install a model or start a CUDA or MLX computation.
+//! Signed Evaluation leases, scoped artifacts and durable receipt delivery.
 
-use crate::{FaultPoint, Phase, Result, Worker, failure, wall_ms};
+mod native;
+pub use native::EvaluationModel;
+pub(crate) use native::NativeLane;
+
+#[cfg(feature = "fault-injection")]
+use crate::Phase;
+use crate::{FaultPoint, Result, Worker, failure, wall_ms};
 use kvalah_core::{AssignmentId, ErrorCode, SessionId, Sha256Digest, Timestamp};
-use kvalah_fusion::evaluation::{Assignment, Split, verify_assignment};
-use kvalah_governor::{Demand, PermitRequest, ResourcePermit, Resources, Sensors};
+#[cfg(feature = "fault-injection")]
+use kvalah_fusion::evaluation::Split;
+use kvalah_fusion::evaluation::{Assignment, verify_assignment};
+#[cfg(feature = "fault-injection")]
+use kvalah_governor::Sensors;
+use kvalah_governor::{Demand, PermitRequest, ResourcePermit, Resources};
+#[cfg(feature = "fault-injection")]
+use kvalah_protocol::dto::EvaluationOperation;
 use kvalah_protocol::{
     canonical::{Limits, canonical_json},
-    dto::{Backend, EvaluationOperation},
+    dto::Backend,
     hash::sha256,
 };
 use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, Workload};
 use kvalah_security::{EvaluationScope, PublicIdentity, verify_envelope};
 use kvalah_storage::{FileOutbox, OutboxEntry, StreamLayout};
-use serde::{Deserialize, de::DeserializeOwned};
+#[cfg(feature = "fault-injection")]
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{io::Read, sync::atomic::Ordering, time::Instant};
 
 const BASE: &str = "/v2/fusion/evaluation";
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+#[cfg(feature = "fault-injection")]
 const DATA_LIMIT: u64 = 16 * MIB;
 
+#[cfg(feature = "fault-injection")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationFixture {
@@ -32,16 +47,14 @@ pub struct EvaluationFixture {
     runtime: Value,
 }
 
+#[cfg(feature = "fault-injection")]
 pub(crate) struct FixtureLane {
     binding: EvaluationFixture,
     outbox: FileOutbox,
 }
 
 fn invalid() -> crate::WorkerError {
-    failure(
-        ErrorCode::InvalidSchema,
-        "invalid evaluation fixture message",
-    )
+    failure(ErrorCode::InvalidSchema, "invalid evaluation message")
 }
 
 fn field<T: DeserializeOwned>(value: &Value) -> Result<T> {
@@ -57,6 +70,7 @@ fn status_path(id: &AssignmentId, suffix: &str, session: &SessionId) -> String {
     format!("{BASE}/{id}/{suffix}?session_id={session}")
 }
 
+#[cfg(feature = "fault-injection")]
 impl FixtureLane {
     pub fn heartbeat(&self, report: &mut Value, sensors: &Sensors, probed: bool) {
         let observed = &self.binding.runtime;
@@ -118,9 +132,11 @@ impl FixtureLane {
 }
 
 impl Worker {
+    #[cfg(feature = "fault-injection")]
     pub fn enable_evaluation_fixture(&self, binding: EvaluationFixture) -> Result<()> {
         if self.started.load(Ordering::Acquire)
             || self.fusion_consent.load(Ordering::Acquire)
+            || self.evaluation.is_some()
             || binding.runtime["backend"] != "cuda"
             || binding.runtime["runtime"]["kvalah"] != self.config.app_version
             || binding.runtime["runtime"]["torch"] != "synthetic-fixture"
@@ -149,13 +165,14 @@ impl Worker {
             })
     }
 
+    #[cfg(feature = "fault-injection")]
     pub(crate) async fn work_evaluation_fixture(&self, lane: &FixtureLane) -> Result<u64> {
         if !self.remote.evaluation.load(Ordering::Acquire) {
             return Ok(2_000);
         }
         let session = self.session()?;
         if let Some(entry) = lane.outbox.pending()?.into_iter().next() {
-            self.deliver_evaluation_fixture(lane, &session, entry)
+            self.deliver_evaluation(&lane.outbox, &session, entry)
                 .await?;
             return Ok(250);
         }
@@ -184,7 +201,7 @@ impl Worker {
             .await;
         match result {
             Ok(Some(entry)) => {
-                self.deliver_evaluation_fixture(lane, &session, entry)
+                self.deliver_evaluation(&lane.outbox, &session, entry)
                     .await?
             }
             Ok(None) => {}
@@ -209,9 +226,9 @@ impl Worker {
         Ok(250)
     }
 
-    async fn deliver_evaluation_fixture(
+    async fn deliver_evaluation(
         &self,
-        lane: &FixtureLane,
+        outbox: &FileOutbox,
         session: &SessionId,
         entry: OutboxEntry,
     ) -> Result<()> {
@@ -220,7 +237,7 @@ impl Worker {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
-        lane.outbox
+        outbox
             .bytes(entry.key)?
             .take(MIB + 1)
             .read_to_end(&mut bytes)
@@ -251,15 +268,12 @@ impl Worker {
             }
             ack
         };
-        lane.outbox.acknowledge_evaluation(
-            entry.key,
-            &observed,
-            Timestamp::try_from(wall_ms())?,
-        )?;
+        outbox.acknowledge_evaluation(entry.key, &observed, Timestamp::try_from(wall_ms())?)?;
         self.state.lock().unwrap().snapshot.committed += 1;
         Ok(())
     }
 
+    #[cfg(feature = "fault-injection")]
     async fn collect_evaluation_fixture(
         &self,
         lane: &FixtureLane,
@@ -277,8 +291,8 @@ impl Worker {
                 &self.stop,
             )
             .await?;
-        let expiry = self.fixture_lease(&renewal, f)?;
-        let permit = self.reserve_fixture(f, id, expiry)?;
+        let expiry = self.evaluation_expiry(&renewal, f)?;
+        let permit = self.reserve_evaluation(f, id, expiry, 256)?;
         let result = self
             .run_evaluation_fixture(job, session, id, expiry, &permit, started)
             .await;
@@ -287,7 +301,17 @@ impl Worker {
             .unwrap()
             .governor
             .release_quiesced(&permit);
-        let record = result?;
+        self.journal_evaluation(&lane.outbox, job, id, result?)
+    }
+
+    fn journal_evaluation(
+        &self,
+        outbox: &FileOutbox,
+        job: &Assignment,
+        id: &AssignmentId,
+        record: Value,
+    ) -> Result<Option<OutboxEntry>> {
+        let f = job.manifest();
         let envelope = self.remote.sign_evaluation(record)?;
         let bytes = canonical(&envelope)?;
         if f["operation"] == "preflight" {
@@ -306,14 +330,14 @@ impl Worker {
         let key = sha256(format!("kc2-update|{id}|{id}|{payload}").as_bytes());
         let metadata = json!({"scope":"fusion-evaluation","key":key,"task":{"task_id":id,"lease_id":id},
             "evaluation_id":f["evaluation_id"],"bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
-        let entry = lane.outbox.put(&canonical(&metadata)?, bytes.as_slice())?;
+        let entry = outbox.put(&canonical(&metadata)?, bytes.as_slice())?;
         if self.inject_fault(FaultPoint::AfterJournal) {
             return Ok(None);
         }
         Ok(Some(entry))
     }
 
-    fn fixture_lease(&self, reply: &Value, f: &Value) -> Result<u64> {
+    fn evaluation_expiry(&self, reply: &Value, f: &Value) -> Result<u64> {
         if !matches!(reply["control"]["state"].as_str(), None | Some("RUNNING")) {
             return Err(failure(
                 ErrorCode::Paused,
@@ -329,7 +353,13 @@ impl Worker {
             .ok_or_else(|| failure(ErrorCode::LeaseExpired, "evaluation lease unavailable"))
     }
 
-    fn reserve_fixture(&self, f: &Value, id: &AssignmentId, expiry: u64) -> Result<ResourcePermit> {
+    fn reserve_evaluation(
+        &self,
+        f: &Value,
+        id: &AssignmentId,
+        expiry: u64,
+        context: u16,
+    ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let s = &state.sensors;
@@ -338,9 +368,11 @@ impl Worker {
         let disk = f["memory_requirements"]["disk_bytes"].as_u64().unwrap_or(0);
         let fingerprint = field(&f["runtime_evidence"]["fingerprint"])?;
         let model = field(&f["model_sha256"])?;
+        let backend: Backend = field(&f["backend"])?;
+        let policy = state.governor.policy();
         let requirements = Requirement {
             workload: Workload::Evaluation,
-            backend: Backend::Cuda,
+            backend: backend.clone(),
             runtime: Some(fingerprint),
             model: Some(model),
             context: field(&f["context"])?,
@@ -353,8 +385,13 @@ impl Worker {
         let age = s
             .ram_observed_at
             .and_then(|time| at.wall_ms.checked_sub(time));
-        let ram_reserve = (self.config.policy.min_free_ram_gib * GIB as f64).ceil() as u64;
-        let vram_reserve = (self.config.policy.min_free_vram_gib * GIB as f64).ceil() as u64;
+        let ram_reserve = (policy.min_free_ram_gib * GIB as f64).ceil() as u64;
+        let ram_reserve = if backend == Backend::Mlx {
+            ram_reserve.max(768 << 20)
+        } else {
+            ram_reserve
+        };
+        let vram_reserve = (policy.min_free_vram_gib * GIB as f64).ceil() as u64;
         let available = s
             .vram_total_bytes
             .zip(s.vram_used_bytes)
@@ -366,30 +403,30 @@ impl Worker {
             allowed_workloads: vec![Workload::Evaluation],
             heartbeat_at: state.snapshot.last_heartbeat_at_ms,
             transport_age_ms: Some(0),
-            backend: Some(Backend::Cuda),
+            backend: Some(backend),
             runtime: Some(fingerprint),
             runtime_observed_at: state.snapshot.last_heartbeat_at_ms,
             model: Some(model),
             calibration_key: None,
             preflight_ok: true,
-            preflight_context: Some(256),
+            preflight_context: Some(context),
             ram_sample_age_ms: age,
             gpu_sample_age_ms: age,
             ram_available: s.ram_available_bytes,
             ram_reserve: Some(ram_reserve),
             vram_free: available,
             vram_reserve: Some(vram_reserve),
-            worker_limit: None,
+            worker_limit: policy.max_worker_mem_gib.map(|n| (n * GIB as f64) as u64),
             memory_pressure: s.memory_pressure.unwrap_or(MemoryPressure::Unknown),
             temperature_c: s.temperature_c,
-            temperature_limit_c: Some(self.config.policy.temp_limit_c),
+            temperature_limit_c: Some(policy.temp_limit_c),
             disk_available: Some(self.config.disk_available_bytes),
             traffic_remaining: Some(
                 self.traffic_capacity(&state)
                     .saturating_sub(self.traffic_used()),
             ),
-            cpu_budget_pct: Some(self.config.policy.cpu_target_pct),
-            gpu_duty_pct: Some(self.config.policy.gpu_target_pct),
+            cpu_budget_pct: Some(policy.cpu_target_pct),
+            gpu_duty_pct: Some(policy.gpu_target_pct),
             governor_allowed: true,
             busy: false,
         };
@@ -420,6 +457,7 @@ impl Worker {
         )?)
     }
 
+    #[cfg(feature = "fault-injection")]
     fn evaluation_permit(&self, permit: &ResourcePermit, expires: u64) -> Result<()> {
         if self.remote.now() >= expires || self.stop.is_cancelled() {
             return Err(failure(
@@ -440,6 +478,7 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(feature = "fault-injection")]
     async fn run_evaluation_fixture(
         &self,
         job: &Assignment,
@@ -564,6 +603,7 @@ impl Worker {
         Ok(record)
     }
 
+    #[cfg(feature = "fault-injection")]
     async fn fixture_artifact(
         &self,
         layout: &StreamLayout,

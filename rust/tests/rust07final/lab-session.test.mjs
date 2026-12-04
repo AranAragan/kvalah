@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { labSession } from './lab-session.mjs';
+import { labSession, PHYSICAL_LAN } from './lab-session.mjs';
+
+test('physical control outlives its coordinator without changing the rebind deadline', () => {
+  assert.equal(PHYSICAL_LAN.rebindMs, 30_000);
+  assert.ok(PHYSICAL_LAN.workerMs > PHYSICAL_LAN.coordinatorMs + PHYSICAL_LAN.sshShutdownMs);
+  assert.ok(PHYSICAL_LAN.coordinatorMs > 2 * PHYSICAL_LAN.engineMs + 4 * PHYSICAL_LAN.generationMs);
+});
 
 test('silence cancels owned work while the transport remains open', { timeout: 2_000 }, async () => {
   const input = new PassThrough();

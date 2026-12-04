@@ -121,7 +121,6 @@ pub(crate) struct Remote {
     offset_ms: AtomicI64,
     pub chunked: AtomicBool,
     pub training: AtomicBool,
-    #[cfg(feature = "fault-injection")]
     pub evaluation: AtomicBool,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
@@ -149,7 +148,6 @@ impl Remote {
             offset_ms: AtomicI64::new(0),
             chunked: AtomicBool::new(false),
             training: AtomicBool::new(false),
-            #[cfg(feature = "fault-injection")]
             evaluation: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
@@ -188,7 +186,6 @@ impl Remote {
                 .is_some_and(|f| f.iter().any(|feature| feature == "chunked-update-v1")),
             Ordering::Release,
         );
-        #[cfg(feature = "fault-injection")]
         self.evaluation.store(
             reply["features"]
                 .as_array()
@@ -222,7 +219,6 @@ impl Remote {
             .await
     }
 
-    #[cfg(feature = "fault-injection")]
     pub fn sign_evaluation(&self, record: Value) -> kvalah_core::Result<Value> {
         use kvalah_core::KvalahError;
         let bytes = serde_json::to_vec(&record).map_err(|_| {

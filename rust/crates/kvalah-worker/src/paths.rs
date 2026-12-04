@@ -124,7 +124,6 @@ impl Store {
         )
     }
 
-    #[cfg(feature = "fault-injection")]
     pub fn evaluation_outbox(&self) -> Result<FileOutbox> {
         self.verify()?;
         FileOutbox::open(&ensure_child(
@@ -133,7 +132,6 @@ impl Store {
         )?)
     }
 
-    #[cfg(feature = "fault-injection")]
     pub fn pin_evaluation_authority(&self, key: &str) -> Result<()> {
         self.verify()?;
         publish(

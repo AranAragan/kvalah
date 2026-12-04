@@ -7,4 +7,4 @@ pub use decoder::JsonlDecoder;
 pub use fusion_generation::{
     FusionExpert, FusionGeneration, FusionLoop, FusionMessage, FusionRole, FusionRouting,
 };
-pub use supervisor::{Config, Error, Request, Supervisor};
+pub use supervisor::{Config, Error, NativeEvaluation, Request, Supervisor};

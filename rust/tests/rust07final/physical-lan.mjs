@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { freePort } from '../../../test/helpers.mjs';
 import { startNative } from '../rust07completion/http-client.mjs';
-import { HEARTBEAT_INTERVAL_MS, labSession } from './lab-session.mjs';
+import { HEARTBEAT_INTERVAL_MS, labSession, PHYSICAL_LAN } from './lab-session.mjs';
 
 const MODEL_SHA = '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -38,8 +38,10 @@ async function waitFor(read, description, limit = 25_000) {
   const start = performance.now();
   do {
     const result = await read();
-    if (result) return { result, elapsed_ms: performance.now() - start };
-    await sleep(200);
+    const elapsed = performance.now() - start;
+    if (elapsed > limit) break;
+    if (result) return { result, elapsed_ms: elapsed };
+    await sleep(Math.min(200, limit - elapsed));
   } while (performance.now() - start < limit);
   throw Error(`Timed out waiting for ${description}`);
 }
@@ -103,8 +105,9 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
   });
   assert.equal(new Set(fixedPorts).size, fixedPorts.length, 'Fixed TCP ports must differ');
   const lab = await setup(engines, backend, address, host, discovery, mode, output);
-  const control = labSession(process.stdin);
-  const observations = { platform: process.platform, arch: process.arch, backend, starts: [], stops: [] };
+  const control = labSession(process.stdin, { lifetimeMs: PHYSICAL_LAN.workerMs });
+  const observations = { platform: process.platform, arch: process.arch, backend, starts: [], stops: [],
+    deadlines_ms: PHYSICAL_LAN };
   const send = value => process.stdout.write(JSON.stringify(value) + '\n');
   let app, previousPort, stopping;
   function stop() {
@@ -155,6 +158,7 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
       id_sha256: digest(state.self.id), owner: fence.owner });
     return { id: state.self.id, code: state.share.code, port, backend_observed: backendObserved };
   }
+  let quit = false;
   try {
     send(await start());
     for await (const line of control.lines) {
@@ -162,8 +166,12 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
       if (line === 'heartbeat') continue;
       if (line === 'offline') { await stop(); send({ offline: true }); }
       else if (line === 'restart' && !app) send(await start());
-      else if (line === 'quit') break;
+      else if (line === 'quit') { quit = true; break; }
       else throw Error('Invalid lab worker control message');
+    }
+    if (!quit) {
+      control.signal.throwIfAborted();
+      throw Error('Worker control closed without shutdown acknowledgement');
     }
     observations.status = 'PASS';
   } catch (error) {
@@ -196,13 +204,16 @@ async function host([binary, engines, backend, model, address, workerAddress, di
   assert.ok(executable && output);
   const lab = await setup(engines, backend, address, workerAddress, discovery, mode, output, model);
   const evidence = { status: 'FAIL', platform: process.platform, arch: process.arch, discovery: mode,
-    scope: 'Physical LAN, direct product TCP and UDP. SSH carries worker control only.', model_sha256: MODEL_SHA };
+    scope: 'Physical LAN, direct product TCP and UDP. SSH carries worker control only.', model_sha256: MODEL_SHA,
+    deadlines_ms: PHYSICAL_LAN };
+  const signal = AbortSignal.timeout(PHYSICAL_LAN.coordinatorMs);
+  let stage = 'coordinator_start';
   let app, child, lines, exit, heartbeat;
   let stderr = '';
   async function remote() {
     const record = await Promise.race([
       lines.next(), exit.then(() => { throw Error(`Worker controller exited: ${stderr}`); }),
-      sleep(28_000, undefined, { ref: false }).then(() => { throw Error('Worker controller timeout'); }),
+      sleep(PHYSICAL_LAN.sshResponseMs, undefined, { ref: false }).then(() => { throw Error('Worker controller timeout'); }),
     ]);
     assert.equal(record.done, false, `Worker controller closed stdout: ${stderr}`);
     return JSON.parse(record.value);
@@ -224,7 +235,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
         afterFirstText?.();
       }
       if (cancel && event.type === 'start') assert.equal((await app.api('/api/cancel', { id: event.runId })).status, 200);
-    }, '/api/chat', inFlight ? { timeout: 45_000 } : {});
+    }, '/api/chat', { timeout: PHYSICAL_LAN.generationMs });
     const last = events.at(-1);
     return { type: last.type, code: last.code, reason: last.reason, error: last.type === 'error' ? last.message : undefined,
       first_text_ms: firstText ?? null,
@@ -255,9 +266,10 @@ async function host([binary, engines, backend, model, address, workerAddress, di
       tokens, finish_reason: choice.finish_reason };
   }
   try {
-    app = await startNative(path.resolve(binary), lab);
+    app = await startNative(path.resolve(binary), { ...lab, signal });
     const before = await app.api('/api/state');
     await product(app, '/discover', {});
+    stage = 'ssh_control_start';
     child = spawn(executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-5000); });
     child.stdin.on('error', () => {});
@@ -269,25 +281,29 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     const offer = await remote();
     const peer = state => state.nodes.find(row => row.id === offer.id);
     evidence.worker_backend_observed = offer.backend_observed;
+    stage = 'signed_pairing';
     const paired = await product(app, '/pair', { address: workerUrl(offer.port), code: offer.code, id: offer.id });
     assert.equal(peer(paired).status.connected, true);
     const saved = await registration(offer.id);
     assert.match(saved.endpointProofKey, /^[0-9a-f]{64}$/);
     evidence.direct_pairing = { pass: true, endpoint_proof_key_pinned: true };
+    stage = 'discovery';
     const seen = (await product(app, '/discover', {})).discovered.some(row => row.id === offer.id && row.address === workerAddress);
     evidence.discovery_from_remote_interface = seen;
+    stage = 'engine_start';
     await product(app, '/pool/start', { workers: [offer.id], localGpu: false, ctx: 2048, model: lab.model });
     const ready = await waitFor(async () => {
       const { pool } = await product(app);
       assert.notEqual(pool.state, 'error', pool.error);
       return pool.state === 'running' && pool;
-    }, 'native RPC pool', 75_000);
+    }, 'native RPC pool', PHYSICAL_LAN.engineMs);
     const active = ready.result;
     evidence.pool_ready_ms = ready.elapsed_ms;
     evidence.startup_trace = startupTrace();
     assert.equal((await ownership()).owner, 'distributed_inference');
     assert.ok(active.placements.some(line => line.includes('assigned to device RPC0,')));
     assert.equal((await product(app, '/pool/use', {})).poolInUse, true);
+    stage = 'generation';
     const generated = await boundedGeneration(active.baseUrl);
     const { pool: after } = await product(app);
     const initial = active.tunnels[0].stats, final = after.tunnels[0].stats;
@@ -297,6 +313,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     evidence.cancellation = await generation('Tell a long story about a forest.', true);
     assert.ok(evidence.cancellation.reason === 'cancelled' || evidence.cancellation.code === 'MODEL_CANCELLED');
     assert.equal((await ownership()).owner, 'distributed_inference');
+    stage = 'worker_loss';
     if (inFlight) {
       evidence.worker_loss = await generation('Tell a long story beginning Once upon a time.', false, () => {
         evidence.worker_loss_during_stream = true;
@@ -319,22 +336,25 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     evidence.pool_settings_restored = true;
     evidence.host_ownership_released = await quiesced(lab.data);
     assert.equal(peer(await product(app, '/check', {})).status.online, false);
+    stage = 'ssh_control_restart';
     child.stdin.write('restart\n');
     const moved = await remote();
     assert.equal(moved.id, offer.id);
     assert.notEqual(moved.port, offer.port);
+    stage = 'authenticated_rebind';
     const rebound = await waitFor(async () => {
       const state = await product(app);
       const entry = peer(state);
       return entry?.status.connected && entry.url === workerUrl(moved.port) && entry;
-    }, 'authenticated rebind over physical LAN', 30_000);
+    }, 'authenticated rebind over physical LAN', PHYSICAL_LAN.rebindMs);
     const updated = await registration(offer.id);
     assert.equal(updated.token, saved.token);
     assert.equal(updated.endpointProofKey, saved.endpointProofKey);
     assert.equal((await product(app)).nodes.filter(row => row.id === offer.id).length, 1);
     evidence.lan_trace = app.log().split(/\r?\n/).filter(line => line.includes('"event":"lan_recovery"'));
+    stage = 'coordinator_restart';
     await app.stop(); app = null;
-    app = await startNative(path.resolve(binary), lab);
+    app = await startNative(path.resolve(binary), { ...lab, signal });
     assert.equal(peer(await product(app, '/check', {})).status.connected, true);
     evidence.rebind = { elapsed_ms: rebound.elapsed_ms, same_identity: true, same_pairing: true,
       duplicate_registrations: 0, persisted_after_desktop_restart: true };
@@ -342,6 +362,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
     assert.equal(evidence.status, 'PASS', 'The physical discovery packet and requested engine backend are required');
   } catch (error) {
     evidence.error = error.message;
+    evidence.failure_stage = stage;
     throw error;
   } finally {
     clearInterval(heartbeat);
@@ -353,7 +374,7 @@ async function host([binary, engines, backend, model, address, workerAddress, di
         await app.stop();
       }
       if (exit) {
-        const [code] = await Promise.race([exit, sleep(22_000, undefined, { ref: false }).then(() => {
+        const [code] = await Promise.race([exit, sleep(PHYSICAL_LAN.sshShutdownMs, undefined, { ref: false }).then(() => {
           child.kill(); throw Error('Worker shutdown timeout');
         })]);
         assert.equal(code, 0, stderr);

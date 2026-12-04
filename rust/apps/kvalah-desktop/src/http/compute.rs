@@ -9,6 +9,7 @@ mod fusion_generation;
 mod mlx_conversion;
 mod mlx_preflight;
 mod model_assets;
+mod native_holdout;
 mod onboarding;
 mod participation;
 mod preparation;
@@ -716,6 +717,7 @@ impl DesktopCompute {
             disk_available_bytes: 0,
             fusion_opt_in: false,
             fusion_model: None,
+            evaluation_model: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
                 Some(std::env::current_exe().map_err(|_| unavailable())?)
@@ -971,7 +973,7 @@ impl DesktopCompute {
                         && model.variant_id == "cpu-test";
                     lab.coordinator.desktop_register_variant(setup.profile_id.clone(),model.variant_id.clone(),model.files_digest,
                         if synthetic_cpu {"verified".into()}else{model.provenance.clone()},
-                        json!({"files":model.file_list,"architecture":model.architecture,"quantization":model.quantization,"fixture":synthetic_cpu,
+                        json!({"files":model.file_list,"total_bytes":model.total_bytes,"architecture":model.architecture,"quantization":model.quantization,"fixture":synthetic_cpu,
                             "pinned":model.pinned,"provenance_check":model.provenance_check})).await.map_err(bridge_error)?
                 }
             }
@@ -1567,6 +1569,7 @@ fn capabilities() -> Value {
         "owner":"rust","coordinator":"native_kc2_loopback_fixture",
         "worker":"native_governed_mock","python_sidecar":"supervised_local_runtime","compute_onboarding":"native_lab",
         "expert_fusion_model_execution":"native_cpu_lab","native_smoke":true,"offload":"pending",
+        "native_local_evaluation":{"cuda":cfg!(windows),"mlx":cfg!(all(target_os="macos",target_arch="aarch64"))},
         "native_admin_schema":1,"legacy_gui_experiment_creation":"pending","node_delegation":false
     })
 }

@@ -70,14 +70,14 @@ function measureNodeSqlite(profile,count){
   }finally{db.close();}
 }
 
-async function measureNodeStream(dir,input,layout,stop){
+async function measureNodeStream(dir,input,layout,stop,profile){
   const store=createStreamStore(dir,{quotaBytes:layout.bytes*2});
   const usage=process.cpuUsage(), at=performance.now();
   try {
     const r=await store.receive(layout,(_part,i)=>{
       if(i===stop)throw Object.assign(Error('caught injected suspension'),{code:'STOPPED'});
-      return readStoredPart(input,layout,i);
-    },{permit:()=>layout.bytes});
+      return readStoredPart(input,layout,i,profile);
+    },{permit:()=>layout.bytes,profile});
     const upload_ms=performance.now()-at;
     const load=performance.now();
     const complete=store.file(layout);
@@ -91,7 +91,8 @@ async function measureNodeStream(dir,input,layout,stop){
     const hash=performance.now();
     const sha256=hashFile(input), sha256_ms=performance.now()-hash;
     const receipt={reused:r.reused,received:r.received,wire_bytes:layout.bytes-layout.parts.slice(0,r.reused).reduce((n,p)=>n+p.bytes,0)};
-    return {receipt,upload_ms,download_ms,sha256_ms,sha256,bytes,cpu_us:cpu(usage),peak_rss_bytes:process.resourceUsage().maxRSS*1024};
+    return {receipt,upload_ms,download_ms,sha256_ms,sha256,bytes,cpu_us:cpu(usage),peak_rss_bytes:process.resourceUsage().maxRSS*1024,
+      phases:profile??null};
   }catch(e){
     if(e.code==='STOPPED')return {error:e.code};
     throw e;
@@ -115,18 +116,30 @@ function initSource(file,bytes){
   }finally{fs.closeSync(fd);}
 }
 
-async function run(binary,dst,{big=false,largeFollowUp=false}={}){
+async function run(binary,dst,{big=false,largeFollowUp=false,targeted=false,phaseAudit=false,resume}={}){
   const bin=path.resolve(binary);
   const base=fs.realpathSync(os.tmpdir());
   const root=fs.mkdtempSync(path.join(base,'kvalah-storage-bench-'));
-  const databasePairs=largeFollowUp?0:20, transferPairs=largeFollowUp?10:5;
+  const databasePairs=largeFollowUp||targeted||phaseAudit?0:20;
+  const transferPairs=phaseAudit?4:targeted?20:largeFollowUp?10:5;
   const record={schema:1,source:process.env.KVALAH_CANDIDATE_SHA??null,host:{node:process.version,arch:process.arch,
     os:process.platform,cpu:os.cpus()[0].model},B02:[],B03:[],limits:{B02_ops:1000,B02_pairs:databasePairs,B03_pairs:transferPairs,
       order:'alternating', bootstrap_seed:20261204, bootstrap_draws:20000,
-    large_probe:big,disk_peak_bytes:big?7*1024**3:512*1024**2}};
+    large_probe:big,phase_audit:phaseAudit,disk_peak_bytes:big?7*1024**3:512*1024**2}};
   const rust=(a,b)=>call(bin,a,b);
   const node=(a,b)=>call(process.execPath,['--disable-warning=ExperimentalWarning',self,...a],b);
   try{
+    if(resume){
+      assert.ok(targeted&&!phaseAudit);
+      assert.notEqual(path.resolve(resume),path.resolve(dst));
+      const previous=JSON.parse(fs.readFileSync(resume,'utf8'));
+      assert.equal(previous.status,'FAIL');
+      assert.deepEqual(previous.limits,record.limits);
+      assert.equal(previous.source,record.source);
+      assert.deepEqual(previous.host,record.host);
+      record.B03=previous.B03;
+      record.resume_of=path.basename(resume);
+    }
     for(let pair=0;pair<databasePairs;pair++){
       const observed={};
       for(const engine of pair%2?['rust','node']:['node','rust']){
@@ -138,7 +151,7 @@ async function run(binary,dst,{big=false,largeFollowUp=false}={}){
       record.B02.push({pair,...observed});
       console.log(`B02 ${pair + 1}/${databasePairs}`);
     }
-    const sizes=largeFollowUp?[512*1024**2,2*1024**3]:[4096,2<<20,8<<20,64<<20,512*1024**2,2*1024**3];
+    const sizes=largeFollowUp||targeted||phaseAudit?[512*1024**2,2*1024**3]:[4096,2<<20,8<<20,64<<20,512*1024**2,2*1024**3];
     for(const bytes of sizes){
       const stats=fs.statfsSync(root,{bigint:true});
       const large=bytes>=512*1024**2;
@@ -150,19 +163,33 @@ async function run(binary,dst,{big=false,largeFollowUp=false}={}){
       initSource(source,bytes);
       const layout=indexStoredFile(source);
       fs.writeFileSync(manifest,JSON.stringify(layout));
-      for(let pair=0;pair<transferPairs;pair++){
+      const finished=record.B03.filter(row=>row.bytes===bytes);
+      assert.ok(finished.length<=transferPairs);
+      for(const [pair,row] of finished.entries()){
+        assert.equal(row.pair,pair);
+        assert.equal(row.status,'MEASURED');
+        for(const engine of ['rust','node']){
+          assert.equal(row[engine].sha256,layout.sha256);
+          assert.equal(row[engine].bytes,bytes);
+          assert.equal(row[engine].duplicate.receipt.wire_bytes,0);
+        }
+      }
+      for(let pair=finished.length;pair<transferPairs;pair++){
         const observations={};
         for(const engine of pair%2?['rust','node']:['node','rust']){
           const target=path.join(root,`files-${bytes}-${engine}`);
           fs.mkdirSync(target,{recursive:true});
           const args=[target,source,manifest];
-          const send=engine==='rust'?(a,b)=>rust(['stream',...a],b):(a,b)=>node(['--node-stream',...a],b);
+          const send=engine==='rust'?(a,b)=>rust([phaseAudit?'stream-profile':'stream',...a],b):
+            (a,b)=>node([phaseAudit?'--node-stream-profile':'--node-stream',...a],b);
           observations[engine]=send(args);
           assert.equal(observations[engine].sha256,layout.sha256);
           assert.equal(observations[engine].bytes,bytes);
-          const duplicate=send(args);
-          assert.equal(duplicate.receipt.wire_bytes,0);
-          observations[engine].duplicate=duplicate;
+          if(!phaseAudit){
+            const duplicate=send(args);
+            assert.equal(duplicate.receipt.wire_bytes,0);
+            observations[engine].duplicate=duplicate;
+          }
           assert.equal(path.dirname(target),root);
           assert.equal(fs.realpathSync(target),target);
           fs.rmSync(target,{recursive:true,force:true});
@@ -191,6 +218,7 @@ async function run(binary,dst,{big=false,largeFollowUp=false}={}){
     record.summary_B03=Object.fromEntries(sizes.map(size=>{
       const pairs=record.B03.filter(r=>r.bytes===size&&r.status==='MEASURED');
       if(pairs.length!==transferPairs)return [size,{n:pairs.length,status:pairs.length?'INCONCLUSIVE':'NOT RUN'}];
+      if(phaseAudit)return [size,{n:pairs.length,status:'DIAGNOSTIC'}];
       // Throughput = bytes / time. Rust >= 0.95 Node means
       // Rust time <= Node time / 0.95.
       const excess=confidenceInterval(pairs.map(p=>p.rust.upload_ms-p.node.upload_ms/.95));
@@ -206,10 +234,16 @@ async function run(binary,dst,{big=false,largeFollowUp=false}={}){
 
 const [, , mode, ...args]=process.argv;
 if(mode==='--node-db')console.log(JSON.stringify(measureNodeSqlite(args[0],1000)));
-else if(mode==='--node-stream'){
+else if(mode==='--node-stream'||mode==='--node-stream-profile'){
   const [dir,input,manifest,stop]=args;
-  console.log(JSON.stringify(await measureNodeStream(dir,input,JSON.parse(fs.readFileSync(manifest,'utf8')),Number(stop))));
+  const profile=mode.endsWith('-profile')?{directory_sync_ms:0}:undefined;
+  console.log(JSON.stringify(await measureNodeStream(dir,input,JSON.parse(fs.readFileSync(manifest,'utf8')),Number(stop),profile)));
 }else{
   const largeFollowUp=args.includes('--large-follow-up');
-  await run(mode,args[0],{big:args.includes('--large')||largeFollowUp,largeFollowUp});
+  const targeted=args.includes('--targeted-final'),phaseAudit=args.includes('--phase-audit');
+  assert.ok(!(targeted&&phaseAudit));
+  const resumeIndex=args.indexOf('--resume-targeted');
+  if(resumeIndex!==-1)assert.ok(targeted&&args[resumeIndex+1]);
+  const resume=resumeIndex===-1?undefined:args[resumeIndex+1];
+  await run(mode,args[0],{big:args.includes('--large')||largeFollowUp||targeted||phaseAudit,largeFollowUp,targeted,phaseAudit,resume});
 }

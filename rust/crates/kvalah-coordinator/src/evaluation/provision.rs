@@ -175,6 +175,44 @@ fn catalog(tx: &Connection, id: &DeviceId, dataset: &str, backend: &Backend) -> 
 }
 
 impl Coordinator {
+    /// Resolve the same pinned model and checkpoint contract for a local
+    /// evaluation. Local admission uses its own live sensors and ownership.
+    pub async fn desktop_native_evaluation_plan(
+        &self,
+        backend: Backend,
+        expert: &ExpertVersion,
+        data: &Selection,
+        split: Split,
+    ) -> Result<Value> {
+        let mlx = backend == Backend::Mlx;
+        if !matches!(backend, Backend::Cuda | Backend::Mlx) {
+            return Err(err(
+                ErrorCode::UnsupportedProtocol,
+                "choose a native evaluation backend",
+            ));
+        }
+        let (official, conversion) = self
+            .read(move |tx| {
+                Ok((
+                    model(tx, "cuda-nf4")?,
+                    mlx.then(|| model(tx, "mlx-4bit")).transpose()?,
+                ))
+            })
+            .await?;
+        let mut plan = model_plan(
+            &backend,
+            &official,
+            conversion.as_ref(),
+            expert.spec.dataset_sha256,
+            data,
+            Some(expert),
+        )?;
+        plan["operation"] = json!("evaluate");
+        plan["evaluation_mode"] = json!("paired");
+        plan["split"] = json!(split);
+        Ok(plan)
+    }
+
     async fn evaluation_plan(
         &self,
         request: &EvaluationRequest,
@@ -194,7 +232,6 @@ impl Coordinator {
         let registered = self
             .read(move |tx| catalog(tx, &lookup.0, &lookup.1, &lookup.2))
             .await?;
-        official(&registered.official)?;
         let manifest: Value = decode(&registered.manifest)?;
         if manifest["profile_id"] != PROFILE {
             return Err(err(
@@ -420,17 +457,53 @@ fn make_config(
     data: &Selection,
     expert: Option<&ExpertVersion>,
 ) -> Result<Value> {
-    let mlx = input.backend == Backend::Mlx;
+    let runtime = &registered.device.caps["runtime_check"]["evidence"];
+    if registered.device.caps["fusion_reliable_v1"] != true
+        || runtime["backend"] != json!(input.backend)
+    {
+        return Err(err(
+            ErrorCode::RuntimeMismatch,
+            "evaluation requires the verified Worker runtime",
+        ));
+    }
+    let mut f = model_plan(
+        &input.backend,
+        &registered.official,
+        registered.mlx.as_ref(),
+        registered.hash,
+        data,
+        expert,
+    )?;
+    f["operation"] = json!(input.operation);
+    f["device_id"] = json!(input.device_id);
+    f["evaluation_mode"] = json!(input.evaluation_mode);
+    f["dataset_id"] = json!(input.dataset_id);
+    f["split"] = json!(input.split);
+    f["runtime_evidence"] = runtime.clone();
+    if input.split == Split::Validation {
+        f["validation_sha256"] = f["rows_sha256"].clone();
+    }
+    f["memory_profile"] = contract::memory_profile(&f, &registered.device.caps["runtime"])?;
+    Ok(f)
+}
+
+fn model_plan(
+    backend: &Backend,
+    official_model: &Model,
+    converted: Option<&Model>,
+    dataset: Sha256Digest,
+    data: &Selection,
+    expert: Option<&ExpertVersion>,
+) -> Result<Value> {
+    official(official_model)?;
+    let mlx = *backend == Backend::Mlx;
     let variant = if mlx { "mlx-4bit" } else { "cuda-nf4" };
     let model = if mlx {
-        registered
-            .mlx
-            .as_ref()
-            .ok_or_else(|| err(ErrorCode::ModelUnverified, "MLX registry record missing"))?
+        converted.ok_or_else(|| err(ErrorCode::ModelUnverified, "MLX registry record missing"))?
     } else {
-        &registered.official
+        official_model
     };
-    let local = registered.mlx.as_ref().and_then(|m| conversion(m).ok());
+    let local = converted.and_then(|m| conversion(m).ok());
     let mismatched = || {
         err(
             ErrorCode::DatasetInvalid,
@@ -438,8 +511,8 @@ fn make_config(
         )
     };
     let cp = if let Some(e) = expert {
-        if e.spec.dataset_sha256 != registered.hash
-            || e.spec.base.backbone_sha256 != registered.official.digest
+        if e.spec.dataset_sha256 != dataset
+            || e.spec.base.backbone_sha256 != official_model.digest
             || e.spec.base.revision != REVISION
             || e.spec.base.tokenizer_sha256 != data.tokenizer
         {
@@ -452,22 +525,13 @@ fn make_config(
         }
         None
     };
-    let runtime = &registered.device.caps["runtime_check"]["evidence"];
-    if registered.device.caps["fusion_reliable_v1"] != true
-        || runtime["backend"] != json!(input.backend)
-    {
-        return Err(err(
-            ErrorCode::RuntimeMismatch,
-            "evaluation requires the verified Worker runtime",
-        ));
-    }
-    let architecture = &registered.official.manifest["architecture"];
+    let architecture = &official_model.manifest["architecture"];
     let width = architecture["hidden_size"]
         .as_u64()
         .or_else(|| expert.map(|e| e.spec.base.width));
     let intermediate = architecture["intermediate_size"].as_u64();
     let vocab = architecture["vocab_size"].as_u64();
-    let bf16 = registered.official.manifest["total_bytes"]
+    let bf16 = official_model.manifest["total_bytes"]
         .as_u64()
         .or_else(|| expert.and_then(|e| e.spec.base.parameters.checked_mul(2)));
     let (model_bytes, attestation) = if mlx {
@@ -493,21 +557,16 @@ fn make_config(
         ));
     }
     let rows = sha256(&data.bytes);
-    let mut f = json!({"operation":input.operation,"device_id":input.device_id,"backend":input.backend,
+    Ok(json!({"backend":backend,
         "model_variant":variant,"model_sha256":model.digest,"source_revision":REVISION,"source_repo":REPO,
         "quantization":if mlx{"mlx-affine-4bit-g64"}else{"cuda-nf4"},
         "model_provenance":{"model_sha256":model.digest,"source_revision":REVISION,"official_source_verified":true,
-            "official_model_sha256":registered.official.digest,"source_repo":REPO,"conversion":if mlx{"local_attestation"}else{"runtime_quantization"},
+            "official_model_sha256":official_model.digest,"source_repo":REPO,"conversion":if mlx{"local_attestation"}else{"runtime_quantization"},
             "attestation_sha256":attestation},
-        "evaluation_mode":input.evaluation_mode,"dataset_id":input.dataset_id,"expert_id":expert.map(|e|&e.id),
-        "expert_version":expert.map(|e|e.version),"dataset_manifest_sha256":registered.hash,
-        "checkpoint_sha256":cp,"split":input.split,"rows_sha256":rows,"runtime_evidence":runtime,
+        "expert_id":expert.map(|e|&e.id),
+        "expert_version":expert.map(|e|e.version),"dataset_manifest_sha256":dataset,
+        "checkpoint_sha256":cp,"rows_sha256":rows,
         "expected_rows":data.rows,"expected_supervised_tokens":data.tokens,"context":data.context,"adapter_schema":expert.map(candidate),
         "footprint":{"model_bytes":model_bytes,"width":width,"intermediate":intermediate,"vocab":vocab,"adapter_bytes":expert.map_or(0,|e|e.spec.bytes)},
-        "artifacts":[]});
-    if input.split == Split::Validation {
-        f["validation_sha256"] = json!(rows);
-    }
-    f["memory_profile"] = contract::memory_profile(&f, &registered.device.caps["runtime"])?;
-    Ok(f)
+        "artifacts":[]}))
 }

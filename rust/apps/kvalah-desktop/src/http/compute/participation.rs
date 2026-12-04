@@ -295,6 +295,7 @@ impl DesktopCompute {
             disk_available_bytes: disk_available(app).unwrap_or_default(),
             fusion_opt_in: false,
             fusion_model: None,
+            evaluation_model: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
                 Some(std::env::current_exe().map_err(|_| unavailable())?)

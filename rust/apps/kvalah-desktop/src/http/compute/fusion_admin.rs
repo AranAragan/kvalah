@@ -120,6 +120,9 @@ pub(super) async fn version_evaluate(
             "Configure the pinned local evaluator",
         )
     })?;
+    if matches!(runtime.backend.as_str(), "cuda" | "mlx") {
+        return super::native_holdout::version(app, prefs, coord, &expert, dataset, split).await;
+    }
     if model.files_digest != expert.spec.base.backbone_sha256
         || runtime.backend != "torch-cpu-test"
         || prefs.setup.profile_id != preparation::TEST_PROFILE

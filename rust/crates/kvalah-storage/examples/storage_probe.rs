@@ -257,7 +257,7 @@ fn run() -> Result<Value> {
             };
             return Ok(json!({"published":Cas::open(&path)?.publish(artifact,file)?}));
         }
-        "stream" => {
+        "stream" | "stream-profile" => {
             let source = Path::new(arg(2)?);
             let layout: StreamLayout =
                 serde_json::from_slice(&fs::read(arg(3)?).map_err(convert)?).map_err(convert)?;
@@ -270,17 +270,22 @@ fn run() -> Result<Value> {
             let mut reader = fs::File::open(source).map_err(convert)?;
             let start = Instant::now();
             let usage = kvalah_platform::process_usage().map_err(convert)?;
-            let received = store.receive(&layout, |index, part| {
-                if Some(index) == stop {
-                    return Err(error(ErrorCode::Stopped, "intentional transfer suspension"));
-                }
-                let mut data = vec![0; part.bytes as usize];
-                reader
-                    .seek(SeekFrom::Start(index as u64 * layout.chunk_bytes))
-                    .map_err(convert)?;
-                reader.read_exact(&mut data).map_err(convert)?;
-                Ok(data)
-            })?;
+            let mut timings = StreamTimings::default();
+            let received = store.receive_profiled(
+                &layout,
+                |index, part| {
+                    if Some(index) == stop {
+                        return Err(error(ErrorCode::Stopped, "intentional transfer suspension"));
+                    }
+                    let mut data = vec![0; part.bytes as usize];
+                    reader
+                        .seek(SeekFrom::Start(index as u64 * layout.chunk_bytes))
+                        .map_err(convert)?;
+                    reader.read_exact(&mut data).map_err(convert)?;
+                    Ok(data)
+                },
+                (mode == "stream-profile").then_some(&mut timings),
+            )?;
             let upload_ms = start.elapsed().as_secs_f64() * 1e3;
             let begin = Instant::now();
             let mut published = store.contents(&layout)?;
@@ -292,6 +297,7 @@ fn run() -> Result<Value> {
             let after = kvalah_platform::process_usage().map_err(convert)?;
             return Ok(
                 json!({"receipt":received,"upload_ms":upload_ms,"download_ms":download_ms,"sha256_ms":hash_ms,"sha256":sha,
+                "phases":(mode == "stream-profile").then_some(timings),
                 "bytes":bytes,"cpu_us":after.cpu_us-usage.cpu_us,"peak_rss_bytes":after.peak_rss_bytes}),
             );
         }

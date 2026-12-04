@@ -98,10 +98,29 @@ impl Coordinator {
             .as_ref()
             .ok_or_else(|| err(ErrorCode::Conflict, "Expert has no checkpoint"))?;
         let checkpoint = cp.hash.to_string();
+        let backbone = expert.spec.base.backbone_sha256;
+        let measured_model = if measurement["backend"] == "mlx" {
+            self.read(move |db| {
+                let source = evaluation::provision::model(db, "cuda-nf4")?;
+                let converted = evaluation::provision::model(db, "mlx-4bit")?;
+                evaluation::provision::official(&source)?;
+                evaluation::provision::conversion(&converted)?;
+                if source.digest != backbone {
+                    return Err(err(
+                        ErrorCode::ModelUnverified,
+                        "MLX source differs from the expert backbone",
+                    ));
+                }
+                Ok(converted.digest)
+            })
+            .await?
+        } else {
+            backbone
+        };
         if measurement["checkpoint_sha256"] != checkpoint
             || binding["checkpoint_sha256"] != checkpoint
             || binding["dataset_manifest_sha256"] != json!(expert.spec.dataset_sha256)
-            || binding["model_sha256"] != json!(expert.spec.base.backbone_sha256)
+            || binding["model_sha256"] != json!(measured_model)
             || measurement["model_sha256"] != binding["model_sha256"]
             || binding["expected_tokens"] != measurement["tokens"]
             || !measurement["tokens"].as_u64().is_some_and(|n| n > 0)

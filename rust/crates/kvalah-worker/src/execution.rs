@@ -200,6 +200,9 @@ impl Worker {
         if let Some(fixture) = self.fixture_evaluation.get() {
             return self.work_evaluation_fixture(fixture).await;
         }
+        if let Some(lane) = &self.evaluation {
+            return self.work_native_evaluation(lane).await;
+        }
         self.reconcile().await?;
         if let Some(lane) = self
             .training
@@ -388,6 +391,11 @@ impl Worker {
     }
 
     pub(super) async fn supervisor(&self) -> Result<Supervisor> {
+        if let Some(lane) = &self.evaluation {
+            return self
+                .native_evaluation_supervisor(lane, self.store.tasks.clone())
+                .await;
+        }
         let mut cfg =
             PythonConfig::new(self.config.python.clone(), self.config.python_root.clone());
         cfg.test_backend = true;
@@ -396,6 +404,21 @@ impl Worker {
             .training
             .as_ref()
             .map(|lane| lane.model.directory.clone());
+        self.spawn_supervisor(cfg).await
+    }
+
+    pub(super) async fn native_evaluation_supervisor(
+        &self,
+        lane: &crate::fusion_evaluation::NativeLane,
+        scratch: std::path::PathBuf,
+    ) -> Result<Supervisor> {
+        let mut cfg =
+            PythonConfig::new(self.config.python.clone(), self.config.python_root.clone());
+        cfg.native_evaluation = Some(lane.python(scratch));
+        self.spawn_supervisor(cfg).await
+    }
+
+    async fn spawn_supervisor(&self, mut cfg: PythonConfig) -> Result<Supervisor> {
         cfg.test_unix_guard = self.config.unix_guard.clone();
         cfg.threads = self
             .config
@@ -444,7 +467,9 @@ impl Worker {
             .training
             .as_ref()
             .filter(|_| self.fusion_consent.load(Ordering::Acquire));
-        let backend = if fusion.is_some() {
+        let backend = if let Some(lane) = &self.evaluation {
+            lane.model.backend_name()
+        } else if fusion.is_some() {
             "torch-cpu-test"
         } else {
             "mock"
@@ -480,21 +505,32 @@ impl Worker {
                 "loaded Sidecar identity does not match the configured runtime",
             )
         })?;
-        if let Some(lane) = fusion {
+        let model_digest = fusion
+            .map(|lane| lane.model.files_digest)
+            .or_else(|| self.evaluation.as_ref().map(|lane| lane.model.files_digest));
+        if let Some(digest) = model_digest {
             let python = supervisor.clone();
             let model = tokio::task::spawn_blocking(move || python.verify_fusion_model())
                 .await
                 .map_err(|_| failure(ErrorCode::Unavailable, "model verification interrupted"))??;
-            if model["files_digest"] != json!(lane.model.files_digest) {
+            if model["files_digest"] != json!(digest) {
                 return Err(failure(
                     ErrorCode::ModelUnverified,
                     "configured Fusion model files changed",
                 ));
             }
         }
+        let cuda_uuid = probe["cuda_device_uuid"].as_str().map(str::to_owned);
+        if backend == "cuda" && cuda_uuid.is_none() {
+            return Err(failure(
+                ErrorCode::RuntimeMismatch,
+                "CUDA probe omitted physical device identity",
+            ));
+        }
         Ok(Runtime {
             evidence,
             package_digest: expected,
+            cuda_uuid,
             checked_ms: wall_ms(),
             connection_epoch: self.state.lock().unwrap().snapshot.connection_epoch,
         })
@@ -506,7 +542,9 @@ impl Worker {
         self.finish_python(sidecar).await?;
         let runtime = probe?;
         let mut state = self.state.lock().unwrap();
-        let selected = if self.fusion_consent.load(Ordering::Acquire) {
+        let selected = if let Some(lane) = &self.evaluation {
+            lane.model.backend_name()
+        } else if self.fusion_consent.load(Ordering::Acquire) {
             "torch-cpu-test"
         } else {
             "mock"

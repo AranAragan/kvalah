@@ -206,11 +206,23 @@ pub(crate) fn stream(
     writer: &mut impl Write,
     max: u64,
 ) -> Result<(Sha256Digest, u64)> {
+    stream_profiled(reader, writer, max, None)
+}
+
+pub(crate) fn stream_profiled(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    max: u64,
+    mut timings: Option<&mut crate::stream_store::StreamTimings>,
+) -> Result<(Sha256Digest, u64)> {
+    use crate::stream_store::timed;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        let n = match reader.read(&mut buffer) {
+        let n = match timed(timings.as_deref_mut().map(|p| &mut p.read_ms), || {
+            reader.read(&mut buffer)
+        }) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -220,7 +232,9 @@ pub(crate) fn stream(
             .checked_add(n as u64)
             .filter(|n| *n <= max)
             .ok_or_else(|| err(ErrorCode::TooLarge, "file exceeds declared bound"))?;
-        hash.update(&buffer[..n]);
+        timed(timings.as_deref_mut().map(|p| &mut p.hash_ms), || {
+            hash.update(&buffer[..n])
+        });
         writer.write_all(&buffer[..n]).map_err(io_error)?;
     }
     Ok((Sha256Digest::from_bytes(hash.finalize().into()), bytes))

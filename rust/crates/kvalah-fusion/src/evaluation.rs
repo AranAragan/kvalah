@@ -718,7 +718,24 @@ pub fn requirements(
     calibration: Option<ApprovedCalibration<'_>>,
     now: Timestamp,
 ) -> Result<Requirements> {
-    let f = assignment.manifest();
+    plan_requirements(assignment.manifest(), calibration.map(|proof| (proof, now)))
+}
+
+/// Conservative evaluation-only estimate for a locally verified model plan.
+pub fn uncalibrated_requirements(plan: &Value) -> Result<Requirements> {
+    plan_requirements(plan, None)
+}
+
+fn plan_requirements(
+    f: &Value,
+    calibration: Option<(ApprovedCalibration<'_>, Timestamp)>,
+) -> Result<Requirements> {
+    if !matches!(f["backend"].as_str(), Some("cuda" | "mlx")) {
+        return Err(error(
+            ErrorCode::InvalidSchema,
+            "unsupported evaluation backend",
+        ));
+    }
     let footprint = &f["footprint"];
     let field = |key, min| {
         integer(&footprint[key], min)
@@ -731,7 +748,9 @@ pub fn requirements(
         field("intermediate", 1)?,
         field("vocab", 1)?,
     );
-    let context = f["context"].as_u64().expect("validated context");
+    let context = integer(&f["context"], 2)
+        .filter(|n| *n <= 8192)
+        .ok_or_else(|| error(ErrorCode::InvalidSchema, "invalid evaluation context"))?;
     let dimension = |n: u64| u128::from(n);
     let buffers = 4
         * dimension(context)
@@ -752,7 +771,7 @@ pub fn requirements(
     let cold_estimate =
         guard(dimension(model) + dimension(adapter) + buffers + 512 * u128::from(MIB))?;
     let margin = |n: u64| (512 * MIB).max((0.20 * n as f64).ceil() as u64);
-    let samples = if let Some(approved) = calibration {
+    let samples = if let Some((approved, now)) = calibration {
         let proof = approved.proof;
         if approved.trusted_at.get() == 0
             || approved.trusted_at > now

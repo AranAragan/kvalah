@@ -1,5 +1,6 @@
 use crate::JsonlDecoder;
 use kvalah_platform::{OwnedProcess, interpreter};
+use kvalah_protocol::dto::Backend;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
@@ -60,6 +61,13 @@ impl std::error::Error for Error {}
 type Reply = Result<Value, Error>;
 
 #[derive(Clone, Debug)]
+pub struct NativeEvaluation {
+    pub backend: Backend,
+    pub model: PathBuf,
+    pub scratch: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub python: PathBuf,
     pub python_root: PathBuf,
@@ -72,6 +80,8 @@ pub struct Config {
     pub test_worker_dir: Option<PathBuf>,
     /// Locally configured CPU Fusion model. Requests cannot supply an alternate model path.
     pub fusion_model_dir: Option<PathBuf>,
+    /// Trusted local paths. The evaluation contract cannot choose files or a backend.
+    pub native_evaluation: Option<NativeEvaluation>,
     /// Trusted executable that hosts the application-owned Unix sidecar guard.
     pub test_unix_guard: Option<PathBuf>,
 }
@@ -85,6 +95,7 @@ impl Config {
             test_tokenizer_dir: None,
             test_worker_dir: None,
             fusion_model_dir: None,
+            native_evaluation: None,
             test_unix_guard: None,
         }
     }
@@ -97,7 +108,11 @@ impl Config {
             return Err(Error::new("SETUP_REQUIRED"));
         }
         let mut cmd = if let Some(guard) = &self.test_unix_guard {
-            if !cfg!(unix) || !self.test_backend || !guard.is_absolute() || !guard.is_file() {
+            if !cfg!(unix)
+                || !(self.test_backend || self.native_evaluation.is_some())
+                || !guard.is_absolute()
+                || !guard.is_file()
+            {
                 return Err(Error::new("SETUP_REQUIRED"));
             }
             let mut command = Command::new(guard);
@@ -210,6 +225,31 @@ fn private_work(directory: &Path, member: &str) -> Result<PathBuf, Error> {
     directory
         .canonicalize()
         .map_err(|_| Error::new("FORBIDDEN"))
+}
+
+fn evaluation_permits(rows: u64, passes: u64, warm: bool) -> VecDeque<u64> {
+    let mut permits = VecDeque::from([0]);
+    if !warm {
+        permits.push_back(0);
+    }
+    for pass in 0..passes {
+        let first = rows * pass + 1;
+        permits.push_back(first);
+        permits.extend(first..first + rows);
+    }
+    permits.push_back(rows * passes + 1);
+    permits
+}
+
+#[test]
+fn native_evaluation_permit_order_matches_paired_and_cold_warm_runs() {
+    // Load plus warmup and the same three rows for each pass.
+    assert_eq!(
+        evaluation_permits(3, 2, true),
+        [0, 1, 1, 2, 3, 4, 4, 5, 6, 7]
+    );
+    // Cold and warm residency each use the same two-row preflight.
+    assert_eq!(evaluation_permits(2, 2, false), [0, 0, 1, 1, 2, 3, 3, 4, 5]);
 }
 struct Pending {
     tx: SyncSender<Reply>,
@@ -432,11 +472,33 @@ pub struct Supervisor {
     tokenizer: Option<PathBuf>,
     worker_tree: Option<PathBuf>,
     fusion_model: Option<PathBuf>,
+    native_evaluation: Option<NativeEvaluation>,
     test_backend: bool,
     pid: u32,
 }
 impl Supervisor {
     pub fn spawn(config: Config) -> Result<Self, Error> {
+        let native_evaluation = config
+            .native_evaluation
+            .as_ref()
+            .map(|setup| {
+                if config.test_backend
+                    || !matches!(setup.backend, Backend::Cuda | Backend::Mlx)
+                    || !setup.scratch.is_absolute()
+                    || !setup.scratch.symlink_metadata().is_ok_and(|m| m.is_dir())
+                {
+                    return Err(Error::new("SETUP_REQUIRED"));
+                }
+                Ok(NativeEvaluation {
+                    backend: setup.backend.clone(),
+                    model: local_model_directory(&setup.model)?,
+                    scratch: setup
+                        .scratch
+                        .canonicalize()
+                        .map_err(|_| Error::new("SETUP_REQUIRED"))?,
+                })
+            })
+            .transpose()?;
         let tokenizer = match &config.test_tokenizer_dir {
             Some(p) if p.is_absolute() && p.is_dir() => {
                 Some(p.canonicalize().map_err(|_| Error::new("SETUP_REQUIRED"))?)
@@ -532,6 +594,7 @@ impl Supervisor {
             tokenizer,
             worker_tree,
             fusion_model,
+            native_evaluation,
             pid,
             test_backend: config.test_backend,
         })
@@ -634,9 +697,92 @@ impl Supervisor {
     }
 
     pub fn verify_fusion_model(&self) -> Reply {
-        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let model = self
+            .fusion_model
+            .as_ref()
+            .or_else(|| self.native_evaluation.as_ref().map(|plan| &plan.model))
+            .ok_or(Error::new("FORBIDDEN"))?;
         self.begin_frame("verify_model", json!({"model_dir":model}), PermitMode::None)?
             .wait(Duration::from_secs(45))
+    }
+
+    /// Execute only the signed holdout or the evaluation memory probe. Files
+    /// must already be published in the application's private staging directory.
+    pub fn begin_native_evaluation(
+        &self,
+        directory: &Path,
+        plan: &Value,
+    ) -> Result<Request, Error> {
+        let setup = self
+            .native_evaluation
+            .as_ref()
+            .ok_or(Error::new("FORBIDDEN"))?;
+        let invalid = || Error::new("INVALID_SCHEMA");
+        let operation = plan["operation"].as_str().ok_or_else(invalid)?;
+        let mode = plan["evaluation_mode"].as_str().ok_or_else(invalid)?;
+        let split = plan["split"].as_str().ok_or_else(invalid)?;
+        let preflight = operation == "preflight";
+        if !matches!(operation, "preflight" | "evaluate")
+            || !matches!(mode, "bare" | "candidate" | "paired")
+            || !matches!(split, "validation" | "test")
+            || plan["backend"] != json!(setup.backend)
+            || (mode == "bare") != plan["adapter_schema"].is_null()
+            || !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            return Err(invalid());
+        }
+        let directory = directory
+            .canonicalize()
+            .map_err(|_| Error::new("FORBIDDEN"))?;
+        if directory.parent() != Some(&setup.scratch) {
+            return Err(Error::new("FORBIDDEN"));
+        }
+        let context = plan["context"]
+            .as_u64()
+            .filter(|n| (2..=8192).contains(n))
+            .ok_or_else(invalid)?;
+        let rows = plan["expected_rows"]
+            .as_u64()
+            .filter(|n| (1..=4096).contains(n))
+            .ok_or_else(invalid)?;
+        let tokens = plan["expected_supervised_tokens"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= rows * (context - 1))
+            .ok_or_else(invalid)?;
+        let mut paths = json!({"model_dir":setup.model});
+        if preflight {
+            if directory
+                .join("probe.safetensors")
+                .symlink_metadata()
+                .is_ok()
+            {
+                return Err(Error::new("FORBIDDEN"));
+            }
+            paths["probe_dir"] = json!(directory);
+        } else {
+            for (key, name) in [("rows", "rows.json"), ("manifest", "manifest.json")] {
+                private_work(&directory, name)?;
+                paths[key] = json!(directory.join(name));
+            }
+            if mode != "bare" {
+                private_work(&directory, "base.safetensors")?;
+                paths["checkpoint"] = json!(directory.join("base.safetensors"));
+            }
+        }
+        let passes = if mode == "paired" { 2 } else { 1 };
+        let mut permits = evaluation_permits(if preflight { 1 } else { rows }, passes, false);
+        if preflight {
+            permits.extend(evaluation_permits(1, passes, true));
+        }
+        self.begin_frame(
+            "fusion_evaluate",
+            json!({"backend":setup.backend,"operation":operation,"evaluation_mode":mode,
+                "model_files_digest":plan["model_sha256"],"adapter_schema":plan["adapter_schema"],
+                "checkpoint_sha256":plan["checkpoint_sha256"],"dataset_manifest_sha256":plan["dataset_manifest_sha256"],
+                "rows_sha256":plan["rows_sha256"],"expected_rows":rows,"expected_supervised_tokens":tokens,
+                "max_length":context,"split":split,"retain_model":false,"paths":paths}),
+            PermitMode::Sequence { steps: permits, waiting: false },
+        )
     }
 
     /// The local controller, not a remote assignment, selects this directory.

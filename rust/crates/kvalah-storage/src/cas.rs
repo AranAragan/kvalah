@@ -271,11 +271,19 @@ fn lower_hex(b: u8) -> bool {
 }
 
 pub(crate) fn verify(file: &mut File, artifact: Artifact) -> Result<()> {
+    verify_profiled(file, artifact, None)
+}
+
+pub(crate) fn verify_profiled(
+    file: &mut File,
+    artifact: Artifact,
+    timings: Option<&mut crate::stream_store::StreamTimings>,
+) -> Result<()> {
     if artifact.bytes > MAX_OBJECT || file.metadata().map_err(io_error)?.len() != artifact.bytes {
         return Err(err(ErrorCode::HashMismatch, "content length differs"));
     }
     file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    let (digest, bytes) = files::stream(file, &mut io::sink(), artifact.bytes)?;
+    let (digest, bytes) = files::stream_profiled(file, &mut io::sink(), artifact.bytes, timings)?;
     if digest != artifact.sha256 || bytes != artifact.bytes {
         return Err(err(ErrorCode::HashMismatch, "content digest differs"));
     }

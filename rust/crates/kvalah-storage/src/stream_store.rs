@@ -10,6 +10,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    time::Instant,
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024 * 1024;
@@ -113,6 +114,29 @@ pub struct StreamReceipt {
     pub wire_bytes: u64,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct StreamTimings {
+    pub read_ms: f64,
+    pub hash_ms: f64,
+    pub write_ms: f64,
+    pub data_sync_ms: f64,
+    pub ledger_replace_ms: f64,
+    pub atomic_publish_ms: f64,
+    pub directory_sync_ms: f64,
+}
+
+pub(crate) fn timed<T>(elapsed: Option<&mut f64>, operation: impl FnOnce() -> T) -> T {
+    match elapsed {
+        Some(ms) => {
+            let started = Instant::now();
+            let result = operation();
+            *ms += started.elapsed().as_secs_f64() * 1000.;
+            result
+        }
+        None => operation(),
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Ledger {
     bytes: u64,
@@ -152,7 +176,18 @@ impl StreamStore {
     pub fn receive(
         &self,
         layout: &StreamLayout,
+        fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
+    ) -> Result<StreamReceipt> {
+        self.receive_profiled(layout, fetch, None)
+    }
+
+    /// Diagnostics for the same durable receive path used by the Worker.
+    /// A supplied fetch function returns the requested bytes; its time is charged to read.
+    pub fn receive_profiled(
+        &self,
+        layout: &StreamLayout,
         mut fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
+        mut timings: Option<&mut StreamTimings>,
     ) -> Result<StreamReceipt> {
         layout.validate()?;
         // Reserve quota and serialize ledger writers across the participating
@@ -203,7 +238,10 @@ impl StreamStore {
             Err(e) if e.code == ErrorCode::Conflict => open_rw(&self.root, &partial)?,
             Err(e) => return Err(e),
         };
-        self.write_ledger(&ledger_name, &ledger)?;
+        timed(
+            timings.as_deref_mut().map(|p| &mut p.ledger_replace_ms),
+            || self.write_ledger(&ledger_name, &ledger),
+        )?;
         let mut result = StreamReceipt {
             reused: 0,
             received: 0,
@@ -215,49 +253,85 @@ impl StreamStore {
                 && file.metadata().map_err(io_error)?.len() >= offset + part.bytes
             {
                 let mut bytes = vec![0; part.bytes as usize];
-                file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-                file.read_exact(&mut bytes).map_err(io_error)?;
-                if sha256(&bytes) == part.sha256 {
+                timed(timings.as_deref_mut().map(|p| &mut p.read_ms), || {
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.read_exact(&mut bytes)
+                })
+                .map_err(io_error)?;
+                if timed(timings.as_deref_mut().map(|p| &mut p.hash_ms), || {
+                    sha256(&bytes)
+                }) == part.sha256
+                {
                     result.reused += 1;
                     continue;
                 }
             }
-            let bytes = fetch(index, part)?;
-            if bytes.len() as u64 != part.bytes || sha256(&bytes) != part.sha256 {
+            let bytes = timed(timings.as_deref_mut().map(|p| &mut p.read_ms), || {
+                fetch(index, part)
+            })?;
+            if bytes.len() as u64 != part.bytes
+                || timed(timings.as_deref_mut().map(|p| &mut p.hash_ms), || {
+                    sha256(&bytes)
+                }) != part.sha256
+            {
                 return Err(err(
                     ErrorCode::ChunkRetry,
                     "streamed artifact part digest differs",
                 ));
             }
-            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-            file.write_all(&bytes).map_err(io_error)?;
-            file.sync_all().map_err(io_error)?;
+            timed(timings.as_deref_mut().map(|p| &mut p.write_ms), || {
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(&bytes)
+            })
+            .map_err(io_error)?;
+            timed(timings.as_deref_mut().map(|p| &mut p.data_sync_ms), || {
+                file.sync_all()
+            })
+            .map_err(io_error)?;
             ledger.received.insert(index);
-            self.write_ledger(&ledger_name, &ledger)?;
+            timed(
+                timings.as_deref_mut().map(|p| &mut p.ledger_replace_ms),
+                || self.write_ledger(&ledger_name, &ledger),
+            )?;
             result.received += 1;
             result.wire_bytes += part.bytes;
         }
-        file.set_len(layout.bytes).map_err(io_error)?;
-        crate::cas::verify(
+        timed(timings.as_deref_mut().map(|p| &mut p.write_ms), || {
+            file.set_len(layout.bytes)
+        })
+        .map_err(io_error)?;
+        crate::cas::verify_profiled(
             &mut file,
             Artifact {
                 sha256: layout.sha256,
                 bytes: layout.bytes,
             },
+            timings.as_deref_mut(),
         )?;
-        file.sync_all().map_err(io_error)?;
+        timed(timings.as_deref_mut().map(|p| &mut p.data_sync_ms), || {
+            file.sync_all()
+        })
+        .map_err(io_error)?;
         drop(file);
-        match self.root.hard_link(&partial, &self.root, &digest) {
+        match timed(
+            timings.as_deref_mut().map(|p| &mut p.atomic_publish_ms),
+            || self.root.hard_link(&partial, &self.root, &digest),
+        ) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 self.contents(layout)?;
             }
             Err(e) => return Err(io_error(e)),
         }
-        files::sync_directory(&self.root)?;
+        timed(
+            timings.as_deref_mut().map(|p| &mut p.directory_sync_ms),
+            || files::sync_directory(&self.root),
+        )?;
         self.root.remove_file(&partial).map_err(io_error)?;
         self.root.remove_file(&ledger_name).map_err(io_error)?;
-        files::sync_directory(&self.root)?;
+        timed(timings.map(|p| &mut p.directory_sync_ms), || {
+            files::sync_directory(&self.root)
+        })?;
         drop(lock);
         Ok(result)
     }

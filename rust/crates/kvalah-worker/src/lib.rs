@@ -1,15 +1,17 @@
 //! Isolated Worker for the existing Coordinator HTTPS v2 protocol.
 mod delivery;
+mod evaluation_sensors;
 mod execution;
-#[cfg(feature = "fault-injection")]
 mod fusion_evaluation;
 mod fusion_training;
 mod paths;
 mod task;
 mod wire;
 
+pub use evaluation_sensors::EvaluationSample;
 #[cfg(feature = "fault-injection")]
 pub use fusion_evaluation::EvaluationFixture;
+pub use fusion_evaluation::EvaluationModel;
 pub use fusion_training::FusionModel;
 #[cfg(feature = "fuzzing")]
 pub use wire::validate_lab_pairing;
@@ -115,6 +117,9 @@ pub struct Config {
     pub fusion_opt_in: bool,
     #[serde(default)]
     pub fusion_model: Option<FusionModel>,
+    /// Explicit local opt-in to evaluation-only work on a configured physical model.
+    #[serde(default)]
+    pub evaluation_model: Option<EvaluationModel>,
     pub transfer_mode: TransferMode,
     #[serde(skip)]
     pub unix_guard: Option<PathBuf>,
@@ -165,6 +170,7 @@ pub struct Snapshot {
 struct Runtime {
     evidence: Value,
     package_digest: String,
+    cuda_uuid: Option<String>,
     checked_ms: u64,
     connection_epoch: u64,
 }
@@ -203,6 +209,7 @@ pub struct Worker {
     clock: Instant,
     charged_payload_bytes: AtomicU64,
     training: Option<fusion_training::Lane>,
+    evaluation: Option<fusion_evaluation::NativeLane>,
     fusion_consent: AtomicBool,
     traffic_day: AtomicU64,
     #[cfg(feature = "fault-injection")]
@@ -255,12 +262,24 @@ impl Worker {
             .as_ref()
             .map(|model| fusion_training::Lane::open(model, &store))
             .transpose()?;
+        let evaluation = config
+            .evaluation_model
+            .as_ref()
+            .map(|model| fusion_evaluation::NativeLane::open(model, &store))
+            .transpose()?;
+        if evaluation.is_some() && (training.is_some() || config.fusion_opt_in) {
+            return Err(failure(
+                ErrorCode::Conflict,
+                "Configure a separate evaluation-only Worker profile",
+            ));
+        }
         let consent = training.is_some() && store.fusion_consent(config.fusion_opt_in)?;
         let mut governor = Governor::new(config.policy.clone(), store.ledger()?)?;
         governor.set_online(false);
         Ok(Arc::new(Self {
             store,
             training,
+            evaluation,
             fusion_consent: AtomicBool::new(consent),
             config,
             link,
@@ -331,6 +350,11 @@ impl Worker {
     }
 
     fn checked_context(&self, evidence: Option<&Value>) -> Option<u16> {
+        if let Some(lane) = &self.evaluation {
+            return evidence
+                .is_some_and(|value| value["backend"] == json!(lane.model.backend))
+                .then_some(lane.model.max_context);
+        }
         self.local_preflight
             .get()
             .map_or(Some(512), |(fingerprint, context)| {
@@ -398,9 +422,16 @@ impl Worker {
     }
 
     pub fn set_sensors(&self, mut sample: Sensors) {
+        if self.evaluation.is_some() {
+            return;
+        }
         if sample.ram_available_bytes.is_some() && sample.ram_observed_at.is_none() {
             sample.ram_observed_at = Some(wall_ms());
         }
+        self.install_sensors(sample);
+    }
+
+    fn install_sensors(&self, sample: Sensors) {
         let mut state = self.state.lock().unwrap();
         state.governor.set_sensors(sample.clone());
         state.sensors = sample;
@@ -609,6 +640,18 @@ impl Worker {
     }
 
     async fn heartbeat(&self, session: &DeviceSession) -> WireResult<()> {
+        let evaluation = self
+            .evaluation
+            .as_ref()
+            .and_then(|lane| self.evaluation_sample(lane).ok());
+        if self.evaluation.is_some() {
+            self.install_sensors(
+                evaluation
+                    .as_ref()
+                    .map(|sample| sample.sensors.clone())
+                    .unwrap_or_default(),
+            );
+        }
         let body = {
             let mut state = self.state.lock().unwrap();
             let at = self.moment();
@@ -649,6 +692,18 @@ impl Worker {
                 .filter(|_| self.fusion_consent.load(Ordering::Acquire))
             {
                 lane.heartbeat(&mut report, &state, &self.config, probed);
+            }
+            if let Some(lane) = &self.evaluation {
+                if let Some((sample, runtime)) = evaluation
+                    .as_ref()
+                    .zip(state.runtime.as_ref())
+                    .filter(|_| probed)
+                {
+                    lane.heartbeat(&mut report, runtime, sample, state.governor.policy());
+                } else {
+                    report["capabilities"] = json!({"backend":lane.model.backend,"preflight_ok":false,"fusion_evaluation_v1":false});
+                    report["status"]["eligible"] = json!(false);
+                }
             }
             report
         };
