@@ -10,6 +10,16 @@ export function startPhysicalManagedWorker(settings, startup) {
   assert.match(binary_sha256,/^[a-f0-9]{64}$/);
   assert.ok(Number.isInteger(port)&&port>=1024&&port<=65535);
   assert.ok(typeof local_ip==='string'&&typeof python==='string');
+  const launch=[
+    "$ErrorActionPreference='Stop'",
+    "$payload=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/"+run+"/payload'",
+    "$boot=Join-Path $payload 'disposable-startup.json'",
+    "$script=Join-Path $payload 'physical-managed-worker.mjs'",
+    "$node=(Get-Command node.exe).Source",
+    "& $node $script $payload $boot > (Join-Path $payload 'worker-observations.jsonl') 2> (Join-Path $payload 'worker-diagnostics.log')",
+    "exit $LASTEXITCODE",
+  ].join('\n');
+  const launchArgs=Buffer.from(launch,'utf16le').toString('base64');
   const cmd=[
     "$ErrorActionPreference='Stop'",
     "$ProgressPreference='SilentlyContinue'",
@@ -23,12 +33,12 @@ export function startPhysicalManagedWorker(settings, startup) {
     "$startup=[Console]::In.ReadLine()",
     "if (!$startup -or $startup.Length -gt 32768) {throw 'Invalid fixture startup'}",
     "[IO.File]::WriteAllText($boot,$startup,[Text.UTF8Encoding]::new($false))",
-    "$node=(Get-Command node.exe).Source",
-    "$script=Join-Path $payload 'physical-managed-worker.mjs'",
-    "$q=[char]34",
-    "$argv=@(($q+$script+$q),($q+$payload+$q),($q+$boot+$q))",
-    "$started=Start-Process -FilePath $node -ArgumentList $argv -WorkingDirectory $payload -WindowStyle Hidden -RedirectStandardOutput (Join-Path $payload 'worker-observations.jsonl') -RedirectStandardError (Join-Path $payload 'worker-diagnostics.log') -PassThru",
-    "[pscustomobject]@{pid=$started.Id;host=$env:COMPUTERNAME;source=$source;worker_sha256=$workerHash} | ConvertTo-Json -Compress",
+    "$shell=(Get-Command powershell.exe).Source",
+    "$hidden=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}",
+    "$command=([char]34+$shell+[char]34+' -NoProfile -NonInteractive -EncodedCommand "+launchArgs+"')",
+    "$started=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command;CurrentDirectory=$payload;ProcessStartupInformation=$hidden}",
+    "if ($started.ReturnValue -ne 0) {throw ('Local Worker launch returned '+$started.ReturnValue)}",
+    "[pscustomobject]@{pid=$started.ProcessId;host=$env:COMPUTERNAME;source=$source;worker_sha256=$workerHash;launch='local_cim'} | ConvertTo-Json -Compress",
   ].join('\n');
   const args=['-b',local_ip,'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
     '-o','ConnectionAttempts=1',target,'powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',
