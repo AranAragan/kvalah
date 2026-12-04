@@ -16,7 +16,10 @@ use rustls::pki_types::ServerName;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -216,6 +219,7 @@ pub struct Client {
     closed: CancellationToken,
     traffic: Option<TrafficController>,
     local: Option<Ipv4Addr>,
+    received: AtomicU64,
 }
 impl Client {
     pub fn new(endpoint: &str, pin: &str, limits: Limits) -> Result<Arc<Self>, TransportError> {
@@ -281,14 +285,34 @@ impl Client {
             closed: CancellationToken::new(),
             traffic,
             local,
+            received: AtomicU64::new(0),
         }))
     }
     pub fn close(&self) {
         self.closed.cancel();
+        self.reset_path();
+    }
+
+    pub fn reset_path(&self) {
         self.control.idle.lock().expect("control pool").clear();
         self.data.idle.lock().expect("data pool").clear();
+        if let Some(traffic) = &self.traffic {
+            traffic.reset();
+        }
     }
-    async fn connect(&self, timings: &mut Timings) -> Result<Socket, TransportError> {
+
+    pub fn receive_progress(&self) -> (bool, u64) {
+        (
+            self.data.limits.available_permits() == 0,
+            self.received.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn connect(
+        &self,
+        timings: &mut Timings,
+        channel: Channel,
+    ) -> Result<Socket, TransportError> {
         let start = Instant::now();
         let stream = connect_tcp(
             lookup_host((self.host.as_str(), self.port)),
@@ -298,6 +322,18 @@ impl Client {
         .await
         .map_err(|error| error.during(Phase::Connect))?;
         timings.connect = Some(start.elapsed());
+        if channel == Channel::Data
+            && self
+                .traffic
+                .as_ref()
+                .is_some_and(TrafficController::is_automatic)
+        {
+            socket2::SockRef::from(&stream)
+                .set_send_buffer_size(8 * 1024)
+                .map_err(|_| {
+                    TransportError::local(Diagnostic::ConnectionReset).during(Phase::Connect)
+                })?;
+        }
         stream
             .set_nodelay(true)
             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
@@ -484,12 +520,12 @@ impl Client {
             .lock()
             .expect("idle pool")
             .pop()
-            .filter(|s| s.send.is_ready());
+            .filter(|s| !s.send.is_closed());
         let reused = reused_socket.is_some();
         let mut timings = Timings::default();
         let mut socket = match reused_socket {
             Some(sock) => sock,
-            None => self.connect(&mut timings).await?,
+            None => self.connect(&mut timings, channel).await?,
         };
         let started = Instant::now();
         let headers_budget = if upload.is_some() {
@@ -497,12 +533,13 @@ impl Client {
         } else {
             self.limits.response
         };
-        let response = timeout(headers_budget, socket.send.send_request(req))
-            .await
-            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
-            .map_err(|_| {
-                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
-            })?;
+        let response = timeout(headers_budget, async {
+            socket.send.ready().await?;
+            socket.send.send_request(req).await
+        })
+        .await
+        .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
+        .map_err(|_| TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers))?;
         timings.headers = started.elapsed();
         let (meta, mut incoming) = response.into_parts();
         let status = meta.status.as_u16();
@@ -564,6 +601,10 @@ impl Client {
                             .write_all(&chunk)
                             .await
                             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+                        if channel == Channel::Data {
+                            self.received
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -573,6 +614,11 @@ impl Client {
             TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body)
         })??;
         timings.body = started.elapsed();
+        if status < 300
+            && let Some(traffic) = upload
+        {
+            traffic.observe_upload_ack(body.bytes as u64, timings.headers);
+        }
         {
             let mut idle = pool.idle.lock().expect("idle pool");
             if !self.closed.is_cancelled()

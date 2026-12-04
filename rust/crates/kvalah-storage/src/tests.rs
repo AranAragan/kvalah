@@ -603,6 +603,80 @@ fn staging_protects_other_layouts_and_resumes_after_quota_rejection() {
     assert!(store.contents(&b).is_ok());
 }
 
+#[test]
+fn cache_collection_respects_open_verified_readers_and_explicit_retirement() {
+    const BYTES: u64 = 256 << 10;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let file = |value| {
+        let data = vec![value; BYTES as usize];
+        let layout =
+            StreamLayout::index_with_parts(&mut std::io::Cursor::new(&data), BYTES, BYTES).unwrap();
+        (layout, data)
+    };
+    let (a, first) = file(1);
+    let (b, second) = file(2);
+    let cache = StreamStore::open_staging(temp.path(), BYTES).unwrap();
+    cache.receive(&a, |_, _| Ok(first.clone())).unwrap();
+    let deny = |cache: &StreamStore| {
+        assert_eq!(
+            cache
+                .receive(&b, |_, _| panic!("cannot reserve under pressure"))
+                .unwrap_err()
+                .code,
+            ErrorCode::DiskSpace
+        );
+    };
+    deny(&cache);
+    let mut reader = cache.contents(&a).unwrap();
+    cache.retire(&a).unwrap();
+    let reopened = StreamStore::open_staging(temp.path(), BYTES).unwrap();
+    deny(&reopened);
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut data).unwrap();
+    assert_eq!(data, first);
+    drop(reader);
+    reopened.receive(&b, |_, _| Ok(second.clone())).unwrap();
+    assert_eq!(reopened.contents(&a).unwrap_err().code, ErrorCode::NotFound);
+    assert!(reopened.contents(&b).is_ok());
+}
+
+#[test]
+fn a_finer_signed_layout_reuses_only_durable_ranges_after_restart() {
+    const PART: u64 = 256 << 10;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let input: Vec<u8> = (0..4 * PART).map(|i| (i / PART) as u8).collect();
+    let index = |part| {
+        StreamLayout::index_with_parts(&mut std::io::Cursor::new(&input), 4 * PART, part).unwrap()
+    };
+    let older = index(PART * 2);
+    let fine = index(PART);
+    assert_eq!(older.sha256, fine.sha256);
+    let old = StreamStore::open_staging(temp.path(), 4 * PART).unwrap();
+    assert_eq!(
+        old.receive(&older, |slot, _| {
+            if slot == 0 {
+                Ok(input[..(PART * 2) as usize].to_vec())
+            } else {
+                Err(err(ErrorCode::Stopped, "controlled disconnect"))
+            }
+        })
+        .unwrap_err()
+        .code,
+        ErrorCode::Stopped
+    );
+    drop(old);
+    let resumed = StreamStore::open_staging(temp.path(), 4 * PART).unwrap();
+    let mut requested = Vec::new();
+    let got = resumed
+        .receive(&fine, |slot, _| {
+            requested.push(slot);
+            Ok(input[slot * PART as usize..(slot + 1) * PART as usize].to_vec())
+        })
+        .unwrap();
+    assert_eq!(requested, [2, 3]);
+    assert_eq!(got.reused, 2);
+}
+
 #[cfg(unix)]
 #[test]
 fn cas_refuses_bucket_symlinks() {

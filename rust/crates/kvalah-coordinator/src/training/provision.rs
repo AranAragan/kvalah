@@ -491,6 +491,19 @@ impl Coordinator {
         let tokenizer = base.spec.base.tokenizer_sha256;
         let cas = self.cas.clone();
         let mut parent = registry.open_checkpoint(&base).await?;
+        let preferred = if request.adaptive {
+            let devices = request.workers.clone();
+            let at = self.now();
+            self.read(move |db| {
+                devices.iter().try_fold(4_u64 << 20, |part, id| {
+                    let q = Device::get(db, id, false)?.network_quality(at);
+                    Ok(part.min(q.preferred_part_bytes()))
+                })
+            })
+            .await?
+        } else {
+            4 << 20
+        };
         let (validation, data, file) = tokio::task::spawn_blocking(move || {
             let read = |digest| read_shard(&cas, digest);
             let validation = select_for_evaluation(&manifest, pin, Split::Validation, read)?;
@@ -519,7 +532,7 @@ impl Coordinator {
                     "Train budget cannot fill one optimizer step per Worker",
                 )
             })?;
-            let file = StreamLayout::index(&mut parent, 32 << 30)?;
+            let file = StreamLayout::index_preferred(&mut parent, 32 << 30, preferred)?;
             Ok::<_, KvalahError>((validation, data, file))
         })
         .await

@@ -39,6 +39,37 @@ pub struct NetworkEstimate {
 }
 
 impl NetworkQuality {
+    /// Used only when preparing a new layout. A confirmed grant always keeps
+    /// its original hashes and boundaries.
+    pub fn preferred_part_bytes(self) -> u64 {
+        if self.age_ms >= crate::admission::HEARTBEAT_LIMIT_MS || self.samples < 5 || self.parts < 3
+        {
+            return 4 << 20;
+        }
+        let Some(p95) = self.rtt_p95_ms else {
+            return 4 << 20;
+        };
+        if !self
+            .rtt_p99_ms
+            .is_some_and(|tail| (p95..=5000).contains(&tail))
+        {
+            return 4 << 20;
+        }
+        let latency_cap = match p95 {
+            0..=199 => 4 << 20,
+            200..=799 => 1 << 20,
+            _ => 512 << 10,
+        };
+        let paced_cap = self
+            .goodput_bytes_s
+            .filter(|rate| *rate > 0)
+            .map_or(4 << 20, |rate| rate.saturating_mul(8));
+        [4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10]
+            .into_iter()
+            .find(|&width| width <= latency_cap.min(paced_cap))
+            .unwrap_or(256 << 10)
+    }
+
     /// Defer a new bulk assignment only when several successful parts support
     /// an estimate above twice the remaining budget. A marginal or unknown
     /// path does not override resource admission, and active leases stay put.
@@ -118,6 +149,22 @@ impl NetworkQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_high_latency_selects_smaller_future_parts() {
+        let mut observation = NetworkQuality {
+            age_ms: 30,
+            samples: 8,
+            parts: 3,
+            rtt_p95_ms: Some(970),
+            rtt_p99_ms: Some(1050),
+            goodput_bytes_s: Some(128_000),
+            ..NetworkQuality::default()
+        };
+        assert_eq!(observation.preferred_part_bytes(), 512 << 10);
+        observation.age_ms = crate::admission::HEARTBEAT_LIMIT_MS;
+        assert_eq!(observation.preferred_part_bytes(), 4 << 20);
+    }
 
     #[test]
     fn defers_bulk_only_on_sustained_large_overrun() {

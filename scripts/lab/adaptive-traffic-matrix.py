@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 
 
 def inside(parent, settings, work, evidence, args):
@@ -24,14 +25,24 @@ def inside(parent, settings, work, evidence, args):
                "--transfer-limit", str(args.deadline), "--deadline", str(args.deadline + 20)]
     if args.mode in ("fixed", "adaptive"):
         command.extend(["--pacing", args.mode, "--bits", str(args.bps)])
-    result = subprocess.run(command, capture_output=True, text=True,
-                            env={**os.environ, "KVALAH_LAB_PROFILE_PHASES": "1"})
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env={**os.environ, "KVALAH_LAB_PROFILE_PHASES": "1"}) as harness:
+        # The harness creates its own output directory. The separate file
+        # keeps transport evidence even during a cancellation or deadline.
+        sample = Path(evidence).with_name(Path(evidence).name + "-tcp.log")
+        with sample.open("x") as sockets:
+            while harness.poll() is None:
+                sockets.write(f"{time.time_ns() // 1_000_000}\n")
+                sockets.flush()
+                subprocess.run(["ss", "-ntim"], stdout=sockets, check=True)
+                time.sleep(2)
+        _stdout, error = harness.communicate()
     qdisc = subprocess.check_output(["tc", "-s", "qdisc", "show", "dev", "lo"], text=True)
-    if result.returncode == 0:
+    if harness.returncode == 0:
         contents = json.loads((Path(evidence) / "result.json").read_text(encoding="utf-8"))
         row = contents.get("control") or contents["observations"]["adaptive"]
     else:
-        row = {"status": "INCOMPLETE", "stderr": result.stderr, "exit": result.returncode}
+        row = {"status": "INCOMPLETE", "stderr": error, "exit": harness.returncode}
     print(json.dumps({**row, "qdisc": qdisc}))
 
 

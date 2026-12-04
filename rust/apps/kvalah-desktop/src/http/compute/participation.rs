@@ -212,7 +212,7 @@ fn invitation_target(invitation: &str) -> ApiResult<(String, String)> {
     let endpoint = fields.get("e").ok_or_else(invalid)?;
     let pin = fields.get("fp").ok_or_else(invalid)?;
     let target = url::Url::parse(endpoint).map_err(|_| invalid())?;
-    if !matches!(target.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+    if !matches!(target.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback() || ip.is_private())
         || target.scheme() != "https"
         || !matches!(target.path(), "/" | "")
         || !target.username().is_empty()
@@ -222,7 +222,7 @@ fn invitation_target(invitation: &str) -> ApiResult<(String, String)> {
     {
         return Err(domain(
             ErrorCode::ForbiddenScope,
-            "Use a pinned loopback Coordinator in this experimental profile",
+            "Use a pinned Coordinator on loopback or a private LAN address",
         ));
     }
     Ok((

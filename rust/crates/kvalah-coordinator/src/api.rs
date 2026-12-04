@@ -21,6 +21,7 @@ pub enum Route<'a> {
     DeviceState,
     Session,
     Heartbeat,
+    LinkSample,
     Claim,
     Task(&'a str, &'static str),
     Artifact(&'a str),
@@ -74,6 +75,7 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::GET, "/v2/devices/state") => DeviceState,
         (&Method::POST, "/v2/devices/session") => Session,
         (&Method::POST, "/v2/devices/heartbeat") => Heartbeat,
+        (&Method::POST, "/v2/devices/link-sample") => LinkSample,
         (&Method::POST, "/v2/tasks/claim") => Claim,
         (&Method::POST, "/v2/updates") => Declare,
         (&Method::POST, "/v2/fusion/evaluation/claim") => EvaluationClaim,
@@ -171,6 +173,7 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
 impl Route<'_> {
     fn ingress(self) -> Ingress {
         let body_limit = match self {
+            Self::LinkSample => 1024,
             Self::Content(_) => MAX_UPDATE,
             Self::Part(_, _) | Self::TrainingUploadPart(_, _) => 4 * 1024 * 1024,
             Self::Training(_, "begin") => 256 * 1024,
@@ -297,6 +300,9 @@ impl Coordinator {
         let route = route(request.method(), path);
         if route == Live {
             let mut features = vec!["chunked-update-v1"];
+            if traffic.is_some() {
+                features.push("adaptive-traffic-v1");
+            }
             if self.evaluation_enabled.load(Ordering::Acquire) {
                 features.push("fusion-evaluation-v1");
             }
@@ -365,6 +371,31 @@ impl Coordinator {
                     pacer.observe_tail(Duration::from_millis(median), Duration::from_millis(tail));
                 }
                 reply
+            }
+            LinkSample => {
+                let input = body()?;
+                let session = input["session_id"].as_str().map(str::to_owned);
+                let source = device.clone();
+                self.read(move |tx| {
+                    Device::get(tx, &device, false)?.check_session(session.as_deref())?;
+                    Ok(())
+                })
+                .await?;
+                if let Some(pacer) = traffic
+                    && self.now().abs_diff(stamp) <= 2500
+                    && let (Some(ms), Some(bytes), Some(rtt)) = (
+                        input["interval_ms"].as_u64(),
+                        input["payload_bytes"].as_u64(),
+                        input["control_rtt_ms"].as_u64(),
+                    )
+                    && (150..=2500).contains(&ms)
+                    && rtt <= 2500
+                    && bytes <= 64 * 1024 * 1024
+                {
+                    pacer.observe_delivery_from(source.as_str(), bytes, Duration::from_millis(ms));
+                    pacer.observe_control(Duration::from_millis(rtt));
+                }
+                json!({"ok":true})
             }
             Claim => self.claim(device, body()?).await?,
             EvaluationClaim => self.evaluation_claim(device, body()?).await?,

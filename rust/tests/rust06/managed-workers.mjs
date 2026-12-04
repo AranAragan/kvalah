@@ -25,7 +25,7 @@ import {checkedRuntimeProbe} from '../../../compute/fusion/runtime-evidence.mjs'
 import {verifyJSON} from '../../../compute/protocol/sign.mjs';
 import {sha256} from '../../../compute/protocol/hash.mjs';
 
-const [coordinatorBin,workerBin,coordinator,implementation,output,fixture='smoke']=process.argv.slice(2);
+const [coordinatorBin,workerBin,coordinator,implementation,output,fixture='smoke',privateBind]=process.argv.slice(2);
 assert.ok(['Node','Rust'].includes(coordinator)&&['Node','Rust'].includes(implementation));
 assert.ok(['smoke','repeat-token'].includes(fixture));
 process.env.CUDA_VISIBLE_DEVICES='-1';
@@ -38,7 +38,8 @@ const rt={python:process.env.KVALAH_COMPUTE_PYTHON,backend:'torch-cpu-test',mode
 const positive=fixture==='repeat-token';
 const training={optimizer:'adamw',lr:positive?0.05:0.001,local_steps:positive?8:2,grad_accum:1,clip:1};
 const expectedTokens=positive?48:37;
-const result={coordinator,worker:implementation,fixture,execution:'synthetic tiny model, existing torch CPU Sidecar',physical:false};
+const result={coordinator,worker:implementation,fixture,execution:'synthetic tiny model, existing torch CPU Sidecar',
+  physical:false,commit:process.env.KVALAH_CANDIDATE_SHA??null,bind:privateBind?'private_ipv4':'loopback'};
 let server,client,timer,db;
 const report=()=>{if(output)fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');};
 async function until(fn,description,ms=60000){
@@ -84,7 +85,8 @@ try{
   let pairing,approve,device,preview,start,runId;
   const rust=coordinator==='Rust';
   if(rust){
-    server=await lab(coordinatorBin,profile,{mode:'open',identity:initial.identity});
+    server=await lab(coordinatorBin,profile,{mode:'open',
+      identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})}});
     await server.command({op:'enable_fusion_training'});
     pairing=pairingString({...server,code:(await server.command({op:'pair'})).code});
     approve=id=>server.command({op:'approve',device:id});
@@ -92,7 +94,7 @@ try{
     runId=randomUUID();
   }else{
     server=createCoordinatorService({dir:path.join(profile,'coordinator'),evaluator:()=>rt});
-    await server.start({bindIp:'127.0.0.1',port:0});
+    await server.start({bindIp:privateBind??'127.0.0.1',port:0});
     pairing=server.createPairing().pairing;approve=id=>server.coord.approveDevice(id);device=id=>server.coord.listDevices().find(d=>d.id===id);
   }
   let id,sample,recover,dropped=false;

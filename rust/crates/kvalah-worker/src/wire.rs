@@ -39,11 +39,15 @@ pub(crate) fn random<const N: usize>() -> WireResult<[u8; N]> {
     Ok(bytes)
 }
 
-fn check_local_origin(origin: &str) -> WireResult<()> {
+fn coordinator_origin(origin: &str) -> WireResult<bool> {
     let parsed = Url::parse(origin).map_err(|_| invalid())?;
+    if parsed.scheme() != "https" {
+        return Err(invalid());
+    }
     match parsed.host() {
-        Some(Host::Ipv4(ip)) if ip.is_loopback() => Ok(()),
-        Some(Host::Ipv6(ip)) if ip.is_loopback() => Ok(()),
+        Some(Host::Ipv4(ip)) if ip.is_loopback() => Ok(false),
+        Some(Host::Ipv6(ip)) if ip.is_loopback() => Ok(false),
+        Some(Host::Ipv4(ip)) if ip.is_private() => Ok(true),
         _ => Err(TransportError::new(Diagnostic::Unknown, "FORBIDDEN_SCOPE")),
     }
 }
@@ -85,7 +89,7 @@ impl Invitation {
         let [Some(origin), Some(pin), Some(code)] = fields else {
             return Err(invalid());
         };
-        check_local_origin(&origin)?;
+        coordinator_origin(&origin)?;
         let code: String = code
             .chars()
             .filter(char::is_ascii_alphanumeric)
@@ -123,6 +127,7 @@ pub(crate) struct Remote {
     pub chunked: AtomicBool,
     pub training: AtomicBool,
     pub evaluation: AtomicBool,
+    pub link_sampling: AtomicBool,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
 }
@@ -157,11 +162,12 @@ impl Remote {
         keys: Keys,
         bits_per_second: Option<u64>,
     ) -> WireResult<Self> {
-        check_local_origin(origin)?;
+        let lan = coordinator_origin(origin)?;
         use kvalah_transport::traffic::{Pacing, TrafficController};
         let traffic = bits_per_second
             .map(|bits| TrafficController::new(bits, Pacing::Adaptive))
-            .transpose()?;
+            .transpose()?
+            .or_else(|| lan.then(TrafficController::automatic));
         Ok(Self {
             wire: Client::new_with_traffic(origin, pin, Limits::default(), traffic)?,
             data: Arc::new(DataTransfer::default()),
@@ -171,6 +177,7 @@ impl Remote {
             chunked: AtomicBool::new(false),
             training: AtomicBool::new(false),
             evaluation: AtomicBool::new(false),
+            link_sampling: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
         })
@@ -182,6 +189,15 @@ impl Remote {
 
     pub fn close(&self) {
         self.wire.close();
+    }
+
+    pub fn reset_path(&self) {
+        self.wire.reset_path();
+        self.data.reset_path();
+    }
+
+    pub fn receive_progress(&self) -> (bool, u64) {
+        self.wire.receive_progress()
     }
 
     pub fn network_report(&self) -> Value {
@@ -213,6 +229,14 @@ impl Remote {
         }
         self.offset_ms
             .store(server.get() as i64 - midpoint as i64, Ordering::Release);
+        self.link_sampling.store(
+            reply["features"].as_array().is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature == "adaptive-traffic-v1")
+            }),
+            Ordering::Release,
+        );
         self.chunked.store(
             reply["features"]
                 .as_array()

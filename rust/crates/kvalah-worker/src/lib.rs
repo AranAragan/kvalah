@@ -497,7 +497,7 @@ impl Worker {
             return Err(failure(ErrorCode::Conflict, "Worker already started"));
         }
         self.state.lock().unwrap().snapshot.live = true;
-        tokio::join!(self.run_connection(), self.run_work());
+        tokio::join!(self.run_connection(), self.run_work(), self.report_link());
         self.remote.close();
         let mut state = self.state.lock().unwrap();
         state.snapshot.live = false;
@@ -587,6 +587,9 @@ impl Worker {
                 if error.code == "SESSION_REQUIRED" {
                     self.session.lock().unwrap().take();
                 }
+                if failures == 1 {
+                    self.remote.reset_path();
+                }
                 let sample = wire::random()
                     .map(u16::from_le_bytes)
                     .unwrap_or(u16::MAX / 2);
@@ -629,6 +632,42 @@ impl Worker {
                 _ = self.wake.notified()=>{},
                 _ = tokio::time::sleep(cadence)=>{},
             }
+        }
+    }
+
+    async fn report_link(&self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let (active, bytes) = self.remote.receive_progress();
+            if !active || !self.remote.link_sampling.load(Ordering::Acquire) {
+                previous = None;
+                continue;
+            }
+            let Ok(session) = self.session() else {
+                continue;
+            };
+            let now = Instant::now();
+            let mut sample = json!({"session_id":session});
+            if let Some((at, before, rtt)) = previous {
+                sample["interval_ms"] = json!(now.saturating_duration_since(at).as_millis() as u64);
+                sample["payload_bytes"] = json!(bytes.saturating_sub(before));
+                sample["control_rtt_ms"] = json!(rtt);
+            }
+            let result = tokio::time::timeout(
+                Duration::from_millis(2500),
+                self.remote
+                    .post("/v2/devices/link-sample", sample, &self.stop),
+            )
+            .await;
+            previous =
+                matches!(result, Ok(Ok(_))).then(|| (now, bytes, now.elapsed().as_millis() as u64));
         }
     }
 

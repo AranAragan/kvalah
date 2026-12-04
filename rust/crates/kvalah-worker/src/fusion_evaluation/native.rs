@@ -445,7 +445,7 @@ impl Worker {
             let bytes = layout.bytes;
             let file = self
                 .receive_artifact(
-                    layout,
+                    layout.clone(),
                     slot,
                     32 << 30,
                     &lease.stop,
@@ -475,6 +475,8 @@ impl Worker {
                 ));
             }
             out.flush().await.map_err(disk)?;
+            out.sync_all().await.map_err(disk)?;
+            self.retire_artifact(&layout, slot, 32 << 30).await;
         }
         Ok(())
     }

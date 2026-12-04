@@ -295,24 +295,18 @@ impl Worker {
         job: &Assignment,
         layout: &StreamLayout,
         slot: &'static str,
+        stop: &kvalah_transport::CancellationToken,
+        remaining: impl Fn() -> Result<std::time::Duration>,
     ) -> Result<Vec<u8>> {
-        let expires: u64 = field(&job.value["expires"])?;
         let file = self
             .receive_artifact(
                 layout.clone(),
                 slot,
                 ARTIFACT_LIMIT,
-                &self.stop,
+                stop,
                 || {
                     self.training_allowed()?;
-                    let remaining = expires.saturating_sub(self.remote.now());
-                    if remaining == 0 {
-                        return Err(failure(
-                            ErrorCode::LeaseExpired,
-                            "Training download lease expired",
-                        ));
-                    }
-                    Ok(std::time::Duration::from_millis(remaining))
+                    remaining()
                 },
                 |part| job.url(&format!("parts/{}", part.sha256)),
             )

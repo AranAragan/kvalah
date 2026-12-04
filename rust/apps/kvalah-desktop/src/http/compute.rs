@@ -1,4 +1,4 @@
-//! Native Desktop bridge to the experimental loopback Coordinator.
+//! Native Desktop bridge to the experimental HTTPS Coordinator.
 mod composition;
 mod datasets;
 mod evaluation;
@@ -211,6 +211,7 @@ struct Lab {
     endpoint: String,
     fingerprint: String,
     project: String,
+    bind_ip: std::net::Ipv4Addr,
     port: u16,
     fusion_generation: Option<fusion_generation::Fixture>,
     generator: Arc<Semaphore>,
@@ -561,13 +562,25 @@ impl DesktopCompute {
         input: &Value,
     ) -> ApiResult<Lab> {
         let fixture = self.fixture(app)?;
-        if let Some(ip) = input.get("bind_ip")
-            && ip != "127.0.0.1"
-        {
+        let bind = match input.get("bind_ip") {
+            Some(value) if value == "auto" => kvalah_inference::lan::active_interfaces()
+                .await
+                .map_err(|_| unavailable())?
+                .into_iter()
+                .map(|interface| interface.address)
+                .find(std::net::Ipv4Addr::is_private)
+                .ok_or_else(unavailable)?,
+            Some(value) => value
+                .as_str()
+                .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                .ok_or_else(invalid)?,
+            None => std::net::Ipv4Addr::LOCALHOST,
+        };
+        if !bind.is_loopback() && !bind.is_private() {
             return Err(error(
                 StatusCode::FORBIDDEN,
                 "FORBIDDEN_SCOPE",
-                "The laboratory Coordinator binds only to IPv4 loopback",
+                "Choose a local loopback or private IPv4 Coordinator address",
             ));
         }
         let port = match input.get("port") {
@@ -586,20 +599,22 @@ impl DesktopCompute {
             .map(|byte| format!("{byte:02X}"))
             .collect::<Vec<_>>()
             .join(":");
-        let listener = TcpListener::bind(("127.0.0.1", port))
+        let listener = TcpListener::bind((bind, port))
             .await
             .map_err(|_| unavailable())?;
-        let mut server = LocalServer::new(
-            listener,
-            CertificateDer::from(cert),
-            PrivatePkcs8KeyDer::from(key).into(),
-            Limits {
-                max_headers: 40,
-                read: Duration::from_secs(60),
-                response: Duration::from_secs(10),
-                ..Limits::default()
-            },
-        )
+        let cert = CertificateDer::from(cert);
+        let key = PrivatePkcs8KeyDer::from(key).into();
+        let limits = Limits {
+            max_headers: 40,
+            read: Duration::from_secs(60),
+            response: Duration::from_secs(10),
+            ..Limits::default()
+        };
+        let mut server = if bind.is_private() {
+            LocalServer::new_private_coordinator(listener, cert, key, limits)
+        } else {
+            LocalServer::new(listener, cert, key, limits)
+        }
         .map_err(|_| invalid())?
         .with_header_timeout(Duration::from_secs(8))
         .map_err(|_| invalid())?;
@@ -664,6 +679,7 @@ impl DesktopCompute {
             fingerprint,
             project: fixture.project,
             port: address.port(),
+            bind_ip: bind,
             fusion_generation: fixture.fusion_generation,
             generator: Arc::new(Semaphore::new(1)),
             smoke_gate,
@@ -1271,7 +1287,7 @@ impl DesktopCompute {
                     .desktop_catalog()
                     .await
                     .map_err(bridge_error)?;
-                catalog["info"] = json!({"running":true,"endpoint":lab.endpoint,"bind_ip":"127.0.0.1",
+                catalog["info"] = json!({"running":true,"endpoint":lab.endpoint,"bind_ip":lab.bind_ip,
                     "port":lab.port,"fingerprint":lab.fingerprint,"project_id":lab.project});
                 catalog["self_device"] =
                     json!(state.worker.as_ref().map(|worker| worker.runtime.device()));
@@ -1350,7 +1366,7 @@ impl DesktopCompute {
             "profile":setup.profile_view(),
             "runtime":setup.runtime,"model":setup.model,"preflight":setup.preflight,"link":link,"identity":participation.link.as_ref().map(|link|json!({"device_id":link.device_id})),"worker":worker,
             "local_memory_profiles":mlx_preflight::record(app, setup)?,"local_memory_preflight_running":state.mlx_probe.is_some(),
-            "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1"],
+            "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1","auto"],
             "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
             "capabilities":capabilities()
         }))

@@ -272,8 +272,20 @@ impl Coordinator {
         Ok((config, manifest, data, expert))
     }
 
+    async fn preferred_evaluation_part(&self, device: &DeviceId) -> Result<u64> {
+        let device = device.clone();
+        let at = self.now();
+        self.read(move |db| {
+            Ok(Device::get(db, &device, false)?
+                .network_quality(at)
+                .preferred_part_bytes())
+        })
+        .await
+    }
+
     pub async fn preview_evaluation(&self, request: EvaluationRequest) -> Result<Value> {
         let (mut config, manifest, data, expert) = self.evaluation_plan(&request).await?;
+        let preferred = self.preferred_evaluation_part(&request.device_id).await?;
         let mut artifacts = Vec::new();
         if request.operation == EvaluationOperation::Evaluate {
             let split = if request.split == Split::Test {
@@ -282,9 +294,10 @@ impl Coordinator {
                 "validation"
             };
             for (kind, bytes) in [(split, data.bytes), ("manifest", canonical(&manifest)?)] {
-                let mut artifact = record_value(&StreamLayout::index(
+                let mut artifact = record_value(&StreamLayout::index_preferred(
                     &mut Cursor::new(bytes),
                     MAX_PAYLOAD as u64,
+                    preferred,
                 )?)?;
                 artifact["kind"] = json!(kind);
                 artifacts.push(artifact);
@@ -295,12 +308,11 @@ impl Coordinator {
                 .open_checkpoint(expert)
                 .await?;
             if request.operation == EvaluationOperation::Evaluate {
-                let layout =
-                    tokio::task::spawn_blocking(move || StreamLayout::index(&mut file, 32 << 30))
-                        .await
-                        .map_err(|_| {
-                            err(ErrorCode::Unavailable, "checkpoint indexing stopped")
-                        })??;
+                let layout = tokio::task::spawn_blocking(move || {
+                    StreamLayout::index_preferred(&mut file, 32 << 30, preferred)
+                })
+                .await
+                .map_err(|_| err(ErrorCode::Unavailable, "checkpoint indexing stopped"))??;
                 if config["checkpoint_sha256"] != json!(layout.sha256) {
                     return Err(err(
                         ErrorCode::HashMismatch,
@@ -338,6 +350,7 @@ impl Coordinator {
 
     pub async fn start_evaluation(&self, request: EvaluationRequest) -> Result<Value> {
         let (mut config, manifest, data, expert) = self.evaluation_plan(&request).await?;
+        let preferred = self.preferred_evaluation_part(&request.device_id).await?;
         let split = request.split;
         let registry = Registry::new(self.store.clone());
         if request.operation == EvaluationOperation::Evaluate {
@@ -347,18 +360,18 @@ impl Coordinator {
                 "validation"
             };
             let mut artifacts = vec![
-                self.stage_evaluation_bytes(kind, data.bytes).await?,
-                self.stage_evaluation_bytes("manifest", canonical(&manifest)?)
+                self.stage_evaluation_bytes(kind, data.bytes, preferred)
+                    .await?,
+                self.stage_evaluation_bytes("manifest", canonical(&manifest)?, preferred)
                     .await?,
             ];
             if let Some(e) = expert.as_ref() {
                 let mut file = registry.open_checkpoint(e).await?;
-                let layout =
-                    tokio::task::spawn_blocking(move || StreamLayout::index(&mut file, 32 << 30))
-                        .await
-                        .map_err(|_| {
-                            err(ErrorCode::Unavailable, "checkpoint indexing stopped")
-                        })??;
+                let layout = tokio::task::spawn_blocking(move || {
+                    StreamLayout::index_preferred(&mut file, 32 << 30, preferred)
+                })
+                .await
+                .map_err(|_| err(ErrorCode::Unavailable, "checkpoint indexing stopped"))??;
                 if config["checkpoint_sha256"] != json!(layout.sha256) {
                     return Err(err(
                         ErrorCode::HashMismatch,
@@ -376,9 +389,14 @@ impl Coordinator {
         self.enqueue_evaluation(config).await
     }
 
-    async fn stage_evaluation_bytes(&self, kind: &str, bytes: Vec<u8>) -> Result<Value> {
+    async fn stage_evaluation_bytes(
+        &self,
+        kind: &str,
+        bytes: Vec<u8>,
+        preferred: u64,
+    ) -> Result<Value> {
         let mut input = Cursor::new(bytes);
-        let layout = StreamLayout::index(&mut input, MAX_PAYLOAD as u64)?;
+        let layout = StreamLayout::index_preferred(&mut input, MAX_PAYLOAD as u64, preferred)?;
         self.store
             .publish_fusion(
                 Artifact {

@@ -47,6 +47,7 @@ struct Startup {
     fixed_time: Option<u64>,
     replica: Option<Replica>,
     network: Option<PrivateLan>,
+    bind_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Deserialize)]
@@ -459,7 +460,9 @@ async fn run() -> Result<()> {
     let bind = startup
         .network
         .as_ref()
-        .map_or(Ipv4Addr::LOCALHOST, |net| net.bind);
+        .map_or(startup.bind_ip.unwrap_or(Ipv4Addr::LOCALHOST), |net| {
+            net.bind
+        });
     let listener = TcpListener::bind((bind, startup.port))
         .await
         .map_err(|_| error(ErrorCode::Unavailable, "laboratory listener unavailable"))?;
@@ -477,6 +480,9 @@ async fn run() -> Result<()> {
                 TrafficController::new(net.data_path_bps, Pacing::Adaptive)
                     .map(|traffic| server.with_traffic(traffic))
             }),
+        None if bind.is_private() => {
+            LocalServer::new_private_coordinator(listener, cert, key, limits)
+        }
         None => LocalServer::new(listener, cert, key, limits),
     }
     .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?

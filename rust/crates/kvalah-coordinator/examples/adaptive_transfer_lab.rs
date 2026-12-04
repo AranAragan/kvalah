@@ -165,14 +165,19 @@ async fn serve(root: &Path, certs: &Path, port: u16, traffic: Option<TrafficCont
                         return failure(StatusCode::FORBIDDEN, "FORBIDDEN_SCOPE");
                     }
                     if req.uri().path() == CONTROL {
-                        if let Some(pacer) = &traffic
-                            && let Some(rtt) = req
-                                .uri()
-                                .query()
-                                .and_then(|v| v.strip_prefix("rtt_us="))
-                                .and_then(|v| v.parse().ok())
-                        {
-                            pacer.observe_control(Duration::from_micros(rtt));
+                        if let (Some(pacer), Some(raw)) = (&traffic, req.uri().query()) {
+                            let fields = url::form_urlencoded::parse(raw.as_bytes())
+                                .collect::<std::collections::BTreeMap<_,_>>();
+                            let number = |name| fields.get(name).and_then(|n| n.parse::<u64>().ok());
+                            if let (Some(bytes), Some(window)) = (number("bytes"), number("window_ms")) {
+                                pacer.observe_delivery(bytes, Duration::from_millis(window));
+                            }
+                            if let Some(rtt) = number("rtt_us") {
+                                pacer.observe_control(Duration::from_micros(rtt));
+                            }
+                            if env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
+                                println!("{}", json!({"at_ms":stamp().get(),"rate_bytes_s":pacer.rate_bytes_s()}));
+                            }
                         }
                         return Response::new(Bytes::from_static(b"ok"));
                     }
@@ -291,8 +296,15 @@ async fn heartbeat(
             _ = ticker.tick() => {},
         }
         let at = Instant::now();
-        let route =
-            previous.map_or_else(|| CONTROL.to_owned(), |us| format!("{CONTROL}?rtt_us={us}"));
+        let (active, bytes) = client.receive_progress();
+        let route = previous.map_or_else(
+            || CONTROL.to_owned(),
+            |(before, last_bytes, us)| {
+                let window = at.saturating_duration_since(before).as_millis();
+                let bytes = bytes.saturating_sub(last_bytes);
+                format!("{CONTROL}?rtt_us={us}&bytes={bytes}&window_ms={window}")
+            },
+        );
         let result = client
             .request(
                 Channel::Control,
@@ -304,11 +316,17 @@ async fn heartbeat(
         if done.is_cancelled() {
             break;
         }
+        if env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
+            println!(
+                "{}",
+                json!({"control_at_ms":stamp().get(),"rtt_ms":millis(at.elapsed()),"data_active":active,"ok":result.is_ok()})
+            );
+        }
         if result.is_ok() {
             let elapsed = at.elapsed();
             profile.observe_rtt(elapsed);
             durations.push(millis(elapsed));
-            previous = Some(elapsed.as_micros());
+            previous = Some((at, bytes, elapsed.as_micros()));
             success += 1;
         } else {
             misses += 1;
@@ -424,6 +442,7 @@ async fn receive(
         }
     }
     let observed = metrics.observation();
+    entry["payload_bytes_received"] = json!(client.receive_progress().1);
     entry["data"] = json!({
         "goodput_bytes_s":observed.goodput_bytes_s,"recovery_ms":observed.last_recovery_ms,
         "interrupted":observed.interrupted_requests,"retried":observed.retried_requests,
@@ -461,9 +480,14 @@ async fn main() {
             let mode = match mode.as_str() {
                 "fixed" => Pacing::Fixed,
                 "adaptive" => Pacing::Adaptive,
+                "auto" => Pacing::Automatic,
                 _ => panic!("unknown pacing policy"),
             };
-            let pacer = TrafficController::new(bits.parse().unwrap(), mode).unwrap();
+            let pacer = if mode == Pacing::Automatic {
+                TrafficController::automatic()
+            } else {
+                TrafficController::new(bits.parse().unwrap(), mode).unwrap()
+            };
             serve(
                 Path::new(root),
                 Path::new(certs),

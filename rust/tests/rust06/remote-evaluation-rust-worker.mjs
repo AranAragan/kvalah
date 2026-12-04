@@ -15,8 +15,9 @@ import {FIXTURE,jsTokenizer} from '../../../test/compute-helpers.mjs';
 import {eventually,lab} from '../rust04/lab.mjs';
 import {rustWorker,sensors,testIdentity,workerConfig} from '../rust05/worker-lab.mjs';
 
-const [coordinatorBinary,workerBinary,python,output]=process.argv.slice(2);
+const [coordinatorBinary,workerBinary,python,output,privateBind]=process.argv.slice(2);
 assert.ok(coordinatorBinary&&workerBinary&&python&&output);
+const bindIp=privateBind??'127.0.0.1';
 const temp=fs.realpathSync.native(os.tmpdir());
 const root=fs.mkdtempSync(path.join(temp,'kvalah-rust06-eval-matrix-'));
 const gb=2**30, profile='ministral3b-ffa-r8-v1', pin=PINNED[profile]['cuda-nf4'];
@@ -57,7 +58,8 @@ async function run(engine){
       await initial.stop();
       const seed=createCoordinator({dir:path.join(coordinator,'coordinator')});
       try{dataset=await catalog(seed,engine.toLowerCase());}finally{seed.close();}
-      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity:initial.identity});
+      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',
+        identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})}});
       await rust.command({op:'enable_evaluation'});
       admin={pair:async()=>pairingString({...rust,code:(await rust.command({op:'pair'})).code}),
         approve:()=>rust.command({op:'approve',device:keys.device}),
@@ -67,7 +69,7 @@ async function run(engine){
     } else {
       node=createCoordinatorService({dir:path.join(coordinator,'coordinator')});
       dataset=await catalog(node.coord,engine.toLowerCase());
-      await node.start({bindIp:'127.0.0.1',port:0});
+      await node.start({bindIp,port:0});
       admin={pair:()=>node.createPairing().pairing,approve:()=>node.coord.approveDevice(keys.device),
         start:request=>node.remoteEvaluationStart(request),snapshot:id=>node.remoteEvaluationExport({id}),
         trust:id=>node.remoteEvaluationTrust({id,trusted:true})};
@@ -111,6 +113,12 @@ async function run(engine){
     assert.equal(sha256(bytes),before.payload_sha256);
     assert.ok(verifyJSON(pre.worker_signing_key,persisted.record,persisted.signature));
     await worker.stop();
+    if(privateBind&&rust){
+      const identity=rust.identity,port=Number(new URL(rust.endpoint).port);
+      await rust.crash();
+      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity,port});
+      await rust.command({op:'enable_evaluation'});
+    }
     worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
     await eventually(async()=>{
       const s=await worker.sample();
@@ -141,7 +149,8 @@ async function run(engine){
     assert.equal(receipt.record.rows_sha256,assignment.manifest.rows_sha256);
     assert.equal(observed.run.result.passes[0].nll,2);
     assert.equal(observed.run.result.passes[0].supervised_tokens,dataset.tokens);
-    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,exact_tokens:dataset.tokens});
+    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,
+      coordinator_restart:!!privateBind&&engine==='Rust',bind:privateBind?'private_ipv4':'loopback',exact_tokens:dataset.tokens});
   }finally{
     await worker?.stop();
     await rust?.stop();

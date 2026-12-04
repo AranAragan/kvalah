@@ -10,11 +10,16 @@ use tokio::time::{Instant, sleep};
 const MIN_FRAME: u64 = 1024;
 const MAX_FRAME: u64 = 32 * 1024;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
+const INITIAL_RATE: u64 = 80_000;
+const MIN_RATE: u64 = 56_000;
+const MAX_AUTO_RATE: u64 = 25_000_000;
+const FRESH: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pacing {
     Fixed,
     Adaptive,
+    Automatic,
 }
 
 #[derive(Clone)]
@@ -31,6 +36,16 @@ struct Bucket {
     reference: Option<Duration>,
     last_feedback: Option<Instant>,
     quiet: u8,
+    preflight_at: Instant,
+    deliveries: Vec<Delivery>,
+    released: u64,
+    reported: u64,
+}
+
+struct Delivery {
+    source: String,
+    at: Instant,
+    rate: u64,
 }
 
 impl TrafficController {
@@ -40,18 +55,96 @@ impl TrafficController {
             return Err(TransportError::schema());
         }
         let ceiling = bits_per_second / 8 * 82 / 100;
-        Ok(Self {
+        Ok(Self::with_rates(ceiling, ceiling, mode))
+    }
+
+    pub fn automatic() -> Self {
+        Self::with_rates(INITIAL_RATE, MAX_AUTO_RATE, Pacing::Automatic)
+    }
+
+    fn with_rates(rate: u64, ceiling: u64, mode: Pacing) -> Self {
+        let now = Instant::now();
+        Self {
             bucket: Arc::new(Mutex::new(Bucket {
-                at: Instant::now(),
+                at: now,
                 tokens: 0.0,
-                rate: ceiling,
+                rate,
                 reference: None,
                 last_feedback: None,
                 quiet: 0,
+                preflight_at: now,
+                deliveries: Vec::new(),
+                released: 0,
+                reported: 0,
             })),
             ceiling,
             mode,
-        })
+        }
+    }
+
+    pub(crate) fn is_automatic(&self) -> bool {
+        self.mode == Pacing::Automatic
+    }
+
+    pub(crate) fn reset(&self) {
+        if self.is_automatic() {
+            let mut bucket = self.bucket.lock().expect("traffic bucket");
+            let now = Instant::now();
+            bucket.rate = INITIAL_RATE;
+            bucket.tokens = 0.0;
+            bucket.at = now;
+            bucket.last_feedback = None;
+            bucket.reference = None;
+            bucket.deliveries.clear();
+            bucket.reported = bucket.released;
+            bucket.quiet = 0;
+            bucket.preflight_at = now;
+        }
+    }
+
+    /// Count received application bytes in a bounded observation interval.
+    /// A sample can support a small probe increase. It is never a rate command.
+    pub fn observe_delivery(&self, bytes: u64, interval: Duration) {
+        self.observe_delivery_from("", bytes, interval);
+    }
+
+    pub fn observe_delivery_from(&self, source: &str, bytes: u64, interval: Duration) {
+        self.delivery(source, bytes, interval, Duration::from_millis(2500));
+    }
+
+    pub(crate) fn observe_upload_ack(&self, bytes: u64, interval: Duration) {
+        self.delivery("", bytes, interval, Duration::from_secs(120));
+    }
+
+    fn delivery(&self, source: &str, bytes: u64, interval: Duration, limit: Duration) {
+        if !self.is_automatic()
+            || !(Duration::from_millis(150)..=limit).contains(&interval)
+            || bytes > 64 * 1024 * 1024
+            || source.len() > 128
+        {
+            return;
+        }
+        let mut bucket = self.bucket.lock().expect("traffic bucket");
+        let now = Instant::now();
+        bucket.deliveries.retain(|entry| now - entry.at <= FRESH);
+        let unreported = bucket.released.saturating_sub(bucket.reported);
+        let credited = bytes.min(unreported);
+        bucket.reported += credited;
+        let rate = (u128::from(credited) * 1000 / interval.as_millis()) as u64;
+        if let Some(entry) = bucket
+            .deliveries
+            .iter_mut()
+            .find(|entry| entry.source == source)
+        {
+            entry.at = now;
+            entry.rate = rate;
+        } else if bucket.deliveries.len() < 16 {
+            bucket.deliveries.push(Delivery {
+                source: source.to_owned(),
+                at: now,
+                rate,
+            });
+        }
     }
 
     /// Measurements originate from a successful control request on this path.
@@ -70,6 +163,10 @@ impl TrafficController {
             .last_feedback
             .is_some_and(|at| now - at < FEEDBACK_INTERVAL)
         {
+            return;
+        }
+        if self.is_automatic() {
+            bucket.observe_automatic(now, reference, tail, self.ceiling);
             return;
         }
         bucket.last_feedback = Some(now);
@@ -95,25 +192,43 @@ impl TrafficController {
     }
 
     pub fn rate_bytes_s(&self) -> u64 {
-        self.bucket.lock().expect("traffic bucket").rate
+        let mut bucket = self.bucket.lock().expect("traffic bucket");
+        if self.is_automatic() {
+            bucket.expire_observations(Instant::now());
+        }
+        bucket.rate
     }
 
     pub(crate) fn frame_bytes(&self) -> usize {
-        frame_bytes(self.rate_bytes_s()) as usize
+        self.frame_for(self.rate_bytes_s()) as usize
+    }
+
+    fn frame_for(&self, rate: u64) -> u64 {
+        if self.is_automatic() {
+            frame_bytes(rate).min(4096)
+        } else {
+            frame_bytes(rate)
+        }
     }
 
     pub(crate) async fn send(&self, bytes: usize) {
         // A frame submitted before a reduction still fits the previous burst.
         // Resetting the future drops the queue entry without charging any tokens.
-        let bytes = bytes as f64;
+        let charge = bytes as u64;
+        let bytes = charge as f64;
         loop {
             let wait = {
                 let mut bucket = self.bucket.lock().expect("traffic bucket");
-                bucket.refill(Instant::now());
-                let capacity = (frame_bytes(bucket.rate) as f64).max(bytes);
+                let now = Instant::now();
+                if self.is_automatic() {
+                    bucket.expire_observations(now);
+                }
+                bucket.refill(now);
+                let capacity = (self.frame_for(bucket.rate) as f64).max(bytes);
                 bucket.tokens = bucket.tokens.min(capacity);
                 if bucket.tokens >= bytes {
                     bucket.tokens -= bytes;
+                    bucket.released = bucket.released.saturating_add(charge);
                     return;
                 }
                 Duration::from_secs_f64((bytes - bucket.tokens) / bucket.rate as f64)
@@ -128,6 +243,49 @@ fn frame_bytes(rate: u64) -> u64 {
 }
 
 impl Bucket {
+    fn expire_observations(&mut self, now: Instant) {
+        if self.last_feedback.is_some_and(|at| now - at > FRESH) {
+            self.rate = self.rate.min(INITIAL_RATE);
+            self.reference = None;
+            self.deliveries.clear();
+            self.reported = self.released;
+            self.last_feedback = None;
+            self.quiet = 0;
+            self.tokens = 0.0;
+            self.at = now;
+        }
+    }
+
+    fn observe_automatic(&mut self, now: Instant, reference: Duration, tail: Duration, cap: u64) {
+        self.deliveries.retain(|entry| now - entry.at <= FRESH);
+        let base = self.reference.map_or(reference, |old| old.min(reference));
+        self.reference = Some(base);
+        self.last_feedback = Some(now);
+        let queue = tail.saturating_sub(base);
+        let observed = self
+            .deliveries
+            .iter()
+            .map(|entry| entry.rate)
+            .reduce(u64::saturating_add);
+        if queue >= Duration::from_millis(65) {
+            self.refill(now);
+            let lower = observed.map_or(self.rate / 2, |value| self.rate.min(value) * 3 / 4);
+            self.rate = lower.min(self.rate / 2).max(MIN_RATE);
+            self.quiet = 0;
+        } else if queue <= Duration::from_millis(30)
+            && observed.is_some_and(|rate| rate >= self.rate * 3 / 4)
+        {
+            self.quiet += 1;
+            if self.quiet >= 3 && now - self.preflight_at >= Duration::from_millis(1500) {
+                self.refill(now);
+                self.rate = (self.rate + self.rate / 8).min(cap);
+                self.quiet = 0;
+            }
+        } else {
+            self.quiet = 0;
+        }
+    }
+
     fn refill(&mut self, now: Instant) {
         // Time without an active sender never creates a burst larger than a frame.
         self.tokens =
@@ -139,6 +297,38 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_rate_counts_sent_bytes_once_and_expires_stale_feedback() {
+        let rate = TrafficController::automatic();
+        let sample = |rtt| {
+            rate.bucket.lock().unwrap().last_feedback = None;
+            rate.observe_control(Duration::from_millis(rtt));
+        };
+        rate.bucket.lock().unwrap().preflight_at = Instant::now() - Duration::from_secs(2);
+        for _ in 0..4 {
+            rate.observe_delivery_from("worker-a", 4 << 20, Duration::from_millis(500));
+            sample(8);
+        }
+        assert_eq!(rate.rate_bytes_s(), INITIAL_RATE);
+        let mut state = rate.bucket.lock().unwrap();
+        state.released = 80_000;
+        drop(state);
+        rate.observe_delivery_from("worker-a", 38_000, Duration::from_secs(1));
+        rate.observe_delivery_from("worker-b", 42_000, Duration::from_secs(1));
+        for _ in 0..3 {
+            sample(8);
+        }
+        assert!(rate.rate_bytes_s() > INITIAL_RATE);
+        sample(120);
+        assert_eq!(rate.rate_bytes_s(), MIN_RATE);
+        {
+            let mut state = rate.bucket.lock().unwrap();
+            state.last_feedback = Some(Instant::now() - FRESH - Duration::from_millis(1));
+            state.rate = INITIAL_RATE * 3;
+        }
+        assert_eq!(rate.rate_bytes_s(), INITIAL_RATE);
+    }
 
     #[tokio::test]
     async fn shared_bucket_reserves_control_and_limits_bursts() {

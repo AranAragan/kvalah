@@ -248,12 +248,13 @@ impl Worker {
             remaining_ms: p.remaining(self, job)?,
         })?;
         let outcome = async {
-            let base = self
-                .fusion_bytes(job, &job.expert, "training-checkpoint")
-                .await?;
-            let train = self.fusion_bytes(job, &job.train, "training-rows").await?;
+            let (base, train) = self.download_fusion(job, &mut p).await?;
             let budgets = row_budgets(job, &train)?;
             let dir = self.store.prepare_files(job.id.as_str(), &base, &train)?;
+            self.retire_artifact(&job.expert, "training-checkpoint", ARTIFACT_LIMIT)
+                .await;
+            self.retire_artifact(&job.train, "training-rows", ARTIFACT_LIMIT)
+                .await;
             let download_ms = p.started.elapsed().as_secs_f64() * 1000.;
             {
                 let mut s = self.state.lock().unwrap();
@@ -291,6 +292,72 @@ impl Worker {
                 .release_quiesced(&permit);
         }
         outcome
+    }
+
+    async fn download_fusion(
+        &self,
+        job: &Assignment,
+        progress: &mut Progress,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let stop = self.stop.child_token();
+        let expires = std::sync::Mutex::new(progress.expires);
+        let remaining = || {
+            let time = expires
+                .lock()
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(
+                    job.deadline.saturating_sub(self.remote.now()),
+                ));
+            if time.is_zero() {
+                return Err(failure(
+                    ErrorCode::LeaseExpired,
+                    "Training download lease expired",
+                ));
+            }
+            Ok(time)
+        };
+        let download = async {
+            let base = self
+                .fusion_bytes(job, &job.expert, "training-checkpoint", &stop, remaining)
+                .await?;
+            let rows = self
+                .fusion_bytes(job, &job.train, "training-rows", &stop, remaining)
+                .await?;
+            Ok((base, rows))
+        };
+        let renew = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2).min(remaining()?)).await;
+                let budget = remaining()?;
+                tokio::time::timeout(
+                    budget,
+                    self.refresh_fusion(job, progress, "DOWNLOADING", true, false),
+                )
+                .await
+                .map_err(|_| {
+                    failure(
+                        ErrorCode::LeaseExpired,
+                        "Training download renewal timed out",
+                    )
+                })??;
+                *expires.lock().unwrap() = progress.expires;
+                if progress.control["state"] == "PAUSED" {
+                    return Err(failure(
+                        ErrorCode::Paused,
+                        "Coordinator paused the artifact transfer",
+                    ));
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(failure(ErrorCode::Stopped, "Training download cancelled")),
+            result = renew => result,
+            result = download => result,
+        };
+        stop.cancel();
+        result
     }
 
     async fn run_fusion_process(

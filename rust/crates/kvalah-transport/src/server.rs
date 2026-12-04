@@ -38,8 +38,24 @@ pub struct LocalServer {
     acceptor: TlsAcceptor,
     limits: Limits,
     header_timeout: Duration,
-    private_sources: Vec<Ipv4Addr>,
+    access: Access,
     traffic: Option<TrafficController>,
+}
+
+enum Access {
+    Loopback,
+    Peers(Vec<Ipv4Addr>),
+    PrivateCoordinator,
+}
+
+impl Access {
+    fn allows(&self, source: IpAddr) -> bool {
+        match self {
+            Self::Loopback => source.is_loopback(),
+            Self::Peers(peers) => matches!(source, IpAddr::V4(ip) if peers.contains(&ip)),
+            Self::PrivateCoordinator => matches!(source, IpAddr::V4(ip) if ip.is_private()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +89,7 @@ impl LocalServer {
         if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
             return Err(TransportError::schema());
         }
-        Self::build(listener, cert, key, limits, Vec::new())
+        Self::build(listener, cert, key, limits, Access::Loopback)
     }
 
     /// Bind a product handler to one private LAN address and an explicit list
@@ -94,7 +110,25 @@ impl LocalServer {
         {
             return Err(TransportError::schema());
         }
-        Self::build(listener, cert, key, limits, sources)
+        Self::build(listener, cert, key, limits, Access::Peers(sources))
+    }
+
+    /// The Coordinator authenticates device identity independently of source
+    /// IP. Use only with the pinned HTTPS v2 Coordinator handler.
+    pub fn new_private_coordinator(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+    ) -> Result<Self, TransportError> {
+        if !listener
+            .local_addr()
+            .is_ok_and(|address| matches!(address.ip(), IpAddr::V4(ip) if ip.is_private()))
+        {
+            return Err(TransportError::schema());
+        }
+        Self::build(listener, cert, key, limits, Access::PrivateCoordinator)
+            .map(|server| server.with_traffic(TrafficController::automatic()))
     }
 
     fn build(
@@ -102,7 +136,7 @@ impl LocalServer {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         limits: Limits,
-        private_sources: Vec<Ipv4Addr>,
+        access: Access,
     ) -> Result<Self, TransportError> {
         limits.validate()?;
         let config = ServerConfig::builder_with_provider(provider())
@@ -116,7 +150,7 @@ impl LocalServer {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             header_timeout: limits.response,
             limits,
-            private_sources,
+            access,
             traffic: None,
         })
     }
@@ -210,9 +244,12 @@ impl LocalServer {
                 Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
                 accept=self.listener.accept()=>{
                     let(socket,source)=accept?;
-                    if !self.private_sources.is_empty()
-                        && !matches!(source.ip(),IpAddr::V4(ip) if self.private_sources.contains(&ip)) {continue;}
+                    if !self.access.allows(source.ip()) {continue;}
                     let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
+                    if slots.traffic.as_ref().is_some_and(TrafficController::is_automatic)
+                        && socket2::SockRef::from(&socket).set_send_buffer_size(8 * 1024).is_err() {
+                        continue;
+                    }
                     socket.set_nodelay(true)?;let handler=handler.clone();let tls=self.acceptor.clone();let lim=limits.clone();
                     let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
                     jobs.spawn(async move {

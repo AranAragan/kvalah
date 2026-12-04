@@ -32,6 +32,25 @@ impl StreamLayout {
         Self::index_with_parts(reader, limit, 4 << 20)
     }
 
+    pub fn index_preferred(
+        reader: &mut (impl Read + Seek),
+        limit: u64,
+        preferred: u64,
+    ) -> Result<Self> {
+        let bytes = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
+        let min = preferred.max(bytes.div_ceil(MAX_PARTS as u64));
+        let part = ALLOWED_PART_BYTES
+            .into_iter()
+            .find(|&width| width >= min)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::TooLarge,
+                    "preferred layout exceeds bounded part count",
+                )
+            })?;
+        Self::index_with_parts(reader, limit, part)
+    }
+
     /// Select a part width before signing the layout and granting access.
     pub fn index_with_parts(
         reader: &mut (impl Read + Seek),
@@ -156,6 +175,42 @@ struct Ledger {
     received: BTreeSet<usize>,
 }
 
+impl Ledger {
+    fn for_layout(mut self, layout: &StreamLayout) -> Result<Self> {
+        if self.bytes != layout.bytes
+            || !ALLOWED_PART_BYTES.contains(&self.chunk_bytes)
+            || self
+                .received
+                .iter()
+                .any(|&i| i as u64 >= self.bytes.div_ceil(self.chunk_bytes))
+        {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "partial upload ledger differs from expected artifact",
+            ));
+        }
+        if self.chunk_bytes != layout.chunk_bytes {
+            let old_width = self.chunk_bytes;
+            let reused = layout
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, part)| {
+                    let start = layout.chunk_bytes * i as u64;
+                    let range = start / old_width..=(start + part.bytes - 1) / old_width;
+                    range
+                        .map(|slot| slot as usize)
+                        .all(|slot| self.received.contains(&slot))
+                        .then_some(i)
+                })
+                .collect();
+            self.chunk_bytes = layout.chunk_bytes;
+            self.received = reused;
+        }
+        Ok(self)
+    }
+}
+
 pub struct StreamStore {
     root: Dir,
     lock: Dir,
@@ -189,8 +244,15 @@ impl StreamStore {
     }
 
     pub fn contents(&self, layout: &StreamLayout) -> Result<File> {
+        let _quota = self.lock_file()?;
+        self.verified_contents(layout)
+    }
+
+    fn verified_contents(&self, layout: &StreamLayout) -> Result<File> {
         layout.validate()?;
         let mut file = files::regular(&self.root, &layout.sha256.to_string())?;
+        file.try_lock_shared()
+            .map_err(|_| err(ErrorCode::Conflict, "staged contents are busy"))?;
         crate::cas::verify(
             &mut file,
             Artifact {
@@ -199,6 +261,28 @@ impl StreamStore {
             },
         )?;
         Ok(file)
+    }
+
+    /// Record that a complete artifact has been materialized by its consumer.
+    /// Active readers retain a shared lock even after this marker is written.
+    pub fn retire(&self, layout: &StreamLayout) -> Result<()> {
+        if !self.staging {
+            return Err(err(
+                ErrorCode::ForbiddenScope,
+                "retirement is limited to private staging",
+            ));
+        }
+        let _quota = self.lock_file()?;
+        layout.validate()?;
+        let digest = layout.sha256.to_string();
+        let file = files::regular(&self.root, &digest)?;
+        if file.metadata().map_err(io_error)?.len() != layout.bytes {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "cannot retire incomplete artifact",
+            ));
+        }
+        files::replace(&self.root, &format!("{digest}.retired"), digest.as_bytes())
     }
 
     pub fn receive(
@@ -325,7 +409,7 @@ impl StreamStore {
         if self.staging {
             self.clean_temporary_writes()?;
         }
-        match self.contents(layout) {
+        match self.verified_contents(layout) {
             Ok(file) => {
                 return Ok((
                     StreamReceipt {
@@ -341,21 +425,20 @@ impl StreamStore {
         }
         let partial = format!("{digest}.partial");
         let ledger_name = format!("{digest}.json");
-        self.check_quota(layout, &ledger_name)?;
+        match self.check_quota(layout, &ledger_name) {
+            Err(e)
+                if e.code == ErrorCode::DiskSpace && self.staging && layout.bytes <= self.quota =>
+            {
+                self.collect_retired(&digest)?;
+                self.check_quota(layout, &ledger_name)?;
+            }
+            result => result?,
+        }
         let mut ledger = match files::read_bounded(&self.root, &ledger_name, MAX_LEDGER) {
             Ok(bytes) => {
                 let old: Ledger = serde_json::from_slice(&bytes)
                     .map_err(|_| err(ErrorCode::HashMismatch, "partial upload ledger invalid"))?;
-                if old.bytes != layout.bytes
-                    || old.chunk_bytes != layout.chunk_bytes
-                    || old.received.iter().any(|&i| i >= layout.parts.len())
-                {
-                    return Err(err(
-                        ErrorCode::HashMismatch,
-                        "partial upload ledger differs from expected layout",
-                    ));
-                }
-                old
+                old.for_layout(layout)?
             }
             Err(e) if e.code == ErrorCode::NotFound => Ledger {
                 bytes: layout.bytes,
@@ -454,7 +537,7 @@ impl StreamStore {
         ) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                self.contents(layout)?;
+                self.verified_contents(layout)?;
             }
             Err(e) => return Err(io_error(e)),
         }
@@ -467,9 +550,14 @@ impl StreamStore {
         timed(timings.map(|p| &mut p.directory_sync_ms), || {
             files::sync_directory(&self.root)
         })?;
-        let ready = return_file
-            .then(|| files::regular(&self.root, &digest))
-            .transpose()?;
+        let ready = if return_file {
+            let file = files::regular(&self.root, &digest)?;
+            file.try_lock_shared()
+                .map_err(|_| err(ErrorCode::Conflict, "staged contents are busy"))?;
+            Some(file)
+        } else {
+            None
+        };
         drop(lock);
         Ok((result, ready))
     }
@@ -506,6 +594,59 @@ impl StreamStore {
                 self.root.remove_file(name).map_err(io_error)?;
                 changed = true;
             }
+        }
+        if changed {
+            files::sync_directory(&self.root)?;
+        }
+        Ok(())
+    }
+
+    /// The quota lock serializes new readers and staging writers with collection.
+    /// An existing reader makes the nonblocking exclusive lock fail.
+    fn collect_retired(&self, keep: &str) -> Result<()> {
+        let mut changed = false;
+        for (index, entry) in self.root.entries().map_err(io_error)?.enumerate() {
+            if index >= MAX_PARTS {
+                return Err(err(ErrorCode::TooLarge, "staging directory exceeds limit"));
+            }
+            let name = entry.map_err(io_error)?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(digest) = name.strip_suffix(".retired") else {
+                continue;
+            };
+            if digest == keep
+                || digest.parse::<Sha256Digest>().is_err()
+                || files::read_bounded(&self.root, name, 64)? != digest.as_bytes()
+            {
+                continue;
+            }
+            // A crash between publication and journal removal can leave both
+            // names present. Such a digest still belongs to recovery.
+            let absent = |suffix| {
+                matches!(
+                    self.root.symlink_metadata(format!("{digest}.{suffix}")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                )
+            };
+            if !absent("partial") || !absent("json") {
+                continue;
+            }
+            let object = match open_rw(&self.root, digest) {
+                Ok(file) => Some(file),
+                Err(e) if e.code == ErrorCode::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(object) = object {
+                match object.try_lock() {
+                    Ok(()) => (),
+                    Err(std::fs::TryLockError::WouldBlock) => continue,
+                    Err(std::fs::TryLockError::Error(e)) => return Err(io_error(e)),
+                }
+                drop(object);
+                self.root.remove_file(digest).map_err(io_error)?;
+            }
+            self.root.remove_file(name).map_err(io_error)?;
+            changed = true;
         }
         if changed {
             files::sync_directory(&self.root)?;

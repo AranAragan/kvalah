@@ -13,6 +13,14 @@ fn wire_error(error: WorkerError) -> TransportError {
 }
 
 impl Worker {
+    pub(super) async fn retire_artifact(&self, layout: &StreamLayout, slot: &str, limit: u64) {
+        let layout = layout.clone();
+        let result = self.store.artifact_staging(slot, limit);
+        if let Ok(store) = result {
+            let _ = tokio::task::spawn_blocking(move || store.retire(&layout)).await;
+        }
+    }
+
     pub(super) async fn receive_artifact(
         &self,
         layout: StreamLayout,
