@@ -1,0 +1,36 @@
+[package]
+name = "kvalah-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+fault-injection = []
+fuzzing = []
+
+[dependencies]
+kvalah-core.workspace = true
+kvalah-fusion = { path = "../kvalah-fusion" }
+kvalah-protocol.workspace = true
+kvalah-governor = { path = "../kvalah-governor" }
+kvalah-platform = { path = "../kvalah-platform" }
+kvalah-python = { path = "../kvalah-python" }
+kvalah-scheduler = { path = "../kvalah-scheduler" }
+kvalah-security = { path = "../kvalah-security" }
+kvalah-storage = { path = "../kvalah-storage" }
+kvalah-transport = { path = "../kvalah-transport" }
+base64.workspace = true
+getrandom = "0.4"
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+zeroize = "1"
+
+[lints]
+workspace = true

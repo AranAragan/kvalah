@@ -1,0 +1,420 @@
+use crate::{
+    CancellationToken, Diagnostic, Limits, TransportError,
+    client::{HttpBody, full},
+    tls::provider,
+    traffic::TrafficController,
+};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::{Method, Uri, body::Frame, header};
+use hyper::{Request, Response, server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer},
+};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+
+/// HTTPS listener with an explicit bind scope. Request authentication remains
+/// the responsibility of the application handler.
+pub struct LocalServer {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    limits: Limits,
+    header_timeout: Duration,
+    access: Access,
+    traffic: Option<TrafficController>,
+}
+
+enum Access {
+    Loopback,
+    Peers(Vec<Ipv4Addr>),
+    PrivateCoordinator,
+}
+
+impl Access {
+    fn allows(&self, source: IpAddr) -> bool {
+        match self {
+            Self::Loopback => source.is_loopback(),
+            Self::Peers(peers) => matches!(source, IpAddr::V4(ip) if peers.contains(&ip)),
+            Self::PrivateCoordinator => matches!(source, IpAddr::V4(ip) if ip.is_private()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Ingress {
+    pub body_limit: usize,
+    pub transfer: bool,
+    pub require_length: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ServerCapacity {
+    pub connections: usize,
+    pub requests: usize,
+    pub transfers: usize,
+}
+
+#[derive(Clone)]
+struct ServerSlots {
+    transfers: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
+    traffic: Option<TrafficController>,
+}
+
+impl LocalServer {
+    pub fn new(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+    ) -> Result<Self, TransportError> {
+        if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            return Err(TransportError::schema());
+        }
+        Self::build(listener, cert, key, limits, Access::Loopback)
+    }
+
+    /// Bind a product handler to one private LAN address and an explicit list
+    /// of peer addresses. IP filtering is applied before TLS, independently of
+    /// the certificate pin and the signed request or grant checked by the handler.
+    pub fn new_private_lan(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+        sources: Vec<Ipv4Addr>,
+    ) -> Result<Self, TransportError> {
+        if !(1..=16).contains(&sources.len())
+            || sources.iter().any(|ip| !ip.is_private())
+            || !listener.local_addr().is_ok_and(|address| {
+                matches!(address.ip(), IpAddr::V4(ip) if ip.is_private() && !sources.contains(&ip))
+            })
+        {
+            return Err(TransportError::schema());
+        }
+        Self::build(listener, cert, key, limits, Access::Peers(sources))
+    }
+
+    /// The Coordinator authenticates device identity independently of source
+    /// IP. Use only with the pinned HTTPS v2 Coordinator handler.
+    pub fn new_private_coordinator(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+    ) -> Result<Self, TransportError> {
+        if !listener
+            .local_addr()
+            .is_ok_and(|address| matches!(address.ip(), IpAddr::V4(ip) if ip.is_private()))
+        {
+            return Err(TransportError::schema());
+        }
+        Self::build(listener, cert, key, limits, Access::PrivateCoordinator)
+            .map(|server| server.with_traffic(TrafficController::automatic()))
+    }
+
+    fn build(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+        access: Access,
+    ) -> Result<Self, TransportError> {
+        limits.validate()?;
+        let config = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TransportError::local(Diagnostic::TlsError))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|_| TransportError::local(Diagnostic::TlsError))?;
+        Ok(Self {
+            listener,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            header_timeout: limits.response,
+            limits,
+            access,
+            traffic: None,
+        })
+    }
+
+    pub fn with_traffic(mut self, traffic: TrafficController) -> Self {
+        self.traffic = Some(traffic);
+        self
+    }
+
+    pub fn traffic(&self) -> Option<&TrafficController> {
+        self.traffic.as_ref()
+    }
+
+    /// Shorten the HTTP/1 header deadline, which also covers idle keep-alive,
+    /// independently of the time allowed for an authenticated handler.
+    pub fn with_header_timeout(mut self, deadline: Duration) -> Result<Self, TransportError> {
+        if deadline.is_zero() || deadline > self.limits.response {
+            return Err(TransportError::schema());
+        }
+        self.header_timeout = deadline;
+        Ok(self)
+    }
+
+    pub fn address(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+    pub async fn serve<F, Fut>(self, handler: F, stop: CancellationToken) -> io::Result<()>
+    where
+        F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Bytes>> + Send + 'static,
+    {
+        let body_limit = self.limits.body_bytes;
+        self.serve_bounded(
+            ServerCapacity {
+                connections: 16,
+                requests: 16,
+                transfers: 8,
+            },
+            move |_, _| Ingress {
+                body_limit,
+                transfer: false,
+                require_length: false,
+            },
+            handler,
+            stop,
+        )
+        .await
+    }
+
+    pub async fn serve_bounded<F, Fut>(
+        self,
+        capacity: ServerCapacity,
+        ingress: impl Fn(&Method, &Uri) -> Ingress + Send + Sync + 'static,
+        handler: F,
+        stop: CancellationToken,
+    ) -> io::Result<()>
+    where
+        F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Bytes>> + Send + 'static,
+    {
+        if capacity.connections == 0
+            || capacity.connections > 256
+            || capacity.requests == 0
+            || capacity.requests > capacity.connections
+            || capacity.transfers == 0
+            || capacity.transfers >= capacity.requests
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTPS capacity",
+            ));
+        }
+        let limits = self.limits;
+        let header_timeout = self.header_timeout;
+        let profile = std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
+        let handler = Arc::new(handler);
+        let ingress = Arc::new(ingress);
+        let connections = Arc::new(Semaphore::new(capacity.connections));
+        let slots = ServerSlots {
+            transfers: Arc::new(Semaphore::new(if self.traffic.is_some() {
+                capacity.transfers.min(2)
+            } else {
+                capacity.transfers
+            })),
+            requests: Arc::new(Semaphore::new(capacity.requests)),
+            traffic: self.traffic,
+        };
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! { biased;
+                _=stop.cancelled()=>break,
+                Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
+                accept=self.listener.accept()=>{
+                    let(socket,source)=accept?;
+                    if !self.access.allows(source.ip()) {continue;}
+                    let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
+                    if slots.traffic.as_ref().is_some_and(TrafficController::is_automatic)
+                        && socket2::SockRef::from(&socket).set_send_buffer_size(8 * 1024).is_err() {
+                        continue;
+                    }
+                    socket.set_nodelay(true)?;let handler=handler.clone();let tls=self.acceptor.clone();let lim=limits.clone();
+                    let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
+                    jobs.spawn(async move {
+                        let _permit=permit;
+                        let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
+                        let last_request = profile.then(|| Arc::new(Mutex::new(None)));
+                        let trace = last_request.clone();
+                        let mut options=http1::Builder::new();
+                        options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(header_timeout);
+                        let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
+                            let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
+                            let policy=ingress(req.method(),req.uri());
+                            if let Some(trace) = &trace {
+                                *trace.lock().expect("connection diagnostics") = Some((policy.transfer, Instant::now()));
+                            }
+                            async move {
+                                let reply=read_request(req,policy,limits,slots,&*handler).await;
+                                Ok::<_,std::convert::Infallible>(reply)
+                            }
+                        });
+                        let connection=options.serve_connection(TokioIo::new(stream),svc);
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            result=&mut connection=>{
+                                if let Some(trace) = &last_request {
+                                    let last = *trace.lock().expect("connection diagnostics");
+                                    let reason = match &result {
+                                        Ok(()) => "closed",
+                                        Err(error) if error.is_timeout() => "header_read_timeout",
+                                        Err(error) if error.is_incomplete_message() => "incomplete_message",
+                                        Err(_) => "http_error",
+                                    };
+                                    eprintln!("{}", serde_json::json!({
+                                        "server_connection_end":reason,
+                                        "data":last.map(|(data, _)| data),
+                                        "since_request_ms":last.map(|(_, at)| at.elapsed().as_secs_f64()*1000.0),
+                                        "header_read_timeout_ms":header_timeout.as_millis() as u64,
+                                        "error":result.err().map(|error| error.to_string()),
+                                    }));
+                                }
+                            },
+                            _=stop.cancelled()=>{
+                                connection.as_mut().graceful_shutdown();
+                                let _=timeout(Duration::from_secs(2),connection).await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let _ = timeout(Duration::from_secs(3), async {
+            while jobs.join_next().await.is_some() {}
+        })
+        .await;
+        jobs.shutdown().await;
+        Ok(())
+    }
+}
+
+async fn read_request<F, Fut>(
+    req: Request<hyper::body::Incoming>,
+    policy: Ingress,
+    limits: Limits,
+    slots: ServerSlots,
+    handler: &F,
+) -> Response<HttpBody>
+where
+    F: Fn(Request<Bytes>) -> Fut,
+    Fut: Future<Output = Response<Bytes>>,
+{
+    let Ok(_request) = slots.requests.try_acquire() else {
+        return problem(503, "UNAVAILABLE").map(full);
+    };
+    let transfer = if policy.transfer {
+        let Ok(transfer) = slots.transfers.try_acquire_owned() else {
+            return problem(503, "UNAVAILABLE").map(full);
+        };
+        Some(transfer)
+    } else {
+        None
+    };
+    let cap = policy.body_limit.min(limits.body_bytes);
+    if policy.require_length && req.headers().contains_key(header::TRANSFER_ENCODING) {
+        return problem(422, "INVALID_SCHEMA").map(full);
+    }
+    if req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| n > cap as u64)
+    {
+        return problem(413, "TOO_LARGE").map(full);
+    }
+    let (parts, body) = req.into_parts();
+    let reply = match timeout(limits.read, Limited::new(body, cap).collect()).await {
+        Ok(Ok(input)) => match timeout(
+            limits.response,
+            handler(Request::from_parts(parts, input.to_bytes())),
+        )
+        .await
+        {
+            Ok(r) if r.body().len() <= limits.body_bytes => r,
+            Ok(_) => problem(413, "TOO_LARGE"),
+            Err(_) => problem(503, "UNAVAILABLE"),
+        },
+        Ok(Err(_)) => problem(413, "TOO_LARGE"),
+        Err(_) => problem(408, "UNAVAILABLE"),
+    };
+    match transfer {
+        Some(slot) => transfer_response(reply, slot, slots.traffic),
+        None => reply.map(full),
+    }
+}
+
+fn transfer_response(
+    reply: Response<Bytes>,
+    permit: OwnedSemaphorePermit,
+    traffic: Option<TrafficController>,
+) -> Response<HttpBody> {
+    let (mut head, bytes) = reply.into_parts();
+    head.headers
+        .insert(header::CONTENT_LENGTH, bytes.len().into());
+    // Keep the transfer slot while the socket drains a slow response. Yield
+    // bounded frames so Hyper can apply backpressure instead of taking the
+    // whole artifact part into a second write buffer at once.
+    let frames = futures_util::stream::unfold(
+        (bytes, permit, traffic),
+        |(mut bytes, permit, traffic)| async {
+            if bytes.is_empty() {
+                return None;
+            }
+            let size = bytes.len().min(
+                traffic
+                    .as_ref()
+                    .map_or(32 * 1024, TrafficController::frame_bytes),
+            );
+            if let Some(pacer) = &traffic {
+                pacer.send(size).await;
+            }
+            let next = bytes.split_to(size);
+            Some((
+                Ok::<_, io::Error>(Frame::data(next)),
+                (bytes, permit, traffic),
+            ))
+        },
+    );
+    Response::from_parts(head, StreamBody::new(frames).boxed_unsync())
+}
+
+fn problem(status: u16, code: &str) -> Response<Bytes> {
+    static IDS: AtomicU64 = AtomicU64::new(0);
+    let id = format!("transport-{:012x}", IDS.fetch_add(1, Ordering::Relaxed));
+    let mut response = Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store");
+    if status == 503 {
+        response = response.header(header::RETRY_AFTER, "2");
+    }
+    response
+        .body(Bytes::from(
+            serde_json::json!({"error":{"code":code,"message":code,"correlation_id":id}})
+                .to_string(),
+        ))
+        .expect("fixed HTTP response")
+}

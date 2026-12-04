@@ -6,10 +6,9 @@ import {spawn} from 'node:child_process';
 import {mkdtemp,readdir,stat,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {createCache} from '../compute/cache.mjs';
 
-const CACHE=path.join(path.dirname(fileURLToPath(import.meta.url)),'..','compute','cache.mjs');
+const CACHE=new URL('../compute/cache.mjs',import.meta.url).href;
 function child(code){return new Promise((res,rej)=>{const p=spawn(process.execPath,['--input-type=module','-e',code],{stdio:['ignore','pipe','pipe']});let out='',err='';
   p.stdout.on('data',d=>out+=d);p.stderr.on('data',d=>err+=d);p.on('exit',c=>c===0?res(out):rej(Error('child exit '+c+': '+err)));});}
 async function diskBytes(dir){let n=0;for(const sub of await readdir(dir).catch(()=>[])){const d=path.join(dir,sub);let fs=[];try{fs=await readdir(d);}catch{continue;}
@@ -22,7 +21,7 @@ test('v04 CACHE-01: concurrent writers and readers in 4 processes on the same ke
       await c.set(k,{pid:process.pid,i,blob:'x'.repeat(20000+(i%7)*1000)});const v=await c.get(k);reads++;if(!v||typeof v.blob!=='string'||v.blob.length<20000)bad++;}
     console.log(JSON.stringify({bad,reads,stats:c.stats()}));`;
   const outs=(await Promise.all([1,2,3,4].map(()=>child(code)))).map(o=>JSON.parse(o));
-  for(const o of outs){assert.equal(o.bad,0,JSON.stringify(o));assert.equal(o.stats.corrupt,0);assert.equal(o.stats.errors,0);}
+  for(const o of outs){assert.equal(o.bad,0,JSON.stringify(o));assert.equal(o.stats.corrupt,0);assert.equal(o.stats.errors,0,JSON.stringify(o.stats));}
   const left=(await readdir(path.join(dir,'k0'))).filter(f=>f.endsWith('.tmp'));assert.deepEqual(left,[],'no temp files left behind');
 });
 

@@ -1,0 +1,94 @@
+{
+  "stage": "RUST-07-COMPLETION",
+  "format": 1,
+  "baseline": {
+    "source": "e0b885172f71e3379c8549244b33156e32fd67fb",
+    "tree": "66569f4e321873470f6fe88ddbaeae9a04d17c2d",
+    "cargo_lock_sha256": "98b0b3fba167dda7dba83a97f6e85446f6e02dcc24600274a1e83385ced7a5a7",
+    "oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+    "evidence_sha256": "cdb9e2492f6ae9191297b2ca2b6bc401cb67b7d9faa1b18a49fe5bde06fa4cb2"
+  },
+  "criteria": [
+    {
+      "id": "desktop-http",
+      "required": "Run Electron and standalone Rust. Compare all application HTTP/IPC renderer contracts, route authorization, validation, history, projects, attachments, state recovery and streaming against Node."
+    },
+    {
+      "id": "agent-runtime",
+      "required": "Compare a full agent workflow with files, approvals, context bounds, parsing, planning, verification, Git, children, undo, cancellation and interruption. All decisions execute in Rust."
+    },
+    {
+      "id": "lan-pairing",
+      "required": "Exercise UDP discovery, interface selection, pairing, expiration, identity, addressed reconnection and device registry in real local processes."
+    },
+    {
+      "id": "peer-http",
+      "required": "Compare authorized peer requests, model information, streams, budgets, cancellation, token rejection and identity retention."
+    },
+    {
+      "id": "rpc-transport",
+      "required": "Use one public GGUF over two actual CPU RPC workers. Confirm placement on both, bytes, generation, peer loss and teardown under Rust transport."
+    },
+    {
+      "id": "engine-lifecycle",
+      "required": "Start, observe readiness and residency, stop and recover a real CPU engine through Rust. Verify Resource Broker ownership and existing stall/health contracts."
+    },
+    {
+      "id": "storage-inventory",
+      "required": "Compare platform volume capacity, hardlink accounting, incomplete scans, and fallback/legacy SQLite reopen on native Windows, Linux and ARM64 macOS."
+    },
+    {
+      "id": "timeouts",
+      "required": "Rerun the same 19 registered scenarios through Rust, including partial responses, one monotonic deadline, peer budget and all ten localizations."
+    },
+    {
+      "id": "hybrid",
+      "required": "Exercise actual Rust product entry points for deterministic work, local delegation and explicitly authorized simulated cloud with measured calls, permission/budget checks and cancellation. No paid provider."
+    },
+    {
+      "id": "functional-parity",
+      "required": "Rerun the RUST-07 matrix plus eight registered fixes from the previous defect ledger with applicable evidence. Measure B09 by HTTP, IPC, context, orchestration, provider, tools and persistence with paired inputs and effects."
+    },
+    {
+      "id": "node-independence",
+      "required": "Trace process execution and map route/operation to crate, owner and external engine. No calls to legacy Node business logic. Exceptions are Electron Main/preload/renderer, platform/safeStorage/update, external ML engines, Python CUDA/MLX, Offload until RUST-08, opt-in Node fallback, and test/build tooling."
+    },
+    {
+      "id": "node-fallback",
+      "required": "Close Rust and reopen the same isolated copy on Node. Compare history, settings, permissions, catalog, projects and artifact digests."
+    },
+    {
+      "id": "windows-x64",
+      "required": "Native Windows build, tests, Electron, same final source/tree/lock."
+    },
+    {
+      "id": "linux-x64",
+      "required": "Native Linux build, tests, Electron, same final source/tree/lock."
+    },
+    {
+      "id": "macos-arm64",
+      "required": "Native macOS ARM64 build, tests, Electron, package/self-update, same final source/tree/lock."
+    },
+    {
+      "id": "historical-integrity",
+      "required": "Read-only manifest and original artifacts verification. Historical RUST-06 criterion 16 remains BLOCKED. Physical verification is NOT RUN."
+    },
+    {
+      "id": "reproducibility",
+      "required": "Separate source commit and evidence archive, recorded checksums and replay instructions, external SHA-256."
+    }
+  ],
+  "verdicts": {
+    "PASS": "All required effects observed in the intended runtime.",
+    "FAIL": "Observed contradiction.",
+    "BLOCKED": "Required usable implementation or evidence unavailable.",
+    "NOT_RUN": "No qualifying execution.",
+    "INCONCLUSIVE": "Observed, insufficient to determine outcome."
+  },
+  "b09": {
+    "scope": "Paired synthetic requests, identical tool effects. Use preexisting performance gates where specified and preserve them across measurements.",
+    "physical_acceleration": "NOT RUN"
+  },
+  "dependency": "RUST-08 starts after RUST-07-COMPLETION functional PASS.",
+  "timeout_fixture": "rust/tests/rust07/criteria.json"
+}

@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {createCoordinator} from '../../../compute/coordinator/coordinator.mjs';
+import {createCoordinatorService} from '../../../compute/coordinator/service.mjs';
+import {buildDataset,parseJSONL} from '../../../compute/datasets/engine.mjs';
+import {canonicalJSON,hashJSON,sha256} from '../../../compute/protocol/hash.mjs';
+import {getProfile,schemaHash} from '../../../compute/protocol/schema.mjs';
+import {verifyJSON} from '../../../compute/protocol/sign.mjs';
+import {PINNED} from '../../../compute/registry.mjs';
+import {pairingString} from '../../../compute/worker/client.mjs';
+import {FIXTURE,jsTokenizer} from '../../../test/compute-helpers.mjs';
+import {eventually,lab} from '../rust04/lab.mjs';
+import {rustWorker,sensors,testIdentity,workerConfig} from '../rust05/worker-lab.mjs';
+
+const [coordinatorBinary,workerBinary,python,output,privateBind]=process.argv.slice(2);
+assert.ok(coordinatorBinary&&workerBinary&&python&&output);
+const bindIp=privateBind??'127.0.0.1';
+const temp=fs.realpathSync.native(os.tmpdir());
+const root=fs.mkdtempSync(path.join(temp,'kvalah-rust06-eval-matrix-'));
+const gb=2**30, profile='ministral3b-ffa-r8-v1', pin=PINNED[profile]['cuda-nf4'];
+const model=sha256('RUST-06 fixture model registry identity');
+const proof=sha256('RUST-06 fixture tokenizer file');
+const tokenizer=createHash('sha256').update('tekken.json\0').update(Buffer.from(proof,'hex')).digest('hex');
+const result=[];
+
+async function catalog(coord, label){
+  const built=await buildDataset({rows:parseJSONL(fs.readFileSync(FIXTURE,'utf8')).rows,
+    datasetId:'rust06-fixture-'+label,revision:'1',profileId:profile,maxLength:256,
+    tokenizer:async(...args)=>({...await jsTokenizer(...args),tokenizer_hash:tokenizer})});
+  const {id}=coord.registerDataset(built.manifest,built.shards);
+  const out=[{path:'synthetic-model.tensor',size:32,sha256:sha256('RUST-06 fixture output')}];
+  const conversion={format:'kvalah-mlx-conversion/1',profile_id:profile,variant_id:'mlx-4bit',files_digest:hashJSON(out),
+    schema_hash:schemaHash(getProfile(profile)),source:{status:'official_revision_verified',repo:pin.source_repo,revision:pin.source_revision,
+      files:[{path:'tekken.json',sha256:proof}]},conversion:{status:'local_attestation',publisher_signed:false,admin_reviewed:true,output_files:out,
+      quantization:{mode:'affine',bits:4,group_size:64}}};
+  coord.registerVariant({profile_id:profile,variant_id:'cuda-nf4',files_digest:model,provenance:'verified',
+    manifest:{pinned:pin,provenance_check:{verified:true,repo:pin.source_repo,revision:pin.source_revision},
+      architecture:{hidden_size:3072,intermediate_size:8192,vocab_size:32000},total_bytes:1_000_000_000}});
+  coord.db.prepare('INSERT INTO model_variants VALUES (?,?,?,?,?,?)').run(profile,'mlx-4bit',conversion.files_digest,
+    'locally_attested',canonicalJSON({local_conversion:conversion}),1);
+  return {id,hash:hashJSON(built.manifest),tokens:built.manifest.tokens_by_split.test.supervised};
+}
+
+async function run(engine){
+  const directory=path.join(root,engine), coordinator=path.join(directory,'coord');
+  fs.mkdirSync(directory);
+  let worker, rust, node, dataset, admin;
+  const keys=testIdentity(), workerDir=path.join(directory,'worker');
+  const config=workerConfig(python);
+  config.capacity={...config.capacity,ram_bytes:10*gb,vram_bytes:8*gb,gpu_slots:1};
+  const sample=()=>({...sensors(),ram_available_bytes:10*gb,vram_total_bytes:12*gb,vram_used_bytes:4*gb,temperature_c:52});
+  try{
+    if(engine==='Rust'){
+      const initial=await lab(path.resolve(coordinatorBinary),coordinator);
+      await initial.stop();
+      const seed=createCoordinator({dir:path.join(coordinator,'coordinator')});
+      try{dataset=await catalog(seed,engine.toLowerCase());}finally{seed.close();}
+      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',
+        identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})}});
+      await rust.command({op:'enable_evaluation'});
+      admin={pair:async()=>pairingString({...rust,code:(await rust.command({op:'pair'})).code}),
+        approve:()=>rust.command({op:'approve',device:keys.device}),
+        start:request=>rust.command({op:'start_evaluation',request}),
+        snapshot:id=>rust.command({op:'evaluation_evidence',id}),
+        trust:id=>rust.command({op:'trust_evaluation_calibration',id,trusted:true})};
+    } else {
+      node=createCoordinatorService({dir:path.join(coordinator,'coordinator')});
+      dataset=await catalog(node.coord,engine.toLowerCase());
+      await node.start({bindIp,port:0});
+      admin={pair:()=>node.createPairing().pairing,approve:()=>node.coord.approveDevice(keys.device),
+        start:request=>node.remoteEvaluationStart(request),snapshot:id=>node.remoteEvaluationExport({id}),
+        trust:id=>node.remoteEvaluationTrust({id,trusted:true})};
+    }
+    const runtime={protocol:1,backend:'cuda',fingerprint:sha256('RUST-06 synthetic protocol discriminator'),
+      runtime:{os:process.platform,os_version:'fixture',python:'3.12.10',mlx:null,torch:'synthetic-fixture',sidecar:'0.4.0',kvalah:config.app_version}};
+    const evaluationFixture={model,source_repo:pin.source_repo,source_revision:pin.source_revision,dataset:dataset.hash,runtime};
+    const binary=path.resolve(workerBinary);
+    worker=await rustWorker(binary,workerDir,{keys,config,pairing:await admin.pair(),evaluationFixture,sample,fault:'after_commit'});
+    await admin.approve();
+    const request={device_id:keys.device,backend:'cuda',dataset_id:dataset.id,evaluation_mode:'bare'};
+    async function start(extra){
+      let lastError;
+      try{
+        return await eventually(async()=>{
+          const status=await worker.sample();
+          if(!status.ready)return null;
+          try{return await admin.start({...request,...extra});}
+          catch(error){lastError=error;return null;}
+        },'Coordinator starts admitted evaluation',30000);
+      }catch(error){throw new Error(lastError?.stack??error.message);}
+    }
+    const preflight=await start({operation:'preflight',split:'validation'});
+    await eventually(async()=>{
+      const state=await worker.sample();
+      return state.injected_fault==='after_commit' || null;
+    },'durable preflight after Coordinator commit before local ACK',30000);
+    const pre=await admin.snapshot(preflight.id);
+    const calibration=pre.run.result.calibration_id;
+    assert.equal(pre.run.result.status,'CALIBRATED');
+    assert.equal(pre.attempts.length,1);
+    const pending=path.join(workerDir,'fusion-evaluation-outbox');
+    const names=fs.readdirSync(pending);
+    assert.equal(names.length,1);
+    const meta=()=>JSON.parse(fs.readFileSync(path.join(pending,names[0],'meta.json'),'utf8'));
+    const before=meta();
+    assert.equal(before.state,'pending');
+    assert.equal(before.payload_sha256,pre.attempts[0].receipt_sha256);
+    const bytes=fs.readFileSync(path.join(pending,names[0],'update.safetensors'));
+    const persisted=JSON.parse(bytes);
+    assert.equal(sha256(bytes),before.payload_sha256);
+    assert.ok(verifyJSON(pre.worker_signing_key,persisted.record,persisted.signature));
+    await worker.stop();
+    if(privateBind&&rust){
+      const identity=rust.identity,port=Number(new URL(rust.endpoint).port);
+      await rust.crash();
+      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity,port});
+      await rust.command({op:'enable_evaluation'});
+    }
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+    await eventually(async()=>{
+      const s=await worker.sample();
+      return s.committed===1 && meta().state==='committed';
+    },'Rust Worker reconciles committed preflight using a replacement session',30000);
+    assert.equal((await admin.snapshot(preflight.id)).attempts.length,1);
+    assert.ok((await admin.trust(calibration)).trusted_at);
+    const holdout=await start({operation:'evaluate',split:'test'});
+    let last;
+    const observed=await eventually(async()=>{
+      const status=await worker.sample();
+      const e=await admin.snapshot(holdout.id);
+      last={status:e.run.status,reason:e.run.reason,phase:status.phase,code:status.last_error,attempts:e.attempts.map(x=>x.status)};
+      if(e.run.status==='COMPLETE')return e;
+      if(['FAILED','RESTART_REQUIRED','CANCELLED'].includes(e.run.status)){
+        throw new Error(JSON.stringify({...last,diagnostics:worker.diagnostics()}));
+      }
+      return null;
+    },`held-out Test on ${engine} Coordinator`,30000).catch(error=>{throw Error(`${error.message} ${JSON.stringify(last)}`);});
+    assert.equal(observed.attempts.length,1);
+    const {assignment,receipt,receipt_sha256}=observed.attempts[0];
+    assert.ok(verifyJSON(observed.coordinator_signing_key,assignment.manifest,assignment.signature));
+    assert.ok(verifyJSON(observed.worker_signing_key,receipt.record,receipt.signature));
+    assert.equal(hashJSON(receipt),receipt_sha256);
+    assert.equal(assignment.manifest.memory_requirements.calibration_id,calibration);
+    assert.equal(assignment.manifest.split,'test');
+    assert.equal(Object.hasOwn(receipt.record,'validation_sha256'),Object.hasOwn(assignment.manifest,'validation_sha256'));
+    assert.equal(receipt.record.rows_sha256,assignment.manifest.rows_sha256);
+    assert.equal(observed.run.result.passes[0].nll,2);
+    assert.equal(observed.run.result.passes[0].supervised_tokens,dataset.tokens);
+    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,
+      coordinator_restart:!!privateBind&&engine==='Rust',bind:privateBind?'private_ipv4':'loopback',exact_tokens:dataset.tokens});
+  }finally{
+    await worker?.stop();
+    await rust?.stop();
+    await node?.close();
+  }
+}
+
+try{
+  for(const engine of ['Rust','Node']) await run(engine);
+  fs.writeFileSync(output,JSON.stringify({status:'PASS',scope:'evaluation-only TLS matrix; stock coordinators, Rust Worker and synthetic numerical executor',
+    commit:process.env.KVALAH_CANDIDATE_SHA??null,runs:result},null,2)+'\n');
+}finally{
+  if(path.dirname(fs.realpathSync.native(root))===temp && path.basename(root).startsWith('kvalah-rust06-eval-matrix-'))
+    fs.rmSync(root,{recursive:true});
+}

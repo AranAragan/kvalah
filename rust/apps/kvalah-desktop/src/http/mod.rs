@@ -1,0 +1,657 @@
+//! Direct loopback Desktop API. The Electron shell owns only the renderer and OS dialogs.
+mod agent;
+mod agent_children;
+mod attachments;
+mod chats;
+mod compute;
+mod devices;
+mod generation;
+mod hybrid;
+mod i18n;
+mod settings;
+mod turn_profile;
+
+use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+};
+use hyper_util::rt::TokioIo;
+use kvalah_agent::store::ChatStore;
+use kvalah_inference::{
+    Failure, MAX_RESPONSE_MINUTES,
+    provider::{Endpoint, Kind, Provider},
+};
+use kvalah_storage::Directory;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    key: &'static str,
+    code: Option<&'static str>,
+    parameter: Option<(&'static str, u32)>,
+    detail: Option<String>,
+}
+
+impl ApiError {
+    fn bad(key: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, key)
+    }
+    fn internal() -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "srv.internal")
+    }
+    fn new(status: StatusCode, key: &'static str) -> Self {
+        Self {
+            status,
+            key,
+            code: None,
+            parameter: None,
+            detail: None,
+        }
+    }
+    fn parameter(mut self, name: &'static str, value: u32) -> Self {
+        self.parameter = Some((name, value));
+        self
+    }
+    fn blocked(code: &'static str) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::new(StatusCode::CONFLICT, "srv.notFound")
+        }
+    }
+    fn model(failure: Failure, minutes: u32) -> Self {
+        let (key, code) = match failure {
+            Failure::ModelCancelled => ("srv.replyStopped", "MODEL_CANCELLED"),
+            Failure::ModelTimeout => ("srv.timeout", "MODEL_TIMEOUT"),
+            Failure::ModelConnectionLost => ("srv.streamBroken", "MODEL_CONNECTION_LOST"),
+            Failure::ModelProviderError => ("srv.streamBroken", "MODEL_PROVIDER_ERROR"),
+            Failure::ModelStreamInterrupted => ("srv.streamBroken", "MODEL_STREAM_INTERRUPTED"),
+            Failure::InvalidSettings => ("srv.badProvider", "INVALID_SETTINGS"),
+            Failure::InvalidModelRequest => ("srv.streamBroken", "INVALID_MODEL_REQUEST"),
+        };
+        Self {
+            code: Some(code),
+            ..Self::bad(key).parameter("minutes", minutes)
+        }
+    }
+    fn message(&self, app: &App) -> String {
+        if let Some(detail) = &self.detail {
+            return detail.clone();
+        }
+        let lang = app.language();
+        let message = app.i18n.get(&lang, self.key);
+        if let Some((name, value)) = self.parameter {
+            message.replace(&format!("{{{name}}}"), &value.to_string())
+        } else {
+            message.to_owned()
+        }
+    }
+    fn json(self, app: &App) -> Response<Body> {
+        let mut result = json!({"error":self.message(app)});
+        if let Some(code) = self.code {
+            result["code"] = json!(code)
+        }
+        response(self.status, result)
+    }
+}
+
+struct Runtime {
+    chats: Vec<Value>,
+    settings: Value,
+    active: Option<generation::Run>,
+    approvals: HashMap<String, generation::Approval>,
+}
+
+struct App {
+    runtime: Mutex<Runtime>,
+    store: ChatStore,
+    configured_provider: Mutex<Option<(Endpoint, Provider)>>,
+    inventory: Arc<kvalah_agent::inventory::Inventory>,
+    devices: OnceLock<devices::Devices>,
+    compute: compute::DesktopCompute,
+    upload_jobs: Arc<tokio::sync::Semaphore>,
+    data: Directory,
+    profile: PathBuf,
+    workspace: PathBuf,
+    public: PathBuf,
+    i18n: i18n::Translations,
+    version: String,
+    address: std::net::SocketAddr,
+    origin: String,
+    token: String,
+    shutdown: CancellationToken,
+}
+
+impl App {
+    fn configured_provider(&self, endpoint: Endpoint) -> Result<Provider, Failure> {
+        let mut cached = self
+            .configured_provider
+            .lock()
+            .expect("configured provider");
+        if let Some((previous, provider)) = cached.as_ref()
+            && *previous == endpoint
+        {
+            return Ok(provider.clone());
+        }
+        *cached = None;
+        let provider = Provider::open(endpoint.clone())?;
+        *cached = Some((endpoint, provider.clone()));
+        Ok(provider)
+    }
+
+    fn language(&self) -> String {
+        self.runtime.lock().expect("Desktop state").settings["language"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "ru".into())
+    }
+    fn text(&self, key: &str) -> String {
+        self.i18n.get(&self.language(), key).to_owned()
+    }
+}
+
+fn clock() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("secure randomness unavailable"))?;
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|b| {
+            [
+                DIGITS[(b >> 4) as usize] as char,
+                DIGITS[(b & 15) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
+fn id() -> ApiResult<String> {
+    let mut bytes = random::<16>().map_err(|_| ApiError::internal())?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok([
+        &bytes[..4],
+        &bytes[4..6],
+        &bytes[6..8],
+        &bytes[8..10],
+        &bytes[10..],
+    ]
+    .map(hex)
+    .join("-"))
+}
+
+fn full(status: StatusCode, kind: &'static str, data: impl Into<Bytes>) -> Response<Body> {
+    let mut response = Response::new(Full::new(data.into()).boxed_unsync());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(kind),
+    );
+    response
+}
+
+fn response(status: StatusCode, data: Value) -> Response<Body> {
+    full(status, "application/json; charset=utf-8", data.to_string())
+}
+
+fn ok(data: Value) -> Response<Body> {
+    response(StatusCode::OK, data)
+}
+
+async fn body(req: Request<Incoming>) -> ApiResult<Value> {
+    let bytes = Limited::new(req.into_body(), 32 << 20)
+        .collect()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "srv.fileTooBig"))?
+        .to_bytes();
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::bad("srv.badJson"))?;
+    if !data.is_object() {
+        return Err(ApiError::bad("srv.badJson"));
+    }
+    Ok(data)
+}
+
+fn valid_token(value: Option<&hyper::header::HeaderValue>, expected: &str) -> bool {
+    value.is_some_and(|token| {
+        token.as_bytes().len() == expected.len()
+            && bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+    })
+}
+
+async fn dispatch(app: Arc<App>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let profile = if req.method() == Method::POST && req.uri().path() == "/api/chat" {
+        turn_profile::TurnProfile::enabled()
+    } else {
+        turn_profile::TurnProfile::default()
+    };
+    let authentication = profile.now();
+    let authority = app.address.to_string();
+    let alternate = format!("localhost:{}", app.address.port());
+    let host = req
+        .headers()
+        .get(hyper::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    let local_origin = format!("http://{alternate}");
+    let api = req.uri().path().starts_with("/api/");
+    let mutation = matches!(*req.method(), Method::POST | Method::DELETE);
+    let is_origin = req
+        .headers()
+        .get(hyper::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| value == app.origin || value == local_origin);
+    let outcome = if host != Some(authority.as_str()) && host != Some(alternate.as_str()) {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "Invalid host"))
+    } else if api && !valid_token(req.headers().get("x-local-token"), &app.token) {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "srv.sessionExpired"))
+    } else if api && mutation && !is_origin {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "srv.badOrigin"))
+    } else {
+        profile.finished("authentication", authentication);
+        route(app.clone(), req, profile).await
+    };
+    let mut reply = outcome.unwrap_or_else(|error| error.json(&app));
+    for (key, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'",
+        ),
+        ("cache-control", "no-store"),
+        ("x-kvalah-backend", "rust"),
+    ] {
+        reply
+            .headers_mut()
+            .insert(key, hyper::header::HeaderValue::from_static(value));
+    }
+    Ok(reply)
+}
+
+fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(uri.query()?.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+async fn route(
+    app: Arc<App>,
+    req: Request<Incoming>,
+    profile: turn_profile::TurnProfile,
+) -> ApiResult<Response<Body>> {
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    match (&method, path.as_str()) {
+        (&Method::GET, "/api/state") => {
+            let runtime = app.runtime.lock().expect("Desktop state");
+            let chats: Vec<_> = runtime.chats.iter().map(chats::summary).collect();
+            let active: Vec<_> = runtime
+                .active
+                .iter()
+                .map(|run| json!({"id":run.id,"chatId":run.chat}))
+                .collect();
+            Ok(ok(
+                json!({"app":"kvalah","version":app.version,"chats":chats,"settings":settings::public(&runtime.settings),
+                "platform": if cfg!(target_os="macos") {"darwin"} else if cfg!(windows) {"win32"} else {std::env::consts::OS},
+                "active":active}),
+            ))
+        }
+        (&Method::GET, "/api/chats/get" | "/api/export" | "/api/project") => {
+            let key = if path == "/api/project" {
+                "chatId"
+            } else {
+                "id"
+            };
+            chats::read(&app, &path, &query(req.uri(), key).unwrap_or_default())
+        }
+        (&Method::GET, "/api/trash") => chats::trash_list(&app),
+        (_, "/api/devices") => devices::handle(app, method, "", req).await,
+        _ if path.starts_with("/api/devices/") => {
+            devices::handle(app, method, &path["/api/devices".len()..], req).await
+        }
+        (&Method::GET, "/api/system/storage") => {
+            let inventory = app.inventory.clone();
+            let observed = tokio::task::spawn_blocking(move || inventory.get())
+                .await
+                .map_err(|_| ApiError::internal())?
+                .map_err(|_| ApiError::internal())?;
+            Ok(ok(observed))
+        }
+        (&Method::POST, "/api/upload") => {
+            let input = body(req).await?;
+            let key = input["chatId"].as_str().unwrap_or_default().to_owned();
+            {
+                let runtime = app.runtime.lock().expect("Desktop state");
+                chats::index(&runtime, &key)?;
+            }
+            let permit = app
+                .upload_jobs
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::blocked("UPLOAD_BUSY"))?;
+            let upload = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                attachments::prepare(&input)
+            })
+            .await
+            .map_err(|_| ApiError::internal())??;
+            chats::upload(&app, &key, upload)
+        }
+        (
+            &Method::POST,
+            "/api/chats" | "/api/rename" | "/api/chats/delete" | "/api/chats/restore"
+            | "/api/project/open" | "/api/project/rules" | "/api/project/undo",
+        ) => chats::mutate(&app, &path, body(req).await?),
+        (&Method::POST, "/api/settings" | "/api/language") => {
+            let request = body(req).await?;
+            let mut runtime = app.runtime.lock().expect("Desktop state");
+            let next = if path == "/api/settings" {
+                settings::update(&runtime.settings, &request, &app.workspace)?
+            } else {
+                let lang = request["language"]
+                    .as_str()
+                    .filter(|v| i18n::LANGUAGES.contains(v))
+                    .ok_or_else(|| ApiError::bad("srv.badLanguage"))?;
+                let mut next = runtime.settings.clone();
+                next["language"] = json!(lang);
+                next["languageSource"] = json!(if request["source"] == "user" {
+                    "user"
+                } else {
+                    "auto"
+                });
+                next
+            };
+            app.store
+                .save_settings(&next)
+                .map_err(|_| ApiError::internal())?;
+            runtime.settings = next;
+            Ok(ok(settings::public(&runtime.settings)))
+        }
+        (&Method::GET, "/api/models" | "/api/health") => {
+            let config = app.runtime.lock().expect("Desktop state").settings.clone();
+            let provider =
+                Provider::open(settings::endpoint(&config)).map_err(|e| ApiError::model(e, 10))?;
+            let kind = if provider.kind() == Kind::Ollama {
+                "ollama"
+            } else {
+                "openai"
+            };
+            let label = if provider.kind() == Kind::Ollama {
+                "Ollama".to_owned()
+            } else {
+                app.text("prov.openaiName")
+            };
+            if path == "/api/models" {
+                let mut published = app.compute.published_chat_models(&app).await;
+                let mut models = match provider.models().await {
+                    Ok(models) => models,
+                    Err(error) if published.is_empty() => return Err(ApiError::model(error, 10)),
+                    Err(_) => Vec::new(),
+                };
+                models.append(&mut published);
+                Ok(ok(json!({"provider":kind,"label":label,"models":models})))
+            } else {
+                let mut health = provider.health().await.unwrap_or_else(
+                    |e| json!({"online":false,"error":ApiError::model(e,10).message(&app)}),
+                );
+                health["provider"] = json!(kind);
+                health["label"] = json!(label);
+                Ok(ok(health))
+            }
+        }
+        (&Method::POST, "/api/chat") => {
+            let parsing = profile.now();
+            let request = body(req).await?;
+            profile.finished("request_body_and_json", parsing);
+            generation::start(app, request, profile)
+        }
+        (&Method::POST, "/api/project/rewind") => agent::rewind(app, body(req).await?).await,
+        (&Method::POST, "/api/hybrid") => hybrid::start(app, body(req).await?),
+        (&Method::POST, "/api/cancel") => generation::cancel(&app, &body(req).await?),
+        (&Method::POST, "/api/approve") => generation::approve(&app, &body(req).await?),
+        (&Method::POST, "/api/shutdown") => {
+            if app.runtime.lock().expect("Desktop state").active.is_some() {
+                return Err(ApiError::bad("busy.stopFirst"));
+            }
+            let signal = app.shutdown.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                signal.cancel()
+            });
+            Ok(ok(json!({"ok":true})))
+        }
+        (&Method::GET, "/api/runtime/ownership") => Ok(ok(json!({
+            "backend":"rust","pid":std::process::id(),"legacyDelegation":false,
+            "http":"kvalah-desktop","chatStore":"kvalah-agent","provider":"kvalah-inference",
+            "unsupportedRoutes":"reject", "mode":"rust-native-lab"
+        }))),
+        _ if path == "/api/compute" || path.starts_with("/api/compute/") => {
+            app.compute.handle(&app, req).await
+        }
+        (&Method::GET, "/i18n/locales.js") => Ok(full(
+            StatusCode::OK,
+            "text/javascript; charset=utf-8",
+            app.i18n.script(),
+        )),
+        (&Method::GET, _) => static_asset(&app, &path).await,
+        _ => Err(ApiError::new(StatusCode::NOT_FOUND, "srv.notFound")),
+    }
+}
+
+async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
+    let (file, kind) = match route {
+        "/" => ("index.html", "text/html; charset=utf-8"),
+        "/app.js"
+        | "/devices.js"
+        | "/compute.js"
+        | "/compute-i18n.js"
+        | "/compute-experience-i18n.js"
+        | "/workspace.js"
+        | "/i18n.js" => (&route[1..], "text/javascript; charset=utf-8"),
+        "/style.css" | "/workspace.css" | "/compute-experience.css" => {
+            (&route[1..], "text/css; charset=utf-8")
+        }
+        "/logo.svg" | "/app-icon.svg" => (&route[1..], "image/svg+xml"),
+        "/favicon.ico" => ("favicon.ico", "image/x-icon"),
+        "/icon-192.png" | "/icon-512.png" => (&route[1..], "image/png"),
+        "/manifest.webmanifest" => ("manifest.webmanifest", "application/manifest+json"),
+        _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "srv.notFound")),
+    };
+    let data = tokio::fs::read(app.public.join(file))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "srv.notFound"))?;
+    Ok(full(StatusCode::OK, kind, data))
+}
+
+pub async fn serve(profile: &Path) -> io::Result<()> {
+    let workspace = profile
+        .parent()
+        .ok_or_else(|| io::Error::other("missing lab directory"))?
+        .join("workspace");
+    let workspace = workspace.canonicalize()?;
+    if !workspace.is_dir() || workspace.parent() != profile.parent() || workspace == profile {
+        return Err(io::Error::other("invalid laboratory workspace"));
+    }
+    let public = PathBuf::from(
+        std::env::var_os("KVALAH_DESKTOP_PUBLIC")
+            .ok_or_else(|| io::Error::other("missing public directory"))?,
+    );
+    if !public.is_absolute() {
+        return Err(io::Error::other("absolute public path required"));
+    }
+    let i18n = i18n::Translations::load(&public)?;
+    let data = Directory::open(profile).map_err(io::Error::other)?;
+    let writer = data
+        .lock_file(".kvalah-desktop-writer")
+        .map_err(io::Error::other)?;
+    writer
+        .try_lock()
+        .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
+    let store = ChatStore::open(profile)?;
+    let compute = compute::DesktopCompute::open(&data)?;
+    let mut chats = store.list()?;
+    for chat in chats
+        .iter_mut()
+        .filter(|chat| chat["taskStatus"] == "running")
+    {
+        chat["taskStatus"] = json!("interrupted");
+        store.save(chat)?;
+    }
+    let mut settings = settings::defaults(&workspace);
+    if let Some(original) = data
+        .read("settings.json", 4 << 20)
+        .map_err(io::Error::other)?
+    {
+        let old: serde_json::Map<String, Value> = serde_json::from_slice(&original)?;
+        settings
+            .as_object_mut()
+            .expect("settings object")
+            .extend(old);
+    }
+    if !settings["modelResponseTimeoutMinutes"]
+        .as_u64()
+        .is_some_and(|m| (1..=u64::from(MAX_RESPONSE_MINUTES)).contains(&m))
+    {
+        settings["modelResponseTimeoutMinutes"] = json!(10);
+    }
+    // Absolute path comparisons for the laboratory profile use the OS canonical form.
+    if settings["workspace"]
+        .as_str()
+        .is_none_or(|p| settings::compatible_workspace(&workspace, p).is_err())
+    {
+        settings["workspace"] = json!(settings::display_path(&workspace));
+    }
+    let version = fs::read(public.join("../package.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+        .and_then(|data| data["version"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let default_endpoint = settings::endpoint(&settings);
+    // Load platform trust roots and prepare the configured HTTP client at startup.
+    let configured_provider = Provider::open(default_endpoint.clone())
+        .ok()
+        .map(|provider| (default_endpoint, provider));
+    let server = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = server.local_addr()?;
+    let app = Arc::new(App {
+        runtime: Mutex::new(Runtime {
+            chats,
+            settings,
+            active: None,
+            approvals: HashMap::new(),
+        }),
+        store,
+        configured_provider: Mutex::new(configured_provider),
+        inventory: Arc::new(kvalah_agent::inventory::Inventory::new(
+            profile.to_path_buf(),
+        )),
+        devices: OnceLock::new(),
+        compute,
+        upload_jobs: Arc::new(tokio::sync::Semaphore::new(2)),
+        data,
+        profile: profile.to_path_buf(),
+        workspace,
+        public,
+        i18n,
+        version,
+        address,
+        origin: format!("http://{address}"),
+        token: hex(&random::<24>()?),
+        shutdown: CancellationToken::new(),
+    });
+    app.devices
+        .set(devices::Devices::open(&app)?)
+        .map_err(|_| io::Error::other("repeated device initialization"))?;
+    if let Some(devices) = app.devices.get() {
+        devices.background(&app);
+    }
+    {
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "{}",
+            json!({"type":"ready","origin":app.origin,"token":app.token,"pid":std::process::id(),"backend":"rust"})
+        )?;
+        stdout.flush()?;
+    }
+    if std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some() {
+        // A closed parent pipe cancels the current turn before dropping the profile lock.
+        let (closed, parent) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("desktop-parent-pipe".into())
+            .spawn(move || {
+                use std::io::Read;
+                let _ = io::stdin().read(&mut [0u8; 1]);
+                let _ = closed.send(());
+            })?;
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _ = parent.await;
+            generation::cancel_active(&app);
+            for _ in 0..120 {
+                if app.runtime.lock().expect("Desktop state").active.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            app.shutdown.cancel();
+        });
+    }
+    let connections = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            ()=app.shutdown.cancelled()=>break,
+            Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
+            accepted=server.accept()=>{
+                let (tcp,_)=accepted?;
+                let Ok(permit)=connections.clone().try_acquire_owned() else {continue};
+                let app=app.clone();
+                jobs.spawn(async move {
+                    let _permit=permit;
+                    let handler=hyper::service::service_fn(|request|dispatch(app.clone(),request));
+                    let _=hyper::server::conn::http1::Builder::new().timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
+                        .serve_connection(TokioIo::new(tcp),handler).await;
+                });
+            }
+        }
+    }
+    jobs.shutdown().await;
+    if let Some(devices) = app.devices.get() {
+        devices.shutdown(&app).await?;
+    }
+    app.compute.shutdown().await?;
+    drop(writer);
+    Ok(())
+}

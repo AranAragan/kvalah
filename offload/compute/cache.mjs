@@ -34,28 +34,43 @@ export function createCache({dir=null,memoryEntries=64,ttlMs=7*24*3600*1000,maxB
         if(!f.endsWith('.json'))continue;const s=await stat(p).catch(()=>null);if(s)idxSet(p,s.size,s.mtimeMs);}}
   }
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const sharingError=e=>process.platform==='win32'&&['EPERM','EBUSY','EACCES'].includes(e.code);
+  async function sharedFileOperation(action){
+    const until=performance.now()+1000;
+    for(let backoff=4;;backoff=Math.min(64,backoff*2)){
+      try{return await action();}catch(error){
+        if(!sharingError(error)||performance.now()>=until)throw error;
+        await sleep(backoff);
+      }
+    }
+  }
   async function withLock(fn){
-    await mkdir(path.join(dir,'.quota'),{recursive:true,mode:0o700});const lock=path.join(dir,'.quota','lock');const deadline=now()+3000;let got=false;
+    await mkdir(path.join(dir,'.quota'),{recursive:true,mode:0o700});const lock=path.join(dir,'.quota','lock');const deadline=performance.now()+3000;let got=false;
     while(!got){
       try{const fh=await open(lock,'wx',0o600);await fh.writeFile(String(process.pid)).finally(()=>fh.close());got=true;break;}
-      catch(e){if(e.code!=='EEXIST')throw e;}
+      catch(e){
+        // Windows can report a sharing violation while the last owner closes
+        // and unlinks the lock. Wait just as for a live owner.
+        if(e.code!=='EEXIST'&&!sharingError(e))throw e;
+      }
       let txt='';try{txt=(await readFile(lock,'utf8')).trim();}catch{}
       const pid=Number.parseInt(txt,10);let stale=false;
       if(pid>0){try{process.kill(pid,0);}catch(e){stale=e.code!=='EPERM';}}
       else{const st=await stat(lock).catch(()=>null);stale=!!st&&Date.now()-st.mtimeMs>10_000;}
       if(stale){const aside=`${lock}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
         try{await rename(lock,aside);const again=(await readFile(aside,'utf8')).trim();if(again!==txt)await rename(aside,lock).catch(()=>{});else await unlink(aside).catch(()=>{});}catch{}continue;}
-      if(Date.now()>deadline){stats.lockTimeouts++;break;}   // degrade: run unlocked rather than block the engine
+      if(performance.now()>deadline){stats.lockTimeouts++;throw Error('Cache quota lock timed out');}
       await sleep(3+Math.floor(Math.random()*10));
     }
-    try{return await fn();}finally{if(got)await unlink(lock).catch(()=>{});}
+    try{return await fn();}finally{if(got)await sharedFileOperation(()=>unlink(lock));}
   }
   async function readLedger(){try{const n=Number((await readFile(path.join(dir,'.quota','usage'),'utf8')).trim());return Number.isFinite(n)&&n>=0?n:null;}catch{return null;}}
   async function writeLedger(n){const f=path.join(dir,'.quota','usage'),tmp=`${f}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    try{await writeFile(tmp,String(Math.max(0,Math.round(n))),{mode:0o600});await rename(tmp,f);}catch{await unlink(tmp).catch(()=>{});}}
+    try{await writeFile(tmp,String(Math.max(0,Math.round(n))),{mode:0o600});await sharedFileOperation(()=>rename(tmp,f));}
+    catch(error){await unlink(tmp).catch(()=>{});await sharedFileOperation(()=>unlink(f)).catch(e=>{if(e.code!=='ENOENT')throw e;});throw error;}}
   async function rescanAndEnforce(){stats.quotaScans++;await scan();await enforce();await writeLedger(total);}
   const ensure=()=>ready??=(async()=>{await mkdir(dir,{recursive:true,mode:0o700});if(process.platform!=='win32')await chmod(dir,0o700).catch(()=>{});await withLock(rescanAndEnforce);})();
-  async function remove(p){await unlink(p).catch(()=>{});idxDel(p);stats.evictions++;}
+  async function remove(p){try{await sharedFileOperation(()=>unlink(p));}catch(e){if(e.code!=='ENOENT')throw e;}idxDel(p);stats.evictions++;}
   async function enforce(){
     const list=[...index.entries()].sort((a,b)=>a[1].used-b[1].used);
     for(const [p,o] of list){if(now()-o.used>ttlMs){await remove(p);continue;}if(total<=maxBytes)break;await remove(p);}
@@ -87,17 +102,19 @@ export function createCache({dir=null,memoryEntries=64,ttlMs=7*24*3600*1000,maxB
         await mkdir(path.dirname(p),{recursive:true,mode:0o700});
         const tmp=`${p}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
         try{await writeFile(tmp,body,{mode:0o600,flag:'wx'});}catch(err){await unlink(tmp).catch(()=>{});throw err;}
-        await withLock(async()=>{
+        let published=false;
+        try{await withLock(async()=>{
           const old=(await stat(p).catch(()=>null))?.size||0;
-          try{await rename(tmp,p);}catch(err){await unlink(tmp).catch(()=>{});throw err;}
+          await sharedFileOperation(()=>rename(tmp,p));
+          published=true;
           {const t=new Date(now());await utimes(p,t,t).catch(()=>{});}   // mtime = cache clock (LRU order survives rescans)
           stats.writes++;idxSet(p,size,now());
           let used=await readLedger();
           if(used===null||++writesSinceScan>=rescanEvery){writesSinceScan=0;await rescanAndEnforce();return;}
           used+=size-old;
           if(used>maxBytes)await rescanAndEnforce();else await writeLedger(used);
-        });
-      }catch{stats.errors++;}
+        });}finally{if(!published)await unlink(tmp).catch(()=>{});}
+      }catch(error){stats.errors++;stats.lastError={code:error.code||'CACHE_WRITE_FAILED',operation:error.syscall||'quota'};}
     },
     async prune(){if(dir){await ensure();await withLock(rescanAndEnforce);}},
     async clear({workspace}={}){

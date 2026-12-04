@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const net=require('node:net');
 const {spawn}=require('node:child_process');
+const {createInterface}=require('node:readline');
 const {createUpdater}=require('./updater.cjs');
 app.setName('kvalah');
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
@@ -40,6 +41,7 @@ app.setAppUserModelId('kvalah.Desktop');
 const APP_ID='kvalah.Desktop';
 const LOCK=app.requestSingleInstanceLock();
 let win=null,backend=null,origin=null,token=null,quitting=false,updates=null;
+const nativeHttp=process.env.KVALAH_DESKTOP_BACKEND==='rust-native-lab';
 let pendingComputeInvite=null;
 function queueComputeInvite(args){
   for(const value of args){
@@ -89,14 +91,15 @@ async function launchBackend(){
   fs.mkdirSync(dataDir,{recursive:true});
   // Migrate portable history only on the first native launch; never overwrite.
   const oldData=path.join(path.dirname(process.execPath),'data');
-  if(!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
+  if(!TEST_ROOT&&!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
     fs.cpSync(oldData,dataDir,{recursive:true,errorOnExist:false,force:false});
   }
   const workspace=TEST_ROOT?path.join(TEST_ROOT,'workspace'):path.join(app.getPath('documents'),'kvalah');
   fs.mkdirSync(workspace,{recursive:true});
-  const port=await freePort();
   const logs=path.join(userDir,'logs');fs.mkdirSync(logs,{recursive:true});
   const log=fs.createWriteStream(path.join(logs,'desktop.log'),{flags:'a'});
+  if(nativeHttp)return launchNativeHttp(dataDir,logs,log);
+  const port=await freePort();
   backend=spawn(process.execPath,[path.join(__dirname,'server.mjs')],{
     cwd:__dirname,windowsHide:true,
     env:{...process.env,ELECTRON_RUN_AS_NODE:'1',KVALAH_LANG:uiLanguage,LOCAL_CODEX_DATA:dataDir,LOCAL_CODEX_PORT:String(port),KVALAH_WORKSPACE:workspace,KVALAH_DESKTOP:app.getPath('desktop'),KVALAH_DOCUMENTS:app.getPath('documents'),KVALAH_DOWNLOADS:app.getPath('downloads')},
@@ -131,6 +134,49 @@ async function launchBackend(){
     backend.once('error',e=>{clearTimeout(timer);reject(e);});
     backend.once('exit',()=>{clearTimeout(timer);reject(Error(L('desktop.backendExited',{path:logs})));});
     backend.on('message',m=>{if(m?.type==='ready'){clearTimeout(timer);token=m.token;sendSensors();resolve(m.origin);}});
+  });
+}
+
+function launchNativeHttp(dataDir,logs,log){
+  const executable=process.env.KVALAH_RUST_DESKTOP_BINARY;
+  if(!TEST_ROOT||!executable||!path.isAbsolute(executable)||
+      fs.readFileSync(path.join(dataDir,'.kvalah-desktop-lab'),'utf8')!=='kvalah-desktop-lab/1'){
+    log.end();
+    throw Error(L('desktop.backendExited',{path:logs}));
+  }
+  backend=spawn(executable,[dataDir,'--http'],{
+    cwd:__dirname,windowsHide:true,
+    env:{...process.env,KVALAH_LANG:uiLanguage,KVALAH_DESKTOP_PUBLIC:path.join(__dirname,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1'},
+    stdio:['pipe','pipe','pipe']
+  });
+  backend.stderr.pipe(log,{end:false});
+  backend.stdin.on('error',()=>{});
+  backend.once('exit',code=>{
+    log.end();
+    if(!quitting&&origin){dialog.showErrorBox('kvalah',L('desktop.backendStopped',{code}));app.quit();}
+  });
+  return new Promise((resolve,reject)=>{
+    const lines=createInterface({input:backend.stdout});
+    const fail=error=>{clearTimeout(timer);lines.close();backend.kill();reject(error);};
+    const timer=setTimeout(()=>fail(Error(L('desktop.backendTimeout',{path:logs}))),30000);
+    backend.once('error',fail);
+    backend.once('exit',()=>fail(Error(L('desktop.backendExited',{path:logs}))));
+    lines.once('line',line=>{
+      try{
+        const ready=JSON.parse(line);
+        const address=new URL(ready.origin);
+        if(ready.type!=='ready'||ready.backend!=='rust'||ready.pid!==backend.pid||
+          address.protocol!=='http:'||address.hostname!=='127.0.0.1'||!address.port||
+          address.origin!==ready.origin||!(/^[a-f0-9]{48}$/).test(ready.token)){
+          throw Error(L('desktop.backendExited',{path:logs}));
+        }
+        clearTimeout(timer);
+        lines.close();
+        backend.stdout.resume();
+        token=ready.token;
+        resolve(address.origin);
+      }catch(error){fail(error);}
+    });
   });
 }
 function sendAction(action){win?.webContents.send('kvalah:action',action);}
@@ -217,6 +263,17 @@ async function start(){
     if(process.env.KVALAH_SMOKE_UPDATE)win.webContents.send('kvalah:update',{state:'ready',mode:'install',version:process.env.KVALAH_SMOKE_UPDATE});
     const result=await win.webContents.executeJavaScript(`(async()=>{for(let i=0;i<150&&!document.querySelector('.history-item');i++)await new Promise(r=>setTimeout(r,100));if(document.querySelector('.history-item'))await showProject();return {title:document.title,review:!!document.querySelector('.project-review'),composer:!!document.querySelector('#prompt'),projectPanel:!!document.querySelector('.workflow-phase'),htmlLang:document.documentElement.lang,uiLanguage:kvI18n.lang,missing:document.body.innerText.includes('\u27e6'),body:document.body.innerText.slice(0,1000)};})()`);
     result.desktop={language:uiLanguage,source:languagePref?.source||'auto',system:systemLanguages,chromiumLang:app.commandLine.getSwitchValue('lang'),menu:Menu.getApplicationMenu().items.map(i=>i.label)};
+    if(nativeHttp){
+      const observed=await win.webContents.executeJavaScript(`(async()=>{
+        const token=await window.kvalahDesktop.getToken();
+        const response=await fetch('/api/runtime/ownership',{headers:{'X-Local-Token':token}});
+        return {header:response.headers.get('x-kvalah-backend'),owner:await response.json()};
+      })()`);
+      if(observed.header!=='rust'||observed.owner.pid!==backend.pid||observed.owner.backend!=='rust'){
+        throw Error('Native Desktop process did not serve renderer requests');
+      }
+      result.backend={...observed,parentPid:process.pid};
+    }
     if(!result.review||!result.composer)throw Error('Native UI did not initialize');
     fs.writeFileSync(path.join(TEST_ROOT,'smoke-result.json'),JSON.stringify(result));
     const screenshot=await win.webContents.capturePage();fs.writeFileSync(path.join(TEST_ROOT,'native.png'),screenshot.toPNG());
@@ -230,7 +287,16 @@ async function start(){
 }
 function checkSender(event){if(!origin||new URL(event.senderFrame.url).origin!==origin)throw Error(L('srv.badOrigin'));}
 app.on('window-all-closed',()=>app.quit());
-app.on('before-quit',()=>{
+app.on('before-quit',event=>{
+  if(nativeHttp&&backend?.pid&&backend.exitCode===null){
+    if(quitting){event.preventDefault();return;}
+    event.preventDefault();
+    quitting=true;
+    const timer=setTimeout(()=>backend?.kill(),15000);
+    backend.once('exit',()=>{clearTimeout(timer);app.quit();});
+    backend.stdin.end();
+    return;
+  }
   quitting=true;
   if(backend?.pid){
     if(process.platform==='win32'){const stop=spawn('taskkill.exe',['/PID',String(backend.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});stop.on('error',()=>backend?.kill());}

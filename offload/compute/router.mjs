@@ -30,7 +30,19 @@ export function inferKind(t){
 }
 // Decisions that must stay with the primary agent (never delegated, not even with prefer:'local')
 const SECURITY=/\b(security|vulnerab\w*|exploit\w*|cve-\d+|injection|xss|csrf|threat model|safe to (merge|deploy|ship|release|run)|is (it|this|that) safe|approve|sign[- ]?off|auth(entication|orization)? (bypass|flaw|bug))\b|безопасн|уязвим|можно ли (мерж|деплой|выкат|релиз)/i;
-export function createRouter({engine,det,counter,pricing,stats,health,capacity=()=>1,minSavingsUsd=0,maxRouteMs=300000,tokensPerSec=400,minN=5,minTokens=2000,failPrior=0.1}){
+function economicRoute(b){
+  if(b.preferLocal)return 'local';
+  if(b.inputTokens<b.minTokens)return 'small';
+  if(b.savedTokens<=0)return 'tokens';
+  if(b.priced&&b.savedUsd<=b.minUsd)return 'price';
+  if(b.success!=null&&b.success<0.5)return 'quality';
+  if(b.verified!=null&&b.verified<0.3)return 'verification';
+  if(b.expectedTokens<=0)return 'expected';
+  if(b.afterOverhead<=0)return 'overhead';
+  if(b.etaMs>b.maxRouteMs&&!b.focused)return 'time';
+  return 'local';
+}
+export function createRouter({engine,det,counter,pricing,stats,health,capacity=()=>1,minSavingsUsd=0,maxRouteMs=300000,tokensPerSec=400,minN=5,minTokens=2000,failPrior=0.1,policy}){
   return {
     async decide(t,{signal}={}){
       const goal=String(t.goal||'');
@@ -78,15 +90,21 @@ export function createRouter({engine,det,counter,pricing,stats,health,capacity=(
       const perChunkMs=s?.avgMs??Math.ceil(((fileTokens+inlineTokens)/chunks)/tokensPerSec*1000+((engine.maxTokens||2048)/4)/40*1000);
       const etaMs=Math.ceil(chunks/Math.max(1,capacity()))*perChunkMs+(chunks>1?perChunkMs:0);
       const facts={kind,fileTokens:Math.round(fileTokens),inlineTokens,predictedSavedUsd:est.savedUsd,chunks,etaMs,stats:s,expected,...(seen.size?{alreadyRead:[...seen].slice(0,32)}:{})};
-      if(t.prefer!=='local'){
-        if(fileTokens+inlineTokens<minTokens)return {level:3,reason:`small input (~${fileTokens+inlineTokens} tokens < KVALAH_ROUTER_MIN_TOKENS=${minTokens}): read it directly`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context.':'Read it directly.',...facts};
-        if(est.netCloudTokensSaved<=0)return {level:3,reason:`offloading is predicted to cost more cloud tokens than it saves (${est.netCloudTokensSaved})`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context; offloading it only adds output tokens.':'Input is small; read it directly.',...facts};
-        if(pricing.configured&&est.savedUsd<=minSavingsUsd)return {level:3,reason:`offloading is predicted to cost more than doing it in the cloud (${est.savedUsd} USD)`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context; offloading it only adds output tokens.':'Input is small; read it directly.',...facts};
-        if(s&&s.n>=minN&&s.successRate<0.5)return {level:3,reason:`low local quality: model failed ${Math.round((1-s.successRate)*100)}% of recent "${kind}" tasks`,advice:'Do this task yourself.',...facts};
-        if(s&&s.n>=minN&&s.verifiedRatio!==null&&s.verifiedRatio<0.3)return {level:3,reason:`only ${Math.round(s.verifiedRatio*100)}% of local "${kind}" findings were verifiable`,advice:'Do this task yourself.',...facts};
-        if(expectedNetTokens<=0)return {level:3,reason:`expected saving is not positive (${expectedNetTokens} tokens) given a ${Math.round(pFail*100)}% failure rate and ${est.cloudTokens.verify} verification tokens`,advice:'Do this task yourself.',...facts};
-        if(expectedNetTokens-mcpOverheadTokens<=0)return {level:3,reason:`MCP interaction overhead (~${mcpOverheadTokens} tokens of tool descriptions per delegated task) exceeds the expected saving (${expectedNetTokens} tokens)`,advice:'Do this task yourself.',...facts};
-        if(etaMs>maxRouteMs&&!t.query)return {level:3,reason:`estimated ${Math.round(etaMs/1000)}s on local hardware (${chunks} chunks) exceeds ${maxRouteMs/1000}s`,advice:'Add a focus "query" or use kvalah_compute search to narrow the input first.',...facts};
+      const budgetInput={preferLocal:t.prefer==='local',inputTokens:fileTokens+inlineTokens,minTokens,savedTokens:est.netCloudTokensSaved,
+        priced:!!pricing.configured,savedUsd:est.savedUsd??0,minUsd:minSavingsUsd,success:s&&s.n>=minN?s.successRate:null,
+        verified:s&&s.n>=minN?s.verifiedRatio:null,expectedTokens:expectedNetTokens,afterOverhead:expectedNetTokens-mcpOverheadTokens,
+        etaMs,maxRouteMs,focused:!!t.query};
+      const disposition=policy?await policy(budgetInput):economicRoute(budgetInput);
+      if(disposition!=='local'){
+        if(disposition==='small')return {level:3,reason:`small input (~${fileTokens+inlineTokens} tokens < KVALAH_ROUTER_MIN_TOKENS=${minTokens}): read it directly`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context.':'Read it directly.',...facts};
+        if(disposition==='tokens')return {level:3,reason:`offloading is predicted to cost more cloud tokens than it saves (${est.netCloudTokensSaved})`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context; offloading it only adds output tokens.':'Input is small; read it directly.',...facts};
+        if(disposition==='price')return {level:3,reason:`offloading is predicted to cost more than doing it in the cloud (${est.savedUsd} USD)`,advice:inlineTokens&&!fileTokens?'Inline context is already in your context; offloading it only adds output tokens.':'Input is small; read it directly.',...facts};
+        if(disposition==='quality')return {level:3,reason:`low local quality: model failed ${Math.round((1-s.successRate)*100)}% of recent "${kind}" tasks`,advice:'Do this task yourself.',...facts};
+        if(disposition==='verification')return {level:3,reason:`only ${Math.round(s.verifiedRatio*100)}% of local "${kind}" findings were verifiable`,advice:'Do this task yourself.',...facts};
+        if(disposition==='expected')return {level:3,reason:`expected saving is not positive (${expectedNetTokens} tokens) given a ${Math.round(pFail*100)}% failure rate and ${est.cloudTokens.verify} verification tokens`,advice:'Do this task yourself.',...facts};
+        if(disposition==='overhead')return {level:3,reason:`MCP interaction overhead (~${mcpOverheadTokens} tokens of tool descriptions per delegated task) exceeds the expected saving (${expectedNetTokens} tokens)`,advice:'Do this task yourself.',...facts};
+        if(disposition==='time')return {level:3,reason:`estimated ${Math.round(etaMs/1000)}s on local hardware (${chunks} chunks) exceeds ${maxRouteMs/1000}s`,advice:'Add a focus "query" or use kvalah_compute search to narrow the input first.',...facts};
+        throw Error('Unknown routing disposition');
       }
       return {level:2,kind,strategy:'auto',reason:`local model: predicted saving ${est.savedUsd} USD, ~${chunks} chunk(s), ETA ~${Math.round(etaMs/1000)}s`,...facts};
     }

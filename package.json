@@ -37,10 +37,16 @@
   },
   "dependencies": {
     "electron-updater": "6.8.11",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "undici": "6.29.1"
   },
   "devDependencies": {
     "electron": "45.4.1",
     "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.0",
+    "tar": "8.1.2",
+    "minimatch@>=7": "11.0.8"
   }
 }

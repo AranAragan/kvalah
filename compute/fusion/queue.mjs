@@ -647,7 +647,9 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         const current=devices().find(d=>d.id===device),cfg=decode(r.config),task=cfg.tasks[l.slot];
         return current?assess(registry.get(r.expert),cfg,task,current,{at:now(),digest:m.manifest.model_sha256}).code:'DEVICE_OFFLINE';
       });
-      return {expires,control:decision??undefined,step_ack:acks};
+      const signingLease=progress.signing_lease===true&&decision?.state==='RUNNING'&&
+        step===m.manifest.training.local_steps?registry.signed({...m.manifest,expires}):undefined;
+      return {expires,control:decision??undefined,step_ack:acks,signing_lease:signingLease};
       });
     },
     release(device,id,{reason}={}){

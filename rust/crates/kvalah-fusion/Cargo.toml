@@ -1,0 +1,25 @@
+[package]
+name = "kvalah-fusion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kvalah-core.workspace = true
+kvalah-protocol.workspace = true
+kvalah-security = { path = "../kvalah-security" }
+kvalah-storage = { path = "../kvalah-storage" }
+rusqlite = { version = "=0.42.0", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+kvalah-platform = { path = "../kvalah-platform" }
+tempfile = "3"
+
+[lints]
+workspace = true

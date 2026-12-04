@@ -63,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -75,7 +76,20 @@ jobs:
       - name: Update an installed copy with the real helper, open and codesign
         run: node scripts/mac-update-smoke.mjs release
       - name: Write macOS package hashes
-        run: cd release && cat ./*-mac-arm64.verified.sha256 > macos-arm64-SHA256SUMS.txt
+        run: |
+          cat release/*-mac-arm64.verified.sha256 > release/macos-arm64-SHA256SUMS.txt
+          (cd release && shasum -a 256 -c macos-arm64-SHA256SUMS.txt)
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+          writeFileSync('release/macos-arm64-source.json', JSON.stringify({
+            source: git('rev-parse', 'HEAD'),
+            tree: git('rev-parse', 'HEAD^{tree}'),
+            cargo_lock_sha256: createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex'),
+          }) + '\n');
+          NODE
       - name: Upload ARM64 test packages
         uses: actions/upload-artifact@v7
         with:
@@ -84,6 +98,15 @@ jobs:
             release/*-mac-arm64.dmg
             release/*-mac-arm64.zip
             release/macos-arm64-SHA256SUMS.txt
+            release/macos-arm64-source.json
+          if-no-files-found: error
+      - name: Upload ARM64 package verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-macos-arm64-verification
+          path: |
+            release/macos-arm64-SHA256SUMS.txt
+            release/macos-arm64-source.json
           if-no-files-found: error
 
   mlx-parity:

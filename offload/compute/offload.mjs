@@ -18,7 +18,7 @@ const named=(name,message)=>Object.assign(Error(message),{name});
 
 export function createOffload({provider,model,scheduler,perf=null,devicePerf=null,measured=null,readFiles=null,counter=createTokenCounter(),cache=createCache(),stats=createStats(),
   pricing=pricingFromEnv({}),ctxTokens=16384,maxTokens=2048,timeoutMs=90000,queueTimeoutMs=120000,maxPending=8,maxChunks=24,
-  temperature=0.2,think=false,structured=true,requestDeadlineMs=900000,maxPendingCalls=64,modelDigest=null,cacheSensitive=false,cacheScope=()=>null,secretPolicy='redact',policy=createPolicy({mode:secretPolicy}),now=Date.now,taskLogSize=100}){
+  temperature=0.2,think=false,structured=true,modelResponseTimeoutMinutes,requestDeadlineMs=900000,maxPendingCalls=64,modelDigest=null,cacheSensitive=false,cacheScope=()=>null,secretPolicy='redact',policy=createPolicy({mode:secretPolicy}),now=Date.now,taskLogSize=100}){
   const metrics={requests:0,rejected:0,completed:0,failed:0,cacheHits:0,dedupedInflight:0,cancelled:0,queueTimeouts:0,execTimeouts:0,
     llmCalls:0,localInputTokens:0,localOutputTokens:0,unknownUsage:0,localBusyMs:0,fileBytesRead:0,secretsRedacted:0,injectionWarnings:0,
     findingsTotal:0,findingsVerified:0,contextOverflows:0,replans:0,queueMs:0,execMs:0};
@@ -67,7 +67,7 @@ export function createOffload({provider,model,scheduler,perf=null,devicePerf=nul
         const started=now();let text='',done,ttft=null;metrics.llmCalls++;
         try{
           for await(const e of p.chat({model:m,messages:[{role:'system',content:system},{role:'user',content:user}],tools:[],think,format,
-            options:{context:ctxTokens,maxTokens:mt,temperature},signal:execSignal})){
+            options:{context:ctxTokens,maxTokens:mt,temperature},responseTimeoutMinutes:modelResponseTimeoutMinutes,signal:execSignal})){
             if(e.type==='content'){if(ttft==null)ttft=now()-started;text+=e.text;if(text.length>mt*12)throw Object.assign(Error('Output limit exceeded'),{fatal:true});}
             if(e.type==='tool_calls')throw Object.assign(Error('Unexpected tool call'),{fatal:true});
             if(e.type==='done')done=e;
