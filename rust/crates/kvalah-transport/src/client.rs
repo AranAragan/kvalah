@@ -239,9 +239,49 @@ impl Client {
     pub async fn request<W: AsyncWrite + Unpin>(
         &self,
         channel: Channel,
+        req: Request<RequestBody>,
+        output: &mut W,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, TransportError> {
+        self.request_bounded(
+            channel,
+            req,
+            output,
+            cancel,
+            self.limits.body_bytes,
+            self.limits.read,
+        )
+        .await
+    }
+
+    pub async fn request_part<W: AsyncWrite + Unpin>(
+        &self,
+        req: Request<RequestBody>,
+        output: &mut W,
+        cancel: &CancellationToken,
+        bytes: usize,
+        read: Duration,
+    ) -> Result<Reply, TransportError> {
+        if req.method() != hyper::Method::GET
+            || req.body().bytes != 0
+            || !(1..=self.limits.body_bytes.min(crate::adaptive::MAX_PART_BYTES)).contains(&bytes)
+            || read.is_zero()
+            || read > Duration::from_secs(90)
+        {
+            return Err(TransportError::schema());
+        }
+        self.request_bounded(Channel::Data, req, output, cancel, bytes, read)
+            .await
+    }
+
+    async fn request_bounded<W: AsyncWrite + Unpin>(
+        &self,
+        channel: Channel,
         mut req: Request<RequestBody>,
         output: &mut W,
         cancel: &CancellationToken,
+        response_bytes: usize,
+        read: Duration,
     ) -> Result<Reply, TransportError> {
         let id = match req.headers().get("x-kc-request-id") {
             Some(header) => header
@@ -262,7 +302,7 @@ impl Client {
             }
         };
         let result = tokio::select! {biased; _=self.closed.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)), _=cancel.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)),
-        result=self.exchange(channel,req,output,&id)=>result};
+        result=self.exchange(channel,req,output,&id,response_bytes,read)=>result};
         result.map_err(|mut e| {
             e.correlation_id.get_or_insert(id);
             e
@@ -274,6 +314,8 @@ impl Client {
         req: Request<RequestBody>,
         output: &mut W,
         id: &str,
+        response_bytes: usize,
+        read: Duration,
     ) -> Result<Reply, TransportError> {
         let pool = match channel {
             Channel::Control => &self.control,
@@ -336,7 +378,7 @@ impl Client {
         let limit = if status >= 300 {
             self.limits.body_bytes.min(64 * 1024)
         } else {
-            self.limits.body_bytes
+            response_bytes
         };
         if meta
             .headers
@@ -368,7 +410,7 @@ impl Client {
             }
             Ok::<(), TransportError>(())
         };
-        timeout(self.limits.read, drain)
+        timeout(read, drain)
             .await
             .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))??;
         {

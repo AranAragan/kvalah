@@ -148,16 +148,32 @@ pub struct StreamStore {
     root: Dir,
     lock: Dir,
     quota: u64,
+    staging: bool,
 }
 
 impl StreamStore {
     pub fn open(root: &Path, quota: u64) -> Result<Self> {
+        Self::open_with_scope(root, quota, false)
+    }
+
+    /// A private, dedicated staging directory retains one authorised layout.
+    /// Never open a shared CAS or an existing multi-artifact store in this mode.
+    pub fn open_staging(root: &Path, quota: u64) -> Result<Self> {
+        Self::open_with_scope(root, quota, true)
+    }
+
+    fn open_with_scope(root: &Path, quota: u64, staging: bool) -> Result<Self> {
         if quota == 0 {
             return Err(err(ErrorCode::DiskSpace, "stream store quota is empty"));
         }
         let root = files::root(root)?;
         let lock = files::ensure_dir(&root, "locks")?;
-        Ok(Self { root, lock, quota })
+        Ok(Self {
+            root,
+            lock,
+            quota,
+            staging,
+        })
     }
 
     pub fn contents(&self, layout: &StreamLayout) -> Result<File> {
@@ -186,21 +202,94 @@ impl StreamStore {
     pub fn receive_profiled(
         &self,
         layout: &StreamLayout,
-        mut fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
-        mut timings: Option<&mut StreamTimings>,
+        fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
+        timings: Option<&mut StreamTimings>,
     ) -> Result<StreamReceipt> {
+        self.receive_parts(layout, fetch, || 1, timings, false)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Request one part at a time while all files, hashes and barriers run
+    /// off the asynchronous executor. Dropping the caller closes the bridge
+    /// and leaves only the last durably recorded group for the next receiver.
+    pub async fn receive_async<E, Fetch, Pending>(
+        self: std::sync::Arc<Self>,
+        layout: StreamLayout,
+        group: impl Fn() -> usize + Send + 'static,
+        mut fetch: Fetch,
+    ) -> std::result::Result<(StreamReceipt, File), E>
+    where
+        E: From<kvalah_core::KvalahError>,
+        Fetch: FnMut(usize, Artifact) -> Pending,
+        Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
+    {
+        use tokio::sync::{mpsc, oneshot};
+        let (send, mut requests) = mpsc::channel(1);
+        let stopped = || err(ErrorCode::Stopped, "stream receiver disconnected");
+        let task = tokio::task::spawn_blocking(move || {
+            self.receive_parts(
+                &layout,
+                |index, part| {
+                    let (response, wait) = oneshot::channel();
+                    send.blocking_send((index, part, response))
+                        .map_err(|_| stopped())?;
+                    wait.blocking_recv().map_err(|_| stopped())?
+                },
+                group,
+                None,
+                true,
+            )
+        });
+        let mut failure = None;
+        while let Some((index, part, response)) = requests.recv().await {
+            match fetch(index, part).await {
+                Ok(bytes) => {
+                    if response.send(Ok(bytes)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    let _ = response.send(Err(stopped()));
+                    break;
+                }
+            }
+        }
+        drop(requests);
+        let stored = task.await.map_err(|_| stopped())?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let (receipt, file) = stored?;
+        Ok((receipt, file.ok_or_else(stopped)?))
+    }
+
+    fn receive_parts(
+        &self,
+        layout: &StreamLayout,
+        mut fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
+        group: impl Fn() -> usize,
+        mut timings: Option<&mut StreamTimings>,
+        return_file: bool,
+    ) -> Result<(StreamReceipt, Option<File>)> {
         layout.validate()?;
         // Reserve quota and serialize ledger writers across the participating
         // Rust processes. Legacy Node uses a fenced profile during handoff.
         let lock = self.lock_file()?;
         let digest = layout.sha256.to_string();
+        if self.staging {
+            self.prune_staging(&digest)?;
+        }
         match self.contents(layout) {
-            Ok(_) => {
-                return Ok(StreamReceipt {
-                    reused: layout.parts.len(),
-                    received: 0,
-                    wire_bytes: 0,
-                });
+            Ok(file) => {
+                return Ok((
+                    StreamReceipt {
+                        reused: layout.parts.len(),
+                        received: 0,
+                        wire_bytes: 0,
+                    },
+                    return_file.then_some(file),
+                ));
             }
             Err(e) if e.code == ErrorCode::NotFound => (),
             Err(e) => return Err(e),
@@ -247,6 +336,7 @@ impl StreamStore {
             received: 0,
             wire_bytes: 0,
         };
+        let mut pending = 0;
         for (index, part) in layout.parts.iter().copied().enumerate() {
             let offset = index as u64 * layout.chunk_bytes;
             if ledger.received.contains(&index)
@@ -284,17 +374,17 @@ impl StreamStore {
                 file.write_all(&bytes)
             })
             .map_err(io_error)?;
-            timed(timings.as_deref_mut().map(|p| &mut p.data_sync_ms), || {
-                file.sync_all()
-            })
-            .map_err(io_error)?;
             ledger.received.insert(index);
-            timed(
-                timings.as_deref_mut().map(|p| &mut p.ledger_replace_ms),
-                || self.write_ledger(&ledger_name, &ledger),
-            )?;
+            pending += 1;
+            if pending >= group().clamp(1, 4) {
+                self.commit_group(&file, &ledger_name, &ledger, timings.as_deref_mut())?;
+                pending = 0;
+            }
             result.received += 1;
             result.wire_bytes += part.bytes;
+        }
+        if pending != 0 {
+            self.commit_group(&file, &ledger_name, &ledger, timings.as_deref_mut())?;
         }
         timed(timings.as_deref_mut().map(|p| &mut p.write_ms), || {
             file.set_len(layout.bytes)
@@ -332,8 +422,55 @@ impl StreamStore {
         timed(timings.map(|p| &mut p.directory_sync_ms), || {
             files::sync_directory(&self.root)
         })?;
+        let ready = return_file
+            .then(|| files::regular(&self.root, &digest))
+            .transpose()?;
         drop(lock);
-        Ok(result)
+        Ok((result, ready))
+    }
+
+    fn commit_group(
+        &self,
+        file: &File,
+        name: &str,
+        ledger: &Ledger,
+        mut timings: Option<&mut StreamTimings>,
+    ) -> Result<()> {
+        timed(timings.as_deref_mut().map(|p| &mut p.data_sync_ms), || {
+            file.sync_all()
+        })
+        .map_err(io_error)?;
+        timed(timings.map(|p| &mut p.ledger_replace_ms), || {
+            self.write_ledger(name, ledger)
+        })
+    }
+
+    fn prune_staging(&self, keep: &str) -> Result<()> {
+        let mut changed = false;
+        for (index, entry) in self.root.entries().map_err(io_error)?.enumerate() {
+            if index >= MAX_PARTS {
+                return Err(err(ErrorCode::TooLarge, "staging directory exceeds limit"));
+            }
+            let name = entry.map_err(io_error)?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let digest = name
+                .strip_suffix(".partial")
+                .or_else(|| name.strip_suffix(".json"))
+                .unwrap_or(name);
+            let obsolete = digest != keep && digest.parse::<Sha256Digest>().is_ok();
+            let abandoned = name
+                .strip_prefix("writing-")
+                .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            if obsolete || abandoned {
+                drop(files::regular(&self.root, name)?);
+                self.root.remove_file(name).map_err(io_error)?;
+                changed = true;
+            }
+        }
+        if changed {
+            files::sync_directory(&self.root)?;
+        }
+        Ok(())
     }
 
     fn write_ledger(&self, name: &str, ledger: &Ledger) -> Result<()> {

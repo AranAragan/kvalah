@@ -290,23 +290,33 @@ impl Worker {
         Ok(250)
     }
 
-    async fn fusion_bytes(&self, job: &Assignment, layout: &StreamLayout) -> Result<Vec<u8>> {
-        let mut result = Vec::with_capacity(layout.bytes as usize);
-        for part in &layout.parts {
-            self.training_allowed()?;
-            self.authorize_transfer(part.bytes).await?;
-            let chunk = self
-                .remote
-                .get_part(&job.url(&format!("parts/{}", part.sha256)), &self.stop)
-                .await?;
-            if chunk.len() as u64 != part.bytes || sha256(&chunk) != part.sha256 {
-                return Err(failure(ErrorCode::HashMismatch, "Fusion part changed"));
-            }
-            result.extend(chunk);
-        }
-        if sha256(&result) != layout.sha256 {
-            return Err(failure(ErrorCode::HashMismatch, "Fusion artifact changed"));
-        }
-        Ok(result)
+    async fn fusion_bytes(
+        &self,
+        job: &Assignment,
+        layout: &StreamLayout,
+        slot: &'static str,
+    ) -> Result<Vec<u8>> {
+        let expires: u64 = field(&job.value["expires"])?;
+        let file = self
+            .receive_artifact(
+                layout.clone(),
+                slot,
+                ARTIFACT_LIMIT,
+                &self.stop,
+                || {
+                    self.training_allowed()?;
+                    let remaining = expires.saturating_sub(self.remote.now());
+                    if remaining == 0 {
+                        return Err(failure(
+                            ErrorCode::LeaseExpired,
+                            "Training download lease expired",
+                        ));
+                    }
+                    Ok(std::time::Duration::from_millis(remaining))
+                },
+                |part| job.url(&format!("parts/{}", part.sha256)),
+            )
+            .await?;
+        crate::artifact::into_small_bytes(file, layout.bytes).await
     }
 }

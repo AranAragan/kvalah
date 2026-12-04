@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MODEL_REPO: &str = "mistralai/Ministral-3-3B-Instruct-2512-BF16";
 const MODEL_REVISION: &str = "ef287ce8b4b5f858eaf679e9d6402265beb8624f";
@@ -437,52 +437,44 @@ impl Worker {
     ) -> Result<()> {
         let f = job.manifest();
         for artifact in f["artifacts"].as_array().ok_or_else(invalid)? {
-            let name = match artifact["kind"].as_str() {
-                Some("validation" | "test") => "rows.json",
-                Some("manifest") => "manifest.json",
-                Some("checkpoint") => "base.safetensors",
-                _ => return Err(invalid()),
-            };
+            let (slot, name) = evaluation_artifact(&artifact["kind"])?;
             let layout: StreamLayout = field(
                 &json!({"sha256":artifact["sha256"],"bytes":artifact["bytes"],
                 "chunk_bytes":artifact["chunk_bytes"],"parts":artifact["parts"]}),
             )?;
-            let path = directory.join(name);
+            let bytes = layout.bytes;
+            let file = self
+                .receive_artifact(
+                    layout,
+                    slot,
+                    32 << 30,
+                    &lease.stop,
+                    || Ok(Duration::from_millis(lease.remaining(self)?)),
+                    |part| status_path(id, &format!("parts/{}", part.sha256), session),
+                )
+                .await?;
             let disk = |_| {
                 failure(
                     ErrorCode::DiskSpace,
                     "Cannot store approved evaluation part",
                 )
             };
-            let mut out = tokio::fs::File::create_new(&path).await.map_err(disk)?;
-            for part in &layout.parts {
-                lease.remaining(self)?;
-                self.authorize_transfer(part.bytes).await?;
-                let route = status_path(id, &format!("parts/{}", part.sha256), session);
-                let bytes = self.remote.get_part(&route, &lease.stop).await?;
-                if bytes.len() as u64 != part.bytes || sha256(&bytes) != part.sha256 {
-                    return Err(failure(
-                        ErrorCode::HashMismatch,
-                        "Evaluation artifact part changed",
-                    ));
-                }
-                out.write_all(&bytes).await.map_err(disk)?;
-            }
-            out.flush().await.map_err(disk)?;
-            drop(out);
-            let whole =
-                tokio::task::spawn_blocking(move || kvalah_protocol::hash::sha256_file(path))
-                    .await
-                    .map_err(|_| {
-                        failure(ErrorCode::HashMismatch, "Evaluation digest task stopped")
-                    })?
-                    .map_err(disk)?;
-            if whole != layout.sha256 {
+            let mut out = tokio::fs::File::create_new(directory.join(name))
+                .await
+                .map_err(disk)?;
+            let mut file = tokio::fs::File::from_std(file).take(bytes + 1);
+            let copied = tokio::select! {
+                biased;
+                _ = lease.stop.cancelled() => return Err(failure(ErrorCode::Stopped, "Evaluation staging cancelled")),
+                result = tokio::io::copy(&mut file, &mut out) => result.map_err(disk)?,
+            };
+            if copied != bytes {
                 return Err(failure(
                     ErrorCode::HashMismatch,
-                    "Assembled evaluation artifact changed",
+                    "Staged evaluation length changed",
                 ));
             }
+            out.flush().await.map_err(disk)?;
         }
         Ok(())
     }

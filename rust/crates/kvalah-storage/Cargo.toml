@@ -21,7 +21,7 @@ rusqlite = { version = "=0.42.0", default-features = false, features = ["backup"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
 loom = "0.7"

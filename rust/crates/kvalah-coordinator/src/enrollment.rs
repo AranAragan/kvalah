@@ -394,6 +394,28 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
             output.insert(name.into(), json!(read_hash(value)));
         }
     }
+    if let Some(link) = input.get("network_link").and_then(Value::as_object) {
+        let measurements = [
+            ("rtt_samples", 64),
+            ("rtt_p50_ms", 60_000),
+            ("rtt_p95_ms", 60_000),
+            ("rtt_p99_ms", 60_000),
+            ("jitter_p95_ms", 60_000),
+            ("goodput_bytes_s", 10_000_000_000),
+            ("interrupted_requests", 1_000_000_000),
+            ("retried_requests", 1_000_000_000),
+            ("successful_parts", 1_000_000_000),
+            ("last_recovery_ms", 120_000),
+        ];
+        let bounded = measurements
+            .into_iter()
+            .filter_map(|(name, limit)| {
+                let n = link.get(name)?.as_u64().filter(|&n| n <= limit)?;
+                Some((name.into(), json!(n)))
+            })
+            .collect::<Map<_, _>>();
+        output.insert("network_link".into(), Value::Object(bounded));
+    }
     if let Some(version) = input.get("fusion_telemetry_version") {
         output.insert(
             "fusion_telemetry_version".into(),

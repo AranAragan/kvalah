@@ -491,6 +491,69 @@ fn streamed_transfer_verifies_existing_parts_after_reopen() {
     );
 }
 
+#[test]
+fn staged_async_receiver_resumes_only_the_durable_group() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    const CHUNK: usize = 256 * 1024;
+    let blocks: Vec<_> = (0..6).map(|n| vec![n; CHUNK]).collect();
+    let content = blocks.concat();
+    let layout = StreamLayout {
+        sha256: sha256(&content),
+        bytes: content.len() as u64,
+        chunk_bytes: CHUNK as u64,
+        parts: blocks
+            .iter()
+            .map(|bytes| Artifact {
+                sha256: sha256(bytes),
+                bytes: CHUNK as u64,
+            })
+            .collect(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let capacity = layout.bytes;
+    let open = || Arc::new(StreamStore::open_staging(temp.path(), capacity).unwrap());
+    runtime.block_on(async {
+        let result = open()
+            .receive_async(
+                layout.clone(),
+                || 4,
+                |index, _| {
+                    std::future::ready(if index == 5 {
+                        Err(err(ErrorCode::Stopped, "controlled cancellation"))
+                    } else {
+                        Ok(blocks[index].clone())
+                    })
+                },
+            )
+            .await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::Stopped);
+        assert!(!temp.path().join(layout.sha256.to_string()).exists());
+        let journal = std::fs::read(temp.path().join(format!("{}.json", layout.sha256))).unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+        assert_eq!(journal["received"], json!([0, 1, 2, 3]));
+        let mut requested = Vec::new();
+        let (receipt, mut file) = open()
+            .receive_async::<KvalahError, _, _>(
+                layout,
+                || 1,
+                |index, _| {
+                    requested.push(index);
+                    std::future::ready(Ok(blocks[index].clone()))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(requested, [4, 5]);
+        assert_eq!((receipt.reused, receipt.received), (4, 2));
+        use std::io::Read;
+        let mut result = Vec::new();
+        file.read_to_end(&mut result).unwrap();
+        assert_eq!(result, content);
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn cas_refuses_bucket_symlinks() {

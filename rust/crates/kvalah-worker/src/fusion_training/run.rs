@@ -248,8 +248,10 @@ impl Worker {
             remaining_ms: p.remaining(self, job)?,
         })?;
         let outcome = async {
-            let base = self.fusion_bytes(job, &job.expert).await?;
-            let train = self.fusion_bytes(job, &job.train).await?;
+            let base = self
+                .fusion_bytes(job, &job.expert, "training-checkpoint")
+                .await?;
+            let train = self.fusion_bytes(job, &job.train, "training-rows").await?;
             let budgets = row_budgets(job, &train)?;
             let dir = self.store.prepare_files(job.id.as_str(), &base, &train)?;
             let download_ms = p.started.elapsed().as_secs_f64() * 1000.;

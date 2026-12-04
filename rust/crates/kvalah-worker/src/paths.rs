@@ -6,7 +6,9 @@ use crate::{
 use kvalah_core::{ErrorCode, KvalahError, Result, Timestamp};
 use kvalah_governor::Ledger;
 use kvalah_protocol::hash::sha256;
-use kvalah_storage::{Backend, FileOutbox, Profile, Storage, Store as Database, account_traffic};
+use kvalah_storage::{
+    Backend, FileOutbox, Profile, Storage, Store as Database, StreamStore, account_traffic,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -75,6 +77,13 @@ impl Store {
     pub fn result(&self, directory: &Path) -> Result<Vec<u8>> {
         self.verify()?;
         bounded(&directory.join("update.safetensors"), ARTIFACT_LIMIT)
+    }
+
+    pub fn artifact_staging(&self, slot: &str, limit: u64) -> Result<StreamStore> {
+        self.verify()?;
+        let base = ensure_child(self.profile.path(), "artifact-staging")?;
+        let slot = ensure_child(&base, slot)?;
+        StreamStore::open_staging(&slot, limit)
     }
 
     pub fn training_outbox(&self) -> Result<FileOutbox> {

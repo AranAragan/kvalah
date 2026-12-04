@@ -4,7 +4,7 @@ use kvalah_protocol::hash::sha256;
 use kvalah_security::{Kc2Request, PublicIdentity, SecretStore};
 use kvalah_transport::{
     CancellationToken, Channel, Client, Diagnostic, Limits, Method, Request, RequestBody,
-    TransportError, signed_request,
+    TransportError, adaptive::DataTransfer, signed_request,
 };
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,7 @@ pub struct Enrollment {
 
 pub(crate) struct Remote {
     wire: Arc<Client>,
+    pub data: Arc<DataTransfer>,
     keys: Keys,
     device: DeviceId,
     offset_ms: AtomicI64,
@@ -143,6 +144,7 @@ impl Remote {
         check_local_origin(origin)?;
         Ok(Self {
             wire: Client::new(origin, pin, Limits::default())?,
+            data: Arc::new(DataTransfer::default()),
             keys,
             device,
             offset_ms: AtomicI64::new(0),
@@ -160,6 +162,17 @@ impl Remote {
 
     pub fn close(&self) {
         self.wire.close();
+    }
+
+    pub fn network_report(&self) -> Value {
+        let data = self.data.observation();
+        json!({
+            "rtt_samples":data.rtt_samples,"rtt_p50_ms":data.rtt_p50_ms,
+            "rtt_p95_ms":data.rtt_p95_ms,"rtt_p99_ms":data.rtt_p99_ms,"jitter_p95_ms":data.jitter_p95_ms,
+            "goodput_bytes_s":data.goodput_bytes_s,"interrupted_requests":data.interrupted_requests,
+            "retried_requests":data.retried_requests,"successful_parts":data.successful_parts,
+            "last_recovery_ms":data.last_recovery_ms
+        })
     }
 
     pub async fn synchronize(&self, stop: &CancellationToken) -> WireResult<()> {
@@ -214,9 +227,25 @@ impl Remote {
         self.json(Method::GET, path, None, true, stop).await
     }
 
-    pub async fn get_part(&self, path: &str, stop: &CancellationToken) -> WireResult<Vec<u8>> {
-        self.exchange(Method::GET, path, &[], true, Channel::Data, stop)
-            .await
+    pub async fn get_part(
+        &self,
+        path: &str,
+        bytes: usize,
+        read: Duration,
+        stop: &CancellationToken,
+    ) -> WireResult<Vec<u8>> {
+        let request = self.signed(Method::GET, path, &[])?;
+        let mut output = Vec::with_capacity(bytes);
+        let reply = self
+            .wire
+            .request_part(request, &mut output, stop, bytes, read)
+            .await;
+        self.bytes_in
+            .fetch_add(output.len() as u64, Ordering::Relaxed);
+        if reply?.status != 200 || output.len() != bytes {
+            return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
+        }
+        Ok(output)
     }
 
     pub fn sign_evaluation(&self, record: Value) -> kvalah_core::Result<Value> {
@@ -307,19 +336,7 @@ impl Remote {
         stop: &CancellationToken,
     ) -> WireResult<Vec<u8>> {
         let request = if signed {
-            let nonce: String = random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
-            let timestamp = Timestamp::try_from(self.now()).map_err(|_| invalid())?;
-            signed_request(
-                self.keys.as_ref(),
-                &Kc2Request {
-                    method: method.as_str(),
-                    target,
-                    body,
-                    timestamp,
-                    nonce: &nonce,
-                    device: &self.device,
-                },
-            )?
+            self.signed(method, target, body)?
         } else {
             Request::builder()
                 .method(method)
@@ -337,6 +354,27 @@ impl Remote {
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         result?;
         Ok(bytes)
+    }
+
+    fn signed(
+        &self,
+        method: Method,
+        target: &str,
+        body: &[u8],
+    ) -> WireResult<Request<RequestBody>> {
+        let nonce: String = random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
+        let timestamp = Timestamp::try_from(self.now()).map_err(|_| invalid())?;
+        signed_request(
+            self.keys.as_ref(),
+            &Kc2Request {
+                method: method.as_str(),
+                target,
+                body,
+                timestamp,
+                nonce: &nonce,
+                device: &self.device,
+            },
+        )
     }
 }
 

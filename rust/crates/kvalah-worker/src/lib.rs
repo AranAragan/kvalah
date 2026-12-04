@@ -1,4 +1,5 @@
 //! Isolated Worker for the existing Coordinator HTTPS v2 protocol.
+mod artifact;
 mod delivery;
 mod evaluation_sensors;
 mod execution;
@@ -152,6 +153,9 @@ pub struct Snapshot {
     pub chunks: u64,
     pub full_uploads: u64,
     pub heartbeat_rtt_ms: VecDeque<f64>,
+    pub data_transfer: Value,
+    pub staged_reused_parts: u64,
+    pub staged_received_bytes: u64,
     pub renew_rtt_ms: VecDeque<f64>,
     pub renew_phases: [u64; 3],
     pub bytes_in: u64,
@@ -414,6 +418,7 @@ impl Worker {
         result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
         result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);
         result.charged_payload_bytes = self.traffic_used();
+        result.data_transfer = self.remote.network_report();
         if let Ok(usage) = kvalah_platform::process_usage() {
             result.worker_cpu_us = Some(usage.cpu_us);
             result.worker_peak_rss_bytes = Some(usage.peak_rss_bytes);
@@ -680,6 +685,7 @@ impl Worker {
                     "temperature_c":state.sensors.temperature_c,
                     "fusion_ram_reserve_bytes":(self.config.policy.min_free_ram_gib*(1_u64<<30) as f64).ceil() as u64,
                     "fusion_duty_pct":self.config.policy.gpu_target_pct,
+                    "network_link":self.remote.network_report(),
                 }
             });
             #[cfg(feature = "fault-injection")]
@@ -733,6 +739,7 @@ impl Worker {
         state.governor.set_online(true);
         if !state.snapshot.connected && state.snapshot.first_heartbeat_at_ms.is_some() {
             state.snapshot.connection_epoch += 1;
+            self.remote.data.reset_path();
         }
         let ready = matches!(registration, Registration::Active) && state.runtime_fresh(wall_ms());
         let snapshot = &mut state.snapshot;
@@ -747,6 +754,7 @@ impl Worker {
             snapshot.first_ready_at_ms.get_or_insert_with(wall_ms);
         }
         sample_latency(&mut snapshot.heartbeat_rtt_ms, started);
+        self.remote.data.observe_rtt(started.elapsed());
         Ok(())
     }
 

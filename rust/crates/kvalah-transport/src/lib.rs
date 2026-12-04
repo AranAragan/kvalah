@@ -1,4 +1,5 @@
 //! Enrolled Coordinator HTTPS v2, with independent control and transfer capacity.
+pub mod adaptive;
 mod client;
 mod error;
 pub mod lifecycle;

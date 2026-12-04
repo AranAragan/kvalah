@@ -1,7 +1,11 @@
-use crate::{CancellationToken, Diagnostic, Limits, TransportError, client::full, tls::provider};
+use crate::{
+    CancellationToken, Diagnostic, Limits, TransportError,
+    client::{HttpBody, full},
+    tls::provider,
+};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
-use hyper::{Method, Uri, header};
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::{Method, Uri, body::Frame, header};
 use hyper::{Request, Response, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
@@ -18,7 +22,12 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
 
 /// Isolated HTTPS service for integration and diagnostics. Only explicit loopback
@@ -162,7 +171,7 @@ impl LocalServer {
                             let policy=ingress(req.method(),req.uri());
                             async move {
                                 let reply=read_request(req,policy,limits,slots,&*handler).await;
-                                Ok::<_,std::convert::Infallible>(reply.map(full))
+                                Ok::<_,std::convert::Infallible>(reply)
                             }
                         });
                         let connection=options.serve_connection(TokioIo::new(stream),svc);
@@ -193,17 +202,17 @@ async fn read_request<F, Fut>(
     limits: Limits,
     slots: ServerSlots,
     handler: &F,
-) -> Response<Bytes>
+) -> Response<HttpBody>
 where
     F: Fn(Request<Bytes>) -> Fut,
     Fut: Future<Output = Response<Bytes>>,
 {
     let Ok(_request) = slots.requests.try_acquire() else {
-        return problem(503, "UNAVAILABLE");
+        return problem(503, "UNAVAILABLE").map(full);
     };
-    let _transfer = if policy.transfer {
-        let Ok(transfer) = slots.transfers.try_acquire() else {
-            return problem(503, "UNAVAILABLE");
+    let transfer = if policy.transfer {
+        let Ok(transfer) = slots.transfers.try_acquire_owned() else {
+            return problem(503, "UNAVAILABLE").map(full);
         };
         Some(transfer)
     } else {
@@ -211,7 +220,7 @@ where
     };
     let cap = policy.body_limit.min(limits.body_bytes);
     if policy.require_length && req.headers().contains_key(header::TRANSFER_ENCODING) {
-        return problem(422, "INVALID_SCHEMA");
+        return problem(422, "INVALID_SCHEMA").map(full);
     }
     if req
         .headers()
@@ -220,10 +229,10 @@ where
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|n| n > cap as u64)
     {
-        return problem(413, "TOO_LARGE");
+        return problem(413, "TOO_LARGE").map(full);
     }
     let (parts, body) = req.into_parts();
-    match timeout(limits.read, Limited::new(body, cap).collect()).await {
+    let reply = match timeout(limits.read, Limited::new(body, cap).collect()).await {
         Ok(Ok(input)) => match timeout(
             limits.response,
             handler(Request::from_parts(parts, input.to_bytes())),
@@ -236,7 +245,28 @@ where
         },
         Ok(Err(_)) => problem(413, "TOO_LARGE"),
         Err(_) => problem(408, "UNAVAILABLE"),
+    };
+    match transfer {
+        Some(slot) => transfer_response(reply, slot),
+        None => reply.map(full),
     }
+}
+
+fn transfer_response(reply: Response<Bytes>, permit: OwnedSemaphorePermit) -> Response<HttpBody> {
+    let (mut head, bytes) = reply.into_parts();
+    head.headers
+        .insert(header::CONTENT_LENGTH, bytes.len().into());
+    // Keep the transfer slot while the socket drains a slow response. Yield
+    // bounded frames so Hyper can apply backpressure instead of taking the
+    // whole artifact part into a second write buffer at once.
+    let frames = futures_util::stream::unfold((bytes, permit), |(mut bytes, permit)| async {
+        if bytes.is_empty() {
+            return None;
+        }
+        let next = bytes.split_to(bytes.len().min(32 * 1024));
+        Some((Ok::<_, io::Error>(Frame::data(next)), (bytes, permit)))
+    });
+    Response::from_parts(head, StreamBody::new(frames).boxed_unsync())
 }
 
 fn problem(status: u16, code: &str) -> Response<Bytes> {

@@ -6,10 +6,42 @@ use kvalah_fusion::{
     composition::{Composition, CompositionRegistry, Recipe},
     registry::Registry,
 };
+use kvalah_scheduler::{NetworkQuality, NetworkUse};
 use kvalah_security::PublicIdentity;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
+
+fn network_advice(link: &Value, heartbeat_age: Option<u64>) -> Value {
+    if !link.is_object() {
+        return Value::Null;
+    }
+    let number = |key| link[key].as_u64();
+    let quality = NetworkQuality {
+        age_ms: heartbeat_age.unwrap_or(u64::MAX),
+        samples: number("rtt_samples").unwrap_or(0) as usize,
+        rtt_p95_ms: number("rtt_p95_ms"),
+        rtt_p99_ms: number("rtt_p99_ms"),
+        jitter_p95_ms: number("jitter_p95_ms"),
+        goodput_bytes_s: number("goodput_bytes_s"),
+        interrupted: number("interrupted_requests").unwrap_or(0),
+        retries: number("retried_requests").unwrap_or(0),
+        parts: number("successful_parts").unwrap_or(0),
+        recovery_ms: number("last_recovery_ms"),
+    };
+    const REFERENCE: u64 = 32 << 20;
+    json!({
+        "source":"worker_signed_coordinator_https","heartbeat_age_ms":heartbeat_age,
+        "observations":link,"reference_transfer_bytes":REFERENCE,
+        "reference_fit":{
+            "rpc_if_same_path":quality.estimate(NetworkUse::DistributedInference, 0, 0),
+            "local_training_cached":quality.estimate(NetworkUse::LocalTraining, 0, 0),
+            "distributed_training":quality.estimate(NetworkUse::DistributedTraining, REFERENCE, 300_000),
+            "evaluation":quality.estimate(NetworkUse::Evaluation, REFERENCE, 300_000),
+            "background_transfer":quality.estimate(NetworkUse::BackgroundTransfer, REFERENCE, 1_800_000)
+        }
+    })
+}
 
 fn rows(
     db: &Connection,
@@ -342,16 +374,19 @@ impl Coordinator {
         self.read(move |db| {
             let devices = rows(
                 db,
-                "SELECT id,alias,state,last_heartbeat,accepted_count,runtime_version FROM devices ORDER BY created_at DESC,id LIMIT 256",
+                "SELECT id,alias,state,last_heartbeat,accepted_count,runtime_version,metrics FROM devices ORDER BY created_at DESC,id LIMIT 256",
                 [],
                 |r| {
                     let heartbeat = r.get::<_, Option<u64>>(3)?;
                     let age = heartbeat.and_then(|stamp| now.checked_sub(stamp));
+                    let stored = r.get::<_, Option<String>>(6)?;
+                    let metrics: Value = stored.as_deref().and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
+                    let network = network_advice(&metrics["network_link"], age);
                     Ok(json!({
                         "id":r.get::<_,String>(0)?,"alias":r.get::<_,String>(1)?,
                         "state":r.get::<_,String>(2)?,"last_heartbeat":heartbeat,
                         "accepted_count":r.get::<_,u64>(4)?,"runtime_version":r.get::<_,Option<String>>(5)?,
-                        "online":age.is_some_and(|ms|ms<=30_000),"heartbeat_age_ms":age
+                        "online":age.is_some_and(|ms|ms<=30_000),"heartbeat_age_ms":age,"network":network
                     }))
                 },
             )?;

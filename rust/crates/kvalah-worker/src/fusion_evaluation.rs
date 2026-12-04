@@ -70,6 +70,15 @@ fn status_path(id: &AssignmentId, suffix: &str, session: &SessionId) -> String {
     format!("{BASE}/{id}/{suffix}?session_id={session}")
 }
 
+fn evaluation_artifact(kind: &Value) -> Result<(&'static str, &'static str)> {
+    match kind.as_str() {
+        Some("validation" | "test") => Ok(("evaluation-rows", "rows.json")),
+        Some("manifest") => Ok(("evaluation-manifest", "manifest.json")),
+        Some("checkpoint") => Ok(("evaluation-checkpoint", "base.safetensors")),
+        _ => Err(invalid()),
+    }
+}
+
 #[cfg(feature = "fault-injection")]
 impl FixtureLane {
     pub fn heartbeat(&self, report: &mut Value, sensors: &Sensors, probed: bool) {
@@ -546,7 +555,14 @@ impl Worker {
                 "chunk_bytes":artifact["chunk_bytes"],"parts":artifact["parts"]}),
             )?;
             let data = self
-                .fixture_artifact(&layout, session, id, expiry, permit)
+                .fixture_artifact(
+                    layout,
+                    evaluation_artifact(&artifact["kind"])?.0,
+                    session,
+                    id,
+                    expiry,
+                    permit,
+                )
                 .await?;
             if artifact["kind"] == split {
                 rows = serde_json::from_slice(&data).map_err(|_| invalid())?;
@@ -606,38 +622,29 @@ impl Worker {
     #[cfg(feature = "fault-injection")]
     async fn fixture_artifact(
         &self,
-        layout: &StreamLayout,
+        layout: StreamLayout,
+        slot: &'static str,
         session: &SessionId,
         id: &AssignmentId,
         expiry: u64,
         permit: &ResourcePermit,
     ) -> Result<Vec<u8>> {
-        if layout.bytes > DATA_LIMIT {
-            return Err(failure(
-                ErrorCode::TooLarge,
-                "artifact exceeds evaluation fixture cap",
-            ));
-        }
-        let mut data = Vec::with_capacity(layout.bytes as usize);
-        for part in &layout.parts {
-            self.evaluation_permit(permit, expiry)?;
-            self.authorize_transfer(part.bytes).await?;
-            let route = status_path(id, &format!("parts/{}", part.sha256), session);
-            let bytes = self.remote.get_part(&route, &self.stop).await?;
-            if bytes.len() as u64 != part.bytes || sha256(&bytes) != part.sha256 {
-                return Err(failure(
-                    ErrorCode::HashMismatch,
-                    "evaluation part differs from its digest",
-                ));
-            }
-            data.extend(bytes);
-        }
-        if sha256(&data) != layout.sha256 {
-            return Err(failure(
-                ErrorCode::HashMismatch,
-                "evaluation artifact differs from its digest",
-            ));
-        }
-        Ok(data)
+        let size = layout.bytes;
+        let file = self
+            .receive_artifact(
+                layout,
+                slot,
+                DATA_LIMIT,
+                &self.stop,
+                || {
+                    self.evaluation_permit(permit, expiry)?;
+                    Ok(std::time::Duration::from_millis(
+                        expiry.saturating_sub(self.remote.now()),
+                    ))
+                },
+                |part| status_path(id, &format!("parts/{}", part.sha256), session),
+            )
+            .await?;
+        crate::artifact::into_small_bytes(file, size).await
     }
 }
