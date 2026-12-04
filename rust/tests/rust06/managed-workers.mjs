@@ -113,8 +113,14 @@ try{
     assert.equal(config.data_path_bps,undefined);
     if(physical){
       result.bootstrap=startPhysicalManagedWorker(physical,{device:id,config,pairing});
-      await until(async()=>{try{return await device(id);}catch(error){if(error.code!=='NOT_FOUND')throw error;}},'physical Worker enrollment');
-      sample=async()=>{const d=await device(id);return {ready:!!d?.capabilities?.preflight_ok,phase:d?.metrics?.worker_state??null};};
+      await until(async()=>{
+        try{return await device(id);}
+        catch(error){
+          if(error.code!=='UNAUTHORIZED'||error.message!=='unknown device')throw error;
+          return null;
+        }
+      },'physical Worker enrollment');
+      sample=async()=>{const d=await device(id);return {ready:!!d?.capabilities?.preflight_ok,phase:d?.status?.state??null};};
     }else{
     client=await rustWorker(workerBin,local,{keys,config,pairing,fault:'after_commit'});
     sample=async()=>{const s=await client.sample();return {ready:s.ready,phase:s.phase,steps:s.optimizer_steps,invocations:s.training_invocations,
@@ -171,6 +177,7 @@ try{
     }catch(e){result.last.admission=e.code+' '+e.message;return false;}
   },'Worker admission');
   result.admission='ELIGIBLE';result.runtime=(await device(id)).capabilities.runtime_check.evidence;
+  const initialSession=physical?(await device(id)).session_id:null;
   const running=await start(eligible);runId=runId??running.id;
   if(!rust)db=new DatabaseSync(path.join(fusion,'fusion.sqlite'),{readOnly:true});
   const read=()=>db.prepare('SELECT id,status,config FROM runs WHERE expert=? ORDER BY created DESC LIMIT 1').get(expert.id);
@@ -197,6 +204,16 @@ try{
     assert.ok(bytes>4*2**20);
     if(!physical)assert.equal(bytes,result.before_ack.journal_bytes);
     result.transport={...observed,network:'automatic',uploaded_bytes:bytes,acknowledged_parts:offered.length};
+  }
+  if(physical){
+    assert.ok(initialSession);
+    const replacement=await until(async()=>{
+      const state=await device(id);
+      return state.session_id&&state.session_id!==initialSession ? state.session_id : null;
+    },'physical Worker reopens its registered session after the lost commit ACK');
+    result.session_recovery={registration_preserved:true,
+      initial_sha256:sha256(initialSession),replacement_sha256:sha256(replacement)};
+    dropped=true;
   }
   if(rust){
     authority=(await server.command({op:'fusion_training_evidence',id:runId})).coordinator_signing_key;
