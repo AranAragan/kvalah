@@ -80,13 +80,13 @@ pub fn start(app: Arc<App>, wire: Value) -> ApiResult<Response<Body>> {
             // The request budget reserves every byte as one input token plus framing, and
             // the explicit provider output cap. Currency values are integer microdollars.
             let reserve = (prompt.len() as u64).saturating_add(64);
-            if !cost(
+            if cost(
                 reserve,
                 u64::from(cloud.max_tokens),
                 cloud.input_per_million_microusd,
                 cloud.output_per_million_microusd,
             )
-            .is_some_and(|cost| cost <= cloud.max_microusd)
+            .is_none_or(|cost| cost > cloud.max_microusd)
             {
                 return Err(ApiError::blocked("HYBRID_BUDGET_EXCEEDED"));
             }

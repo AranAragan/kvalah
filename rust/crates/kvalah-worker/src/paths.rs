@@ -83,7 +83,9 @@ impl Store {
         self.verify()?;
         let base = ensure_child(self.profile.path(), "artifact-staging")?;
         let slot = ensure_child(&base, slot)?;
-        StreamStore::open_staging(&slot, limit)
+        // Each artifact is still bound by its original cap. Reserve space for
+        // interrupted and completed digests without recycling them on arrival.
+        StreamStore::open_staging(&slot, limit.saturating_mul(4))
     }
 
     pub fn training_outbox(&self) -> Result<FileOutbox> {

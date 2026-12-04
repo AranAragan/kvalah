@@ -662,10 +662,10 @@ impl Supervisor {
                 // A scratch-only, previously absent basename with a previously absent .tmp.
                 if !out.is_absolute()
                     || out.file_name().is_none()
-                    || !out
+                    || out
                         .parent()
                         .and_then(|p| p.canonicalize().ok())
-                        .is_some_and(|p| p == *root)
+                        .is_none_or(|p| p != *root)
                     || std::fs::symlink_metadata(out).is_ok()
                     || std::fs::symlink_metadata(
                         out.as_os_str()
@@ -820,9 +820,9 @@ impl Supervisor {
         if !matches!(
             args["max_length"].as_u64(),
             Some(64 | 128 | 256 | 512 | 1024)
-        ) || !args["memory_limit_bytes"]
+        ) || args["memory_limit_bytes"]
             .as_u64()
-            .is_some_and(|n| n >= 768 << 20)
+            .is_none_or(|n| n < 768 << 20)
         {
             return Err(Error::new("INVALID_SCHEMA"));
         }

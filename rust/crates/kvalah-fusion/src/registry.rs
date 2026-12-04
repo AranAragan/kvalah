@@ -219,16 +219,17 @@ pub fn normalize(mut value: SpecInput) -> Result<Spec> {
     };
     let mut runtimes = value.runtimes.unwrap_or_else(|| vec!["torch-cpu".into()]);
     let t = &value.training;
-    if runtimes.is_empty()
-        || runtimes
+    let valid_runtimes = !runtimes.is_empty()
+        && runtimes
             .iter()
-            .any(|r| !matches!(r.as_str(), "torch-cpu" | "cuda-nf4" | "mlx"))
-        || !(t.lr > 0.0 && t.lr <= 1.0)
-        || !(1..=10000).contains(&t.local_steps)
-        || !(1..=1024).contains(&t.grad_accum)
-        || !t.clip.is_finite()
-        || t.clip <= 0.0
-    {
+            .all(|r| matches!(r.as_str(), "torch-cpu" | "cuda-nf4" | "mlx"));
+    let valid_training = t.lr > 0.0
+        && t.lr <= 1.0
+        && (1..=10000).contains(&t.local_steps)
+        && (1..=1024).contains(&t.grad_accum)
+        && t.clip.is_finite()
+        && t.clip > 0.0;
+    if !(valid_runtimes && valid_training) {
         return Err(invalid());
     }
     runtimes.sort_unstable();
@@ -465,7 +466,7 @@ impl Registry {
                 || receipt["assignment_sha256"] != assignment_hash.to_string()
                 || measurement["split"] != "test" || measurement["rows_sha256"] != assignment["rows_sha256"]
                 || measurement["tokens"] != assignment["expected_tokens"]
-                || !measurement["tokens"].as_u64().is_some_and(|tokens| tokens > 0)
+                || measurement["tokens"].as_u64().is_none_or(|tokens| tokens == 0)
                 || !measurement["nll"].as_f64().is_some_and(f64::is_finite)
             {
                 return Err(error(ErrorCode::ForbiddenScope, "stored evidence does not describe this held-out checkpoint"));

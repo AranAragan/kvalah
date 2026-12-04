@@ -20,6 +20,13 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    pub(crate) fn network_quality(&self, at: u64) -> kvalah_scheduler::NetworkQuality {
+        network_quality(
+            &self.metrics["network_link"],
+            self.heartbeat.map(|t| at.saturating_sub(t)),
+        )
+    }
+
     pub fn get(conn: &Connection, id: &DeviceId, pending: bool) -> Result<Self> {
         let row = conn.query_row(
             "SELECT public_key,state,session_id,last_heartbeat,status,metrics,capabilities FROM devices WHERE id=?",
@@ -334,6 +341,22 @@ impl Coordinator {
                 params![at,record(&status)?,record(&metrics)?,caps,version,id.as_str()]).map_err(sql_error)?;
             Ok(json!({"ok":true,"state":d.state,"server_time":at}))
         }).await
+    }
+}
+
+pub(crate) fn network_quality(link: &Value, age: Option<u64>) -> kvalah_scheduler::NetworkQuality {
+    let number = |key| link[key].as_u64();
+    kvalah_scheduler::NetworkQuality {
+        age_ms: age.unwrap_or(u64::MAX),
+        samples: usize::try_from(number("rtt_samples").unwrap_or(0)).unwrap_or(0),
+        rtt_p95_ms: number("rtt_p95_ms"),
+        rtt_p99_ms: number("rtt_p99_ms"),
+        jitter_p95_ms: number("jitter_p95_ms"),
+        goodput_bytes_s: number("goodput_bytes_s"),
+        interrupted: number("interrupted_requests").unwrap_or(0),
+        retries: number("retried_requests").unwrap_or(0),
+        parts: number("successful_parts").unwrap_or(0),
+        recovery_ms: number("last_recovery_ms"),
     }
 }
 

@@ -83,6 +83,11 @@ async def run_receive(args, payload, cache, origin, mode, name, cancel=0):
                           stderr=asyncio.subprocess.STDOUT)
     try:
         output, _ = await asyncio.wait_for(process.communicate(), args.deadline)
+    except asyncio.TimeoutError:
+        # Keep phase records from an orderly transfer stop. This hard limit
+        # covers process failure and remains outside the transfer's deadline.
+        return {"status": "INCOMPLETE", "reason": "harness_deadline",
+                "deadline_s": args.deadline}
     finally:
         if process.returncode is None:
             process.kill()
@@ -154,9 +159,15 @@ async def measure(args, payload, endpoint):
         rows = {}
         for mode in ("base", "adaptive"):
             cache = payload / f"run-profile-{mode}"
-            rows[mode] = await run_receive(args, payload, cache, endpoint, mode, f"profile-{mode}")
+            stop_ms = args.transfer_limit * 1000
+            rows[mode] = await run_receive(args, payload, cache, endpoint, mode, f"profile-{mode}",
+                                           cancel=stop_ms)
             clean(cache, payload)
         return {"observations": rows}
+    if args.suite == "paced":
+        stop_ms = args.transfer_limit * 1000
+        return {"observations": {"adaptive": await run_receive(
+            args, payload, payload / "paced", endpoint, "adaptive", "loaded", cancel=stop_ms)}}
     if args.suite == "restart":
         return await restart_receiver(args, payload, payload / "restart-cache", endpoint)
 
@@ -212,7 +223,8 @@ async def main(args):
     assert prepare.returncode == 0
     (args.output / "fixture.json").write_bytes(output)
     log = (args.output / "server.log").open("xb")
-    server = await spawn(args.binary, "serve", payload, args.certs, 0,
+    pacing = [args.pacing, args.bits] if args.pacing else []
+    server = await spawn(args.binary, "serve", payload, args.certs, 0, *pacing,
                          stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                          stderr=log)
     address = await asyncio.wait_for(server.stdout.readline(), 20)
@@ -249,6 +261,12 @@ if __name__ == "__main__":
         parser.add_argument(field, type=Path)
     parser.add_argument("--mib", type=int, choices=(32, 512, 2048), default=32)
     parser.add_argument("--chunk-kib", type=int, choices=(256, 512, 1024, 2048, 4096), default=4096)
-    parser.add_argument("--suite", choices=("stable", "break", "restart", "cancel", "profile", "control"), required=True)
+    parser.add_argument("--suite", choices=("stable", "break", "restart", "cancel", "profile", "control", "paced"), required=True)
     parser.add_argument("--deadline", type=int, default=420)
-    asyncio.run(main(parser.parse_args()))
+    parser.add_argument("--transfer-limit", type=int, default=0)
+    parser.add_argument("--pacing", choices=("fixed", "adaptive"))
+    parser.add_argument("--bits", type=int, default=0)
+    args = parser.parse_args()
+    if args.pacing and args.bits < 64_000:
+        parser.error("--pacing requires a path capacity in --bits")
+    asyncio.run(main(args))

@@ -208,7 +208,7 @@ impl OffloadMessage {
             Self::Welcome {
                 model, fingerprint, ..
             } => {
-                !model.as_ref().is_some_and(|s| !short(s, 400))
+                model.as_ref().is_none_or(|s| short(s, 400))
                     && !matches!(fingerprint, Field::Value(text) if !short(text, 128))
             }
             Self::Call { id, args, .. } => id_ok(id) && !matches!(args, Field::Null),

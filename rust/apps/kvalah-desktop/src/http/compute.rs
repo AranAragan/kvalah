@@ -589,7 +589,7 @@ impl DesktopCompute {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|_| unavailable())?;
-        let server = LocalServer::new(
+        let mut server = LocalServer::new(
             listener,
             CertificateDer::from(cert),
             PrivatePkcs8KeyDer::from(key).into(),
@@ -603,6 +603,13 @@ impl DesktopCompute {
         .map_err(|_| invalid())?
         .with_header_timeout(Duration::from_secs(8))
         .map_err(|_| invalid())?;
+        if let Some(bits) = input.get("data_path_bps") {
+            use kvalah_transport::traffic::{Pacing, TrafficController};
+            server = server.with_traffic(
+                TrafficController::new(bits.as_u64().ok_or_else(invalid)?, Pacing::Adaptive)
+                    .map_err(|_| invalid())?,
+            );
+        }
         let address = server.address().map_err(|_| unavailable())?;
         let path = app.profile.join(STORE);
         let profile = if path.try_exists().map_err(|_| unavailable())? {
@@ -718,6 +725,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            data_path_bps: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
                 Some(std::env::current_exe().map_err(|_| unavailable())?)

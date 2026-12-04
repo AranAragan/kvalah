@@ -16,6 +16,7 @@ use std::{
 const LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 8192;
 const MAX_LEDGER: u64 = 1024 * 1024;
+const ALLOWED_PART_BYTES: [u64; 5] = [256 << 10, 512 << 10, 1024 << 10, 2048 << 10, 4096 << 10];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,17 +29,29 @@ pub struct StreamLayout {
 
 impl StreamLayout {
     pub fn index(reader: &mut (impl Read + Seek), limit: u64) -> Result<Self> {
-        const CHUNK: u64 = 4 << 20;
+        Self::index_with_parts(reader, limit, 4 << 20)
+    }
+
+    /// Select a part width before signing the layout and granting access.
+    pub fn index_with_parts(
+        reader: &mut (impl Read + Seek),
+        limit: u64,
+        chunk_bytes: u64,
+    ) -> Result<Self> {
+        if !ALLOWED_PART_BYTES.contains(&chunk_bytes) {
+            return Err(err(ErrorCode::InvalidSchema, "invalid artifact part width"));
+        }
         let bytes = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
-        if bytes == 0 || bytes > limit.min(LIMIT) {
+        if bytes == 0 || bytes > limit.min(LIMIT) || bytes.div_ceil(chunk_bytes) > MAX_PARTS as u64
+        {
             return Err(err(ErrorCode::TooLarge, "invalid streamed artifact size"));
         }
         reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
         let mut parts = Vec::new();
         let mut whole = Sha256::new();
-        let mut buffer = vec![0; CHUNK as usize];
-        for offset in (0..bytes).step_by(CHUNK as usize) {
-            let size = CHUNK.min(bytes - offset);
+        let mut buffer = vec![0; chunk_bytes as usize];
+        for offset in (0..bytes).step_by(chunk_bytes as usize) {
+            let size = chunk_bytes.min(bytes - offset);
             let block = &mut buffer[..size as usize];
             reader.read_exact(block).map_err(io_error)?;
             whole.update(&*block);
@@ -57,16 +70,15 @@ impl StreamLayout {
         Ok(Self {
             sha256: Sha256Digest::from_bytes(whole.finalize().into()),
             bytes,
-            chunk_bytes: CHUNK,
+            chunk_bytes,
             parts,
         })
     }
 
     pub fn validate(&self) -> Result<()> {
-        const ALLOWED: [u64; 5] = [256 << 10, 512 << 10, 1024 << 10, 2048 << 10, 4096 << 10];
         if self.bytes == 0
             || self.bytes > LIMIT
-            || !ALLOWED.contains(&self.chunk_bytes)
+            || !ALLOWED_PART_BYTES.contains(&self.chunk_bytes)
             || self.parts.len() > MAX_PARTS
             || self.parts.len() as u64 != self.bytes.div_ceil(self.chunk_bytes)
         {
@@ -156,7 +168,7 @@ impl StreamStore {
         Self::open_with_scope(root, quota, false)
     }
 
-    /// A private, dedicated staging directory retains one authorised layout.
+    /// A private staging directory retains authorised layouts under a shared quota.
     /// Never open a shared CAS or an existing multi-artifact store in this mode.
     pub fn open_staging(root: &Path, quota: u64) -> Result<Self> {
         Self::open_with_scope(root, quota, true)
@@ -216,8 +228,40 @@ impl StreamStore {
         self: std::sync::Arc<Self>,
         layout: StreamLayout,
         group: impl Fn() -> usize + Send + 'static,
-        mut fetch: Fetch,
+        fetch: Fetch,
     ) -> std::result::Result<(StreamReceipt, File), E>
+    where
+        E: From<kvalah_core::KvalahError>,
+        Fetch: FnMut(usize, Artifact) -> Pending,
+        Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
+    {
+        self.receive_async_inner(layout, group, fetch, None)
+            .await
+            .map(|(receipt, file, _)| (receipt, file))
+    }
+
+    pub async fn receive_async_profiled<E, Fetch, Pending>(
+        self: std::sync::Arc<Self>,
+        layout: StreamLayout,
+        group: impl Fn() -> usize + Send + 'static,
+        fetch: Fetch,
+    ) -> std::result::Result<(StreamReceipt, File, Option<StreamTimings>), E>
+    where
+        E: From<kvalah_core::KvalahError>,
+        Fetch: FnMut(usize, Artifact) -> Pending,
+        Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
+    {
+        self.receive_async_inner(layout, group, fetch, Some(StreamTimings::default()))
+            .await
+    }
+
+    async fn receive_async_inner<E, Fetch, Pending>(
+        self: std::sync::Arc<Self>,
+        layout: StreamLayout,
+        group: impl Fn() -> usize + Send + 'static,
+        mut fetch: Fetch,
+        mut timings: Option<StreamTimings>,
+    ) -> std::result::Result<(StreamReceipt, File, Option<StreamTimings>), E>
     where
         E: From<kvalah_core::KvalahError>,
         Fetch: FnMut(usize, Artifact) -> Pending,
@@ -236,9 +280,10 @@ impl StreamStore {
                     wait.blocking_recv().map_err(|_| stopped())?
                 },
                 group,
-                None,
+                timings.as_mut(),
                 true,
             )
+            .map(|(receipt, file)| (receipt, file, timings))
         });
         let mut failure = None;
         while let Some((index, part, response)) = requests.recv().await {
@@ -260,8 +305,8 @@ impl StreamStore {
         if let Some(error) = failure {
             return Err(error);
         }
-        let (receipt, file) = stored?;
-        Ok((receipt, file.ok_or_else(stopped)?))
+        let (receipt, file, timings) = stored?;
+        Ok((receipt, file.ok_or_else(stopped)?, timings))
     }
 
     fn receive_parts(
@@ -278,7 +323,7 @@ impl StreamStore {
         let lock = self.lock_file()?;
         let digest = layout.sha256.to_string();
         if self.staging {
-            self.prune_staging(&digest)?;
+            self.clean_temporary_writes()?;
         }
         match self.contents(layout) {
             Ok(file) => {
@@ -445,7 +490,7 @@ impl StreamStore {
         })
     }
 
-    fn prune_staging(&self, keep: &str) -> Result<()> {
+    fn clean_temporary_writes(&self) -> Result<()> {
         let mut changed = false;
         for (index, entry) in self.root.entries().map_err(io_error)?.enumerate() {
             if index >= MAX_PARTS {
@@ -453,15 +498,10 @@ impl StreamStore {
             }
             let name = entry.map_err(io_error)?.file_name();
             let Some(name) = name.to_str() else { continue };
-            let digest = name
-                .strip_suffix(".partial")
-                .or_else(|| name.strip_suffix(".json"))
-                .unwrap_or(name);
-            let obsolete = digest != keep && digest.parse::<Sha256Digest>().is_ok();
             let abandoned = name
                 .strip_prefix("writing-")
                 .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()));
-            if obsolete || abandoned {
+            if abandoned {
                 drop(files::regular(&self.root, name)?);
                 self.root.remove_file(name).map_err(io_error)?;
                 changed = true;

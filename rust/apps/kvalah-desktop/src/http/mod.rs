@@ -544,9 +544,9 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
         settings["modelResponseTimeoutMinutes"] = json!(10);
     }
     // Absolute path comparisons for the laboratory profile use the OS canonical form.
-    if !settings["workspace"]
+    if settings["workspace"]
         .as_str()
-        .is_some_and(|p| settings::compatible_workspace(&workspace, p).is_ok())
+        .is_none_or(|p| settings::compatible_workspace(&workspace, p).is_err())
     {
         settings["workspace"] = json!(settings::display_path(&workspace));
     }

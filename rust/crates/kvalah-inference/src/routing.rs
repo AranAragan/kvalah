@@ -26,6 +26,7 @@ pub struct Endpoint {
     prefill: Option<f64>,
     decode: Option<f64>,
     rtt: Option<f64>,
+    rtt_p95: Option<f64>,
     mbps: Option<f64>,
     resident: Option<bool>,
     load_ms: Option<f64>,
@@ -58,6 +59,13 @@ impl Endpoint {
         } else {
             transfer as f64 * 8.0 / (positive(self.mbps)? * 1000.0)
         };
+        let latency = if self.id != "local" && t.activation_bytes > 0 {
+            // A synchronous remote exchange is on the decode critical path.
+            // Charge the observed tail per exchange, including the initial one.
+            positive(self.rtt_p95)? * (t.output_tokens.max(1) as f64)
+        } else {
+            self.rtt?
+        };
         let prefill = if t.prompt_tokens == 0 {
             0.0
         } else {
@@ -69,7 +77,7 @@ impl Endpoint {
             t.output_tokens as f64 * 1000.0 / positive(self.decode)?
         };
         Some(
-            (cold + self.rtt? + network + prefill + decode) * f64::from(self.inflight + 1)
+            (cold + latency + network + prefill + decode) * f64::from(self.inflight + 1)
                 / f64::from(self.capacity),
         )
     }
@@ -91,17 +99,60 @@ pub fn choose(candidates: Vec<Endpoint>, task: Task) -> Option<String> {
     }
     let eligible: Vec<_> = candidates.iter().filter(|c| c.fits(&task)).collect();
     let complete = eligible.iter().all(|c| c.estimate(&task).is_some());
-    eligible
-        .into_iter()
-        .min_by(|a, b| {
-            let score = |c: &Endpoint| {
-                if complete {
-                    c.estimate(&task).unwrap_or(f64::INFINITY)
-                } else {
-                    c.fallback()
-                }
-            };
-            score(a).total_cmp(&score(b))
-        })
-        .map(|c| c.id.clone())
+    let score = |c: &Endpoint| {
+        if complete {
+            c.estimate(&task).unwrap_or(f64::INFINITY)
+        } else {
+            c.fallback()
+        }
+    };
+    let best = eligible.iter().map(|&c| score(c)).min_by(f64::total_cmp)?;
+    if complete && task.activation_bytes > 0 {
+        // Resolve near ties in registry order, keeping topology stable across
+        // routine measurement jitter. An active pool is never reassigned here.
+        eligible.into_iter().find(|c| score(c) <= best * 1.15)
+    } else {
+        eligible
+            .into_iter()
+            .min_by(|a, b| score(a).total_cmp(&score(b)))
+    }
+    .map(|c| c.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(id: &str, tail: f64) -> Endpoint {
+        serde_json::from_value(serde_json::json!({
+            "id":id,"inflight":0,"capacity":1,"ram":1024,"resident":true,
+            "rtt":5.0,"rttP95":tail,"mbps":50.0,"prefill":25.0,"decode":25.0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn uses_tail_for_tensor_exchanges_and_preserves_near_ties() {
+        let rpc = || Task {
+            output_tokens: 32,
+            activation_bytes: 8192,
+            ..Default::default()
+        };
+        assert_eq!(
+            choose(vec![endpoint("one", 60.0), endpoint("two", 6.0)], rpc()).as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            choose(vec![endpoint("one", 9.0), endpoint("two", 6.0)], rpc()).as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            choose(
+                vec![endpoint("one", 60.0), endpoint("two", 6.0)],
+                Task::default()
+            )
+            .as_deref(),
+            Some("one")
+        );
+    }
 }

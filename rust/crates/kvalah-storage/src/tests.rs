@@ -554,6 +554,55 @@ fn staged_async_receiver_resumes_only_the_durable_group() {
     });
 }
 
+#[test]
+fn staging_protects_other_layouts_and_resumes_after_quota_rejection() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    const PART: u64 = 256 << 10;
+    let pair = |byte| {
+        let data = vec![byte; 2 * PART as usize];
+        let index = |chunk| {
+            StreamLayout::index_with_parts(&mut std::io::Cursor::new(&data), 2 * PART, chunk)
+                .unwrap()
+        };
+        let small = index(PART);
+        assert_eq!(small.sha256, index(2 * PART).sha256);
+        (small, data)
+    };
+    let (a, data_a) = pair(1);
+    let (b, data_b) = pair(2);
+    let (c, _) = pair(3);
+    let store = StreamStore::open_staging(temp.path(), 4 * PART).unwrap();
+    let failure = store
+        .receive(&a, |index, _| {
+            if index == 0 {
+                Ok(data_a[..PART as usize].to_owned())
+            } else {
+                Err(err(ErrorCode::Stopped, "test disconnection"))
+            }
+        })
+        .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::Stopped);
+    store
+        .receive(&b, |_, _| Ok(data_b[..PART as usize].to_owned()))
+        .unwrap();
+    assert_eq!(
+        store
+            .receive(&c, |_, _| panic!("must fail before fetch"))
+            .unwrap_err()
+            .code,
+        ErrorCode::DiskSpace
+    );
+    let store = StreamStore::open_staging(temp.path(), 4 * PART).unwrap();
+    let receipt = store
+        .receive(&a, |index, _| {
+            assert_eq!(index, 1, "the first durable part must not be requested");
+            Ok(data_a[PART as usize..].to_owned())
+        })
+        .unwrap();
+    assert_eq!(receipt.reused, 1);
+    assert!(store.contents(&b).is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn cas_refuses_bucket_symlinks() {

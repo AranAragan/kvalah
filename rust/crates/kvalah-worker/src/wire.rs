@@ -128,7 +128,11 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
-    pub fn enrolled(link: &Enrollment, keys: Keys) -> WireResult<Self> {
+    pub fn enrolled(
+        link: &Enrollment,
+        keys: Keys,
+        bits_per_second: Option<u64>,
+    ) -> WireResult<Self> {
         if keys.identity().digest() != link.key_digest {
             return Err(TransportError::new(
                 Diagnostic::InvalidSignature,
@@ -137,13 +141,29 @@ impl Remote {
         }
         PublicIdentity::from_spki_b64(&link.coordinator_key)
             .map_err(|_| TransportError::new(Diagnostic::InvalidSignature, "BAD_SIGNATURE"))?;
-        Self::new(&link.origin, &link.pin, link.device.clone(), keys)
+        Self::new(
+            &link.origin,
+            &link.pin,
+            link.device.clone(),
+            keys,
+            bits_per_second,
+        )
     }
 
-    fn new(origin: &str, pin: &str, device: DeviceId, keys: Keys) -> WireResult<Self> {
+    fn new(
+        origin: &str,
+        pin: &str,
+        device: DeviceId,
+        keys: Keys,
+        bits_per_second: Option<u64>,
+    ) -> WireResult<Self> {
         check_local_origin(origin)?;
+        use kvalah_transport::traffic::{Pacing, TrafficController};
+        let traffic = bits_per_second
+            .map(|bits| TrafficController::new(bits, Pacing::Adaptive))
+            .transpose()?;
         Ok(Self {
-            wire: Client::new(origin, pin, Limits::default())?,
+            wire: Client::new_with_traffic(origin, pin, Limits::default(), traffic)?,
             data: Arc::new(DataTransfer::default()),
             keys,
             device,
@@ -403,7 +423,7 @@ pub(crate) async fn enroll(
     {
         return Err(invalid());
     }
-    let remote = Remote::new(&origin, &pin, device.clone(), keys.clone())?;
+    let remote = Remote::new(&origin, &pin, device.clone(), keys.clone(), None)?;
     let attempt = async {
         let start = remote
             .json(Method::POST, "/v2/pair/start", Some(json!({})), false, stop)

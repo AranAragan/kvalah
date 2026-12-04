@@ -46,9 +46,13 @@ export function createScheduler({registry,local,maxAttempts=4,now=Date.now,onEve
             const perf=(s?.performance||local.performance)?.get(modelName);
             const residency=info?.running?.find(m=>m.name===modelName||m.name===modelName+':latest');
             const gpus=info?.rpc?.devices,free=Array.isArray(gpus)&&gpus.length?Math.min(...gpus.map(d=>d.freeMiB))*1048576:null;
+            const link=s?.link;
+            const recent=link?.at!=null&&now()-link.at<=60_000&&now()>=link.at;
             return {id:o.id,inflight:o.inflight,capacity:o.capacity,latencyMs:o.ms,ram:info?.freeMem,vram:Number.isSafeInteger(free)?free:undefined,
               unified:info?.platform==='darwin'&&info?.arch==='arm64'?info.freeMem:undefined,context:residency?.context||undefined,
-              prefill:perf?.prefill,decode:perf?.decode,rtt:o.id==='local'?0:s?.link?.rttMs,mbps:s?.link?.mbps,
+              prefill:perf?.prefill,decode:perf?.decode,rtt:o.id==='local'?0:recent?link.rttMs:undefined,
+              rttP95:recent&&link.rttSamples>=5?link.rttP95Ms:undefined,
+              mbps:recent?(link.bitsPerSecond??(link.mbps??0)*8*1048576)/1e6:undefined,
               resident:Array.isArray(info?.running)?!!residency:undefined,loadMs:perf?.loadMs};
           }),{...taskProfile,...profile});
           signal?.throwIfAborted();

@@ -39,6 +39,18 @@ pub struct NetworkEstimate {
 }
 
 impl NetworkQuality {
+    /// Defer a new bulk assignment only when several successful parts support
+    /// an estimate above twice the remaining budget. A marginal or unknown
+    /// path does not override resource admission, and active leases stay put.
+    pub fn cannot_finish(self, workload: NetworkUse, bytes: u64, time_budget_ms: u64) -> bool {
+        self.samples >= 8
+            && self.parts >= 3
+            && self
+                .estimate(workload, bytes, time_budget_ms.saturating_mul(2))
+                .fit
+                == NetworkFit::Defer
+    }
+
     /// Network advice for a previously admitted resource profile. The caller
     /// provides uncached signed bytes and the available transfer budget.
     pub fn estimate(
@@ -106,6 +118,24 @@ impl NetworkQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defers_bulk_only_on_sustained_large_overrun() {
+        let mut path = NetworkQuality {
+            samples: 8,
+            parts: 3,
+            rtt_p95_ms: Some(800),
+            rtt_p99_ms: Some(1200),
+            jitter_p95_ms: Some(400),
+            goodput_bytes_s: Some(64 * 1024),
+            ..NetworkQuality::default()
+        };
+        assert!(path.cannot_finish(NetworkUse::Evaluation, 64 << 20, 300_000));
+        assert!(!path.cannot_finish(NetworkUse::Evaluation, 64 << 20, 700_000));
+        assert!(!path.cannot_finish(NetworkUse::LocalTraining, 0, 10));
+        path.samples = 7;
+        assert!(!path.cannot_finish(NetworkUse::Evaluation, 64 << 20, 300_000));
+    }
 
     #[test]
     fn slow_reachable_worker_can_accept_local_and_batch_work() {

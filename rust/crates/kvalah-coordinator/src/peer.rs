@@ -460,6 +460,18 @@ impl PeerReader {
         device: DeviceId,
         artifact: StreamLayout,
     ) -> Result<Self> {
+        Self::open_from(source, grant, authority, task, device, artifact, None)
+    }
+
+    pub fn open_from(
+        source: Registration,
+        grant: Value,
+        authority: PublicIdentity,
+        task: AssignmentId,
+        device: DeviceId,
+        artifact: StreamLayout,
+        bind: Option<std::net::Ipv4Addr>,
+    ) -> Result<Self> {
         artifact.validate()?;
         let source = source.validate()?;
         if !source.artifacts.contains(&artifact.sha256) {
@@ -468,14 +480,19 @@ impl PeerReader {
                 "peer has no matching replica",
             ));
         }
-        let client = kvalah_transport::Client::new(
-            &source.endpoint,
-            &source.fingerprint,
-            kvalah_transport::Limits {
-                body_bytes: artifact.chunk_bytes as usize,
-                ..Default::default()
-            },
-        )
+        let limits = kvalah_transport::Limits {
+            body_bytes: artifact.chunk_bytes as usize,
+            ..Default::default()
+        };
+        let client = match bind {
+            Some(ip) => kvalah_transport::Client::new_private_lan(
+                &source.endpoint,
+                &source.fingerprint,
+                limits,
+                ip,
+            ),
+            None => kvalah_transport::Client::new(&source.endpoint, &source.fingerprint, limits),
+        }
         .map_err(|_| err(ErrorCode::InvalidSchema, "invalid pinned storage endpoint"))?;
         Ok(Self {
             client,
@@ -515,6 +532,9 @@ impl PeerReader {
             },
             at,
         )?;
+        let expires = self.grant["manifest"]["expires"]
+            .as_u64()
+            .ok_or_else(|| err(ErrorCode::LeaseExpired, "storage grant has no lifetime"))?;
         if cancel.is_cancelled() {
             return Err(err(ErrorCode::Paused, "storage transfer cancelled"));
         }
@@ -541,22 +561,35 @@ impl PeerReader {
         );
         charge(part.bytes)?;
         let mut body = Vec::new();
-        let reply = self
-            .client
-            .request(kvalah_transport::Channel::Data, request, &mut body, cancel)
-            .await
-            .map_err(|e| match e.category {
-                kvalah_transport::Diagnostic::PinMismatch => {
-                    err(ErrorCode::Unauthorized, "storage peer TLS pin changed")
-                }
-                kvalah_transport::Diagnostic::Cancelled => {
-                    err(ErrorCode::Paused, "storage transfer cancelled")
-                }
-                _ => err(
-                    e.code.parse().unwrap_or(ErrorCode::Unavailable),
-                    "storage peer declined the transfer",
-                ),
-            })?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_millis(expires.saturating_sub(at.get())),
+            self.client.request_part(
+                request,
+                &mut body,
+                cancel,
+                part.bytes as usize,
+                std::time::Duration::from_secs(15),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            err(
+                ErrorCode::LeaseExpired,
+                "storage authority expired during transfer",
+            )
+        })?
+        .map_err(|e| match e.category {
+            kvalah_transport::Diagnostic::PinMismatch => {
+                err(ErrorCode::Unauthorized, "storage peer TLS pin changed")
+            }
+            kvalah_transport::Diagnostic::Cancelled => {
+                err(ErrorCode::Paused, "storage transfer cancelled")
+            }
+            _ => KvalahError::new(
+                e.code.parse().unwrap_or(ErrorCode::Unavailable),
+                format!("storage transport {:?} at {:?}", e.category, e.phase),
+            ),
+        })?;
         if reply.status != 200 {
             return Err(err(
                 ErrorCode::ChunkRetry,

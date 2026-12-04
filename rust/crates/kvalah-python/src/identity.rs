@@ -109,10 +109,10 @@ pub fn checked_probe(
         ("kvalah", &json!(app_version)),
     ] {
         let s = v.as_str().filter(|s| {
-            !s.is_empty()
-                && s.encode_utf16().count() <= 100
-                && !s.chars().any(|c| c < ' ')
-                && !(k == "mlx" && *s == "?")
+            !(s.is_empty()
+                || s.encode_utf16().count() > 100
+                || s.chars().any(|c| c < ' ')
+                || k == "mlx" && *s == "?")
         });
         rt[k] = json!(s);
     }

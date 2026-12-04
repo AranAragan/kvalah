@@ -345,7 +345,9 @@ impl PeerClient {
         let seconds = started.elapsed().as_secs_f64().max(0.001);
         let mbps = received as f64 / (1024.0 * 1024.0 * seconds);
         Ok(
-            json!({"rttMs":(rtt[2]*10.0).round()/10.0,"mbps":mbps.round(),"at":now_ms(),"measuredBytes":received}),
+            json!({"rttMs":(rtt[2]*10.0).round()/10.0,"rttP95Ms":rtt[4],"rttSamples":rtt.len(),
+                "bitsPerSecond":(received as f64 * 8.0 / seconds).round(),
+                "mbps":mbps.round(),"at":now_ms(),"measuredBytes":received}),
         )
     }
 

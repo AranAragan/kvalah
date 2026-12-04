@@ -269,6 +269,12 @@ impl Coordinator {
                 requirement.traffic_bytes=required;
                 requirement.disk_bytes=required;
                 if admit(&requirement,&device_view,at).is_err() {continue;}
+                if plan.config["adaptive_scheduler"]==true && d.network_quality(at).cannot_finish(
+                    kvalah_scheduler::NetworkUse::DistributedTraining,
+                    required, deadline.saturating_sub(at),
+                ) {
+                    return Ok((no_task("network_transfer_budget",20),false));
+                }
                 let attempt:u64=tx.query_row("SELECT coalesce(max(attempt),0)+1 FROM tasks WHERE assignment_id=?",[&assignment],|r|r.get(0)).map_err(sql_error)?;
                 let task_id=hex_id::<16>("task-")?;
                 let lease_id=hex_id::<12>("lease-")?;

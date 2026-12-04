@@ -1,6 +1,9 @@
-use crate::{CancellationToken, Diagnostic, TransportError, response_error, tls::client_config};
+use crate::{
+    CancellationToken, Diagnostic, Phase, TransportError, response_error, tls::client_config,
+    traffic::TrafficController,
+};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{FutureExt, TryStreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Request, Uri,
@@ -12,15 +15,16 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::{
     io,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, lookup_host},
+    net::{TcpSocket, TcpStream, lookup_host},
     sync::Semaphore,
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
 use tokio_util::io::ReaderStream;
@@ -30,9 +34,10 @@ pub(crate) type HttpBody = UnsyncBoxBody<Bytes, io::Error>;
 async fn connect_tcp<I>(
     resolution: impl Future<Output = io::Result<I>>,
     budget: Duration,
+    local: Option<Ipv4Addr>,
 ) -> Result<TcpStream, TransportError>
 where
-    I: Iterator<Item = std::net::SocketAddr>,
+    I: Iterator<Item = SocketAddr>,
 {
     let attempt = async {
         let addresses = resolution
@@ -40,7 +45,19 @@ where
             .map_err(|_| TransportError::local(Diagnostic::DnsError))?;
         let mut failure = Diagnostic::DnsError;
         for address in addresses {
-            match TcpStream::connect(address).await {
+            let connection = match local {
+                Some(ip) if matches!(address, SocketAddr::V4(v4) if v4.ip().is_private()) => {
+                    let socket = TcpSocket::new_v4()
+                        .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+                    socket
+                        .bind(SocketAddr::from((ip, 0)))
+                        .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+                    socket.connect(address).await
+                }
+                Some(_) => return Err(TransportError::schema()),
+                None => TcpStream::connect(address).await,
+            };
+            match connection {
                 Ok(stream) => return Ok(stream),
                 Err(_) => failure = Diagnostic::ConnectionReset,
             }
@@ -54,6 +71,25 @@ where
 
 pub(crate) fn full(bytes: Bytes) -> HttpBody {
     Full::new(bytes).map_err(|e| match e {}).boxed_unsync()
+}
+
+fn pace_body(body: HttpBody, pacer: TrafficController) -> HttpBody {
+    let frames = futures_util::stream::try_unfold(
+        (body.into_data_stream(), pacer, Bytes::new()),
+        |(mut input, pacer, mut pending)| async move {
+            while pending.is_empty() {
+                match input.try_next().await? {
+                    Some(bytes) => pending = bytes,
+                    None => return Ok(None),
+                }
+            }
+            let bytes = pending.len().min(pacer.frame_bytes());
+            pacer.send(bytes).await;
+            let frame = Frame::data(pending.split_to(bytes));
+            Ok(Some((frame, (input, pacer, pending))))
+        },
+    );
+    StreamBody::new(frames).boxed_unsync()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +166,21 @@ pub struct Reply {
     pub bytes: usize,
     pub reused: bool,
     pub correlation_id: String,
+    pub timings: Timings,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Timings {
+    pub connect: Option<Duration>,
+    pub tls: Option<Duration>,
+    pub headers: Duration,
+    pub body: Duration,
+}
+
+struct ReadLimits {
+    bytes: usize,
+    absolute: Duration,
+    progress: Duration,
 }
 struct Socket {
     send: SendRequest<HttpBody>,
@@ -163,9 +214,41 @@ pub struct Client {
     control: Pool,
     data: Pool,
     closed: CancellationToken,
+    traffic: Option<TrafficController>,
+    local: Option<Ipv4Addr>,
 }
 impl Client {
     pub fn new(endpoint: &str, pin: &str, limits: Limits) -> Result<Arc<Self>, TransportError> {
+        Self::new_with_traffic(endpoint, pin, limits, None)
+    }
+
+    pub fn new_with_traffic(
+        endpoint: &str,
+        pin: &str,
+        limits: Limits,
+        traffic: Option<TrafficController>,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::configured(endpoint, pin, limits, traffic, None)
+    }
+
+    /// Select the source address of this socket only. No route or interface
+    /// configuration is changed. Require literal private IPv4 at both ends.
+    pub fn new_private_lan(
+        endpoint: &str,
+        pin: &str,
+        limits: Limits,
+        source: Ipv4Addr,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::configured(endpoint, pin, limits, None, Some(source))
+    }
+
+    fn configured(
+        endpoint: &str,
+        pin: &str,
+        limits: Limits,
+        traffic: Option<TrafficController>,
+        local: Option<Ipv4Addr>,
+    ) -> Result<Arc<Self>, TransportError> {
         limits.validate()?;
         let url = url::Url::parse(endpoint).map_err(|_| TransportError::schema())?;
         if url.scheme() != "https"
@@ -173,8 +256,10 @@ impl Client {
             || url.query().is_some()
             || url.fragment().is_some()
             || !url.username().is_empty()
-            || url.password().is_some()
-        {
+            || url.password().is_some() || local.is_some_and(|ip| {
+            !ip.is_private()
+                || !matches!(url.host(),Some(url::Host::Ipv4(v4)) if v4.is_private() && v4 != ip)
+        }) {
             return Err(TransportError::schema());
         }
         let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
@@ -194,6 +279,8 @@ impl Client {
             control: Pool::new(4, 2),
             data: Pool::new(1, 1),
             closed: CancellationToken::new(),
+            traffic,
+            local,
         }))
     }
     pub fn close(&self) {
@@ -201,23 +288,29 @@ impl Client {
         self.control.idle.lock().expect("control pool").clear();
         self.data.idle.lock().expect("data pool").clear();
     }
-    async fn connect(&self) -> Result<Socket, TransportError> {
+    async fn connect(&self, timings: &mut Timings) -> Result<Socket, TransportError> {
+        let start = Instant::now();
         let stream = connect_tcp(
             lookup_host((self.host.as_str(), self.port)),
             self.limits.connect,
+            self.local,
         )
-        .await?;
+        .await
+        .map_err(|error| error.during(Phase::Connect))?;
+        timings.connect = Some(start.elapsed());
         stream
             .set_nodelay(true)
             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
         let name = ServerName::try_from(self.host.clone()).map_err(|_| TransportError::schema())?;
+        let start = Instant::now();
         let stream=timeout(self.limits.handshake,self.connector.connect(name,stream)).await
-            .map_err(|_|TransportError::local(Diagnostic::TlsError))?.map_err(|err| {
+            .map_err(|_|TransportError::local(Diagnostic::TlsError).during(Phase::Tls))?.map_err(|err| {
                 // Downcast to our own typed rustls failure; no parsing of OS-localised messages.
                 let pin=err.get_ref().and_then(|e|e.downcast_ref::<rustls::Error>())
                     .is_some_and(|e|matches!(e,rustls::Error::General(reason) if reason=="kvalah:pin_mismatch"));
-                TransportError::local(if pin {Diagnostic::PinMismatch} else {Diagnostic::TlsError})
+                TransportError::local(if pin {Diagnostic::PinMismatch} else {Diagnostic::TlsError}).during(Phase::Tls)
             })?;
+        timings.tls = Some(start.elapsed());
         let mut options = http1::Builder::new();
         options
             .max_headers(self.limits.max_headers)
@@ -248,8 +341,11 @@ impl Client {
             req,
             output,
             cancel,
-            self.limits.body_bytes,
-            self.limits.read,
+            ReadLimits {
+                bytes: self.limits.body_bytes,
+                absolute: self.limits.read,
+                progress: self.limits.read,
+            },
         )
         .await
     }
@@ -270,8 +366,18 @@ impl Client {
         {
             return Err(TransportError::schema());
         }
-        self.request_bounded(Channel::Data, req, output, cancel, bytes, read)
-            .await
+        self.request_bounded(
+            Channel::Data,
+            req,
+            output,
+            cancel,
+            ReadLimits {
+                bytes,
+                absolute: Duration::from_secs(90),
+                progress: read,
+            },
+        )
+        .await
     }
 
     async fn request_bounded<W: AsyncWrite + Unpin>(
@@ -280,8 +386,7 @@ impl Client {
         mut req: Request<RequestBody>,
         output: &mut W,
         cancel: &CancellationToken,
-        response_bytes: usize,
-        read: Duration,
+        read: ReadLimits,
     ) -> Result<Reply, TransportError> {
         let id = match req.headers().get("x-kc-request-id") {
             Some(header) => header
@@ -301,8 +406,15 @@ impl Client {
                 id
             }
         };
+        let started = Instant::now();
         let result = tokio::select! {biased; _=self.closed.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)), _=cancel.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)),
-        result=self.exchange(channel,req,output,&id,response_bytes,read)=>result};
+        result=self.exchange(channel,req,output,&id,read)=>result};
+        if channel == Channel::Control
+            && result.is_ok()
+            && let Some(pacer) = &self.traffic
+        {
+            pacer.observe_control(started.elapsed());
+        }
         result.map_err(|mut e| {
             e.correlation_id.get_or_insert(id);
             e
@@ -314,8 +426,7 @@ impl Client {
         req: Request<RequestBody>,
         output: &mut W,
         id: &str,
-        response_bytes: usize,
-        read: Duration,
+        read: ReadLimits,
     ) -> Result<Reply, TransportError> {
         let pool = match channel {
             Channel::Control => &self.control,
@@ -340,7 +451,17 @@ impl Client {
         if body.bytes > self.limits.body_bytes || uri.to_string().len() > self.limits.header_bytes {
             return Err(TransportError::local(Diagnostic::Limit));
         }
-        let mut req = Request::from_parts(parts, body.body);
+        let upload = self
+            .traffic
+            .as_ref()
+            .filter(|_| channel == Channel::Data && body.bytes > 0);
+        let mut req = Request::from_parts(
+            parts,
+            match upload {
+                Some(pacer) => pace_body(body.body, pacer.clone()),
+                None => body.body,
+            },
+        );
         let hdr = req.headers_mut();
         hdr.insert(
             HOST,
@@ -365,20 +486,30 @@ impl Client {
             .pop()
             .filter(|s| s.send.is_ready());
         let reused = reused_socket.is_some();
+        let mut timings = Timings::default();
         let mut socket = match reused_socket {
             Some(sock) => sock,
-            None => self.connect().await?,
+            None => self.connect(&mut timings).await?,
         };
-        let response = timeout(self.limits.response, socket.send.send_request(req))
+        let started = Instant::now();
+        let headers_budget = if upload.is_some() {
+            self.limits.response + self.limits.read
+        } else {
+            self.limits.response
+        };
+        let response = timeout(headers_budget, socket.send.send_request(req))
             .await
-            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))?
-            .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
+            .map_err(|_| {
+                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
+            })?;
+        timings.headers = started.elapsed();
         let (meta, mut incoming) = response.into_parts();
         let status = meta.status.as_u16();
         let limit = if status >= 300 {
             self.limits.body_bytes.min(64 * 1024)
         } else {
-            response_bytes
+            read.bytes
         };
         if meta
             .headers
@@ -390,10 +521,38 @@ impl Client {
         }
         let mut seen = 0usize;
         let mut problem = Vec::new();
+        let started = Instant::now();
         let drain = async {
-            while let Some(next) = incoming.frame().await {
-                let frame = next.map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;
+            let has_progress_budget = read.progress < read.absolute;
+            let mut progress = Instant::now();
+            let mut advanced = false;
+            loop {
+                let next = if has_progress_budget {
+                    let mut next = std::pin::pin!(incoming.frame());
+                    match next.as_mut().now_or_never() {
+                        Some(frame) => frame,
+                        None => {
+                            if advanced {
+                                progress = Instant::now();
+                                advanced = false;
+                            }
+                            tokio::time::timeout_at(progress + read.progress, next)
+                                .await
+                                .map_err(|_| {
+                                    TransportError::local(Diagnostic::ResponseTimeout)
+                                        .during(Phase::ReadProgress)
+                                })?
+                        }
+                    }
+                } else {
+                    incoming.frame().await
+                };
+                let Some(next) = next else { break };
+                let frame = next.map_err(|_| {
+                    TransportError::local(Diagnostic::ConnectionReset).during(Phase::Body)
+                })?;
                 if let Ok(chunk) = frame.into_data() {
+                    advanced |= !chunk.is_empty();
                     seen = seen
                         .checked_add(chunk.len())
                         .filter(|v| *v <= limit)
@@ -410,9 +569,10 @@ impl Client {
             }
             Ok::<(), TransportError>(())
         };
-        timeout(read, drain)
-            .await
-            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout))??;
+        timeout(read.absolute, drain).await.map_err(|_| {
+            TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body)
+        })??;
+        timings.body = started.elapsed();
         {
             let mut idle = pool.idle.lock().expect("idle pool");
             if !self.closed.is_cancelled()
@@ -437,6 +597,7 @@ impl Client {
             return Err(error);
         }
         Ok(Reply {
+            timings,
             status,
             headers: meta.headers,
             bytes: seen,
@@ -475,10 +636,10 @@ mod connect_tests {
         type Answers = io::Result<std::vec::IntoIter<std::net::SocketAddr>>;
         let budget = Duration::from_millis(10);
         let failed: Answers = Err(io::ErrorKind::NotFound.into());
-        let dns = connect_tcp(std::future::ready(failed), budget)
+        let dns = connect_tcp(std::future::ready(failed), budget, None)
             .await
             .unwrap_err();
-        let stalled = connect_tcp(std::future::pending::<Answers>(), budget)
+        let stalled = connect_tcp(std::future::pending::<Answers>(), budget, None)
             .await
             .unwrap_err();
         assert_eq!(

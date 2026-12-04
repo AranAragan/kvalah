@@ -90,12 +90,13 @@ impl Manager {
         let requested: Compose = decode(input)?;
         let steps = requested.steps.unwrap_or(8);
         let lr = requested.lr.unwrap_or(0.005);
-        if !(1..=16).contains(&requested.experts.len())
-            || !(2..=128).contains(&steps)
-            || !lr.is_finite()
-            || !(0.0 < lr && lr <= 0.1)
-            || !matches!(requested.router_mode, Routing::Token | Routing::Uniform)
-        {
+        let valid = (1..=16).contains(&requested.experts.len())
+            && (2..=128).contains(&steps)
+            && lr.is_finite()
+            && 0.0 < lr
+            && lr <= 0.1
+            && matches!(requested.router_mode, Routing::Token | Routing::Uniform);
+        if !valid {
             return Err(invalid());
         }
         if (requested.router_mode == Routing::Token || requested.fit_loop)

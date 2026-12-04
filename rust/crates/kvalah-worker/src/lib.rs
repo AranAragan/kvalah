@@ -121,6 +121,9 @@ pub struct Config {
     /// Explicit local opt-in to evaluation-only work on a configured physical model.
     #[serde(default)]
     pub evaluation_model: Option<EvaluationModel>,
+    /// Optional measured uplink capacity for large result bodies.
+    #[serde(default)]
+    pub data_path_bps: Option<u64>,
     pub transfer_mode: TransferMode,
     #[serde(skip)]
     pub unix_guard: Option<PathBuf>,
@@ -258,7 +261,7 @@ impl Worker {
     }
 
     async fn open(store: Store, config: Config, link: Enrollment, keys: Keys) -> Result<Arc<Self>> {
-        let remote = Remote::enrolled(&link, keys)?;
+        let remote = Remote::enrolled(&link, keys, config.data_path_bps)?;
         let now = wall_ms();
         let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
         let training = config
@@ -578,11 +581,9 @@ impl Worker {
                     self.stop();
                     return;
                 }
-                failures += 1;
-                if failures > 6 {
-                    self.offline(&error, None);
-                    return;
-                }
+                // Beyond the initial recovery burst, probe once per cooldown.
+                // A long partition keeps the Worker offline and its outbox intact.
+                failures = (failures + 1).min(6);
                 if error.code == "SESSION_REQUIRED" {
                     self.session.lock().unwrap().take();
                 }

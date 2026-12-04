@@ -6,7 +6,7 @@ use kvalah_fusion::{
     composition::{Composition, CompositionRegistry, Recipe},
     registry::Registry,
 };
-use kvalah_scheduler::{NetworkQuality, NetworkUse};
+use kvalah_scheduler::NetworkUse;
 use kvalah_security::PublicIdentity;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -16,19 +16,7 @@ fn network_advice(link: &Value, heartbeat_age: Option<u64>) -> Value {
     if !link.is_object() {
         return Value::Null;
     }
-    let number = |key| link[key].as_u64();
-    let quality = NetworkQuality {
-        age_ms: heartbeat_age.unwrap_or(u64::MAX),
-        samples: number("rtt_samples").unwrap_or(0) as usize,
-        rtt_p95_ms: number("rtt_p95_ms"),
-        rtt_p99_ms: number("rtt_p99_ms"),
-        jitter_p95_ms: number("jitter_p95_ms"),
-        goodput_bytes_s: number("goodput_bytes_s"),
-        interrupted: number("interrupted_requests").unwrap_or(0),
-        retries: number("retried_requests").unwrap_or(0),
-        parts: number("successful_parts").unwrap_or(0),
-        recovery_ms: number("last_recovery_ms"),
-    };
+    let quality = crate::enrollment::network_quality(link, heartbeat_age);
     const REFERENCE: u64 = 32 << 20;
     json!({
         "source":"worker_signed_coordinator_https","heartbeat_age_ms":heartbeat_age,
@@ -155,7 +143,7 @@ impl Coordinator {
             || binding["model_sha256"] != json!(measured_model)
             || measurement["model_sha256"] != binding["model_sha256"]
             || binding["expected_tokens"] != measurement["tokens"]
-            || !measurement["tokens"].as_u64().is_some_and(|n| n > 0)
+            || measurement["tokens"].as_u64().is_none_or(|n| n == 0)
             || !measurement["nll"]
                 .as_f64()
                 .is_some_and(|n| n.is_finite() && n > 0.)

@@ -8,14 +8,20 @@ use kvalah_core::{DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256
 use kvalah_protocol::hash::sha256;
 use kvalah_scheduler::RoundContract;
 use kvalah_security::{PublicIdentity, SyntheticSecretStore};
-use kvalah_storage::{Backend, Profile};
-use kvalah_transport::{CancellationToken, Limits, server::LocalServer};
+use kvalah_storage::{Backend, Profile, StreamStore};
+use kvalah_transport::{
+    CancellationToken, Limits,
+    server::LocalServer,
+    traffic::{Pacing, TrafficController},
+};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
-    path::Path,
+    fs::File,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -40,6 +46,15 @@ struct Startup {
     key: String,
     fixed_time: Option<u64>,
     replica: Option<Replica>,
+    network: Option<PrivateLan>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateLan {
+    bind: Ipv4Addr,
+    sources: Vec<Ipv4Addr>,
+    data_path_bps: u64,
 }
 
 #[derive(Deserialize)]
@@ -50,7 +65,8 @@ struct Replica {
     consent: bool,
     quota: u64,
     checkpoint: Value,
-    bytes: String,
+    bytes: Option<String>,
+    source_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +81,76 @@ struct FetchPart {
     layout: kvalah_storage::StreamLayout,
     index: usize,
     budget: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceivePeer {
+    peer: Registration,
+    grant: Value,
+    authority: String,
+    task: kvalah_core::AssignmentId,
+    device: DeviceId,
+    fixture_pkcs8: String,
+    layout: kvalah_storage::StreamLayout,
+    budget: u64,
+    deadline_s: u16,
+    source_ip: Option<Ipv4Addr>,
+}
+
+async fn receive_peer(r: ReceivePeer, staging: &Path) -> Result<()> {
+    if !(1..=7200).contains(&r.deadline_s) || r.budget < r.layout.bytes {
+        return Err(error(
+            ErrorCode::InvalidSchema,
+            "invalid private transfer budget",
+        ));
+    }
+    let keys =
+        SyntheticSecretStore::from_pkcs8_b64(r.device.clone(), &Zeroizing::new(r.fixture_pkcs8))?;
+    let peer = PeerReader::open_from(
+        r.peer,
+        r.grant,
+        PublicIdentity::from_spki_b64(&r.authority)?,
+        r.task,
+        r.device,
+        r.layout.clone(),
+        r.source_ip,
+    )?;
+    let traffic = std::cell::Cell::new(r.budget);
+    let store = Arc::new(StreamStore::open_staging(staging, r.layout.bytes)?);
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let deadline = Duration::from_secs(u64::from(r.deadline_s));
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(deadline).await;
+        cancel.cancel();
+    });
+    let fetch = |index, _| {
+        let (peer, keys, traffic, stop) = (&peer, &keys, &traffic, &stop);
+        async move {
+            println!("{}", json!({"requesting":index}));
+            peer.part(index, keys, system_clock()().try_into()?, stop, |bytes| {
+                let remaining = traffic
+                    .get()
+                    .checked_sub(bytes)
+                    .ok_or_else(|| error(ErrorCode::TrafficCap, "peer transfer cap reached"))?;
+                traffic.set(remaining);
+                Ok(())
+            })
+            .await
+        }
+    };
+    let hash = r.layout.sha256;
+    let received = store
+        .receive_async_profiled::<KvalahError, _, _>(r.layout, || 1, fetch)
+        .await;
+    timer.abort();
+    let (receipt, _, disk) = received?;
+    println!(
+        "{}",
+        json!({"status":"PASS","sha256":hash,"receipt":receipt,"disk":disk})
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -203,9 +289,9 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
     match command {
         Command::ReadPeer { request } => {
             let r = *request;
-            if !url::Url::parse(&r.peer.endpoint)
+            if url::Url::parse(&r.peer.endpoint)
                 .ok()
-                .is_some_and(|u| u.host() == Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST)))
+                .is_none_or(|u| u.host() != Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST)))
             {
                 return Err(error(
                     ErrorCode::ForbiddenScope,
@@ -338,6 +424,15 @@ async fn run() -> Result<()> {
     let first = next(&mut input)
         .await?
         .ok_or_else(|| error(ErrorCode::InvalidSchema, "no laboratory startup record"))?;
+    if mode == "receive-peer" {
+        let request = serde_json::from_slice(&first).map_err(|_| {
+            error(
+                ErrorCode::InvalidSchema,
+                "invalid private receiver configuration",
+            )
+        })?;
+        return receive_peer(request, Path::new(&root)).await;
+    }
     let startup: Startup = serde_json::from_slice(&first).map_err(|_| {
         error(
             ErrorCode::InvalidSchema,
@@ -355,19 +450,35 @@ async fn run() -> Result<()> {
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
         .join(":");
-    let server = LocalServer::new(
-        TcpListener::bind(("127.0.0.1", startup.port))
-            .await
-            .map_err(|_| error(ErrorCode::Unavailable, "loopback listener unavailable"))?,
-        CertificateDer::from(cert),
-        PrivatePkcs8KeyDer::from(decode(&key)?).into(),
-        Limits {
-            max_headers: 40,
-            read: Duration::from_secs(60),
-            response: Duration::from_secs(10),
-            ..Limits::default()
-        },
-    )
+    if startup.network.is_some() && startup.replica.is_none() {
+        return Err(error(
+            ErrorCode::ForbiddenScope,
+            "private LAN listener is replica-only",
+        ));
+    }
+    let bind = startup
+        .network
+        .as_ref()
+        .map_or(Ipv4Addr::LOCALHOST, |net| net.bind);
+    let listener = TcpListener::bind((bind, startup.port))
+        .await
+        .map_err(|_| error(ErrorCode::Unavailable, "laboratory listener unavailable"))?;
+    let cert = CertificateDer::from(cert);
+    let key = PrivatePkcs8KeyDer::from(decode(&key)?).into();
+    let limits = Limits {
+        max_headers: 40,
+        read: Duration::from_secs(60),
+        response: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let server = match startup.network {
+        Some(net) => LocalServer::new_private_lan(listener, cert, key, limits, net.sources)
+            .and_then(|server| {
+                TrafficController::new(net.data_path_bps, Pacing::Adaptive)
+                    .map(|traffic| server.with_traffic(traffic))
+            }),
+        None => LocalServer::new(listener, cert, key, limits),
+    }
     .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?
     // Retire the idle socket before the legacy Worker's 10-second heartbeat.
     .with_header_timeout(Duration::from_secs(8))
@@ -394,12 +505,33 @@ async fn run() -> Result<()> {
         system_clock()
     };
     if let Some(r) = startup.replica {
-        let bytes = decode(&r.bytes)?;
+        let (digest, source): (Sha256Digest, Box<dyn std::io::Read + Send>) =
+            match (r.bytes, r.source_file) {
+                (Some(bytes), None) => {
+                    let bytes = decode(&bytes)?;
+                    (sha256(&bytes), Box::new(std::io::Cursor::new(bytes)))
+                }
+                (None, Some(file)) => {
+                    let digest = r.checkpoint["manifest"]["artifact"]["sha256"]
+                        .as_str()
+                        .ok_or_else(|| error(ErrorCode::InvalidSchema, "replica digest missing"))?
+                        .parse()?;
+                    let source = File::open(file)
+                        .map_err(|_| error(ErrorCode::NotFound, "replica source unavailable"))?;
+                    (digest, Box::new(source))
+                }
+                _ => {
+                    return Err(error(
+                        ErrorCode::InvalidSchema,
+                        "expected a single replica source",
+                    ));
+                }
+            };
         let registration = Registration {
             id: r.id,
             endpoint: format!("https://{endpoint}"),
             fingerprint: fp.clone(),
-            artifacts: vec![sha256(&bytes)],
+            artifacts: vec![digest],
         };
         let peer = StoragePeer::open(
             isolated,
@@ -410,8 +542,7 @@ async fn run() -> Result<()> {
             clock,
         )
         .await?;
-        peer.replicate(&r.checkpoint, std::io::Cursor::new(bytes))
-            .await?;
+        peer.replicate(&r.checkpoint, source).await?;
         let stop = CancellationToken::new();
         let service = tokio::spawn(peer.serve(server, stop.clone()));
         println!(

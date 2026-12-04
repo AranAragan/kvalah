@@ -162,9 +162,9 @@ pub(super) fn verify(path: &Path) -> ApiResult<Value> {
         if !member(name) || name == "SHA256SUMS" || !named.insert(name) {
             return Err(invalid());
         }
-        if !files
+        if files
             .get(name)
-            .is_some_and(|bytes| sha256(bytes).to_string() == hash)
+            .is_none_or(|bytes| sha256(bytes).to_string() != hash)
         {
             problems.push(format!("hash mismatch or missing {name}"));
         }

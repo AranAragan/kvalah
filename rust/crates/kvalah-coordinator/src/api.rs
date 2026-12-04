@@ -230,6 +230,7 @@ impl Coordinator {
             }
         });
         let app = self.clone();
+        let traffic = server.traffic().cloned();
         let result = server
             .serve_bounded(
                 ServerCapacity {
@@ -243,7 +244,8 @@ impl Coordinator {
                 },
                 move |request| {
                     let app = app.clone();
-                    async move { app.handle(request).await }
+                    let traffic = traffic.clone();
+                    async move { app.handle_profiled(request, traffic.as_ref()).await }
                 },
                 stop.clone(),
             )
@@ -255,8 +257,16 @@ impl Coordinator {
     }
 
     pub async fn handle(&self, request: Request<Bytes>) -> Response<Bytes> {
+        self.handle_profiled(request, None).await
+    }
+
+    async fn handle_profiled(
+        &self,
+        request: Request<Bytes>,
+        traffic: Option<&kvalah_transport::traffic::TrafficController>,
+    ) -> Response<Bytes> {
         let correlation = hex_id::<6>("").unwrap_or_else(|_| "coordinator".into());
-        match self.dispatch(request, &correlation).await {
+        match self.dispatch(request, &correlation, traffic).await {
             Ok(reply) => reply,
             Err(e) => {
                 let http = e.code.http_status();
@@ -276,6 +286,7 @@ impl Coordinator {
         &self,
         request: Request<Bytes>,
         correlation: &str,
+        traffic: Option<&kvalah_transport::traffic::TrafficController>,
     ) -> Result<Response<Bytes>> {
         use Route::*;
         let target = target(request.uri())?;
@@ -338,7 +349,23 @@ impl Coordinator {
                     .await?
             }
             Session => self.new_session(device).await?,
-            Heartbeat => self.heartbeat(device, body()?, stamp).await?,
+            Heartbeat => {
+                let heartbeat = body()?;
+                let reply = self.heartbeat(device, heartbeat.clone(), stamp).await?;
+                let link = &heartbeat["metrics"]["network_link"];
+                if reply["state"] == "active"
+                    && self.now().abs_diff(stamp) <= 20_000
+                    && let Some(pacer) = traffic
+                    && link["rtt_samples"]
+                        .as_u64()
+                        .is_some_and(|n| (5..=64).contains(&n))
+                    && let (Some(median), Some(tail)) =
+                        (link["rtt_p50_ms"].as_u64(), link["rtt_p95_ms"].as_u64())
+                {
+                    pacer.observe_tail(Duration::from_millis(median), Duration::from_millis(tail));
+                }
+                reply
+            }
             Claim => self.claim(device, body()?).await?,
             EvaluationClaim => self.evaluation_claim(device, body()?).await?,
             Evaluation(id, "status") => {

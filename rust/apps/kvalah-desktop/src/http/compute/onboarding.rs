@@ -74,7 +74,7 @@ async fn activate_stage(
     let mut inner = app.compute.inner.lock().await;
     if stop.is_cancelled()
         || !inner.preferences.participation.automatic()
-        || !inner.setup_job.as_ref().is_some_and(|j| j.token == token)
+        || inner.setup_job.as_ref().is_none_or(|j| j.token != token)
     {
         return Err(domain(ErrorCode::Stopped, "Setup was cancelled"));
     }
@@ -315,10 +315,10 @@ async fn prepare(
 
 async fn finish(app: &App, token: &str, outcome: ApiResult<Outcome>) {
     let mut inner = app.compute.inner.lock().await;
-    if !inner
+    if inner
         .setup_job
         .as_ref()
-        .is_some_and(|job| job.token == token)
+        .is_none_or(|job| job.token != token)
     {
         return;
     }

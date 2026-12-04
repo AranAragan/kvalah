@@ -526,7 +526,9 @@ export async function createDevices({dataDir,version,getLocalBackend,localModels
     const r=await fetch(node.url+'/peer/speedtest?bytes='+bytes,{headers,signal:AbortSignal.timeout(30000)});
     if(!r.ok)throw Error('HTTP '+r.status);
     const got=(await r.arrayBuffer()).byteLength,sec=(performance.now()-t0)/1000;
-    const link={rttMs:Math.round(median(rtts)*10)/10,mbps:Math.round(got/2**20/Math.max(sec,0.001)),at:Date.now(),link:node.link||'other'};
+    const seconds=Math.max(sec,0.001);
+    const link={rttMs:Math.round(median(rtts)*10)/10,rttP95Ms:Math.max(...rtts),rttSamples:rtts.length,
+      bitsPerSecond:Math.round(got*8/seconds),mbps:Math.round(got/2**20/seconds),at:Date.now(),link:node.link||'other'};
     const n=registry.get(node.id);if(n)n.status.link=link;
     return link;
   }

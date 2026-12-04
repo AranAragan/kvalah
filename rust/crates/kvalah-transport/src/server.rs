@@ -2,6 +2,7 @@ use crate::{
     CancellationToken, Diagnostic, Limits, TransportError,
     client::{HttpBody, full},
     tls::provider,
+    traffic::TrafficController,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited, StreamBody};
@@ -15,7 +16,7 @@ use rustls::{
 use std::{
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -30,13 +31,15 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-/// Isolated HTTPS service for integration and diagnostics. Only explicit loopback
-/// listeners are accepted. Caller supplies an ephemeral certificate and PKCS#8 key.
+/// HTTPS listener with an explicit bind scope. Request authentication remains
+/// the responsibility of the application handler.
 pub struct LocalServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
     header_timeout: Duration,
+    private_sources: Vec<Ipv4Addr>,
+    traffic: Option<TrafficController>,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +60,7 @@ pub struct ServerCapacity {
 struct ServerSlots {
     transfers: Arc<Semaphore>,
     requests: Arc<Semaphore>,
+    traffic: Option<TrafficController>,
 }
 
 impl LocalServer {
@@ -66,10 +70,41 @@ impl LocalServer {
         key: PrivateKeyDer<'static>,
         limits: Limits,
     ) -> Result<Self, TransportError> {
-        limits.validate()?;
         if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
             return Err(TransportError::schema());
         }
+        Self::build(listener, cert, key, limits, Vec::new())
+    }
+
+    /// Bind a product handler to one private LAN address and an explicit list
+    /// of peer addresses. IP filtering is applied before TLS, independently of
+    /// the certificate pin and the signed request or grant checked by the handler.
+    pub fn new_private_lan(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+        sources: Vec<Ipv4Addr>,
+    ) -> Result<Self, TransportError> {
+        if !(1..=16).contains(&sources.len())
+            || sources.iter().any(|ip| !ip.is_private())
+            || !listener.local_addr().is_ok_and(|address| {
+                matches!(address.ip(), IpAddr::V4(ip) if ip.is_private() && !sources.contains(&ip))
+            })
+        {
+            return Err(TransportError::schema());
+        }
+        Self::build(listener, cert, key, limits, sources)
+    }
+
+    fn build(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+        private_sources: Vec<Ipv4Addr>,
+    ) -> Result<Self, TransportError> {
+        limits.validate()?;
         let config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|_| TransportError::local(Diagnostic::TlsError))?
@@ -81,7 +116,18 @@ impl LocalServer {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             header_timeout: limits.response,
             limits,
+            private_sources,
+            traffic: None,
         })
+    }
+
+    pub fn with_traffic(mut self, traffic: TrafficController) -> Self {
+        self.traffic = Some(traffic);
+        self
+    }
+
+    pub fn traffic(&self) -> Option<&TrafficController> {
+        self.traffic.as_ref()
     }
 
     /// Shorten the HTTP/1 header deadline, which also covers idle keep-alive,
@@ -149,8 +195,13 @@ impl LocalServer {
         let ingress = Arc::new(ingress);
         let connections = Arc::new(Semaphore::new(capacity.connections));
         let slots = ServerSlots {
-            transfers: Arc::new(Semaphore::new(capacity.transfers)),
+            transfers: Arc::new(Semaphore::new(if self.traffic.is_some() {
+                capacity.transfers.min(2)
+            } else {
+                capacity.transfers
+            })),
             requests: Arc::new(Semaphore::new(capacity.requests)),
+            traffic: self.traffic,
         };
         let mut jobs = JoinSet::new();
         loop {
@@ -158,7 +209,10 @@ impl LocalServer {
                 _=stop.cancelled()=>break,
                 Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
                 accept=self.listener.accept()=>{
-                    let(socket,_)=accept?;let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
+                    let(socket,source)=accept?;
+                    if !self.private_sources.is_empty()
+                        && !matches!(source.ip(),IpAddr::V4(ip) if self.private_sources.contains(&ip)) {continue;}
+                    let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
                     socket.set_nodelay(true)?;let handler=handler.clone();let tls=self.acceptor.clone();let lim=limits.clone();
                     let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
                     jobs.spawn(async move {
@@ -247,25 +301,43 @@ where
         Err(_) => problem(408, "UNAVAILABLE"),
     };
     match transfer {
-        Some(slot) => transfer_response(reply, slot),
+        Some(slot) => transfer_response(reply, slot, slots.traffic),
         None => reply.map(full),
     }
 }
 
-fn transfer_response(reply: Response<Bytes>, permit: OwnedSemaphorePermit) -> Response<HttpBody> {
+fn transfer_response(
+    reply: Response<Bytes>,
+    permit: OwnedSemaphorePermit,
+    traffic: Option<TrafficController>,
+) -> Response<HttpBody> {
     let (mut head, bytes) = reply.into_parts();
     head.headers
         .insert(header::CONTENT_LENGTH, bytes.len().into());
     // Keep the transfer slot while the socket drains a slow response. Yield
     // bounded frames so Hyper can apply backpressure instead of taking the
     // whole artifact part into a second write buffer at once.
-    let frames = futures_util::stream::unfold((bytes, permit), |(mut bytes, permit)| async {
-        if bytes.is_empty() {
-            return None;
-        }
-        let next = bytes.split_to(bytes.len().min(32 * 1024));
-        Some((Ok::<_, io::Error>(Frame::data(next)), (bytes, permit)))
-    });
+    let frames = futures_util::stream::unfold(
+        (bytes, permit, traffic),
+        |(mut bytes, permit, traffic)| async {
+            if bytes.is_empty() {
+                return None;
+            }
+            let size = bytes.len().min(
+                traffic
+                    .as_ref()
+                    .map_or(32 * 1024, TrafficController::frame_bytes),
+            );
+            if let Some(pacer) = &traffic {
+                pacer.send(size).await;
+            }
+            let next = bytes.split_to(size);
+            Some((
+                Ok::<_, io::Error>(Frame::data(next)),
+                (bytes, permit, traffic),
+            ))
+        },
+    );
     Response::from_parts(head, StreamBody::new(frames).boxed_unsync())
 }
 

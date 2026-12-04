@@ -107,9 +107,9 @@ impl Participation {
             ));
         }
         let automatic = input["prepare"] == true;
-        if !self
+        if self
             .current()
-            .is_some_and(|c| c.scopes.automatic_setup == automatic)
+            .is_none_or(|c| c.scopes.automatic_setup != automatic)
         {
             let now = clock();
             for consent in self
@@ -296,6 +296,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            data_path_bps: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
                 Some(std::env::current_exe().map_err(|_| unavailable())?)

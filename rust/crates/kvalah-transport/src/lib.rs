@@ -5,8 +5,9 @@ mod error;
 pub mod lifecycle;
 pub mod server;
 mod tls;
-pub use client::{Channel, Client, Limits, Reply, RequestBody};
-pub use error::{Diagnostic, TransportError, response_error};
+pub mod traffic;
+pub use client::{Channel, Client, Limits, Reply, RequestBody, Timings};
+pub use error::{Diagnostic, Phase, TransportError, response_error};
 pub use hyper::http::{HeaderMap, Method, Request};
 pub use tokio_util::sync::CancellationToken;
 

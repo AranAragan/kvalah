@@ -6,12 +6,13 @@ use kvalah_security::{
     IsolatedReplayStore, Kc2Headers, Kc2Request, RegisteredDevice, SecretStore,
     SyntheticSecretStore,
 };
-use kvalah_storage::{Artifact, StreamLayout, StreamStore};
+use kvalah_storage::{StreamLayout, StreamStore};
 use kvalah_transport::{
     CancellationToken, Channel, Client, Diagnostic, Limits, TransportError,
     adaptive::DataTransfer,
     server::{Ingress, LocalServer, ServerCapacity},
     signed_request,
+    traffic::{Pacing, TrafficController},
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
@@ -66,26 +67,8 @@ fn prepare(root: &Path, mib: u64, chunk_kib: usize) {
     source.sync_all().unwrap();
     let mut input = File::open(root.join("source.bin")).unwrap();
     let bytes = mib << 20;
-    let descriptor = if chunk_kib == 4096 {
-        StreamLayout::index(&mut input, bytes).unwrap()
-    } else {
-        let chunk_bytes = (chunk_kib * 1024) as u64;
-        let mut buffer = vec![0; chunk_bytes as usize];
-        let mut parts = Vec::new();
-        for _ in 0..bytes / chunk_bytes {
-            input.read_exact(&mut buffer).unwrap();
-            parts.push(Artifact {
-                bytes: chunk_bytes,
-                sha256: sha256(&buffer),
-            });
-        }
-        StreamLayout {
-            bytes,
-            chunk_bytes,
-            parts,
-            sha256: sha256_file(root.join("source.bin")).unwrap(),
-        }
-    };
+    let descriptor =
+        StreamLayout::index_with_parts(&mut input, bytes, (chunk_kib * 1024) as u64).unwrap();
     descriptor.validate().unwrap();
     let mut out = File::create_new(root.join("layout.json")).unwrap();
     serde_json::to_writer(&mut out, &descriptor).unwrap();
@@ -102,7 +85,7 @@ fn failure(status: StatusCode, code: &str) -> Response<Bytes> {
         .unwrap()
 }
 
-async fn serve(root: &Path, certs: &Path, port: u16) {
+async fn serve(root: &Path, certs: &Path, port: u16, traffic: Option<TrafficController>) {
     let device: DeviceId = FIXTURE_DEVICE.parse().unwrap();
     let identity = keys(certs).identity().clone();
     let replay = IsolatedReplayStore::new(16_384);
@@ -110,7 +93,7 @@ async fn serve(root: &Path, certs: &Path, port: u16) {
     let descriptor = Arc::new(layout(root));
     let cert = CertificateDer::from(fs::read(certs.join("leaf.der")).unwrap());
     let key = PrivatePkcs8KeyDer::from(fs::read(certs.join("tls.key.der")).unwrap()).into();
-    let service = LocalServer::new(
+    let mut service = LocalServer::new(
         TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
         cert,
         key,
@@ -120,6 +103,9 @@ async fn serve(root: &Path, certs: &Path, port: u16) {
         },
     )
     .unwrap();
+    if let Some(pacer) = &traffic {
+        service = service.with_traffic(pacer.clone());
+    }
     let stop = CancellationToken::new();
     let end = stop.clone();
     let _parent = std::thread::spawn(move || {
@@ -170,6 +156,7 @@ async fn serve(root: &Path, certs: &Path, port: u16) {
                 let authenticated = check(&req);
                 let source = source.clone();
                 let descriptor = descriptor.clone();
+                let traffic = traffic.clone();
                 async move {
                     if let Err(error) = authenticated {
                         return failure(StatusCode::FORBIDDEN, error.code.name());
@@ -178,6 +165,15 @@ async fn serve(root: &Path, certs: &Path, port: u16) {
                         return failure(StatusCode::FORBIDDEN, "FORBIDDEN_SCOPE");
                     }
                     if req.uri().path() == CONTROL {
+                        if let Some(pacer) = &traffic
+                            && let Some(rtt) = req
+                                .uri()
+                                .query()
+                                .and_then(|v| v.strip_prefix("rtt_us="))
+                                .and_then(|v| v.parse().ok())
+                        {
+                            pacer.observe_control(Duration::from_micros(rtt));
+                        }
                         return Response::new(Bytes::from_static(b"ok"));
                     }
                     let index = req
@@ -233,22 +229,48 @@ async fn part(
     part: kvalah_storage::Artifact,
     read: Option<Duration>,
     stop: &CancellationToken,
+    profile: bool,
 ) -> Result<Vec<u8>, TransportError> {
     let expected = part.bytes as usize;
     let req = request(keys, &format!("{PART}{index}"));
     let mut body = Vec::with_capacity(expected);
-    let reply = match read {
+    let started = Instant::now();
+    let received = match read {
         Some(read) => {
             client
                 .request_part(req, &mut body, stop, expected, read)
                 .await
         }
         None => client.request(Channel::Data, req, &mut body, stop).await,
-    }?;
+    };
+    let reply = match received {
+        Ok(reply) => reply,
+        Err(error) => {
+            println!(
+                "{}",
+                json!({"part":index,"failure":format!("{:?}",error.category),
+                "phase":error.phase.map(|v|format!("{v:?}")),"wall_ms":millis(started.elapsed())})
+            );
+            return Err(error);
+        }
+    };
+    if profile {
+        println!(
+            "{}",
+            json!({"part":index,"reused":reply.reused,"timings":{
+                "tcp_ms":reply.timings.connect.map(millis),"tls_ms":reply.timings.tls.map(millis),
+                "headers_ms":millis(reply.timings.headers),"body_ms":millis(reply.timings.body)
+            }})
+        );
+    }
     if reply.status != 200 || body.len() != expected || sha256(&body) != part.sha256 {
         return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
     }
     Ok(body)
+}
+
+fn millis(value: Duration) -> f64 {
+    value.as_secs_f64() * 1000.
 }
 
 async fn heartbeat(
@@ -260,6 +282,7 @@ async fn heartbeat(
     let mut durations = Vec::new();
     let mut success = 0;
     let mut misses = 0;
+    let mut previous = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -268,10 +291,12 @@ async fn heartbeat(
             _ = ticker.tick() => {},
         }
         let at = Instant::now();
+        let route =
+            previous.map_or_else(|| CONTROL.to_owned(), |us| format!("{CONTROL}?rtt_us={us}"));
         let result = client
             .request(
                 Channel::Control,
-                request(keys, CONTROL),
+                request(keys, &route),
                 &mut Vec::new(),
                 &done,
             )
@@ -280,8 +305,10 @@ async fn heartbeat(
             break;
         }
         if result.is_ok() {
-            profile.observe_rtt(at.elapsed());
-            durations.push(at.elapsed().as_secs_f64() * 1000.);
+            let elapsed = at.elapsed();
+            profile.observe_rtt(elapsed);
+            durations.push(millis(elapsed));
+            previous = Some(elapsed.as_micros());
             success += 1;
         } else {
             misses += 1;
@@ -307,6 +334,7 @@ async fn receive(
     let pin = sha256(&fs::read(certs.join("leaf.der")).unwrap()).to_string();
     let client = Client::new(origin, &pin, Limits::default()).unwrap();
     let keys = keys(certs);
+    let profile = env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
     let metrics = Arc::new(DataTransfer::default());
     let end = CancellationToken::new();
     let stop = end.clone();
@@ -337,14 +365,14 @@ async fn receive(
             async move {
                 println!("{}", json!({"requesting":index}));
                 let result = if mode == "base" {
-                    part(client, keys, index, artifact, None, end).await
+                    part(client, keys, index, artifact, None, end, profile).await
                 } else {
                     metrics
                         .read(
                             artifact.bytes as usize,
                             Duration::from_secs(120),
                             end,
-                            |read| part(client, keys, index, artifact, Some(read), end),
+                            |read| part(client, keys, index, artifact, Some(read), end, profile),
                         )
                         .await
                 };
@@ -356,9 +384,16 @@ async fn receive(
                 })
             }
         };
-        let received = store
-            .receive_async::<KvalahError, _, _>(descriptor.clone(), groups, fetch)
-            .await;
+        let received = if profile {
+            store
+                .receive_async_profiled::<KvalahError, _, _>(descriptor.clone(), groups, fetch)
+                .await
+        } else {
+            store
+                .receive_async::<KvalahError, _, _>(descriptor.clone(), groups, fetch)
+                .await
+                .map(|(receipt, file)| (receipt, file, None))
+        };
         end.cancel();
         (started.elapsed(), received.map(Some))
     };
@@ -373,12 +408,13 @@ async fn receive(
         "control":{"completed":controls,"errors":misses,"p95_ms":control_p95}
     });
     match observed {
-        Ok(Some((receipt, file))) => {
+        Ok(Some((receipt, file, timings))) => {
             drop(file);
             let file = destination.join(descriptor.sha256.to_string());
             assert_eq!(sha256_file(file).unwrap(), descriptor.sha256);
             entry["artifact"] = json!(descriptor.sha256);
             entry["receipt"] = json!(receipt);
+            entry["disk"] = json!(timings);
             entry["status"] = json!("PASS");
         }
         Ok(None) => entry["status"] = json!("PASS"),
@@ -413,7 +449,28 @@ async fn main() {
             chunk.parse().unwrap(),
         ),
         [mode, root, certs, port] if mode == "serve" => {
-            serve(Path::new(root), Path::new(certs), port.parse().unwrap()).await
+            serve(
+                Path::new(root),
+                Path::new(certs),
+                port.parse().unwrap(),
+                None,
+            )
+            .await
+        }
+        [command, root, certs, port, mode, bits] if command == "serve" => {
+            let mode = match mode.as_str() {
+                "fixed" => Pacing::Fixed,
+                "adaptive" => Pacing::Adaptive,
+                _ => panic!("unknown pacing policy"),
+            };
+            let pacer = TrafficController::new(bits.parse().unwrap(), mode).unwrap();
+            serve(
+                Path::new(root),
+                Path::new(certs),
+                port.parse().unwrap(),
+                Some(pacer),
+            )
+            .await
         }
         [command, root, certs, destination, endpoint, mode, cancel_ms] if command == "receive" => {
             assert!(

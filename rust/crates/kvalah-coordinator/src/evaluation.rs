@@ -486,6 +486,11 @@ impl Coordinator {
             let assignment=prepare(config,&d,&run,&id,at)?;
             let decision=assess(tx,coordinator,&assignment,&d,at.try_into()?,training_busy(tx,coordinator,&device,at)?,available)?;
             if decision.code.is_some(){return Ok(json!({"task":null,"decision":decision}));}
+            let transfer = assignment.manifest()["artifacts"].as_array().into_iter().flatten()
+                .filter_map(|part| part["bytes"].as_u64()).fold(0_u64, u64::saturating_add);
+            if d.network_quality(at).cannot_finish(kvalah_scheduler::NetworkUse::Evaluation, transfer, DEADLINE_MS) {
+                return Ok(json!({"task":null,"decision":{"code":"NETWORK_TRANSFER_BUDGET"}}));
+            }
             let mut f=assignment.manifest().clone();
             f["memory_requirements"]=decision.required;
             let signature=identity.sign(&f)?;

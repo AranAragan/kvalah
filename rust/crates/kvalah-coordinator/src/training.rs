@@ -498,6 +498,15 @@ impl Coordinator {
                     save_decision(tx,&waiting)?;
                     continue;
                 }
+                let transfer = [&round.config["weight"]["bytes"], &task["train"]["bytes"], &task["result_bytes"]]
+                    .iter().filter_map(|v| v.as_u64()).fold(0_u64, u64::saturating_add);
+                if d.network_quality(at).cannot_finish(
+                    kvalah_scheduler::NetworkUse::DistributedTraining, transfer, round.expires.saturating_sub(at),
+                ) {
+                    waiting=decision("NETWORK_TRANSFER_BUDGET",Some(&round),&device,at,Some(&assess));
+                    save_decision(tx,&waiting)?;
+                    continue;
+                }
                 let no_claims=tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM leases WHERE run=? AND round=?)",
                     params![round.id,round_no],|r|r.get::<_,bool>(0)).map_err(sql_error)?;
                 if no_claims && !provision::all_ready(tx,coord,&round,&device,at)?{

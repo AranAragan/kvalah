@@ -523,8 +523,8 @@ pub(super) async fn probe(
     backend: String,
     cancel: CancellationToken,
 ) -> ApiResult<Runtime> {
-    if !matches!(backend.as_str(), "cuda" | "mlx")
-        && !(context.test && matches!(backend.as_str(), "mock" | "torch-cpu-test"))
+    if !(matches!(backend.as_str(), "cuda" | "mlx")
+        || context.test && matches!(backend.as_str(), "mock" | "torch-cpu-test"))
     {
         return Err(invalid());
     }

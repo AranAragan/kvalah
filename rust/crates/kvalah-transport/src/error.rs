@@ -19,6 +19,15 @@ pub enum Diagnostic {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Connect,
+    Tls,
+    Headers,
+    Body,
+    ReadProgress,
+}
+
 /// `code` is the Node wire reason. The more specific `category` is local only.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransportError {
@@ -27,6 +36,7 @@ pub struct TransportError {
     pub http_status: Option<u16>,
     pub correlation_id: Option<String>,
     pub retry_after: Option<Duration>,
+    pub phase: Option<Phase>,
 }
 
 impl TransportError {
@@ -37,6 +47,7 @@ impl TransportError {
             http_status: None,
             correlation_id: None,
             retry_after: None,
+            phase: None,
         }
     }
     pub(crate) fn local(category: Diagnostic) -> Self {
@@ -56,6 +67,10 @@ impl TransportError {
     }
     pub(crate) fn schema() -> Self {
         Self::new(Diagnostic::Unknown, "INVALID_SCHEMA")
+    }
+    pub(crate) fn during(mut self, phase: Phase) -> Self {
+        self.phase = Some(phase);
+        self
     }
     pub fn terminal(&self) -> bool {
         matches!(
