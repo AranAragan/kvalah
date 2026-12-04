@@ -81,8 +81,13 @@ async function setup(engines, backend, address, other, discovery, mode, output, 
   }
 }
 
-async function quiesced(data) {
-  const fence = JSON.parse(await fs.readFile(path.join(data, 'resource-ownership.json'), 'utf8'));
+async function quiesced(data, allowMissing = false) {
+  let fence;
+  try { fence = JSON.parse(await fs.readFile(path.join(data, 'resource-ownership.json'), 'utf8')); }
+  catch (error) {
+    if (allowMissing && error.code === 'ENOENT') return { quiesced: true, generation: null };
+    throw error;
+  }
   assert.equal(fence.owner, null);
   return { quiesced: true, generation: fence.generation };
 }
@@ -104,7 +109,7 @@ async function worker([binary, engines, backend, address, host, discovery, mode,
         catch { observations.rpc_log = active.log().split(/\r?\n/).slice(-20); }
       }
       await active.stop();
-      observations.stops.push(await quiesced(lab.data));
+      observations.stops.push(await quiesced(lab.data, observations.starts.length === 0));
       app = null;
     })().finally(() => { stopping = null; });
     return stopping;
