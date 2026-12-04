@@ -1272,9 +1272,17 @@ impl PeerListener {
         let mut listeners = Vec::with_capacity(addresses.len());
         let mut endpoints = Vec::with_capacity(addresses.len());
         for address in addresses {
-            let listener = TcpListener::bind(address).await?;
+            let Some(listener) = bind_available_interface(*address).await? else {
+                continue;
+            };
             endpoints.push(listener.local_addr()?);
             listeners.push(listener);
+        }
+        if listeners.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no advertised private peer interface is currently available",
+            ));
         }
         let stop = cancel.child_token();
         let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -1310,7 +1318,9 @@ impl PeerListener {
             if self.endpoints.len() >= 32 {
                 return Err(io::Error::other("peer interface limit reached"));
             }
-            let listener = TcpListener::bind(address).await?;
+            let Some(listener) = bind_available_interface(*address).await? else {
+                continue;
+            };
             self.endpoints.push(listener.local_addr()?);
             self.tasks.push(serve_peer_listener(
                 listener,
@@ -1332,6 +1342,16 @@ impl PeerListener {
             task.await.map_err(io::Error::other)?;
         }
         Ok(())
+    }
+}
+
+async fn bind_available_interface(address: SocketAddr) -> io::Result<Option<TcpListener>> {
+    match TcpListener::bind(address).await {
+        Ok(listener) => Ok(Some(listener)),
+        // Interface discovery is a snapshot. An adapter or its address can
+        // disappear between enumeration and bind without affecting other NICs.
+        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

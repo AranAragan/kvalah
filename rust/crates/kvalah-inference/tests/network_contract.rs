@@ -33,6 +33,43 @@ fn local(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
 
+#[tokio::test]
+async fn listener_skips_disappeared_interface_and_keeps_working_endpoints() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let service = start(
+        temp.path(),
+        Arc::new(Workloads {
+            rpc: None,
+            local: None,
+            acquire: None,
+        }),
+        false,
+        false,
+    );
+    let probe = TcpListener::bind(local(0)).await.unwrap();
+    let local_endpoint = probe.local_addr().unwrap();
+    let missing = SocketAddr::from((Ipv4Addr::new(10, 254, 253, 252), local_endpoint.port()));
+    assert_eq!(
+        TcpListener::bind(missing).await.unwrap_err().kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
+    let error = PeerListener::bind(&[missing], service.clone(), CancellationToken::new())
+        .await
+        .err()
+        .expect("sharing must fail when there is no live interface");
+    assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    let mut listener = PeerListener::bind(&[missing, local(0)], service, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(listener.endpoints().len(), 1);
+    assert!(listener.endpoints()[0].ip().is_loopback());
+    drop(probe);
+    listener.add(&[missing, local_endpoint]).await.unwrap();
+    assert!(listener.endpoints().contains(&local_endpoint));
+    assert!(!listener.endpoints().contains(&missing));
+    listener.close().await.unwrap();
+}
+
 fn peer_identity(id: &str) -> PeerIdentity {
     PeerIdentity {
         id: id.into(),

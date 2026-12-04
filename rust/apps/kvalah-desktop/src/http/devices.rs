@@ -588,9 +588,9 @@ impl Devices {
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|interface| {
-                            addresses.iter().any(|address| {
-                                address.ip() == std::net::IpAddr::V4(interface.address)
-                            })
+                            running
+                                .endpoints()
+                                .contains(&SocketAddr::from((interface.address, port)))
                         })
                         .map(|interface| lan::Link {
                             address: interface.address,
