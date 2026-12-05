@@ -119,7 +119,8 @@ const startup={
 };
 function remoteArgs(script){
   assert.match(cfg.target,/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/);
-  const common=['-b',local_ip,'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',
+  const bind=remotePlatform==='darwin'?[]:['-b',local_ip];
+  const common=[...bind,'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',
     '-o','ConnectTimeout=8','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=3',cfg.target];
   if(remotePlatform==='darwin'){
     const script64=Buffer.from(script,'utf8').toString('base64');
