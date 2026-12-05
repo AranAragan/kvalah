@@ -102,6 +102,7 @@ pub enum FaultPoint {
     AfterJournal,
     AfterPart,
     AfterCommit,
+    StorageCompleteAckLoss,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +138,7 @@ pub struct Config {
 pub struct Snapshot {
     pub live: bool,
     pub ready: bool,
+    pub storage_ready: bool,
     pub connected: bool,
     pub registration: Option<Registration>,
     pub phase: String,
@@ -455,6 +457,7 @@ impl Worker {
             result.connected = false;
         }
         result.ready = result.ready && result.connected && state.runtime_fresh(now);
+        result.storage_ready = self.storage_ready(&result);
         result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
         result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);
         result.charged_payload_bytes = self.traffic_used();
@@ -464,6 +467,13 @@ impl Worker {
             result.worker_peak_rss_bytes = Some(usage.peak_rss_bytes);
         }
         result
+    }
+
+    fn storage_ready(&self, snapshot: &Snapshot) -> bool {
+        self.config.storage_opt_in
+            && self.remote.storage_delivery.load(Ordering::Acquire)
+            && snapshot.connected
+            && matches!(snapshot.registration, Some(Registration::Active))
     }
 
     pub fn set_sensors(&self, mut sample: Sensors) {

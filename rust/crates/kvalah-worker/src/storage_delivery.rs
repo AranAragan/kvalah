@@ -28,6 +28,8 @@ pub struct Report {
     pub bytes: u64,
     pub first_lease_expires: u64,
     pub started_at: u64,
+    #[serde(skip)]
+    monotonic_start: Instant,
     pub phase: &'static str,
     pub error: Option<String>,
     pub generation: u64,
@@ -52,6 +54,7 @@ impl Report {
             bytes: job.layout.bytes,
             first_lease_expires: job.first_lease_expires,
             started_at: wall_ms(),
+            monotonic_start: Instant::now(),
             phase: "downloading",
             error: None,
             generation: 0,
@@ -73,6 +76,7 @@ impl Report {
             self.events.pop_front();
         }
         event["at"] = json!(wall_ms());
+        event["elapsed_ms"] = json!(self.monotonic_start.elapsed().as_millis() as u64);
         self.event_sequence += 1;
         event["serial"] = json!(self.event_sequence);
         self.events.push_back(event);
@@ -381,7 +385,11 @@ impl Worker {
     ) -> Result<()> {
         let done = CancellationToken::new();
         let data = async {
-            let received = self.stage_storage(transfer, &initial).await;
+            let received = async {
+                self.stage_storage(transfer, &initial).await?;
+                self.complete_storage(transfer).await
+            }
+            .await;
             done.cancel();
             received
         };
@@ -394,9 +402,16 @@ impl Worker {
             }
             result
         };
-        let (staged, renewed) = tokio::join!(data, control);
-        renewed?;
-        staged?;
+        let (completed, renewed) = tokio::join!(data, control);
+        // A server-confirmed commit can race with a final renewal. An
+        // ambiguous reply still goes through claim/replay on the next pass.
+        if completed.is_err() {
+            renewed?;
+        }
+        completed
+    }
+
+    async fn complete_storage(&self, transfer: &Transfer<'_>) -> Result<()> {
         let grant = transfer.current();
         grant.remaining()?;
         self.allow_transfer(0)?;
@@ -409,6 +424,12 @@ impl Worker {
             return Err(failure(
                 ErrorCode::HashMismatch,
                 "unconfirmed Storage completion",
+            ));
+        }
+        if self.inject_fault(FaultPoint::StorageCompleteAckLoss) {
+            return Err(failure(
+                ErrorCode::Unavailable,
+                "Storage completion response dropped",
             ));
         }
         Ok(())
@@ -449,28 +470,34 @@ impl Worker {
         let read = self.remote.data.read(part.bytes as usize, Duration::MAX, &transfer.cancel, |read| {
             let path = &path;
             async move {
+                let admission = Instant::now();
+                self.authorize_transfer(part.bytes).await.map_err(wire_error)?;
                 let grant = transfer.current();
                 let time = grant.until.saturating_duration_since(Instant::now());
                 if time.is_zero() {
                     return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
                 }
-                self.authorize_transfer(part.bytes).await.map_err(wire_error)?;
                 self.storage_delivery.update(|report| {
                     report.requests += 1;
-                    report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence}));
+                    report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence,
+                        "admission_ms":admission.elapsed().as_secs_f64()*1000.0}));
                 });
                 let request = self.remote.get_storage_part(path,&grant.header,part.bytes as usize,read,&transfer.cancel);
-                let content = tokio::time::timeout_at(tokio::time::Instant::from_std(grant.until),request).await
+                let (content, timing) = tokio::time::timeout_at(tokio::time::Instant::from_std(grant.until),request).await
                     .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE"))?
                     .map_err(|error| if error.code == "LEASE_EXPIRED" {
                         TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
                     } else { error })?;
+                let hash = Instant::now();
                 if sha256(&content) != part.sha256 {
                     return Err(TransportError::new(Diagnostic::Unknown,"HASH_MISMATCH"));
                 }
                 self.storage_delivery.update(|report| {
                     report.received_bytes += part.bytes;
-                    report.event(json!({"event":"received","index":index,"bytes":part.bytes}));
+                    let ms = |d: Duration| d.as_secs_f64()*1000.0;
+                    report.event(json!({"event":"received","index":index,"bytes":part.bytes,
+                        "connect_ms":timing.connect.map(ms),"tls_ms":timing.tls.map(ms),"headers_ms":ms(timing.headers),
+                        "body_ms":ms(timing.body),"sha256_ms":ms(hash.elapsed())}));
                 });
                 Ok(content)
             }

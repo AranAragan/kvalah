@@ -9,6 +9,7 @@ use tokio::time::{Instant, sleep};
 
 const MIN_FRAME: u64 = 1024;
 const MAX_FRAME: u64 = 32 * 1024;
+const AUTOMATIC_BURST_LIMIT: u64 = 4096;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RATE: u64 = 80_000;
 const MIN_RATE: u64 = 56_000;
@@ -53,6 +54,7 @@ struct Bucket {
     references: Vec<PathRtt>,
     released: u64,
     reported: u64,
+    rate_reason: &'static str,
 }
 
 struct Delivery {
@@ -96,6 +98,7 @@ impl TrafficController {
                 references: Vec::new(),
                 released: 0,
                 reported: 0,
+                rate_reason: "initial",
             })),
             ceiling,
             mode,
@@ -120,6 +123,7 @@ impl TrafficController {
             bucket.reported = bucket.released;
             bucket.quiet = 0;
             bucket.preflight_at = now;
+            bucket.rate_reason = "path_reset";
         }
     }
 
@@ -224,12 +228,14 @@ impl TrafficController {
         if queued >= Duration::from_millis(110) {
             bucket.refill(now);
             bucket.rate = (bucket.rate * 3 / 4).max(self.ceiling / 4);
+            bucket.rate_reason = "control_queue";
             bucket.quiet = 0;
         } else if queued <= Duration::from_millis(45) {
             bucket.quiet += 1;
             if bucket.quiet == 4 {
                 bucket.refill(now);
                 bucket.rate = (bucket.rate + self.ceiling / 32).min(self.ceiling);
+                bucket.rate_reason = "quiet_control";
                 bucket.quiet = 0;
             }
         } else {
@@ -245,15 +251,34 @@ impl TrafficController {
         bucket.rate
     }
 
+    pub fn observation(&self) -> (u64, u64, &'static str) {
+        let mut bucket = self.bucket.lock().expect("traffic bucket");
+        if self.is_automatic() {
+            bucket.expire_observations(Instant::now());
+        }
+        (bucket.rate, bucket.released, bucket.rate_reason)
+    }
+
     pub(crate) fn frame_bytes(&self) -> usize {
         self.frame_for(self.rate_bytes_s()) as usize
     }
 
     fn frame_for(&self, rate: u64) -> u64 {
         if self.is_automatic() {
-            frame_bytes(rate).min(4096)
+            frame_bytes(rate).min(AUTOMATIC_BURST_LIMIT)
         } else {
             frame_bytes(rate)
+        }
+    }
+
+    fn burst_for(&self, rate: u64) -> u64 {
+        let frame = self.frame_for(rate);
+        if self.is_automatic() {
+            // Preserve late timer credit across consecutive frames without
+            // exceeding the automatic mode's existing burst limit.
+            (frame * 2).min(AUTOMATIC_BURST_LIMIT)
+        } else {
+            frame
         }
     }
 
@@ -270,7 +295,7 @@ impl TrafficController {
                     bucket.expire_observations(now);
                 }
                 bucket.refill(now);
-                let capacity = (self.frame_for(bucket.rate) as f64).max(bytes);
+                let capacity = (self.burst_for(bucket.rate) as f64).max(bytes);
                 bucket.tokens = bucket.tokens.min(capacity);
                 if bucket.tokens >= bytes {
                     bucket.tokens -= bytes;
@@ -292,6 +317,7 @@ impl Bucket {
     fn expire_observations(&mut self, now: Instant) {
         if self.last_feedback.is_some_and(|at| now - at > FRESH) {
             self.rate = self.rate.min(INITIAL_RATE);
+            self.rate_reason = "feedback_expired";
             self.reference = None;
             self.deliveries.clear();
             self.references.clear();
@@ -337,6 +363,7 @@ impl Bucket {
             self.refill(now);
             let lower = observed.map_or(self.rate / 2, |value| self.rate.min(value) * 3 / 4);
             self.rate = lower.min(self.rate / 2).max(MIN_RATE);
+            self.rate_reason = "control_queue";
             self.quiet = 0;
         } else if queue <= Duration::from_millis(30)
             && observed.is_some_and(|rate| rate >= self.rate * 3 / 4)
@@ -345,6 +372,7 @@ impl Bucket {
             if self.quiet >= 3 && now - self.preflight_at >= Duration::from_millis(1500) {
                 self.refill(now);
                 self.rate = (self.rate + self.rate / 8).min(cap);
+                self.rate_reason = "quiet_control_and_goodput";
                 self.quiet = 0;
             }
         } else {
@@ -353,7 +381,7 @@ impl Bucket {
     }
 
     fn refill(&mut self, now: Instant) {
-        // Time without an active sender never creates a burst larger than a frame.
+        // send applies the pacing mode's burst cap before releasing bytes.
         self.tokens =
             (self.tokens + (now - self.at).as_secs_f64() * self.rate as f64).min(MAX_FRAME as f64);
         self.at = now;
@@ -363,6 +391,26 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "wall clock diagnostic for the local timer scheduler"]
+    async fn measure_automatic_frame_pacing() {
+        for setting in [56_000, 80_000, 160_000] {
+            let controller =
+                TrafficController::with_rates(setting, MAX_AUTO_RATE, Pacing::Automatic);
+            let frame = controller.frame_bytes();
+            let start = Instant::now();
+            let count = 128;
+            for _ in 0..count {
+                controller.send(frame).await;
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            println!(
+                "configured_bps={setting} frame_bytes={frame} frames={count} elapsed_s={elapsed:.6} useful_bps={:.1}",
+                (frame * count) as f64 / elapsed
+            );
+        }
+    }
 
     #[test]
     fn two_paths_keep_separate_rtt_baselines_in_one_shared_bucket() {

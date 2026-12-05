@@ -100,34 +100,54 @@ impl Lease {
 
 impl Worker {
     pub(crate) async fn run_work(&self) {
-        if let Err(error) = self.probe().await {
-            self.probe_error(&error);
-        } else {
-            self.phase("IDLE", None);
+        let has_python = !self.config.python.as_os_str().is_empty();
+        if has_python {
+            if let Err(error) = self.probe().await {
+                self.probe_error(&error);
+            } else {
+                self.phase("IDLE", None);
+            }
         }
         loop {
             if self.stop.is_cancelled() {
                 return;
             }
             let mut idle = 1_000;
-            let refresh = {
-                let state = self.state.lock().unwrap();
-                state.snapshot.connected && !state.runtime_fresh(wall_ms())
-            };
-            if refresh {
-                self.phase("PROBING", None);
-                if let Err(error) = self.probe().await {
-                    self.probe_error(&error);
-                    idle = 5_000;
-                } else {
-                    self.phase("IDLE", None);
+            let storage_worked = if self.snapshot().storage_ready {
+                match self.admitted_work(true).await {
+                    Ok(Some(delay)) => {
+                        idle = delay;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        self.note_error(&error);
+                        true
+                    }
                 }
-            }
-            if self.snapshot().ready {
-                let result = self.admitted_work().await;
-                match result {
-                    Ok(delay) => idle = delay,
-                    Err(error) => self.note_error(&error),
+            } else {
+                false
+            };
+            if !storage_worked && has_python {
+                let refresh = {
+                    let state = self.state.lock().unwrap();
+                    state.snapshot.connected && !state.runtime_fresh(wall_ms())
+                };
+                if refresh {
+                    self.phase("PROBING", None);
+                    if let Err(error) = self.probe().await {
+                        self.probe_error(&error);
+                        idle = 5_000;
+                    } else {
+                        self.phase("IDLE", None);
+                    }
+                }
+                if self.snapshot().ready {
+                    match self.admitted_work(false).await {
+                        Ok(Some(delay)) => idle = delay,
+                        Ok(None) => (),
+                        Err(error) => self.note_error(&error),
+                    }
                 }
             }
             tokio::select! {
@@ -137,15 +157,23 @@ impl Worker {
         }
     }
 
-    async fn admitted_work(&self) -> Result<u64> {
+    async fn admitted_work(&self, storage: bool) -> Result<Option<u64>> {
+        let execute = async {
+            if storage {
+                self.work_storage().await
+            } else {
+                self.work_once().await.map(Some)
+            }
+        };
         let Some(fence) = self.execution_fence.get() else {
-            return self.work_once().await;
+            return execute.await;
         };
         {
             let mut state = self.state.lock().unwrap();
-            if self
-                .checked_context(state.snapshot.runtime.as_ref())
-                .is_none()
+            if !storage
+                && self
+                    .checked_context(state.snapshot.runtime.as_ref())
+                    .is_none()
             {
                 return Err(failure(
                     ErrorCode::RuntimeMismatch,
@@ -158,12 +186,12 @@ impl Worker {
                 .run
             {
                 state.snapshot.phase = "PAUSED".into();
-                return Ok(500);
+                return Ok(Some(500));
             }
         }
         let permit = match fence() {
             Ok(permit) => permit,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(500),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(Some(500)),
             Err(_) => {
                 return Err(failure(
                     ErrorCode::Unavailable,
@@ -171,7 +199,7 @@ impl Worker {
                 ));
             }
         };
-        let result = self.work_once().await;
+        let result = execute.await;
         if self.snapshot().python_pid.is_some() {
             return Err(failure(
                 ErrorCode::Unavailable,
@@ -196,12 +224,6 @@ impl Worker {
     }
 
     async fn work_once(&self) -> Result<u64> {
-        if self.config.storage_opt_in
-            && self.remote.storage_delivery.load(Ordering::Acquire)
-            && let Some(delay) = self.work_storage().await?
-        {
-            return Ok(delay);
-        }
         #[cfg(feature = "fault-injection")]
         if let Some(fixture) = self.fixture_evaluation.get() {
             return self.work_evaluation_fixture(fixture).await;
@@ -586,13 +608,25 @@ impl Worker {
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
-        let fingerprint = state
-            .runtime
-            .as_ref()
-            .and_then(|r| {
-                serde_json::from_value::<RuntimeFingerprint>(r.evidence["fingerprint"].clone()).ok()
-            })
-            .ok_or_else(|| failure(ErrorCode::RuntimeRequired, "worker has no checked runtime"))?;
+        let storage = workload == Workload::ModelTransfer;
+        let (fingerprint, checked_context) = if storage {
+            (None, None)
+        } else {
+            let fingerprint = state
+                .runtime
+                .as_ref()
+                .and_then(|r| {
+                    serde_json::from_value::<RuntimeFingerprint>(r.evidence["fingerprint"].clone())
+                        .ok()
+                })
+                .ok_or_else(|| {
+                    failure(ErrorCode::RuntimeRequired, "worker has no checked runtime")
+                })?;
+            (
+                Some(fingerprint),
+                self.checked_context(state.snapshot.runtime.as_ref()),
+            )
+        };
         let available = state.sensors.ram_available_bytes;
         let cpu_budget = self.config.policy.cpu_target_pct;
         let reserve_ram =
@@ -602,7 +636,7 @@ impl Worker {
             workload,
             backend: req.backend.clone(),
             // Storage transfers have no Python execution or model runtime contract.
-            runtime: (workload == Workload::Training).then_some(fingerprint),
+            runtime: fingerprint,
             model: req.model,
             context: req.context,
             ram_bytes,
@@ -612,21 +646,27 @@ impl Worker {
             calibration: None,
         };
         let device = DeviceSnapshot {
-            approved: state.snapshot.ready,
+            approved: if storage {
+                self.storage_ready(&state.snapshot)
+            } else {
+                state.snapshot.ready
+            },
             drained: false,
             consent: true,
             allowed_workloads: vec![workload],
             heartbeat_at: state.snapshot.last_heartbeat_at_ms,
             transport_age_ms: Some(0),
             backend: Some(req.backend),
-            runtime: Some(fingerprint),
+            runtime: fingerprint,
             runtime_observed_at: state.snapshot.runtime_checked_at_ms,
             model: req.model,
             calibration_key: None,
-            preflight_ok: self
-                .checked_context(state.snapshot.runtime.as_ref())
-                .is_some(),
-            preflight_context: self.checked_context(state.snapshot.runtime.as_ref()),
+            preflight_ok: if storage {
+                self.config.capacity.transfers > 0 && self.config.disk_available_bytes > 0
+            } else {
+                checked_context.is_some()
+            },
+            preflight_context: checked_context,
             ram_sample_age_ms: state
                 .sensors
                 .ram_observed_at

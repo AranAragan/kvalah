@@ -5,6 +5,8 @@ import {createCipheriv,createHash,randomBytes} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import {createInterface} from 'node:readline';
+import {pipeline} from 'node:stream/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {lab,keys} from '../../rust/tests/rust04/lab.mjs';
 import {pairingString} from '../../compute/worker/client.mjs';
@@ -14,6 +16,9 @@ const cfg=JSON.parse(fs.readFileSync(configFile,'utf8').replace(/^\uFEFF/,''));
 const {physical,source,coordinator_bin,worker_bin,local_ip,working_dir,python} = cfg;
 const probeOnly=cfg.expiry_probe_only===true;
 const controlOnly=cfg.control_only===true;
+const single=probeOnly||cfg.normal_only===true||cfg.restart_first===true||cfg.ack_loss===true;
+const remotePlatform=cfg.remote_platform??'win32';
+assert.ok(['win32','darwin'].includes(remotePlatform));
 assert.ok(!physical||!probeOnly);
 assert.ok(!controlOnly||physical);
 const root=path.resolve(working_dir);
@@ -24,23 +29,31 @@ fs.mkdirSync(root);
 const out=path.join(root,'results.json');
 const primary=path.join(root,'coordinator.jsonl');
 const receiver=path.join(root,'worker.jsonl');
+const journalPath=path.join(root,'coordinator-journal.jsonl');
 const result={source,physical,stage:'setup',trials:{},storage:'NOT RUN'};
-const expected=(physical?32:probeOnly?2:4)*2**20;
+const sizeMiB=cfg.size_mib??(physical?32:probeOnly?2:4);
+assert.ok(Number.isSafeInteger(sizeMiB)&&sizeMiB>=1&&sizeMiB<=2048);
+assert.ok(sizeMiB<=32||single,'large runs require a single planned trial');
+const expected=sizeMiB*2**20;
 const chunk_bytes=physical?512*2**10:256*2**10;
-const samples=physical?60:16;
+const samples=cfg.control===false?0:physical?60:16;
 const window=physical
   ?{grant_ms:40_000,lease_ms:85_000,job_ms:2_100_000}
   :{grant_ms:13_000,lease_ms:22_000,job_ms:240_000};
+if(cfg.job_ms!==undefined)window.job_ms=cfg.job_ms;
+assert.ok(Number.isSafeInteger(window.job_ms)&&window.job_ms>=window.lease_ms&&window.job_ms<=14_400_000);
 const stall=physical?120_000:45_000;
-const wall_ms=controlOnly?600_000:4*window.job_ms+180_000;
-const idleSampleWindow=physical?100_000:samples*650+6000;
+const wall_ms=controlOnly?600_000:(single?1:4)*window.job_ms+220_000;
+const idleSampleWindow=samples===0?0:physical?100_000:samples*650+6000;
 const loadSampleWindow=controlOnly?125_000:0;
+const verifyExpiry=cfg.verify_expiry!==false&&!controlOnly;
 Object.assign(result,{expiry_probe_only:probeOnly,expected_bytes:expected,chunk_bytes,window,stall_ms:stall,worker_wall_ms:wall_ms,
-  control_only:controlOnly,control_samples_per_group:samples,control_p95_limit_ms:250,
+  control_only:controlOnly,control_samples_per_group:samples,control_p95_limit_ms:250,remote_platform:physical?remotePlatform:null,
+  python_configured:Boolean(python),verify_expiry:verifyExpiry,
   control_idle_window_ms:idleSampleWindow,control_load_window_ms:loadSampleWindow});
 function update(){fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n');}
 function log(kind,data={}){
-  const record=JSON.stringify({at_ms:Date.now(),kind,...data});
+  const record=JSON.stringify({at_ms:Date.now(),mono_ms:performance.now(),kind,...data});
   fs.appendFileSync(primary,record+'\n');
   console.log(record);
 }
@@ -51,7 +64,8 @@ async function digest(file){
 }
 function fixture(label){
   const file=path.join(root,label+'.synth');
-  const seed=createHash('sha256').update('kvalah-storage-delivery/1:'+label).digest();
+  const seedLabel='kvalah-storage-delivery/1:'+(cfg.fixture_id?cfg.fixture_id+'/':'')+label;
+  const seed=createHash('sha256').update(seedLabel).digest();
   const cipher=createCipheriv('aes-256-ctr',seed,Buffer.alloc(16));
   const zero=Buffer.alloc(64*2**10);
   const hash=createHash('sha256');
@@ -65,7 +79,7 @@ function fixture(label){
     assert.equal(cipher.final().length,0);
     fs.fsyncSync(fd);
   }finally{fs.closeSync(fd);}
-  return {file,sha256:hash.digest('hex'),bytes:fs.statSync(file).size,seed:'kvalah-storage-delivery/1:'+label};
+  return {file,sha256:hash.digest('hex'),bytes:fs.statSync(file).size,seed:seedLabel};
 }
 async function wait(check,ms,message){
   const end=performance.now()+ms;
@@ -77,28 +91,42 @@ async function wait(check,ms,message){
   throw Error(message);
 }
 
-let coordinator, localChild, active;
+let coordinator, localChild, active, journalCursor=0;
+const requests=new Map();
 const device='dev-'+randomBytes(16).toString('hex');
 const workerHashes={
   coordinator_sha256:await digest(coordinator_bin),
-  worker_sha256:await digest(worker_bin),
+  worker_sha256:physical&&remotePlatform==='darwin'?cfg.worker_sha256:await digest(worker_bin),
 };
+assert.match(workerHashes.worker_sha256,/^[a-f0-9]{64}$/);
 Object.assign(result,workerHashes);
 const startup={
   device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,
-  completions:controlOnly?0:probeOnly?1:3,control_only:controlOnly,
-  interrupt_after:4,samples,
+  completions:controlOnly?0:single?1:3,control_only:controlOnly,
+  interrupt_after:cfg.interrupt_after??4,interrupt_assignment:cfg.restart_first?0:single||controlOnly?null:1,
+  compact_observations:sizeMiB>32,ack_loss:cfg.ack_loss===true,samples,
+  prove_expired_storage_grant:verifyExpiry,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',
     policy:{profile:'full',cpu_target_pct:20,gpu_target_pct:25,only_idle:false,only_ac:false,
       pause_on_games:false,pause_on_local_ai:false},
     capacity:{cpu_millicores:1000,gpu_slots:0,ram_bytes:cfg.ram_capacity_bytes,
-      unified_bytes:0,vram_bytes:0,traffic_bytes:2**30,transfers:1}},
+      unified_bytes:0,vram_bytes:0,traffic_bytes:Math.max(2**30,Math.ceil(expected*(single?1.5:5))),transfers:1}},
 };
-function ssh(script,input,timeout=25_000){
-  const args=['-b',local_ip,'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
-    cfg.target,'powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',
+function remoteArgs(script){
+  assert.match(cfg.target,/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/);
+  const common=['-b',local_ip,'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',
+    '-o','ConnectTimeout=8','-o','ServerAliveInterval=4','-o','ServerAliveCountMax=3',cfg.target];
+  if(remotePlatform==='darwin'){
+    const script64=Buffer.from(script,'utf8').toString('base64');
+    return [...common,`/bin/bash -c "$(printf %s '${script64}' | /usr/bin/base64 -D)"`];
+  }
+  return [...common,'powershell.exe','-NoProfile','-NonInteractive','-EncodedCommand',
     Buffer.from(script,'utf16le').toString('base64')];
+}
+
+function ssh(script,input,timeout=25_000){
+  const args=remoteArgs(script);
   const done=spawnSync('ssh',args,{input,encoding:'utf8',windowsHide:true,timeout,maxBuffer:24<<20});
   if(done.status!==0)throw Error('laboratory SSH command failed, exit '+done.status+(done.error?' '+done.error.code:''));
   return done.stdout.trim();
@@ -107,6 +135,23 @@ function ssh(script,input,timeout=25_000){
 function physicalStart(){
   assert.match(cfg.target,/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/);
   assert.match(cfg.stage,/^[a-z0-9-]{1,64}$/);
+  if(remotePlatform==='darwin'){
+    assert.match(cfg.node_bin,/^[/][A-Za-z0-9_./-]+$/);
+    const launched=JSON.parse(ssh([
+      'set -eu', 'umask 077',
+      `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"`,
+      'actual=$(/usr/bin/shasum -a 256 "$root/worker_lab" | /usr/bin/awk \x27{print $1}\x27)',
+      `test "$actual" = '${startup.binary_sha256}'`,
+      `test "$(/bin/cat "$root/source-revision.txt")" = '${source}'`,
+      'test ! -e "$root/startup.json"',
+      'IFS= read -r boot; test -n "$boot"; test "${#boot}" -le 32768',
+      'printf %s "$boot" > "$root/startup.json"',
+      `/usr/bin/nohup '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt" &`,
+      `printf '{"host":"Mac","pid":%s,"source":"${source}","worker_sha256":"%s"}\n' "$!" "$actual"`,
+    ].join('\n'),JSON.stringify(startup)+'\n'));
+    assert.equal(launched.worker_sha256,startup.binary_sha256);
+    return launched;
+  }
   const launch=[
     "$ErrorActionPreference='Stop'",
     "$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/"+cfg.stage+"'",
@@ -142,15 +187,25 @@ function physicalStart(){
   return launched;
 }
 
-function gatherPhysical(){
-  const remote=[
+async function gatherPhysical(){
+  const remote=remotePlatform==='darwin'?
+    `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"; /bin/cat "$root/worker.jsonl"`:[
     "$ProgressPreference='SilentlyContinue'",
     "$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/"+cfg.stage+"'",
     "$p=Join-Path $root 'worker.jsonl'",
     "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
-    "if (Test-Path -LiteralPath $p) {[Console]::Write([IO.File]::ReadAllText($p))}",
+    "if (Test-Path -LiteralPath $p) { $file=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite); try { $file.CopyTo([Console]::OpenStandardOutput()) } finally { $file.Dispose() } }",
   ].join('\n');
-  fs.writeFileSync(receiver,ssh(remote)+'\n');
+  const child=spawn('ssh',remoteArgs(remote),{stdio:['ignore','pipe','ignore'],windowsHide:true});
+  const exited=once(child,'exit');
+  const timer=setTimeout(()=>child.kill(),120_000);
+  try{
+    await pipeline(child.stdout,fs.createWriteStream(receiver));
+    const [code]=await exited;
+    assert.equal(code,0,'Worker evidence collection failed');
+    const fd=fs.openSync(receiver,'r+');
+    try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  }finally{clearTimeout(timer);}
 }
 
 function localStart(){
@@ -175,18 +230,49 @@ function localStart(){
 async function assigned(name,artifact){
   const job=await coordinator.command({op:'storage_enqueue',device,artifact:artifact.artifact,layout:artifact.layout,window});
   active=job.id;
-  result.trials[name]={...job,queued_at:Date.now(),source_sha256:artifact.artifact};
+  result.trials[name]={...job,queued_at:Date.now(),queued_mono_ms:performance.now(),source_sha256:artifact.artifact};
   log('storage_enqueued',{name,...job,layout:artifact.layout,artifact:artifact.artifact});
   update();
   return job;
 }
 
+async function drainJournal(){
+  for(;;){
+    const page=await coordinator.command({op:'storage_observation_page',after:journalCursor,limit:192});
+    if(page.gap)throw Error(`Coordinator observation gap after ${journalCursor}; oldest ${page.oldest}`);
+    if(!page.events.length)return;
+    const lines=[];
+    for(const event of page.events){
+      assert.equal(event.journal_seq,journalCursor+1,'non-contiguous Coordinator observations');
+      journalCursor=event.journal_seq;
+      lines.push(JSON.stringify({coordinator_pid:coordinator.pid,...event})+'\n');
+      if(event.event==='part_requested'){
+        const state=requests.get(event.id)??{first:event.at};
+        state.last=event;
+        requests.set(event.id,state);
+      }
+    }
+    const fd=fs.openSync(journalPath,'a');
+    try{fs.writeFileSync(fd,lines.join(''));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+    if(journalCursor===page.latest)return;
+  }
+}
+
+async function readLines(file){
+  if(!fs.existsSync(file))return [];
+  const lines=createInterface({input:fs.createReadStream(file,{encoding:'utf8'}),crlfDelay:Infinity});
+  const records=[];
+  for await(const line of lines)if(line)records.push(JSON.parse(line));
+  return records;
+}
+
 async function observe(name,job,cancel=false){
-  let durable=0,received=0,lastProgress=performance.now(),lastLogged=0,firstPart;
+  let durable=0,received=0,lastProgress=performance.now(),lastLogged=0;
   const observerBudget=controlOnly?loadSampleWindow+stall+60_000:window.job_ms+15_000;
   await wait(async()=>{
     const status=await coordinator.command({op:'storage_status',id:job.id});
     const worker=await coordinator.command({op:'device',device});
+    await drainJournal();
     const bytes=worker.metrics?.storage_delivery;
     if(bytes?.id===job.id&&(bytes.durable_bytes>durable||bytes.received_bytes>received)){
       durable=Math.max(durable,bytes.durable_bytes);
@@ -196,14 +282,12 @@ async function observe(name,job,cancel=false){
     if(performance.now()-lastLogged>=10_000){
       lastLogged=performance.now();
       log('delivery_status',{name,...status,observed_durable_bytes:durable,observed_received_bytes:received});
+      log('pacing',{id:job.id,...await coordinator.command({op:'storage_traffic'})});
     }
     if(cancel&&status.state==='active'){
-      const events=await coordinator.command({op:'storage_observations'});
-      const requests=events.filter(event=>event.id===job.id&&event.event==='part_requested');
-      firstPart??=requests[0]?.at;
-      const inFlight=firstPart&&Date.now()-firstPart>=loadSampleWindow
-        ? requests.findLast(event=>event.index>=2&&Date.now()-event.at<1500)
-        : null;
+      const request=requests.get(job.id);
+      const inFlight=request?.last?.index>=2&&Date.now()-request.first>=loadSampleWindow
+        &&Date.now()-request.last.at<1500?request.last:null;
       if(inFlight){
         const stopped=await coordinator.command({op:'storage_cancel',id:job.id});
         result.trials[name].cancel={...stopped,part:inFlight.index,request_at:inFlight.at};
@@ -218,7 +302,7 @@ async function observe(name,job,cancel=false){
     if(status.state==='completed'&&bytes?.id===job.id&&bytes.phase==='committed'){
       assert.ok(!result.trials[name].cancel,'cancelled assignment must not commit');
       assert.ok(!cancel,'test did not cancel an active transfer');
-      Object.assign(result.trials[name],{coordinator:status,wall_ms:Date.now()-result.trials[name].queued_at});
+      Object.assign(result.trials[name],{coordinator:status,wall_ms:performance.now()-result.trials[name].queued_mono_ms});
       return true;
     }
     if(status.state==='expired')throw Error(name+' expired before completion');
@@ -244,11 +328,34 @@ try{
   await coordinator.command({op:'approve',device});
   await wait(async()=>{
     const worker=await coordinator.command({op:'device',device});
-    return worker.state==='active'&&worker.capabilities?.storage_delivery_v1&&worker.capabilities?.preflight_ok;
-  },75_000,'bootstrap BLOCKED before active Storage capability and checked runtime');
+    return worker.state==='active'&&worker.capabilities?.storage_delivery_v1;
+  },75_000,'bootstrap BLOCKED before active signed Storage heartbeat');
   result.stage='saved_profile_ready';
   log('registered_worker_ready',{device});
-  const files=(probeOnly||controlOnly?['normal']:['normal','restart','cancel']).map(fixture);
+  const bounds=await coordinator.command({op:'storage_traffic'});
+  if(physical)assert.equal(bounds.pacer?.automatic,true);
+  if(sizeMiB>32){
+    const measured=JSON.parse(fs.readFileSync(cfg.preflight_result,'utf8'));
+    assert.equal(measured.source,source);
+    assert.equal(measured.coordinator_sha256,workerHashes.coordinator_sha256);
+    assert.equal(measured.worker_sha256,workerHashes.worker_sha256);
+    assert.equal(measured.storage,'PASS');
+    assert.equal(measured.physical,true);
+    assert.equal(measured.remote_platform,remotePlatform);
+    assert.equal(measured.receiver_host,result.bootstrap.host);
+    const sample=measured.trials.normal;
+    const goodput=sample.bytes*1000/sample.wall_ms;
+    const eta_ms=Math.ceil(expected*1.25/goodput*1000);
+    result.large_gate={goodput_bytes_s:goodput,eta_ms,reserve:1.25,signed_job_ms:window.job_ms,
+      maximum_job_ms:bounds.maximum_job_ms,bytes:expected};
+    result.stage='size_preflight';
+    if(eta_ms>Math.min(window.job_ms,bounds.maximum_job_ms))throw Error('Measured goodput cannot meet the signed job deadline');
+    if(cfg.disk_available_bytes<expected||fs.statfsSync(root).bavail*fs.statfsSync(root).bsize<expected*2){
+      throw Error('Measured available disk does not fit the receiver and source CAS');
+    }
+  }
+  result.receiver_host=result.bootstrap.host;
+  const files=(single||controlOnly?['normal']:['normal','restart','cancel']).map(fixture);
   const artifacts=[];
   for(const file of files){
     const published=await coordinator.command({op:'storage_publish',file:file.file,chunk_bytes});
@@ -257,14 +364,17 @@ try{
     artifacts.push(published);
     log('replica_published',{...published,seed:file.seed});
   }
-  const alternate=await coordinator.command({op:'storage_publish',file:files[0].file,chunk_bytes:4*2**20});
-  assert.equal(alternate.artifact,artifacts[0].artifact);
-  assert.notEqual(alternate.layout,artifacts[0].layout);
-  result.replicas={sources:artifacts,coarse:alternate};
+  result.replicas={sources:artifacts};
+  if(sizeMiB<=32){
+    const alternate=await coordinator.command({op:'storage_publish',file:files[0].file,chunk_bytes:4*2**20});
+    assert.equal(alternate.artifact,artifacts[0].artifact);
+    assert.notEqual(alternate.layout,artifacts[0].layout);
+    result.replicas.coarse=alternate;
+  }
   await sleep(idleSampleWindow);
   result.stage=controlOnly?'control_load':'normal';
   await observe('normal',await assigned('normal',artifacts[0]),controlOnly);
-  if(!probeOnly&&!controlOnly){
+  if(!single&&!controlOnly){
     result.stage='restart';
     await observe('restart',await assigned('restart',artifacts[1]));
     result.stage='cancel';
@@ -274,15 +384,17 @@ try{
   }
   result.stage='worker_evidence';
   await sleep(4000);
-  if(physical)gatherPhysical();
+  if(physical)await gatherPhysical();
   else if(localChild.exitCode===null)await Promise.race([once(localChild,'exit'),sleep(15_000)]);
   result.stage='verify';
-  const events=await coordinator.command({op:'storage_observations'});
-  fs.writeFileSync(path.join(root,'coordinator-events.json'),JSON.stringify(events,null,2)+'\n');
-  const observations=fs.readFileSync(receiver,'utf8').trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
+  await drainJournal();
+  const events=await readLines(journalPath);
+  if(sizeMiB<=32)fs.writeFileSync(path.join(root,'coordinator-events.json'),JSON.stringify(events,null,2)+'\n');
+  const observations=await readLines(receiver);
+  assert.ok(!observations.some(event=>event.kind==='observation_gap'),'Worker observation gap');
   const ledgers=observations.filter(event=>event.kind==='ledger_after_interrupt');
-  assert.equal(ledgers.length,probeOnly||controlOnly?0:1);
-  const delivered=controlOnly?[]:probeOnly?['normal']:['normal','restart','after_cancel'];
+  assert.equal(ledgers.length,controlOnly?0:!single||cfg.restart_first?1:0);
+  const delivered=controlOnly?[]:single?['normal']:['normal','restart','after_cancel'];
   for(const name of delivered){
     const trial=result.trials[name];
     const verified=observations.find(event=>event.kind==='storage_file_verified'&&event.id===trial.id);
@@ -308,7 +420,7 @@ try{
     assert.ok(observations.some(event=>event.kind==='storage_progress'&&event.transfer.id===normal.id
       &&event.transfer.phase==='cancelled'&&event.transfer.error==='STOPPED'
       &&event.transfer.durable_bytes>0));
-  }else{
+  }else if(verifyExpiry){
     assert.ok(normalEvents.some(event=>event.event==='grant_issued'&&event.at>normal.coordinator.first_lease_expires));
     assert.ok(normalEvents.some(event=>event.event==='part_rejected'&&event.code==='LEASE_EXPIRED'));
     assert.ok(normal.coordinator.finished_at>normal.coordinator.first_lease_expires);
@@ -316,8 +428,8 @@ try{
     normal.past_first_lease=true;
     normal.grants=normalEvents.filter(event=>event.event==='grant_issued').length;
   }
-  if(!probeOnly&&!controlOnly){
-    const restart=result.trials.restart;
+  if(!controlOnly&&(!single||cfg.restart_first)){
+    const restart=result.trials[cfg.restart_first?'normal':'restart'];
     const ledger=ledgers[0];
     assert.equal(ledger.id,restart.id);
     assert.ok(ledger.indices.length>=startup.interrupt_after);
@@ -336,9 +448,12 @@ try{
     assert.deepEqual(reused,ledger.indices);
     assert.ok(first.generation>=2&&resumed.length>0);
     assert.ok(resumed.every(event=>!ledger.indices.includes(event.index)));
-    restart.wall_after_restart_ms=restart.worker.at_ms-fresh[1].at_ms;
+    const verified=observations.find(event=>event.kind==='storage_file_verified'&&event.id===restart.id);
+    restart.wall_after_restart_ms=verified.mono_ms-fresh[1].mono_ms;
     restart.durable_at_interrupt=ledger.indices;
     restart.reused_after_restart=reused;
+  }
+  if(!single&&!controlOnly){
     const cancelled=result.trials.cancel;
     assert.ok(cancelled.cancel&&cancelled.worker_cancel_observed_at);
     assert.ok(!events.some(event=>event.id===cancelled.id&&event.event==='part_requested'
@@ -346,34 +461,50 @@ try{
     assert.ok(observations.some(event=>event.kind==='storage_progress'&&event.transfer.id===cancelled.id
       &&event.transfer.phase==='cancelled'&&event.transfer.error==='STOPPED'));
   }
+  if(cfg.ack_loss){
+    const dropped=observations.find(event=>event.kind==='completion_ack_lost');
+    const replayed=observations.find(event=>event.kind==='storage_progress'
+      &&event.transfer.events.some(item=>item.event==='completion_replayed'));
+    assert.ok(dropped&&replayed&&replayed.transfer.id===normal.id);
+    const commits=normalEvents.filter(event=>event.event==='completed');
+    assert.equal(commits.length,1);
+    assert.ok(!normalEvents.some(event=>event.event==='part_requested'&&event.journal_seq>commits[0].journal_seq));
+    result.ack_loss={status:'PASS',commits:1,requests_after_commit:0};
+  }
   const p95=values=>values.sort((a,b)=>a-b)[Math.ceil(values.length*0.95)-1];
   const controls=group=>observations.filter(event=>event.kind==='control_rtt'&&event.group===group)
     .map(event=>event.rtt_ms).filter(Number.isFinite);
   const idle=controls('idle'),loaded=controls('loaded');
   assert.equal(idle.length,samples);
   assert.equal(loaded.length,samples);
-  result.control={idle_n:idle.length,loaded_n:loaded.length,idle_p95_ms:p95(idle),loaded_p95_ms:p95(loaded)};
-  result.control.delta_ms=result.control.loaded_p95_ms-result.control.idle_p95_ms;
-  assert.ok(result.control.delta_ms<=250,'Control latency exceeded the established 250 ms delta');
-  result.control_gate='PASS';
+  result.control_gate='NOT RUN';
+  if(samples){
+    result.control={idle_n:idle.length,loaded_n:loaded.length,idle_p95_ms:p95(idle),loaded_p95_ms:p95(loaded)};
+    result.control.delta_ms=result.control.loaded_p95_ms-result.control.idle_p95_ms;
+    assert.ok(result.control.delta_ms<=250,'Control latency exceeded the established 250 ms delta');
+    result.control_gate='PASS';
+  }
   if(!controlOnly)result.storage='PASS';
   result.stage='complete';
   log('acceptance_complete',{physical,control:result.control,bytes:expected});
 }catch(error){
-  const failed=result.stage==='bootstrap'?'BLOCKED':'FAIL';
+  const failed=['bootstrap','size_preflight'].includes(result.stage)?'BLOCKED':'FAIL';
   if(controlOnly)result.control_gate=failed;
   else result.storage=failed;
   result.error=error.message;
-  if(physical)try{gatherPhysical();}catch{}
-  if(coordinator)try{
-    fs.writeFileSync(path.join(root,'coordinator-events.json'),
-      JSON.stringify(await coordinator.command({op:'storage_observations'}),null,2)+'\n');
-  }catch{}
+  if(physical&&result.bootstrap)try{await gatherPhysical();}catch{}
+  if(coordinator)try{await drainJournal();}catch{}
   log('acceptance_stopped',{stage:result.stage,status:failed,error:result.error});
   process.exitCode=1;
 }finally{
   update();
   if(active&&coordinator)try{await coordinator.command({op:'storage_cancel',id:active});}catch{}
+  if(physical&&result.bootstrap&&result.stage!=='complete'){
+    try{
+      if(remotePlatform==='darwin')ssh(`root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"; /usr/bin/touch "$root/stop.flag"`);
+      else ssh(`$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/${cfg.stage}'; [IO.File]::WriteAllText((Join-Path $root 'stop.flag'),'')`);
+    }catch{}
+  }
   if(localChild?.exitCode===null){
     fs.writeFileSync(path.join(root,'receiver','stop.flag'),'');
     await Promise.race([once(localChild,'exit'),sleep(5000)]);

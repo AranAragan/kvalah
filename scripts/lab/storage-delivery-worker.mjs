@@ -19,7 +19,7 @@ const profile = path.dirname(enrollment);
 const keyFile = path.join(root,'identity.json');
 const stopFile = path.join(root,'stop.flag');
 const deadline = performance.now()+startup.wall_ms;
-assert.ok(startup.wall_ms>=60_000&&startup.wall_ms<=14_400_000);
+assert.ok(startup.wall_ms>=60_000&&startup.wall_ms<=14_620_000);
 assert.match(startup.source,/^[a-f0-9]{40}$/);
 assert.equal(startup.config.data_path_bps,undefined);
 assert.equal(startup.config.storage_opt_in,true);
@@ -39,15 +39,21 @@ if(!fs.existsSync(keyFile)){
 const identity=JSON.parse(fs.readFileSync(keyFile,'utf8'));
 assert.equal(identity.device,startup.device);
 
+const logIsFile=fs.fstatSync(1).isFile();
+let lastLogSync=0;
 function log(kind,data={}){
-  console.log(JSON.stringify({at_ms:Date.now(),kind,...data}));
+  fs.writeSync(1,JSON.stringify({at_ms:Date.now(),mono_ms:performance.now(),kind,...data})+'\n');
+  if(logIsFile&&(performance.now()-lastLogSync>=1000||kind==='receiver_complete')){
+    fs.fsyncSync(1);
+    lastLogSync=performance.now();
+  }
 }
-const config={...startup.config,python:startup.python,python_root:path.join(root,'compute','python')};
+const config={...startup.config,python:startup.python??'',python_root:path.join(root,'compute','python')};
 const sensors=()=>({ram_available_bytes:os.freemem(),ram_observed_at:Date.now()});
 const children=new Set();
 const env={...process.env,CUDA_VISIBLE_DEVICES:'-1',HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1'};
 
-async function open(enroll){
+async function open(enroll,loseAck=false){
   const child=spawn(exe,[enroll?'new':'open',profile],{stdio:['pipe','pipe','pipe'],windowsHide:true,env});
   children.add(child);
   const closed=once(child,'exit').finally(()=>children.delete(child));
@@ -66,7 +72,8 @@ async function open(enroll){
     return read();
   }
   const initial=await send({...identity,config,enabled:!enroll,sensors:sensors(),alias:'Storage delivery lab',
-    prove_expired_storage_grant:true,...(enroll?{pairing:startup.pairing}:{})});
+    prove_expired_storage_grant:startup.prove_expired_storage_grant??true,
+    ...(loseAck?{fault:'storage_complete_ack_loss'}:{}),...(enroll?{pairing:startup.pairing}:{})});
   assert.equal(initial.started,true);
   assert.equal(initial.device_id,identity.device);
   log('worker_started',{mode:enroll?'enroll':'reopen',pid:initial.pid,device:identity.device,
@@ -91,7 +98,8 @@ let worker;
 const ids=[];
 const finished=new Set();
 const changes=new Map();
-let restarted=false,idle=0,loaded=0,ready=false,priorError=null,controlStopped=false;
+let restarted=false,lostAck=false,idle=0,loaded=0,ready=false,priorError=null,controlStopped=false;
+const interruptAssignment=startup.interrupt_assignment===undefined?1:startup.interrupt_assignment;
 const guard=setTimeout(()=>{
   for(const child of children)child.kill();
 },startup.wall_ms+3000);
@@ -101,7 +109,7 @@ try{
     await worker.stop();
     fs.unlinkSync(startupFile);
   }
-  worker=await open(false);
+  worker=await open(false,startup.ack_loss===true);
   while(performance.now()<deadline&&!fs.existsSync(stopFile)){
     await worker.send({op:'sensors',sample:sensors()});
     const {status}=await worker.send({op:'status'});
@@ -109,7 +117,7 @@ try{
       priorError=status.last_error;
       log('worker_diagnostic',{code:priorError,phase:status.phase,connected:status.connected});
     }
-    if(status.ready&&!ready){
+    if((status.storage_ready??status.ready)&&!ready){
       ready=true;
       log('saved_profile_ready',{device:identity.device,rss_bytes:status.worker_peak_rss_bytes,
         has_enrollment:fs.existsSync(enrollment),network:'automatic'});
@@ -117,15 +125,25 @@ try{
     const transfer=status.storage_delivery;
     if(transfer){
       if(!ids.includes(transfer.id))ids.push(transfer.id);
-      const key=transfer.id+'/'+transfer.started_at;
+      const key=worker.pid+'/'+transfer.id+'/'+transfer.started_at;
       const last=changes.get(key)??0;
       const recent=transfer.events.filter(event=>event.serial>last);
       if(recent.length){
+        if(recent[0].serial!==last+1)log('observation_gap',{id:transfer.id,pid:worker.pid,expected:last+1,actual:recent[0].serial});
         changes.set(key,recent.at(-1).serial);
-        log('storage_progress',{pid:worker.pid,transfer:{...transfer,events:recent},
+        const {durable,reused,events,...summary}=transfer;
+        const indices=startup.compact_observations?{durable_count:durable.length,reused_count:reused.length}:{durable,reused};
+        log('storage_progress',{pid:worker.pid,transfer:{...summary,...indices,events:recent},
           peak_rss_bytes:status.worker_peak_rss_bytes,optimizer_steps:status.optimizer_steps});
       }
-      if(ids[1]===transfer.id&&!restarted&&transfer.phase==='downloading'
+      if(startup.ack_loss&&!lostAck&&status.injected_fault==='storage_complete_ack_loss'){
+        lostAck=true;
+        log('completion_ack_lost',{id:transfer.id,pid:worker.pid});
+        await worker.interrupt();
+        worker=await open(false);
+        continue;
+      }
+      if(interruptAssignment!==null&&ids[interruptAssignment]===transfer.id&&!restarted&&transfer.phase==='downloading'
         &&transfer.durable.length>=startup.interrupt_after){
         restarted=true;
         log('interrupt_requested',{id:transfer.id,pid:worker.pid,durable:transfer.durable});
@@ -181,7 +199,7 @@ try{
   if(finished.size!==startup.completions||(startup.control_only&&!controlStopped)){
     throw Error('bounded Worker run ended before the expected completions');
   }
-  log('receiver_complete',{completed:finished.size,idle_samples:idle,loaded_samples:loaded,restarted});
+  log('receiver_complete',{completed:finished.size,idle_samples:idle,loaded_samples:loaded,restarted,lost_ack:lostAck});
 }finally{
   clearTimeout(guard);
   try{

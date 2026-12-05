@@ -3,7 +3,7 @@ use kvalah_core::{DeviceId, ErrorCode, Sha256Digest, Timestamp};
 use kvalah_protocol::hash::sha256;
 use kvalah_security::{Kc2Request, PublicIdentity, SecretStore};
 use kvalah_transport::{
-    CancellationToken, Channel, Client, Diagnostic, Limits, Method, Request, RequestBody,
+    CancellationToken, Channel, Client, Diagnostic, Limits, Method, Request, RequestBody, Timings,
     TransportError, adaptive::DataTransfer, signed_request,
 };
 use ring::hmac;
@@ -302,6 +302,7 @@ impl Remote {
     ) -> WireResult<Vec<u8>> {
         self.read_signed_part(self.signed(Method::GET, path, &[])?, bytes, read, stop)
             .await
+            .map(|(data, _)| data)
     }
 
     pub async fn get_storage_part(
@@ -311,7 +312,7 @@ impl Remote {
         bytes: usize,
         read: Duration,
         stop: &CancellationToken,
-    ) -> WireResult<Vec<u8>> {
+    ) -> WireResult<(Vec<u8>, Timings)> {
         let mut request = self.signed(Method::GET, path, &[])?;
         request
             .headers_mut()
@@ -325,7 +326,7 @@ impl Remote {
         bytes: usize,
         read: Duration,
         stop: &CancellationToken,
-    ) -> WireResult<Vec<u8>> {
+    ) -> WireResult<(Vec<u8>, Timings)> {
         let mut output = Vec::with_capacity(bytes);
         let reply = self
             .wire
@@ -333,10 +334,11 @@ impl Remote {
             .await;
         self.bytes_in
             .fetch_add(output.len() as u64, Ordering::Relaxed);
-        if reply?.status != 200 || output.len() != bytes {
+        let reply = reply?;
+        if reply.status != 200 || output.len() != bytes {
             return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
         }
-        Ok(output)
+        Ok((output, reply.timings))
     }
 
     pub fn sign_evaluation(&self, record: Value) -> kvalah_core::Result<Value> {

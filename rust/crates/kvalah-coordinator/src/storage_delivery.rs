@@ -15,11 +15,46 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{collections::VecDeque, fs::File, time::Duration};
 
+const EVENT_WINDOW: usize = 8192;
+const EVENT_PAGE_LIMIT: usize = 256;
+
 #[derive(Default)]
 pub(super) struct Service {
     pin: Mutex<Option<Sha256Digest>>,
     active: Mutex<HashMap<DeviceId, Active>>,
-    events: Mutex<VecDeque<Value>>,
+    journal: Mutex<EventJournal>,
+}
+
+#[derive(Default)]
+struct EventJournal {
+    events: VecDeque<Value>,
+    cursor: u64,
+}
+
+impl EventJournal {
+    fn push(&mut self, mut event: Value) {
+        self.cursor += 1;
+        event["journal_seq"] = json!(self.cursor);
+        if self.events.len() == EVENT_WINDOW {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn page(&self, after: u64, limit: usize) -> Value {
+        let oldest = self.cursor + 1 - self.events.len() as u64;
+        let gap = after > self.cursor || after.saturating_add(1) < oldest;
+        let events = if gap {
+            Vec::new()
+        } else {
+            self.events
+                .iter()
+                .skip((after + 1 - oldest) as usize)
+                .take(limit.clamp(1, EVENT_PAGE_LIMIT))
+                .collect::<Vec<_>>()
+        };
+        json!({"oldest":oldest,"latest":self.cursor,"gap":gap,"events":events})
+    }
 }
 
 struct Active {
@@ -76,11 +111,7 @@ impl Service {
     }
 
     fn record(&self, event: Value) {
-        let mut events = self.events.lock().unwrap();
-        if events.len() == 8192 {
-            events.pop_front();
-        }
-        events.push_back(event);
+        self.journal.lock().unwrap().push(event);
     }
 }
 
@@ -397,7 +428,15 @@ impl Coordinator {
     }
 
     pub fn storage_observations(&self) -> Value {
-        json!(*self.storage_delivery.events.lock().unwrap())
+        json!(self.storage_delivery.journal.lock().unwrap().events)
+    }
+
+    pub fn storage_observation_page(&self, after: u64, limit: usize) -> Value {
+        self.storage_delivery
+            .journal
+            .lock()
+            .unwrap()
+            .page(after, limit)
     }
 
     pub async fn cancel_storage(&self, id: AssignmentId) -> Result<Value> {
@@ -653,5 +692,68 @@ impl Coordinator {
             .expect("fixed Storage response");
         reply.extensions_mut().insert(permit);
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    #[test]
+    fn the_4096_part_layout_fits_a_signed_control_reply() {
+        use base64::engine::general_purpose::STANDARD;
+        use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+
+        let part = Artifact {
+            sha256: sha256(b"metadata fixture part"),
+            bytes: 512 << 10,
+        };
+        let layout = StreamLayout {
+            sha256: sha256(b"metadata fixture artifact"),
+            bytes: MAX_BYTES,
+            chunk_bytes: part.bytes,
+            parts: vec![part; 4096],
+        };
+        let key = SigningKey::from_bytes(&[23; 32]).to_pkcs8_der().unwrap();
+        let identity =
+            LabIdentity::from_pkcs8("proj-000000000001".into(), &STANDARD.encode(key.as_bytes()))
+                .unwrap();
+        let job = Job {
+            binding: Binding {
+                id: uuid().unwrap().parse().unwrap(),
+                device: format!("dev-{}", "11".repeat(16)).parse().unwrap(),
+                device_key: sha256(b"fixture key"),
+                project: identity.project.clone(),
+                peer: sha256(b"fixture peer"),
+                artifact: layout.sha256,
+                layout: layout.digest().unwrap(),
+            },
+            first_lease_expires: 120_000,
+            deadline: 3_600_000,
+            layout,
+        };
+        job.validate().unwrap();
+        let envelope = serde_json::to_vec(&sign(&identity, JOB_KIND, &job).unwrap()).unwrap();
+        assert!(envelope.len() < 512 << 10);
+        let key = PublicIdentity::from_spki_b64(&identity.public).unwrap();
+        assert_eq!(
+            verify_envelope(&envelope, &key).unwrap().kind(),
+            &EnvelopeKind::Manifest
+        );
+    }
+
+    #[test]
+    fn storage_observation_pages_detect_wrap_and_stale_process_cursors() {
+        let mut journal = EventJournal::default();
+        for _ in 0..EVENT_WINDOW + 3 {
+            journal.push(json!({"event":"accepted_part"}));
+        }
+        assert_eq!(journal.page(0, 10)["gap"], true);
+        assert_eq!(journal.page(journal.cursor + 1, 10)["gap"], true);
+        let page = journal.page(3, usize::MAX);
+        assert_eq!(page["gap"], false);
+        assert_eq!(page["events"].as_array().unwrap().len(), EVENT_PAGE_LIMIT);
+        assert_eq!(page["events"][0]["journal_seq"], 4);
+        assert_eq!(journal.page(journal.cursor, 1)["events"], json!([]));
     }
 }

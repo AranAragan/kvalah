@@ -176,6 +176,11 @@ enum Command {
         id: AssignmentId,
     },
     StorageObservations,
+    StorageObservationPage {
+        after: u64,
+        limit: usize,
+    },
+    StorageTraffic,
     ReadPeer {
         request: Box<FetchPart>,
     },
@@ -309,7 +314,12 @@ fn decode(input: &str) -> Result<Vec<u8>> {
         .map_err(|_| error(ErrorCode::InvalidSchema, "invalid local base64"))
 }
 
-async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>) -> Result<Value> {
+async fn command(
+    app: &Coordinator,
+    command: Command,
+    clock: Option<&AtomicU64>,
+    traffic: Option<&TrafficController>,
+) -> Result<Value> {
     match command {
         Command::StoragePublish { file, chunk_bytes } => {
             if !file.is_absolute() || !file.is_file() {
@@ -331,6 +341,20 @@ async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>)
         Command::StorageStatus { id } => app.storage_status(id).await,
         Command::StorageCancel { id } => app.cancel_storage(id).await,
         Command::StorageObservations => Ok(app.storage_observations()),
+        Command::StorageObservationPage { after, limit } => {
+            Ok(app.storage_observation_page(after, limit))
+        }
+        Command::StorageTraffic => {
+            let snapshot = traffic.map(|controller| {
+                let (rate, released, reason) = controller.observation();
+                json!({"automatic":controller.is_automatic(),"rate_bytes_s":rate,
+                    "released_bytes":released,"reason":reason})
+            });
+            Ok(
+                json!({"pacer":snapshot,"maximum_job_ms":kvalah_storage::delivery::MAX_JOB_MS,
+                "maximum_bytes":kvalah_storage::delivery::MAX_BYTES}),
+            )
+        }
         Command::ReadPeer { request } => {
             let r = *request;
             if url::Url::parse(&r.peer.endpoint)
@@ -628,6 +652,7 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let app = Coordinator::open(isolated, tie, clock).await?;
+    let traffic = server.traffic().cloned();
     let stop = CancellationToken::new();
     let service = tokio::spawn(app.clone().serve(server, stop.clone()));
     println!(
@@ -639,7 +664,7 @@ async fn run() -> Result<()> {
             .map_err(|_| error(ErrorCode::InvalidSchema, "invalid local command"));
         let shutting = matches!(parsed, Ok(Command::Shutdown));
         let reply = match parsed {
-            Ok(action) => command(&app, action, injected.as_deref()).await,
+            Ok(action) => command(&app, action, injected.as_deref(), traffic.as_ref()).await,
             Err(e) => Err(e),
         };
         println!(
