@@ -160,14 +160,16 @@ try{
         break;
       }
     }
-    if(status.ready){
+    // Once enrolled, keep probing the signed Control path even when Python
+    // readiness expires during a file-only transfer.
+    if(ready){
       const group=!transfer||transfer.phase!=='downloading' ?
         ids.length===0&&idle<startup.samples?'idle':null :
         ids[0]===transfer.id&&loaded<startup.samples?'loaded':null;
       if(group){
         const value=await worker.send({op:'storage_control_probe'});
         log('control_rtt',{group,rtt_ms:value.rtt_ms??null,code:value.probe_error??null,
-          id:transfer?.id??null});
+          id:transfer?.id??null,runtime_ready:status.ready,connected:status.connected});
         if(Number.isFinite(value.rtt_ms)){
           if(group==='idle')idle++;
           else loaded++;
