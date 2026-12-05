@@ -393,7 +393,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "wall clock diagnostic for the local timer scheduler"]
     async fn measure_automatic_frame_pacing() {
         for setting in [56_000, 80_000, 160_000] {
             let controller =

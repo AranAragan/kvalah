@@ -105,6 +105,12 @@ jobs:
       - name: Install isolated CPU test environment
         run: |
           python -m pip install --disable-pip-version-check numpy==2.3.5 safetensors==0.8.0 transformers==5.24.1 tokenizers==0.23.3 Jinja2==3.1.6 MarkupSafe==3.0.3
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --disable-pip-version-check torch==2.11.0
+          else
+            python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          fi
+          python -c "import torch; assert torch.version.cuda is None"
           python -c "from transformers import AutoTokenizer; t=AutoTokenizer.from_pretrained('rust/apps/kvalah-daemon/fixtures', local_files_only=True); assert len(t.apply_chat_template([{'role':'user','content':'Привет'}],tokenize=True,return_dict=False))==2"
           python -c "import sys; print('KVALAH_RUST02_PYTHON='+sys.executable)" >> "$GITHUB_ENV"
           npm ci
@@ -236,11 +242,6 @@ jobs:
       - name: Signed managed CPU training and paired Quality Gate
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = macOS ]; then
-            python -m pip install --disable-pip-version-check torch==2.11.0
-          else
-            python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
-          fi
           ext=""
           if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
           export KVALAH_COMPUTE_PYTHON="$KVALAH_RUST02_PYTHON" CUDA_VISIBLE_DEVICES=-1
