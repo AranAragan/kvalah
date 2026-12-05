@@ -150,7 +150,15 @@ function physicalStart(){
       'IFS= read -r boot; test -n "$boot"; test "${#boot}" -le 32768',
       'printf %s "$boot" > "$root/startup.json"',
       `/usr/bin/nohup '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt" &`,
-      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s"}\n' "$!" "$actual"`,
+      'pid=$!',
+      // Keep the bootstrap session until the Worker saves its initial pairing.
+      // Approval and all later Worker activity happen after this session exits.
+      'for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do',
+      '  if test -f "$root/profile/worker-enrollment.json" || ! /bin/kill -0 "$pid" 2>/dev/null; then break; fi',
+      '  /bin/sleep 1',
+      'done',
+      'paired=false; if test -f "$root/profile/worker-enrollment.json"; then paired=true; fi',
+      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s","paired_before_detach":%s}\n' "$pid" "$actual" "$paired"`,
     ].join('\n'),JSON.stringify(startup)+'\n'));
     assert.equal(launched.worker_sha256,startup.binary_sha256);
     return launched;
@@ -336,10 +344,11 @@ try{
   result.stage='saved_profile_ready';
   log('registered_worker_ready',{device});
   if(bootstrapOnly){
-    await sleep(2000);
-    if(physical)await gatherPhysical();
-    const evidence=await readLines(receiver);
-    const probe=evidence.find(event=>event.kind==='bootstrap_control');
+    const probe=await wait(async()=>{
+      if(physical)await gatherPhysical();
+      const evidence=await readLines(receiver);
+      return evidence.find(event=>event.kind==='bootstrap_control');
+    },25_000,'registered Worker did not record its signed Control probe');
     assert.ok(Number.isFinite(probe?.rtt_ms),'registered Worker did not complete its signed Control probe');
     result.registration={status:'PASS',device,control_rtt_ms:probe.rtt_ms};
     result.stage='complete';
