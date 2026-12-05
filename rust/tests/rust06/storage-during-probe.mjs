@@ -8,7 +8,8 @@ import { eventually, lab } from '../rust04/lab.mjs';
 import { rustWorker, testIdentity, workerConfig } from '../rust05/worker-lab.mjs';
 
 const [coordinator, executable, python, output] = process.argv.slice(2);
-const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'kvalah-storage-probe-'));
+const temporary = fs.realpathSync(os.tmpdir());
+const directory = fs.mkdtempSync(path.join(temporary, 'kvalah-storage-probe-'));
 const report = [];
 
 async function run(coo, timing) {
@@ -61,15 +62,19 @@ for line in sys.stdin:
     await worker.stop();
     let assignment;
     if (timing === 'before-start') assignment = await queue();
-    worker = await rustWorker(executable, profile, { keys, config });
+    worker = await rustWorker(executable, profile, { keys, config, enabled: timing === 'periodic' });
     const requiredStarts = timing === 'periodic' ? 2 : 1;
     const probePid = await eventually(async () => {
       const snapshot = await worker.sample();
       return starts() >= requiredStarts && snapshot.python_pid;
     }, 'configured Python entered the blocking probe', 14000);
-    if (timing === 'periodic') assignment = await queue();
-    const outstanding = await coo.command({ op: 'storage_status', id: assignment.id });
-    assert.notEqual(outstanding.state, 'completed');
+    if (timing === 'periodic') {
+      assignment = await queue();
+    } else {
+      const outstanding = await coo.command({ op: 'storage_status', id: assignment.id });
+      assert.notEqual(outstanding.state, 'completed');
+      await worker.command({ op: 'enable', value: true });
+    }
     const snapshot = await eventually(async () => {
       const state = await coo.command({ op: 'storage_status', id: assignment.id });
       if (state.state !== 'completed') return false;
@@ -101,5 +106,6 @@ try {
   fs.writeFileSync(output, JSON.stringify({ status: 'PASS', cases: report }, null, 2) + '\n');
 } finally {
   await coo.stop();
+  assert.equal(path.dirname(fs.realpathSync(directory)), temporary);
   fs.rmSync(directory, { recursive: true, force: true });
 }

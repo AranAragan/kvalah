@@ -174,9 +174,10 @@ def loop_text_layers(model, *, start, end, passes,gate_parameters=None):
         root.layers=original
 
 
-def load_verified_model(model_dir, expected_digest, *, router=None, stage=None):
+def load_verified_model(model_dir, expected_digest, *, router=None, stage=None, permit_load=None):
     """Reuse the Compute NF4 loader on an existing on-disk model, after verifying its digest."""
     from .backends.torch_backend import TorchBackend
+    from .errors import SidecarError
     from .sidecar import verify_model
     from contextlib import nullcontext
 
@@ -185,7 +186,11 @@ def load_verified_model(model_dir, expected_digest, *, router=None, stage=None):
         raise ValueError("pinned model digest is required")
     with stage("loader_model_digest"):
         if verify_model({"model_dir":str(model_dir)})["files_digest"]!=expected_digest:
+            if permit_load is not None:
+                raise SidecarError("MODEL_UNVERIFIED", "local backbone does not match the pinned digest")
             raise ValueError("local backbone does not match the pinned digest")
+    if permit_load is not None:
+        permit_load()
     runtime=TorchBackend("cuda")
     with stage("load_weights_and_device_placement"):
         runtime.load(str(model_dir),{"layers":26,"rank":8,"alpha":16,"targets":{"q_proj":[3072,4096],"v_proj":[3072,1024]}})

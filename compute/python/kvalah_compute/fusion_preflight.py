@@ -163,7 +163,7 @@ def _run_windows_cuda(msg, *, permit, emit):
                 emit({"type": "memory_phase", "id": cid, "residency": residency})
                 start = time.perf_counter()
                 with trace.stage("model_acquire"):
-                    backend, warm = acquire(msg, permit, emit, stage=trace.stage)
+                    backend, warm = acquire(msg, permit, emit, stage=trace.stage, cuda_memory_probe=True)
                 if warm != (phase == 1):
                     raise SidecarError("INVALID_SCHEMA", "unexpected CUDA residency")
                 load = time.perf_counter() - start

@@ -24,7 +24,7 @@ export function workerConfig(python,mode='auto',pythonRoot='compute/python'){
       traffic_bytes:2**30,transfers:1}};
 }
 
-export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synthetic Worker',fault,evaluationFixture,sample=sensors}){
+export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synthetic Worker',fault,evaluationFixture,sample=sensors,enabled=true}){
   const child=spawn(binary,[pairing?'new':'open',path.resolve(profile)],{stdio:['pipe','pipe','pipe'],windowsHide:true});
   const exited=once(child,'exit');
   let diagnostics='';
@@ -38,7 +38,7 @@ export async function rustWorker(binary,profile,{keys,config,pairing,alias='Synt
     assert.ok(!reply.error,'Rust Worker rejected startup or command: '+reply.error);
     return reply;
   };
-  child.stdin.write(JSON.stringify({device:keys.device,pkcs8:keys.pkcs8,config,enabled:true,
+  child.stdin.write(JSON.stringify({device:keys.device,pkcs8:keys.pkcs8,config,enabled,
     sensors:sample(),pairing,alias,fault,evaluation_fixture:evaluationFixture})+'\n');
   let started;
   try{

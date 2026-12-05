@@ -229,6 +229,7 @@ jobs:
           examples="rust/target/release/examples"
           export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
           export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          PYTHONPATH=compute/python "$KVALAH_RUST02_PYTHON" -B compute/python/tests/check_cuda_preflight_authority.py
           node rust/tests/rust06/aggregation-parity.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-aggregation.json"
           node rust/tests/rust06/bench-b07.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-b07.json"
           node rust/tests/rust06/control-parity.mjs "$examples/control_lab$ext" "$RUST01_EVIDENCE/fusion-evaluation-protocol.json"
