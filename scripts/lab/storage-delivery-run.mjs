@@ -140,6 +140,29 @@ function physicalStart(){
   assert.match(cfg.stage,/^[a-z0-9-]{1,64}$/);
   if(remotePlatform==='darwin'){
     assert.match(cfg.node_bin,/^[/][A-Za-z0-9_./-]+$/);
+    const terminal=cfg.mac_launch==='terminal';
+    const terminalLauncher=Buffer.from([
+      '#!/bin/bash',
+      'set -eu',
+      'root=$(cd -- "$(dirname -- "$0")" && pwd -P)',
+      'printf "%s\n" "$$" > "$root/launcher.pid"',
+      `exec '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt"`,
+    ].join('\n')+'\n').toString('base64');
+    const launch=terminal?[
+      'test "$(/usr/bin/stat -f %Su /dev/console)" = "$(/usr/bin/id -un)"',
+      `printf %s '${terminalLauncher}' | /usr/bin/base64 -D > "$root/storage-lab.command"`,
+      '/bin/chmod u+x "$root/storage-lab.command"',
+      '/usr/bin/open -g -a /System/Applications/Utilities/Terminal.app "$root/storage-lab.command"',
+      'for attempt in 1 2 3 4 5 6 7 8 9 10; do',
+      '  if test -s "$root/launcher.pid"; then break; fi',
+      '  /bin/sleep 1',
+      'done',
+      'pid=$(/bin/cat "$root/launcher.pid")',
+      'case "$pid" in ""|*[!0-9]*) exit 1;; esac',
+    ]:[
+      `/usr/bin/nohup '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt" &`,
+      'pid=$!',
+    ];
     const launched=JSON.parse(ssh([
       'set -eu', 'umask 077',
       `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"`,
@@ -149,8 +172,7 @@ function physicalStart(){
       'test ! -e "$root/startup.json"',
       'IFS= read -r boot; test -n "$boot"; test "${#boot}" -le 32768',
       'printf %s "$boot" > "$root/startup.json"',
-      `/usr/bin/nohup '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt" &`,
-      'pid=$!',
+      ...launch,
       // Keep the bootstrap session until the Worker saves its initial pairing.
       // Approval and all later Worker activity happen after this session exits.
       'for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do',
@@ -158,7 +180,7 @@ function physicalStart(){
       '  /bin/sleep 1',
       'done',
       'paired=false; if test -f "$root/profile/worker-enrollment.json"; then paired=true; fi',
-      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s","paired_before_detach":%s}\n' "$pid" "$actual" "$paired"`,
+      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s","paired_before_detach":%s,"launch":"${terminal?'console_terminal':'ssh_nohup'}"}\n' "$pid" "$actual" "$paired"`,
     ].join('\n'),JSON.stringify(startup)+'\n'));
     assert.equal(launched.worker_sha256,startup.binary_sha256);
     return launched;
