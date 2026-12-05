@@ -128,6 +128,7 @@ pub(crate) struct Remote {
     pub training: AtomicBool,
     paced_fusion_upload: AtomicBool,
     pub evaluation: AtomicBool,
+    pub storage_delivery: AtomicBool,
     pub link_sampling: AtomicBool,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
@@ -179,6 +180,7 @@ impl Remote {
             training: AtomicBool::new(false),
             paced_fusion_upload: AtomicBool::new(false),
             evaluation: AtomicBool::new(false),
+            storage_delivery: AtomicBool::new(false),
             link_sampling: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
@@ -267,6 +269,14 @@ impl Remote {
                 .is_some_and(|v| v.iter().any(|feature| feature == "fusion-paced-upload-v1")),
             Ordering::Release,
         );
+        self.storage_delivery.store(
+            reply["features"].as_array().is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature == kvalah_storage::delivery::FEATURE)
+            }),
+            Ordering::Release,
+        );
         Ok(())
     }
 
@@ -290,7 +300,32 @@ impl Remote {
         read: Duration,
         stop: &CancellationToken,
     ) -> WireResult<Vec<u8>> {
-        let request = self.signed(Method::GET, path, &[])?;
+        self.read_signed_part(self.signed(Method::GET, path, &[])?, bytes, read, stop)
+            .await
+    }
+
+    pub async fn get_storage_part(
+        &self,
+        path: &str,
+        grant: &str,
+        bytes: usize,
+        read: Duration,
+        stop: &CancellationToken,
+    ) -> WireResult<Vec<u8>> {
+        let mut request = self.signed(Method::GET, path, &[])?;
+        request
+            .headers_mut()
+            .insert("x-kc-storage-grant", grant.parse().map_err(|_| invalid())?);
+        self.read_signed_part(request, bytes, read, stop).await
+    }
+
+    async fn read_signed_part(
+        &self,
+        request: Request<RequestBody>,
+        bytes: usize,
+        read: Duration,
+        stop: &CancellationToken,
+    ) -> WireResult<Vec<u8>> {
         let mut output = Vec::with_capacity(bytes);
         let reply = self
             .wire

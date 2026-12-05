@@ -4,7 +4,9 @@ use kvalah_coordinator::{
     Clock, Coordinator, EvaluationRequest, ExperimentPlan, LabIdentity, RoundStage,
     TrainingRequest, system_clock,
 };
-use kvalah_core::{DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256Digest};
+use kvalah_core::{
+    AssignmentId, DeviceId, ErrorCode, ExperimentId, KvalahError, Result, Sha256Digest,
+};
 use kvalah_protocol::hash::sha256;
 use kvalah_scheduler::RoundContract;
 use kvalah_security::{PublicIdentity, SyntheticSecretStore};
@@ -157,6 +159,23 @@ async fn receive_peer(r: ReceivePeer, staging: &Path) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    StoragePublish {
+        file: PathBuf,
+        chunk_bytes: u64,
+    },
+    StorageEnqueue {
+        device: DeviceId,
+        artifact: Sha256Digest,
+        layout: Sha256Digest,
+        window: kvalah_storage::delivery::Window,
+    },
+    StorageStatus {
+        id: AssignmentId,
+    },
+    StorageCancel {
+        id: AssignmentId,
+    },
+    StorageObservations,
     ReadPeer {
         request: Box<FetchPart>,
     },
@@ -292,6 +311,26 @@ fn decode(input: &str) -> Result<Vec<u8>> {
 
 async fn command(app: &Coordinator, command: Command, clock: Option<&AtomicU64>) -> Result<Value> {
     match command {
+        Command::StoragePublish { file, chunk_bytes } => {
+            if !file.is_absolute() || !file.is_file() {
+                return Err(error(
+                    ErrorCode::InvalidSchema,
+                    "Storage needs an explicit local file",
+                ));
+            }
+            let file = File::open(file)
+                .map_err(|_| error(ErrorCode::NotFound, "Storage file unavailable"))?;
+            app.publish_storage(file, chunk_bytes).await
+        }
+        Command::StorageEnqueue {
+            device,
+            artifact,
+            layout,
+            window,
+        } => app.enqueue_storage(device, artifact, layout, window).await,
+        Command::StorageStatus { id } => app.storage_status(id).await,
+        Command::StorageCancel { id } => app.cancel_storage(id).await,
+        Command::StorageObservations => Ok(app.storage_observations()),
         Command::ReadPeer { request } => {
             let r = *request;
             if url::Url::parse(&r.peer.endpoint)
@@ -561,11 +600,12 @@ async fn run() -> Result<()> {
         )
         .await?;
         peer.replicate(&r.checkpoint, source).await?;
+        let registration = peer.registration(format!("https://{endpoint}")).await?;
         let stop = CancellationToken::new();
         let service = tokio::spawn(peer.serve(server, stop.clone()));
         println!(
             "{}",
-            json!({"ready":true,"endpoint":format!("https://{endpoint}"),"fingerprint":fp})
+            json!({"ready":true,"endpoint":format!("https://{endpoint}"),"fingerprint":fp,"replica":registration})
         );
         while let Some(line) = next(&mut input).await? {
             if matches!(

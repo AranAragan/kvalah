@@ -1,0 +1,552 @@
+//! Receive Coordinator-owned Storage assignments under the enrolled session.
+use super::*;
+use crate::{
+    artifact::{wire_error, with_live_authority},
+    execution::TrainingDemand,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use kvalah_core::{AssignmentId, Sha256Digest};
+use kvalah_governor::ResourcePermit;
+use kvalah_protocol::{dto::Backend, hash::sha256};
+use kvalah_scheduler::Workload;
+use kvalah_security::{EnvelopeKind, verify_envelope};
+use kvalah_storage::{
+    Artifact, StreamEvent,
+    delivery::{BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES},
+};
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+const SLOT: &str = "storage-delivery";
+const EVENT_LIMIT: usize = 1024;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub id: AssignmentId,
+    pub artifact: Sha256Digest,
+    pub layout: Sha256Digest,
+    pub bytes: u64,
+    pub first_lease_expires: u64,
+    pub started_at: u64,
+    pub phase: &'static str,
+    pub error: Option<String>,
+    pub generation: u64,
+    pub grant_sequence: u64,
+    pub requests: u64,
+    pub received_bytes: u64,
+    pub durable_bytes: u64,
+    pub durable: Vec<usize>,
+    pub reused: Vec<usize>,
+    pub events: VecDeque<Value>,
+    pub event_sequence: u64,
+    #[cfg(feature = "fault-injection")]
+    pub expired_grant_result: Option<String>,
+}
+
+impl Report {
+    fn new(job: &Job) -> Self {
+        Self {
+            id: job.binding.id.clone(),
+            artifact: job.binding.artifact,
+            layout: job.binding.layout,
+            bytes: job.layout.bytes,
+            first_lease_expires: job.first_lease_expires,
+            started_at: wall_ms(),
+            phase: "downloading",
+            error: None,
+            generation: 0,
+            grant_sequence: 0,
+            requests: 0,
+            received_bytes: 0,
+            durable_bytes: 0,
+            durable: Vec::with_capacity(job.layout.parts.len()),
+            reused: Vec::new(),
+            events: VecDeque::new(),
+            event_sequence: 0,
+            #[cfg(feature = "fault-injection")]
+            expired_grant_result: None,
+        }
+    }
+
+    fn event(&mut self, mut event: Value) {
+        if self.events.len() == EVENT_LIMIT {
+            self.events.pop_front();
+        }
+        event["at"] = json!(wall_ms());
+        self.event_sequence += 1;
+        event["serial"] = json!(self.event_sequence);
+        self.events.push_back(event);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Observation {
+    last: Arc<Mutex<Option<Report>>>,
+    acknowledged: Arc<Mutex<Option<AssignmentId>>>,
+}
+
+impl Observation {
+    pub(super) fn report(&self) -> Option<Report> {
+        self.last.lock().unwrap().clone()
+    }
+
+    pub(super) fn heartbeat(&self) -> Option<Value> {
+        let locked = self.last.lock().unwrap();
+        let report = locked.as_ref()?;
+        Some(
+            json!({"id":report.id,"phase":report.phase,"generation":report.generation,
+            "received_bytes":report.received_bytes,"durable_bytes":report.durable_bytes}),
+        )
+    }
+
+    fn update(&self, update: impl FnOnce(&mut Report)) {
+        if let Some(report) = self.last.lock().unwrap().as_mut() {
+            update(report);
+        }
+    }
+
+    fn durable(&self, event: StreamEvent) {
+        self.update(|report| {
+            let (index, bytes, state) = match event {
+                StreamEvent::Reused { index, bytes } => {
+                    report.reused.push(index);
+                    (index, bytes, "reused")
+                }
+                StreamEvent::Durable { index, bytes } => (index, bytes, "durable"),
+            };
+            report.durable.push(index);
+            report.durable_bytes += bytes;
+            report.event(json!({"event":state,"index":index,"bytes":bytes}));
+        });
+    }
+
+    fn grant(&self, grant: &Grant) {
+        self.update(|report| {
+            report.grant_sequence = grant.sequence;
+            report.generation = grant.generation;
+            report.event(
+                json!({"event":"grant","sequence":grant.sequence,"generation":grant.generation,
+                "expires":grant.expires,"lease_expires":grant.lease_expires}),
+            );
+        });
+    }
+}
+
+struct VerifiedGrant {
+    grant: Grant,
+    header: String,
+    until: Instant,
+    lease_until: Instant,
+}
+
+impl VerifiedGrant {
+    fn verify(
+        worker: &Worker,
+        signed: &Value,
+        authority: &kvalah_security::PublicIdentity,
+        job: &Job,
+        session: &SessionId,
+    ) -> Result<Self> {
+        let grant: Grant = manifest(signed, authority, GRANT_KIND)?;
+        let server_now = worker.remote.now();
+        if grant.binding != job.binding
+            || &grant.session != session
+            || grant.issued > server_now.saturating_add(5_000)
+        {
+            return Err(failure(
+                ErrorCode::ForbiddenScope,
+                "Storage grant belongs to another session",
+            ));
+        }
+        let now = server_now.max(grant.issued);
+        grant.validate(now, job.deadline)?;
+        let start = Instant::now();
+        let header = URL_SAFE_NO_PAD.encode(encoded(signed)?);
+        let until = start + Duration::from_millis(grant.expires - now);
+        let lease_until = start + Duration::from_millis(grant.lease_expires - now);
+        Ok(Self {
+            grant,
+            header,
+            until,
+            lease_until,
+        })
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        self.lease_until
+            .checked_duration_since(Instant::now())
+            .filter(|v| !v.is_zero())
+            .ok_or_else(|| failure(ErrorCode::LeaseExpired, "Storage assignment expired"))
+    }
+}
+
+struct Transfer<'a> {
+    job: &'a Job,
+    authority: &'a kvalah_security::PublicIdentity,
+    session: &'a SessionId,
+    latest: Mutex<Arc<VerifiedGrant>>,
+    cancel: CancellationToken,
+}
+
+impl Transfer<'_> {
+    fn current(&self) -> Arc<VerifiedGrant> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    fn target(&self, action: &str) -> String {
+        format!("{BASE}/{}/{action}", self.job.binding.id)
+    }
+}
+
+fn encoded(value: &Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(value)
+        .map_err(|_| failure(ErrorCode::InvalidSchema, "invalid Storage envelope"))
+}
+
+fn manifest<T: DeserializeOwned>(
+    signed: &Value,
+    authority: &kvalah_security::PublicIdentity,
+    kind: &str,
+) -> Result<T> {
+    let sealed = verify_envelope(&encoded(signed)?, authority)?;
+    let value: Value = serde_json::from_slice(sealed.canonical_payload())
+        .map_err(|_| failure(ErrorCode::InvalidSchema, "invalid signed Storage document"))?;
+    if sealed.kind() != &EnvelopeKind::Manifest || value["kind"] != kind {
+        return Err(failure(
+            ErrorCode::ForbiddenScope,
+            "incorrect Storage document scope",
+        ));
+    }
+    serde_json::from_value(value["payload"].clone())
+        .map_err(|_| failure(ErrorCode::InvalidSchema, "invalid signed Storage payload"))
+}
+
+fn matches_receipt(receipt: &Value, job: &Job) -> bool {
+    receipt["state"] == "completed"
+        && receipt["id"] == job.binding.id.as_str()
+        && receipt["artifact"] == json!(job.binding.artifact)
+        && receipt["layout"] == json!(job.binding.layout)
+        && receipt["bytes"] == job.layout.bytes
+}
+
+impl Worker {
+    /// Signed Control-lane round trip for an already enrolled Worker.
+    pub async fn storage_control_rtt(&self) -> Result<f64> {
+        self.session()?;
+        let start = Instant::now();
+        let state = self.remote.get("/v2/devices/state", &self.stop).await?;
+        if state["state"] != "active" {
+            return Err(failure(
+                ErrorCode::NotOwner,
+                "Worker is not enrolled and active",
+            ));
+        }
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn enable_storage_expiry_probe(&self) {
+        self.prove_storage_expiry.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn work_storage(&self) -> Result<Option<u64>> {
+        if !self.admission().run || self.allow_transfer(0).is_err() {
+            return Ok(None);
+        }
+        let session = self.session()?;
+        let acknowledged = self.storage_delivery.acknowledged.lock().unwrap().clone();
+        let reply = self
+            .remote
+            .post(
+                &format!("{BASE}/claim"),
+                json!({"session_id":session,"acknowledged":acknowledged}),
+                &self.stop,
+            )
+            .await?;
+        if reply["task"].is_null() {
+            return Ok(None);
+        }
+        let authority = kvalah_security::PublicIdentity::from_spki_b64(&self.link.coordinator_key)?;
+        let job: Job = manifest(&reply["task"], &authority, JOB_KIND)?;
+        job.validate()?;
+        let peer: Sha256Digest = self
+            .link
+            .pin
+            .replace(':', "")
+            .to_ascii_lowercase()
+            .parse()?;
+        if job.binding.device != *self.device()
+            || job.binding.device_key != self.link.key_digest
+            || job.binding.project != self.link.project
+            || job.binding.peer != peer
+        {
+            return Err(failure(
+                ErrorCode::ForbiddenScope,
+                "Storage assignment is outside this enrollment",
+            ));
+        }
+        if matches_receipt(&reply["receipt"], &job) {
+            let store = self.store.artifact_staging(SLOT, MAX_BYTES)?;
+            let layout = job.layout.clone();
+            tokio::task::spawn_blocking(move || store.contents(&layout))
+                .await
+                .map_err(|_| {
+                    failure(ErrorCode::Unavailable, "Storage completion reader stopped")
+                })??;
+            let mut report = Report::new(&job);
+            report.phase = "committed";
+            report.durable_bytes = job.layout.bytes;
+            report.durable.extend(0..job.layout.parts.len());
+            report.event(json!({"event":"completion_replayed"}));
+            *self.storage_delivery.last.lock().unwrap() = Some(report);
+            *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id.clone());
+            return Ok(Some(500));
+        }
+        let grant = Arc::new(VerifiedGrant::verify(
+            self,
+            &reply["grant"],
+            &authority,
+            &job,
+            &session,
+        )?);
+        let permit = self.workload_permit(
+            TrainingDemand {
+                job: job.binding.id.as_str(),
+                backend: Backend::Mock,
+                model: None,
+                context: 0,
+                ram: (8 << 20) + 4 * job.layout.chunk_bytes,
+                disk: job.layout.bytes,
+                traffic: 0,
+                remaining_ms: grant.remaining()?.as_millis() as u64,
+            },
+            Workload::ModelTransfer,
+        )?;
+        *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
+        self.storage_delivery.grant(&grant.grant);
+        self.phase("STORAGE_DOWNLOADING", Some(job.binding.id.to_string()));
+        let transfer = Transfer {
+            job: &job,
+            authority: &authority,
+            session: &session,
+            latest: Mutex::new(grant.clone()),
+            cancel: self.stop.child_token(),
+        };
+        let result = self.receive_storage(&transfer, &permit, grant).await;
+        self.state
+            .lock()
+            .unwrap()
+            .governor
+            .release_quiesced(&permit);
+        self.storage_delivery.update(|report| match &result {
+            Ok(()) => {
+                report.phase = "committed";
+                report.event(json!({"event":"committed"}));
+            }
+            Err(error) => {
+                report.phase = if error.code() == "STOPPED" {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                };
+                report.error = Some(error.code().into());
+                report.event(json!({"event":report.phase,"code":error.code()}));
+            }
+        });
+        self.phase("IDLE", None);
+        match result {
+            Ok(()) => *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id),
+            Err(ref error) if error.code() == "STOPPED" => (),
+            Err(error) => return Err(error),
+        }
+        Ok(Some(500))
+    }
+
+    async fn receive_storage(
+        &self,
+        transfer: &Transfer<'_>,
+        permit: &ResourcePermit,
+        initial: Arc<VerifiedGrant>,
+    ) -> Result<()> {
+        let done = CancellationToken::new();
+        let data = async {
+            let received = self.stage_storage(transfer).await;
+            done.cancel();
+            received
+        };
+        let control = async {
+            let result = self
+                .keep_storage_live(transfer, permit, &done, initial)
+                .await;
+            if result.is_err() {
+                transfer.cancel.cancel();
+            }
+            result
+        };
+        let (staged, renewed) = tokio::join!(data, control);
+        renewed?;
+        staged?;
+        let grant = transfer.current();
+        grant.remaining()?;
+        self.allow_transfer(0)?;
+        let binding = &transfer.job.binding;
+        let finished = self.remote.post(&transfer.target("complete"),json!({
+            "session_id":transfer.session,"generation":grant.grant.generation,"artifact":binding.artifact,
+            "layout":binding.layout,"bytes":transfer.job.layout.bytes,
+        }),&transfer.cancel).await?;
+        if !matches_receipt(&finished, transfer.job) {
+            return Err(failure(
+                ErrorCode::HashMismatch,
+                "unconfirmed Storage completion",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn stage_storage(&self, transfer: &Transfer<'_>) -> Result<()> {
+        let store = Arc::new(self.store.artifact_staging(SLOT, MAX_BYTES)?);
+        let observation = self.storage_delivery.clone();
+        let (_, file) = store
+            .receive_async_observed(
+                transfer.job.layout.clone(),
+                |index, part| self.storage_part(transfer, index, part),
+                move |event| observation.durable(event),
+            )
+            .await?;
+        drop(file);
+        Ok(())
+    }
+
+    async fn storage_part(
+        &self,
+        transfer: &Transfer<'_>,
+        index: usize,
+        part: Artifact,
+    ) -> Result<Vec<u8>> {
+        let path = transfer.target(&format!("parts/{index}"));
+        let read = self.remote.data.read(part.bytes as usize, Duration::MAX, &transfer.cancel, |read| {
+            let path = &path;
+            async move {
+                let grant = transfer.current();
+                let time = grant.until.saturating_duration_since(Instant::now());
+                if time.is_zero() {
+                    return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
+                }
+                self.authorize_transfer(part.bytes).await.map_err(wire_error)?;
+                self.storage_delivery.update(|report| {
+                    report.requests += 1;
+                    report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence}));
+                });
+                let request = self.remote.get_storage_part(path,&grant.header,part.bytes as usize,read,&transfer.cancel);
+                let content = tokio::time::timeout_at(tokio::time::Instant::from_std(grant.until),request).await
+                    .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE"))?
+                    .map_err(|error| if error.code == "LEASE_EXPIRED" {
+                        TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
+                    } else { error })?;
+                if sha256(&content) != part.sha256 {
+                    return Err(TransportError::new(Diagnostic::Unknown,"HASH_MISMATCH"));
+                }
+                self.storage_delivery.update(|report| {
+                    report.received_bytes += part.bytes;
+                    report.event(json!({"event":"received","index":index,"bytes":part.bytes}));
+                });
+                Ok(content)
+            }
+        });
+        with_live_authority(&|| transfer.current().remaining(), read).await
+    }
+
+    async fn keep_storage_live(
+        &self,
+        transfer: &Transfer<'_>,
+        permit: &ResourcePermit,
+        done: &CancellationToken,
+        initial: Arc<VerifiedGrant>,
+    ) -> Result<()> {
+        let interval = Duration::from_millis(
+            ((initial.grant.expires - initial.grant.issued) / 4).clamp(200, 2000),
+        );
+        #[cfg(feature = "fault-injection")]
+        let mut probed = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = done.cancelled() => return Ok(()),
+                _ = transfer.cancel.cancelled() => return Err(failure(ErrorCode::Stopped,"Storage stopped")),
+                _ = tokio::time::sleep(interval) => (),
+            }
+            let current = transfer.current();
+            let remaining = current.remaining()?;
+            self.allow_transfer(0)?;
+            let at = self.moment();
+            {
+                let mut state = self.state.lock().unwrap();
+                if !state.governor.resource_active(permit, at)
+                    || !state.governor.renew_resources(
+                        permit,
+                        at,
+                        at.monotonic_ms + (remaining.as_millis() as u64).min(120_000),
+                    )
+                {
+                    return Err(failure(ErrorCode::Paused, "Storage resources withdrawn"));
+                }
+            }
+            let renew_target = transfer.target("renew");
+            let renewed = tokio::select! {
+                biased;
+                _ = done.cancelled() => return Ok(()),
+                reply = tokio::time::timeout(remaining,self.remote.post(&renew_target,
+                    json!({"session_id":transfer.session,"generation":current.grant.generation}),&transfer.cancel)) => reply,
+            };
+            let reply = match renewed {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) if error.code == "UNAVAILABLE" || error.code == "RATE_LIMITED" => {
+                    continue;
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(failure(ErrorCode::LeaseExpired, "Storage renewal expired")),
+            };
+            let grant = Arc::new(VerifiedGrant::verify(
+                self,
+                &reply["grant"],
+                transfer.authority,
+                transfer.job,
+                transfer.session,
+            )?);
+            if grant.grant.generation != current.grant.generation
+                || grant.grant.sequence <= current.grant.sequence
+                || grant.grant.lease_expires < current.grant.lease_expires
+            {
+                return Err(failure(
+                    ErrorCode::ForbiddenScope,
+                    "regressive Storage grant",
+                ));
+            }
+            self.storage_delivery.grant(&grant.grant);
+            *transfer.latest.lock().unwrap() = grant;
+            #[cfg(feature = "fault-injection")]
+            if !probed
+                && self.prove_storage_expiry.load(Ordering::Acquire)
+                && Instant::now() > initial.until + Duration::from_millis(100)
+            {
+                let first = &transfer.job.layout.parts[0];
+                let probe = self
+                    .remote
+                    .get_storage_part(
+                        &transfer.target("parts/0"),
+                        &initial.header,
+                        first.bytes as usize,
+                        Duration::from_secs(2),
+                        &transfer.cancel,
+                    )
+                    .await;
+                let code = probe.map_or_else(|error| error.code, |_| "UNEXPECTED_SUCCESS".into());
+                self.storage_delivery.update(|report| {
+                    report.expired_grant_result = Some(code.clone());
+                    report.event(json!({"event":"expired_grant_probe","code":code,"sequence":initial.grant.sequence}));
+                });
+                probed = true;
+            }
+        }
+    }
+}

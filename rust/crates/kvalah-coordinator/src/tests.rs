@@ -15,6 +15,211 @@ fn identity() -> LabIdentity {
 }
 
 #[tokio::test]
+async fn storage_renewal_fences_expires_and_preserves_the_assigned_geometry() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use http::HeaderMap;
+    use kvalah_core::{AssignmentId, DeviceId};
+    use kvalah_storage::delivery::Window;
+    use serde_json::json;
+    use std::{fs::File, sync::atomic::AtomicU64};
+
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = Profile::create(&temp.path().join("storage"), Backend::Rust).unwrap();
+    let clock = Arc::new(AtomicU64::new(500_000));
+    let main_clock = clock.clone();
+    let app = Coordinator::open(
+        profile,
+        identity(),
+        Arc::new(move || main_clock.load(Ordering::Acquire)),
+    )
+    .await
+    .unwrap();
+    app.storage_delivery.bind(sha256(b"fixture tls"));
+    let device: DeviceId = format!("dev-{}", "21".repeat(16)).parse().unwrap();
+    let other: DeviceId = format!("dev-{}", "22".repeat(16)).parse().unwrap();
+    let owner = device.clone();
+    let ro_key = identity().public;
+    app.write(move |tx| {
+        tx.execute(
+            "INSERT INTO devices(id,public_key,alias,state,created_at) VALUES (?,?,?,'active',0)",
+            params![owner.as_str(), ro_key, "storage-test"],
+        )
+        .map_err(sql_error)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let path = temp.path().join("synthetic-source");
+    std::fs::write(&path, vec![8; (4 << 20) + 1]).unwrap();
+    let coarse = app
+        .publish_storage(File::open(&path).unwrap(), 4 << 20)
+        .await
+        .unwrap();
+    let fine = app
+        .publish_storage(File::open(&path).unwrap(), 512 << 10)
+        .await
+        .unwrap();
+    assert_eq!(coarse["artifact"], fine["artifact"]);
+    assert_ne!(coarse["layout"], fine["layout"]);
+    let queued = app
+        .enqueue_storage(
+            device.clone(),
+            fine["artifact"].as_str().unwrap().parse().unwrap(),
+            fine["layout"].as_str().unwrap().parse().unwrap(),
+            Window {
+                grant_ms: 3000,
+                lease_ms: 5000,
+                job_ms: 30_000,
+            },
+        )
+        .await
+        .unwrap();
+    let id: AssignmentId = queued["id"].as_str().unwrap().parse().unwrap();
+    let session = app.new_session(device.clone()).await.unwrap()["session_id"].clone();
+    let heartbeat =
+        |session: &Value| json!({"session_id":session,"capabilities":{"storage_delivery_v1":true}});
+    let body = |session: &Value| json!({"session_id":session,"generation":1});
+    assert_eq!(
+        app.claim_storage(device.clone(), body(&session))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ForbiddenScope
+    );
+    app.heartbeat(
+        device.clone(),
+        heartbeat(&session),
+        clock.load(Ordering::Acquire),
+    )
+    .await
+    .unwrap();
+    let first = app
+        .claim_storage(device.clone(), body(&session))
+        .await
+        .unwrap();
+    assert_eq!(
+        first["task"]["manifest"]["payload"]["layout"]["chunk_bytes"],
+        512 << 10
+    );
+    assert_eq!(
+        first["task"]["manifest"]["payload"]["first_lease_expires"],
+        505_000
+    );
+    let header = |grant: &Value| {
+        let mut fields = HeaderMap::new();
+        fields.insert(
+            "x-kc-storage-grant",
+            URL_SAFE_NO_PAD
+                .encode(canonical(grant).unwrap())
+                .parse()
+                .unwrap(),
+        );
+        fields
+    };
+    let old = header(&first["grant"]);
+    assert_eq!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &old)
+            .await
+            .unwrap()
+            .body()
+            .len(),
+        512 << 10
+    );
+    assert_eq!(
+        app.read_storage_part(other, id.clone(), 0, &old)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotOwner
+    );
+    clock.store(502_000, Ordering::Release);
+    let next = app
+        .renew_storage(device.clone(), id.clone(), body(&session))
+        .await
+        .unwrap();
+    assert_eq!(next["grant"]["manifest"]["payload"]["sequence"], 2);
+    clock.store(503_501, Ordering::Release);
+    assert_eq!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &old)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseExpired
+    );
+    let next = app
+        .renew_storage(device.clone(), id.clone(), body(&session))
+        .await
+        .unwrap();
+    let current = header(&next["grant"]);
+    clock.store(505_101, Ordering::Release);
+    assert!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &current)
+            .await
+            .is_ok()
+    );
+    let replacement = app.new_session(device.clone()).await.unwrap()["session_id"].clone();
+    assert_eq!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &current)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::SessionSuperseded
+    );
+    app.heartbeat(
+        device.clone(),
+        heartbeat(&replacement),
+        clock.load(Ordering::Acquire),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.renew_storage(device.clone(), id.clone(), body(&replacement))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::SessionSuperseded
+    );
+    let rebound = app
+        .claim_storage(device.clone(), body(&replacement))
+        .await
+        .unwrap();
+    assert_eq!(
+        first["task"], rebound["task"],
+        "the original assignment remains immutable"
+    );
+    assert_eq!(rebound["grant"]["manifest"]["payload"]["generation"], 2);
+    let current = header(&rebound["grant"]);
+    assert!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &current)
+            .await
+            .is_ok()
+    );
+    app.cancel_storage(id.clone()).await.unwrap();
+    assert_eq!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &current)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stopped
+    );
+    assert_eq!(
+        app.renew_storage(device.clone(), id.clone(), body(&replacement))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Stopped
+    );
+    app.revoke_device(device.clone()).await.unwrap();
+    assert_eq!(
+        app.claim_storage(device, body(&replacement))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Revoked
+    );
+}
+
+#[tokio::test]
 async fn authority_writer_recovers_after_failed_transaction_and_stops_cleanly() {
     let temp = kvalah_platform::private_tempdir().unwrap();
     let profile = Profile::create(&temp.path().join("isolated"), Backend::Rust).unwrap();

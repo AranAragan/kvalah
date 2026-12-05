@@ -31,8 +31,7 @@ pub struct Registration {
 }
 
 pub fn layout_digest(layout: &StreamLayout) -> Result<Sha256Digest> {
-    layout.validate()?;
-    Ok(sha256(&canonical(layout)?))
+    layout.digest()
 }
 
 fn name_ok(value: &str) -> bool {
@@ -208,6 +207,41 @@ impl StoragePeer {
             })?
             .resolve()
             .await
+    }
+
+    /// Reconstruct a replica announcement from published, signed manifests.
+    pub async fn registration(&self, endpoint: String) -> Result<Registration> {
+        let persisted = self
+            .store
+            .read(Store::StoragePeer, |db| {
+                let mut rows = db
+                    .prepare(
+                        "SELECT m.envelope FROM kvalah_storage_replica_manifests_v1 m
+                JOIN kvalah_storage_replica_scope_v1 s ON m.hash=s.hash ORDER BY m.hash",
+                    )
+                    .map_err(sql_error)?;
+                rows.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(sql_error)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(sql_error)
+            })?
+            .resolve()
+            .await?;
+        let mut artifacts = Vec::with_capacity(persisted.len());
+        let mut layouts = HashMap::new();
+        for envelope in persisted {
+            let layout = decode_checkpoint(envelope.as_bytes(), &self.authority)?;
+            artifacts.push(layout.sha256);
+            layouts.insert(layout.sha256, layout.digest()?);
+        }
+        Registration {
+            id: self.id.clone(),
+            endpoint,
+            fingerprint: self.fingerprint.clone(),
+            artifacts,
+            layout_digests: layouts,
+        }
+        .validate()
     }
 
     pub async fn serve(

@@ -6,6 +6,7 @@ mod execution;
 mod fusion_evaluation;
 mod fusion_training;
 mod paths;
+mod storage_delivery;
 mod task;
 mod wire;
 
@@ -121,6 +122,9 @@ pub struct Config {
     /// Explicit local opt-in to evaluation-only work on a configured physical model.
     #[serde(default)]
     pub evaluation_model: Option<EvaluationModel>,
+    /// Participate in Coordinator-owned, scoped Storage downloads.
+    #[serde(default)]
+    pub storage_opt_in: bool,
     /// Optional measured uplink capacity for large result bodies.
     #[serde(default)]
     pub data_path_bps: Option<u64>,
@@ -163,6 +167,8 @@ pub struct Snapshot {
     pub renew_phases: [u64; 3],
     pub download_renew_retries: u64,
     pub fusion_upload_consent_cancellations: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_delivery: Option<storage_delivery::Report>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub charged_payload_bytes: u64,
@@ -220,6 +226,9 @@ pub struct Worker {
     training: Option<fusion_training::Lane>,
     evaluation: Option<fusion_evaluation::NativeLane>,
     fusion_consent: Mutex<Option<CancellationToken>>,
+    storage_delivery: storage_delivery::Observation,
+    #[cfg(feature = "fault-injection")]
+    prove_storage_expiry: AtomicBool,
     traffic_day: AtomicU64,
     #[cfg(feature = "fault-injection")]
     armed_fault: std::sync::atomic::AtomicU8,
@@ -291,6 +300,9 @@ impl Worker {
             training,
             evaluation,
             fusion_consent: Mutex::new(consent.then(|| stop.child_token())),
+            storage_delivery: storage_delivery::Observation::default(),
+            #[cfg(feature = "fault-injection")]
+            prove_storage_expiry: AtomicBool::new(false),
             config,
             link,
             remote,
@@ -434,6 +446,7 @@ impl Worker {
     pub fn snapshot(&self) -> Snapshot {
         let state = self.state.lock().unwrap();
         let mut result = state.snapshot.clone();
+        result.storage_delivery = self.storage_delivery.report();
         let now = wall_ms();
         if result
             .last_heartbeat_at_ms
@@ -758,6 +771,10 @@ impl Worker {
             }
             if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
                 lane.heartbeat(&mut report, &state, &self.config, probed);
+            }
+            if self.config.storage_opt_in {
+                report["capabilities"]["storage_delivery_v1"] = json!(true);
+                report["metrics"]["storage_delivery"] = json!(self.storage_delivery.heartbeat());
             }
             if let Some(lane) = &self.evaluation {
                 if let Some((sample, runtime)) = evaluation

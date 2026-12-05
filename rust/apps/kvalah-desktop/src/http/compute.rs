@@ -741,6 +741,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            storage_opt_in: false,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
@@ -1397,6 +1398,26 @@ impl DesktopCompute {
                     return Ok(invitation);
                 }
                 (&Method::POST, "lab/approve") => coordinator.approve_device(device(&input)?).await,
+                (&Method::POST, "lab/storage/enqueue") => {
+                    coordinator
+                        .enqueue_storage(
+                            device(&input)?,
+                            digest(&input, "artifact")?,
+                            digest(&input, "layout")?,
+                            decode(input["window"].clone())?,
+                        )
+                        .await
+                }
+                (&Method::POST, "lab/storage/status") => {
+                    coordinator
+                        .storage_status(decode(input["id"].clone())?)
+                        .await
+                }
+                (&Method::POST, "lab/storage/cancel") => {
+                    coordinator
+                        .cancel_storage(decode(input["id"].clone())?)
+                        .await
+                }
                 (&Method::POST, "lab/rename") => {
                     coordinator
                         .rename_device(device(&input)?, string(&input, "alias")?)

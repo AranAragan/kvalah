@@ -2,6 +2,7 @@ mod actor;
 mod backup;
 mod cas;
 mod chunks;
+pub mod delivery;
 pub mod desktop_inventory;
 mod directory;
 mod fence;
@@ -30,7 +31,7 @@ pub use outbox::{
 pub use replay::{PersistentReplay, ReplayContext};
 pub use schema::{FusionFeature, Migration, Store, catalog, logical_digest};
 pub use sqlite::{Diagnostics, ReadOnly, diagnostics, write_transaction};
-pub use stream_store::{StreamLayout, StreamReceipt, StreamStore, StreamTimings};
+pub use stream_store::{StreamEvent, StreamLayout, StreamReceipt, StreamStore, StreamTimings};
 pub use traffic::{TrafficCharge, account_traffic};
 
 use kvalah_core::{ErrorCode, KvalahError};

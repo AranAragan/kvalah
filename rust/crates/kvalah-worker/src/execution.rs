@@ -196,6 +196,12 @@ impl Worker {
     }
 
     async fn work_once(&self) -> Result<u64> {
+        if self.config.storage_opt_in
+            && self.remote.storage_delivery.load(Ordering::Acquire)
+            && let Some(delay) = self.work_storage().await?
+        {
+            return Ok(delay);
+        }
         #[cfg(feature = "fault-injection")]
         if let Some(fixture) = self.fixture_evaluation.get() {
             return self.work_evaluation_fixture(fixture).await;
@@ -570,6 +576,14 @@ impl Worker {
     }
 
     pub(super) fn training_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
+        self.workload_permit(req, Workload::Training)
+    }
+
+    pub(super) fn workload_permit(
+        &self,
+        req: TrainingDemand<'_>,
+        workload: Workload,
+    ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let fingerprint = state
@@ -585,7 +599,7 @@ impl Worker {
             (self.config.policy.min_free_ram_gib * (1_u64 << 30) as f64).ceil() as u64;
         let ram_bytes = req.ram;
         let requirement = Requirement {
-            workload: Workload::Training,
+            workload,
             backend: req.backend.clone(),
             runtime: Some(fingerprint),
             model: req.model,
@@ -600,7 +614,7 @@ impl Worker {
             approved: state.snapshot.ready,
             drained: false,
             consent: true,
-            allowed_workloads: vec![Workload::Training],
+            allowed_workloads: vec![workload],
             heartbeat_at: state.snapshot.last_heartbeat_at_ms,
             transport_age_ms: Some(0),
             backend: Some(req.backend),
@@ -650,6 +664,7 @@ impl Worker {
             resources: Resources {
                 cpu_millicores: (capacity.cpu_millicores * u64::from(cpu_budget) / 100).max(1),
                 ram_bytes,
+                transfers: u64::from(workload == Workload::ModelTransfer),
                 ..Resources::default()
             },
             priority: 0,

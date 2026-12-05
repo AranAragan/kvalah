@@ -24,12 +24,16 @@ struct Startup {
     fault: Option<kvalah_worker::FaultPoint>,
     #[cfg(feature = "fault-injection")]
     evaluation_fixture: Option<kvalah_worker::EvaluationFixture>,
+    #[cfg(feature = "fault-injection")]
+    #[serde(default)]
+    prove_expired_storage_grant: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Status,
+    StorageControlProbe,
     Sensors { sample: Sensors },
     Pause { value: bool },
     AdminPause { value: bool },
@@ -138,6 +142,10 @@ async fn run() -> Result<(), String> {
             .enable_evaluation_fixture(fixture)
             .map_err(|e| e.to_string())?;
     }
+    #[cfg(feature = "fault-injection")]
+    if startup.prove_expired_storage_grant {
+        worker.enable_storage_expiry_probe();
+    }
     let handle = tokio::spawn({
         let worker = worker.clone();
         async move { worker.run().await }
@@ -150,6 +158,14 @@ async fn run() -> Result<(), String> {
         match next::<Command>(&mut input).await {
             Ok(Some(Command::Status)) => {
                 println!("{}", json!({"status":worker.snapshot()}));
+                continue;
+            }
+            Ok(Some(Command::StorageControlProbe)) => {
+                let result = match worker.storage_control_rtt().await {
+                    Ok(rtt) => json!({"rtt_ms":rtt}),
+                    Err(error) => json!({"probe_error":error.code()}),
+                };
+                println!("{result}");
                 continue;
             }
             Ok(Some(Command::Sensors { sample })) => worker.set_sensors(sample),

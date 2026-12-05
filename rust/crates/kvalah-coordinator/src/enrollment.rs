@@ -235,6 +235,7 @@ impl Coordinator {
 
     pub async fn revoke_device(&self, id: DeviceId) -> Result<Value> {
         let at = self.now();
+        let storage = self.storage_delivery.clone();
         self.write(move |tx| {
             let changed = tx.execute("UPDATE devices SET state='revoked',revoked_at=?,revoke_reason='admin',session_id=NULL WHERE id=?",
                 params![at,id.as_str()]).map_err(sql_error)?;
@@ -244,12 +245,14 @@ impl Coordinator {
             tx.execute("DELETE FROM kvalah_coordinator_heartbeat_v1 WHERE device_id=?", [id.as_str()]).map_err(sql_error)?;
             audit(tx, at, "device.revoke", &json!({"id": id}))?;
             event(tx, at, ("warn","device.revoked"), (None,Some(id.as_str()),None), &Value::Null)?;
+            storage.close_device(&id);
             Ok(json!({"ok":true}))
         }).await
     }
 
     pub async fn drain_device(&self, id: DeviceId, drain: bool) -> Result<Value> {
         let at = self.now();
+        let storage = self.storage_delivery.clone();
         self.write(move |tx| {
             Device::get(tx,&id,true)?;
             tx.execute("UPDATE devices SET status=json_set(coalesce(status,'{}'),'$.drain',json(?)) WHERE id=?",
@@ -257,6 +260,9 @@ impl Coordinator {
             let code=if drain {"device.drain"} else {"device.undrain"};
             audit(tx,at,code,&json!({"id":id}))?;
             event(tx,at,("info",code),(None,Some(id.as_str()),None),&Value::Null)?;
+            if drain {
+                storage.close_device(&id);
+            }
             Ok(json!({"ok":true}))
         }).await
     }
@@ -291,6 +297,7 @@ impl Coordinator {
 
     pub(crate) async fn new_session(&self, id: DeviceId) -> Result<Value> {
         let at = self.now();
+        let storage = self.storage_delivery.clone();
         let sid: SessionId = hex_id::<12>("ses-")?.parse()?;
         self.write(move |tx| {
             let d = Device::get(tx,&id,true)?;
@@ -305,6 +312,7 @@ impl Coordinator {
             tx.execute("UPDATE kvalah_coordinator_task_session_v1 SET session_id=? WHERE task_id IN
                 (SELECT task_id FROM tasks WHERE device_id=? AND state='leased' AND lease_expires_at>?)",
                 params![sid.as_str(),id.as_str(),at]).map_err(sql_error)?;
+            storage.close_device(&id);
             Ok(json!({"session_id":sid,"state":d.state,"server_time":at,"heartbeat_s":10}))
         }).await
     }
@@ -445,6 +453,27 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
             if version == 1 { json!(1) } else { Value::Null },
         );
     }
+    let storage = &value["storage_delivery"];
+    if let Some(id) = storage["id"].as_str().filter(|id| crate::api::uuid(id))
+        && let Some(phase) = storage["phase"].as_str().filter(|phase| {
+            matches!(
+                *phase,
+                "downloading" | "committed" | "interrupted" | "cancelled"
+            )
+        })
+    {
+        let count = |key| {
+            storage[key]
+                .as_u64()
+                .filter(|n| *n <= kvalah_core::MAX_SAFE_INTEGER)
+        };
+        output.insert(
+            "storage_delivery".into(),
+            json!({"id":id,"phase":phase,
+            "generation":count("generation"),"received_bytes":count("received_bytes"),
+            "durable_bytes":count("durable_bytes")}),
+        );
+    }
     let unified = &value["unified_memory"];
     if unified["version"] == 1 {
         let available = unified["available_bytes"].as_u64();
@@ -497,6 +526,9 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
         "unified_memory":value["unified_memory"]==true,"fusion_evaluation_v1":value["fusion_evaluation_v1"]==true,
         "runtime_check":check,"fusion_reliable_v1":value["fusion_reliable_v1"]==true,"preflight_ok":value["preflight_ok"]==true,
         "preflight_max_length":context,"preflight_peak_bytes":value["preflight_peak_bytes"].as_u64().filter(|n| (1..=kvalah_core::MAX_SAFE_INTEGER).contains(n)),"variants":variants});
+    if value["storage_delivery_v1"] == true {
+        out["storage_delivery_v1"] = json!(true);
+    }
     if let Some(build) = value["app_build"].as_str().filter(|s| {
         !s.is_empty()
             && s.len() <= 80

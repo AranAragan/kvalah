@@ -43,6 +43,9 @@ pub enum Route<'a> {
     FusionGrant,
     FusionGrantPart(&'a str, &'a str),
     FusionGrantResult(&'a str),
+    StorageClaim,
+    StorageJob(&'a str, &'static str),
+    StoragePart(&'a str, usize),
     Unknown,
 }
 
@@ -106,6 +109,7 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::POST, "/v2/fusion/work/claim") => TrainingClaim,
         (&Method::POST, "/v2/fusion/work/calibration") => TrainingCalibration,
         (&Method::GET, "/v2/fusion/assignment") => FusionGrant,
+        (&Method::POST, "/v2/storage/claim") => StorageClaim,
         _ => {
             let components = path.split('/').take(9).collect::<Vec<_>>();
             match (method, &components[..]) {
@@ -188,6 +192,21 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
                 (&Method::PUT, ["", "v2", "fusion", "results", id]) if uuid(id) => {
                     FusionGrantResult(id)
                 }
+                (&Method::POST, ["", "v2", "storage", id, action]) if uuid(id) => match *action {
+                    "renew" => StorageJob(id, "renew"),
+                    "complete" => StorageJob(id, "complete"),
+                    _ => Unknown,
+                },
+                (&Method::GET, ["", "v2", "storage", id, "parts", index])
+                    if uuid(id)
+                        && !index.is_empty()
+                        && index.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    index
+                        .parse()
+                        .ok()
+                        .map_or(Unknown, |index| StoragePart(id, index))
+                }
                 _ => Unknown,
             }
         }
@@ -198,6 +217,7 @@ impl Route<'_> {
     fn ingress(self) -> Ingress {
         let body_limit = match self {
             Self::LinkSample => 1024,
+            Self::StoragePart(_, _) => 0,
             Self::Content(_) => MAX_UPDATE,
             Self::Part(_, _) | Self::TrainingUploadPart(_, _) => 4 * 1024 * 1024,
             Self::Training(_, "begin") => 256 * 1024,
@@ -217,6 +237,7 @@ impl Route<'_> {
                     | Self::Training(_, "complete")
                     | Self::FusionGrantPart(_, _)
                     | Self::FusionGrantResult(_)
+                    | Self::StoragePart(_, _)
             ),
             require_length: true,
             managed_upload: matches!(self, Self::TrainingUploadPart(_, _)),
@@ -237,6 +258,10 @@ impl Coordinator {
         stop: CancellationToken,
     ) -> io::Result<()> {
         let traffic = server.traffic().cloned();
+        self.storage_delivery
+            .bind(kvalah_core::Sha256Digest::from_bytes(
+                server.certificate_digest(),
+            ));
         self.automatic_transport.store(
             traffic
                 .as_ref()
@@ -331,6 +356,9 @@ impl Coordinator {
         let route = route(request.method(), path);
         if route == Live {
             let mut features = vec!["chunked-update-v1"];
+            if self.storage_delivery.bound() {
+                features.push(kvalah_storage::delivery::FEATURE);
+            }
             if traffic.is_some() {
                 features.push("adaptive-traffic-v1");
             }
@@ -563,6 +591,14 @@ impl Coordinator {
                     .header("x-kc-sha256", hash)
                     .body(Bytes::from(bytes))
                     .expect("fixed binary response"));
+            }
+            StorageClaim => self.claim_storage(device, body()?).await?,
+            StorageJob(id, "renew") => self.renew_storage(device, id.parse()?, body()?).await?,
+            StorageJob(id, "complete") => self.finish_storage(device, id.parse()?, body()?).await?,
+            StoragePart(id, index) => {
+                return self
+                    .read_storage_part(device, id.parse()?, index, request.headers())
+                    .await;
             }
             FusionGrant => self.legacy_fusion_assignment(device).await?,
             FusionGrantPart(id, hash) => {

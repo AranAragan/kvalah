@@ -296,6 +296,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            storage_opt_in: true,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {

@@ -13,6 +13,7 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
+use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     io,
@@ -36,6 +37,7 @@ use tokio_rustls::TlsAcceptor;
 pub struct LocalServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    certificate_digest: [u8; 32],
     limits: Limits,
     header_timeout: Duration,
     access: Access,
@@ -71,6 +73,22 @@ pub struct ServerCapacity {
     pub connections: usize,
     pub requests: usize,
     pub transfers: usize,
+}
+
+/// Bounds delivery of a response after its application authority was checked.
+#[derive(Clone)]
+pub struct TransferAuthority {
+    expires: tokio::time::Instant,
+    cancel: CancellationToken,
+}
+
+impl TransferAuthority {
+    pub fn new(lifetime: Duration, cancel: CancellationToken) -> Self {
+        Self {
+            expires: tokio::time::Instant::now() + lifetime,
+            cancel,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +158,7 @@ impl LocalServer {
         access: Access,
     ) -> Result<Self, TransportError> {
         limits.validate()?;
+        let certificate_digest = Sha256::digest(cert.as_ref()).into();
         let config = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|_| TransportError::local(Diagnostic::TlsError))?
@@ -149,6 +168,7 @@ impl LocalServer {
         Ok(Self {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
+            certificate_digest,
             header_timeout: limits.response,
             limits,
             access,
@@ -163,6 +183,10 @@ impl LocalServer {
 
     pub fn traffic(&self) -> Option<&TrafficController> {
         self.traffic.as_ref()
+    }
+
+    pub fn certificate_digest(&self) -> [u8; 32] {
+        self.certificate_digest
     }
 
     /// Shorten the HTTP/1 header deadline, which also covers idle keep-alive,
@@ -382,30 +406,43 @@ fn transfer_response(
     traffic: Option<TrafficController>,
 ) -> Response<HttpBody> {
     let (mut head, bytes) = reply.into_parts();
+    let authority = head.extensions.remove::<TransferAuthority>();
     head.headers
         .insert(header::CONTENT_LENGTH, bytes.len().into());
     // Keep the transfer slot while the socket drains a slow response. Yield
     // bounded frames so Hyper can apply backpressure instead of taking the
     // whole artifact part into a second write buffer at once.
-    let frames = futures_util::stream::unfold(
-        (bytes, permit, traffic),
-        |(mut bytes, permit, traffic)| async {
+    let frames = futures_util::stream::try_unfold(
+        (bytes, permit, traffic, authority),
+        |(mut bytes, permit, traffic, authority)| async {
             if bytes.is_empty() {
-                return None;
+                return Ok(None);
             }
             let size = bytes.len().min(
                 traffic
                     .as_ref()
                     .map_or(32 * 1024, TrafficController::frame_bytes),
             );
-            if let Some(pacer) = &traffic {
-                pacer.send(size).await;
+            let pace = async {
+                if let Some(pacer) = &traffic {
+                    pacer.send(size).await;
+                }
+            };
+            if let Some(permit) = &authority {
+                tokio::select! {
+                    biased;
+                    _ = permit.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                    _ = tokio::time::sleep_until(permit.expires) => return Err(io::ErrorKind::TimedOut.into()),
+                    _ = pace => {}
+                }
+            } else {
+                pace.await;
             }
             let next = bytes.split_to(size);
-            Some((
-                Ok::<_, io::Error>(Frame::data(next)),
-                (bytes, permit, traffic),
-            ))
+            Ok(Some((
+                Frame::data(next),
+                (bytes, permit, traffic, authority),
+            )))
         },
     );
     Response::from_parts(head, StreamBody::new(frames).boxed_unsync())

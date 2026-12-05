@@ -1,0 +1,657 @@
+//! Coordinator-owned assignments for the enrolled Worker's read-only Storage lane.
+use super::*;
+use crate::{enrollment::Device, evaluation::uuid};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use http::{HeaderMap, Response, header};
+use kvalah_core::{AssignmentId, DeviceId, SessionId, Sha256Digest};
+use kvalah_security::{EnvelopeKind, verify_envelope};
+use kvalah_storage::{
+    Artifact, StreamLayout,
+    delivery::{Binding, FORMAT, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, Window},
+};
+use kvalah_transport::{CancellationToken, server::TransferAuthority};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use std::{collections::VecDeque, fs::File, time::Duration};
+
+#[derive(Default)]
+pub(super) struct Service {
+    pin: Mutex<Option<Sha256Digest>>,
+    active: Mutex<HashMap<DeviceId, Active>>,
+    events: Mutex<VecDeque<Value>>,
+}
+
+struct Active {
+    assignment: AssignmentId,
+    session: SessionId,
+    cancel: CancellationToken,
+}
+
+impl Service {
+    pub(super) fn bind(&self, pin: Sha256Digest) {
+        *self.pin.lock().unwrap() = Some(pin);
+    }
+
+    pub(super) fn bound(&self) -> bool {
+        self.pin.lock().unwrap().is_some()
+    }
+
+    fn pin(&self) -> Result<Sha256Digest> {
+        self.pin.lock().unwrap().ok_or_else(|| {
+            err(
+                ErrorCode::Unavailable,
+                "Storage requires an active TLS listener",
+            )
+        })
+    }
+
+    pub(super) fn close_device(&self, device: &DeviceId) {
+        if let Some(active) = self.active.lock().unwrap().remove(device) {
+            active.cancel.cancel();
+        }
+    }
+
+    fn permit(&self, grant: &Grant, now: u64) -> TransferAuthority {
+        let mut active = self.active.lock().unwrap();
+        let entry = active
+            .entry(grant.binding.device.clone())
+            .or_insert_with(|| Active {
+                assignment: grant.binding.id.clone(),
+                session: grant.session.clone(),
+                cancel: CancellationToken::new(),
+            });
+        if entry.assignment != grant.binding.id || entry.session != grant.session {
+            entry.cancel.cancel();
+            *entry = Active {
+                assignment: grant.binding.id.clone(),
+                session: grant.session.clone(),
+                cancel: CancellationToken::new(),
+            };
+        }
+        TransferAuthority::new(
+            Duration::from_millis(grant.expires - now),
+            entry.cancel.clone(),
+        )
+    }
+
+    fn record(&self, event: Value) {
+        let mut events = self.events.lock().unwrap();
+        if events.len() == 8192 {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+}
+
+struct State {
+    job: Job,
+    status: String,
+    grant_ms: u64,
+    lease_ms: u64,
+    session: Option<SessionId>,
+    lease_expires: u64,
+    generation: u64,
+    sequence: u64,
+    finished_at: Option<u64>,
+}
+
+fn field<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value)
+        .map_err(|_| err(ErrorCode::InvalidSchema, "invalid Storage request"))
+}
+
+fn load(tx: &Connection, id: &AssignmentId) -> Result<State> {
+    let (
+        binding,
+        layout,
+        status,
+        deadline,
+        first_lease_expires,
+        grant_ms,
+        lease_ms,
+        session,
+        lease_expires,
+        generation,
+        sequence,
+        finished_at,
+    ) = tx
+        .query_row(
+            "SELECT j.binding,r.layout,j.state,j.deadline,j.first_lease,j.grant_ms,j.lease_ms,
+         j.session_id,j.lease_expires,j.generation,j.sequence,j.finished_at
+         FROM kvalah_storage_jobs_v1 j JOIN kvalah_storage_replicas_v1 r
+           ON j.artifact=r.artifact AND j.layout_digest=r.layout_digest WHERE j.id=?",
+            [id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .map_err(sql_error)?;
+    let job = Job {
+        binding: decode(&binding)?,
+        first_lease_expires,
+        deadline,
+        layout: decode(&layout)?,
+    };
+    Ok(State {
+        job,
+        status,
+        grant_ms,
+        lease_ms,
+        session: session.as_deref().map(str::parse).transpose()?,
+        lease_expires,
+        generation,
+        sequence,
+        finished_at,
+    })
+}
+
+impl State {
+    fn owner(&self, id: &DeviceId, device: &Device, peer: Sha256Digest) -> Result<()> {
+        let key = PublicIdentity::from_spki_b64(&device.key)?.digest();
+        if self.job.binding.device != *id
+            || self.job.binding.device_key != key
+            || self.job.binding.peer != peer
+        {
+            return Err(err(
+                ErrorCode::NotOwner,
+                "Storage assignment owner or peer differs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn live(&self, now: u64) -> Result<()> {
+        if self.status == "cancelled" {
+            return Err(err(ErrorCode::Stopped, "Storage assignment was cancelled"));
+        }
+        if self.status == "expired"
+            || now >= self.job.deadline
+            || self.status == "active" && now >= self.lease_expires
+        {
+            return Err(err(
+                ErrorCode::LeaseExpired,
+                "Storage assignment lease expired",
+            ));
+        }
+        if self.status != "active" && self.status != "pending" {
+            return Err(err(ErrorCode::Conflict, "Storage assignment is closed"));
+        }
+        Ok(())
+    }
+
+    fn receipt(&self) -> Value {
+        json!({"state":"completed","id":self.job.binding.id,
+            "artifact":self.job.binding.artifact,"layout":self.job.binding.layout,
+            "bytes":self.job.layout.bytes,"finished_at":self.finished_at})
+    }
+}
+
+fn session(
+    tx: &Connection,
+    id: &DeviceId,
+    device: &Device,
+    requested: Option<&str>,
+    now: u64,
+) -> Result<SessionId> {
+    let session: SessionId = device.check_session(requested)?.parse()?;
+    let checked: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM kvalah_coordinator_heartbeat_v1
+        WHERE device_id=? AND session_id=?)",
+            params![id.as_str(), session.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if !device
+        .heartbeat
+        .is_some_and(|heartbeat| now.saturating_sub(heartbeat) < 30_000)
+        || !checked
+        || device.caps["storage_delivery_v1"] != true
+        || device.status["drain"] == true
+    {
+        return Err(err(
+            ErrorCode::ForbiddenScope,
+            "Storage capability or current heartbeat required",
+        ));
+    }
+    Ok(session)
+}
+
+fn expire(tx: &Connection, now: u64) -> Result<()> {
+    tx.execute(
+        "UPDATE kvalah_storage_jobs_v1 SET state='expired',finished_at=?
+         WHERE (state='pending' AND deadline<=?) OR (state='active' AND lease_expires<=?)",
+        params![now, now, now],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+fn sign(authority: &LabIdentity, kind: &str, payload: &impl Serialize) -> Result<Value> {
+    let manifest = json!({"format":FORMAT,"kind":kind,"payload":payload});
+    Ok(json!({"signature":authority.sign(&manifest)?,"manifest":manifest}))
+}
+
+fn issue(tx: &Connection, state: &mut State, session: SessionId, now: u64) -> Result<Grant> {
+    state.live(now)?;
+    if state.session.as_ref() != Some(&session) {
+        state.generation += 1;
+    }
+    state.sequence += 1;
+    state.lease_expires = (now + state.lease_ms).min(state.job.deadline);
+    if state.job.first_lease_expires == 0 {
+        state.job.first_lease_expires = state.lease_expires;
+    }
+    let expires = (now + state.grant_ms).min(state.lease_expires);
+    tx.execute(
+        "UPDATE kvalah_storage_jobs_v1 SET state='active',first_lease=?,lease_expires=?,
+         session_id=?,generation=?,sequence=? WHERE id=?",
+        params![
+            state.job.first_lease_expires,
+            state.lease_expires,
+            session.as_str(),
+            state.generation,
+            state.sequence,
+            state.job.binding.id.as_str()
+        ],
+    )
+    .map_err(sql_error)?;
+    Ok(Grant {
+        binding: state.job.binding.clone(),
+        session,
+        generation: state.generation,
+        sequence: state.sequence,
+        issued: now,
+        expires,
+        lease_expires: state.lease_expires,
+    })
+}
+
+fn grant_event(service: &Service, grant: &Grant) {
+    service.record(
+        json!({"event":"grant_issued","id":grant.binding.id,"at":grant.issued,
+        "expires":grant.expires,"lease_expires":grant.lease_expires,
+        "generation":grant.generation,"sequence":grant.sequence,"layout":grant.binding.layout}),
+    );
+}
+
+impl Coordinator {
+    /// Publish through the fenced CAS before advertising the precise layout.
+    pub async fn publish_storage(&self, mut file: File, chunk_bytes: u64) -> Result<Value> {
+        let (layout, file) = tokio::task::spawn_blocking(move || {
+            StreamLayout::index_with_parts(&mut file, MAX_BYTES, chunk_bytes)
+                .map(|layout| (layout, file))
+        })
+        .await
+        .map_err(|_| err(ErrorCode::Unavailable, "Storage indexer stopped"))??;
+        let artifact = layout.sha256;
+        let geometry = layout.digest()?;
+        let bytes = layout.bytes;
+        self.store
+            .publish_coordinator(
+                Artifact {
+                    sha256: artifact,
+                    bytes,
+                },
+                "storage".into(),
+                self.now(),
+                file,
+            )?
+            .resolve()
+            .await?;
+        let descriptor = record(&layout)?;
+        self.write(move |tx| {
+            tx.execute("INSERT OR IGNORE INTO kvalah_storage_replicas_v1 VALUES (?,?,?)",
+                params![artifact.to_string(), geometry.to_string(), descriptor]).map_err(sql_error)?;
+            Ok(json!({"artifact":artifact,"layout":geometry,"bytes":bytes,"chunk_bytes":chunk_bytes,
+                "parts":layout.parts.len()}))
+        }).await
+    }
+
+    pub async fn enqueue_storage(
+        &self,
+        device: DeviceId,
+        artifact: Sha256Digest,
+        layout: Sha256Digest,
+        window: Window,
+    ) -> Result<Value> {
+        window.validate()?;
+        let peer = self.storage_delivery.pin()?;
+        let clock = self.clock.clone();
+        let project = self.identity.project.clone();
+        let id: AssignmentId = uuid()?.parse()?;
+        self.write(move |tx| {
+            let now = clock();
+            expire(tx, now)?;
+            let key =
+                PublicIdentity::from_spki_b64(&Device::get(tx, &device, false)?.key)?.digest();
+            let exact = tx
+                .query_row(
+                    "SELECT layout FROM kvalah_storage_replicas_v1
+                WHERE artifact=? AND layout_digest=?",
+                    params![artifact.to_string(), layout.to_string()],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(sql_error)?;
+            let descriptor: StreamLayout = decode(&exact)?;
+            if descriptor.sha256 != artifact || descriptor.digest()? != layout {
+                return Err(err(
+                    ErrorCode::HashMismatch,
+                    "Storage replica layout changed",
+                ));
+            }
+            let binding = Binding {
+                id: id.clone(),
+                device,
+                device_key: key,
+                project,
+                peer,
+                artifact,
+                layout,
+            };
+            let deadline = now + window.job_ms;
+            tx.execute(
+                "INSERT INTO kvalah_storage_jobs_v1(id,device_id,artifact,layout_digest,binding,
+                state,deadline,grant_ms,lease_ms) VALUES (?,?,?,?,?,'pending',?,?,?)",
+                params![
+                    id.as_str(),
+                    binding.device.as_str(),
+                    artifact.to_string(),
+                    layout.to_string(),
+                    record(&binding)?,
+                    deadline,
+                    window.grant_ms,
+                    window.lease_ms
+                ],
+            )
+            .map_err(sql_error)?;
+            Ok(json!({"id":id,"deadline":deadline,"bytes":descriptor.bytes}))
+        })
+        .await
+    }
+
+    pub async fn storage_status(&self, id: AssignmentId) -> Result<Value> {
+        let clock = self.clock.clone();
+        self.write(move |tx| {
+            expire(tx, clock())?;
+            let state = load(tx, &id)?;
+            Ok(json!({"id":id,"state":state.status,"artifact":state.job.binding.artifact,
+                "layout":state.job.binding.layout,"bytes":state.job.layout.bytes,"deadline":state.job.deadline,
+                "first_lease_expires":state.job.first_lease_expires,"lease_expires":state.lease_expires,
+                "generation":state.generation,"sequence":state.sequence,"finished_at":state.finished_at}))
+        }).await
+    }
+
+    pub fn storage_observations(&self) -> Value {
+        json!(*self.storage_delivery.events.lock().unwrap())
+    }
+
+    pub async fn cancel_storage(&self, id: AssignmentId) -> Result<Value> {
+        let service = self.storage_delivery.clone();
+        let clock = self.clock.clone();
+        let (reply, at) = self
+            .write(move |tx| {
+                let at = clock();
+                let job = load(tx, &id)?;
+                if job.status == "cancelled" {
+                    return Ok((
+                        json!({"id":id,"state":"cancelled","at":job.finished_at}),
+                        None,
+                    ));
+                }
+                job.live(at)?;
+                tx.execute(
+                    "UPDATE kvalah_storage_jobs_v1 SET state='cancelled',finished_at=? WHERE id=?",
+                    params![at, id.as_str()],
+                )
+                .map_err(sql_error)?;
+                service.close_device(&job.job.binding.device);
+                Ok((json!({"id":id,"state":"cancelled","at":at}), Some(at)))
+            })
+            .await?;
+        if let Some(at) = at {
+            self.storage_delivery
+                .record(json!({"event":"cancelled","id":reply["id"],"at":at}));
+        }
+        Ok(reply)
+    }
+
+    pub(super) async fn claim_storage(&self, id: DeviceId, body: Value) -> Result<Value> {
+        let authority = self.identity.clone();
+        let service = self.storage_delivery.clone();
+        let clock = self.clock.clone();
+        let pinned = service.pin()?;
+        let (reply, grant) = self.write(move |tx| {
+            let now = clock();
+            let device = Device::get(tx, &id, false)?;
+            let session = session(tx, &id, &device, body["session_id"].as_str(), now)?;
+            expire(tx, now)?;
+            let acknowledged: Option<AssignmentId> = field(body["acknowledged"].clone())?;
+            let next: Option<String> = tx.query_row("SELECT id FROM kvalah_storage_jobs_v1
+                WHERE device_id=? AND (state IN ('pending','active') OR (state='completed' AND id<>?))
+                ORDER BY CASE WHEN state='completed' THEN 1 ELSE 0 END, rowid DESC LIMIT 1",
+                params![id.as_str(),acknowledged.as_ref().map_or("",AssignmentId::as_str)], |r| r.get(0))
+                .optional().map_err(sql_error)?;
+            let Some(job) = next else { return Ok((json!({"task":null}), None)); };
+            let mut state = load(tx, &job.parse()?)?;
+            state.owner(&id, &device, pinned)?;
+            if state.status == "completed" {
+                // Only replay the latest completion. Older completed rows are evidence.
+                let latest: String = tx.query_row("SELECT id FROM kvalah_storage_jobs_v1
+                    WHERE device_id=? AND state='completed' ORDER BY rowid DESC LIMIT 1",
+                    [id.as_str()], |r| r.get(0)).map_err(sql_error)?;
+                if latest != job { return Ok((json!({"task":null}), None)); }
+                return Ok((json!({"task":sign(&authority,JOB_KIND,&state.job)?,"receipt":state.receipt()}), None));
+            }
+            if state.session.as_ref() != Some(&session) {
+                service.close_device(&id);
+            }
+            let grant = issue(tx, &mut state, session, now)?;
+            state.job.validate()?;
+            Ok((json!({"task":sign(&authority, JOB_KIND, &state.job)?,
+                "grant":sign(&authority,GRANT_KIND,&grant)?}),Some(grant)))
+        }).await?;
+        if let Some(grant) = grant {
+            grant_event(&self.storage_delivery, &grant);
+        }
+        Ok(reply)
+    }
+
+    pub(super) async fn renew_storage(
+        &self,
+        device_id: DeviceId,
+        id: AssignmentId,
+        body: Value,
+    ) -> Result<Value> {
+        let authority = self.identity.clone();
+        let peer = self.storage_delivery.pin()?;
+        let clock = self.clock.clone();
+        let (reply, grant) = self
+            .write(move |tx| {
+                let now = clock();
+                let device = Device::get(tx, &device_id, false)?;
+                let session = session(tx, &device_id, &device, body["session_id"].as_str(), now)?;
+                let mut state = load(tx, &id)?;
+                state.owner(&device_id, &device, peer)?;
+                state.live(now)?;
+                if state.session.as_ref() != Some(&session)
+                    || body["generation"] != state.generation
+                {
+                    return Err(err(
+                        ErrorCode::SessionSuperseded,
+                        "Storage session must reclaim the assignment",
+                    ));
+                }
+                let grant = issue(tx, &mut state, session, now)?;
+                Ok((json!({"grant":sign(&authority,GRANT_KIND,&grant)?}), grant))
+            })
+            .await?;
+        grant_event(&self.storage_delivery, &grant);
+        Ok(reply)
+    }
+
+    pub(super) async fn finish_storage(
+        &self,
+        device_id: DeviceId,
+        id: AssignmentId,
+        body: Value,
+    ) -> Result<Value> {
+        let peer = self.storage_delivery.pin()?;
+        let clock = self.clock.clone();
+        let service = self.storage_delivery.clone();
+        let (reply, recorded) = self
+            .write(move |tx| {
+                let now = clock();
+                let mut state = load(tx, &id)?;
+                let device = Device::get(tx, &device_id, false)?;
+                let session = session(tx, &device_id, &device, body["session_id"].as_str(), now)?;
+                state.owner(&device_id, &device, peer)?;
+                if body["artifact"] != json!(state.job.binding.artifact)
+                    || body["layout"] != json!(state.job.binding.layout)
+                    || body["bytes"] != state.job.layout.bytes
+                {
+                    return Err(err(
+                        ErrorCode::HashMismatch,
+                        "Storage completion differs from the assignment",
+                    ));
+                }
+                if state.status == "completed" {
+                    return Ok((state.receipt(), false));
+                }
+                state.live(now)?;
+                if state.session.as_ref() != Some(&session)
+                    || body["generation"] != state.generation
+                {
+                    return Err(err(
+                        ErrorCode::SessionSuperseded,
+                        "Storage completion requires current owner",
+                    ));
+                }
+                tx.execute(
+                    "UPDATE kvalah_storage_jobs_v1 SET state='completed',finished_at=? WHERE id=?",
+                    params![now, id.as_str()],
+                )
+                .map_err(sql_error)?;
+                state.finished_at = Some(now);
+                service.close_device(&device_id);
+                Ok((state.receipt(), true))
+            })
+            .await?;
+        if recorded {
+            self.storage_delivery
+                .record(json!({"event":"completed","id":reply["id"],
+                "at":reply["finished_at"],"artifact":reply["artifact"],"bytes":reply["bytes"]}));
+        }
+        Ok(reply)
+    }
+
+    pub(super) async fn read_storage_part(
+        &self,
+        device: DeviceId,
+        id: AssignmentId,
+        index: usize,
+        headers: &HeaderMap,
+    ) -> Result<Response<Bytes>> {
+        let mut fields = headers.get_all("x-kc-storage-grant").iter();
+        let encoded = fields
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 4096)
+            .filter(|_| fields.next().is_none())
+            .ok_or_else(|| err(ErrorCode::Unauthorized, "Storage grant required"))?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| err(ErrorCode::BadSignature, "invalid Storage grant encoding"))?;
+        let signer = PublicIdentity::from_spki_b64(&self.identity.public)?;
+        let envelope = verify_envelope(&raw, &signer)?;
+        let document: Value = serde_json::from_slice(envelope.canonical_payload())
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid Storage grant"))?;
+        if envelope.kind() != &EnvelopeKind::Manifest || document["kind"] != GRANT_KIND {
+            return Err(err(
+                ErrorCode::ForbiddenScope,
+                "invalid Storage grant scope",
+            ));
+        }
+        let grant: Grant = field(document["payload"].clone())?;
+        if grant.binding.id != id || grant.binding.device != device {
+            return Err(err(
+                ErrorCode::NotOwner,
+                "Storage grant belongs to another assignment",
+            ));
+        }
+        let peer = self.storage_delivery.pin()?;
+        let service = self.storage_delivery.clone();
+        let clock = self.clock.clone();
+        let serial = grant.sequence;
+        let generation = grant.generation;
+        let job = id.clone();
+        let authorized = self
+            .read(move |tx| {
+                let now = clock();
+                let d = Device::get(tx, &device, false)?;
+                let state = load(tx, &job)?;
+                state.owner(&device, &d, peer)?;
+                state.live(now)?;
+                session(tx, &device, &d, Some(grant.session.as_str()), now)?;
+                grant.validate(now, state.job.deadline)?;
+                if state.job.binding != grant.binding
+                    || state.session.as_ref() != Some(&grant.session)
+                    || grant.generation != state.generation
+                    || grant.sequence > state.sequence
+                    || grant.lease_expires > state.lease_expires
+                {
+                    return Err(err(
+                        ErrorCode::ForbiddenScope,
+                        "Storage grant is outside current authority",
+                    ));
+                }
+                if index >= state.job.layout.parts.len() {
+                    return Err(err(
+                        ErrorCode::ForbiddenScope,
+                        "Storage part is outside the signed layout",
+                    ));
+                }
+                Ok((state.job.layout, service.permit(&grant, now)))
+            })
+            .await;
+        let (layout, permit) = match authorized {
+            Ok(permit) => permit,
+            Err(error) => {
+                self.storage_delivery
+                    .record(json!({"event":"part_rejected","id":id,"index":index,
+                    "generation":generation,"sequence":serial,"at":self.now(),"code":error.code}));
+                return Err(error);
+            }
+        };
+        self.storage_delivery
+            .record(json!({"event":"part_requested","id":id,"index":index,
+            "generation":generation,"sequence":serial,"at":self.now()}));
+        let cas = self.cas.clone();
+        let part = tokio::task::spawn_blocking(move || cas.read_part(&layout, index))
+            .await
+            .map_err(|_| err(ErrorCode::Unavailable, "Storage part reader stopped"))??;
+        let mut reply = Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, part.len())
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Bytes::from(part))
+            .expect("fixed Storage response");
+        reply.extensions_mut().insert(permit);
+        Ok(reply)
+    }
+}

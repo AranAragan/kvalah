@@ -28,6 +28,13 @@ pub struct StreamLayout {
 }
 
 impl StreamLayout {
+    pub fn digest(&self) -> Result<Sha256Digest> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "cannot encode artifact layout"))?;
+        kvalah_protocol::hash::hash_json(&bytes, Default::default())
+    }
+
     pub fn index(reader: &mut (impl Read + Seek), limit: u64) -> Result<Self> {
         Self::index_with_parts(reader, limit, 4 << 20)
     }
@@ -155,6 +162,14 @@ pub struct StreamTimings {
     pub atomic_publish_ms: f64,
     pub directory_sync_ms: f64,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum StreamEvent {
+    Reused { index: usize, bytes: u64 },
+    Durable { index: usize, bytes: u64 },
+}
+
+type Observer = Box<dyn Fn(StreamEvent) + Send>;
 
 pub(crate) fn timed<T>(elapsed: Option<&mut f64>, operation: impl FnOnce() -> T) -> T {
     match elapsed {
@@ -303,7 +318,7 @@ impl StreamStore {
         fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
         timings: Option<&mut StreamTimings>,
     ) -> Result<StreamReceipt> {
-        self.receive_parts(layout, fetch, || 1, timings, false)
+        self.receive_parts(layout, fetch, || 1, timings, false, None)
             .map(|(receipt, _)| receipt)
     }
 
@@ -321,7 +336,7 @@ impl StreamStore {
         Fetch: FnMut(usize, Artifact) -> Pending,
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
-        self.receive_async_inner(layout, group, fetch, None)
+        self.receive_async_inner(layout, group, fetch, None, None)
             .await
             .map(|(receipt, file, _)| (receipt, file))
     }
@@ -337,8 +352,24 @@ impl StreamStore {
         Fetch: FnMut(usize, Artifact) -> Pending,
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
-        self.receive_async_inner(layout, group, fetch, Some(StreamTimings::default()))
+        self.receive_async_inner(layout, group, fetch, Some(StreamTimings::default()), None)
             .await
+    }
+
+    pub async fn receive_async_observed<E, Fetch, Pending>(
+        self: std::sync::Arc<Self>,
+        layout: StreamLayout,
+        fetch: Fetch,
+        observe: impl Fn(StreamEvent) + Send + 'static,
+    ) -> std::result::Result<(StreamReceipt, File), E>
+    where
+        E: From<kvalah_core::KvalahError>,
+        Fetch: FnMut(usize, Artifact) -> Pending,
+        Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
+    {
+        self.receive_async_inner(layout, || 1, fetch, None, Some(Box::new(observe)))
+            .await
+            .map(|(receipt, file, _)| (receipt, file))
     }
 
     async fn receive_async_inner<E, Fetch, Pending>(
@@ -347,6 +378,7 @@ impl StreamStore {
         group: impl Fn() -> usize + Send + 'static,
         mut fetch: Fetch,
         mut timings: Option<StreamTimings>,
+        observer: Option<Observer>,
     ) -> std::result::Result<(StreamReceipt, File, Option<StreamTimings>), E>
     where
         E: From<kvalah_core::KvalahError>,
@@ -368,6 +400,9 @@ impl StreamStore {
                 group,
                 timings.as_mut(),
                 true,
+                observer
+                    .as_deref()
+                    .map(|observe| observe as &dyn Fn(StreamEvent)),
             )
             .map(|(receipt, file)| (receipt, file, timings))
         });
@@ -402,7 +437,13 @@ impl StreamStore {
         group: impl Fn() -> usize,
         mut timings: Option<&mut StreamTimings>,
         return_file: bool,
+        observer: Option<&dyn Fn(StreamEvent)>,
     ) -> Result<(StreamReceipt, Option<File>)> {
+        let observe = |event| {
+            if let Some(observer) = observer {
+                observer(event);
+            }
+        };
         layout.validate()?;
         // Reserve quota and serialize ledger writers across the participating
         // Rust processes. Legacy Node uses a fenced profile during handoff.
@@ -414,6 +455,14 @@ impl StreamStore {
         match self.verified_contents(layout) {
             Ok(file) => {
                 self.finish_publication(&digest, timings.as_deref_mut())?;
+                if observer.is_some() {
+                    for (index, part) in layout.parts.iter().enumerate() {
+                        observe(StreamEvent::Reused {
+                            index,
+                            bytes: part.bytes,
+                        });
+                    }
+                }
                 return Ok((
                     StreamReceipt {
                         reused: layout.parts.len(),
@@ -467,7 +516,7 @@ impl StreamStore {
             received: 0,
             wire_bytes: 0,
         };
-        let mut pending = 0;
+        let mut pending = Vec::with_capacity(4);
         for (index, part) in layout.parts.iter().copied().enumerate() {
             let offset = index as u64 * layout.chunk_bytes;
             if ledger.received.contains(&index)
@@ -484,6 +533,10 @@ impl StreamStore {
                 }) == part.sha256
                 {
                     result.reused += 1;
+                    observe(StreamEvent::Reused {
+                        index,
+                        bytes: part.bytes,
+                    });
                     continue;
                 }
             }
@@ -506,16 +559,20 @@ impl StreamStore {
             })
             .map_err(io_error)?;
             ledger.received.insert(index);
-            pending += 1;
-            if pending >= group().clamp(1, 4) {
+            pending.push(StreamEvent::Durable {
+                index,
+                bytes: part.bytes,
+            });
+            if pending.len() >= group().clamp(1, 4) {
                 self.commit_group(&file, &ledger_name, &ledger, timings.as_deref_mut())?;
-                pending = 0;
+                pending.drain(..).for_each(observe);
             }
             result.received += 1;
             result.wire_bytes += part.bytes;
         }
-        if pending != 0 {
+        if !pending.is_empty() {
             self.commit_group(&file, &ledger_name, &ledger, timings.as_deref_mut())?;
+            pending.into_iter().for_each(observe);
         }
         timed(timings.as_deref_mut().map(|p| &mut p.write_ms), || {
             file.set_len(layout.bytes)

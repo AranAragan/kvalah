@@ -10,6 +10,7 @@ mod lease;
 mod legacy_fusion;
 pub mod peer;
 mod plan;
+mod storage_delivery;
 #[cfg(test)]
 mod tests;
 mod training;
@@ -113,6 +114,7 @@ pub struct Coordinator {
     ready: AtomicBool,
     degraded: AtomicBool,
     automatic_transport: AtomicBool,
+    storage_delivery: Arc<storage_delivery::Service>,
     evaluation_enabled: AtomicBool,
     training_enabled: AtomicBool,
     desktop_smoke_enabled: AtomicBool,
@@ -175,6 +177,7 @@ impl Coordinator {
             ready: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             automatic_transport: AtomicBool::new(false),
+            storage_delivery: Arc::default(),
             evaluation_enabled: AtomicBool::new(false),
             training_enabled: AtomicBool::new(false),
             desktop_smoke_enabled: AtomicBool::new(false),

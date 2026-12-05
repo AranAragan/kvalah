@@ -6,14 +6,14 @@ use kvalah_transport::{CancellationToken, Diagnostic, TransportError};
 use std::{fs::File, future::Future, io::Read, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
-fn wire_error(error: WorkerError) -> TransportError {
+pub(super) fn wire_error(error: WorkerError) -> TransportError {
     match error {
         WorkerError::Transport(error) => error,
         other => TransportError::new(Diagnostic::Unknown, other.code()),
     }
 }
 
-async fn with_live_authority<T>(
+pub(super) async fn with_live_authority<T>(
     authority: &impl Fn() -> Result<Duration>,
     transfer: impl Future<Output = std::result::Result<T, TransportError>>,
 ) -> Result<T> {
