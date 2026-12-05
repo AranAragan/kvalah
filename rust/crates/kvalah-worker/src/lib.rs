@@ -162,6 +162,7 @@ pub struct Snapshot {
     pub renew_rtt_ms: VecDeque<f64>,
     pub renew_phases: [u64; 3],
     pub download_renew_retries: u64,
+    pub fusion_upload_consent_cancellations: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub charged_payload_bytes: u64,

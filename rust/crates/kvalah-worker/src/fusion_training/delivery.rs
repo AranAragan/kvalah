@@ -2,7 +2,7 @@ use super::*;
 use crate::{FaultPoint, execution::now_timestamp};
 use kvalah_fusion::training_evidence::verify_receipt;
 use kvalah_storage::{DeliveryState, OutboxEntry, ReceiptState};
-use kvalah_transport::CancellationToken;
+use kvalah_transport::{CancellationToken, Diagnostic};
 use std::{collections::BTreeSet, io::Cursor, time::Duration};
 
 impl Worker {
@@ -193,7 +193,7 @@ impl Worker {
                             "managed upload deadline elapsed",
                         ));
                     }
-                    tokio::time::timeout(
+                    let delivery = tokio::time::timeout(
                         Duration::from_millis(remaining),
                         self.remote.upload_managed_part(
                             &format!("{upload}/parts/{i}?sha256={}", part.sha256),
@@ -204,7 +204,23 @@ impl Worker {
                     .await
                     .map_err(|_| {
                         failure(ErrorCode::LeaseExpired, "managed upload deadline elapsed")
-                    })??;
+                    })?;
+                    if delivery
+                        .as_ref()
+                        .is_err_and(|error| error.category == Diagnostic::Cancelled)
+                        && !self.stop.is_cancelled()
+                    {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .snapshot
+                            .fusion_upload_consent_cancellations += 1;
+                        return Err(failure(
+                            ErrorCode::Stopped,
+                            "Fusion upload consent withdrawn",
+                        ));
+                    }
+                    delivery?;
                 }
                 self.training_allowed()?;
                 status = self

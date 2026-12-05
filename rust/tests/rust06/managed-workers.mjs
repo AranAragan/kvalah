@@ -128,7 +128,7 @@ try{
     sample=async()=>{const s=await client.sample();return {ready:s.ready,phase:s.phase,steps:s.optimizer_steps,invocations:s.training_invocations,
       accepted:s.accepted,committed:s.committed,reason:s.last_error,runtime_error:s.runtime_error,fault:s.injected_fault,
       download_renew_retries:s.download_renew_retries,journal_bytes:s.journal_bytes,artifact_bytes:s.staged_received_bytes,
-      bytes_out:s.bytes_out,connected:s.connected};};
+      bytes_out:s.bytes_out,connected:s.connected,cancelled_uploads:s.fusion_upload_consent_cancellations};};
     recover=async()=>{
       const before=await sample();if(!before.fault)return false;
       assert.equal(before.fault,'after_commit');assert.equal(before.invocations,1);assert.equal(before.steps,training.local_steps);
@@ -213,7 +213,7 @@ try{
       await client.command({op:'fusion_consent',value:false});
       const stopped=await until(async()=>{
         const state=await sample();
-        return state.connected&&state.reason==='UNAVAILABLE'&&state;
+        return state.connected&&state.cancelled_uploads===1&&state;
       },'in-flight upload interrupted by local consent withdrawal',3000);
       assert.equal(stopped.invocations,worker.invocations);
       assert.equal(stopped.steps,worker.steps);
@@ -229,7 +229,8 @@ try{
       return false;
     }
     if(recover&&!dropped&&await recover())return false;
-    return (physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
+    const delivered=(physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
+    return delivered&&(!withdrawConsent||worker.committed===1);
   },'durable delivery',physical?480000:large?240000:100000);
   result.delivery_wall_ms=performance.now()-deliveryStarted;
   if(large){
@@ -256,6 +257,8 @@ try{
   if(withdrawConsent){
     assert.ok(result.consent_recovery);
     assert.equal(result.before_ack.steps,result.consent_recovery.optimizer_steps);
+    assert.equal((await sample()).committed,1);
+    result.consent_recovery.local_committed_after_restart=true;
   }
   if(physical){
     assert.ok(initialSession);
@@ -302,7 +305,13 @@ try{
   assert.equal(steps.length,training.local_steps);assert.equal(steps.reduce((s,e)=>s+e.supervised_tokens,0),expectedTokens);
   if(recover){assert.equal((await sample()).invocations,0);assert.equal((await sample()).steps,0);}
   const wire=rust?db.prepare('SELECT wire_sha256,envelope FROM kvalah_rust_fusion_receipt_bytes_v1 WHERE assignment=?').get(lease.id):null;
-  if(wire){assert.equal(sha256(wire.envelope),wire.wire_sha256);assert.deepEqual(JSON.parse(Buffer.from(wire.envelope)),receipt);}
+  if(withdrawConsent)assert.ok(wire,'exact signed Rust receipt bytes are required');
+  if(wire){
+    const raw=Buffer.from(wire.envelope);
+    assert.equal(sha256(raw),wire.wire_sha256);
+    assert.deepEqual(JSON.parse(raw),receipt);
+    if(withdrawConsent)result.synthetic_evidence.worker_receipt_wire_b64=raw.toString('base64');
+  }
   const meta={dataset:data.id,expert_id:expert.id,checkpoint:versions[1].hash,control_model:rt.files_digest};
   Object.assign(result,{managed_delivery:'PASS',signed_receipt_sha256:signed.sha256,wire_sha256:wire?.wire_sha256,
     steps,exact_tokens:expectedTokens,frozen_a:versions[1].frozen,lineage:versions,lost_ack_recovered:dropped,work:meta});
