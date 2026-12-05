@@ -230,16 +230,32 @@ async function gatherPhysical(){
     "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)",
     "if (Test-Path -LiteralPath $p) { $file=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite); try { $file.CopyTo([Console]::OpenStandardOutput()) } finally { $file.Dispose() } }",
   ].join('\n');
-  const child=spawn('ssh',remoteArgs(remote),{stdio:['ignore','pipe','ignore'],windowsHide:true});
-  const exited=once(child,'exit');
-  const timer=setTimeout(()=>child.kill(),120_000);
-  try{
-    await pipeline(child.stdout,fs.createWriteStream(receiver));
-    const [code]=await exited;
-    assert.equal(code,0,'Worker evidence collection failed');
-    const fd=fs.openSync(receiver,'r+');
-    try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-  }finally{clearTimeout(timer);}
+  const pending=receiver+'.incoming';
+  for(let attempt=1;attempt<=3;attempt++){
+    const child=spawn('ssh',remoteArgs(remote),{stdio:['ignore','pipe','ignore'],windowsHide:true});
+    const closed=once(child,'close');
+    const timer=setTimeout(()=>child.kill(),120_000);
+    try{
+      const [copied,status]=await Promise.allSettled([
+        pipeline(child.stdout,fs.createWriteStream(pending,{flags:'wx'})),closed
+      ]);
+      if(copied.status==='rejected')throw copied.reason;
+      if(status.status==='rejected')throw status.reason;
+      assert.equal(status.value[0],0,'Worker evidence collection failed');
+      assert.ok(fs.statSync(pending).size>0,'Worker evidence was empty');
+      const fd=fs.openSync(pending,'r+');
+      try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+      fs.renameSync(pending,receiver);
+      return;
+    }catch(error){
+      log('worker_evidence_read_failed',{attempt,reason:error.code??'unavailable'});
+      if(attempt===3)throw error;
+    }finally{
+      clearTimeout(timer);
+      fs.rmSync(pending,{force:true});
+    }
+    await sleep(attempt*2500);
+  }
 }
 
 function localStart(){
