@@ -4,6 +4,7 @@ import {spawn, spawnSync} from 'node:child_process';
 import {createHash, generateKeyPairSync} from 'node:crypto';
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {once} from 'node:events';
+import os from 'node:os';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -40,8 +41,7 @@ const config = {...boot.config,python,python_root:pythonRoot,
   fusion_model:{...boot.config.fusion_model,directory:model}};
 if (config.data_path_bps!==undefined) throw Error('physical fixture requires automatic pacing');
 const emit = (kind, data={}) => console.log(JSON.stringify({at_ms:Date.now(),kind,...data}));
-const sample = () => ({ram_available_bytes:8*2**30,ram_observed_at:Date.now(),on_battery:false,
-  game:false,memory_pressure:'normal'});
+const sample = () => ({ram_available_bytes:os.freemem(),ram_observed_at:Date.now()});
 const end = Date.now()+Math.min(600_000,Math.max(120_000,boot.wall_ms??360000));
 
 async function worker(enroll, armFault) {
@@ -67,7 +67,8 @@ async function worker(enroll, armFault) {
       alias:'Persistent physical transport fixture',enabled:true,sensors:sample(),fault:armFault?'after_commit':undefined})+'\n');
     const started=await read();
     if(!started.started||started.device_id!==key.device)throw Error('worker identity did not persist');
-    emit('worker_started',{device:started.device_id,pid:started.pid,mode:enroll?'enroll':'reopen',source:boot.source,binary_sha256:expected});
+    emit('worker_started',{device:started.device_id,pid:started.pid,mode:enroll?'enroll':'reopen',
+      source:boot.source,binary_sha256:expected,ram_source:'os.freemem',available_ram_bytes:sample().ram_available_bytes});
     let consent=false;
     let previous='';
     while(Date.now()<end){
