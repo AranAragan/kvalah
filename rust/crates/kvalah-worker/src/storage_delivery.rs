@@ -381,13 +381,13 @@ impl Worker {
     ) -> Result<()> {
         let done = CancellationToken::new();
         let data = async {
-            let received = self.stage_storage(transfer).await;
+            let received = self.stage_storage(transfer, &initial).await;
             done.cancel();
             received
         };
         let control = async {
             let result = self
-                .keep_storage_live(transfer, permit, &done, initial)
+                .keep_storage_live(transfer, permit, &done, &initial)
                 .await;
             if result.is_err() {
                 transfer.cancel.cancel();
@@ -414,13 +414,24 @@ impl Worker {
         Ok(())
     }
 
-    async fn stage_storage(&self, transfer: &Transfer<'_>) -> Result<()> {
+    async fn stage_storage(&self, transfer: &Transfer<'_>, _initial: &VerifiedGrant) -> Result<()> {
         let store = Arc::new(self.store.artifact_staging(SLOT, MAX_BYTES)?);
         let observation = self.storage_delivery.clone();
+        #[cfg(feature = "fault-injection")]
+        let probed = AtomicBool::new(false);
         let (_, file) = store
             .receive_async_observed(
                 transfer.job.layout.clone(),
-                |index, part| self.storage_part(transfer, index, part),
+                |index, part| {
+                    #[cfg(feature = "fault-injection")]
+                    let probed = &probed;
+                    async move {
+                        #[cfg(feature = "fault-injection")]
+                        self.probe_expired_storage_grant(transfer, _initial, probed)
+                            .await;
+                        self.storage_part(transfer, index, part).await
+                    }
+                },
                 move |event| observation.durable(event),
             )
             .await?;
@@ -472,13 +483,11 @@ impl Worker {
         transfer: &Transfer<'_>,
         permit: &ResourcePermit,
         done: &CancellationToken,
-        initial: Arc<VerifiedGrant>,
+        initial: &VerifiedGrant,
     ) -> Result<()> {
         let interval = Duration::from_millis(
             ((initial.grant.expires - initial.grant.issued) / 4).clamp(200, 2000),
         );
-        #[cfg(feature = "fault-injection")]
-        let mut probed = false;
         loop {
             tokio::select! {
                 biased;
@@ -535,29 +544,38 @@ impl Worker {
             }
             self.storage_delivery.grant(&grant.grant);
             *transfer.latest.lock().unwrap() = grant;
-            #[cfg(feature = "fault-injection")]
-            if !probed
-                && self.prove_storage_expiry.load(Ordering::Acquire)
-                && Instant::now() > initial.until + Duration::from_millis(100)
-            {
-                let first = &transfer.job.layout.parts[0];
-                let probe = self
-                    .remote
-                    .get_storage_part(
-                        &transfer.target("parts/0"),
-                        &initial.header,
-                        first.bytes as usize,
-                        Duration::from_secs(2),
-                        &transfer.cancel,
-                    )
-                    .await;
-                let code = probe.map_or_else(|error| error.code, |_| "UNEXPECTED_SUCCESS".into());
-                self.storage_delivery.update(|report| {
-                    report.expired_grant_result = Some(code.clone());
-                    report.event(json!({"event":"expired_grant_probe","code":code,"sequence":initial.grant.sequence}));
-                });
-                probed = true;
-            }
         }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    async fn probe_expired_storage_grant(
+        &self,
+        transfer: &Transfer<'_>,
+        initial: &VerifiedGrant,
+        probed: &AtomicBool,
+    ) {
+        if !self.prove_storage_expiry.load(Ordering::Acquire)
+            || Instant::now() <= initial.until + Duration::from_millis(100)
+            || probed.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        // Use the idle Data slot between parts so the refusal comes from the Coordinator.
+        let first = &transfer.job.layout.parts[0];
+        let result = self
+            .remote
+            .get_storage_part(
+                &transfer.target("parts/0"),
+                &initial.header,
+                first.bytes as usize,
+                Duration::from_secs(2),
+                &transfer.cancel,
+            )
+            .await;
+        let code = result.map_or_else(|error| error.code, |_| "UNEXPECTED_SUCCESS".into());
+        self.storage_delivery.update(|report| {
+            report.expired_grant_result = Some(code.clone());
+            report.event(json!({"event":"expired_grant_probe","code":code,"sequence":initial.grant.sequence}));
+        });
     }
 }

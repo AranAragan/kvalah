@@ -12,6 +12,8 @@ import {pairingString} from '../../compute/worker/client.mjs';
 const [configFile] = process.argv.slice(2);
 const cfg=JSON.parse(fs.readFileSync(configFile,'utf8').replace(/^\uFEFF/,''));
 const {physical,source,coordinator_bin,worker_bin,local_ip,working_dir,python} = cfg;
+const probeOnly=cfg.expiry_probe_only===true;
+assert.ok(!physical||!probeOnly);
 const root=path.resolve(working_dir);
 assert.match(source,/^[a-f0-9]{40}$/);
 assert.match(local_ip,/^192\.168\.[0-9]{1,3}\.[0-9]{1,3}$/);
@@ -21,7 +23,7 @@ const out=path.join(root,'results.json');
 const primary=path.join(root,'coordinator.jsonl');
 const receiver=path.join(root,'worker.jsonl');
 const result={source,physical,stage:'setup',trials:{},storage:'NOT RUN'};
-const expected=physical?32*2**20:4*2**20;
+const expected=(physical?32:probeOnly?2:4)*2**20;
 const chunk_bytes=physical?512*2**10:256*2**10;
 const samples=physical?60:16;
 const window=physical
@@ -29,7 +31,7 @@ const window=physical
   :{grant_ms:13_000,lease_ms:22_000,job_ms:240_000};
 const stall=physical?120_000:45_000;
 const wall_ms=4*window.job_ms+180_000;
-Object.assign(result,{expected_bytes:expected,chunk_bytes,window,stall_ms:stall,worker_wall_ms:wall_ms,
+Object.assign(result,{expiry_probe_only:probeOnly,expected_bytes:expected,chunk_bytes,window,stall_ms:stall,worker_wall_ms:wall_ms,
   control_samples_per_group:samples,control_p95_limit_ms:250});
 function update(){fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n');}
 function log(kind,data={}){
@@ -78,7 +80,7 @@ const workerHashes={
 };
 Object.assign(result,workerHashes);
 const startup={
-  device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,completions:3,
+  device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,completions:probeOnly?1:3,
   interrupt_after:4,samples,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',
@@ -236,7 +238,7 @@ try{
   },75_000,'bootstrap BLOCKED before active Storage capability and checked runtime');
   result.stage='saved_profile_ready';
   log('registered_worker_ready',{device});
-  const files=['normal','restart','cancel'].map(fixture);
+  const files=(probeOnly?['normal']:['normal','restart','cancel']).map(fixture);
   const artifacts=[];
   for(const file of files){
     const published=await coordinator.command({op:'storage_publish',file:file.file,chunk_bytes});
@@ -252,12 +254,14 @@ try{
   await sleep(samples*550+6000);
   result.stage='normal';
   await observe('normal',await assigned('normal',artifacts[0]));
-  result.stage='restart';
-  await observe('restart',await assigned('restart',artifacts[1]));
-  result.stage='cancel';
-  await observe('cancel',await assigned('cancel',artifacts[2]),true);
-  result.stage='after_cancel';
-  await observe('after_cancel',await assigned('after_cancel',artifacts[2]));
+  if(!probeOnly){
+    result.stage='restart';
+    await observe('restart',await assigned('restart',artifacts[1]));
+    result.stage='cancel';
+    await observe('cancel',await assigned('cancel',artifacts[2]),true);
+    result.stage='after_cancel';
+    await observe('after_cancel',await assigned('after_cancel',artifacts[2]));
+  }
   result.stage='worker_evidence';
   await sleep(4000);
   if(physical)gatherPhysical();
@@ -267,8 +271,8 @@ try{
   fs.writeFileSync(path.join(root,'coordinator-events.json'),JSON.stringify(events,null,2)+'\n');
   const observations=fs.readFileSync(receiver,'utf8').trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
   const ledgers=observations.filter(event=>event.kind==='ledger_after_interrupt');
-  assert.equal(ledgers.length,1);
-  for(const name of ['normal','restart','after_cancel']){
+  assert.equal(ledgers.length,probeOnly?0:1);
+  for(const name of probeOnly?['normal']:['normal','restart','after_cancel']){
     const trial=result.trials[name];
     const verified=observations.find(event=>event.kind==='storage_file_verified'&&event.id===trial.id);
     assert.ok(verified,name+' must report a verified on-disk file on Worker');
@@ -291,26 +295,28 @@ try{
   normal.old_grant_refused=true;
   normal.past_first_lease=true;
   normal.grants=normalEvents.filter(event=>event.event==='grant_issued').length;
-  const restart=result.trials.restart;
-  const ledger=ledgers[0];
-  assert.equal(ledger.id,restart.id);
-  assert.ok(ledger.indices.length>=startup.interrupt_after);
-  assert.deepEqual(restart.worker.reused,ledger.indices);
-  const resumed=events.filter(event=>event.id===restart.id&&event.event==='part_requested'&&event.generation===restart.worker.generation);
-  assert.ok(restart.worker.generation>=2&&resumed.length>0);
-  assert.ok(resumed.every(event=>!ledger.indices.includes(event.index)));
-  const fresh=observations.filter(event=>event.kind==='worker_started'&&event.mode==='reopen');
-  assert.equal(fresh.length,2);
-  assert.equal(fresh[0].device,fresh[1].device);
-  assert.notEqual(fresh[0].pid,fresh[1].pid);
-  restart.wall_after_restart_ms=restart.worker.at_ms-fresh[1].at_ms;
-  restart.durable_at_interrupt=ledger.indices;
-  const cancelled=result.trials.cancel;
-  assert.ok(cancelled.cancel&&cancelled.worker_cancel_observed_at);
-  assert.ok(!events.some(event=>event.id===cancelled.id&&event.event==='part_requested'
-    &&event.at>cancelled.cancel.at));
-  assert.ok(observations.some(event=>event.kind==='storage_progress'&&event.transfer.id===cancelled.id
-    &&event.transfer.phase==='cancelled'&&event.transfer.error==='STOPPED'));
+  if(!probeOnly){
+    const restart=result.trials.restart;
+    const ledger=ledgers[0];
+    assert.equal(ledger.id,restart.id);
+    assert.ok(ledger.indices.length>=startup.interrupt_after);
+    assert.deepEqual(restart.worker.reused,ledger.indices);
+    const resumed=events.filter(event=>event.id===restart.id&&event.event==='part_requested'&&event.generation===restart.worker.generation);
+    assert.ok(restart.worker.generation>=2&&resumed.length>0);
+    assert.ok(resumed.every(event=>!ledger.indices.includes(event.index)));
+    const fresh=observations.filter(event=>event.kind==='worker_started'&&event.mode==='reopen');
+    assert.equal(fresh.length,2);
+    assert.equal(fresh[0].device,fresh[1].device);
+    assert.notEqual(fresh[0].pid,fresh[1].pid);
+    restart.wall_after_restart_ms=restart.worker.at_ms-fresh[1].at_ms;
+    restart.durable_at_interrupt=ledger.indices;
+    const cancelled=result.trials.cancel;
+    assert.ok(cancelled.cancel&&cancelled.worker_cancel_observed_at);
+    assert.ok(!events.some(event=>event.id===cancelled.id&&event.event==='part_requested'
+      &&event.at>cancelled.cancel.at));
+    assert.ok(observations.some(event=>event.kind==='storage_progress'&&event.transfer.id===cancelled.id
+      &&event.transfer.phase==='cancelled'&&event.transfer.error==='STOPPED'));
+  }
   const p95=values=>values.sort((a,b)=>a-b)[Math.ceil(values.length*0.95)-1];
   const controls=group=>observations.filter(event=>event.kind==='control_rtt'&&event.group===group)
     .map(event=>event.rtt_ms).filter(Number.isFinite);
