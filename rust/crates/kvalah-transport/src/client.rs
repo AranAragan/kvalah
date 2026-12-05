@@ -240,6 +240,15 @@ pub struct Client {
     traffic: Option<TrafficController>,
     local: Option<Ipv4Addr>,
     received: AtomicU64,
+    reading_data_bodies: AtomicU64,
+}
+
+struct ReadingDataBody<'a>(&'a AtomicU64);
+
+impl Drop for ReadingDataBody<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 impl Client {
     pub fn new(endpoint: &str, pin: &str, limits: Limits) -> Result<Arc<Self>, TransportError> {
@@ -306,6 +315,7 @@ impl Client {
             traffic,
             local,
             received: AtomicU64::new(0),
+            reading_data_bodies: AtomicU64::new(0),
         }))
     }
     pub fn close(&self) {
@@ -324,6 +334,13 @@ impl Client {
     pub fn receive_progress(&self) -> (bool, u64) {
         (
             self.data.limits.available_permits() == 0,
+            self.received.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn receive_body_progress(&self) -> (bool, u64) {
+        (
+            self.reading_data_bodies.load(Ordering::Relaxed) != 0,
             self.received.load(Ordering::Relaxed),
         )
     }
@@ -640,6 +657,11 @@ impl Client {
         let mut problem = Vec::new();
         let started = Instant::now();
         let drain = async {
+            let _reading =
+                (status < 300 && channel == Channel::Data && body.bytes == 0).then(|| {
+                    self.reading_data_bodies.fetch_add(1, Ordering::Relaxed);
+                    ReadingDataBody(&self.reading_data_bodies)
+                });
             let has_progress_budget = read.progress < read.absolute;
             let mut progress = Instant::now();
             let mut advanced = false;

@@ -206,6 +206,10 @@ impl Remote {
         self.wire.receive_progress()
     }
 
+    pub fn receive_body_progress(&self) -> (bool, u64) {
+        self.wire.receive_body_progress()
+    }
+
     pub fn automatic_upload(&self) -> bool {
         self.wire.automatic_pacing()
     }

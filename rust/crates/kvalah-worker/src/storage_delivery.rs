@@ -234,6 +234,18 @@ fn matches_receipt(receipt: &Value, job: &Job) -> bool {
 }
 
 impl Worker {
+    /// Cumulative bytes are sampled on the same clock as the signed probe.
+    /// A caller can exclude samples that straddle an assignment boundary.
+    pub fn storage_read_progress(&self) -> (Option<AssignmentId>, bool, u64) {
+        let active = self.storage_delivery.last.lock().unwrap();
+        let id = active
+            .as_ref()
+            .filter(|report| report.phase == "downloading")
+            .map(|report| report.id.clone());
+        let (in_flight, bytes) = self.remote.receive_body_progress();
+        (id, in_flight, bytes)
+    }
+
     /// Signed Control-lane round trip for an already enrolled Worker.
     pub async fn storage_control_rtt(&self) -> Result<f64> {
         self.session()?;

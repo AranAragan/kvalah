@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep};
 
 const MIN_FRAME: u64 = 1024;
 const MAX_FRAME: u64 = 32 * 1024;
-const AUTOMATIC_BURST_LIMIT: u64 = 4096;
+const AUTOMATIC_BURST_LIMIT: u64 = 16 * 1024;
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RATE: u64 = 80_000;
 const MIN_RATE: u64 = 56_000;
@@ -421,8 +421,8 @@ impl TrafficController {
 
     fn frame_for(&self, rate: u64) -> u64 {
         if self.is_automatic() {
-            // Reserve room for the next frame even at high rates. Late
-            // wakeups may spend that credit without extending the burst.
+            // Aim for one frame per 10 ms. Keep space for at most one more
+            // frame so a coarse timer wake can spend already earned credit.
             frame_bytes(rate).min(AUTOMATIC_BURST_LIMIT / 2)
         } else {
             frame_bytes(rate)
@@ -432,8 +432,7 @@ impl TrafficController {
     fn burst_for(&self, rate: u64) -> u64 {
         let frame = self.frame_for(rate);
         if self.is_automatic() {
-            // Preserve late timer credit across consecutive frames without
-            // exceeding the automatic mode's existing burst limit.
+            // This cap is independent of artifact size and elapsed idle time.
             (frame * 2).min(AUTOMATIC_BURST_LIMIT)
         } else {
             frame
@@ -1106,22 +1105,22 @@ mod tests {
     }
 
     #[test]
-    fn automatic_late_timer_preserves_credit_and_the_existing_burst_at_high_rate() {
+    fn late_timers_keep_bounded_credit_at_both_rates() {
         let rate = 512_000;
         let pacer = TrafficController::with_rates(rate, MAX_AUTO_RATE, Pacing::Automatic);
         let frame = pacer.frame_for(rate);
         let burst = pacer.burst_for(rate);
-        assert_eq!((frame, burst), (2048, 4096));
+        assert_eq!((frame, burst), (5120, 10240));
         let mut bucket = pacer.bucket.lock().unwrap();
         let start = bucket.at;
-        let late = start + Duration::from_millis(6);
+        let late = start + Duration::from_millis(18);
         assert_eq!(bucket.take(late, frame, burst as f64), None);
         assert_eq!(
             bucket.take(late, frame, burst as f64),
             Some(Duration::from_millis(2))
         );
         assert_eq!(
-            bucket.take(start + Duration::from_millis(8), frame, burst as f64),
+            bucket.take(start + Duration::from_millis(20), frame, burst as f64),
             None
         );
         let late = start + Duration::from_secs(1);
@@ -1129,7 +1128,27 @@ mod tests {
         assert_eq!(bucket.take(late, frame, burst as f64), None);
         assert_eq!(
             bucket.take(late, frame, burst as f64),
-            Some(Duration::from_millis(4))
+            Some(Duration::from_millis(10))
+        );
+        let lower = late + Duration::from_millis(2);
+        bucket.refill(lower);
+        bucket.rate = 56_000;
+        let reduced_frame = pacer.frame_for(bucket.rate);
+        let reduced_burst = pacer.burst_for(bucket.rate);
+        assert_eq!((reduced_frame, reduced_burst), (1024, 2048));
+        let later = lower + Duration::from_secs(3);
+        assert_eq!(
+            bucket.take(later, reduced_frame, reduced_burst as f64),
+            None
+        );
+        assert_eq!(
+            bucket.take(later, reduced_frame, reduced_burst as f64),
+            None
+        );
+        assert!(
+            bucket
+                .take(later, reduced_frame, reduced_burst as f64)
+                .is_some()
         );
     }
 

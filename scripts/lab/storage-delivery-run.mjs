@@ -20,11 +20,15 @@ const controlOnly=cfg.control_only===true;
 const bootstrapOnly=cfg.bootstrap_only===true;
 const single=probeOnly||cfg.normal_only===true||cfg.restart_first===true||cfg.ack_loss===true;
 const pairedDiagnostics=cfg.paired_diagnostics===true;
+const controlJobs=cfg.control_jobs??1;
+const strictControl=cfg.strict_control===true;
 const remotePlatform=cfg.remote_platform??'win32';
 assert.ok(['win32','darwin'].includes(remotePlatform));
 assert.ok(!physical||!probeOnly);
 assert.ok(!controlOnly||physical);
-assert.ok(!pairedDiagnostics||physical&&!single&&!controlOnly&&!bootstrapOnly);
+assert.ok(Number.isInteger(controlJobs)&&controlJobs>=1&&controlJobs<=4);
+assert.ok(controlJobs===1||physical&&cfg.normal_only===true&&strictControl&&cfg.control!==false);
+assert.ok(!pairedDiagnostics||physical&&(!single||controlJobs>1)&&!controlOnly&&!bootstrapOnly);
 const root=path.resolve(working_dir);
 assert.match(source,/^[a-f0-9]{40}$/);
 assert.match(workerSource,/^[a-f0-9]{40}$/);
@@ -48,7 +52,7 @@ const window=physical
 if(cfg.job_ms!==undefined)window.job_ms=cfg.job_ms;
 assert.ok(Number.isSafeInteger(window.job_ms)&&window.job_ms>=window.lease_ms&&window.job_ms<=14_400_000);
 const stall=physical?120_000:45_000;
-const wall_ms=controlOnly?600_000:(single?1:4)*window.job_ms+220_000;
+const wall_ms=controlOnly?600_000:(single?controlJobs:4)*window.job_ms+220_000;
 const idleSampleWindow=samples===0?0:physical?100_000:samples*650+6000;
 const loadSampleWindow=controlOnly?125_000:0;
 const verifyExpiry=cfg.verify_expiry!==false&&!controlOnly;
@@ -56,6 +60,8 @@ Object.assign(result,{expiry_probe_only:probeOnly,expected_bytes:expected,chunk_
   control_only:controlOnly,control_samples_per_group:samples,control_p95_limit_ms:250,remote_platform:physical?remotePlatform:null,
   python_configured:Boolean(python),verify_expiry:verifyExpiry,
   control_idle_window_ms:idleSampleWindow,control_load_window_ms:loadSampleWindow});
+result.control_jobs=controlJobs;
+result.strict_control=strictControl;
 function update(){fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n');}
 function log(kind,data={}){
   const record=JSON.stringify({at_ms:Date.now(),mono_ms:performance.now(),kind,...data});
@@ -107,11 +113,12 @@ assert.match(workerHashes.worker_sha256,/^[a-f0-9]{64}$/);
 Object.assign(result,workerHashes);
 const startup={
   device,source:workerSource,binary_sha256:workerHashes.worker_sha256,wall_ms,python,
-  completions:controlOnly||bootstrapOnly?0:single?1:3,control_only:controlOnly,bootstrap_only:bootstrapOnly,
+  completions:controlOnly||bootstrapOnly?0:single?controlJobs:3,control_only:controlOnly,bootstrap_only:bootstrapOnly,
   interrupt_after:cfg.interrupt_after??4,interrupt_assignment:cfg.restart_first?0:single||controlOnly?null:1,
   compact_observations:sizeMiB>32,ack_loss:cfg.ack_loss===true,samples,
   native_mac_memory:cfg.native_mac_memory===true,
   paired_diagnostics:pairedDiagnostics,
+  strict_control:strictControl,control_jobs:controlJobs,
   prove_expired_storage_grant:verifyExpiry,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',
@@ -146,7 +153,7 @@ function physicalStart(){
   if(remotePlatform==='darwin'){
     assert.match(cfg.node_bin,/^[/][A-Za-z0-9_./-]+$/);
     const mode=cfg.mac_launch??'ssh_nohup';
-    assert.ok(['app','terminal','ssh_nohup'].includes(mode));
+  assert.ok(['app','terminal','launch_agent','ssh_nohup'].includes(mode));
     const terminalLauncher=Buffer.from([
       '#!/bin/bash',
       'set -eu',
@@ -154,7 +161,7 @@ function physicalStart(){
       'printf "%s\n" "$$" > "$root/launcher.pid"',
       `exec '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt"`,
     ].join('\n')+'\n').toString('base64');
-    const launch=mode==='app'?macApplicationLaunch():mode==='terminal'?[
+    const launch=mode==='app'?macApplicationLaunch():mode==='launch_agent'?macUserAgentLaunch():mode==='terminal'?[
       'test "$(/usr/bin/stat -f %Su /dev/console)" = "$(/usr/bin/id -un)"',
       `printf %s '${terminalLauncher}' | /usr/bin/base64 -D > "$root/storage-lab.command"`,
       '/bin/chmod u+x "$root/storage-lab.command"',
@@ -232,7 +239,35 @@ function macStage(){
   return `root="$HOME/Developer/kvalah-rust-lab/${parent}${cfg.stage}"`;
 }
 
-function macApplicationLaunch(){
+function macUserAgentLaunch(){
+  const launchName='com.kvalah.lab.'+cfg.stage;
+  return [
+    ...macApplicationSetup(),
+    "domain=gui/$(/usr/bin/id -u)",
+    "label='"+launchName+"'",
+    'launch="$root/worker-launch.plist"',
+    'test ! -e "$launch"',
+    '/usr/bin/plutil -create xml1 "$launch"',
+    '/usr/bin/plutil -insert Label -string "$label" "$launch"',
+    '/usr/bin/plutil -insert RunAtLoad -bool YES "$launch"',
+    '/usr/bin/plutil -insert AssociatedBundleIdentifiers -array "$launch"',
+    '/usr/bin/plutil -insert AssociatedBundleIdentifiers.0 -string "$label" "$launch"',
+    '/usr/bin/plutil -insert ProgramArguments -array "$launch"',
+    '/usr/bin/plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/worker-launcher" "$launch"',
+    '/usr/bin/plutil -insert ProgramArguments.1 -string "$root/storage-delivery-worker.mjs" "$launch"',
+    '/usr/bin/plutil -insert ProgramArguments.2 -string "$root" "$launch"',
+    '/usr/bin/plutil -insert StandardOutPath -string "$root/worker.jsonl" "$launch"',
+    '/usr/bin/plutil -insert StandardErrorPath -string "$root/worker.stderr.txt" "$launch"',
+    '/bin/launchctl bootstrap "$domain" "$launch"',
+    "for attempt in 1 2 3 4 5 6 7 8 9 10; do",
+    '  pid=$(/bin/launchctl print "$domain/$label" | /usr/bin/awk \'$1=="pid" && $2=="=" {print $3;exit}\')',
+    '  if test -n "$pid"; then break; fi; /bin/sleep 1',
+    'done',
+    'case "$pid" in ""|*[!0-9]*) exit 1;; esac',
+  ];
+}
+
+function macApplicationSetup(){
   const plist=Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -253,6 +288,12 @@ function macApplicationLaunch(){
     `/bin/cp '${cfg.node_bin}' "$app/Contents/MacOS/worker-launcher"`,
     '/usr/bin/codesign --force --sign - "$app" >&2',
     '/usr/bin/codesign --verify --deep --strict "$app"',
+  ];
+}
+
+function macApplicationLaunch(){
+  return [
+    ...macApplicationSetup(),
     '/usr/bin/open -g -j "$app" --args "$root/mac-storage-app-worker.mjs" "$root"',
     'for attempt in 1 2 3 4 5 6 7 8 9 10; do',
     '  if test -s "$root/launcher.pid"; then break; fi',
@@ -284,7 +325,16 @@ async function gatherPhysical(){
       if(copied.status==='rejected')throw copied.reason;
       if(status.status==='rejected')throw status.reason;
       assert.equal(status.value[0],0,'Worker evidence collection failed');
-      assert.ok(fs.statSync(pending).size>0,'Worker evidence was empty');
+      const size=fs.statSync(pending).size;
+      assert.ok(size>0,'Worker evidence was empty');
+      if(fs.existsSync(receiver)){
+        assert.ok(size>=fs.statSync(receiver).size,'Worker evidence shrank');
+      }
+      await readLines(pending);
+      const last=Buffer.alloc(1);
+      const tail=fs.openSync(pending,'r');
+      try{fs.readSync(tail,last,0,1,size-1);}finally{fs.closeSync(tail);}
+      assert.equal(last[0],10,'Worker evidence ended in a partial record');
       const fd=fs.openSync(pending,'r+');
       try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
       fs.renameSync(pending,receiver);
@@ -475,7 +525,8 @@ try{
     }
   }
   result.receiver_host=result.bootstrap.host;
-  const files=(single||controlOnly?['normal']:['normal','restart','cancel']).map(fixture);
+  const controlNames=Array.from({length:controlJobs},(_,i)=>i===0?'normal':'control-'+(i+1));
+  const files=(single||controlOnly?controlNames:['normal','restart','cancel']).map(fixture);
   const artifacts=[];
   for(const file of files){
     const published=await coordinator.command({op:'storage_publish',file:file.file,chunk_bytes});
@@ -504,10 +555,19 @@ try{
     result.stage='after_cancel';
     if(pairedDiagnostics)await sleep(6500);
     await observe('after_cancel',await assigned('after_cancel',artifacts[2]));
+  }else if(controlJobs>1){
+    for(let i=1;i<controlJobs;i++){
+      if(pairedDiagnostics)await sleep(3000);
+      result.stage=controlNames[i];
+      await observe(controlNames[i],await assigned(controlNames[i],artifacts[i]));
+    }
   }
   result.stage='worker_evidence';
   await sleep(4000);
-  if(physical)await gatherPhysical();
+  if(physical){
+    try{await gatherPhysical();result.evidence_collection='PASS';}
+    catch(error){result.evidence_collection='BLOCKED';throw error;}
+  }
   else if(localChild.exitCode===null)await Promise.race([once(localChild,'exit'),sleep(15_000)]);
   result.stage='verify';
   await drainJournal();
@@ -517,7 +577,7 @@ try{
   assert.ok(!observations.some(event=>event.kind==='observation_gap'),'Worker observation gap');
   const ledgers=observations.filter(event=>event.kind==='ledger_after_interrupt');
   assert.equal(ledgers.length,controlOnly?0:!single||cfg.restart_first?1:0);
-  const delivered=controlOnly?[]:single?['normal']:['normal','restart','after_cancel'];
+  const delivered=controlOnly?[]:single?controlNames:['normal','restart','after_cancel'];
   for(const name of delivered){
     const trial=result.trials[name];
     const verified=observations.find(event=>event.kind==='storage_file_verified'&&event.id===trial.id);
@@ -598,21 +658,22 @@ try{
   const controls=group=>observations.filter(event=>event.kind==='control_rtt'&&event.group===group)
     .map(event=>event.rtt_ms).filter(Number.isFinite);
   const idle=controls('idle'),loaded=controls('loaded');
-  assert.equal(idle.length,samples);
-  assert.equal(loaded.length,samples);
   result.control_gate='NOT RUN';
   if(samples){
-    result.control={idle_n:idle.length,loaded_n:loaded.length,idle_p95_ms:p95(idle),loaded_p95_ms:p95(loaded)};
-    result.control.delta_ms=result.control.loaded_p95_ms-result.control.idle_p95_ms;
-    assert.ok(result.control.delta_ms<=250,'Control latency exceeded the established 250 ms delta');
-    result.control_gate='PASS';
+    result.control={idle_n:idle.length,loaded_n:loaded.length};
+    if(idle.length===samples&&loaded.length===samples){
+      Object.assign(result.control,{idle_p95_ms:p95(idle),loaded_p95_ms:p95(loaded)});
+      result.control.delta_ms=result.control.loaded_p95_ms-result.control.idle_p95_ms;
+      result.control_gate=result.control.delta_ms<=250?'PASS':'FAIL';
+    }else result.control_gate='BLOCKED';
   }
   if(!controlOnly)result.storage='PASS';
   result.stage='complete';
-  log('acceptance_complete',{physical,control:result.control,bytes:expected});
+  if(['BLOCKED','FAIL'].includes(result.control_gate))process.exitCode=1;
+  log('acceptance_complete',{physical,control:result.control,control_gate:result.control_gate,bytes:expected});
   }
 }catch(error){
-  const failed=['bootstrap','size_preflight'].includes(result.stage)?'BLOCKED':'FAIL';
+  const failed=['bootstrap','size_preflight','worker_evidence'].includes(result.stage)?'BLOCKED':'FAIL';
   if(bootstrapOnly)result.registration={status:failed};
   else if(controlOnly)result.control_gate=failed;
   else result.storage=failed;
@@ -628,6 +689,11 @@ try{
     try{
       if(remotePlatform==='darwin')ssh(`${macStage()}; /usr/bin/touch "$root/stop.flag"`);
       else ssh(`$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/${cfg.stage}'; [IO.File]::WriteAllText((Join-Path $root 'stop.flag'),'')`);
+    }catch{}
+  }
+  if(physical&&remotePlatform==='darwin'&&cfg.mac_launch==='launch_agent'){
+    try{
+      ssh('/bin/launchctl bootout "gui/$(/usr/bin/id -u)/com.kvalah.lab.'+cfg.stage+'"');
     }catch{}
   }
   if(localChild?.exitCode===null){

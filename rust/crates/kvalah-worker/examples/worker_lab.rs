@@ -219,10 +219,17 @@ async fn run() -> Result<(), String> {
                 continue;
             }
             Ok(Some(Command::StorageControlProbe)) => {
-                let result = match worker.storage_control_rtt().await {
+                let (before, inflight_before, bytes_before) = worker.storage_read_progress();
+                let mut result = match worker.storage_control_rtt().await {
                     Ok(rtt) => json!({"rtt_ms":rtt}),
                     Err(error) => json!({"probe_error":error.code()}),
                 };
+                let (after, inflight_after, bytes_after) = worker.storage_read_progress();
+                result["inflight_before"] = json!(inflight_before);
+                result["inflight_after"] = json!(inflight_after);
+                result["same_storage_read"] =
+                    json!(before.is_some() && before == after && inflight_before && inflight_after);
+                result["payload_delta_bytes"] = json!(bytes_after.saturating_sub(bytes_before));
                 println!("{result}");
                 continue;
             }

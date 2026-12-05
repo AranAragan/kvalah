@@ -191,21 +191,25 @@ try{
     if(ready){
       const group=!transfer||transfer.phase!=='downloading' ?
         ids.length===0&&idle<startup.samples?'idle':null :
-        ids[0]===transfer.id&&loaded<startup.samples?'loaded':null;
+        (ids[0]===transfer.id||startup.control_jobs>1)&&loaded<startup.samples?'loaded':null;
       const window=ids.length*2+(transfer?.phase==='downloading'?-1:0);
       const diagnosticCount=diagnostics.get(window)??0;
       const capture=startup.paired_diagnostics&&diagnosticCount<8;
       if(group||capture){
         const value=await worker.send({op:'storage_control_probe'});
+        const loadedInFlight=value.same_storage_read===true;
+        const idleInFlight=value.inflight_before===false&&value.inflight_after===false&&value.payload_delta_bytes===0;
+        const valid=!startup.strict_control||(group==='loaded'?loadedInFlight:idleInFlight);
         const sample={rtt_ms:value.rtt_ms??null,code:value.probe_error??null,
+          data_in_flight:loadedInFlight,payload_delta_bytes:value.payload_delta_bytes??null,
           id:transfer?.id??null,runtime_ready:status.ready,connected:status.connected};
-        if(group)log('control_rtt',{group,...sample});
+        if(group)log(valid?'control_rtt':'control_rtt_excluded',{group,...sample});
         if(capture){
           diagnostics.set(window,diagnosticCount+1);
           log('diagnostic_control',{window,phase:window%2===0?'idle':'loaded',
             received_bytes:transfer?.received_bytes??0,...sample});
         }
-        if(group&&Number.isFinite(value.rtt_ms)){
+        if(group&&valid&&Number.isFinite(value.rtt_ms)){
           if(group==='idle')idle++;
           else loaded++;
         }
