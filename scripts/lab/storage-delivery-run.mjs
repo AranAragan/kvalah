@@ -14,8 +14,10 @@ import {pairingString} from '../../compute/worker/client.mjs';
 const [configFile] = process.argv.slice(2);
 const cfg=JSON.parse(fs.readFileSync(configFile,'utf8').replace(/^\uFEFF/,''));
 const {physical,source,coordinator_bin,worker_bin,local_ip,working_dir,python} = cfg;
+const workerSource=cfg.worker_source??source;
 const probeOnly=cfg.expiry_probe_only===true;
 const controlOnly=cfg.control_only===true;
+const bootstrapOnly=cfg.bootstrap_only===true;
 const single=probeOnly||cfg.normal_only===true||cfg.restart_first===true||cfg.ack_loss===true;
 const remotePlatform=cfg.remote_platform??'win32';
 assert.ok(['win32','darwin'].includes(remotePlatform));
@@ -23,6 +25,7 @@ assert.ok(!physical||!probeOnly);
 assert.ok(!controlOnly||physical);
 const root=path.resolve(working_dir);
 assert.match(source,/^[a-f0-9]{40}$/);
+assert.match(workerSource,/^[a-f0-9]{40}$/);
 assert.match(local_ip,/^192\.168\.[0-9]{1,3}\.[0-9]{1,3}$/);
 assert.equal(cfg.data_path_bps,undefined);
 fs.mkdirSync(root);
@@ -30,7 +33,7 @@ const out=path.join(root,'results.json');
 const primary=path.join(root,'coordinator.jsonl');
 const receiver=path.join(root,'worker.jsonl');
 const journalPath=path.join(root,'coordinator-journal.jsonl');
-const result={source,physical,stage:'setup',trials:{},storage:'NOT RUN'};
+const result={source,worker_source:workerSource,physical,stage:'setup',trials:{},storage:'NOT RUN'};
 const sizeMiB=cfg.size_mib??(physical?32:probeOnly?2:4);
 assert.ok(Number.isSafeInteger(sizeMiB)&&sizeMiB>=1&&sizeMiB<=2048);
 assert.ok(sizeMiB<=32||single,'large runs require a single planned trial');
@@ -101,8 +104,8 @@ const workerHashes={
 assert.match(workerHashes.worker_sha256,/^[a-f0-9]{64}$/);
 Object.assign(result,workerHashes);
 const startup={
-  device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,
-  completions:controlOnly?0:single?1:3,control_only:controlOnly,
+  device,source:workerSource,binary_sha256:workerHashes.worker_sha256,wall_ms,python,
+  completions:controlOnly||bootstrapOnly?0:single?1:3,control_only:controlOnly,bootstrap_only:bootstrapOnly,
   interrupt_after:cfg.interrupt_after??4,interrupt_assignment:cfg.restart_first?0:single||controlOnly?null:1,
   compact_observations:sizeMiB>32,ack_loss:cfg.ack_loss===true,samples,
   prove_expired_storage_grant:verifyExpiry,
@@ -142,12 +145,12 @@ function physicalStart(){
       `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"`,
       'actual=$(/usr/bin/shasum -a 256 "$root/worker_lab" | /usr/bin/awk \x27{print $1}\x27)',
       `test "$actual" = '${startup.binary_sha256}'`,
-      `test "$(/bin/cat "$root/source-revision.txt")" = '${source}'`,
+      `test "$(/bin/cat "$root/source-revision.txt")" = '${workerSource}'`,
       'test ! -e "$root/startup.json"',
       'IFS= read -r boot; test -n "$boot"; test "${#boot}" -le 32768',
       'printf %s "$boot" > "$root/startup.json"',
       `/usr/bin/nohup '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt" &`,
-      `printf '{"host":"Mac","pid":%s,"source":"${source}","worker_sha256":"%s"}\n' "$!" "$actual"`,
+      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s"}\n' "$!" "$actual"`,
     ].join('\n'),JSON.stringify(startup)+'\n'));
     assert.equal(launched.worker_sha256,startup.binary_sha256);
     return launched;
@@ -169,7 +172,7 @@ function physicalStart(){
     "$exe=Join-Path $root 'worker_lab.exe'",
     "$actual=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()",
     "if ($actual -ne '"+startup.binary_sha256+"') {throw 'Staged Worker SHA-256 differs'}",
-    "if ((Get-Content -LiteralPath (Join-Path $root 'source-revision.txt') -Raw).Trim() -ne '"+source+"') {throw 'Staged source differs'}",
+    "if ((Get-Content -LiteralPath (Join-Path $root 'source-revision.txt') -Raw).Trim() -ne '"+workerSource+"') {throw 'Staged source differs'}",
     "$boot=Join-Path $root 'startup.json'",
     "if (Test-Path -LiteralPath $boot) {throw 'Use a fresh isolated run directory'}",
     "$startup=[Console]::In.ReadLine()",
@@ -180,7 +183,7 @@ function physicalStart(){
     "$command=([char]34+$shell+[char]34+' -NoProfile -NonInteractive -EncodedCommand "+encoded+"')",
     "$p=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command;CurrentDirectory=$root;ProcessStartupInformation=$hidden}",
     "if($p.ReturnValue -ne 0){throw 'Detached Worker bootstrap failed'}",
-    "[ordered]@{host=$env:COMPUTERNAME;pid=$p.ProcessId;source='"+source+"';worker_sha256=$actual} | ConvertTo-Json -Compress",
+    "[ordered]@{host=$env:COMPUTERNAME;pid=$p.ProcessId;source='"+workerSource+"';worker_sha256=$actual} | ConvertTo-Json -Compress",
   ].join('\n');
   const launched=JSON.parse(ssh(command,JSON.stringify(startup)+'\n'));
   assert.equal(launched.worker_sha256,startup.binary_sha256);
@@ -332,6 +335,15 @@ try{
   },75_000,'bootstrap BLOCKED before active signed Storage heartbeat');
   result.stage='saved_profile_ready';
   log('registered_worker_ready',{device});
+  if(bootstrapOnly){
+    await sleep(2000);
+    if(physical)await gatherPhysical();
+    const evidence=await readLines(receiver);
+    const probe=evidence.find(event=>event.kind==='bootstrap_control');
+    assert.ok(Number.isFinite(probe?.rtt_ms),'registered Worker did not complete its signed Control probe');
+    result.registration={status:'PASS',device,control_rtt_ms:probe.rtt_ms};
+    result.stage='complete';
+  }else{
   const bounds=await coordinator.command({op:'storage_traffic'});
   if(physical)assert.equal(bounds.pacer?.automatic,true);
   if(sizeMiB>32){
@@ -487,9 +499,11 @@ try{
   if(!controlOnly)result.storage='PASS';
   result.stage='complete';
   log('acceptance_complete',{physical,control:result.control,bytes:expected});
+  }
 }catch(error){
   const failed=['bootstrap','size_preflight'].includes(result.stage)?'BLOCKED':'FAIL';
-  if(controlOnly)result.control_gate=failed;
+  if(bootstrapOnly)result.registration={status:failed};
+  else if(controlOnly)result.control_gate=failed;
   else result.storage=failed;
   result.error=error.message;
   if(physical&&result.bootstrap)try{await gatherPhysical();}catch{}

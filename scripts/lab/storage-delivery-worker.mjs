@@ -121,6 +121,11 @@ try{
       ready=true;
       log('saved_profile_ready',{device:identity.device,rss_bytes:status.worker_peak_rss_bytes,
         has_enrollment:fs.existsSync(enrollment),network:'automatic'});
+      if(startup.bootstrap_only){
+        const probe=await worker.send({op:'storage_control_probe'});
+        log('bootstrap_control',{rtt_ms:probe.rtt_ms??null,code:probe.probe_error??null});
+        break;
+      }
     }
     const transfer=status.storage_delivery;
     if(transfer){

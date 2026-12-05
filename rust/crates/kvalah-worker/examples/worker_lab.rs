@@ -2,7 +2,7 @@ use kvalah_core::DeviceId;
 use kvalah_governor::Sensors;
 use kvalah_security::SyntheticSecretStore;
 use kvalah_storage::{Backend, Profile};
-use kvalah_worker::{Config, Worker};
+use kvalah_worker::{Config, Worker, WorkerError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
@@ -41,6 +41,17 @@ enum Command {
     FusionConsent { value: bool },
     Yield { priority: u8 },
     Stop,
+}
+
+fn lab_error(error: WorkerError) -> String {
+    if let WorkerError::Transport(detail) = &error {
+        eprintln!(
+            "{}",
+            json!({"code":detail.code,"category":format!("{:?}",detail.category),
+                "phase":detail.phase.map(|phase| format!("{phase:?}")),"http_status":detail.http_status})
+        );
+    }
+    error.to_string()
 }
 
 async fn next<T: DeserializeOwned>(
@@ -115,12 +126,12 @@ async fn run() -> Result<(), String> {
             startup.alias.as_deref().ok_or("SETUP_REQUIRED")?,
         )
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(lab_error)?
     } else if mode == "open" && startup.pairing.is_none() {
         let profile = Profile::open(&profile).map_err(|e| e.code.name())?;
         let w = Worker::reopen(profile, startup.config, keys)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(lab_error)?;
         if w.device() != &startup.device {
             return Err("BAD_SIGNATURE".into());
         }
