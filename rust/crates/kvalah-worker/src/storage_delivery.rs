@@ -309,6 +309,8 @@ impl Worker {
             &job,
             &session,
         )?);
+        *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
+        self.storage_delivery.grant(&grant.grant);
         let permit = self.workload_permit(
             TrainingDemand {
                 job: job.binding.id.as_str(),
@@ -321,9 +323,18 @@ impl Worker {
                 remaining_ms: grant.remaining()?.as_millis() as u64,
             },
             Workload::ModelTransfer,
-        )?;
-        *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
-        self.storage_delivery.grant(&grant.grant);
+        );
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(error) => {
+                self.storage_delivery.update(|report| {
+                    report.phase = "interrupted";
+                    report.error = Some(error.code().into());
+                    report.event(json!({"event":"admission_refused","detail":error.to_string()}));
+                });
+                return Err(error);
+            }
+        };
         self.phase("STORAGE_DOWNLOADING", Some(job.binding.id.to_string()));
         let transfer = Transfer {
             job: &job,

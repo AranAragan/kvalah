@@ -601,7 +601,8 @@ impl Worker {
         let requirement = Requirement {
             workload,
             backend: req.backend.clone(),
-            runtime: Some(fingerprint),
+            // Storage transfers have no Python execution or model runtime contract.
+            runtime: (workload == Workload::Training).then_some(fingerprint),
             model: req.model,
             context: req.context,
             ram_bytes,
@@ -671,7 +672,7 @@ impl Worker {
             preemptible: true,
             resident_model: None,
         };
-        Ok(state.governor.reserve_resources(
+        let reservation = state.governor.reserve_resources(
             PermitRequest {
                 resource: "local-compute",
                 job: req.job,
@@ -682,7 +683,20 @@ impl Worker {
             demand,
             capacity,
             at,
-        )?)
+        );
+        if workload == Workload::ModelTransfer
+            && reservation
+                .as_ref()
+                .is_err_and(|error| error.code == ErrorCode::ForbiddenScope)
+            && let Err(reason) = kvalah_scheduler::admit(&requirement, &device, at.wall_ms)
+        {
+            return Err(kvalah_core::KvalahError::new(
+                ErrorCode::ForbiddenScope,
+                format!("Storage admission: {reason:?}"),
+            )
+            .into());
+        }
+        Ok(reservation?)
     }
 
     async fn train(&self, task: &Task, lease: &Lease, directory: &Path) -> Result<Value> {

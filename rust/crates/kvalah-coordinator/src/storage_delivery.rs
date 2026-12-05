@@ -216,9 +216,9 @@ fn session(
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    if !device
+    if device
         .heartbeat
-        .is_some_and(|heartbeat| now.saturating_sub(heartbeat) < 30_000)
+        .is_none_or(|heartbeat| now.checked_sub(heartbeat).is_none_or(|age| age >= 30_000))
         || !checked
         || device.caps["storage_delivery_v1"] != true
         || device.status["drain"] == true
