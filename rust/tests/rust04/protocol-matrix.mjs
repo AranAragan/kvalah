@@ -122,7 +122,7 @@ try{
   transport();
   const live=await raw('GET','/v2/health/live',{});
   assert.equal(live.status,200);
-  assert.deepEqual(live.value.features,['chunked-update-v1']);
+  assert.deepEqual(live.value.features,['chunked-update-v1','storage-delivery-v1']);
   assert.equal((await raw('GET','/v2/health/ready',{})).value.ready,true);
   const temporary=await makeIdentity('expire');
   const old=(await app.command({op:'pair'})).code;
