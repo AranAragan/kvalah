@@ -108,6 +108,7 @@ const startup={
   completions:controlOnly||bootstrapOnly?0:single?1:3,control_only:controlOnly,bootstrap_only:bootstrapOnly,
   interrupt_after:cfg.interrupt_after??4,interrupt_assignment:cfg.restart_first?0:single||controlOnly?null:1,
   compact_observations:sizeMiB>32,ack_loss:cfg.ack_loss===true,samples,
+  native_mac_memory:cfg.native_mac_memory===true,
   prove_expired_storage_grant:verifyExpiry,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',

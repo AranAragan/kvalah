@@ -20,6 +20,8 @@ struct Startup {
     #[serde(default)]
     enabled: bool,
     sensors: Option<Sensors>,
+    #[serde(default)]
+    native_mac_memory: bool,
     #[cfg(feature = "fault-injection")]
     fault: Option<kvalah_worker::FaultPoint>,
     #[cfg(feature = "fault-injection")]
@@ -52,6 +54,34 @@ fn lab_error(error: WorkerError) -> String {
         );
     }
     error.to_string()
+}
+
+// Physical Storage uses the same Unified Memory readings as Rust Desktop.
+// Missing native readings leave admission without a valid memory sample.
+fn lab_sensors(mut sample: Sensors, native_mac_memory: bool) -> Sensors {
+    if !native_mac_memory {
+        return sample;
+    }
+    use kvalah_platform::UnifiedPressure;
+    use kvalah_scheduler::MemoryPressure;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let memory = kvalah_platform::unified_memory().ok();
+    sample.ram_available_bytes = memory.map(|readout| readout.available_bytes);
+    sample.ram_observed_at = memory.and_then(|_| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()
+    });
+    sample.memory_pressure = memory.map(|readout| match readout.pressure {
+        UnifiedPressure::Normal => MemoryPressure::Normal,
+        UnifiedPressure::Warning => MemoryPressure::Warning,
+        UnifiedPressure::Critical => MemoryPressure::Critical,
+    });
+    sample
 }
 
 async fn next<T: DeserializeOwned>(
@@ -106,6 +136,10 @@ async fn run() -> Result<(), String> {
     }
     let mut input = BufReader::new(tokio::io::stdin());
     let mut startup: Startup = next(&mut input).await?.ok_or("SETUP_REQUIRED")?;
+    let native_mac_memory = startup.native_mac_memory;
+    if native_mac_memory && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err("INVALID_SCHEMA".into());
+    }
     if cfg!(unix) {
         startup.config.unix_guard = Some(std::env::current_exe().map_err(|_| "SETUP_REQUIRED")?);
     }
@@ -139,8 +173,16 @@ async fn run() -> Result<(), String> {
     } else {
         return Err("INVALID_SCHEMA".into());
     };
-    if let Some(sample) = startup.sensors {
-        worker.set_sensors(sample);
+    let initial_sensors = if startup.sensors.is_some() || native_mac_memory {
+        Some(lab_sensors(
+            startup.sensors.unwrap_or_default(),
+            native_mac_memory,
+        ))
+    } else {
+        None
+    };
+    if let Some(sample) = &initial_sensors {
+        worker.set_sensors(sample.clone());
     }
     worker.enable_locally(startup.enabled);
     #[cfg(feature = "fault-injection")]
@@ -163,7 +205,12 @@ async fn run() -> Result<(), String> {
     });
     println!(
         "{}",
-        json!({"started":true,"device_id":worker.device(),"pid":std::process::id()})
+        json!({
+            "started":true,"device_id":worker.device(),"pid":std::process::id(),
+            "native_memory":native_mac_memory.then(|| initial_sensors.as_ref().map(|sample|
+                json!({"ram_available_bytes":sample.ram_available_bytes,"observed_at":sample.ram_observed_at,
+                    "pressure":sample.memory_pressure}))),
+        })
     );
     loop {
         match next::<Command>(&mut input).await {
@@ -179,7 +226,9 @@ async fn run() -> Result<(), String> {
                 println!("{result}");
                 continue;
             }
-            Ok(Some(Command::Sensors { sample })) => worker.set_sensors(sample),
+            Ok(Some(Command::Sensors { sample })) => {
+                worker.set_sensors(lab_sensors(sample, native_mac_memory));
+            }
             Ok(Some(Command::Pause { value })) => worker.pause_locally(value),
             Ok(Some(Command::AdminPause { value })) => worker.pause_administratively(value),
             Ok(Some(Command::Enable { value })) => worker.enable_locally(value),

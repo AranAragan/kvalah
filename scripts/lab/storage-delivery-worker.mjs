@@ -72,13 +72,15 @@ async function open(enroll,loseAck=false){
     return read();
   }
   const initial=await send({...identity,config,enabled:!enroll,sensors:sensors(),alias:'Storage delivery lab',
+    ...(startup.native_mac_memory?{native_mac_memory:true}:{}),
     prove_expired_storage_grant:startup.prove_expired_storage_grant??true,
     ...(loseAck?{fault:'storage_complete_ack_loss'}:{}),...(enroll?{pairing:startup.pairing}:{})});
   assert.equal(initial.started,true);
   assert.equal(initial.device_id,identity.device);
   log('worker_started',{mode:enroll?'enroll':'reopen',pid:initial.pid,device:identity.device,
     binary_sha256:startup.binary_sha256,source:startup.source,governor:config.policy,
-    rss_source:'Worker process',ram_source:'os.freemem'});
+    rss_source:'Worker process',ram_source:startup.native_mac_memory?'kvalah-platform Unified Memory':'os.freemem',
+    ...(initial.native_memory?{native_memory:initial.native_memory}:{})});
   return {pid:initial.pid, send,
     async stop(){
       if(child.exitCode===null&&child.signalCode===null){
