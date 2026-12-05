@@ -184,6 +184,7 @@ try{
   const running=await start(eligible);runId=runId??running.id;
   const deliveryStarted=performance.now();
   result.started_at_ms=Date.now();
+  let lastTraceAt=deliveryStarted,lastProgressAt=deliveryStarted,previousTrace='';
   if(!rust)db=new DatabaseSync(path.join(fusion,'fusion.sqlite'),{readOnly:true});
   const read=()=>db.prepare('SELECT id,status,config FROM runs WHERE expert=? ORDER BY created DESC LIMIT 1').get(expert.id);
   await until(async()=>{
@@ -191,6 +192,20 @@ try{
     const row=rust?await server.command({op:'fusion_training_evidence',id:runId}):read();
     const worker=await sample();result.last={worker,status:row?.status,leases:rust?row.assignments.map(a=>({state:a.state,steps:a.steps.length})):
       db.prepare('SELECT state,progress FROM leases WHERE run=?').all(row?.id??'')};
+    if(withdrawConsent&&performance.now()-lastTraceAt>=2000){
+      lastTraceAt=performance.now();
+      const trace=await server.command({op:'training_transport_observations'});
+      const progress=JSON.stringify([
+        trace.downloads.length,trace.uploads.length,worker.steps,worker.cancelled_uploads,row?.status,worker.committed
+      ]);
+      if(progress!==previousTrace){
+        lastProgressAt=lastTraceAt;
+        previousTrace=progress;
+      }
+      result.observed_transfer={downloads:trace.downloads.length,uploads:trace.uploads.length,
+        last_progress_ms:Math.round(lastProgressAt-deliveryStarted)};
+      assert.ok(lastTraceAt-lastProgressAt<90000,'no new transfer or computation progress for 90 seconds');
+    }
     if(physical&&row?.assignments.length){
       const latest=row.assignments.at(-1);
       if(!result.signed_synthetic_assignment){
@@ -231,7 +246,9 @@ try{
     if(recover&&!dropped&&await recover())return false;
     const delivered=(physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
     return delivered&&(!withdrawConsent||worker.committed===1);
-  },'durable delivery',physical?480000:large?240000:100000);
+  // This combined diagnostic interrupts a PUT and watches a durable restart.
+  // Its observer uses the existing 480-second physical fixture budget.
+  },'durable delivery',physical||withdrawConsent?480000:large?240000:100000);
   result.delivery_wall_ms=performance.now()-deliveryStarted;
   if(large){
     const observed=await server.command({op:'training_transport_observations'});
