@@ -21,7 +21,28 @@ const FRESH: Duration = Duration::from_secs(3);
 const BASELINE_AGE: Duration = Duration::from_secs(6);
 const PATH_RETENTION: Duration = Duration::from_secs(60);
 const PATH_LIMIT: usize = 16;
-const DECISION_LIMIT: usize = 128;
+const DECISION_LIMIT: usize = 512;
+const CONTROL_WINDOW: usize = 4;
+const QUIET_QUEUE: Duration = Duration::from_millis(30);
+const BUSY_QUEUE: Duration = Duration::from_millis(65);
+const BASELINE_PROBE: Duration = Duration::from_millis(1600);
+const PROBE_DRAIN: Duration = Duration::from_millis(350);
+
+/// A signed measurement already attributed to a current Coordinator session.
+pub struct LinkObservation<'a> {
+    pub source: &'a str,
+    pub session: &'a str,
+    pub signed_at_ms: u64,
+    pub measurement_age: Duration,
+    pub rtt: Duration,
+    pub interval: Duration,
+    pub payload: LinkPayload,
+}
+
+pub enum LinkPayload {
+    Delta(u64),
+    Cumulative { total: u64, interval_bytes: u64 },
+}
 
 pub(crate) fn upload_body_budget(bytes: usize, registered_part: bool) -> Duration {
     // Older Fusion outboxes can already be bound to a 4 MiB part. At the
@@ -44,6 +65,7 @@ pub enum Pacing {
 #[derive(Clone)]
 pub struct TrafficController {
     bucket: Arc<Mutex<Bucket>>,
+    sending: Arc<tokio::sync::Mutex<()>>,
     ceiling: u64,
     mode: Pacing,
 }
@@ -55,9 +77,9 @@ struct Bucket {
     rate: u64,
     reference: Option<Duration>,
     last_feedback: Option<Instant>,
+    decision_at: Instant,
     quiet: u8,
     preflight_at: Instant,
-    deliveries: Vec<Delivery>,
     references: Vec<PathRtt>,
     released: u64,
     reported: u64,
@@ -65,24 +87,41 @@ struct Bucket {
     rate_reason: &'static str,
     bodies: usize,
     last_data_at: Option<Instant>,
+    baseline_probe: Option<BaselineProbe>,
+    last_probe_at: Option<Instant>,
+    pacing_wait_us: u64,
     decisions: VecDeque<Value>,
     decision_seq: u64,
 }
 
 struct Delivery {
-    source: String,
     at: Instant,
     rate: u64,
+    bytes: u64,
     interval: Duration,
 }
 
 struct PathRtt {
     source: String,
+    session: Option<String>,
+    signed_at_ms: Option<u64>,
+    epoch: u64,
+    received_total: Option<u64>,
     seen_at: Instant,
-    minimum: Duration,
+    minimum: Option<Duration>,
     minimum_at: Instant,
     reference: Duration,
-    tail: Duration,
+    measured_at: Instant,
+    recent: VecDeque<(Instant, Duration)>,
+    dirty: bool,
+    bodies: usize,
+    last_data_at: Option<Instant>,
+    released: u64,
+    reported: u64,
+    delivery: Option<Delivery>,
+    limit: Option<u64>,
+    tokens: f64,
+    updated_at: Instant,
     unloaded: Option<UnloadedRtt>,
 }
 
@@ -92,13 +131,26 @@ struct UnloadedRtt {
     minimum_at: Instant,
 }
 
-pub(crate) struct TransferActivity(Arc<Mutex<Bucket>>);
+struct BaselineProbe {
+    start: Instant,
+}
+
+pub(crate) struct TransferActivity {
+    bucket: Arc<Mutex<Bucket>>,
+    source: String,
+}
 
 impl Drop for TransferActivity {
     fn drop(&mut self) {
-        let mut bucket = self.0.lock().expect("traffic bucket");
+        let mut bucket = self.bucket.lock().expect("traffic bucket");
         bucket.bodies -= 1;
-        bucket.last_data_at = Some(Instant::now());
+        if let Some(path) = bucket
+            .references
+            .iter_mut()
+            .find(|p| p.source == self.source)
+        {
+            path.bodies = path.bodies.saturating_sub(1);
+        }
     }
 }
 
@@ -126,9 +178,9 @@ impl TrafficController {
                 rate,
                 reference: None,
                 last_feedback: None,
+                decision_at: now,
                 quiet: 0,
                 preflight_at: now,
-                deliveries: Vec::new(),
                 references: Vec::new(),
                 released: 0,
                 reported: 0,
@@ -136,9 +188,13 @@ impl TrafficController {
                 rate_reason: "initial",
                 bodies: 0,
                 last_data_at: None,
+                baseline_probe: None,
+                last_probe_at: None,
+                pacing_wait_us: 0,
                 decisions: VecDeque::new(),
                 decision_seq: 0,
             })),
+            sending: Arc::new(tokio::sync::Mutex::new(())),
             ceiling,
             mode,
         }
@@ -158,20 +214,35 @@ impl TrafficController {
             bucket.at = now;
             bucket.last_feedback = None;
             bucket.reference = None;
-            bucket.deliveries.clear();
-            bucket.references.clear();
+            for path in &mut bucket.references {
+                path.reset(now);
+            }
             bucket.reported = bucket.released;
             bucket.quiet = 0;
+            bucket.decision_at = now;
             bucket.preflight_at = now;
+            bucket.baseline_probe = None;
+            bucket.last_probe_at = None;
             bucket.rate_reason = "path_reset";
             bucket.record(now, before, "path_reset", None);
         }
     }
 
     pub(crate) fn track_body(&self) -> Option<TransferActivity> {
+        self.track_body_for("")
+    }
+
+    pub(crate) fn track_body_for(&self, source: &str) -> Option<TransferActivity> {
         self.is_automatic().then(|| {
-            self.bucket.lock().expect("traffic bucket").bodies += 1;
-            TransferActivity(self.bucket.clone())
+            let mut bucket = self.bucket.lock().expect("traffic bucket");
+            bucket.bodies += 1;
+            if let Some(index) = bucket.path(source, Instant::now()) {
+                bucket.references[index].bodies += 1;
+            }
+            TransferActivity {
+                bucket: self.bucket.clone(),
+                source: source.to_owned(),
+            }
         })
     }
 
@@ -190,37 +261,51 @@ impl TrafficController {
     }
 
     fn delivery(&self, source: &str, bytes: u64, interval: Duration, limit: Duration) {
-        if !self.is_automatic()
-            || !(Duration::from_millis(150)..=limit).contains(&interval)
-            || bytes > 64 * 1024 * 1024
-            || source.len() > 128
-        {
+        if !self.is_automatic() {
             return;
         }
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         let now = Instant::now();
-        bucket.deliveries.retain(|entry| now - entry.at <= FRESH);
-        let unreported = bucket.released.saturating_sub(bucket.reported);
-        let credited = bytes.min(unreported);
-        bucket.reported += credited;
-        bucket.confirmed += credited;
-        let rate = (u128::from(credited) * 1000 / interval.as_millis()) as u64;
-        if let Some(entry) = bucket
-            .deliveries
-            .iter_mut()
-            .find(|entry| entry.source == source)
-        {
-            entry.at = now;
-            entry.rate = rate;
-            entry.interval = interval;
-        } else if bucket.deliveries.len() < PATH_LIMIT {
-            bucket.deliveries.push(Delivery {
-                source: source.to_owned(),
-                at: now,
-                rate,
-                interval,
-            });
+        bucket.advance(now, self.ceiling);
+        if let Some(index) = bucket.path(source, now) {
+            bucket.credit(index, bytes, interval, limit, now);
         }
+    }
+
+    pub fn observe_link(&self, sample: LinkObservation<'_>) {
+        if !self.is_automatic() {
+            self.observe_control_from(sample.source, sample.rtt);
+            return;
+        }
+        let mut bucket = self.bucket.lock().expect("traffic bucket");
+        let now = Instant::now();
+        bucket.advance(now, self.ceiling);
+        let Some(index) = bucket.path(sample.source, now) else {
+            return;
+        };
+        if !bucket.identify_link(index, &sample, now) {
+            return;
+        }
+        let path = &mut bucket.references[index];
+        let bytes = match sample.payload {
+            LinkPayload::Delta(bytes) => bytes,
+            LinkPayload::Cumulative {
+                total,
+                interval_bytes,
+            } => {
+                let delta = path.received_total.map_or(total, |before| total - before);
+                path.received_total = Some(total);
+                delta.min(interval_bytes)
+            }
+        };
+        bucket.credit(
+            index,
+            bytes,
+            sample.interval,
+            Duration::from_millis(2500),
+            now,
+        );
+        bucket.control(index, sample.rtt, sample.measurement_age, now);
     }
 
     /// Measurements originate from a successful control request on this path.
@@ -230,7 +315,18 @@ impl TrafficController {
     }
 
     pub fn observe_control_from(&self, source: &str, rtt: Duration) {
-        self.observe_path(source, rtt, rtt);
+        if self.is_automatic() {
+            if rtt <= Duration::from_secs(15) {
+                let mut bucket = self.bucket.lock().expect("traffic bucket");
+                let now = Instant::now();
+                bucket.advance(now, self.ceiling);
+                if let Some(index) = bucket.path(source, now) {
+                    bucket.control(index, rtt, Duration::ZERO, now);
+                }
+            }
+        } else {
+            self.observe_tail_from(source, rtt, rtt);
+        }
     }
 
     pub fn observe_tail(&self, reference: Duration, tail: Duration) {
@@ -242,7 +338,9 @@ impl TrafficController {
     }
 
     fn observe_path(&self, source: &str, reference: Duration, tail: Duration) {
-        if self.mode == Pacing::Fixed
+        // Heartbeat percentiles are a history, without a timestamp per RTT.
+        // Only comparable live RTTs take part in automatic rate decisions.
+        if self.mode != Pacing::Adaptive
             || source.len() > 128
             || reference > tail
             || tail > Duration::from_secs(15)
@@ -251,11 +349,6 @@ impl TrafficController {
         }
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         let now = Instant::now();
-        if self.is_automatic() {
-            bucket.expire_observations(now);
-            bucket.observe_automatic(source, reference, tail, now, self.ceiling);
-            return;
-        }
         if bucket
             .last_feedback
             .is_some_and(|at| now - at < FEEDBACK_INTERVAL)
@@ -289,7 +382,7 @@ impl TrafficController {
     pub fn rate_bytes_s(&self) -> u64 {
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         if self.is_automatic() {
-            bucket.expire_observations(Instant::now());
+            bucket.advance(Instant::now(), self.ceiling);
         }
         bucket.rate
     }
@@ -297,7 +390,7 @@ impl TrafficController {
     pub fn observation(&self) -> (u64, u64, &'static str) {
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         if self.is_automatic() {
-            bucket.expire_observations(Instant::now());
+            bucket.advance(Instant::now(), self.ceiling);
         }
         (bucket.rate, bucket.released, bucket.rate_reason)
     }
@@ -306,7 +399,7 @@ impl TrafficController {
     pub fn decision_page(&self, after: u64) -> Value {
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         if self.is_automatic() {
-            bucket.expire_observations(Instant::now());
+            bucket.advance(Instant::now(), self.ceiling);
         }
         let oldest = bucket.decision_seq + 1 - bucket.decisions.len() as u64;
         let gap = after > bucket.decision_seq || after.saturating_add(1) < oldest;
@@ -348,24 +441,40 @@ impl TrafficController {
     }
 
     pub(crate) async fn send(&self, bytes: usize) {
+        self.send_to("", bytes).await;
+    }
+
+    pub(crate) async fn send_to(&self, source: &str, bytes: usize) {
         // A frame submitted before a reduction still fits the previous burst.
         // Resetting the future drops the queue entry without charging any tokens.
         let charge = bytes as u64;
         let bytes = charge as f64;
+        let mut ordered = None;
         loop {
-            let wait = {
+            if self.is_automatic() && ordered.is_none() {
+                ordered = Some(self.sending.lock().await);
+            }
+            let (wait, keep_order) = {
                 let mut bucket = self.bucket.lock().expect("traffic bucket");
                 let now = Instant::now();
                 if self.is_automatic() {
-                    bucket.expire_observations(now);
+                    bucket.advance(now, self.ceiling);
                 }
                 let capacity = (self.burst_for(bucket.rate) as f64).max(bytes);
-                match bucket.take(now, charge, capacity) {
-                    Some(wait) => wait,
-                    None => return,
-                }
+                bucket.try_send(source, now, charge, capacity)
             };
+            let Some(wait) = wait else { return };
+            if !keep_order {
+                ordered = None;
+            }
+            let start = Instant::now();
             sleep(wait).await;
+            if self.is_automatic() {
+                let mut bucket = self.bucket.lock().expect("traffic bucket");
+                bucket.pacing_wait_us = bucket
+                    .pacing_wait_us
+                    .saturating_add(start.elapsed().as_micros() as u64);
+            }
         }
     }
 }
@@ -374,176 +483,452 @@ fn frame_bytes(rate: u64) -> u64 {
     (rate / 100).clamp(MIN_FRAME, MAX_FRAME)
 }
 
-impl Bucket {
-    fn expire_observations(&mut self, now: Instant) {
-        if self.last_feedback.is_some_and(|at| now - at > FRESH) {
-            let before = self.rate;
-            self.rate = self.rate.min(INITIAL_RATE);
-            self.rate_reason = "feedback_expired";
-            self.reference = None;
-            self.deliveries.clear();
-            self.reported = self.released;
-            self.record(now, before, "feedback_expired", None);
-            self.last_feedback = None;
-            self.quiet = 0;
-            self.tokens = 0.0;
-            self.at = now;
+impl PathRtt {
+    fn new(source: &str, now: Instant) -> Self {
+        Self {
+            source: source.to_owned(),
+            session: None,
+            signed_at_ms: None,
+            epoch: 1,
+            received_total: None,
+            seen_at: now,
+            minimum: None,
+            minimum_at: now,
+            reference: Duration::ZERO,
+            measured_at: now,
+            recent: VecDeque::new(),
+            dirty: false,
+            bodies: 0,
+            last_data_at: None,
+            released: 0,
+            reported: 0,
+            delivery: None,
+            limit: None,
+            tokens: 0.0,
+            updated_at: now,
+            unloaded: None,
         }
     }
 
-    fn path_sample(
-        &mut self,
-        source: &str,
-        reference: Duration,
-        tail: Duration,
-        now: Instant,
-    ) -> Option<usize> {
-        self.references
-            .retain(|path| now - path.seen_at <= PATH_RETENTION);
-        let unload = self.bodies == 0 && self.last_data_at.is_none_or(|at| now - at >= FRESH);
+    fn reset(&mut self, now: Instant) {
+        let fresh = Self::new(&self.source, now);
+        let previous = std::mem::replace(self, fresh);
+        self.epoch = previous.epoch.saturating_add(1);
+        self.bodies = previous.bodies;
+        self.released = previous.released;
+        self.reported = previous.released;
+    }
+
+    fn queue(&self, now: Instant) -> Option<Duration> {
+        let baseline = self.minimum?;
+        let mut samples = [Duration::ZERO; CONTROL_WINDOW];
+        let mut count = 0;
+        for (_, value) in self.recent.iter().filter(|(at, _)| now - *at <= FRESH) {
+            samples[count] = value.saturating_sub(baseline);
+            count += 1;
+        }
+        if count < 3 {
+            return None;
+        }
+        samples[..count].sort_unstable();
+        // The lower median of four samples requires three inflated RTTs.
+        Some(samples[(count - 1) / 2])
+    }
+
+    fn loaded(&self, now: Instant) -> bool {
+        self.bodies != 0 || self.last_data_at.is_some_and(|at| now - at <= FRESH)
+    }
+
+    fn update_limit(&mut self, limit: Option<u64>, now: Instant) {
+        if self.limit != limit {
+            self.tokens = 0.0;
+            self.updated_at = now;
+            self.limit = limit;
+        }
+    }
+}
+
+impl Bucket {
+    fn path(&mut self, source: &str, now: Instant) -> Option<usize> {
+        if source.len() > 128 {
+            return None;
+        }
         if let Some(index) = self
             .references
             .iter()
             .position(|path| path.source == source)
         {
-            let path = &mut self.references[index];
-            if now - path.seen_at > FRESH {
-                path.unloaded = None;
-            }
-            path.seen_at = now;
-            path.reference = reference;
-            path.tail = tail;
-            if reference <= path.minimum {
-                path.minimum = reference;
-                path.minimum_at = now;
-                path.unloaded = None;
-            } else if unload && tail - reference <= Duration::from_millis(30) {
-                if path
-                    .unloaded
-                    .as_ref()
-                    .is_some_and(|sample| self.last_data_at.is_some_and(|at| at >= sample.since))
-                {
-                    path.unloaded = None;
-                }
-                let sample = path.unloaded.get_or_insert(UnloadedRtt {
-                    since: now,
-                    minimum: reference,
-                    minimum_at: now,
-                });
-                if reference <= sample.minimum {
-                    sample.minimum = reference;
-                    sample.minimum_at = now;
-                }
-                // Raise the baseline only from a clean window of observations
-                // with no local data bodies. An old minimum under sustained
-                // load still protects Control from a genuine queue.
-                if now - path.minimum_at >= BASELINE_AGE && now - sample.since >= FRESH {
-                    path.minimum = sample.minimum;
-                    path.minimum_at = sample.minimum_at;
-                    path.unloaded = None;
-                    self.record(now, self.rate, "idle_baseline_refresh", Some(index));
-                }
-            } else {
-                path.unloaded = None;
-            }
             return Some(index);
         }
-        if self.references.len() >= PATH_LIMIT {
-            return None;
+        if self.references.len() == PATH_LIMIT {
+            let index = self
+                .references
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| path.bodies == 0)
+                .min_by_key(|(_, path)| (now - path.seen_at <= PATH_RETENTION, path.seen_at))
+                .map(|(index, _)| index)?;
+            let path = &self.references[index];
+            self.reported = self.reported.saturating_add(path.released - path.reported);
+            self.references.swap_remove(index);
         }
         let index = self.references.len();
-        self.references.push(PathRtt {
-            source: source.to_owned(),
-            seen_at: now,
-            minimum: reference,
-            minimum_at: now,
-            reference,
-            tail,
-            unloaded: None,
-        });
+        self.references.push(PathRtt::new(source, now));
         Some(index)
     }
 
-    fn observe_automatic(
-        &mut self,
-        source: &str,
-        reference: Duration,
-        tail: Duration,
-        now: Instant,
-        cap: u64,
-    ) {
-        let Some(current) = self.path_sample(source, reference, tail, now) else {
-            return;
-        };
-        if self
-            .last_feedback
-            .is_some_and(|at| now - at < FEEDBACK_INTERVAL)
+    fn identify_link(&mut self, index: usize, sample: &LinkObservation<'_>, now: Instant) -> bool {
+        let path = &mut self.references[index];
+        if sample.measurement_age > FRESH || sample.rtt > Duration::from_millis(2500) {
+            self.record(now, self.rate, "link_measurement_stale", Some(index));
+            return false;
+        }
+        let new_session = path
+            .session
+            .as_deref()
+            .is_some_and(|value| value != sample.session);
+        let counter_reversed = !new_session
+            && matches!(sample.payload, LinkPayload::Cumulative { total, .. }
+                if path.received_total.is_some_and(|before| total < before));
+        if path
+            .signed_at_ms
+            .is_some_and(|at| sample.signed_at_ms <= at)
+            || counter_reversed
         {
+            self.record(now, self.rate, "link_out_of_order", Some(index));
+            return false;
+        }
+        if new_session {
+            self.reported = self.reported.saturating_add(path.released - path.reported);
+            path.reset(now);
+        }
+        if path.session.is_none() {
+            path.session = Some(sample.session.to_owned());
+        }
+        path.signed_at_ms = Some(sample.signed_at_ms);
+        true
+    }
+
+    fn credit(
+        &mut self,
+        index: usize,
+        bytes: u64,
+        interval: Duration,
+        limit: Duration,
+        now: Instant,
+    ) {
+        if !(Duration::from_millis(150)..=limit).contains(&interval) || bytes > 64 * 1024 * 1024 {
+            self.record(
+                now,
+                self.rate,
+                "delivery_interval_or_size_rejected",
+                Some(index),
+            );
             return;
         }
-        let (path, queue) = self
-            .references
-            .iter()
-            .enumerate()
-            .filter(|(_, path)| now - path.seen_at <= FRESH)
-            .map(|(index, path)| (index, path.tail.saturating_sub(path.minimum)))
-            .max_by_key(|&(index, queued)| (queued, index == current))
-            .expect("the current path is fresh");
-        self.deliveries.retain(|entry| now - entry.at <= FRESH);
+        let path = &mut self.references[index];
+        let credited = bytes
+            .min(path.released - path.reported)
+            .min(self.released - self.reported);
+        if credited == 0 {
+            if bytes > 0 {
+                self.record(
+                    now,
+                    self.rate,
+                    "delivery_without_released_bytes",
+                    Some(index),
+                );
+            }
+            return;
+        }
+        path.reported += credited;
+        self.reported += credited;
+        self.confirmed = self.confirmed.saturating_add(credited);
+        path.delivery = Some(Delivery {
+            at: now,
+            rate: (u128::from(credited) * 1000 / interval.as_millis()) as u64,
+            bytes: credited,
+            interval,
+        });
+    }
+
+    fn control(&mut self, index: usize, rtt: Duration, age: Duration, now: Instant) {
+        let measured_at = now - age;
+        let probe_window = self.baseline_probe.as_ref().and_then(|probe| {
+            (measured_at.checked_sub(rtt)? >= probe.start + PROBE_DRAIN).then_some(probe.start)
+        });
+        let unloaded = self.bodies == 0 && self.last_data_at.is_none_or(|at| now - at >= FRESH);
+        let path = &mut self.references[index];
+        if now - path.seen_at > FRESH {
+            path.unloaded = None;
+        }
+        path.seen_at = now;
+        path.reference = rtt;
+        path.measured_at = measured_at;
+        path.dirty = true;
+        self.last_feedback = Some(now);
+        if path.recent.len() == CONTROL_WINDOW {
+            path.recent.pop_front();
+        }
+        path.recent.push_back((measured_at, rtt));
+
+        if path.minimum.is_none_or(|baseline| rtt <= baseline) {
+            path.minimum = Some(rtt);
+            path.minimum_at = measured_at;
+            path.unloaded = None;
+            return;
+        }
+        if !(unloaded || probe_window.is_some()) {
+            path.unloaded = None;
+            return;
+        }
+        if path.unloaded.as_ref().is_some_and(|sample| {
+            self.last_data_at.is_some_and(|at| at >= sample.since)
+                || probe_window.is_some_and(|start| sample.since < start)
+        }) {
+            path.unloaded = None;
+        }
+        let clean = path.unloaded.get_or_insert(UnloadedRtt {
+            since: measured_at,
+            minimum: rtt,
+            minimum_at: measured_at,
+        });
+        if rtt <= clean.minimum {
+            clean.minimum = rtt;
+            clean.minimum_at = measured_at;
+        }
+        let window = if probe_window.is_some() {
+            Duration::from_millis(400)
+        } else {
+            FRESH
+        };
+        if now - path.minimum_at >= BASELINE_AGE
+            && measured_at.saturating_duration_since(clean.since) >= window
+        {
+            path.minimum = Some(clean.minimum);
+            path.minimum_at = clean.minimum_at;
+            path.unloaded = None;
+            self.record(
+                now,
+                self.rate,
+                if probe_window.is_some() {
+                    "quiet_probe_baseline_refresh"
+                } else {
+                    "idle_baseline_refresh"
+                },
+                Some(index),
+            );
+        }
+    }
+
+    fn advance(&mut self, now: Instant, cap: u64) {
+        if self
+            .baseline_probe
+            .as_ref()
+            .is_some_and(|probe| now - probe.start >= BASELINE_PROBE)
+        {
+            self.baseline_probe = None;
+            self.at = now;
+            self.tokens = 0.0;
+        }
+        if self.last_feedback.is_some_and(|at| now - at > FRESH) {
+            let before = self.rate;
+            self.rate = self.rate.min(INITIAL_RATE);
+            self.rate_reason = "feedback_expired";
+            self.last_feedback = None;
+            self.quiet = 0;
+            self.tokens = 0.0;
+            self.at = now;
+            self.record(now, before, "feedback_expired", None);
+        }
+        if now - self.decision_at < FEEDBACK_INTERVAL {
+            return;
+        }
+        self.decision_at = now;
+        let mut fresh = 0;
+        let mut busy = 0;
+        let mut quiet = 0;
+        let mut observed = 0_u64;
+        let mut decision_source = None;
+        let mut suspect = None;
+        let mut new_sample = false;
+        let mut updated_paths = [false; PATH_LIMIT];
+        for (index, path) in self.references.iter_mut().enumerate() {
+            let updated = std::mem::take(&mut path.dirty);
+            updated_paths[index] = updated;
+            let queue = path.queue(now);
+            let active = path.loaded(now);
+            if path
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| now - delivery.at > FRESH)
+            {
+                path.delivery = None;
+            }
+            if !active || now - path.measured_at > FRESH {
+                path.update_limit(None, now);
+                continue;
+            }
+            fresh += 1;
+            new_sample |= updated;
+            if let Some(delivery) = &path.delivery {
+                observed = observed.saturating_add(delivery.rate);
+            }
+            if let Some(queue) = queue {
+                if queue >= BUSY_QUEUE {
+                    busy += 1;
+                    decision_source = Some(index);
+                } else if queue <= QUIET_QUEUE {
+                    quiet += 1;
+                    decision_source.get_or_insert(index);
+                }
+                if queue > QUIET_QUEUE && now - path.minimum_at >= BASELINE_AGE {
+                    suspect.get_or_insert(index);
+                }
+            }
+        }
+        if !new_sample || fresh == 0 || self.baseline_probe.is_some() {
+            return;
+        }
+
         let before = self.rate;
         let before_reason = self.rate_reason;
-        self.last_feedback = Some(now);
-        let observed = self
-            .deliveries
-            .iter()
-            .map(|entry| entry.rate)
-            .reduce(u64::saturating_add);
-        if queue >= Duration::from_millis(65) {
+        if busy == fresh {
             self.refill(now);
-            let lower = observed.map_or(self.rate / 2, |value| self.rate.min(value) * 3 / 4);
-            self.rate = lower.min(self.rate / 2).max(MIN_RATE);
-            self.rate_reason = "control_queue";
+            self.rate = (self.rate * 3 / 4).max(MIN_RATE).min(cap);
+            self.rate_reason = "sustained_control_queue";
             self.quiet = 0;
-        } else if queue <= Duration::from_millis(30)
-            && observed.is_some_and(|rate| rate >= self.rate * 3 / 4)
-        {
+        } else if quiet != 0 && observed >= self.rate * 3 / 4 {
             self.quiet += 1;
             if self.quiet >= 3 && now - self.preflight_at >= Duration::from_millis(1500) {
                 self.refill(now);
-                self.rate = (self.rate + self.rate / 8).min(cap);
+                self.rate = (self.rate + self.rate / 4).min(cap);
                 self.rate_reason = "quiet_control_and_goodput";
                 self.quiet = 0;
             }
         } else {
             self.quiet = 0;
+            self.rate_reason = if observed == 0 {
+                "waiting_for_goodput"
+            } else {
+                "neutral_control"
+            };
         }
-        if self.rate != before || self.rate_reason != before_reason {
-            self.record(now, before, self.rate_reason, Some(path));
+
+        // If one path is congested while another is healthy, throttle that
+        // path alone. Every frame is still charged against the shared uplink.
+        let mut path_changed = None;
+        for (index, path) in self.references.iter_mut().enumerate() {
+            if !updated_paths[index] || !path.loaded(now) || now - path.measured_at > FRESH {
+                continue;
+            }
+            let limit = match path.queue(now) {
+                Some(queue) if queue >= BUSY_QUEUE && busy < fresh => Some(
+                    path.limit
+                        .unwrap_or(before)
+                        .saturating_mul(3)
+                        .div_ceil(4)
+                        .max(MIN_RATE),
+                ),
+                Some(queue) if queue <= QUIET_QUEUE => path
+                    .limit
+                    .map(|rate| (rate + rate / 4).min(cap))
+                    .filter(|rate| *rate < self.rate),
+                _ if busy == fresh => None,
+                _ => path.limit,
+            };
+            if path.limit != limit {
+                path_changed = Some(index);
+                path.update_limit(limit, now);
+            }
         }
+        if before != self.rate || before_reason != self.rate_reason || decision_source.is_some() {
+            self.record(now, before, self.rate_reason, decision_source);
+        }
+        if let Some(index) = path_changed {
+            self.record(now, self.rate, "path_limit_changed", Some(index));
+        }
+
+        if let Some(index) = suspect
+            && (fresh == 1 || busy == fresh)
+            && self
+                .last_probe_at
+                .is_none_or(|at| now - at >= Duration::from_secs(15))
+        {
+            self.baseline_probe = Some(BaselineProbe { start: now });
+            self.last_probe_at = Some(now);
+            self.record(now, self.rate, "baseline_probe_started", Some(index));
+        }
+    }
+
+    fn try_send(
+        &mut self,
+        source: &str,
+        now: Instant,
+        charge: u64,
+        capacity: f64,
+    ) -> (Option<Duration>, bool) {
+        if let Some(probe) = &self.baseline_probe {
+            return (Some(BASELINE_PROBE - (now - probe.start)), true);
+        }
+        let index = self
+            .references
+            .iter()
+            .position(|path| path.source == source);
+        if let Some(index) = index {
+            let path = &mut self.references[index];
+            if let Some(rate) = path.limit {
+                path.tokens = (path.tokens + (now - path.updated_at).as_secs_f64() * rate as f64)
+                    .min(capacity);
+                path.updated_at = now;
+                if path.tokens < charge as f64 {
+                    return (
+                        Some(Duration::from_secs_f64(
+                            (charge as f64 - path.tokens) / rate as f64,
+                        )),
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(wait) = self.take(now, charge, capacity) {
+            return (Some(wait), true);
+        }
+        if let Some(index) = index {
+            let path = &mut self.references[index];
+            path.released = path.released.saturating_add(charge);
+            path.last_data_at = Some(now);
+            if path.limit.is_some() {
+                path.tokens -= charge as f64;
+            }
+        }
+        (None, true)
     }
 
     fn record(&mut self, now: Instant, before: u64, reason: &'static str, path: Option<usize>) {
         let path = path.map(|index| &self.references[index]);
-        let delivery = path.and_then(|path| {
-            self.deliveries
-                .iter()
-                .find(|delivery| delivery.source == path.source)
-        });
+        let delivery = path.and_then(|path| path.delivery.as_ref());
         let millis = |d: Duration| d.as_millis() as u64;
         self.decision_seq += 1;
         let event = json!({
             "seq":self.decision_seq,"mono_ms":millis(now - self.started),
-            "source":path.map(|p| p.source.as_str()),
-            "rtt_ms":path.map(|p| millis(p.reference)),"tail_ms":path.map(|p| millis(p.tail)),
-            "baseline_ms":path.map(|p| millis(p.minimum)),
-            "baseline_age_ms":path.map(|p| millis(now - p.minimum_at)),
-            "queue_ms":path.map(|p| millis(p.tail.saturating_sub(p.minimum))),
-            "control_age_ms":path.map(|p| millis(now - p.seen_at)),
+            "source":path.map(|p| p.source.as_str()), "path_epoch":path.map(|p| p.epoch),
+            "sample_kind":path.and_then(|p| p.minimum.map(|_| "live_rtt")),
+            "rtt_ms":path.and_then(|p| p.minimum.map(|_| millis(p.reference))),
+            "baseline_ms":path.and_then(|p| p.minimum.map(millis)),
+            "baseline_age_ms":path.and_then(|p| p.minimum.map(|_| millis(now - p.minimum_at))),
+            "queue_ms":path.and_then(|p| p.minimum.map(|base| millis(p.reference.saturating_sub(base)))),
+            "decision_queue_ms":path.and_then(|p| p.queue(now)).map(millis),
+            "control_age_ms":path.and_then(|p| p.minimum.map(|_| millis(now - p.measured_at))),
+            "receive_age_ms":path.map(|p| millis(now - p.seen_at)),
             "feedback_age_ms":self.last_feedback.map(|at| millis(now - at)),
             "feedback_fresh":self.last_feedback.is_some_and(|at| now - at <= FRESH),
             "rate_before_bytes_s":before,"rate_after_bytes_s":self.rate,"reason":reason,
+            "quiet_samples":self.quiet,"path_limit_bytes_s":path.and_then(|p| p.limit),
             "released_bytes":self.released,"confirmed_bytes":self.confirmed,
-            "goodput_bytes_s":delivery.map(|d| d.rate),
+            "path_released_bytes":path.map(|p| p.released),
+            "path_reported_bytes":path.map(|p| p.reported),"pacing_wait_us":self.pacing_wait_us,
+            "goodput_bytes_s":delivery.map(|d| d.rate),"goodput_payload_bytes":delivery.map(|d| d.bytes),
             "goodput_interval_ms":delivery.map(|d| millis(d.interval)),
             "goodput_age_ms":delivery.map(|d| millis(now - d.at))
         });
@@ -580,6 +965,45 @@ impl Bucket {
 mod tests {
     use super::*;
 
+    fn released(pacer: &TrafficController, peer: &str, bytes: u64) {
+        let now = Instant::now();
+        let mut bucket = pacer.bucket.lock().unwrap();
+        let index = bucket.path(peer, now).unwrap();
+        bucket.references[index].released += bytes;
+        bucket.references[index].last_data_at = Some(now);
+        bucket.released += bytes;
+        bucket.last_data_at = Some(now);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_recovers_with_isolated_jitter_on_a_healthy_link() {
+        // This virtual link has 600 kB/s available and one background
+        // delay spike per two seconds. The Rust controller gets exactly
+        // the bytes released into the previous observation interval.
+        for delays in [[10, 10, 10, 80], [22, 104, 23, 20], [75, 15, 16, 17]] {
+            let pacer = TrafficController::automatic();
+            let _body = pacer.track_body();
+            let interval = Duration::from_millis(500);
+            let mut rates = Vec::new();
+            for i in 0..50 {
+                let rate = pacer.rate_bytes_s();
+                let bytes = rate.min(600_000) / 2;
+                released(&pacer, "", bytes);
+                tokio::time::advance(interval).await;
+                pacer.observe_delivery(bytes, interval);
+                pacer.observe_control(Duration::from_millis(delays[i % delays.len()]));
+                rates.push(pacer.rate_bytes_s());
+            }
+            let tail = &rates[10..];
+            let average = tail.iter().sum::<u64>() / tail.len() as u64;
+            println!(
+                "delays={delays:?} tail_mean={average} last={:?}",
+                &tail[tail.len() - 8..]
+            );
+            assert!(average >= 186_414, "average={average}, target=186414 B/s");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_path_relearns_a_stable_increase_in_base_rtt() {
         let pacer = TrafficController::automatic();
@@ -589,7 +1013,10 @@ mod tests {
             pacer.observe_control_from("worker", Duration::from_millis(80));
         }
         let bucket = pacer.bucket.lock().unwrap();
-        assert_eq!(bucket.references[0].minimum, Duration::from_millis(80));
+        assert_eq!(
+            bucket.references[0].minimum,
+            Some(Duration::from_millis(80))
+        );
         drop(bucket);
         let page = pacer.decision_page(0);
         let event = page["decisions"]
@@ -604,29 +1031,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn queued_body_protects_the_baseline_and_other_paths_cannot_mask_it() {
+    async fn stale_baseline_rechecks_under_a_bounded_quiet_probe() {
+        let pacer = TrafficController::automatic();
+        let _body = pacer.track_body_for("worker");
+        pacer.observe_control_from("worker", Duration::from_millis(10));
+        for _ in 0..26 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            pacer.observe_control_from("worker", Duration::from_millis(80));
+        }
+        let page = pacer.decision_page(0);
+        let decisions = page["decisions"].as_array().unwrap();
+        let start = decisions
+            .iter()
+            .position(|e| e["reason"] == "baseline_probe_started")
+            .unwrap();
+        let refreshed = decisions
+            .iter()
+            .position(|e| e["reason"] == "quiet_probe_baseline_refresh")
+            .unwrap();
+        assert!(refreshed > start);
+        assert_eq!(decisions[refreshed]["baseline_ms"], 80);
+        let period = decisions[refreshed]["mono_ms"].as_u64().unwrap()
+            - decisions[start]["mono_ms"].as_u64().unwrap();
+        assert!((350..=1600).contains(&period));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_waiting_frame_keeps_other_senders_live() {
+        let pacer = TrafficController::automatic();
+        let pending = tokio::spawn({
+            let p = pacer.clone();
+            async move {
+                p.send(2048).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(pacer.observation().1, 0);
+        tokio::time::timeout(Duration::from_millis(100), pacer.send(1024))
+            .await
+            .unwrap();
+        assert_eq!(pacer.observation().1, 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_shared_queue_reduces_the_rate_without_relabeling_it() {
         let pacer = TrafficController::automatic();
         pacer.observe_control_from("near", Duration::from_millis(10));
         pacer.observe_control_from("far", Duration::from_millis(300));
-        let active_body = pacer.track_body();
-        for _ in 0..24 {
+        let near = pacer.track_body_for("near");
+        let far = pacer.track_body_for("far");
+        for _ in 0..8 {
             tokio::time::advance(Duration::from_millis(500)).await;
-            pacer.observe_control_from("far", Duration::from_millis(300));
+            pacer.observe_control_from("far", Duration::from_millis(380));
             pacer.observe_control_from("near", Duration::from_millis(80));
         }
         assert_eq!(pacer.rate_bytes_s(), MIN_RATE);
         assert_eq!(
             pacer.bucket.lock().unwrap().references[0].minimum,
-            Duration::from_millis(10)
+            Some(Duration::from_millis(10))
         );
-        drop(active_body);
-        for _ in 0..14 {
+        drop(near);
+        drop(far);
+        for _ in 0..18 {
             tokio::time::advance(Duration::from_millis(500)).await;
             pacer.observe_control_from("near", Duration::from_millis(80));
         }
         assert_eq!(
             pacer.bucket.lock().unwrap().references[0].minimum,
-            Duration::from_millis(80)
+            Some(Duration::from_millis(80))
         );
     }
 
@@ -677,53 +1152,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_paths_keep_separate_rtt_baselines_in_one_shared_bucket() {
+    #[tokio::test(start_paused = true)]
+    async fn sustained_queue_on_one_path_does_not_pin_a_healthy_worker() {
         let pacer = TrafficController::automatic();
-        let pulse = |source, ms| {
-            pacer.bucket.lock().unwrap().last_feedback = None;
-            pacer.observe_control_from(source, Duration::from_millis(ms));
-        };
-        for _ in 0..3 {
-            pulse("near", 12);
-            pulse("far", 420);
+        let _near = pacer.track_body_for("near");
+        let far = pacer.track_body_for("far");
+        let interval = Duration::from_millis(500);
+        pacer.observe_control_from("near", Duration::from_millis(12));
+        pacer.observe_control_from("far", Duration::from_millis(420));
+        for i in 0..32 {
+            let bytes = pacer.rate_bytes_s().min(600_000) / 2;
+            released(&pacer, "near", bytes);
+            tokio::time::advance(interval).await;
+            pacer.observe_delivery_from("near", bytes, interval);
+            pacer.observe_control_from("near", Duration::from_millis(12));
+            if i < 16 {
+                pacer.observe_control_from("far", Duration::from_millis(520));
+            }
+            if i == 16 {
+                let bucket = pacer.bucket.lock().unwrap();
+                assert!(bucket.references[1].limit.is_some());
+                assert_eq!(
+                    bucket.references[1].minimum,
+                    Some(Duration::from_millis(420))
+                );
+            }
         }
-        assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
-        pulse("far", 492);
-        assert_eq!(pacer.rate_bytes_s(), MIN_RATE);
-        assert_eq!(pacer.bucket.lock().unwrap().references.len(), 2);
+        drop(far);
+        assert!(pacer.rate_bytes_s() > 186_414);
+        let bucket = pacer.bucket.lock().unwrap();
+        assert!(
+            bucket.references[1].limit.is_none(),
+            "obsolete path throttle"
+        );
+        assert_eq!(
+            bucket.references[0].minimum,
+            Some(Duration::from_millis(12))
+        );
     }
 
-    #[tokio::test]
-    async fn automatic_rate_counts_sent_bytes_once_and_expires_stale_feedback() {
-        let rate = TrafficController::automatic();
-        let sample = |rtt| {
-            rate.bucket.lock().unwrap().last_feedback = None;
-            rate.observe_control(Duration::from_millis(rtt));
+    #[tokio::test(start_paused = true)]
+    async fn current_session_counts_each_paths_bytes_once_after_feedback_gap() {
+        let pacer = TrafficController::automatic();
+        let _body = pacer.track_body_for("a");
+        let _other = pacer.track_body_for("b");
+        let send = |source, session, signed_at_ms, total, interval_bytes| {
+            pacer.observe_link(LinkObservation {
+                source,
+                session,
+                signed_at_ms,
+                payload: LinkPayload::Cumulative {
+                    total,
+                    interval_bytes,
+                },
+                measurement_age: Duration::from_millis(25),
+                rtt: Duration::from_millis(20),
+                interval: Duration::from_millis(500),
+            });
         };
-        rate.bucket.lock().unwrap().preflight_at = Instant::now() - Duration::from_secs(2);
-        for _ in 0..4 {
-            rate.observe_delivery_from("worker-a", 4 << 20, Duration::from_millis(500));
-            sample(8);
+        released(&pacer, "a", 80_000);
+        send("a", "first", 1, 30_000, 30_000);
+        send("b", "other", 2, 80_000, 80_000);
+        send("a", "first", 1, 60_000, 30_000); // reordered duplicate timestamp
+        send("a", "first", 3, 30_000, 30_000); // duplicate counters
+        assert_eq!(pacer.bucket.lock().unwrap().confirmed, 30_000);
+        tokio::time::advance(FRESH + Duration::from_millis(20)).await;
+        send("a", "first", 4, 40_000, 10_000);
+        assert_eq!(pacer.bucket.lock().unwrap().confirmed, 40_000);
+        assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
+        assert_eq!(
+            pacer.bucket.lock().unwrap().references[0]
+                .delivery
+                .as_ref()
+                .unwrap()
+                .bytes,
+            10_000
+        );
+        send("a", "second", 5, 5_000, 5_000);
+        send("a", "first", 4, 50_000, 10_000);
+        assert_eq!(pacer.bucket.lock().unwrap().confirmed, 40_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_heartbeat_history_does_not_compete_with_live_control() {
+        let mut final_rates = Vec::new();
+        for phase in [0, 100, 250, 400] {
+            let pacer = TrafficController::automatic();
+            let _body = pacer.track_body_for("worker");
+            pacer.observe_control_from("worker", Duration::from_millis(20));
+            for _ in 0..30 {
+                let bytes = pacer.rate_bytes_s().min(600_000) / 2;
+                released(&pacer, "worker", bytes);
+                tokio::time::advance(Duration::from_millis(phase)).await;
+                pacer.observe_tail_from(
+                    "worker",
+                    Duration::from_millis(20),
+                    Duration::from_millis(150),
+                );
+                tokio::time::advance(Duration::from_millis(500 - phase)).await;
+                pacer.observe_delivery_from("worker", bytes, Duration::from_millis(500));
+                pacer.observe_control_from("worker", Duration::from_millis(20));
+            }
+            final_rates.push(pacer.rate_bytes_s());
         }
-        assert_eq!(rate.rate_bytes_s(), INITIAL_RATE);
-        let mut state = rate.bucket.lock().unwrap();
-        state.released = 80_000;
-        drop(state);
-        rate.observe_delivery_from("worker-a", 38_000, Duration::from_secs(1));
-        rate.observe_delivery_from("worker-b", 42_000, Duration::from_secs(1));
-        for _ in 0..3 {
-            sample(8);
-        }
-        assert!(rate.rate_bytes_s() > INITIAL_RATE);
-        sample(120);
-        assert_eq!(rate.rate_bytes_s(), MIN_RATE);
-        {
-            let mut state = rate.bucket.lock().unwrap();
-            state.last_feedback = Some(Instant::now() - FRESH - Duration::from_millis(1));
-            state.rate = INITIAL_RATE * 3;
-        }
-        assert_eq!(rate.rate_bytes_s(), INITIAL_RATE);
+        assert!(final_rates.iter().all(|rate| *rate > 186_414));
+        assert!(
+            final_rates.windows(2).all(|pair| pair[0] == pair[1]),
+            "{final_rates:?}"
+        );
     }
 
     #[tokio::test]

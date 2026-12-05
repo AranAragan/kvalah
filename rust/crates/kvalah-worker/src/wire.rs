@@ -130,6 +130,7 @@ pub(crate) struct Remote {
     pub evaluation: AtomicBool,
     pub storage_delivery: AtomicBool,
     pub link_sampling: AtomicBool,
+    pub link_sampling_v2: AtomicBool,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
 }
@@ -182,6 +183,7 @@ impl Remote {
             evaluation: AtomicBool::new(false),
             storage_delivery: AtomicBool::new(false),
             link_sampling: AtomicBool::new(false),
+            link_sampling_v2: AtomicBool::new(false),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
         })
@@ -213,6 +215,8 @@ impl Remote {
         json!({
             "rtt_samples":data.rtt_samples,"rtt_p50_ms":data.rtt_p50_ms,
             "rtt_p95_ms":data.rtt_p95_ms,"rtt_p99_ms":data.rtt_p99_ms,"jitter_p95_ms":data.jitter_p95_ms,
+            "rtt_history_oldest_age_ms":data.rtt_history_oldest_age_ms,
+            "rtt_history_latest_age_ms":data.rtt_history_latest_age_ms,
             "goodput_bytes_s":data.goodput_bytes_s,"interrupted_requests":data.interrupted_requests,
             "retried_requests":data.retried_requests,"successful_parts":data.successful_parts,
             "last_recovery_ms":data.last_recovery_ms
@@ -242,6 +246,14 @@ impl Remote {
                 features
                     .iter()
                     .any(|feature| feature == "adaptive-traffic-v1")
+            }),
+            Ordering::Release,
+        );
+        self.link_sampling_v2.store(
+            reply["features"].as_array().is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|feature| feature == "adaptive-traffic-v2")
             }),
             Ordering::Release,
         );

@@ -686,6 +686,7 @@ impl Worker {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = None;
+        let mut last_probe = None;
         loop {
             tokio::select! {
                 biased;
@@ -693,7 +694,11 @@ impl Worker {
                 _ = tick.tick() => {}
             }
             let (active, bytes) = self.remote.receive_progress();
-            if !active || !self.remote.link_sampling.load(Ordering::Acquire) {
+            let version_two = self.remote.link_sampling_v2.load(Ordering::Acquire);
+            let idle_probe = version_two
+                && self.config.storage_opt_in
+                && self.state.lock().unwrap().snapshot.connected;
+            if (!active && !idle_probe) || !self.remote.link_sampling.load(Ordering::Acquire) {
                 previous = None;
                 continue;
             }
@@ -701,11 +706,22 @@ impl Worker {
                 continue;
             };
             let now = Instant::now();
-            let mut sample = json!({"session_id":session});
-            if let Some((at, before, rtt)) = previous {
-                sample["interval_ms"] = json!(now.saturating_duration_since(at).as_millis() as u64);
-                sample["payload_bytes"] = json!(bytes.saturating_sub(before));
+            if !active && last_probe.is_some_and(|at| now - at < Duration::from_millis(1500)) {
+                continue;
+            }
+            last_probe = Some(now);
+            let mut sample = json!({"session_id":session.as_str()});
+            if let Some((at, before, rtt, old_session)) = previous.as_ref()
+                && old_session == &session
+            {
+                let interval = now.saturating_duration_since(*at).as_millis() as u64;
+                sample["interval_ms"] = json!(interval);
+                sample["payload_bytes"] = json!(bytes.saturating_sub(*before));
                 sample["control_rtt_ms"] = json!(rtt);
+                if version_two {
+                    sample["received_payload_total"] = json!(bytes);
+                    sample["control_age_ms"] = json!(interval.saturating_sub(*rtt));
+                }
             }
             let result = tokio::time::timeout(
                 Duration::from_millis(2500),
@@ -713,8 +729,8 @@ impl Worker {
                     .post("/v2/devices/link-sample", sample, &self.stop),
             )
             .await;
-            previous =
-                matches!(result, Ok(Ok(_))).then(|| (now, bytes, now.elapsed().as_millis() as u64));
+            previous = matches!(result, Ok(Ok(_)))
+                .then(|| (now, bytes, now.elapsed().as_millis() as u64, session));
         }
     }
 

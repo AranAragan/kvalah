@@ -82,6 +82,11 @@ pub struct TransferAuthority {
     cancel: CancellationToken,
 }
 
+/// Application-authenticated owner of a response body. This stays inside the
+/// server and is never serialized to the remote peer.
+#[derive(Clone)]
+pub struct TransferSource(pub String);
+
 impl TransferAuthority {
     pub fn new(lifetime: Duration, cancel: CancellationToken) -> Self {
         Self {
@@ -96,6 +101,27 @@ struct ServerSlots {
     transfers: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     traffic: Option<TrafficController>,
+    profile: bool,
+}
+
+struct BodyTrace {
+    last_frame: Option<Instant>,
+    consumer_wait_us: u128,
+    pacing_wait_us: u128,
+    frames: u64,
+    released_bytes: usize,
+}
+
+impl Drop for BodyTrace {
+    fn drop(&mut self) {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "server_body_trace": true, "frames": self.frames, "released_bytes": self.released_bytes,
+                "consumer_wait_us": self.consumer_wait_us, "pacing_wait_us": self.pacing_wait_us
+            })
+        );
+    }
 }
 
 impl LocalServer {
@@ -256,6 +282,7 @@ impl LocalServer {
         let ingress = Arc::new(ingress);
         let connections = Arc::new(Semaphore::new(capacity.connections));
         let slots = ServerSlots {
+            profile,
             transfers: Arc::new(Semaphore::new(if self.traffic.is_some() {
                 capacity.transfers.min(2)
             } else {
@@ -273,9 +300,15 @@ impl LocalServer {
                     let(socket,source)=accept?;
                     if !self.access.allows(source.ip()) {continue;}
                     let Ok(permit)=connections.clone().try_acquire_owned() else {continue;};
-                    if slots.traffic.as_ref().is_some_and(TrafficController::is_automatic)
-                        && socket2::SockRef::from(&socket).set_send_buffer_size(8 * 1024).is_err() {
+                    let automatic = slots.traffic.as_ref().is_some_and(TrafficController::is_automatic);
+                    let socket_ref = socket2::SockRef::from(&socket);
+                    if automatic && socket_ref.set_send_buffer_size(8 * 1024).is_err() {
                         continue;
+                    }
+                    if profile {
+                        eprintln!("{}", serde_json::json!({"server_socket": true,
+                            "automatic": automatic, "requested_send_buffer": automatic.then_some(8192),
+                            "send_buffer_bytes": socket_ref.send_buffer_size().ok()}));
                     }
                     socket.set_nodelay(true)?;let handler=handler.clone();let tls=self.acceptor.clone();let lim=limits.clone();
                     let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
@@ -395,7 +428,7 @@ where
         Err(_) => problem(408, "UNAVAILABLE"),
     };
     match transfer {
-        Some(slot) => transfer_response(reply, slot, slots.traffic),
+        Some(slot) => transfer_response(reply, slot, slots.traffic, slots.profile),
         None => reply.map(full),
     }
 }
@@ -404,18 +437,32 @@ fn transfer_response(
     reply: Response<Bytes>,
     permit: OwnedSemaphorePermit,
     traffic: Option<TrafficController>,
+    profile: bool,
 ) -> Response<HttpBody> {
     let (mut head, bytes) = reply.into_parts();
     let authority = head.extensions.remove::<TransferAuthority>();
+    let source = head
+        .extensions
+        .remove::<TransferSource>()
+        .map_or_else(String::new, |source| source.0);
     head.headers
         .insert(header::CONTENT_LENGTH, bytes.len().into());
     // Keep the transfer slot while the socket drains a slow response. Yield
     // bounded frames so Hyper can apply backpressure instead of taking the
     // whole artifact part into a second write buffer at once.
-    let activity = traffic.as_ref().and_then(TrafficController::track_body);
+    let activity = traffic
+        .as_ref()
+        .and_then(|pacer| pacer.track_body_for(&source));
+    let trace = profile.then(|| BodyTrace {
+        last_frame: None,
+        consumer_wait_us: 0,
+        pacing_wait_us: 0,
+        frames: 0,
+        released_bytes: 0,
+    });
     let frames = futures_util::stream::try_unfold(
-        (bytes, permit, traffic, authority, activity),
-        |(mut bytes, permit, traffic, authority, activity)| async {
+        (bytes, permit, traffic, authority, activity, source, trace),
+        |(mut bytes, permit, traffic, authority, activity, source, mut trace)| async {
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -426,9 +473,10 @@ fn transfer_response(
             );
             let pace = async {
                 if let Some(pacer) = &traffic {
-                    pacer.send(size).await;
+                    pacer.send_to(&source, size).await;
                 }
             };
+            let requested_at = trace.as_ref().map(|_| Instant::now());
             if let Some(permit) = &authority {
                 tokio::select! {
                     biased;
@@ -440,9 +488,19 @@ fn transfer_response(
                 pace.await;
             }
             let next = bytes.split_to(size);
+            if let Some((trace, requested_at)) = trace.as_mut().zip(requested_at) {
+                if let Some(previous) = trace.last_frame {
+                    trace.consumer_wait_us += requested_at.duration_since(previous).as_micros();
+                }
+                let now = Instant::now();
+                trace.pacing_wait_us += now.duration_since(requested_at).as_micros();
+                trace.last_frame = Some(now);
+                trace.frames += 1;
+                trace.released_bytes += size;
+            }
             Ok(Some((
                 Frame::data(next),
-                (bytes, permit, traffic, authority, activity),
+                (bytes, permit, traffic, authority, activity, source, trace),
             )))
         },
     );

@@ -360,6 +360,14 @@ impl Client {
                     TransportError::local(Diagnostic::ConnectionReset).during(Phase::Connect)
                 })?;
         }
+        if std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"client_socket": true, "data": channel == Channel::Data,
+                "automatic": self.automatic_pacing(),
+                "send_buffer_bytes": socket2::SockRef::from(&stream).send_buffer_size().ok()})
+            );
+        }
         stream
             .set_nodelay(true)
             .map_err(|_| TransportError::local(Diagnostic::ConnectionReset))?;

@@ -7,10 +7,15 @@ use kvalah_protocol::signing::coordinator_request_target;
 use kvalah_security::Kc2Headers;
 use kvalah_transport::{
     CancellationToken,
-    server::{Ingress, LocalServer, ServerCapacity},
+    server::{Ingress, LocalServer, ServerCapacity, TransferSource},
+    traffic::{LinkObservation, LinkPayload},
 };
 use serde_json::json;
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route<'a> {
@@ -325,7 +330,15 @@ impl Coordinator {
         traffic: Option<&kvalah_transport::traffic::TrafficController>,
     ) -> Response<Bytes> {
         let correlation = hex_id::<6>("").unwrap_or_else(|_| "coordinator".into());
-        match self.dispatch(request, &correlation, traffic).await {
+        let trace = profile_control().then(Instant::now);
+        let result = self.dispatch(request, &correlation, traffic).await;
+        if let Some(at) = trace {
+            eprintln!(
+                "{}",
+                json!({"control_dispatch_us":at.elapsed().as_micros()})
+            );
+        }
+        match result {
             Ok(reply) => reply,
             Err(e) => {
                 let http = e.code.http_status();
@@ -361,6 +374,9 @@ impl Coordinator {
             }
             if traffic.is_some() {
                 features.push("adaptive-traffic-v1");
+            }
+            if traffic.is_some_and(kvalah_transport::traffic::TrafficController::is_automatic) {
+                features.push("adaptive-traffic-v2");
             }
             if self.evaluation_enabled.load(Ordering::Acquire) {
                 features.push("fusion-evaluation-v1");
@@ -406,6 +422,10 @@ impl Coordinator {
             return self.pair_complete(input).await.map(|v| json_reply(200, &v));
         }
         let (device, stamp) = self.authenticate(&request, &target).await?;
+        let destination = route
+            .ingress()
+            .transfer
+            .then(|| TransferSource(device.as_str().to_owned()));
         let query = || target.split_once('?').map(|(_, q)| q).unwrap_or_default();
         let param = |name: &str| {
             url::form_urlencoded::parse(query().as_bytes())
@@ -445,24 +465,40 @@ impl Coordinator {
                 let input = body()?;
                 let session = input["session_id"].as_str().map(str::to_owned);
                 let source = device.clone();
-                self.read(move |tx| {
-                    Device::get(tx, &device, false)?.check_session(session.as_deref())?;
-                    Ok(())
-                })
-                .await?;
+                let session = self
+                    .read(move |tx| {
+                        Device::get(tx, &device, false)?
+                            .check_session(session.as_deref())
+                            .map(str::to_owned)
+                    })
+                    .await?;
                 if let Some(pacer) = traffic
-                    && self.now().abs_diff(stamp) <= 2500
                     && let (Some(ms), Some(bytes), Some(rtt)) = (
                         input["interval_ms"].as_u64(),
                         input["payload_bytes"].as_u64(),
                         input["control_rtt_ms"].as_u64(),
                     )
-                    && (150..=2500).contains(&ms)
-                    && rtt <= 2500
-                    && bytes <= 64 * 1024 * 1024
                 {
-                    pacer.observe_delivery_from(source.as_str(), bytes, Duration::from_millis(ms));
-                    pacer.observe_control_from(source.as_str(), Duration::from_millis(rtt));
+                    let age = self.now().abs_diff(stamp);
+                    let payload = input["received_payload_total"].as_u64().map_or(
+                        LinkPayload::Delta(bytes),
+                        |total| LinkPayload::Cumulative {
+                            total,
+                            interval_bytes: bytes,
+                        },
+                    );
+                    let measured_age = input["control_age_ms"]
+                        .as_u64()
+                        .unwrap_or(ms.saturating_sub(rtt));
+                    pacer.observe_link(LinkObservation {
+                        source: source.as_str(),
+                        session: &session,
+                        signed_at_ms: stamp,
+                        measurement_age: Duration::from_millis(age.saturating_add(measured_age)),
+                        rtt: Duration::from_millis(rtt),
+                        interval: Duration::from_millis(ms),
+                        payload,
+                    });
                 }
                 json!({"ok":true})
             }
@@ -491,6 +527,7 @@ impl Coordinator {
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, bytes.len())
                     .header(header::CACHE_CONTROL, "no-store")
+                    .extension(destination.expect("evaluation part transfer"))
                     .body(Bytes::from(bytes))
                     .expect("fixed binary response"));
             }
@@ -576,6 +613,7 @@ impl Coordinator {
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, bytes.len())
                     .header(header::CACHE_CONTROL, "no-store")
+                    .extension(destination.expect("training part transfer"))
                     .body(Bytes::from(bytes))
                     .expect("fixed training part response"));
             }
@@ -589,6 +627,7 @@ impl Coordinator {
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, bytes.len())
                     .header("x-kc-sha256", hash)
+                    .extension(destination.expect("artifact transfer"))
                     .body(Bytes::from(bytes))
                     .expect("fixed binary response"));
             }
@@ -596,9 +635,13 @@ impl Coordinator {
             StorageJob(id, "renew") => self.renew_storage(device, id.parse()?, body()?).await?,
             StorageJob(id, "complete") => self.finish_storage(device, id.parse()?, body()?).await?,
             StoragePart(id, index) => {
-                return self
+                let mut reply = self
                     .read_storage_part(device, id.parse()?, index, request.headers())
-                    .await;
+                    .await?;
+                reply
+                    .extensions_mut()
+                    .insert(destination.expect("Storage part transfer"));
+                return Ok(reply);
             }
             FusionGrant => self.legacy_fusion_assignment(device).await?,
             FusionGrantPart(id, hash) => {
@@ -610,6 +653,7 @@ impl Coordinator {
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::CONTENT_LENGTH, bytes.len())
                     .header(header::CACHE_CONTROL, "no-store")
+                    .extension(destination.expect("Fusion part transfer"))
                     .body(Bytes::from(bytes))
                     .expect("fixed grant part response"));
             }
@@ -657,6 +701,9 @@ impl Coordinator {
             _ => return Err(err(ErrorCode::NotFound, "not found")),
         };
         let mut reply = json_reply(200, &result);
+        if let Some(destination) = destination {
+            reply.extensions_mut().insert(destination);
+        }
         if let Some(retry) = result["retry_after_s"].as_u64() {
             reply
                 .headers_mut()
@@ -689,9 +736,12 @@ impl Coordinator {
                 )
             })?;
         let lookup = id.clone();
+        let auth = profile_control().then(Instant::now);
         let public = self
             .read(move |tx| Ok(Device::get(tx, &lookup, true)?.key))
             .await?;
+        let lookup_us = auth.map(|at| at.elapsed().as_micros());
+        let signature = auth.map(|_| Instant::now());
         let headers = request
             .headers()
             .iter()
@@ -707,6 +757,8 @@ impl Coordinator {
             .request(request.method().as_str(), target, request.body())
             .signing_bytes()?;
         PublicIdentity::from_spki_b64(&public)?.verify(&proof, claims.signature)?;
+        let signature_us = signature.map(|at| at.elapsed().as_micros());
+        let replay = auth.map(|_| Instant::now());
         let clock = self.clock.clone();
         self.replay
             .claim_ordered(claims.nonce, &id, move || {
@@ -718,7 +770,16 @@ impl Coordinator {
             })?
             .resolve()
             .await?;
+        let replay_us = replay.map(|at| at.elapsed().as_micros());
         self.rate(&id)?;
+        if let Some(at) = auth {
+            eprintln!(
+                "{}",
+                json!({"control_identity_lookup_us":lookup_us,
+                "control_signature_us":signature_us,"control_replay_us":replay_us,
+                "control_auth_us":at.elapsed().as_micros()})
+            );
+        }
         Ok((id, stamp))
     }
 
@@ -751,6 +812,11 @@ impl Coordinator {
         b.credit -= 1000;
         Ok(())
     }
+}
+
+fn profile_control() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some())
 }
 
 fn target(uri: &Uri) -> Result<String> {

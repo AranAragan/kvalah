@@ -431,6 +431,8 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
             ("rtt_p50_ms", 60_000),
             ("rtt_p95_ms", 60_000),
             ("rtt_p99_ms", 60_000),
+            ("rtt_history_oldest_age_ms", 86_400_000),
+            ("rtt_history_latest_age_ms", 86_400_000),
             ("jitter_p95_ms", 60_000),
             ("goodput_bytes_s", 10_000_000_000),
             ("interrupted_requests", 1_000_000_000),

@@ -14,6 +14,8 @@ pub struct Observation {
     pub rtt_p50_ms: Option<u64>,
     pub rtt_p95_ms: Option<u64>,
     pub rtt_p99_ms: Option<u64>,
+    pub rtt_history_oldest_age_ms: Option<u64>,
+    pub rtt_history_latest_age_ms: Option<u64>,
     pub jitter_p95_ms: Option<u64>,
     pub goodput_bytes_s: Option<u64>,
     pub interrupted_requests: u64,
@@ -24,7 +26,7 @@ pub struct Observation {
 
 #[derive(Default)]
 struct Samples {
-    rtt: VecDeque<u64>,
+    rtt: VecDeque<(Instant, u64)>,
     rates: VecDeque<u64>,
     stable_parts: u8,
     observation: Observation,
@@ -33,7 +35,7 @@ struct Samples {
 #[derive(Default)]
 pub struct DataTransfer(Mutex<Samples>);
 
-fn push(window: &mut VecDeque<u64>, value: u64) {
+fn push<T>(window: &mut VecDeque<T>, value: T) {
     if window.len() == WINDOW {
         window.pop_front();
     }
@@ -86,21 +88,26 @@ impl DataTransfer {
     }
 
     pub fn observe_rtt(&self, duration: Duration) {
-        push(&mut self.0.lock().expect("data metrics").rtt, ms(duration));
+        push(
+            &mut self.0.lock().expect("data metrics").rtt,
+            (Instant::now(), ms(duration)),
+        );
     }
 
     pub fn observation(&self) -> Observation {
         let state = self.0.lock().expect("data metrics");
         let rtt = &state.rtt;
+        let values = || rtt.iter().map(|(_, value)| *value);
+        let now = Instant::now();
         Observation {
             rtt_samples: rtt.len(),
-            rtt_p50_ms: percentile(rtt.iter().copied(), 50),
-            rtt_p95_ms: percentile(rtt.iter().copied(), 95),
-            rtt_p99_ms: percentile(rtt.iter().copied(), 99),
+            rtt_p50_ms: percentile(values(), 50),
+            rtt_p95_ms: percentile(values(), 95),
+            rtt_p99_ms: percentile(values(), 99),
+            rtt_history_oldest_age_ms: rtt.front().map(|(at, _)| ms(now - *at)),
+            rtt_history_latest_age_ms: rtt.back().map(|(at, _)| ms(now - *at)),
             jitter_p95_ms: percentile(
-                rtt.iter()
-                    .zip(rtt.iter().skip(1))
-                    .map(|(a, b)| a.abs_diff(*b)),
+                values().zip(values().skip(1)).map(|(a, b)| a.abs_diff(b)),
                 95,
             ),
             goodput_bytes_s: percentile(state.rates.iter().copied(), 50),
@@ -112,7 +119,7 @@ impl DataTransfer {
         let state = self.0.lock().expect("data metrics");
         if state.stable_parts >= 4
             && percentile(state.rates.iter().copied(), 50).is_some_and(|v| v >= 10 * 1024 * 1024)
-            && percentile(state.rtt.iter().copied(), 95).is_some_and(|v| v < 150)
+            && percentile(state.rtt.iter().map(|(_, ms)| *ms), 95).is_some_and(|v| v < 150)
         {
             4
         } else {
@@ -125,7 +132,7 @@ impl DataTransfer {
         let rate = percentile(state.rates.iter().copied(), 25)
             .unwrap_or(128 * 1024)
             .max(1);
-        let rtt = percentile(state.rtt.iter().copied(), 95).unwrap_or(1_000);
+        let rtt = percentile(state.rtt.iter().map(|(_, ms)| *ms), 95).unwrap_or(1_000);
         let estimate =
             ((bytes as u64 * 2_000).div_ceil(rate)).saturating_add(rtt.saturating_mul(4));
         let backed_off = estimate.saturating_mul(1 << (attempt - 1));
