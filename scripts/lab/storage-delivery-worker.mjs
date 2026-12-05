@@ -91,7 +91,7 @@ let worker;
 const ids=[];
 const finished=new Set();
 const changes=new Map();
-let restarted=false,idle=0,loaded=0,ready=false,priorError=null;
+let restarted=false,idle=0,loaded=0,ready=false,priorError=null,controlStopped=false;
 const guard=setTimeout(()=>{
   for(const child of children)child.kill();
 },startup.wall_ms+3000);
@@ -154,6 +154,11 @@ try{
           break;
         }
       }
+      if(startup.control_only&&transfer.phase==='cancelled'){
+        controlStopped=true;
+        await sleep(11_500);
+        break;
+      }
     }
     if(status.ready){
       const group=!transfer||transfer.phase!=='downloading' ?
@@ -171,7 +176,9 @@ try{
     }
     await sleep(500);
   }
-  if(finished.size!==startup.completions)throw Error('bounded Worker run ended before the expected completions');
+  if(finished.size!==startup.completions||(startup.control_only&&!controlStopped)){
+    throw Error('bounded Worker run ended before the expected completions');
+  }
   log('receiver_complete',{completed:finished.size,idle_samples:idle,loaded_samples:loaded,restarted});
 }finally{
   clearTimeout(guard);

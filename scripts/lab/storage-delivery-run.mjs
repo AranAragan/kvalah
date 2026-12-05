@@ -13,7 +13,9 @@ const [configFile] = process.argv.slice(2);
 const cfg=JSON.parse(fs.readFileSync(configFile,'utf8').replace(/^\uFEFF/,''));
 const {physical,source,coordinator_bin,worker_bin,local_ip,working_dir,python} = cfg;
 const probeOnly=cfg.expiry_probe_only===true;
+const controlOnly=cfg.control_only===true;
 assert.ok(!physical||!probeOnly);
+assert.ok(!controlOnly||physical);
 const root=path.resolve(working_dir);
 assert.match(source,/^[a-f0-9]{40}$/);
 assert.match(local_ip,/^192\.168\.[0-9]{1,3}\.[0-9]{1,3}$/);
@@ -30,9 +32,12 @@ const window=physical
   ?{grant_ms:40_000,lease_ms:85_000,job_ms:2_100_000}
   :{grant_ms:13_000,lease_ms:22_000,job_ms:240_000};
 const stall=physical?120_000:45_000;
-const wall_ms=4*window.job_ms+180_000;
+const wall_ms=controlOnly?600_000:4*window.job_ms+180_000;
+const idleSampleWindow=physical?100_000:samples*650+6000;
+const loadSampleWindow=controlOnly?125_000:0;
 Object.assign(result,{expiry_probe_only:probeOnly,expected_bytes:expected,chunk_bytes,window,stall_ms:stall,worker_wall_ms:wall_ms,
-  control_samples_per_group:samples,control_p95_limit_ms:250});
+  control_only:controlOnly,control_samples_per_group:samples,control_p95_limit_ms:250,
+  control_idle_window_ms:idleSampleWindow,control_load_window_ms:loadSampleWindow});
 function update(){fs.writeFileSync(out,JSON.stringify(result,null,2)+'\n');}
 function log(kind,data={}){
   const record=JSON.stringify({at_ms:Date.now(),kind,...data});
@@ -80,7 +85,8 @@ const workerHashes={
 };
 Object.assign(result,workerHashes);
 const startup={
-  device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,completions:probeOnly?1:3,
+  device,source,binary_sha256:workerHashes.worker_sha256,wall_ms,python,
+  completions:controlOnly?0:probeOnly?1:3,control_only:controlOnly,
   interrupt_after:4,samples,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',
@@ -176,7 +182,8 @@ async function assigned(name,artifact){
 }
 
 async function observe(name,job,cancel=false){
-  let durable=0,received=0,lastProgress=performance.now(),lastLogged=0;
+  let durable=0,received=0,lastProgress=performance.now(),lastLogged=0,firstPart;
+  const observerBudget=controlOnly?loadSampleWindow+stall+60_000:window.job_ms+15_000;
   await wait(async()=>{
     const status=await coordinator.command({op:'storage_status',id:job.id});
     const worker=await coordinator.command({op:'device',device});
@@ -192,8 +199,11 @@ async function observe(name,job,cancel=false){
     }
     if(cancel&&status.state==='active'){
       const events=await coordinator.command({op:'storage_observations'});
-      const inFlight=events.findLast(event=>event.id===job.id&&event.event==='part_requested'
-        &&event.index>=2&&Date.now()-event.at<1500);
+      const requests=events.filter(event=>event.id===job.id&&event.event==='part_requested');
+      firstPart??=requests[0]?.at;
+      const inFlight=firstPart&&Date.now()-firstPart>=loadSampleWindow
+        ? requests.findLast(event=>event.index>=2&&Date.now()-event.at<1500)
+        : null;
       if(inFlight){
         const stopped=await coordinator.command({op:'storage_cancel',id:job.id});
         result.trials[name].cancel={...stopped,part:inFlight.index,request_at:inFlight.at};
@@ -214,7 +224,7 @@ async function observe(name,job,cancel=false){
     if(status.state==='expired')throw Error(name+' expired before completion');
     if(performance.now()-lastProgress>stall)throw Error(name+' no received or durable progress for '+stall+' ms');
     return false;
-  },window.job_ms+15_000,name+' local observer deadline');
+  },observerBudget,name+' local observer deadline');
   active=null;
   update();
 }
@@ -238,7 +248,7 @@ try{
   },75_000,'bootstrap BLOCKED before active Storage capability and checked runtime');
   result.stage='saved_profile_ready';
   log('registered_worker_ready',{device});
-  const files=(probeOnly?['normal']:['normal','restart','cancel']).map(fixture);
+  const files=(probeOnly||controlOnly?['normal']:['normal','restart','cancel']).map(fixture);
   const artifacts=[];
   for(const file of files){
     const published=await coordinator.command({op:'storage_publish',file:file.file,chunk_bytes});
@@ -251,10 +261,10 @@ try{
   assert.equal(alternate.artifact,artifacts[0].artifact);
   assert.notEqual(alternate.layout,artifacts[0].layout);
   result.replicas={sources:artifacts,coarse:alternate};
-  await sleep(samples*550+6000);
-  result.stage='normal';
-  await observe('normal',await assigned('normal',artifacts[0]));
-  if(!probeOnly){
+  await sleep(idleSampleWindow);
+  result.stage=controlOnly?'control_load':'normal';
+  await observe('normal',await assigned('normal',artifacts[0]),controlOnly);
+  if(!probeOnly&&!controlOnly){
     result.stage='restart';
     await observe('restart',await assigned('restart',artifacts[1]));
     result.stage='cancel';
@@ -271,8 +281,9 @@ try{
   fs.writeFileSync(path.join(root,'coordinator-events.json'),JSON.stringify(events,null,2)+'\n');
   const observations=fs.readFileSync(receiver,'utf8').trim().split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));
   const ledgers=observations.filter(event=>event.kind==='ledger_after_interrupt');
-  assert.equal(ledgers.length,probeOnly?0:1);
-  for(const name of probeOnly?['normal']:['normal','restart','after_cancel']){
+  assert.equal(ledgers.length,probeOnly||controlOnly?0:1);
+  const delivered=controlOnly?[]:probeOnly?['normal']:['normal','restart','after_cancel'];
+  for(const name of delivered){
     const trial=result.trials[name];
     const verified=observations.find(event=>event.kind==='storage_file_verified'&&event.id===trial.id);
     assert.ok(verified,name+' must report a verified on-disk file on Worker');
@@ -289,27 +300,45 @@ try{
   }
   const normal=result.trials.normal;
   const normalEvents=events.filter(event=>event.id===normal.id);
-  assert.ok(normalEvents.some(event=>event.event==='grant_issued'&&event.at>normal.coordinator.first_lease_expires));
-  assert.ok(normalEvents.some(event=>event.event==='part_rejected'&&event.code==='LEASE_EXPIRED'));
-  assert.ok(normal.coordinator.finished_at>normal.coordinator.first_lease_expires);
-  normal.old_grant_refused=true;
-  normal.past_first_lease=true;
-  normal.grants=normalEvents.filter(event=>event.event==='grant_issued').length;
-  if(!probeOnly){
+  if(controlOnly){
+    const requests=normalEvents.filter(event=>event.event==='part_requested');
+    assert.ok(normal.cancel&&normal.worker_cancel_observed_at&&requests.length>0);
+    assert.ok(normal.cancel.at-requests[0].at>=loadSampleWindow);
+    assert.ok(!requests.some(event=>event.at>normal.cancel.at));
+    assert.ok(observations.some(event=>event.kind==='storage_progress'&&event.transfer.id===normal.id
+      &&event.transfer.phase==='cancelled'&&event.transfer.error==='STOPPED'
+      &&event.transfer.durable_bytes>0));
+  }else{
+    assert.ok(normalEvents.some(event=>event.event==='grant_issued'&&event.at>normal.coordinator.first_lease_expires));
+    assert.ok(normalEvents.some(event=>event.event==='part_rejected'&&event.code==='LEASE_EXPIRED'));
+    assert.ok(normal.coordinator.finished_at>normal.coordinator.first_lease_expires);
+    normal.old_grant_refused=true;
+    normal.past_first_lease=true;
+    normal.grants=normalEvents.filter(event=>event.event==='grant_issued').length;
+  }
+  if(!probeOnly&&!controlOnly){
     const restart=result.trials.restart;
     const ledger=ledgers[0];
     assert.equal(ledger.id,restart.id);
     assert.ok(ledger.indices.length>=startup.interrupt_after);
-    assert.deepEqual(restart.worker.reused,ledger.indices);
-    const resumed=events.filter(event=>event.id===restart.id&&event.event==='part_requested'&&event.generation===restart.worker.generation);
-    assert.ok(restart.worker.generation>=2&&resumed.length>0);
-    assert.ok(resumed.every(event=>!ledger.indices.includes(event.index)));
     const fresh=observations.filter(event=>event.kind==='worker_started'&&event.mode==='reopen');
     assert.equal(fresh.length,2);
     assert.equal(fresh[0].device,fresh[1].device);
     assert.notEqual(fresh[0].pid,fresh[1].pid);
+    const recovered=observations.filter(event=>event.kind==='storage_progress'&&event.pid===fresh[1].pid
+      &&event.transfer.id===restart.id);
+    assert.ok(recovered.length>0);
+    const first=recovered[0].transfer;
+    const firstAttempt=recovered.filter(event=>event.transfer.started_at===first.started_at);
+    const reused=firstAttempt.flatMap(event=>event.transfer.events)
+      .filter(event=>event.event==='reused').map(event=>event.index).sort((a,b)=>a-b);
+    const resumed=events.filter(event=>event.id===restart.id&&event.event==='part_requested'&&event.generation>=first.generation);
+    assert.deepEqual(reused,ledger.indices);
+    assert.ok(first.generation>=2&&resumed.length>0);
+    assert.ok(resumed.every(event=>!ledger.indices.includes(event.index)));
     restart.wall_after_restart_ms=restart.worker.at_ms-fresh[1].at_ms;
     restart.durable_at_interrupt=ledger.indices;
+    restart.reused_after_restart=reused;
     const cancelled=result.trials.cancel;
     assert.ok(cancelled.cancel&&cancelled.worker_cancel_observed_at);
     assert.ok(!events.some(event=>event.id===cancelled.id&&event.event==='part_requested'
@@ -326,18 +355,21 @@ try{
   result.control={idle_n:idle.length,loaded_n:loaded.length,idle_p95_ms:p95(idle),loaded_p95_ms:p95(loaded)};
   result.control.delta_ms=result.control.loaded_p95_ms-result.control.idle_p95_ms;
   assert.ok(result.control.delta_ms<=250,'Control latency exceeded the established 250 ms delta');
-  result.storage='PASS';
+  result.control_gate='PASS';
+  if(!controlOnly)result.storage='PASS';
   result.stage='complete';
   log('acceptance_complete',{physical,control:result.control,bytes:expected});
 }catch(error){
-  result.storage=result.stage==='bootstrap'?'BLOCKED':'FAIL';
+  const failed=result.stage==='bootstrap'?'BLOCKED':'FAIL';
+  if(controlOnly)result.control_gate=failed;
+  else result.storage=failed;
   result.error=error.message;
   if(physical)try{gatherPhysical();}catch{}
   if(coordinator)try{
     fs.writeFileSync(path.join(root,'coordinator-events.json'),
       JSON.stringify(await coordinator.command({op:'storage_observations'}),null,2)+'\n');
   }catch{}
-  log('acceptance_stopped',{stage:result.stage,status:result.storage,error:result.error});
+  log('acceptance_stopped',{stage:result.stage,status:failed,error:result.error});
   process.exitCode=1;
 }finally{
   update();
