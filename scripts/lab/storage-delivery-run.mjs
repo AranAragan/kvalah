@@ -19,10 +19,12 @@ const probeOnly=cfg.expiry_probe_only===true;
 const controlOnly=cfg.control_only===true;
 const bootstrapOnly=cfg.bootstrap_only===true;
 const single=probeOnly||cfg.normal_only===true||cfg.restart_first===true||cfg.ack_loss===true;
+const pairedDiagnostics=cfg.paired_diagnostics===true;
 const remotePlatform=cfg.remote_platform??'win32';
 assert.ok(['win32','darwin'].includes(remotePlatform));
 assert.ok(!physical||!probeOnly);
 assert.ok(!controlOnly||physical);
+assert.ok(!pairedDiagnostics||physical&&!single&&!controlOnly&&!bootstrapOnly);
 const root=path.resolve(working_dir);
 assert.match(source,/^[a-f0-9]{40}$/);
 assert.match(workerSource,/^[a-f0-9]{40}$/);
@@ -94,7 +96,7 @@ async function wait(check,ms,message){
   throw Error(message);
 }
 
-let coordinator, localChild, active, journalCursor=0;
+let coordinator, localChild, active, journalEpoch, journalCursor=0, pacingCursor=0;
 const requests=new Map();
 const device='dev-'+randomBytes(16).toString('hex');
 const workerHashes={
@@ -109,6 +111,7 @@ const startup={
   interrupt_after:cfg.interrupt_after??4,interrupt_assignment:cfg.restart_first?0:single||controlOnly?null:1,
   compact_observations:sizeMiB>32,ack_loss:cfg.ack_loss===true,samples,
   native_mac_memory:cfg.native_mac_memory===true,
+  paired_diagnostics:pairedDiagnostics,
   prove_expired_storage_grant:verifyExpiry,
   config:{storage_opt_in:true,python,python_root:root,app_version:'v0.10.0-fusion.1.dev.8',
     disk_available_bytes:cfg.disk_available_bytes,transfer_mode:'auto',
@@ -142,7 +145,8 @@ function physicalStart(){
   assert.match(cfg.stage,/^[a-z0-9-]{1,64}$/);
   if(remotePlatform==='darwin'){
     assert.match(cfg.node_bin,/^[/][A-Za-z0-9_./-]+$/);
-    const terminal=cfg.mac_launch==='terminal';
+    const mode=cfg.mac_launch??'ssh_nohup';
+    assert.ok(['app','terminal','ssh_nohup'].includes(mode));
     const terminalLauncher=Buffer.from([
       '#!/bin/bash',
       'set -eu',
@@ -150,7 +154,7 @@ function physicalStart(){
       'printf "%s\n" "$$" > "$root/launcher.pid"',
       `exec '${cfg.node_bin}' "$root/storage-delivery-worker.mjs" "$root" "$root/startup.json" < /dev/null > "$root/worker.jsonl" 2> "$root/worker.stderr.txt"`,
     ].join('\n')+'\n').toString('base64');
-    const launch=terminal?[
+    const launch=mode==='app'?macApplicationLaunch():mode==='terminal'?[
       'test "$(/usr/bin/stat -f %Su /dev/console)" = "$(/usr/bin/id -un)"',
       `printf %s '${terminalLauncher}' | /usr/bin/base64 -D > "$root/storage-lab.command"`,
       '/bin/chmod u+x "$root/storage-lab.command"',
@@ -167,7 +171,7 @@ function physicalStart(){
     ];
     const launched=JSON.parse(ssh([
       'set -eu', 'umask 077',
-      `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"`,
+      macStage(),
       'actual=$(/usr/bin/shasum -a 256 "$root/worker_lab" | /usr/bin/awk \x27{print $1}\x27)',
       `test "$actual" = '${startup.binary_sha256}'`,
       `test "$(/bin/cat "$root/source-revision.txt")" = '${workerSource}'`,
@@ -182,7 +186,7 @@ function physicalStart(){
       '  /bin/sleep 1',
       'done',
       'paired=false; if test -f "$root/profile/worker-enrollment.json"; then paired=true; fi',
-      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s","paired_before_detach":%s,"launch":"${terminal?'console_terminal':'ssh_nohup'}"}\n' "$pid" "$actual" "$paired"`,
+      `printf '{"host":"Mac","pid":%s,"source":"${workerSource}","worker_sha256":"%s","paired_before_detach":%s,"launch":"${mode==='terminal'?'console_terminal':mode}"}\n' "$pid" "$actual" "$paired"`,
     ].join('\n'),JSON.stringify(startup)+'\n'));
     assert.equal(launched.worker_sha256,startup.binary_sha256);
     return launched;
@@ -222,9 +226,46 @@ function physicalStart(){
   return launched;
 }
 
+function macStage(){
+  assert.match(cfg.stage,/^[a-z0-9-]{1,64}$/);
+  const parent=cfg.mac_stage_under_target?'rust/target/kvalah-mac-lab/':'';
+  return `root="$HOME/Developer/kvalah-rust-lab/${parent}${cfg.stage}"`;
+}
+
+function macApplicationLaunch(){
+  const plist=Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.kvalah.lab.${cfg.stage}</string>
+<key>CFBundleName</key><string>Kvalah Storage Lab</string>
+<key>CFBundleExecutable</key><string>worker-launcher</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Exchange signed Storage assignments with the authorized Kvalah laboratory Coordinator.</string>
+</dict></plist>`).toString('base64');
+  return [
+    'test "$(/usr/bin/stat -f %Su /dev/console)" = "$(/usr/bin/id -un)"',
+    'app="$root/Kvalah Storage Lab.app"',
+    'test ! -e "$app"',
+    '/bin/mkdir -p "$app/Contents/MacOS"',
+    `printf %s '${plist}' | /usr/bin/base64 -D > "$app/Contents/Info.plist"`,
+    `/bin/cp '${cfg.node_bin}' "$app/Contents/MacOS/worker-launcher"`,
+    '/usr/bin/codesign --force --sign - "$app" >&2',
+    '/usr/bin/codesign --verify --deep --strict "$app"',
+    '/usr/bin/open -g -j "$app" --args "$root/mac-storage-app-worker.mjs" "$root"',
+    'for attempt in 1 2 3 4 5 6 7 8 9 10; do',
+    '  if test -s "$root/launcher.pid"; then break; fi',
+    '  /bin/sleep 1',
+    'done',
+    'pid=$(/bin/cat "$root/launcher.pid")',
+    'case "$pid" in ""|*[!0-9]*) exit 1;; esac',
+  ];
+}
+
 async function gatherPhysical(){
   const remote=remotePlatform==='darwin'?
-    `root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"; /bin/cat "$root/worker.jsonl"`:[
+    `${macStage()}; /bin/cat "$root/worker.jsonl"`:[
     "$ProgressPreference='SilentlyContinue'",
     "$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/"+cfg.stage+"'",
     "$p=Join-Path $root 'worker.jsonl'",
@@ -289,14 +330,19 @@ async function assigned(name,artifact){
 
 async function drainJournal(){
   for(;;){
-    const page=await coordinator.command({op:'storage_observation_page',after:journalCursor,limit:192});
-    if(page.gap)throw Error(`Coordinator observation gap after ${journalCursor}; oldest ${page.oldest}`);
+    const page=await coordinator.command({op:'storage_observation_page',epoch:journalEpoch,after:journalCursor,limit:192});
+    if(page.gap||journalEpoch&&journalEpoch!==page.epoch){
+      log('observation_gap',{cursor:journalCursor,expected_epoch:journalEpoch,current_epoch:page.epoch,oldest:page.oldest});
+      throw Error(`Coordinator observation gap after ${journalCursor}; oldest ${page.oldest}`);
+    }
+    assert.match(page.epoch,/^[0-9a-f-]{36}$/);
+    journalEpoch=page.epoch;
     if(!page.events.length)return;
     const lines=[];
+    let nextCursor=journalCursor;
     for(const event of page.events){
-      assert.equal(event.journal_seq,journalCursor+1,'non-contiguous Coordinator observations');
-      journalCursor=event.journal_seq;
-      lines.push(JSON.stringify({coordinator_pid:coordinator.pid,...event})+'\n');
+      assert.equal(event.journal_seq,++nextCursor,'non-contiguous Coordinator observations');
+      lines.push(JSON.stringify({coordinator_pid:coordinator.pid,coordinator_epoch:journalEpoch,...event})+'\n');
       if(event.event==='part_requested'){
         const state=requests.get(event.id)??{first:event.at};
         state.last=event;
@@ -305,6 +351,7 @@ async function drainJournal(){
     }
     const fd=fs.openSync(journalPath,'a');
     try{fs.writeFileSync(fd,lines.join(''));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+    journalCursor=nextCursor;
     if(journalCursor===page.latest)return;
   }
 }
@@ -333,7 +380,19 @@ async function observe(name,job,cancel=false){
     if(performance.now()-lastLogged>=10_000){
       lastLogged=performance.now();
       log('delivery_status',{name,...status,observed_durable_bytes:durable,observed_received_bytes:received});
-      log('pacing',{id:job.id,...await coordinator.command({op:'storage_traffic'})});
+      const {decision_page:page,...pacing}=await coordinator.command({op:'storage_traffic',decision_after:pacingCursor});
+      log('pacing',{id:job.id,...pacing});
+      if(page){
+        if(page.gap){
+          log('pacing_observation_gap',{cursor:pacingCursor,oldest:page.oldest,latest:page.latest});
+          throw Error('Coordinator pacing decision gap');
+        }
+        for(const decision of page.decisions){
+          assert.equal(decision.seq,++pacingCursor,'non-contiguous pacing decisions');
+          log('pacing_decision',decision);
+        }
+        assert.equal(pacingCursor,page.latest);
+      }
     }
     if(cancel&&status.state==='active'){
       const request=requests.get(job.id);
@@ -437,10 +496,13 @@ try{
   await observe('normal',await assigned('normal',artifacts[0]),controlOnly);
   if(!single&&!controlOnly){
     result.stage='restart';
+    if(pairedDiagnostics)await sleep(6500);
     await observe('restart',await assigned('restart',artifacts[1]));
     result.stage='cancel';
+    if(pairedDiagnostics)await sleep(6500);
     await observe('cancel',await assigned('cancel',artifacts[2]),true);
     result.stage='after_cancel';
+    if(pairedDiagnostics)await sleep(6500);
     await observe('after_cancel',await assigned('after_cancel',artifacts[2]));
   }
   result.stage='worker_evidence';
@@ -564,7 +626,7 @@ try{
   if(active&&coordinator)try{await coordinator.command({op:'storage_cancel',id:active});}catch{}
   if(physical&&result.bootstrap&&result.stage!=='complete'){
     try{
-      if(remotePlatform==='darwin')ssh(`root="$HOME/Developer/kvalah-rust-lab/${cfg.stage}"; /usr/bin/touch "$root/stop.flag"`);
+      if(remotePlatform==='darwin')ssh(`${macStage()}; /usr/bin/touch "$root/stop.flag"`);
       else ssh(`$root=Join-Path $env:USERPROFILE 'Developer/kvalah-rust-lab/${cfg.stage}'; [IO.File]::WriteAllText((Join-Path $root 'stop.flag'),'')`);
     }catch{}
   }

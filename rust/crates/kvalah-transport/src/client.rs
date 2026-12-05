@@ -81,9 +81,16 @@ fn pace_body(
     pacer: TrafficController,
     completion: Option<(usize, oneshot::Sender<()>)>,
 ) -> HttpBody {
+    let activity = pacer.track_body();
     let frames = futures_util::stream::try_unfold(
-        (body.into_data_stream(), pacer, Bytes::new(), completion),
-        |(mut input, pacer, mut pending, mut completion)| async move {
+        (
+            body.into_data_stream(),
+            pacer,
+            Bytes::new(),
+            completion,
+            activity,
+        ),
+        |(mut input, pacer, mut pending, mut completion, activity)| async move {
             while pending.is_empty() {
                 match input.try_next().await? {
                     Some(bytes) => pending = bytes,
@@ -101,7 +108,7 @@ fn pace_body(
                     let _ = done.send(());
                 }
             }
-            Ok(Some((frame, (input, pacer, pending, completion))))
+            Ok(Some((frame, (input, pacer, pending, completion, activity))))
         },
     );
     StreamBody::new(frames).boxed_unsync()

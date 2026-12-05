@@ -100,6 +100,7 @@ let worker;
 const ids=[];
 const finished=new Set();
 const changes=new Map();
+const diagnostics=new Map();
 let restarted=false,lostAck=false,idle=0,loaded=0,ready=false,priorError=null,controlStopped=false;
 const interruptAssignment=startup.interrupt_assignment===undefined?1:startup.interrupt_assignment;
 const guard=setTimeout(()=>{
@@ -191,11 +192,20 @@ try{
       const group=!transfer||transfer.phase!=='downloading' ?
         ids.length===0&&idle<startup.samples?'idle':null :
         ids[0]===transfer.id&&loaded<startup.samples?'loaded':null;
-      if(group){
+      const window=ids.length*2+(transfer?.phase==='downloading'?-1:0);
+      const diagnosticCount=diagnostics.get(window)??0;
+      const capture=startup.paired_diagnostics&&diagnosticCount<8;
+      if(group||capture){
         const value=await worker.send({op:'storage_control_probe'});
-        log('control_rtt',{group,rtt_ms:value.rtt_ms??null,code:value.probe_error??null,
-          id:transfer?.id??null,runtime_ready:status.ready,connected:status.connected});
-        if(Number.isFinite(value.rtt_ms)){
+        const sample={rtt_ms:value.rtt_ms??null,code:value.probe_error??null,
+          id:transfer?.id??null,runtime_ready:status.ready,connected:status.connected};
+        if(group)log('control_rtt',{group,...sample});
+        if(capture){
+          diagnostics.set(window,diagnosticCount+1);
+          log('diagnostic_control',{window,phase:window%2===0?'idle':'loaded',
+            received_bytes:transfer?.received_bytes??0,...sample});
+        }
+        if(group&&Number.isFinite(value.rtt_ms)){
           if(group==='idle')idle++;
           else loaded++;
         }

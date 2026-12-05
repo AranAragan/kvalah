@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from contextlib import contextmanager
 
 import numpy as np
 from safetensors.numpy import save_file
@@ -95,9 +96,43 @@ def run(msg, *, permit, emit):
         mx.set_memory_limit(old_limit)
 
 
+class _CudaTrace:
+    def __init__(self, cid, emit):
+        self.cid = cid
+        self.emit = emit
+        self.start = time.perf_counter_ns()
+        self.torch = None
+
+    def mark(self, name, state, started):
+        now = time.perf_counter_ns()
+        event = {"type": "preflight_diagnostic", "id": self.cid, "stage": name, "state": state,
+                 "mono_ms": (now - self.start) // 1_000_000}
+        if state != "start":
+            event["duration_ms"] = (now - started) // 1_000_000
+        if self.torch is not None and self.torch.cuda.is_initialized():
+            event["allocated_bytes"] = self.torch.cuda.memory_allocated(0)
+            event["reserved_bytes"] = self.torch.cuda.memory_reserved(0)
+        self.emit(event)
+
+    @contextmanager
+    def stage(self, name):
+        started = time.perf_counter_ns()
+        self.mark(name, "start", started)
+        try:
+            yield
+        except Exception:
+            self.mark(name, "error", started)
+            raise
+        else:
+            self.mark(name, "end", started)
+
+
 def _run_windows_cuda(msg, *, permit, emit):
-    import torch
-    from bitsandbytes.nn import Linear4bit
+    trace = _CudaTrace(msg["id"], emit)
+    with trace.stage("imports"):
+        import torch
+        from bitsandbytes.nn import Linear4bit
+    trace.torch = torch
 
     context = msg.get("max_length")
     limit = msg.get("memory_limit_bytes")
@@ -106,7 +141,8 @@ def _run_windows_cuda(msg, *, permit, emit):
     if (context not in (64, 128, 256, 512, 1024) or steps > 8 or accumulation > 4
             or type(limit) is not int or limit < 768 * 1024**2):
         raise SidecarError("INVALID_SCHEMA", "invalid Fusion CUDA probe limits")
-    device = torch.cuda.get_device_properties(0)
+    with trace.stage("cuda_device"):
+        device = torch.cuda.get_device_properties(0)
     if str(getattr(device, "uuid", None)).removeprefix("GPU-").lower() != msg.get("cuda_device_uuid"):
         raise SidecarError("RUNTIME_MISMATCH", "CUDA device differs from the governed GPU")
     if limit > device.total_memory:
@@ -126,7 +162,8 @@ def _run_windows_cuda(msg, *, permit, emit):
                 baseline = int(torch.cuda.memory_reserved(0))
                 emit({"type": "memory_phase", "id": cid, "residency": residency})
                 start = time.perf_counter()
-                backend, warm = acquire(msg, permit, emit)
+                with trace.stage("model_acquire"):
+                    backend, warm = acquire(msg, permit, emit, stage=trace.stage)
                 if warm != (phase == 1):
                     raise SidecarError("INVALID_SCHEMA", "unexpected CUDA residency")
                 load = time.perf_counter() - start
@@ -148,16 +185,18 @@ def _run_windows_cuda(msg, *, permit, emit):
                                for key, (shape, _) in schema.items()}, path)
                 first = 1 + phase * (steps + 1)
                 permit(cid, first)
-                backend.install(spec, path, schema)
-                if any(p.dtype != torch.float32 for p in backend.parts.values()):
-                    raise SidecarError("INVALID_TENSOR", "CUDA adapters must use FP32")
-                backend.optimizer(training)
+                with trace.stage("adapter_and_optimizer"):
+                    backend.install(spec, path, schema)
+                    if any(p.dtype != torch.float32 for p in backend.parts.values()):
+                        raise SidecarError("INVALID_TENSOR", "CUDA adapters must use FP32")
+                    backend.optimizer(training)
                 row = {"input_ids": [1 + i % min(127, backend.vocab - 1) for i in range(context)],
                        "target_mask": [0] + [1] * (context - 1)}
                 supervised = 0
                 for step in range(steps):
                     permit(cid, first + 1 + step)
-                    _, count = backend.step([row] * accumulation)
+                    with trace.stage("forward_backward_step"):
+                        _, count = backend.step([row] * accumulation)
                     supervised += count
                 permit(cid, first + steps + 2)
                 arrays = backend.arrays()
@@ -169,8 +208,9 @@ def _run_windows_cuda(msg, *, permit, emit):
                 if training["optimizer"] == "adamw" and moments != {torch.float32}:
                     raise SidecarError("INVALID_TENSOR", "CUDA AdamW moments must use FP32")
                 save_file(arrays, Path(directory) / "measured.safetensors")
-                torch.cuda.synchronize(0)
-                metrics = backend.metrics()
+                with trace.stage("synchronize_and_sample_peak"):
+                    torch.cuda.synchronize(0)
+                    metrics = backend.metrics()
                 if not 0 < metrics["peak_allocated_bytes"] <= metrics["peak_reserved_bytes"] <= limit:
                     raise SidecarError("LOW_MEMORY", "CUDA exceeded the local probe allowance")
                 samples.append({"residency": residency, "allocator_baseline_bytes": baseline,
@@ -183,5 +223,6 @@ def _run_windows_cuda(msg, *, permit, emit):
                 "compute_dtype": str(expected_dtype).removeprefix("torch."),
                 "adapter_dtype": "float32", "optimizer_moments_dtype": "float32" if moments else None}
     finally:
-        release()
-        torch.cuda.memory.set_per_process_memory_fraction(fraction, 0)
+        with trace.stage("release"):
+            release()
+            torch.cuda.memory.set_per_process_memory_fraction(fraction, 0)

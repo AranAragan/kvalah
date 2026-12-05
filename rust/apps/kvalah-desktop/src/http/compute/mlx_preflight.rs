@@ -272,6 +272,19 @@ fn stopped() -> ApiError {
     )
 }
 
+pub(super) fn trace(started: Instant, event: &str, details: Value) {
+    if std::env::var_os("KVALAH_LAB_PROFILE_PHASES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!(
+            "KVALAH_NATIVE_PREFLIGHT {}",
+            json!({
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "event":event,
+                "details":details
+            })
+        );
+    }
+}
+
 pub(super) fn poll_probe<T>(
     sidecar: &Supervisor,
     mut request: PythonRequest,
@@ -289,6 +302,12 @@ pub(super) fn poll_probe<T>(
     let mut waiting = None;
     let initial_wall = governor.ledger().wall_ms;
     let mut charged_ms = 0_u64;
+    let mut diagnostic_frames = 0;
+    trace(
+        started,
+        "measurement_started",
+        json!({"deadline_ms":180_000,"gpu_target_pct":governor.policy().gpu_target_pct}),
+    );
     let mut loop_run = || {
         loop {
             let now = Instant::now();
@@ -318,6 +337,31 @@ pub(super) fn poll_probe<T>(
                         }
                         observe(sample(governor, started)?, true)?;
                         phases += 1;
+                        trace(started, "residency", json!({"name":event["residency"]}));
+                    }
+                    Some("preflight_diagnostic") if diagnostic_frames < 96 => {
+                        diagnostic_frames += 1;
+                        // The Sidecar frame belongs to this request. Only the
+                        // fixed numeric and categorical fields enter the log.
+                        if let (Some(stage), Some(state), Some(ms)) = (
+                            event["stage"].as_str(),
+                            event["state"].as_str(),
+                            event["mono_ms"].as_u64(),
+                        ) && stage.len() <= 40
+                            && stage.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                            && matches!(state, "start" | "end" | "error")
+                        {
+                            trace(
+                                started,
+                                "sidecar_stage",
+                                json!({
+                                    "stage":stage,"state":state,"mono_ms":ms,
+                                    "duration_ms":event["duration_ms"].as_u64(),
+                                    "allocated_bytes":event["allocated_bytes"].as_u64(),
+                                    "reserved_bytes":event["reserved_bytes"].as_u64()
+                                }),
+                            );
+                        }
                     }
                     Some("permit_request") => {
                         if waiting.is_some() || phases == 0 {
@@ -331,6 +375,13 @@ pub(super) fn poll_probe<T>(
                                 .after_step(active_ms, since, when)
                                 .map_err(bridge_error)?;
                             next_permit_at = now + Duration::from_millis(delay_ms.ceil() as u64);
+                            trace(
+                                started,
+                                "governor_wait",
+                                json!({
+                                    "step":waiting,"active_ms":active_ms,"delay_ms":delay_ms
+                                }),
+                            );
                         }
                     }
                     _ => {}
@@ -342,6 +393,7 @@ pub(super) fn poll_probe<T>(
                     return Err(stopped());
                 }
                 request.permit_step(step).map_err(sidecar_error)?;
+                trace(started, "permit_granted", json!({"step":step}));
                 granted_at = Some(preparation::moment(started).monotonic_ms);
                 waiting = None;
             }
@@ -357,6 +409,15 @@ pub(super) fn poll_probe<T>(
         }
     };
     let outcome = loop_run();
+    trace(
+        started,
+        "measurement_finished",
+        json!({
+            "ok":outcome.is_ok(),"cancelled":stop.is_cancelled(),
+            "residencies_started":phases,
+            "error":outcome.as_ref().err().and_then(|error| error.code)
+        }),
+    );
     if outcome.is_err() {
         request.cancel();
     }

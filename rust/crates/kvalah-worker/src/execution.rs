@@ -16,12 +16,33 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Mutex as AsyncMutex;
 
 const PAUSE_POLL: Duration = Duration::from_millis(40);
 const PREPARE: u8 = 0;
 const COMPUTE: u8 = 1;
 const UPLOAD: u8 = 2;
 const RESULT_RESERVE: u64 = 128 * 1024;
+
+async fn readiness_reply(mut request: Request, stop: &CancellationToken) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if stop.is_cancelled() || Instant::now() >= deadline {
+            let _ = tokio::task::spawn_blocking(move || request.cancel()).await;
+            return Err(failure(
+                ErrorCode::RuntimeRequired,
+                "runtime readiness check timed out or was cancelled",
+            ));
+        }
+        if let Some(response) = request.try_reply() {
+            return Ok(response?);
+        }
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = tokio::time::sleep(PAUSE_POLL) => {}
+        }
+    }
+}
 
 pub(super) struct TrainingDemand<'a> {
     pub job: &'a str,
@@ -100,14 +121,17 @@ impl Lease {
 
 impl Worker {
     pub(crate) async fn run_work(&self) {
-        let has_python = !self.config.python.as_os_str().is_empty();
-        if has_python {
-            if let Err(error) = self.probe().await {
-                self.probe_error(&error);
-            } else {
-                self.phase("IDLE", None);
-            }
+        let python = AsyncMutex::new(());
+        if self.config.python.as_os_str().is_empty() {
+            self.dispatch_work(&python).await;
+        } else {
+            // The probe and compute jobs share a Sidecar ownership lane.
+            // Storage has its own authority and never waits for that lane.
+            tokio::join!(self.dispatch_work(&python), self.run_runtime_probe(&python));
         }
+    }
+
+    async fn dispatch_work(&self, python: &AsyncMutex<()>) {
         loop {
             if self.stop.is_cancelled() {
                 return;
@@ -128,31 +152,41 @@ impl Worker {
             } else {
                 false
             };
-            if !storage_worked && has_python {
-                let refresh = {
-                    let state = self.state.lock().unwrap();
-                    state.snapshot.connected && !state.runtime_fresh(wall_ms())
-                };
-                if refresh {
-                    self.phase("PROBING", None);
-                    if let Err(error) = self.probe().await {
-                        self.probe_error(&error);
-                        idle = 5_000;
-                    } else {
-                        self.phase("IDLE", None);
-                    }
-                }
-                if self.snapshot().ready {
-                    match self.admitted_work(false).await {
-                        Ok(Some(delay)) => idle = delay,
-                        Ok(None) => (),
-                        Err(error) => self.note_error(&error),
-                    }
+            if !storage_worked
+                && let Ok(_python) = python.try_lock()
+                && self.snapshot().ready
+            {
+                match self.admitted_work(false).await {
+                    Ok(Some(delay)) => idle = delay,
+                    Ok(None) => (),
+                    Err(error) => self.note_error(&error),
                 }
             }
             tokio::select! {
                 _=self.stop.cancelled()=>return,
                 _=tokio::time::sleep(Duration::from_millis(idle))=>{},
+            }
+        }
+    }
+
+    async fn run_runtime_probe(&self, python: &AsyncMutex<()>) {
+        while !self.stop.is_cancelled() {
+            let mut delay = Duration::from_secs(1);
+            if let Ok(_python) = python.try_lock() {
+                let refresh = {
+                    let state = self.state.lock().unwrap();
+                    state.snapshot.connected
+                        && state.snapshot.python_pid.is_none()
+                        && !state.runtime_fresh(wall_ms())
+                };
+                if refresh && let Err(error) = self.probe().await {
+                    self.probe_error(&error);
+                    delay = Duration::from_secs(5);
+                }
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -200,7 +234,7 @@ impl Worker {
             }
         };
         let result = execute.await;
-        if self.snapshot().python_pid.is_some() {
+        if !storage && self.snapshot().python_pid.is_some() {
             return Err(failure(
                 ErrorCode::Unavailable,
                 "Python did not confirm quiescence",
@@ -220,7 +254,6 @@ impl Worker {
         state.runtime = None;
         state.snapshot.ready = false;
         state.snapshot.runtime_error = Some(error.code().into());
-        state.snapshot.phase = "ERROR_RECOVERABLE".into();
     }
 
     async fn work_once(&self) -> Result<u64> {
@@ -495,24 +528,8 @@ impl Worker {
         } else {
             "mock"
         };
-        let mut request = supervisor.begin("probe", json!({"backend":backend}))?;
-        let start = Instant::now();
-        let probe = loop {
-            if let Some(response) = request.try_reply() {
-                break response?;
-            }
-            if start.elapsed() >= Duration::from_secs(45) || stop.is_cancelled() {
-                let _ = tokio::task::spawn_blocking(move || request.cancel()).await;
-                return Err(failure(
-                    ErrorCode::RuntimeRequired,
-                    "runtime probe timeout or cancellation",
-                ));
-            }
-            tokio::select! {
-                _=stop.cancelled()=>{},
-                _=tokio::time::sleep(PAUSE_POLL)=>{},
-            }
-        };
+        let probe =
+            readiness_reply(supervisor.begin("probe", json!({"backend":backend}))?, stop).await?;
         let evidence = identity::checked_probe(
             &probe,
             self.config.python.to_str().unwrap_or(""),
@@ -530,10 +547,7 @@ impl Worker {
             .map(|lane| lane.model.files_digest)
             .or_else(|| self.evaluation.as_ref().map(|lane| lane.model.files_digest));
         if let Some(digest) = model_digest {
-            let python = supervisor.clone();
-            let model = tokio::task::spawn_blocking(move || python.verify_fusion_model())
-                .await
-                .map_err(|_| failure(ErrorCode::Unavailable, "model verification interrupted"))??;
+            let model = readiness_reply(supervisor.begin_verify_fusion_model()?, stop).await?;
             if model["files_digest"] != json!(digest) {
                 return Err(failure(
                     ErrorCode::ModelUnverified,
@@ -558,11 +572,18 @@ impl Worker {
     }
 
     async fn probe(&self) -> Result<()> {
+        let epoch = self.state.lock().unwrap().snapshot.connection_epoch;
         let sidecar = self.supervisor().await?;
         let probe = self.checked_probe(&sidecar, &self.stop).await;
         self.finish_python(sidecar).await?;
         let runtime = probe?;
         let mut state = self.state.lock().unwrap();
+        if epoch != state.snapshot.connection_epoch || !state.snapshot.connected {
+            return Err(failure(
+                ErrorCode::SessionRequired,
+                "Worker connection changed during runtime probe",
+            ));
+        }
         let selected = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
         } else if self.has_fusion_consent() {

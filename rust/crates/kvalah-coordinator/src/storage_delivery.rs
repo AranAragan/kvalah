@@ -18,20 +18,27 @@ use std::{collections::VecDeque, fs::File, time::Duration};
 const EVENT_WINDOW: usize = 8192;
 const EVENT_PAGE_LIMIT: usize = 256;
 
-#[derive(Default)]
 pub(super) struct Service {
     pin: Mutex<Option<Sha256Digest>>,
     active: Mutex<HashMap<DeviceId, Active>>,
     journal: Mutex<EventJournal>,
 }
 
-#[derive(Default)]
 struct EventJournal {
+    epoch: String,
     events: VecDeque<Value>,
     cursor: u64,
 }
 
 impl EventJournal {
+    fn new(epoch: String) -> Self {
+        Self {
+            epoch,
+            events: VecDeque::new(),
+            cursor: 0,
+        }
+    }
+
     fn push(&mut self, mut event: Value) {
         self.cursor += 1;
         event["journal_seq"] = json!(self.cursor);
@@ -41,9 +48,10 @@ impl EventJournal {
         self.events.push_back(event);
     }
 
-    fn page(&self, after: u64, limit: usize) -> Value {
+    fn page(&self, epoch: Option<&str>, after: u64, limit: usize) -> Value {
         let oldest = self.cursor + 1 - self.events.len() as u64;
-        let gap = after > self.cursor || after.saturating_add(1) < oldest;
+        let same_epoch = epoch.map_or(after == 0, |current| current == self.epoch);
+        let gap = !same_epoch || after > self.cursor || after.saturating_add(1) < oldest;
         let events = if gap {
             Vec::new()
         } else {
@@ -53,7 +61,7 @@ impl EventJournal {
                 .take(limit.clamp(1, EVENT_PAGE_LIMIT))
                 .collect::<Vec<_>>()
         };
-        json!({"oldest":oldest,"latest":self.cursor,"gap":gap,"events":events})
+        json!({"epoch":self.epoch,"oldest":oldest,"latest":self.cursor,"gap":gap,"events":events})
     }
 }
 
@@ -64,6 +72,14 @@ struct Active {
 }
 
 impl Service {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            pin: Mutex::default(),
+            active: Mutex::default(),
+            journal: Mutex::new(EventJournal::new(uuid()?)),
+        })
+    }
+
     pub(super) fn bind(&self, pin: Sha256Digest) {
         *self.pin.lock().unwrap() = Some(pin);
     }
@@ -431,12 +447,12 @@ impl Coordinator {
         json!(self.storage_delivery.journal.lock().unwrap().events)
     }
 
-    pub fn storage_observation_page(&self, after: u64, limit: usize) -> Value {
+    pub fn storage_observation_page(&self, epoch: Option<&str>, after: u64, limit: usize) -> Value {
         self.storage_delivery
             .journal
             .lock()
             .unwrap()
-            .page(after, limit)
+            .page(epoch, after, limit)
     }
 
     pub async fn cancel_storage(&self, id: AssignmentId) -> Result<Value> {
@@ -744,16 +760,39 @@ mod journal_tests {
 
     #[test]
     fn storage_observation_pages_detect_wrap_and_stale_process_cursors() {
-        let mut journal = EventJournal::default();
+        let mut journal = EventJournal::new("first".into());
         for _ in 0..EVENT_WINDOW + 3 {
             journal.push(json!({"event":"accepted_part"}));
         }
-        assert_eq!(journal.page(0, 10)["gap"], true);
-        assert_eq!(journal.page(journal.cursor + 1, 10)["gap"], true);
-        let page = journal.page(3, usize::MAX);
+        assert_eq!(journal.page(None, 0, 10)["gap"], true);
+        assert_eq!(
+            journal.page(Some("first"), journal.cursor + 1, 10)["gap"],
+            true
+        );
+        let page = journal.page(Some("first"), 3, usize::MAX);
         assert_eq!(page["gap"], false);
         assert_eq!(page["events"].as_array().unwrap().len(), EVENT_PAGE_LIMIT);
         assert_eq!(page["events"][0]["journal_seq"], 4);
-        assert_eq!(journal.page(journal.cursor, 1)["events"], json!([]));
+        assert_eq!(
+            journal.page(Some("first"), journal.cursor, 1)["events"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn storage_observation_epoch_rejects_a_cursor_inside_a_restarted_window() {
+        let mut journal = EventJournal::new("after-restart".into());
+        for _ in 0..10 {
+            journal.push(json!({"event":"part_requested"}));
+        }
+        for epoch in [None, Some("before-restart")] {
+            let page = journal.page(epoch, 5, 100);
+            assert_eq!(page["gap"], true);
+            assert_eq!(page["events"], json!([]));
+        }
+        let first = journal.page(None, 0, 100);
+        assert_eq!(first["epoch"], "after-restart");
+        assert_eq!(first["events"].as_array().unwrap().len(), 10);
+        assert_eq!(first["events"][0]["journal_seq"], 1);
     }
 }

@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -102,11 +103,11 @@ def _training(spec):
 
 
 class TorchFusion:
-    def __init__(self,model_dir,digest,device):
+    def __init__(self,model_dir,digest,device,*,stage=None):
         from .fusion_ministral import attach_to_mistral, load_verified_model
         self.device=device
         if device=="cuda":
-            self.model,self.layers=load_verified_model(model_dir,digest)
+            self.model,self.layers=load_verified_model(model_dir,digest,stage=stage)
         else:
             from transformers import AutoModelForCausalLM
             self.model=AutoModelForCausalLM.from_pretrained(model_dir,local_files_only=True,use_safetensors=True,trust_remote_code=False)
@@ -224,11 +225,12 @@ class TorchFusion:
             gc.collect();torch.cuda.empty_cache()
 
 
-def acquire(msg,permit,emit):
+def acquire(msg,permit,emit,*,stage=None):
     global _resident
     from .sidecar import verify_model
     cid=msg["id"]
     paths=msg["paths"]
+    stage = stage or (lambda _name: nullcontext())
     mode=msg.get("backend")
     if mode not in ("cuda","mlx") and not (mode=="torch-cpu-test" and os.getenv("KVALAH_COMPUTE_TEST")=="1"):
         raise SidecarError("INVALID_SCHEMA","unsupported Fusion backend")
@@ -240,7 +242,8 @@ def acquire(msg,permit,emit):
     if not warm:
         release()
     if not warm or msg.get("evaluation_mode"):
-        manifest=verify_model({"model_dir":str(model)})
+        with stage("authority_model_digest"):
+            manifest=verify_model({"model_dir":str(model)})
         if manifest["files_digest"]!=msg["model_files_digest"]:
             raise SidecarError("MODEL_UNVERIFIED","Fusion model digest mismatch")
         if msg.get("evaluation_mode") and mode=="mlx":
@@ -254,7 +257,7 @@ def acquire(msg,permit,emit):
             from .fusion_mlx import MLXFusion
             backend=MLXFusion(model)
         else:
-            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu")
+            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu",stage=stage)
         _resident=(signature,backend)
     backend=_resident[1]
     resident_bytes=0

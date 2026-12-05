@@ -697,13 +697,17 @@ impl Supervisor {
     }
 
     pub fn verify_fusion_model(&self) -> Reply {
+        self.begin_verify_fusion_model()?
+            .wait(Duration::from_secs(45))
+    }
+
+    pub fn begin_verify_fusion_model(&self) -> Result<Request, Error> {
         let model = self
             .fusion_model
             .as_ref()
             .or_else(|| self.native_evaluation.as_ref().map(|plan| &plan.model))
             .ok_or(Error::new("FORBIDDEN"))?;
-        self.begin_frame("verify_model", json!({"model_dir":model}), PermitMode::None)?
-            .wait(Duration::from_secs(45))
+        self.begin_frame("verify_model", json!({"model_dir":model}), PermitMode::None)
     }
 
     /// Execute only the signed holdout or the evaluation memory probe. Files

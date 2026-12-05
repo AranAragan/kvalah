@@ -227,6 +227,8 @@ pub(super) async fn prepare(
         let device = NvidiaGpu::open(&uuid).map_err(|_| telemetry())?;
         let initial = current(&device, governor, started)?;
         allowance(initial, &policy, &estimated)?;
+        super::mlx_preflight::trace(started, "native_runtime", json!({"state":"start",
+            "ram_available_bytes":initial.ram.available_bytes,"vram_free_bytes":initial.gpu.free_bytes}));
         let probe = preparation::wait(
             sidecar, sidecar.begin("probe", json!({"backend":"cuda"})).map_err(preparation::python_error)?,
             stop, |_| Err(invalid()),
@@ -238,6 +240,8 @@ pub(super) async fn prepare(
             .ok_or_else(|| domain(ErrorCode::RuntimeMismatch, "CUDA runtime or physical GPU changed after verification"))?;
         let fresh = current(&device, governor, started)?;
         let limit = allowance(fresh, &policy, &estimated)?;
+        super::mlx_preflight::trace(started, "native_runtime", json!({"state":"end",
+            "ram_available_bytes":fresh.ram.available_bytes,"vram_free_bytes":fresh.gpu.free_bytes}));
         let mut frame = recipe.frame;
         frame["memory_limit_bytes"] = json!(limit);
         frame["cuda_device_uuid"] = json!(uuid);

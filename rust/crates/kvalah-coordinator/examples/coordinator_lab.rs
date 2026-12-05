@@ -177,10 +177,13 @@ enum Command {
     },
     StorageObservations,
     StorageObservationPage {
+        epoch: Option<String>,
         after: u64,
         limit: usize,
     },
-    StorageTraffic,
+    StorageTraffic {
+        decision_after: Option<u64>,
+    },
     ReadPeer {
         request: Box<FetchPart>,
     },
@@ -341,19 +344,23 @@ async fn command(
         Command::StorageStatus { id } => app.storage_status(id).await,
         Command::StorageCancel { id } => app.cancel_storage(id).await,
         Command::StorageObservations => Ok(app.storage_observations()),
-        Command::StorageObservationPage { after, limit } => {
-            Ok(app.storage_observation_page(after, limit))
-        }
-        Command::StorageTraffic => {
+        Command::StorageObservationPage {
+            epoch,
+            after,
+            limit,
+        } => Ok(app.storage_observation_page(epoch.as_deref(), after, limit)),
+        Command::StorageTraffic { decision_after } => {
             let snapshot = traffic.map(|controller| {
                 let (rate, released, reason) = controller.observation();
                 json!({"automatic":controller.is_automatic(),"rate_bytes_s":rate,
                     "released_bytes":released,"reason":reason})
             });
-            Ok(
-                json!({"pacer":snapshot,"maximum_job_ms":kvalah_storage::delivery::MAX_JOB_MS,
-                "maximum_bytes":kvalah_storage::delivery::MAX_BYTES}),
-            )
+            let mut report = json!({"pacer":snapshot,"maximum_job_ms":kvalah_storage::delivery::MAX_JOB_MS,
+                "maximum_bytes":kvalah_storage::delivery::MAX_BYTES});
+            if let (Some(controller), Some(after)) = (traffic, decision_after) {
+                report["decision_page"] = controller.decision_page(after);
+            }
+            Ok(report)
         }
         Command::ReadPeer { request } => {
             let r = *request;

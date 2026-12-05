@@ -412,9 +412,10 @@ fn transfer_response(
     // Keep the transfer slot while the socket drains a slow response. Yield
     // bounded frames so Hyper can apply backpressure instead of taking the
     // whole artifact part into a second write buffer at once.
+    let activity = traffic.as_ref().and_then(TrafficController::track_body);
     let frames = futures_util::stream::try_unfold(
-        (bytes, permit, traffic, authority),
-        |(mut bytes, permit, traffic, authority)| async {
+        (bytes, permit, traffic, authority, activity),
+        |(mut bytes, permit, traffic, authority, activity)| async {
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -441,7 +442,7 @@ fn transfer_response(
             let next = bytes.split_to(size);
             Ok(Some((
                 Frame::data(next),
-                (bytes, permit, traffic, authority),
+                (bytes, permit, traffic, authority, activity),
             )))
         },
     );

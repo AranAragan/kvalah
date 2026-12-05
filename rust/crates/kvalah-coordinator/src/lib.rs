@@ -177,7 +177,7 @@ impl Coordinator {
             ready: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             automatic_transport: AtomicBool::new(false),
-            storage_delivery: Arc::default(),
+            storage_delivery: Arc::new(storage_delivery::Service::new()?),
             evaluation_enabled: AtomicBool::new(false),
             training_enabled: AtomicBool::new(false),
             desktop_smoke_enabled: AtomicBool::new(false),

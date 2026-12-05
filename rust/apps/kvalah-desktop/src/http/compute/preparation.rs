@@ -489,6 +489,9 @@ pub(super) async fn run_local<T: Send + 'static>(
                 "Another workload owns the Desktop resource",
             )
         })?;
+        if workload == Workload::Training {
+            super::mlx_preflight::trace(started, "supervisor_spawn", json!({"state":"start"}));
+        }
         let supervisor = match Supervisor::spawn(config) {
             Ok(s) => s,
             Err(e) => {
@@ -496,10 +499,19 @@ pub(super) async fn run_local<T: Send + 'static>(
                 return Err(python_error(e));
             }
         };
+        if workload == Workload::Training {
+            super::mlx_preflight::trace(started, "supervisor_spawn", json!({"state":"end"}));
+        }
         let result = action(&supervisor, &mut governor, started, &cancel);
-        supervisor
-            .shutdown(Duration::from_secs(2))
-            .map_err(python_error)?;
+        let cleanup = supervisor.shutdown(Duration::from_secs(2));
+        if workload == Workload::Training {
+            super::mlx_preflight::trace(
+                started,
+                "supervisor_cleanup",
+                json!({"ok":cleanup.is_ok()}),
+            );
+        }
+        cleanup.map_err(python_error)?;
         if governed {
             let elapsed = started.elapsed().as_millis() as u64;
             governor.account(moment(started), elapsed, 0, elapsed, 0, None);
