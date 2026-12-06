@@ -76,8 +76,10 @@ async fn storage_renewal_fences_expires_and_preserves_the_assigned_geometry() {
         .unwrap();
     let id: AssignmentId = queued["id"].as_str().unwrap().parse().unwrap();
     let session = app.new_session(device.clone()).await.unwrap()["session_id"].clone();
-    let heartbeat =
-        |session: &Value| json!({"session_id":session,"capabilities":{"storage_delivery_v1":true}});
+    let heartbeat = |session: &Value| {
+        json!({"session_id":session,"capabilities":{"storage_delivery_v1":true},
+            "metrics":{"traffic_remaining":32 << 20}})
+    };
     let body = |session: &Value| json!({"session_id":session,"generation":1});
     assert_eq!(
         app.claim_storage(device.clone(), body(&session))
@@ -85,6 +87,23 @@ async fn storage_renewal_fences_expires_and_preserves_the_assigned_geometry() {
             .unwrap_err()
             .code,
         ErrorCode::ForbiddenScope
+    );
+    app.heartbeat(
+        device.clone(),
+        json!({"session_id":session,"capabilities":{"storage_delivery_v1":true}}),
+        clock.load(Ordering::Acquire),
+    )
+    .await
+    .unwrap();
+    let unmeasured = app
+        .claim_storage(device.clone(), body(&session))
+        .await
+        .unwrap();
+    assert_eq!(unmeasured["task"], Value::Null);
+    assert_eq!(unmeasured["admission"]["reason"], "STALE");
+    assert_eq!(
+        app.storage_status(id.clone()).await.unwrap()["state"],
+        "pending"
     );
     app.heartbeat(
         device.clone(),

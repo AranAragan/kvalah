@@ -328,8 +328,26 @@ where
         }
         if !piece.is_empty() {
             output.push_str(&piece);
-            if let Err(error) = emit(kind, piece).await {
-                failure = Some(error.message);
+            // A disconnected or backpressured terminal must not keep the
+            // owned process alive after the deadline or cancellation.
+            let stopped = async {
+                loop {
+                    tick.tick().await;
+                    if cancelled() {
+                        return "Команда остановлена пользователем".into();
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return format!(
+                            "Превышено время команды: {timeout} секунд. Сборка не считается завершённой."
+                        );
+                    }
+                }
+            };
+            failure = tokio::select! {
+                event=emit(kind,piece)=>event.err().map(|error| error.message),
+                reason=stopped=>Some(reason),
+            };
+            if failure.is_some() {
                 break;
             }
         }

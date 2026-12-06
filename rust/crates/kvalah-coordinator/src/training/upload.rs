@@ -359,7 +359,11 @@ impl Coordinator {
         index: usize,
         hash: Sha256Digest,
         bytes: Vec<u8>,
+        request_id: Option<&str>,
     ) -> Result<Value> {
+        let profile = std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
+        let started = std::time::Instant::now();
+        let offered_bytes = bytes.len();
         let clock = self.clock.clone();
         let authority = self.identity.clone();
         let prechecked = (
@@ -401,31 +405,42 @@ impl Coordinator {
                 "part hash differs from declared bytes",
             ));
         }
-        self.training_write(move |tx, coord| {
-            let at = clock();
-            let d = Device::get(coord, &device, false)?;
-            let l = lease(tx, &id, &device, &authority)?;
-            authorized(tx, &l, &d, at, true)?;
-            if let Some(receipt) = l.result {
-                return Ok(receipt);
-            }
-            let layout = layout(tx, &id, at)?;
-            if expected.map(|p| p.1) != Some(layout.sha256) {
-                return Err(err(ErrorCode::Stale, "Fusion upload declaration changed"));
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO kvalah_rust_fusion_upload_parts_v1 VALUES (?,?,?)",
-                params![id, index, hash.to_string()],
-            )
-            .map_err(sql_error)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO kvalah_rust_fusion_staged_bytes_v1 VALUES (?,?,?)",
-                params![id, index, bytes],
-            )
-            .map_err(sql_error)?;
-            progress(tx, &l, &layout)
-        })
-        .await
+        let (status, wrote) = self
+            .training_write(move |tx, coord| {
+                let at = clock();
+                let d = Device::get(coord, &device, false)?;
+                let l = lease(tx, &id, &device, &authority)?;
+                authorized(tx, &l, &d, at, true)?;
+                if let Some(receipt) = l.result {
+                    return Ok((receipt, false));
+                }
+                let layout = layout(tx, &id, at)?;
+                if expected.map(|p| p.1) != Some(layout.sha256) {
+                    return Err(err(ErrorCode::Stale, "Fusion upload declaration changed"));
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO kvalah_rust_fusion_upload_parts_v1 VALUES (?,?,?)",
+                    params![id, index, hash.to_string()],
+                )
+                .map_err(sql_error)?;
+                let written = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO kvalah_rust_fusion_staged_bytes_v1 VALUES (?,?,?)",
+                        params![id, index, bytes],
+                    )
+                    .map_err(sql_error)?;
+                Ok((progress(tx, &l, &layout)?, written != 0))
+            })
+            .await?;
+        if profile {
+            eprintln!(
+                "{}",
+                json!({"event":"upload_durable","id":request_id,"index":index,
+                "verified_bytes":offered_bytes,"new_durable_bytes":if wrote {offered_bytes} else {0},
+                "replayed":!wrote,"local_ms":started.elapsed().as_secs_f64()*1000.})
+            );
+        }
+        Ok(status)
     }
 
     pub(crate) async fn fusion_upload_complete(

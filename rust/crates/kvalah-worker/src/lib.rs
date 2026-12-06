@@ -585,6 +585,31 @@ impl Worker {
         let WorkerError::Transport(error) = error else {
             return;
         };
+        if error.channel == Some(kvalah_transport::Channel::Data)
+            && matches!(
+                error.category,
+                Diagnostic::ConnectionReset | Diagnostic::ResponseTimeout | Diagnostic::Unavailable
+            )
+            && error.code == "UNAVAILABLE"
+            && self
+                .state
+                .lock()
+                .unwrap()
+                .snapshot
+                .last_heartbeat_at_ms
+                .is_some_and(|at| wall_ms().abs_diff(at) < 20_000)
+        {
+            // The failed Data connection was dropped by Client. Outbox replay
+            // can retry it while fresh Control keeps the same enrolled session.
+            if std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
+                eprintln!(
+                    "{}",
+                    json!({"event":"isolated_data_retry","id":error.correlation_id,
+                    "code":error.code,"phase":format!("{:?}",error.phase)})
+                );
+            }
+            return;
+        }
         if error.terminal()
             || matches!(
                 error.category,
@@ -635,6 +660,13 @@ impl Worker {
                     self.session.lock().unwrap().take();
                 }
                 if failures == 1 {
+                    if std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
+                        eprintln!(
+                            "{}",
+                            json!({"event":"path_reset","id":error.correlation_id,
+                            "code":error.code,"phase":format!("{:?}",error.phase)})
+                        );
+                    }
                     self.remote.reset_path();
                 }
                 let sample = wire::random()

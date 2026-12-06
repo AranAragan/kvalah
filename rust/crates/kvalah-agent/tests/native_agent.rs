@@ -127,6 +127,7 @@ struct Fixture {
     shell: Mutex<Vec<String>>,
     allow: bool,
     stop_after_output: bool,
+    block_terminal: bool,
     stopped: AtomicBool,
 }
 impl ToolHost for Fixture {
@@ -145,10 +146,14 @@ impl ToolHost for Fixture {
         })
     }
     async fn terminal(&self, _: &str, text: String) -> Result<(), TurnError> {
-        if self.stop_after_output && text.contains("started") {
-            self.stopped.store(true, Ordering::Release);
-        }
+        let started = text.contains("started");
         self.shell.lock().unwrap().push(text);
+        if self.stop_after_output && started {
+            self.stopped.store(true, Ordering::Release);
+            if self.block_terminal {
+                std::future::pending::<()>().await;
+            }
+        }
         Ok(())
     }
     async fn batch_completion(
@@ -170,6 +175,11 @@ impl ToolHost for Fixture {
 
 #[tokio::test]
 async fn shell_cancellation_releases_the_owned_process_after_streaming() {
+    assert_shell_cancellation(false).await;
+    assert_shell_cancellation(true).await;
+}
+
+async fn assert_shell_cancellation(block_terminal: bool) {
     let lab = tempfile::tempdir().unwrap();
     let root = lab.path().join("workspace");
     let project = root.join("project");
@@ -180,6 +190,7 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
     let host = Fixture {
         allow: true,
         stop_after_output: true,
+        block_terminal,
         ..Fixture::default()
     };
     let mut tools =
@@ -196,7 +207,7 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
         // Write to the inherited pipe. Console.Out can depend on the host's
         // console attachment even when the child has redirected stdout.
         "$stdout = [Console]::OpenStandardOutput(); \
-         [IO.File]::WriteAllText('fixture-shell-started', 'started'); \
+         [IO.File]::WriteAllText((Join-Path $PWD 'fixture-shell-started'), 'started'); \
          $frame = [Text.Encoding]::UTF8.GetBytes(\"started`n\"); \
          $stdout.Write($frame, 0, $frame.Length); $stdout.Flush(); \
          Start-Sleep -Seconds 10; \
@@ -216,7 +227,7 @@ async fn shell_cancellation_releases_the_owned_process_after_streaming() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "shell cancellation timed out; approved={}, windows_shell_started={}, cancelled={}, output={:?}",
+            "shell cancellation timed out; block_terminal={block_terminal}, approved={}, windows_shell_started={}, cancelled={}, output={:?}",
             !host.approved.lock().unwrap().is_empty(),
             project.join("fixture-shell-started").is_file(),
             host.stopped.load(Ordering::Acquire),

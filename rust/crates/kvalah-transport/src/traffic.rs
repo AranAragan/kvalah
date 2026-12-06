@@ -23,9 +23,12 @@ const PATH_RETENTION: Duration = Duration::from_secs(60);
 const PATH_LIMIT: usize = 16;
 const DECISION_LIMIT: usize = 512;
 const CONTROL_WINDOW: usize = 4;
+const CONTROL_INTERVAL: Duration = Duration::from_millis(500);
+const CONTROL_MAX_GAP: Duration = Duration::from_secs(3);
 const QUIET_QUEUE: Duration = Duration::from_millis(30);
 const BUSY_QUEUE: Duration = Duration::from_millis(65);
 const BASELINE_PROBE: Duration = Duration::from_millis(1600);
+const MAX_BASELINE_PROBE: Duration = Duration::from_secs(8);
 const PROBE_DRAIN: Duration = Duration::from_millis(350);
 
 /// A signed measurement already attributed to a current Coordinator session.
@@ -92,6 +95,7 @@ struct Bucket {
     pacing_wait_us: u64,
     decisions: VecDeque<Value>,
     decision_seq: u64,
+    decision_epoch: String,
 }
 
 struct Delivery {
@@ -119,6 +123,7 @@ struct PathRtt {
     released: u64,
     reported: u64,
     delivery: Option<Delivery>,
+    last_delivery_at: Option<Instant>,
     limit: Option<u64>,
     tokens: f64,
     updated_at: Instant,
@@ -129,10 +134,13 @@ struct UnloadedRtt {
     since: Instant,
     minimum: Duration,
     minimum_at: Instant,
+    maximum: Duration,
 }
 
 struct BaselineProbe {
     start: Instant,
+    until: Instant,
+    refreshed: bool,
 }
 
 pub(crate) struct TransferActivity {
@@ -144,12 +152,18 @@ impl Drop for TransferActivity {
     fn drop(&mut self) {
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         bucket.bodies -= 1;
-        if let Some(path) = bucket
+        let now = Instant::now();
+        if let Some(index) = bucket
             .references
-            .iter_mut()
-            .find(|p| p.source == self.source)
+            .iter()
+            .position(|path| path.source == self.source)
         {
+            let path = &mut bucket.references[index];
             path.bodies = path.bodies.saturating_sub(1);
+            if !path.loaded(now) && path.update_limit(None, now) {
+                let rate = bucket.rate;
+                bucket.record(now, rate, "path_limit_released_idle", Some(index));
+            }
         }
     }
 }
@@ -193,6 +207,7 @@ impl TrafficController {
                 pacing_wait_us: 0,
                 decisions: VecDeque::new(),
                 decision_seq: 0,
+                decision_epoch: journal_epoch(),
             })),
             sending: Arc::new(tokio::sync::Mutex::new(())),
             ceiling,
@@ -306,6 +321,8 @@ impl TrafficController {
             now,
         );
         bucket.control(index, sample.rtt, sample.measurement_age, now);
+        let rate = bucket.rate;
+        bucket.record(now, rate, "link_measurement_accepted", Some(index));
     }
 
     /// Measurements originate from a successful control request on this path.
@@ -395,14 +412,15 @@ impl TrafficController {
         (bucket.rate, bucket.released, bucket.rate_reason)
     }
 
-    /// Read the bounded decision window. A cursor outside it must be reported as a gap.
-    pub fn decision_page(&self, after: u64) -> Value {
+    /// Resume a bounded decision journal only with a cursor from this instance.
+    pub fn decision_page(&self, epoch: Option<&str>, after: u64, limit: usize) -> Value {
         let mut bucket = self.bucket.lock().expect("traffic bucket");
         if self.is_automatic() {
             bucket.advance(Instant::now(), self.ceiling);
         }
         let oldest = bucket.decision_seq + 1 - bucket.decisions.len() as u64;
-        let gap = after > bucket.decision_seq || after.saturating_add(1) < oldest;
+        let same_epoch = epoch.map_or(after == 0, |value| value == bucket.decision_epoch);
+        let gap = !same_epoch || after > bucket.decision_seq || after.saturating_add(1) < oldest;
         let decisions = if gap {
             Vec::new()
         } else {
@@ -410,9 +428,11 @@ impl TrafficController {
                 .decisions
                 .iter()
                 .skip((after + 1 - oldest) as usize)
+                .take(limit.clamp(1, DECISION_LIMIT))
                 .collect()
         };
-        json!({"oldest":oldest,"latest":bucket.decision_seq,"gap":gap,"decisions":decisions})
+        json!({"epoch":bucket.decision_epoch,"oldest":oldest,"latest":bucket.decision_seq,
+            "gap":gap,"decisions":decisions})
     }
 
     pub(crate) fn frame_bytes(&self) -> usize {
@@ -482,6 +502,25 @@ fn frame_bytes(rate: u64) -> u64 {
     (rate / 100).clamp(MIN_FRAME, MAX_FRAME)
 }
 
+fn journal_epoch() -> String {
+    let mut bytes = [0; 16];
+    let random = rustls::crypto::ring::default_provider().secure_random;
+    if random.fill(&mut bytes).is_ok() {
+        return format!("{:032x}", u128::from_be_bytes(bytes));
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{:x}-{now:x}-{:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 impl PathRtt {
     fn new(source: &str, now: Instant) -> Self {
         Self {
@@ -502,6 +541,7 @@ impl PathRtt {
             released: 0,
             reported: 0,
             delivery: None,
+            last_delivery_at: None,
             limit: None,
             tokens: 0.0,
             updated_at: now,
@@ -520,11 +560,25 @@ impl PathRtt {
 
     fn queue(&self, now: Instant) -> Option<Duration> {
         let baseline = self.minimum?;
+        if !self.control_fresh(now) {
+            return None;
+        }
         let mut samples = [Duration::ZERO; CONTROL_WINDOW];
         let mut count = 0;
-        for (_, value) in self.recent.iter().filter(|(at, _)| now - *at <= FRESH) {
+        let mut newer = None;
+        // Serialized probes arrive at most once per RTT. Use an uninterrupted
+        // sequence as supporting context for the newest, fresh measurement.
+        for &(at, value) in self.recent.iter().rev() {
+            if let Some((later, rtt)) = newer {
+                let bound =
+                    (value.max(rtt).max(CONTROL_INTERVAL) + CONTROL_INTERVAL).min(CONTROL_MAX_GAP);
+                if at >= later || later - at > bound {
+                    break;
+                }
+            }
             samples[count] = value.saturating_sub(baseline);
             count += 1;
+            newer = Some((at, value));
         }
         if count < 3 {
             return None;
@@ -534,16 +588,37 @@ impl PathRtt {
         Some(samples[(count - 1) / 2])
     }
 
+    fn control_fresh(&self, now: Instant) -> bool {
+        self.minimum.is_some() && now - self.measured_at <= FRESH
+    }
+
+    fn probe_duration(&self, now: Instant) -> Duration {
+        let cadence = self
+            .recent
+            .iter()
+            .rev()
+            .nth(1)
+            .map(|(at, _)| self.measured_at.saturating_duration_since(*at))
+            .unwrap_or(CONTROL_INTERVAL)
+            .clamp(CONTROL_INTERVAL, CONTROL_MAX_GAP);
+        // A probe must start after drain, complete its RTT, then reach the
+        // Coordinator in the following signed report. Allow two such samples.
+        (PROBE_DRAIN + self.reference + cadence * 2 + (now - self.measured_at))
+            .clamp(BASELINE_PROBE, MAX_BASELINE_PROBE)
+    }
+
     fn loaded(&self, now: Instant) -> bool {
         self.bodies != 0 || self.last_data_at.is_some_and(|at| now - at <= FRESH)
     }
 
-    fn update_limit(&mut self, limit: Option<u64>, now: Instant) {
+    fn update_limit(&mut self, limit: Option<u64>, now: Instant) -> bool {
         if self.limit != limit {
             self.tokens = 0.0;
             self.updated_at = now;
             self.limit = limit;
+            return true;
         }
+        false
     }
 }
 
@@ -589,9 +664,10 @@ impl Bucket {
         let counter_reversed = !new_session
             && matches!(sample.payload, LinkPayload::Cumulative { total, .. }
                 if path.received_total.is_some_and(|before| total < before));
-        if path
-            .signed_at_ms
-            .is_some_and(|at| sample.signed_at_ms <= at)
+        if (!new_session
+            && path
+                .signed_at_ms
+                .is_some_and(|at| sample.signed_at_ms <= at))
             || counter_reversed
         {
             self.record(now, self.rate, "link_out_of_order", Some(index));
@@ -600,7 +676,9 @@ impl Bucket {
         if new_session {
             self.reported = self.reported.saturating_add(path.released - path.reported);
             path.reset(now);
+            self.record(now, self.rate, "link_session_changed", Some(index));
         }
+        let path = &mut self.references[index];
         if path.session.is_none() {
             path.session = Some(sample.session.to_owned());
         }
@@ -643,6 +721,7 @@ impl Bucket {
         path.reported += credited;
         self.reported += credited;
         self.confirmed = self.confirmed.saturating_add(credited);
+        path.last_delivery_at = Some(now);
         path.delivery = Some(Delivery {
             at: now,
             rate: (u128::from(credited) * 1000 / interval.as_millis()) as u64,
@@ -653,13 +732,19 @@ impl Bucket {
 
     fn control(&mut self, index: usize, rtt: Duration, age: Duration, now: Instant) {
         let measured_at = now - age;
-        let probe_window = self.baseline_probe.as_ref().and_then(|probe| {
-            (measured_at.checked_sub(rtt)? >= probe.start + PROBE_DRAIN).then_some(probe.start)
-        });
         let unloaded = self.bodies == 0 && self.last_data_at.is_none_or(|at| now - at >= FRESH);
         let path = &mut self.references[index];
+        let probe_window = self.baseline_probe.as_ref().and_then(|probe| {
+            let sampled_from = measured_at.checked_sub(rtt)?;
+            (sampled_from >= probe.start + PROBE_DRAIN
+                && path
+                    .last_delivery_at
+                    .is_none_or(|delivered| delivered < sampled_from))
+            .then_some(probe.start)
+        });
         if now - path.seen_at > FRESH {
             path.unloaded = None;
+            path.recent.clear();
         }
         path.seen_at = now;
         path.reference = rtt;
@@ -684,6 +769,7 @@ impl Bucket {
         if path.unloaded.as_ref().is_some_and(|sample| {
             self.last_data_at.is_some_and(|at| at >= sample.since)
                 || probe_window.is_some_and(|start| sample.since < start)
+                || sample.maximum.max(rtt) - sample.minimum.min(rtt) > QUIET_QUEUE
         }) {
             path.unloaded = None;
         }
@@ -691,7 +777,9 @@ impl Bucket {
             since: measured_at,
             minimum: rtt,
             minimum_at: measured_at,
+            maximum: rtt,
         });
+        clean.maximum = clean.maximum.max(rtt);
         if rtt <= clean.minimum {
             clean.minimum = rtt;
             clean.minimum_at = measured_at;
@@ -707,6 +795,9 @@ impl Bucket {
             path.minimum = Some(clean.minimum);
             path.minimum_at = clean.minimum_at;
             path.unloaded = None;
+            if probe_window.is_some() {
+                self.baseline_probe.as_mut().unwrap().refreshed = true;
+            }
             self.record(
                 now,
                 self.rate,
@@ -724,11 +815,21 @@ impl Bucket {
         if self
             .baseline_probe
             .as_ref()
-            .is_some_and(|probe| now - probe.start >= BASELINE_PROBE)
+            .is_some_and(|probe| now >= probe.until)
         {
-            self.baseline_probe = None;
+            let finished = self.baseline_probe.take().unwrap();
             self.at = now;
             self.tokens = 0.0;
+            self.record(
+                now,
+                self.rate,
+                if finished.refreshed {
+                    "baseline_probe_completed"
+                } else {
+                    "baseline_probe_insufficient_feedback"
+                },
+                None,
+            );
         }
         if self.last_feedback.is_some_and(|at| now - at > FRESH) {
             let before = self.rate;
@@ -752,6 +853,7 @@ impl Bucket {
         let mut suspect = None;
         let mut new_sample = false;
         let mut updated_paths = [false; PATH_LIMIT];
+        let mut path_changes = [None; PATH_LIMIT];
         for (index, path) in self.references.iter_mut().enumerate() {
             let updated = std::mem::take(&mut path.dirty);
             updated_paths[index] = updated;
@@ -764,8 +866,20 @@ impl Bucket {
             {
                 path.delivery = None;
             }
-            if !active || now - path.measured_at > FRESH {
-                path.update_limit(None, now);
+            if !active {
+                if path.update_limit(None, now) {
+                    path_changes[index] = Some("path_limit_released_idle");
+                }
+                continue;
+            }
+            if !path.control_fresh(now) {
+                if path.limit.is_none()
+                    && path.minimum.is_some()
+                    && self.rate > INITIAL_RATE
+                    && path.update_limit(Some(INITIAL_RATE), now)
+                {
+                    path_changes[index] = Some("path_limit_stale_control");
+                }
                 continue;
             }
             fresh += 1;
@@ -784,6 +898,11 @@ impl Bucket {
                 if queue > QUIET_QUEUE && now - path.minimum_at >= BASELINE_AGE {
                     suspect.get_or_insert(index);
                 }
+            }
+        }
+        for (index, reason) in path_changes.into_iter().enumerate() {
+            if let Some(reason) = reason {
+                self.record(now, self.rate, reason, Some(index));
             }
         }
         if !new_sample || fresh == 0 || self.baseline_probe.is_some() {
@@ -816,9 +935,9 @@ impl Bucket {
 
         // If one path is congested while another is healthy, throttle that
         // path alone. Every frame is still charged against the shared uplink.
-        let mut path_changed = None;
-        for (index, path) in self.references.iter_mut().enumerate() {
-            if !updated_paths[index] || !path.loaded(now) || now - path.measured_at > FRESH {
+        for (index, &updated) in updated_paths.iter().take(self.references.len()).enumerate() {
+            let path = &mut self.references[index];
+            if !updated || !path.loaded(now) || !path.control_fresh(now) {
                 continue;
             }
             let limit = match path.queue(now) {
@@ -836,25 +955,24 @@ impl Bucket {
                 _ if busy == fresh => None,
                 _ => path.limit,
             };
-            if path.limit != limit {
-                path_changed = Some(index);
-                path.update_limit(limit, now);
+            if path.update_limit(limit, now) {
+                self.record(now, self.rate, "path_limit_changed", Some(index));
             }
         }
         if before != self.rate || before_reason != self.rate_reason || decision_source.is_some() {
             self.record(now, before, self.rate_reason, decision_source);
         }
-        if let Some(index) = path_changed {
-            self.record(now, self.rate, "path_limit_changed", Some(index));
-        }
-
         if let Some(index) = suspect
             && (fresh == 1 || busy == fresh)
             && self
                 .last_probe_at
                 .is_none_or(|at| now - at >= Duration::from_secs(15))
         {
-            self.baseline_probe = Some(BaselineProbe { start: now });
+            self.baseline_probe = Some(BaselineProbe {
+                start: now,
+                until: now + self.references[index].probe_duration(now),
+                refreshed: false,
+            });
             self.last_probe_at = Some(now);
             self.record(now, self.rate, "baseline_probe_started", Some(index));
         }
@@ -868,7 +986,7 @@ impl Bucket {
         capacity: f64,
     ) -> (Option<Duration>, bool) {
         if let Some(probe) = &self.baseline_probe {
-            return (Some(BASELINE_PROBE - (now - probe.start)), true);
+            return (Some(probe.until.saturating_duration_since(now)), true);
         }
         let index = self
             .references
@@ -927,6 +1045,7 @@ impl Bucket {
             "released_bytes":self.released,"confirmed_bytes":self.confirmed,
             "path_released_bytes":path.map(|p| p.released),
             "path_reported_bytes":path.map(|p| p.reported),"pacing_wait_us":self.pacing_wait_us,
+            "probe_until_mono_ms":self.baseline_probe.as_ref().map(|probe| millis(probe.until - self.started)),
             "goodput_bytes_s":delivery.map(|d| d.rate),"goodput_payload_bytes":delivery.map(|d| d.bytes),
             "goodput_interval_ms":delivery.map(|d| millis(d.interval)),
             "goodput_age_ms":delivery.map(|d| millis(now - d.at))
@@ -975,6 +1094,174 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn serial_previous_rtt_reports_support_bounded_growth() {
+        for (rtt_ms, phase_ms) in [(2000, 0), (20, 49), (500, 149), (1000, 349), (2000, 499)] {
+            let period_ms = 500_u64.max(rtt_ms);
+            let period = Duration::from_millis(period_ms);
+            let pacer = TrafficController::automatic();
+            let _body = pacer.track_body_for("worker");
+            let mut total = 0;
+            tokio::time::advance(Duration::from_millis(phase_ms)).await;
+            for counter in 1..=40_000 / period_ms {
+                let bytes = pacer.rate_bytes_s().min(600_000) * period_ms / 1000;
+                released(&pacer, "worker", bytes);
+                total += bytes;
+                tokio::time::advance(period).await;
+                pacer.observe_link(LinkObservation {
+                    source: "worker",
+                    session: "verified",
+                    signed_at_ms: phase_ms + counter * period_ms,
+                    measurement_age: Duration::from_millis(period_ms - rtt_ms / 2),
+                    rtt: Duration::from_millis(rtt_ms),
+                    interval: period,
+                    payload: LinkPayload::Cumulative {
+                        total,
+                        interval_bytes: bytes,
+                    },
+                });
+            }
+            tokio::time::advance(FEEDBACK_INTERVAL).await;
+            let rate = pacer.rate_bytes_s();
+            println!("RTT={rtt_ms}ms phase={phase_ms}ms rate_at_40s={rate}");
+            assert!(
+                rate >= 186_414,
+                "40 seconds of successful probes: {rate} B/s"
+            );
+            tokio::time::advance(FRESH + FEEDBACK_INTERVAL).await;
+            assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn baseline_probe_accepts_delayed_previous_rtt_measurements() {
+        for (phase_ms, drain_keeps_queuing) in [(0, false), (145, false), (370, false), (245, true)]
+        {
+            let pacer = TrafficController::automatic();
+            let _body = pacer.track_body_for("far");
+            pacer.observe_control_from("far", Duration::from_millis(10));
+            let period = Duration::from_millis(500);
+            tokio::time::advance(Duration::from_millis(phase_ms)).await;
+            for counter in 1..=60 {
+                pacer.rate_bytes_s();
+                let probing = pacer.bucket.lock().unwrap().baseline_probe.is_some();
+                if !probing {
+                    released(&pacer, "far", if drain_keeps_queuing { 8192 } else { 1024 });
+                } else {
+                    let (wait, _) =
+                        pacer
+                            .bucket
+                            .lock()
+                            .unwrap()
+                            .try_send("far", Instant::now(), 128, 2048.0);
+                    assert!(wait.is_some(), "probe released Data");
+                }
+                tokio::time::advance(period).await;
+                pacer.observe_link(LinkObservation {
+                    source: "far",
+                    session: "verified",
+                    signed_at_ms: counter * 500 + phase_ms,
+                    measurement_age: Duration::from_millis(290),
+                    rtt: Duration::from_millis(420),
+                    interval: period,
+                    payload: LinkPayload::Delta(if drain_keeps_queuing { 1024 } else { 0 }),
+                });
+            }
+            let minimum = pacer.bucket.lock().unwrap().references[0].minimum;
+            let page = pacer.decision_page(None, 0, 512);
+            let decisions = page["decisions"].as_array().unwrap();
+            assert_eq!(
+                minimum,
+                Some(Duration::from_millis(if drain_keeps_queuing {
+                    10
+                } else {
+                    420
+                }))
+            );
+            let end = if drain_keeps_queuing {
+                "baseline_probe_insufficient_feedback"
+            } else {
+                "baseline_probe_completed"
+            };
+            assert!(decisions.iter().any(|event| event["reason"] == end));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_path_keeps_its_limit_when_only_its_control_goes_stale() {
+        let pacer = TrafficController::automatic();
+        let _first = pacer.track_body_for("near");
+        let _second = pacer.track_body_for("far");
+        pacer.observe_control_from("near", Duration::from_millis(12));
+        pacer.observe_control_from("far", Duration::from_millis(420));
+        let period = Duration::from_millis(500);
+        for counter in 0..24 {
+            tokio::join!(pacer.send_to("near", 1024), pacer.send_to("far", 1024));
+            tokio::time::advance(period).await;
+            pacer.observe_delivery_from("near", 1024, period);
+            pacer.observe_delivery_from("far", 1024, period);
+            pacer.observe_control_from("near", Duration::from_millis(12));
+            if counter < 12 {
+                pacer.observe_control_from("far", Duration::from_millis(520));
+            }
+            if counter == 12 {
+                assert!(pacer.bucket.lock().unwrap().references[1].limit.is_some());
+            }
+        }
+        let (limit, released_once) = {
+            let bucket = pacer.bucket.lock().unwrap();
+            (
+                bucket.references[1].limit,
+                bucket
+                    .references
+                    .iter()
+                    .all(|path| path.released == 24 * 1024),
+            )
+        };
+        assert!(limit.is_some(), "active unknown path became unbounded");
+        assert!(released_once);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacing_cursor_checks_epoch_and_retention_before_paging() {
+        let controller = TrafficController::automatic();
+        let empty = controller.decision_page(None, 0, 2);
+        let epoch = empty["epoch"].as_str().unwrap();
+        assert_eq!(empty["latest"], 0);
+        assert_eq!(empty["gap"], false);
+        {
+            let mut bucket = controller.bucket.lock().unwrap();
+            for _ in 0..DECISION_LIMIT + 3 {
+                bucket.record(Instant::now(), INITIAL_RATE, "test", None);
+            }
+        }
+        assert_eq!(controller.decision_page(None, 0, 2)["gap"], true);
+        assert_eq!(controller.decision_page(None, 3, 2)["gap"], true);
+        let first = controller.decision_page(Some(epoch), 3, 2);
+        let second = controller.decision_page(Some(epoch), 5, 2);
+        assert_eq!(first["gap"], false);
+        assert_eq!(first["oldest"], 4);
+        assert_eq!(first["decisions"][0]["seq"], 4);
+        assert_eq!(first["decisions"][1]["seq"], 5);
+        assert_eq!(second["decisions"][0]["seq"], 6);
+        assert_eq!(controller.decision_page(Some(epoch), 3, 2), first);
+        assert_eq!(controller.decision_page(Some(epoch), 1000, 2)["gap"], true);
+
+        let restarted = TrafficController::automatic();
+        assert_eq!(restarted.decision_page(Some(epoch), 0, 2)["gap"], true);
+        {
+            let mut bucket = restarted.bucket.lock().unwrap();
+            for _ in 0..10 {
+                bucket.record(Instant::now(), INITIAL_RATE, "test", None);
+            }
+        }
+        let new_epoch = restarted.decision_page(None, 0, 2);
+        let wrong_epoch = restarted.decision_page(Some(epoch), 5, 2);
+        assert_ne!(new_epoch["epoch"], first["epoch"]);
+        assert_eq!(wrong_epoch["gap"], true);
+        assert_eq!(wrong_epoch["decisions"], json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn automatic_recovers_with_isolated_jitter_on_a_healthy_link() {
         // This virtual link has 600 kB/s available and one background
         // delay spike per two seconds. The Rust controller gets exactly
@@ -1017,7 +1304,7 @@ mod tests {
             Some(Duration::from_millis(80))
         );
         drop(bucket);
-        let page = pacer.decision_page(0);
+        let page = pacer.decision_page(None, 0, 512);
         let event = page["decisions"]
             .as_array()
             .unwrap()
@@ -1038,7 +1325,7 @@ mod tests {
             tokio::time::advance(Duration::from_millis(500)).await;
             pacer.observe_control_from("worker", Duration::from_millis(80));
         }
-        let page = pacer.decision_page(0);
+        let page = pacer.decision_page(None, 0, 512);
         let decisions = page["decisions"].as_array().unwrap();
         let start = decisions
             .iter()
@@ -1247,9 +1534,14 @@ mod tests {
                 .bytes,
             10_000
         );
-        send("a", "second", 5, 5_000, 5_000);
-        send("a", "first", 4, 50_000, 10_000);
+        // A validated rollover can follow a wall-clock correction. Its first
+        // report cannot credit outstanding bytes from the previous session.
+        send("a", "second", 1, 5_000, 5_000);
         assert_eq!(pacer.bucket.lock().unwrap().confirmed, 40_000);
+        released(&pacer, "a", 10_000);
+        send("a", "second", 2, 15_000, 10_000);
+        send("a", "second", 3, 14_000, 10_000); // counter regression
+        assert_eq!(pacer.bucket.lock().unwrap().confirmed, 50_000);
     }
 
     #[tokio::test(start_paused = true)]

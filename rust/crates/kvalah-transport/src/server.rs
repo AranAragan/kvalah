@@ -1,13 +1,18 @@
 use crate::{
     CancellationToken, Diagnostic, Limits, TransportError,
-    client::{HttpBody, full},
+    client::{HttpBody, PART_READ_LIMIT, full},
     tls::provider,
     traffic::TrafficController,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::{Method, Uri, body::Frame, header};
-use hyper::{Request, Response, server::conn::http1, service::service_fn};
+use hyper::{
+    Request, Response,
+    rt::{Sleep, Timer},
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{
     ServerConfig,
@@ -18,9 +23,10 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,6 +37,34 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+
+#[derive(Clone)]
+struct HeaderTimer {
+    ordinary: Duration,
+    after_data: Arc<AtomicBool>,
+}
+
+impl HeaderTimer {
+    fn budget(&self) -> Duration {
+        if self.after_data.load(Ordering::Relaxed) {
+            self.ordinary.max(PART_READ_LIMIT)
+        } else {
+            self.ordinary
+        }
+    }
+}
+
+impl Timer for HeaderTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        self.sleep_until(self.now() + duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        // Hyper starts reading the next header once the prior response
+        // is queued. The Data client may still be draining it over TCP.
+        TokioTimer::new().sleep_until(deadline + self.budget().saturating_sub(self.ordinary))
+    }
+}
 
 /// HTTPS listener with an explicit bind scope. Request authentication remains
 /// the responsibility of the application handler.
@@ -318,15 +352,31 @@ impl LocalServer {
                         let last_request = profile.then(|| Arc::new(Mutex::new(None)));
                         let trace = last_request.clone();
                         let mut options=http1::Builder::new();
-                        options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(TokioTimer::new()).header_read_timeout(header_timeout);
+                        let timer = HeaderTimer {
+                            ordinary: header_timeout,
+                            after_data: Arc::new(AtomicBool::new(false)),
+                        };
+                        let data_grace = timer.after_data.clone();
+                        options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(timer.clone()).header_read_timeout(header_timeout);
                         let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
                             let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
+                            let data_grace = data_grace.clone();
+                            data_grace.store(false, Ordering::Relaxed);
                             let policy=ingress(req.method(),req.uri());
                             if let Some(trace) = &trace {
                                 *trace.lock().expect("connection diagnostics") = Some((policy.transfer, Instant::now()));
                             }
                             async move {
+                                let data_download = policy.transfer && req.method() == Method::GET;
                                 let reply=read_request(req,policy,limits,slots,&*handler).await;
+                                // TLS, a response-producing Data request and
+                                // the same connection are required for grace.
+                                if data_download && reply.status().is_success()
+                                    && reply.headers().get(header::CONTENT_LENGTH).and_then(|n| n.to_str().ok())
+                                        .and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 512 << 10)
+                                {
+                                    data_grace.store(true, Ordering::Relaxed);
+                                }
                                 Ok::<_,std::convert::Infallible>(reply)
                             }
                         });
@@ -346,7 +396,7 @@ impl LocalServer {
                                         "server_connection_end":reason,
                                         "data":last.map(|(data, _)| data),
                                         "since_request_ms":last.map(|(_, at)| at.elapsed().as_secs_f64()*1000.0),
-                                        "header_read_timeout_ms":header_timeout.as_millis() as u64,
+                                        "header_read_timeout_ms":timer.budget().as_millis() as u64,
                                         "error":result.err().map(|error| error.to_string()),
                                     }));
                                 }
@@ -413,20 +463,43 @@ where
         limits.read
     };
     let (parts, body) = req.into_parts();
-    let reply = match timeout(body_budget, Limited::new(body, cap).collect()).await {
-        Ok(Ok(input)) => match timeout(
-            limits.response,
-            handler(Request::from_parts(parts, input.to_bytes())),
+    let upload_trace = (policy.managed_upload && slots.profile).then(|| {
+        (
+            parts
+                .headers
+                .get("x-kc-request-id")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| value.len() <= 64)
+                .map(str::to_owned),
+            Instant::now(),
         )
-        .await
-        {
-            Ok(r) if r.body().len() <= limits.body_bytes => r,
-            Ok(_) => problem(413, "TOO_LARGE"),
-            Err(_) => problem(503, "UNAVAILABLE"),
-        },
+    });
+    let reply = match timeout(body_budget, Limited::new(body, cap).collect()).await {
+        Ok(Ok(input)) => {
+            let bytes = input.to_bytes();
+            if let Some((id, started)) = &upload_trace {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"upload_body_read","id":id,
+                    "received_application_bytes":bytes.len(),"body_ms":started.elapsed().as_secs_f64()*1000.})
+                );
+            }
+            match timeout(limits.response, handler(Request::from_parts(parts, bytes))).await {
+                Ok(r) if r.body().len() <= limits.body_bytes => r,
+                Ok(_) => problem(413, "TOO_LARGE"),
+                Err(_) => problem(503, "UNAVAILABLE"),
+            }
+        }
         Ok(Err(_)) => problem(413, "TOO_LARGE"),
         Err(_) => problem(408, "UNAVAILABLE"),
     };
+    if let Some((id, started)) = upload_trace {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"upload_server_response","id":id,
+            "status":reply.status().as_u16(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.})
+        );
+    }
     match transfer {
         Some(slot) => transfer_response(reply, slot, slots.traffic, slots.profile),
         None => reply.map(full),

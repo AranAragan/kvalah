@@ -463,43 +463,46 @@ impl Coordinator {
             }
             LinkSample => {
                 let input = body()?;
-                let session = input["session_id"].as_str().map(str::to_owned);
-                let source = device.clone();
-                let session = self
-                    .read(move |tx| {
-                        Device::get(tx, &device, false)?
-                            .check_session(session.as_deref())
-                            .map(str::to_owned)
-                    })
-                    .await?;
-                if let Some(pacer) = traffic
-                    && let (Some(ms), Some(bytes), Some(rtt)) = (
-                        input["interval_ms"].as_u64(),
-                        input["payload_bytes"].as_u64(),
-                        input["control_rtt_ms"].as_u64(),
-                    )
-                {
-                    let age = self.now().abs_diff(stamp);
-                    let payload = input["received_payload_total"].as_u64().map_or(
-                        LinkPayload::Delta(bytes),
-                        |total| LinkPayload::Cumulative {
-                            total,
-                            interval_bytes: bytes,
-                        },
-                    );
-                    let measured_age = input["control_age_ms"]
-                        .as_u64()
-                        .unwrap_or(ms.saturating_sub(rtt));
-                    pacer.observe_link(LinkObservation {
-                        source: source.as_str(),
-                        session: &session,
-                        signed_at_ms: stamp,
-                        measurement_age: Duration::from_millis(age.saturating_add(measured_age)),
-                        rtt: Duration::from_millis(rtt),
-                        interval: Duration::from_millis(ms),
-                        payload,
-                    });
-                }
+                let pacer = traffic.cloned();
+                let clock = self.clock.clone();
+                // Session rotation and this check run on the same Store actor.
+                // Publish only while the authenticated session is still current.
+                self.read(move |tx| {
+                    let enrolled = Device::get(tx, &device, false)?;
+                    let session = enrolled.check_session(input["session_id"].as_str())?;
+                    if let Some(pacer) = pacer
+                        && let (Some(ms), Some(bytes), Some(rtt)) = (
+                            input["interval_ms"].as_u64(),
+                            input["payload_bytes"].as_u64(),
+                            input["control_rtt_ms"].as_u64(),
+                        )
+                    {
+                        let age = clock().abs_diff(stamp);
+                        let payload = input["received_payload_total"].as_u64().map_or(
+                            LinkPayload::Delta(bytes),
+                            |total| LinkPayload::Cumulative {
+                                total,
+                                interval_bytes: bytes,
+                            },
+                        );
+                        let measured_age = input["control_age_ms"]
+                            .as_u64()
+                            .unwrap_or(ms.saturating_sub(rtt));
+                        pacer.observe_link(LinkObservation {
+                            source: device.as_str(),
+                            session,
+                            signed_at_ms: stamp,
+                            measurement_age: Duration::from_millis(
+                                age.saturating_add(measured_age),
+                            ),
+                            rtt: Duration::from_millis(rtt),
+                            interval: Duration::from_millis(ms),
+                            payload,
+                        });
+                    }
+                    Ok(())
+                })
+                .await?;
                 json!({"ok":true})
             }
             Claim => self.claim(device, body()?).await?,
@@ -581,7 +584,18 @@ impl Coordinator {
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| err(ErrorCode::ChunkRetry, "training chunk digest mismatch"))?;
                 let stored = self
-                    .fusion_upload_part(device, id.into(), index, hash, request.body().to_vec())
+                    .fusion_upload_part(
+                        device,
+                        id.into(),
+                        index,
+                        hash,
+                        request.body().to_vec(),
+                        request
+                            .headers()
+                            .get("x-kc-request-id")
+                            .and_then(|value| value.to_str().ok())
+                            .filter(|value| uuid(value)),
+                    )
                     .await?;
                 #[cfg(feature = "local-cpu-validation")]
                 if let Some(trace) = self.training_transport_fixture.lock().unwrap().as_mut() {

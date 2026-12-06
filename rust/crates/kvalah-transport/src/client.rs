@@ -32,6 +32,8 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::io::ReaderStream;
 
+pub(crate) const PART_READ_LIMIT: Duration = Duration::from_secs(90);
+
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, io::Error>;
 // Apply one connect budget across name resolution and all returned addresses.
 async fn connect_tcp<I>(
@@ -80,6 +82,7 @@ fn pace_body(
     body: HttpBody,
     pacer: TrafficController,
     completion: Option<(usize, oneshot::Sender<()>)>,
+    released: Option<Arc<AtomicU64>>,
 ) -> HttpBody {
     let activity = pacer.track_body();
     let frames = futures_util::stream::try_unfold(
@@ -89,8 +92,9 @@ fn pace_body(
             Bytes::new(),
             completion,
             activity,
+            released,
         ),
-        |(mut input, pacer, mut pending, mut completion, activity)| async move {
+        |(mut input, pacer, mut pending, mut completion, activity, released)| async move {
             while pending.is_empty() {
                 match input.try_next().await? {
                     Some(bytes) => pending = bytes,
@@ -100,6 +104,9 @@ fn pace_body(
             let bytes = pending.len().min(pacer.frame_bytes());
             pacer.send(bytes).await;
             let frame = Frame::data(pending.split_to(bytes));
+            if let Some(released) = released.as_ref() {
+                released.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
             if let Some((remaining, _)) = completion.as_mut() {
                 *remaining -= bytes.min(*remaining);
                 if *remaining == 0
@@ -108,7 +115,10 @@ fn pace_body(
                     let _ = done.send(());
                 }
             }
-            Ok(Some((frame, (input, pacer, pending, completion, activity))))
+            Ok(Some((
+                frame,
+                (input, pacer, pending, completion, activity, released),
+            )))
         },
     );
     StreamBody::new(frames).boxed_unsync()
@@ -197,6 +207,8 @@ pub struct Timings {
     pub tls: Option<Duration>,
     pub headers: Duration,
     pub body: Duration,
+    pub upload_body: Option<Duration>,
+    pub upload_ack_wait: Option<Duration>,
 }
 
 struct ReadLimits {
@@ -479,7 +491,7 @@ impl Client {
             || req.body().bytes != 0
             || !(1..=self.limits.body_bytes.min(crate::adaptive::MAX_PART_BYTES)).contains(&bytes)
             || read.is_zero()
-            || read > Duration::from_secs(90)
+            || read > PART_READ_LIMIT
         {
             return Err(TransportError::schema());
         }
@@ -490,7 +502,7 @@ impl Client {
             cancel,
             ReadLimits {
                 bytes,
-                absolute: Duration::from_secs(90),
+                absolute: PART_READ_LIMIT,
                 progress: read,
                 managed_upload: false,
             },
@@ -515,7 +527,9 @@ impl Client {
                 .to_owned(),
             None => {
                 let id = correlation_id()?;
-                if req.method() == hyper::Method::POST && req.uri().path().ends_with("/renew") {
+                if read.managed_upload
+                    || req.method() == hyper::Method::POST && req.uri().path().ends_with("/renew")
+                {
                     req.headers_mut().insert(
                         "x-kc-request-id",
                         id.parse().map_err(|_| TransportError::schema())?,
@@ -525,19 +539,45 @@ impl Client {
             }
         };
         let started = Instant::now();
+        let profile =
+            read.managed_upload && std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
+        let offered = req.body().bytes;
+        let released = profile.then(|| Arc::new(AtomicU64::new(0)));
         let result = tokio::select! {biased; _=self.closed.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)), _=cancel.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)),
-        result=self.exchange(channel,req,output,&id,read)=>result};
+        result=self.exchange(channel,req,output,&id,read,released.clone())=>result};
         if channel == Channel::Control
             && result.is_ok()
             && let Some(pacer) = &self.traffic
         {
             pacer.observe_control(started.elapsed());
         }
+        if let Some(released) = released {
+            let timing = result.as_ref().ok().map(|reply| reply.timings);
+            let ms = |v: Duration| v.as_secs_f64() * 1000.;
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"upload_transport","id":id,"total_ms":ms(started.elapsed()),
+                    "status":result.as_ref().ok().map(|reply| reply.status),
+                    "reused":result.as_ref().ok().map(|reply| reply.reused),
+                    "offered_payload_bytes":offered,"released_application_bytes":released.load(Ordering::Relaxed),
+                    "connect_ms":timing.and_then(|t| t.connect).map(ms),"tls_ms":timing.and_then(|t| t.tls).map(ms),
+                    "request_body_ms":timing.and_then(|t| t.upload_body).map(ms),
+                    "ack_wait_ms":timing.and_then(|t| t.upload_ack_wait).map(ms),
+                    "response_body_ms":timing.map(|t| ms(t.body)),
+                    "code":result.as_ref().err().map(|error| &error.code),
+                    "diagnostic":result.as_ref().err().map(|error| format!("{:?}",error.category)),
+                    "phase":result.as_ref().err().and_then(|error| error.phase).map(|phase| format!("{phase:?}")),
+                })
+            );
+        }
         result.map_err(|mut e| {
             e.correlation_id.get_or_insert(id);
+            e.channel = Some(channel);
             e
         })
     }
+
     async fn exchange<W: AsyncWrite + Unpin>(
         &self,
         channel: Channel,
@@ -545,6 +585,7 @@ impl Client {
         output: &mut W,
         id: &str,
         read: ReadLimits,
+        released: Option<Arc<AtomicU64>>,
     ) -> Result<Reply, TransportError> {
         let pool = match channel {
             Channel::Control => &self.control,
@@ -582,7 +623,7 @@ impl Client {
         let mut req = Request::from_parts(
             parts,
             match upload {
-                Some(pacer) => pace_body(body.body, pacer.clone(), completion),
+                Some(pacer) => pace_body(body.body, pacer.clone(), completion, released),
                 None => body.body,
             },
         );
@@ -624,7 +665,7 @@ impl Client {
         let response = match flushed {
             Some(flushed) => {
                 let budget = crate::traffic::upload_body_budget(body.bytes, read.managed_upload);
-                self.automatic_upload_headers(&mut socket.send, req, flushed, budget)
+                self.automatic_upload_headers(&mut socket.send, req, flushed, budget, &mut timings)
                     .await?
             }
             None => timeout(headers_budget, async {
@@ -760,6 +801,7 @@ impl Client {
         request: Request<HttpBody>,
         flushed: oneshot::Receiver<()>,
         body_budget: Duration,
+        timings: &mut Timings,
     ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
         let header_timeout =
             || TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers);
@@ -770,6 +812,7 @@ impl Client {
             .map_err(|_| reset())?;
         let reply = socket.send_request(request);
         tokio::pin!(reply);
+        let body_started = Instant::now();
         let response = timeout(body_budget, async {
             tokio::select! {
                 biased;
@@ -783,10 +826,16 @@ impl Client {
         .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body))??;
         match response {
             Some(reply) => Ok(reply),
-            None => timeout(self.limits.response, reply)
-                .await
-                .map_err(|_| header_timeout())?
-                .map_err(|_| reset()),
+            None => {
+                timings.upload_body = Some(body_started.elapsed());
+                let ack_started = Instant::now();
+                let reply = timeout(self.limits.response, reply)
+                    .await
+                    .map_err(|_| header_timeout())?
+                    .map_err(|_| reset())?;
+                timings.upload_ack_wait = Some(ack_started.elapsed());
+                Ok(reply)
+            }
         }
     }
 }
@@ -825,7 +874,7 @@ mod connect_tests {
             let bps = (56_000_u64 * 100).div_ceil(82) * 8;
             let pacer = TrafficController::new(bps, Pacing::Fixed).unwrap();
             assert_eq!(pacer.rate_bytes_s(), 56_000);
-            pace_body(full(layout_part.clone()), pacer, None)
+            pace_body(full(layout_part.clone()), pacer, None, None)
                 .collect()
                 .await
                 .unwrap()

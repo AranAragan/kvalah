@@ -460,7 +460,12 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
         && let Some(phase) = storage["phase"].as_str().filter(|phase| {
             matches!(
                 *phase,
-                "downloading" | "committed" | "interrupted" | "cancelled"
+                "downloading"
+                    | "committed"
+                    | "interrupted"
+                    | "cancelled"
+                    | "waiting_budget"
+                    | "blocked_budget"
             )
         })
     {
@@ -469,11 +474,28 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
                 .as_u64()
                 .filter(|n| *n <= kvalah_core::MAX_SAFE_INTEGER)
         };
+        let budget = &storage["budget"];
+        let number = |key: &str| {
+            budget[key]
+                .as_u64()
+                .filter(|n| *n <= kvalah_core::MAX_SAFE_INTEGER)
+        };
+        let budget = number("required_bytes")
+            .zip(number("remaining_bytes"))
+            .zip(number("deadline"))
+            .map(|((required, remaining), deadline)| {
+                json!({"required_bytes":required,"remaining_bytes":remaining,"deadline":deadline,
+                    "reset_at":number("reset_at"),"reason":budget["reason"].as_str()
+                        .filter(|reason| matches!(*reason, "TRAFFIC_CAP" | "DISK_SPACE"))})
+            });
+        let error = storage["error"]
+            .as_str()
+            .and_then(|code| code.parse::<ErrorCode>().ok());
         output.insert(
             "storage_delivery".into(),
             json!({"id":id,"phase":phase,
             "generation":count("generation"),"received_bytes":count("received_bytes"),
-            "durable_bytes":count("durable_bytes")}),
+            "durable_bytes":count("durable_bytes"),"budget":budget,"error":error}),
         );
     }
     let unified = &value["unified_memory"];

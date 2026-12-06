@@ -37,6 +37,7 @@ pub struct TransportError {
     pub correlation_id: Option<String>,
     pub retry_after: Option<Duration>,
     pub phase: Option<Phase>,
+    pub channel: Option<crate::Channel>,
 }
 
 impl TransportError {
@@ -48,6 +49,7 @@ impl TransportError {
             correlation_id: None,
             retry_after: None,
             phase: None,
+            channel: None,
         }
     }
     pub(crate) fn local(category: Diagnostic) -> Self {

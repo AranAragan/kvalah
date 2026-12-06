@@ -18,6 +18,23 @@ use std::{collections::VecDeque, fs::File, time::Duration};
 const EVENT_WINDOW: usize = 8192;
 const EVENT_PAGE_LIMIT: usize = 256;
 
+fn signed_budget(tx: &Connection, id: &DeviceId, device: &Device, now: u64) -> Result<Option<u64>> {
+    let signed_at: Option<u64> = tx.query_row(
+        "SELECT signed_at FROM kvalah_coordinator_heartbeat_v1 WHERE device_id=? AND session_id=?",
+        params![id.as_str(), device.session],
+        |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    let fresh = device
+        .heartbeat
+        .is_some_and(|at| now.checked_sub(at).is_some_and(|age| age < 30_000))
+        && signed_at.is_some_and(|at| now.abs_diff(at) < 30_000);
+    Ok(if fresh {
+        device.metrics["traffic_remaining"].as_u64()
+    } else {
+        None
+    })
+}
+
 pub(super) struct Service {
     pin: Mutex<Option<Sha256Digest>>,
     active: Mutex<HashMap<DeviceId, Active>>,
@@ -384,8 +401,9 @@ impl Coordinator {
         self.write(move |tx| {
             let now = clock();
             expire(tx, now)?;
-            let key =
-                PublicIdentity::from_spki_b64(&Device::get(tx, &device, false)?.key)?.digest();
+            let enrolled = Device::get(tx, &device, false)?;
+            let remaining = signed_budget(tx, &device, &enrolled, now)?;
+            let key = PublicIdentity::from_spki_b64(&enrolled.key)?.digest();
             let exact = tx
                 .query_row(
                     "SELECT layout FROM kvalah_storage_replicas_v1
@@ -426,7 +444,9 @@ impl Coordinator {
                 ],
             )
             .map_err(sql_error)?;
-            Ok(json!({"id":id,"deadline":deadline,"bytes":descriptor.bytes}))
+            Ok(json!({"id":id,"deadline":deadline,"bytes":descriptor.bytes,
+                "admission":{"reason":remaining.is_none().then_some("STALE"),
+                    "full_payload_bytes":descriptor.bytes,"remaining_bytes":remaining}}))
         })
         .await
     }
@@ -434,12 +454,35 @@ impl Coordinator {
     pub async fn storage_status(&self, id: AssignmentId) -> Result<Value> {
         let clock = self.clock.clone();
         self.write(move |tx| {
-            expire(tx, clock())?;
+            let now = clock();
+            expire(tx, now)?;
             let state = load(tx, &id)?;
+            let device = Device::get(tx, &state.job.binding.device, true);
+            let admission = if matches!(state.status.as_str(), "pending" | "active") {
+                match device {
+                    Ok(device) => {
+                        let remaining = signed_budget(tx, &state.job.binding.device, &device, now)?;
+                        let storage = &device.metrics["storage_delivery"];
+                        if let Some(remaining) = remaining {
+                            if storage["id"].as_str() == Some(id.as_str()) {
+                                json!({"phase":storage["phase"],"reason":storage["error"],
+                                    "budget":storage["budget"],"remaining_bytes":remaining})
+                            } else {
+                                json!({"remaining_bytes":remaining})
+                            }
+                        } else {
+                            json!({"reason":"STALE","remaining_bytes":null})
+                        }
+                    }
+                    Err(error) if error.code == ErrorCode::Revoked => json!({"reason":"REVOKED"}),
+                    Err(error) => return Err(error),
+                }
+            } else { Value::Null };
             Ok(json!({"id":id,"state":state.status,"artifact":state.job.binding.artifact,
                 "layout":state.job.binding.layout,"bytes":state.job.layout.bytes,"deadline":state.job.deadline,
                 "first_lease_expires":state.job.first_lease_expires,"lease_expires":state.lease_expires,
-                "generation":state.generation,"sequence":state.sequence,"finished_at":state.finished_at}))
+                "generation":state.generation,"sequence":state.sequence,"finished_at":state.finished_at,
+                "admission":admission}))
         }).await
     }
 
@@ -511,6 +554,10 @@ impl Coordinator {
                     [id.as_str()], |r| r.get(0)).map_err(sql_error)?;
                 if latest != job { return Ok((json!({"task":null}), None)); }
                 return Ok((json!({"task":sign(&authority,JOB_KIND,&state.job)?,"receipt":state.receipt()}), None));
+            }
+            if signed_budget(tx, &id, &device, now)?.is_none() {
+                return Ok((json!({"task":null,"admission":{"reason":"STALE","deadline":state.job.deadline,
+                    "full_payload_bytes":state.job.layout.bytes,"remaining_bytes":null}}), None));
             }
             if state.session.as_ref() != Some(&session) {
                 service.close_device(&id);

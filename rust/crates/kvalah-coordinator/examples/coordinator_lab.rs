@@ -183,6 +183,8 @@ enum Command {
     },
     StorageTraffic {
         decision_after: Option<u64>,
+        decision_epoch: Option<String>,
+        decision_limit: Option<usize>,
     },
     ReadPeer {
         request: Box<FetchPart>,
@@ -349,7 +351,11 @@ async fn command(
             after,
             limit,
         } => Ok(app.storage_observation_page(epoch.as_deref(), after, limit)),
-        Command::StorageTraffic { decision_after } => {
+        Command::StorageTraffic {
+            decision_after,
+            decision_epoch,
+            decision_limit,
+        } => {
             let snapshot = traffic.map(|controller| {
                 let (rate, released, reason) = controller.observation();
                 json!({"automatic":controller.is_automatic(),"rate_bytes_s":rate,
@@ -358,7 +364,11 @@ async fn command(
             let mut report = json!({"pacer":snapshot,"maximum_job_ms":kvalah_storage::delivery::MAX_JOB_MS,
                 "maximum_bytes":kvalah_storage::delivery::MAX_BYTES});
             if let (Some(controller), Some(after)) = (traffic, decision_after) {
-                report["decision_page"] = controller.decision_page(after);
+                report["decision_page"] = controller.decision_page(
+                    decision_epoch.as_deref(),
+                    after,
+                    decision_limit.unwrap_or(128),
+                );
             }
             Ok(report)
         }

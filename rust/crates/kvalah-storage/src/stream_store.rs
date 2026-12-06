@@ -171,6 +171,12 @@ pub enum StreamEvent {
 
 type Observer = Box<dyn Fn(StreamEvent) + Send>;
 
+#[derive(Default)]
+struct ReceiveHooks<'a> {
+    observe: Option<&'a dyn Fn(StreamEvent)>,
+    admit: Option<&'a dyn Fn(u64) -> Result<()>>,
+}
+
 pub(crate) fn timed<T>(elapsed: Option<&mut f64>, operation: impl FnOnce() -> T) -> T {
     match elapsed {
         Some(ms) => {
@@ -318,7 +324,7 @@ impl StreamStore {
         fetch: impl FnMut(usize, Artifact) -> Result<Vec<u8>>,
         timings: Option<&mut StreamTimings>,
     ) -> Result<StreamReceipt> {
-        self.receive_parts(layout, fetch, || 1, timings, false, None)
+        self.receive_parts(layout, fetch, || 1, timings, false, ReceiveHooks::default())
             .map(|(receipt, _)| receipt)
     }
 
@@ -336,7 +342,7 @@ impl StreamStore {
         Fetch: FnMut(usize, Artifact) -> Pending,
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
-        self.receive_async_inner(layout, group, fetch, None, None)
+        self.receive_async_inner(layout, group, fetch, None, None, None)
             .await
             .map(|(receipt, file, _)| (receipt, file))
     }
@@ -352,8 +358,15 @@ impl StreamStore {
         Fetch: FnMut(usize, Artifact) -> Pending,
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
-        self.receive_async_inner(layout, group, fetch, Some(StreamTimings::default()), None)
-            .await
+        self.receive_async_inner(
+            layout,
+            group,
+            fetch,
+            Some(StreamTimings::default()),
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn receive_async_observed<E, Fetch, Pending>(
@@ -361,15 +374,23 @@ impl StreamStore {
         layout: StreamLayout,
         fetch: Fetch,
         observe: impl Fn(StreamEvent) + Send + 'static,
+        admit: impl Fn(u64) -> std::result::Result<(), E> + Sync,
     ) -> std::result::Result<(StreamReceipt, File), E>
     where
         E: From<kvalah_core::KvalahError>,
         Fetch: FnMut(usize, Artifact) -> Pending,
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
-        self.receive_async_inner(layout, || 1, fetch, None, Some(Box::new(observe)))
-            .await
-            .map(|(receipt, file, _)| (receipt, file))
+        self.receive_async_inner(
+            layout,
+            || 1,
+            fetch,
+            None,
+            Some(Box::new(observe)),
+            Some(&admit),
+        )
+        .await
+        .map(|(receipt, file, _)| (receipt, file))
     }
 
     async fn receive_async_inner<E, Fetch, Pending>(
@@ -379,6 +400,7 @@ impl StreamStore {
         mut fetch: Fetch,
         mut timings: Option<StreamTimings>,
         observer: Option<Observer>,
+        admit: Option<&(dyn Fn(u64) -> std::result::Result<(), E> + Sync)>,
     ) -> std::result::Result<(StreamReceipt, File, Option<StreamTimings>), E>
     where
         E: From<kvalah_core::KvalahError>,
@@ -386,28 +408,60 @@ impl StreamStore {
         Pending: std::future::Future<Output = std::result::Result<Vec<u8>, E>>,
     {
         use tokio::sync::{mpsc, oneshot};
+        enum Request {
+            Budget(u64, oneshot::Sender<Result<()>>),
+            Part(usize, Artifact, oneshot::Sender<Result<Vec<u8>>>),
+        }
         let (send, mut requests) = mpsc::channel(1);
+        let check_budget = admit.is_some();
         let stopped = || err(ErrorCode::Stopped, "stream receiver disconnected");
         let task = tokio::task::spawn_blocking(move || {
+            let budget = |remaining| {
+                let (response, wait) = oneshot::channel();
+                send.blocking_send(Request::Budget(remaining, response))
+                    .map_err(|_| stopped())?;
+                wait.blocking_recv().map_err(|_| stopped())?
+            };
             self.receive_parts(
                 &layout,
                 |index, part| {
                     let (response, wait) = oneshot::channel();
-                    send.blocking_send((index, part, response))
+                    send.blocking_send(Request::Part(index, part, response))
                         .map_err(|_| stopped())?;
                     wait.blocking_recv().map_err(|_| stopped())?
                 },
                 group,
                 timings.as_mut(),
                 true,
-                observer
-                    .as_deref()
-                    .map(|observe| observe as &dyn Fn(StreamEvent)),
+                ReceiveHooks {
+                    observe: observer
+                        .as_deref()
+                        .map(|observe| observe as &dyn Fn(StreamEvent)),
+                    admit: check_budget.then_some(&budget),
+                },
             )
             .map(|(receipt, file)| (receipt, file, timings))
         });
         let mut failure = None;
-        while let Some((index, part, response)) = requests.recv().await {
+        while let Some(request) = requests.recv().await {
+            let (index, part, response) = match request {
+                Request::Budget(remaining, response) => {
+                    match admit.expect("budget hook")(remaining) {
+                        Ok(()) => {
+                            if response.send(Ok(())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            let _ = response.send(Err(stopped()));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Request::Part(index, part, response) => (index, part, response),
+            };
             match fetch(index, part).await {
                 Ok(bytes) => {
                     if response.send(Ok(bytes)).is_err() {
@@ -437,10 +491,10 @@ impl StreamStore {
         group: impl Fn() -> usize,
         mut timings: Option<&mut StreamTimings>,
         return_file: bool,
-        observer: Option<&dyn Fn(StreamEvent)>,
+        hooks: ReceiveHooks<'_>,
     ) -> Result<(StreamReceipt, Option<File>)> {
         let observe = |event| {
-            if let Some(observer) = observer {
+            if let Some(observer) = hooks.observe {
                 observer(event);
             }
         };
@@ -454,8 +508,11 @@ impl StreamStore {
         }
         match self.verified_contents(layout) {
             Ok(file) => {
+                if let Some(admit) = hooks.admit {
+                    admit(0)?;
+                }
                 self.finish_publication(&digest, timings.as_deref_mut())?;
-                if observer.is_some() {
+                if hooks.observe.is_some() {
                     for (index, part) in layout.parts.iter().enumerate() {
                         observe(StreamEvent::Reused {
                             index,
@@ -477,15 +534,6 @@ impl StreamStore {
         }
         let partial = format!("{digest}.partial");
         let ledger_name = format!("{digest}.json");
-        match self.check_quota(layout, &ledger_name) {
-            Err(e)
-                if e.code == ErrorCode::DiskSpace && self.staging && layout.bytes <= self.quota =>
-            {
-                self.collect_retired(&digest)?;
-                self.check_quota(layout, &ledger_name)?;
-            }
-            result => result?,
-        }
         let mut ledger = match files::read_bounded(&self.root, &ledger_name, MAX_LEDGER) {
             Ok(bytes) => {
                 let old: Ledger = serde_json::from_slice(&bytes)
@@ -499,6 +547,45 @@ impl StreamStore {
             },
             Err(e) => return Err(e),
         };
+        if let Some(admit) = hooks.admit {
+            let mut reused = 0_u64;
+            if !ledger.received.is_empty() {
+                match files::regular(&self.root, &partial) {
+                    Ok(mut file) => {
+                        let length = file.metadata().map_err(io_error)?.len();
+                        let mut verified = BTreeSet::new();
+                        let mut bytes = vec![0; layout.chunk_bytes as usize];
+                        for &index in &ledger.received {
+                            let part = layout.parts[index];
+                            let offset = index as u64 * layout.chunk_bytes;
+                            if length < offset + part.bytes {
+                                continue;
+                            }
+                            let bytes = &mut bytes[..part.bytes as usize];
+                            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                            file.read_exact(bytes).map_err(io_error)?;
+                            if sha256(bytes) == part.sha256 {
+                                reused += part.bytes;
+                                verified.insert(index);
+                            }
+                        }
+                        ledger.received = verified;
+                    }
+                    Err(e) if e.code == ErrorCode::NotFound => ledger.received.clear(),
+                    Err(e) => return Err(e),
+                }
+            }
+            admit(layout.bytes - reused)?;
+        }
+        match self.check_quota(layout, &ledger_name) {
+            Err(e)
+                if e.code == ErrorCode::DiskSpace && self.staging && layout.bytes <= self.quota =>
+            {
+                self.collect_retired(&digest)?;
+                self.check_quota(layout, &ledger_name)?;
+            }
+            result => result?,
+        }
         let mut file = match files::create_file(&self.root, &partial) {
             Ok(f) => {
                 ledger.received.clear();
@@ -519,6 +606,14 @@ impl StreamStore {
         let mut pending = Vec::with_capacity(4);
         for (index, part) in layout.parts.iter().copied().enumerate() {
             let offset = index as u64 * layout.chunk_bytes;
+            if ledger.received.contains(&index) && hooks.admit.is_some() {
+                result.reused += 1;
+                observe(StreamEvent::Reused {
+                    index,
+                    bytes: part.bytes,
+                });
+                continue;
+            }
             if ledger.received.contains(&index)
                 && file.metadata().map_err(io_error)?.len() >= offset + part.bytes
             {

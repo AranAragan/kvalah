@@ -19,6 +19,58 @@ use std::time::Duration;
 
 const SLOT: &str = "storage-delivery";
 const EVENT_LIMIT: usize = 1024;
+const DAY_MS: u64 = 86_400_000;
+
+#[derive(Clone, Debug, Serialize)]
+struct Budget {
+    required_bytes: u64,
+    remaining_bytes: u64,
+    deadline: u64,
+    reset_at: Option<u64>,
+    reason: Option<&'static str>,
+}
+
+fn budget(required: u64, remaining: u64, daily: u64, now: u64, deadline: u64) -> Budget {
+    let next_day = (now / DAY_MS + 1) * DAY_MS;
+    let reset_at = (next_day < deadline).then_some(next_day);
+    let blocked = required > remaining
+        && (remaining == 0 || reset_at.is_none() || required > remaining.saturating_add(daily));
+    Budget {
+        required_bytes: required,
+        remaining_bytes: remaining,
+        deadline,
+        reset_at,
+        reason: blocked.then_some("TRAFFIC_CAP"),
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_transfer_can_use_both_daily_budgets_only_inside_its_existing_deadline() {
+        let before_rollover = DAY_MS - 9000;
+        assert_eq!(
+            budget(12, 5, 10, before_rollover, DAY_MS - 1).reason,
+            Some("TRAFFIC_CAP")
+        );
+        assert_eq!(
+            budget(12, 5, 10, before_rollover, DAY_MS + 25_000).reason,
+            None
+        );
+        assert_eq!(
+            budget(7, 0, 10, before_rollover, DAY_MS + 25_000).reset_at,
+            Some(DAY_MS)
+        );
+        assert_eq!(
+            budget(7, 0, 10, before_rollover, DAY_MS + 25_000).reason,
+            Some("TRAFFIC_CAP")
+        );
+        assert_eq!(budget(7, 10, 10, DAY_MS + 1, DAY_MS + 25_000).reason, None);
+        assert_eq!(budget(0, 0, 0, before_rollover, DAY_MS - 1).reason, None);
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
@@ -32,6 +84,7 @@ pub struct Report {
     monotonic_start: Instant,
     pub phase: &'static str,
     pub error: Option<String>,
+    budget: Option<Budget>,
     pub generation: u64,
     pub grant_sequence: u64,
     pub requests: u64,
@@ -57,6 +110,7 @@ impl Report {
             monotonic_start: Instant::now(),
             phase: "downloading",
             error: None,
+            budget: None,
             generation: 0,
             grant_sequence: 0,
             requests: 0,
@@ -99,7 +153,8 @@ impl Observation {
         let report = locked.as_ref()?;
         Some(
             json!({"id":report.id,"phase":report.phase,"generation":report.generation,
-            "received_bytes":report.received_bytes,"durable_bytes":report.durable_bytes}),
+            "received_bytes":report.received_bytes,"durable_bytes":report.durable_bytes,
+            "budget":report.budget,"error":report.error}),
         )
     }
 
@@ -120,6 +175,11 @@ impl Observation {
             };
             report.durable.push(index);
             report.durable_bytes += bytes;
+            if state == "durable"
+                && let Some(budget) = report.budget.as_mut()
+            {
+                budget.required_bytes = budget.required_bytes.saturating_sub(bytes);
+            }
             report.event(json!({"event":state,"index":index,"bytes":bytes}));
         });
     }
@@ -327,6 +387,22 @@ impl Worker {
         )?);
         *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
         self.storage_delivery.grant(&grant.grant);
+        if self.config.disk_available_bytes < job.layout.bytes {
+            self.storage_delivery.update(|report| {
+                report.phase = "interrupted";
+                report.error = Some("DISK_SPACE".into());
+                report.budget = Some(Budget {
+                    required_bytes: job.layout.bytes,
+                    remaining_bytes: self.config.disk_available_bytes,
+                    deadline: job.deadline,
+                    reset_at: None,
+                    reason: Some("DISK_SPACE"),
+                });
+                report.event(json!({"event":"admission_refused","code":"DISK_SPACE",
+                    "required_bytes":job.layout.bytes,"remaining_bytes":self.config.disk_available_bytes}));
+            });
+            return Ok(Some(10_000));
+        }
         let permit = self.workload_permit(
             TrainingDemand {
                 job: job.binding.id.as_str(),
@@ -371,10 +447,15 @@ impl Worker {
                 report.event(json!({"event":"committed"}));
             }
             Err(error) => {
-                report.phase = if error.code() == "STOPPED" {
-                    "cancelled"
-                } else {
-                    "interrupted"
+                report.phase = match error.code() {
+                    "STOPPED" => "cancelled",
+                    "TRAFFIC_CAP"
+                        if report.budget.as_ref().is_some_and(|b| b.reset_at.is_some()) =>
+                    {
+                        "waiting_budget"
+                    }
+                    "TRAFFIC_CAP" => "blocked_budget",
+                    _ => "interrupted",
                 };
                 report.error = Some(error.code().into());
                 report.event(json!({"event":report.phase,"code":error.code()}));
@@ -384,6 +465,17 @@ impl Worker {
         match result {
             Ok(()) => *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id),
             Err(ref error) if error.code() == "STOPPED" => (),
+            Err(ref error) if error.code() == "TRAFFIC_CAP" => {
+                // Release the local permit while waiting. The next claim
+                // revalidates the session and has the same immutable deadline.
+                let retry = (transfer
+                    .current()
+                    .remaining()
+                    .map_or(0, |v| v.as_millis() as u64)
+                    / 2)
+                .clamp(500, 30_000);
+                return Ok(Some(retry));
+            }
             Err(error) => return Err(error),
         }
         Ok(Some(500))
@@ -466,9 +558,41 @@ impl Worker {
                     }
                 },
                 move |event| observation.durable(event),
+                |required| {
+                    if transfer.cancel.is_cancelled() {
+                        return Err(failure(ErrorCode::Stopped, "Storage stopped"));
+                    }
+                    transfer.current().remaining()?;
+                    self.storage_budget(required, transfer.job.deadline)?;
+                    self.allow_transfer(0)
+                },
             )
             .await?;
         drop(file);
+        Ok(())
+    }
+
+    fn storage_budget(&self, required: u64, deadline: u64) -> Result<()> {
+        let now = wall_ms();
+        let daily = self.traffic_capacity(&self.state.lock().unwrap());
+        let mut plan = budget(
+            required,
+            daily.saturating_sub(self.traffic_used()),
+            daily,
+            now,
+            now.saturating_add(deadline.saturating_sub(self.remote.now())),
+        );
+        plan.deadline = deadline;
+        self.storage_delivery.update(|report| {
+            report.event(json!({"event":"traffic_admission","budget":plan}));
+            report.budget = Some(plan.clone());
+        });
+        if plan.reason.is_some() {
+            return Err(failure(
+                ErrorCode::TrafficCap,
+                "Storage payload exceeds the current transfer budget",
+            ));
+        }
         Ok(())
     }
 
@@ -483,7 +607,18 @@ impl Worker {
             let path = &path;
             async move {
                 let admission = Instant::now();
-                self.authorize_transfer(part.bytes).await.map_err(wire_error)?;
+                if let Err(error) = self.authorize_transfer(part.bytes).await {
+                    if error.code() == "TRAFFIC_CAP" {
+                        let remaining_bytes = self.available_transfer();
+                        self.storage_delivery.update(|report| {
+                            if let Some(budget) = report.budget.as_mut() {
+                                budget.remaining_bytes = remaining_bytes;
+                                budget.reason = Some("TRAFFIC_CAP");
+                            }
+                        });
+                    }
+                    return Err(wire_error(error));
+                }
                 let grant = transfer.current();
                 let time = grant.until.saturating_duration_since(Instant::now());
                 if time.is_zero() {

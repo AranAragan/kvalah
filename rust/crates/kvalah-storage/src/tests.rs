@@ -555,6 +555,98 @@ fn staged_async_receiver_resumes_only_the_durable_group() {
 }
 
 #[test]
+fn storage_budget_is_checked_against_verified_missing_parts() {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let temp = kvalah_platform::private_tempdir().unwrap();
+            const CHUNK: usize = 512 << 10;
+            let data = [vec![1; CHUNK], vec![2; CHUNK], vec![3; CHUNK]].concat();
+            let layout = StreamLayout::index_preferred(
+                &mut std::io::Cursor::new(&data),
+                data.len() as u64,
+                CHUNK as u64,
+            )
+            .unwrap();
+            let open = || Arc::new(StreamStore::open_staging(temp.path(), layout.bytes).unwrap());
+            let cap = || err(ErrorCode::TrafficCap, "synthetic quota reached");
+            let calls = std::sync::Mutex::new(Vec::new());
+            let fetch = |index, _: Artifact| {
+                calls.lock().unwrap().push(index);
+                std::future::ready(Ok::<_, kvalah_core::KvalahError>(
+                    data.chunks(CHUNK).nth(index).unwrap().to_vec(),
+                ))
+            };
+            let rejected = open()
+                .receive_async_observed(
+                    layout.clone(),
+                    fetch,
+                    |_| {},
+                    |required| {
+                        assert_eq!(required, layout.bytes);
+                        Err(cap())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.code, ErrorCode::TrafficCap);
+            assert!(calls.lock().unwrap().is_empty());
+
+            // Spend the budget concurrently after admission and stop the next fetch.
+            let interrupted = open()
+                .receive_async_observed(
+                    layout.clone(),
+                    |index, part| {
+                        std::future::ready(if index == 0 {
+                            Ok(data[..part.bytes as usize].to_vec())
+                        } else {
+                            Err(cap())
+                        })
+                    },
+                    |_| {},
+                    |required| {
+                        assert_eq!(required, layout.bytes);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(interrupted.code, ErrorCode::TrafficCap);
+
+            let (receipt, _) = open()
+                .receive_async_observed(
+                    layout.clone(),
+                    fetch,
+                    |_| {},
+                    |required| {
+                        assert_eq!(required, 2 * CHUNK as u64);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(*calls.lock().unwrap(), [1, 2]);
+            assert_eq!(receipt.reused, 1);
+            assert_eq!(receipt.wire_bytes, 2 * CHUNK as u64);
+            let (replay, _) = open()
+                .receive_async_observed(
+                    layout,
+                    fetch,
+                    |_| {},
+                    |required| {
+                        assert_eq!(required, 0);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(replay.wire_bytes, 0);
+            assert_eq!(*calls.lock().unwrap(), [1, 2]);
+        });
+}
+
+#[test]
 fn staging_protects_other_layouts_and_resumes_after_quota_rejection() {
     let temp = kvalah_platform::private_tempdir().unwrap();
     const PART: u64 = 256 << 10;

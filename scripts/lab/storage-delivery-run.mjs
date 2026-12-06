@@ -102,7 +102,7 @@ async function wait(check,ms,message){
   throw Error(message);
 }
 
-let coordinator, localChild, active, journalEpoch, journalCursor=0, pacingCursor=0;
+let coordinator, localChild, active, journalEpoch, journalCursor=0, pacingEpoch, pacingCursor=0;
 const requests=new Map();
 const device='dev-'+randomBytes(16).toString('hex');
 const workerHashes={
@@ -443,19 +443,25 @@ async function observe(name,job,cancel=false){
     if(performance.now()-lastLogged>=10_000){
       lastLogged=performance.now();
       log('delivery_status',{name,...status,observed_durable_bytes:durable,observed_received_bytes:received});
-      const {decision_page:page,...pacing}=await coordinator.command({op:'storage_traffic',decision_after:pacingCursor});
-      log('pacing',{id:job.id,...pacing});
-      if(page){
-        if(page.gap){
-          log('pacing_observation_gap',{cursor:pacingCursor,oldest:page.oldest,latest:page.latest});
+      let target;
+      do{
+        const {decision_page:page,...pacing}=await coordinator.command({
+          op:'storage_traffic',decision_epoch:pacingEpoch,decision_after:pacingCursor,decision_limit:128,
+        });
+        if(target===undefined)log('pacing',{id:job.id,...pacing});
+        if(!page)break;
+        if(page.gap||pacingEpoch!==undefined&&pacingEpoch!==page.epoch){
+          log('pacing_observation_gap',{epoch:pacingEpoch,actual_epoch:page.epoch,cursor:pacingCursor,oldest:page.oldest,latest:page.latest});
           throw Error('Coordinator pacing decision gap');
         }
+        pacingEpoch=page.epoch;
+        target??=page.latest;
         for(const decision of page.decisions){
           assert.equal(decision.seq,++pacingCursor,'non-contiguous pacing decisions');
           log('pacing_decision',decision);
         }
-        assert.equal(pacingCursor,page.latest);
-      }
+        if(pacingCursor<target)assert.ok(page.decisions.length,'empty pacing page before target');
+      }while(pacingCursor<target);
     }
     if(cancel&&status.state==='active'){
       const request=requests.get(job.id);
