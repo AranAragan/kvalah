@@ -231,6 +231,11 @@ impl Worker {
     }
 
     pub(crate) async fn work_native_evaluation(&self, lane: &NativeLane) -> Result<u64> {
+        if let Some(outbox) = &self.evaluation_outbox
+            && !outbox.pending()?.is_empty()
+        {
+            return Ok(500);
+        }
         if !self.remote.evaluation.load(Ordering::Acquire) {
             return Ok(2_000);
         }

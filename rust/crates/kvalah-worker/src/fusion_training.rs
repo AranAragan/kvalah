@@ -290,6 +290,11 @@ impl Worker {
         if !self.remote.training.load(Ordering::Acquire) {
             return Ok(2000);
         }
+        // A failed delivery may leave the previous lease claimable. Replay
+        // the journal before this lane can invoke the optimizer again.
+        if !self.managed_outbox()?.pending()?.is_empty() {
+            return Ok(500);
+        }
         if !self
             .state
             .lock()
