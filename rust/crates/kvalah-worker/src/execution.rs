@@ -24,6 +24,40 @@ const COMPUTE: u8 = 1;
 const UPLOAD: u8 = 2;
 const RESULT_RESERVE: u64 = 128 * 1024;
 
+struct LaneRetry {
+    due: tokio::time::Instant,
+    failures: u32,
+}
+
+impl LaneRetry {
+    fn new() -> Self {
+        Self {
+            due: tokio::time::Instant::now(),
+            failures: 0,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.due <= tokio::time::Instant::now()
+    }
+
+    fn record(&mut self, worker: &Worker, result: Result<u64>) {
+        let delay = match result {
+            Ok(delay) => {
+                self.failures = 0;
+                delay
+            }
+            Err(error) => {
+                worker.note_error(&error);
+                let delay = 250 << self.failures.min(5);
+                self.failures = self.failures.saturating_add(1);
+                delay
+            }
+        };
+        self.due = tokio::time::Instant::now() + Duration::from_millis(delay.clamp(250, 30_000));
+    }
+}
+
 async fn readiness_reply(mut request: Request, stop: &CancellationToken) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
@@ -135,60 +169,57 @@ impl Worker {
     }
 
     async fn dispatch_work(&self, python: &AsyncMutex<()>) {
-        loop {
-            if self.stop.is_cancelled() {
-                return;
+        let mut training_delivery = LaneRetry::new();
+        let mut evaluation_delivery = LaneRetry::new();
+        let mut storage = LaneRetry::new();
+        let mut compute = LaneRetry::new();
+        while !self.stop.is_cancelled() {
+            if training_delivery.ready() {
+                training_delivery.record(
+                    self,
+                    self.drain_fusion()
+                        .await
+                        .map(|worked| if worked { 250 } else { 1000 }),
+                );
             }
-            let mut idle = 1_000;
-            // Deliver a durable result before claiming fresh work. A failed
-            // delivery defers new training but does not prevent Storage claims.
-            let delivery_pending = match async {
-                if self.drain_fusion().await? {
-                    return Ok(true);
-                }
-                self.drain_native_evaluation().await
+            if evaluation_delivery.ready() {
+                evaluation_delivery.record(
+                    self,
+                    self.drain_native_evaluation()
+                        .await
+                        .map(|worked| if worked { 250 } else { 1000 }),
+                );
             }
-            .await
-            {
-                Ok(true) => {
-                    idle = 250;
-                    true
-                }
-                Ok(false) => false,
-                Err(error) => {
-                    self.note_error(&error);
-                    true
-                }
-            };
-            let storage_worked = if self.snapshot().storage_ready {
-                match self.admitted_work(true).await {
-                    Ok(Some(delay)) => {
-                        idle = delay;
-                        true
-                    }
-                    Ok(None) => false,
-                    Err(error) => {
-                        self.note_error(&error);
-                        true
-                    }
-                }
-            } else {
-                false
-            };
-            if !delivery_pending
-                && !storage_worked
-                && let Ok(_python) = python.try_lock()
-                && self.snapshot().ready
-            {
-                match self.admitted_work(false).await {
-                    Ok(Some(delay)) => idle = delay,
-                    Ok(None) => (),
-                    Err(error) => self.note_error(&error),
-                }
+            if storage.ready() {
+                let result = if self.snapshot().storage_ready {
+                    self.admitted_work(true)
+                        .await
+                        .map(|next| next.unwrap_or(1_000))
+                } else {
+                    Ok(1_000)
+                };
+                storage.record(self, result);
             }
+            if compute.ready() {
+                let result = if let Ok(_python) = python.try_lock()
+                    && self.snapshot().ready
+                {
+                    self.admitted_work(false)
+                        .await
+                        .map(|next| next.unwrap_or(1_000))
+                } else {
+                    Ok(500)
+                };
+                compute.record(self, result);
+            }
+            let due = training_delivery
+                .due
+                .min(evaluation_delivery.due)
+                .min(storage.due)
+                .min(compute.due);
             tokio::select! {
                 _=self.stop.cancelled()=>return,
-                _=tokio::time::sleep(Duration::from_millis(idle))=>{},
+                _=tokio::time::sleep_until(due)=>{},
             }
         }
     }

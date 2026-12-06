@@ -107,7 +107,7 @@ pub fn validate_lab_pairing(input: &str) -> WireResult<()> {
     Invitation::parse(input).map(|_| ())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
     pub origin: String,
@@ -116,6 +116,12 @@ pub struct Enrollment {
     pub key_digest: Sha256Digest,
     pub project: String,
     pub coordinator_key: String,
+}
+
+pub(crate) enum PairStage {
+    Enrolled,
+    Recover,
+    New,
 }
 
 pub(crate) struct Remote {
@@ -127,6 +133,7 @@ pub(crate) struct Remote {
     pub chunked: AtomicBool,
     pub training: AtomicBool,
     paced_fusion_upload: AtomicBool,
+    small_fusion_parts: AtomicBool,
     pub evaluation: AtomicBool,
     pub storage_delivery: AtomicBool,
     pub link_sampling: AtomicBool,
@@ -180,6 +187,7 @@ impl Remote {
             chunked: AtomicBool::new(false),
             training: AtomicBool::new(false),
             paced_fusion_upload: AtomicBool::new(false),
+            small_fusion_parts: AtomicBool::new(false),
             evaluation: AtomicBool::new(false),
             storage_delivery: AtomicBool::new(false),
             link_sampling: AtomicBool::new(false),
@@ -210,8 +218,22 @@ impl Remote {
         self.wire.receive_body_progress()
     }
 
-    pub fn automatic_upload(&self) -> bool {
-        self.wire.automatic_pacing()
+    pub fn preferred_upload_width(&self) -> Option<u64> {
+        if self.small_fusion_parts.load(Ordering::Acquire) {
+            self.wire.managed_upload_part_width()
+        } else {
+            self.wire
+                .automatic_pacing()
+                .then_some(kvalah_transport::traffic::AUTOMATIC_UPLOAD_PART_BYTES)
+        }
+    }
+
+    pub fn check_upload_window(&self, bytes: usize, remaining: Duration) -> WireResult<()> {
+        self.wire.check_upload_window(
+            bytes,
+            self.paced_fusion_upload.load(Ordering::Acquire),
+            remaining,
+        )
     }
 
     pub fn network_report(&self) -> Value {
@@ -283,6 +305,14 @@ impl Remote {
             reply["features"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|feature| feature == "fusion-paced-upload-v1")),
+            Ordering::Release,
+        );
+        self.small_fusion_parts.store(
+            reply["features"].as_array().is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|f| f == "fusion-paced-upload-small-parts-v1")
+            }),
             Ordering::Release,
         );
         self.storage_delivery.store(
@@ -523,6 +553,7 @@ pub(crate) async fn enroll(
     keys: Keys,
     alias: &str,
     stop: &CancellationToken,
+    stage: impl FnOnce(&Enrollment) -> WireResult<PairStage>,
 ) -> WireResult<Enrollment> {
     let Invitation { origin, pin, code } = Invitation::parse(invitation)?;
     if alias.trim().is_empty()
@@ -544,26 +575,54 @@ pub(crate) async fn enroll(
             .as_str()
             .filter(|s| s.len() == 32)
             .ok_or_else(invalid)?;
+        let project = start["project_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(invalid)?;
+        let coordinator_key = start["coordinator_key"].as_str().ok_or_else(invalid)?;
+        PublicIdentity::from_spki_b64(coordinator_key).map_err(|_| invalid())?;
+        let link = Enrollment {
+            origin,
+            pin,
+            device,
+            key_digest: keys.identity().digest(),
+            project: project.into(),
+            coordinator_key: coordinator_key.into(),
+        };
+        match stage(&link)? {
+            PairStage::Enrolled => return Ok(link),
+            PairStage::Recover => {
+                // The remote commit can survive an interrupted local transaction.
+                // The pinned server must recognize the same signed device first.
+                match remote.post("/v2/devices/session", json!({}), stop).await {
+                    Ok(response) => {
+                        let session = kvalah_protocol::dto::DeviceSession::deserialize(&response)
+                            .map_err(|_| invalid())?;
+                        if session.state == kvalah_protocol::dto::Registration::Revoked {
+                            return Err(invalid());
+                        }
+                        return Ok(link);
+                    }
+                    Err(error) if matches!(error.code.as_str(), "NOT_FOUND" | "UNAUTHORIZED") => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            PairStage::New => (),
+        }
         let public = keys.identity().spki_base64().map_err(|_| invalid())?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, sha256(code.as_bytes()).as_bytes());
         let code_mac =
             STANDARD.encode(hmac::sign(&key, format!("{challenge}|{public}").as_bytes()).as_ref());
         let signature = keys
-            .sign_pairing(&device, challenge, &code_mac)
+            .sign_pairing(&link.device, challenge, &code_mac)
             .map_err(|e| TransportError::new(Diagnostic::InvalidSignature, e.code.name()))?;
         let done = remote.json(Method::POST, "/v2/pair/complete", Some(json!({
-            "challenge":challenge,"device_id":device,"public_key":public,"alias":alias,
+            "challenge":challenge,"device_id":link.device,"public_key":public,"alias":alias,
             "code_mac":code_mac,"signature":signature,"capabilities":null,"runtime_version":"0.4.0"
         })), false, stop).await?;
-        let project = done["project_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .ok_or_else(invalid)?;
-        let coordinator_key = done["coordinator_key"].as_str().ok_or_else(invalid)?;
-        PublicIdentity::from_spki_b64(coordinator_key).map_err(|_| invalid())?;
-        if start["project_id"] != project
-            || start["coordinator_key"] != coordinator_key
-            || done["device_id"] != device.as_str()
+        if done["project_id"] != link.project
+            || done["coordinator_key"] != link.coordinator_key
+            || done["device_id"] != link.device.as_str()
             || done["state"] != "pending"
         {
             return Err(TransportError::new(
@@ -571,14 +630,7 @@ pub(crate) async fn enroll(
                 "BAD_SIGNATURE",
             ));
         }
-        Ok(Enrollment {
-            origin,
-            pin,
-            device,
-            key_digest: keys.identity().digest(),
-            project: project.into(),
-            coordinator_key: coordinator_key.into(),
-        })
+        Ok(link)
     };
     let result = tokio::time::timeout(Duration::from_secs(50), attempt)
         .await

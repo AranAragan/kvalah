@@ -185,6 +185,25 @@ impl TrafficController {
         Self::with_rates(INITIAL_RATE, MAX_AUTO_RATE, Pacing::Automatic)
     }
 
+    pub(crate) fn managed_part_width(&self) -> u64 {
+        let floor = match self.mode {
+            Pacing::Automatic => MIN_RATE,
+            Pacing::Adaptive => self.ceiling / 4,
+            Pacing::Fixed => self.ceiling,
+        };
+        // Leave room in the 30-second receiver window for a second body and ACK.
+        let width = floor * 12;
+        (1_u64 << width.ilog2()).min(AUTOMATIC_UPLOAD_PART_BYTES)
+    }
+
+    pub(crate) fn minimum_send_time(&self, bytes: usize) -> Duration {
+        Duration::from_millis((bytes as u64).saturating_mul(1000).div_ceil(self.ceiling))
+    }
+
+    pub(crate) fn mode(&self) -> Pacing {
+        self.mode
+    }
+
     fn with_rates(rate: u64, ceiling: u64, mode: Pacing) -> Self {
         let now = Instant::now();
         Self {

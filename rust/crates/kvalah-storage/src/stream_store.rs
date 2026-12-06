@@ -18,7 +18,17 @@ const MAX_PARTS: usize = 8192;
 const MAX_LEDGER: u64 = 1024 * 1024;
 // One atomic replacement of the bounded ledger and room for filesystem metadata.
 const DISK_HEADROOM: u64 = 2 * MAX_LEDGER;
-const ALLOWED_PART_BYTES: [u64; 5] = [256 << 10, 512 << 10, 1024 << 10, 2048 << 10, 4096 << 10];
+const ALLOWED_PART_BYTES: [u64; 9] = [
+    16 << 10,
+    32 << 10,
+    64 << 10,
+    128 << 10,
+    256 << 10,
+    512 << 10,
+    1024 << 10,
+    2048 << 10,
+    4096 << 10,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

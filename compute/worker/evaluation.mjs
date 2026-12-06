@@ -50,7 +50,8 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
     const s=governor.sensors,g=s?.gpu??{},backend=runtime.backend,local=governor.policy.max_worker_mem_gib;
     const at=now();
     if(!validSampleAge(at-(s?.ram_observed_at??NaN))||
-      (backend==='cuda'&&(!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
+      (backend==='cuda'&&(!g.cuda_device_uuid||g.cuda_device_uuid!==capabilities().cuda_device_uuid||
+        !validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
       job.releaseReason='TELEMETRY_STALE';
       throw new ComputeError('STOPPED','evaluation requires fresh resource telemetry');
     }

@@ -3,6 +3,61 @@ pub struct ProcessUsage {
     pub cpu_us: u64,
     pub peak_rss_bytes: u64,
 }
+
+/// Only a definitive OS answer permits recovery. A reused PID remains busy.
+#[cfg(unix)]
+pub fn process_has_exited(pid: u32) -> io::Result<bool> {
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid owner PID"))?;
+    // SAFETY: signal zero tests existence and never delivers a signal.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(true),
+        Some(libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(windows)]
+pub fn process_has_exited(pid: u32) -> io::Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid owner PID",
+        ));
+    }
+    // SAFETY: ask for a non-inheritable handle with wait-only access.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error().map(|value| value as u32) {
+            Some(ERROR_INVALID_PARAMETER) => Ok(true),
+            Some(ERROR_ACCESS_DENIED) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: the wait uses a valid handle and does not block.
+    let result = unsafe { WaitForSingleObject(handle, 0) };
+    let answer = match result {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    };
+    // SAFETY: release the handle opened above exactly once.
+    unsafe { CloseHandle(handle) };
+    answer
+}
 #[cfg(unix)]
 pub fn process_usage() -> io::Result<ProcessUsage> {
     let mut raw = std::mem::MaybeUninit::<libc::rusage>::uninit();

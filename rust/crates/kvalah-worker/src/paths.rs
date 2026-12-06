@@ -63,6 +63,33 @@ impl Store {
         publish(self.profile.path(), "worker-enrollment.json", &bytes)
     }
 
+    pub fn stage_enrollment(&self, link: &Enrollment) -> Result<crate::wire::PairStage> {
+        use crate::wire::PairStage;
+        self.verify()?;
+        let dir = kvalah_storage::Directory::open(self.profile.path())?;
+        let bytes = serde_json::to_vec(link)
+            .map_err(|_| KvalahError::new(ErrorCode::Internal, "could not encode pairing"))?;
+        if let Some(saved) = dir.read("worker-enrollment.json", 4096)? {
+            let saved: Enrollment = serde_json::from_slice(&saved).map_err(|_| unsafe_file())?;
+            if &saved != link {
+                return Err(KvalahError::new(
+                    ErrorCode::InviteReplace,
+                    "pairing requires a separate Worker profile",
+                ));
+            }
+            return Ok(PairStage::Enrolled);
+        }
+        let name = "worker-enrollment-staged.json";
+        if let Some(staged) = dir.read(name, 4096)? {
+            if staged != bytes {
+                return Err(unsafe_file());
+            }
+            return Ok(PairStage::Recover);
+        }
+        dir.create(name, &bytes)?;
+        Ok(PairStage::New)
+    }
+
     pub fn prepare(&self, task: &Task, base: &[u8], rows: &[u8]) -> Result<PathBuf> {
         self.prepare_files(task.manifest.task_id.as_str(), base, rows)
     }
@@ -163,6 +190,16 @@ impl Store {
             "fusion-evaluation-authority",
             key.as_bytes(),
         )
+    }
+
+    pub fn evaluation_authority(&self) -> Result<kvalah_core::Sha256Digest> {
+        self.verify()?;
+        let key = bounded(
+            &self.profile.path().join("fusion-evaluation-authority"),
+            512,
+        )?;
+        let spki = std::str::from_utf8(&key).map_err(|_| unsafe_file())?;
+        kvalah_security::PublicIdentity::from_spki_b64(spki).map(|key| key.digest())
     }
 
     fn verify(&self) -> Result<()> {

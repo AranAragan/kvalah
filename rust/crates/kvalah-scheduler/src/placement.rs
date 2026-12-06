@@ -125,3 +125,49 @@ fn match_candidate(job: &PlacementJob, c: &Candidate) -> Option<Placement> {
         bytes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measured_duty_beats_higher_raw_rate_for_finish_time() {
+        let candidate = |device: &str, tokens_per_s, duty_pct| Candidate {
+            device: device.parse().unwrap(),
+            group: "group".into(),
+            runtime: "cuda-nf4".into(),
+            remaining_traffic: 1024,
+            free_disk: 1024,
+            cached: HashSet::new(),
+            resident: None,
+            tokens_per_s,
+            duty_pct,
+            bytes_per_s: 1024.0,
+            rtt_ms: 0.0,
+            cold_start_s: 0.0,
+            recent_failures: 0,
+        };
+        let task = PlacementJob {
+            id: "training".into(),
+            priority: 1,
+            enqueued_at: 0,
+            device: None,
+            excluded: HashSet::new(),
+            group: None,
+            runtimes: vec!["cuda-nf4".into()],
+            backbone: None,
+            tokens: 100,
+            artifacts: Vec::new(),
+        };
+        let result = schedule(
+            &[task],
+            &[
+                candidate("fast-raw", 100.0, 5),
+                candidate("fast-effective", 20.0, 100),
+            ],
+            0,
+        );
+        assert_eq!(result[0].device.as_str(), "fast-effective");
+        assert_eq!(result[0].seconds, 5.0);
+    }
+}

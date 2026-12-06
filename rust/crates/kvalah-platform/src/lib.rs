@@ -17,6 +17,7 @@ pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, 
 #[cfg(windows)]
 mod job_guard;
 mod usage;
+pub use usage::process_has_exited;
 pub use usage::{ProcessUsage, process_usage};
 #[cfg(unix)]
 mod python_guard;

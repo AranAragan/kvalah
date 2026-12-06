@@ -66,14 +66,15 @@ async function run(engine){
         approve:()=>rust.command({op:'approve',device:keys.device}),
         start:request=>rust.command({op:'start_evaluation',request}),
         snapshot:id=>rust.command({op:'evaluation_evidence',id}),
-        trust:id=>rust.command({op:'trust_evaluation_calibration',id,trusted:true})};
+        trust:id=>rust.command({op:'trust_evaluation_calibration',id,trusted:true}),
+        cancel:(run,assignment)=>rust.command({op:'control_evaluation',id:assignment,device:keys.device,action:'cancel'})};
     } else {
       node=createCoordinatorService({dir:path.join(coordinator,'coordinator')});
       dataset=await catalog(node.coord,engine.toLowerCase());
       await node.start({bindIp,port:0});
       admin={pair:()=>node.createPairing().pairing,approve:()=>node.coord.approveDevice(keys.device),
         start:request=>node.remoteEvaluationStart(request),snapshot:id=>node.remoteEvaluationExport({id}),
-        trust:id=>node.remoteEvaluationTrust({id,trusted:true})};
+        trust:id=>node.remoteEvaluationTrust({id,trusted:true}),cancel:run=>node.remoteEvaluationCancel({id:run})};
     }
     const runtime={protocol:1,backend:'cuda',fingerprint:sha256('RUST-06 synthetic protocol discriminator'),
       runtime:{os:process.platform,os_version:'fixture',python:'3.12.10',mlx:null,torch:'synthetic-fixture',sidecar:'0.4.0',kvalah:config.app_version}};
@@ -103,7 +104,7 @@ async function run(engine){
     assert.equal(pre.run.result.status,'CALIBRATED');
     assert.equal(pre.attempts.length,1);
     const pending=path.join(workerDir,'fusion-evaluation-outbox');
-    const names=fs.readdirSync(pending);
+    const names=fs.readdirSync(pending).filter(name=>/^[a-f0-9]{64}$/.test(name));
     assert.equal(names.length,1);
     const meta=()=>JSON.parse(fs.readFileSync(path.join(pending,names[0],'meta.json'),'utf8'));
     const before=meta();
@@ -172,7 +173,38 @@ async function run(engine){
     assert.equal(receipt.record.rows_sha256,assignment.manifest.rows_sha256);
     assert.equal(observed.run.result.passes[0].nll,2);
     assert.equal(observed.run.result.passes[0].supervised_tokens,dataset.tokens);
-    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,storageCoexistence,
+    await worker.stop();
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample,fault:'after_journal'});
+    const cancelled=await start({operation:'evaluate',split:'test'});
+    const stopped=await eventually(async()=>{
+      const state=await worker.sample();
+      return state.injected_fault==='after_journal'&&state;
+    },'durable Evaluation receipt before its cancelled delivery',30000);
+    const journal=fs.readdirSync(pending).filter(name=>/^[a-f0-9]{64}$/.test(name)).map(name=>path.join(pending,name,'meta.json')).find(file=>{
+      const entry=JSON.parse(fs.readFileSync(file,'utf8'));
+      return entry.evaluation_id===cancelled.id&&entry.state==='pending';
+    });
+    assert.ok(journal);
+    const entry=JSON.parse(fs.readFileSync(journal,'utf8'));
+    await worker.crash();
+    await admin.cancel(cancelled.id,entry.task.task_id);
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+    await eventually(async()=>{
+      const state=await worker.sample();
+      const record=JSON.parse(fs.readFileSync(journal,'utf8'));
+      if(record.state!=='cancelled')return null;
+      assert.equal(record.result.assignment_id,entry.task.task_id);
+      assert.equal(record.result.evaluation_id,cancelled.id);
+      assert.equal(record.payload_sha256,entry.payload_sha256);
+      assert.equal(state.charged_payload_bytes,stopped.charged_payload_bytes);
+      const original=fs.readFileSync(path.join(path.dirname(journal),'update.safetensors'));
+      assert.equal(sha256(original),entry.payload_sha256);
+      return true;
+    },'authenticated CANCELLED retires the receipt without charging a POST',15000);
+    const next=await start({operation:'evaluate',split:'test'});
+    await eventually(async()=> (await admin.snapshot(next.id)).run.status==='COMPLETE','valid next Evaluation after terminal head',30000);
+    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,
+      terminalCancellation:{persistedOriginal:true,noPayloadCharge:true,nextEvaluationCompleted:true},storageCoexistence,
       coordinator_restart:!!privateBind&&engine==='Rust',bind:privateBind?'private_ipv4':'loopback',exact_tokens:dataset.tokens});
   }finally{
     await worker?.stop();

@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 struct Fence {
     generation: u64,
     owner: Option<Workload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_transfer_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered_generation: Option<u64>,
 }
 
 pub struct Lease {
@@ -34,14 +38,15 @@ impl Lease {
             TryLockError::Error(error) => error,
         })?;
         let mut fence = load(&directory)?;
-        if fence.owner.is_some() {
-            return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
-        }
+        reconcile_local_transfer(&mut fence)?;
         fence.generation = fence
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("ownership generation exhausted"))?;
         fence.owner = Some(workload);
+        // This in-process lane does not launch a child. The CLI ownership
+        // bridge intentionally never writes a recoverable local process.
+        fence.local_transfer_pid = (workload == Workload::ModelTransfer).then(std::process::id);
         write(&directory, &fence)?;
         Ok(Self {
             directory,
@@ -52,8 +57,23 @@ impl Lease {
 
     pub fn quiesced(mut self) -> io::Result<()> {
         self.fence.owner = None;
+        self.fence.local_transfer_pid = None;
         write(&self.directory, &self.fence)
     }
+}
+
+fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
+    if fence.owner.is_none() {
+        return Ok(());
+    }
+    if fence.owner == Some(Workload::ModelTransfer)
+        && let Some(pid) = fence.local_transfer_pid
+        && kvalah_platform::process_has_exited(pid)?
+    {
+        fence.recovered_generation = Some(fence.generation);
+        return Ok(());
+    }
+    Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"))
 }
 
 fn load(dir: &Directory) -> io::Result<Fence> {
@@ -103,7 +123,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
         }
     }
     let mut fence = load(&dir)?;
-    if fence.owner.is_some() {
+    if reconcile_local_transfer(&mut fence).is_err() {
         send(json!({"error":"RESOURCE_QUIESCENCE_UNCONFIRMED","generation":fence.generation}))?;
         return Ok(());
     }
@@ -118,6 +138,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
         return Err(io::Error::other("invalid ownership acceptance"));
     }
     fence.owner = Some(workload);
+    fence.local_transfer_pid = None;
     write(&dir, &fence)?;
     send(json!({"state":"owned","generation":generation}))?;
     if command(&mut input)? != json!({"op":"quiesced","generation":generation}) {
@@ -126,4 +147,52 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     fence.owner = None;
     write(&dir, &fence)?;
     send(json!({"state":"released","generation":generation}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn killed_transfer_owner_reconciles_without_clearing_live_or_unknown_owners() {
+        const FIXTURE: &str = "KVALAH_OWNERSHIP_CRASH_TEST_DIRECTORY";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let path = Path::new(&path);
+            let claim = Lease::take(path, Workload::ModelTransfer).unwrap();
+            std::fs::write(path.join("ready"), b"owned").unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+            claim.quiesced().unwrap();
+            return;
+        }
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","ownership::tests::killed_transfer_owner_reconciles_without_clearing_live_or_unknown_owners"])
+            .env(FIXTURE,dir.path())
+            .spawn().unwrap();
+        let expires = Instant::now() + Duration::from_secs(5);
+        let mark = dir.path().join("ready");
+        while !mark.exists() && Instant::now() < expires {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let live = Lease::take(dir.path(), Workload::ModelTransfer)
+            .err()
+            .map(|error| error.kind());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(mark.exists());
+        assert_eq!(live, Some(io::ErrorKind::WouldBlock));
+        let after = Lease::take(dir.path(), Workload::ModelTransfer).unwrap();
+        assert_eq!(after.fence.generation, 2);
+        assert_eq!(after.fence.recovered_generation, Some(1));
+        after.quiesced().unwrap();
+        let unknown = Lease::take(dir.path(), Workload::Training).unwrap();
+        drop(unknown);
+        assert_eq!(
+            Lease::take(dir.path(), Workload::ModelTransfer)
+                .err()
+                .unwrap()
+                .to_string(),
+            "RESOURCE_QUIESCENCE_UNCONFIRMED"
+        );
+    }
 }

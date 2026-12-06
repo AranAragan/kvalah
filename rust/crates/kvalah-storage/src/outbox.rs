@@ -21,6 +21,7 @@ use std::{
 };
 
 const MAX_PENDING: usize = 4096;
+const RETAINED: &str = "retained";
 const MAX_ENTRY: u64 = 1024 * 1024;
 const STEP_BATCH: usize = 32;
 const METRICS: [&str; 11] = [
@@ -135,7 +136,15 @@ impl FileOutbox {
     }
 
     fn raw(&self, key: Sha256Digest) -> Result<(Dir, OutboxEntry, Vec<u8>)> {
-        let dir = files::subdir(&self.root, Path::new(&key.to_string()))?;
+        let name = key.to_string();
+        let dir = match files::subdir(&self.root, Path::new(&name)) {
+            Err(error) if error.code == ErrorCode::NotFound => {
+                let retained = files::subdir(&self.root, Path::new(RETAINED))?;
+                let prefix = files::subdir(&retained, Path::new(&name[..2]))?;
+                files::subdir(&prefix, Path::new(&name))?
+            }
+            value => value?,
+        };
         for name in ["meta.json", "previous.json"] {
             if let Ok(bytes) = files::read_bounded(&dir, name, MAX_ENTRY)
                 && let Ok(entry) = OutboxEntry::parse(&bytes)
@@ -162,11 +171,16 @@ impl FileOutbox {
 
     fn entries(&self, include: impl Fn(&str) -> bool) -> Result<Vec<OutboxEntry>> {
         let mut result = Vec::new();
-        for (index, item) in self.root.entries().map_err(io_error)?.enumerate() {
-            if index >= MAX_PENDING {
+        let mut entries = 0;
+        for item in self.root.entries().map_err(io_error)? {
+            let name = item.map_err(io_error)?.file_name();
+            if name == RETAINED || name == "publication.lock" {
+                continue;
+            }
+            entries += 1;
+            if entries > MAX_PENDING {
                 return Err(err(ErrorCode::TooLarge, "outbox limit exceeded"));
             }
-            let name = item.map_err(io_error)?.file_name();
             let Some(key) = name.to_str().and_then(|s| s.parse().ok()) else {
                 continue;
             };
@@ -191,29 +205,24 @@ impl FileOutbox {
                 "new outbox entry must be pending",
             ));
         }
+        let lock = match files::create_file(&self.root, "publication.lock") {
+            Err(error) if error.code == ErrorCode::Conflict => {
+                files::regular(&self.root, "publication.lock")
+            }
+            result => result,
+        }?;
+        lock.try_lock()
+            .map_err(|_| err(ErrorCode::Conflict, "outbox publication is busy"))?;
         let name = entry.key.to_string();
-        match self.root.symlink_metadata(&name) {
-            Ok(_) => {
-                let (_, prior, _) = self.raw(entry.key)?;
+        match self.raw(entry.key) {
+            Ok((_, prior, _)) => {
                 self.bytes(entry.key)?;
                 return Ok(prior);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(e)),
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
         }
-        if self
-            .root
-            .entries()
-            .map_err(io_error)?
-            .take(MAX_PENDING)
-            .count()
-            >= MAX_PENDING
-        {
-            return Err(err(
-                ErrorCode::RateLimited,
-                "durable outbox capacity reached",
-            ));
-        }
+        self.ensure_publication_capacity()?;
         // Publish a complete directory, not a digest path visible before its
         // metadata. A killed writer can leave only an unreferenced stage.
         let stage = files::random_name("outbox-stage")?;
@@ -250,6 +259,44 @@ impl FileOutbox {
             let _ = self.root.remove_dir(&stage);
         }
         result
+    }
+
+    fn ensure_publication_capacity(&self) -> Result<()> {
+        let mut count = 0;
+        for item in self.root.entries().map_err(io_error)? {
+            let file_name = item.map_err(io_error)?.file_name();
+            if file_name == RETAINED || file_name == "publication.lock" {
+                continue;
+            }
+            count += 1;
+            if count > MAX_PENDING {
+                return Err(err(ErrorCode::TooLarge, "outbox limit exceeded"));
+            }
+        }
+        if count < MAX_PENDING {
+            return Ok(());
+        }
+        let mut candidate = None;
+        for item in self.root.entries().map_err(io_error)? {
+            let file_name = item.map_err(io_error)?.file_name();
+            if let Some(key) = file_name.to_str().and_then(|s| s.parse().ok())
+                && self.raw(key)?.1.state == "committed"
+            {
+                candidate = Some(key);
+                break;
+            }
+        }
+        let key = candidate
+            .ok_or_else(|| err(ErrorCode::RateLimited, "durable outbox capacity reached"))?;
+        // A committed directory is immutable. Move it intact, preserving the
+        // original signed bytes and key lookup for idempotent replay.
+        let name = key.to_string();
+        self.bytes(key)?;
+        let retained = files::ensure_dir(&self.root, RETAINED)?;
+        let prefix = files::ensure_dir(&retained, &name[..2])?;
+        self.root.rename(&name, &prefix, &name).map_err(io_error)?;
+        files::sync_directory(&prefix)?;
+        files::sync_directory(&self.root)
     }
 
     pub fn bytes(&self, key: Sha256Digest) -> Result<File> {
@@ -494,6 +541,61 @@ impl FileOutbox {
             status: ReceiptState::Committed,
         };
         self.acknowledge(key, &ack, at)
+    }
+
+    /// Record an authenticated terminal response while retaining the original receipt.
+    pub fn retire_evaluation(
+        &self,
+        key: Sha256Digest,
+        response: &Value,
+        at: Timestamp,
+    ) -> Result<()> {
+        let (dir, entry, original) = self.raw(key)?;
+        let saved: Value = serde_json::from_slice(&original)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid evaluation journal"))?;
+        let state = match response["status"].as_str() {
+            Some("EXPIRED") => "expired",
+            Some("CANCELLED") => "cancelled",
+            _ => {
+                return Err(err(
+                    ErrorCode::InvalidTransition,
+                    "evaluation is still live",
+                ));
+            }
+        };
+        if saved["scope"] != "fusion-evaluation"
+            || entry.task.lease_id != entry.task.task_id
+            || !saved["evaluation_id"].is_string()
+            || saved["evaluation_id"] != response["evaluation_id"]
+            || response["assignment_id"] != entry.task.task_id
+            || !response["receipt_sha256"].is_null()
+        {
+            return Err(err(
+                ErrorCode::DuplicateDifferent,
+                "terminal status differs from the saved evaluation",
+            ));
+        }
+        if terminal(&entry.state) {
+            return Ok(());
+        }
+        self.bytes(key)?;
+        let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(&original)
+            .map_err(|_| err(ErrorCode::InvalidSchema, "invalid outbox fields"))?;
+        fields.insert(
+            "state".into(),
+            to_raw_value(state).map_err(delivery_serialization)?,
+        );
+        fields.insert(
+            "result".into(),
+            to_raw_value(response).map_err(delivery_serialization)?,
+        );
+        fields.insert(
+            "closed_at".into(),
+            to_raw_value(&at.get()).map_err(delivery_serialization)?,
+        );
+        let next = serde_json::to_vec(&fields).map_err(delivery_serialization)?;
+        files::replace(&dir, "previous.json", &original)?;
+        files::replace(&dir, "meta.json", &next)
     }
 }
 

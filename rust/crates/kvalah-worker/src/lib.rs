@@ -263,17 +263,47 @@ impl Worker {
         invitation: &str,
         alias: &str,
     ) -> Result<Arc<Self>> {
-        let store = Store::open(profile)?;
-        let link = wire::enroll(
-            invitation,
+        Self::pair_scoped(
+            config,
             device,
-            keys.clone(),
+            keys,
+            invitation,
             alias,
             &CancellationToken::new(),
+            |_| Ok(Some(profile)),
         )
+        .await?
+        .ok_or_else(|| failure(ErrorCode::Internal, "enrollment profile unavailable"))
+    }
+
+    pub async fn pair_scoped(
+        config: Config,
+        device: DeviceId,
+        keys: Keys,
+        invitation: &str,
+        alias: &str,
+        cancel: &CancellationToken,
+        profile: impl FnOnce(&Enrollment) -> kvalah_core::Result<Option<Profile>>,
+    ) -> Result<Option<Arc<Self>>> {
+        let mut store = None;
+        let link = wire::enroll(invitation, device, keys.clone(), alias, cancel, |link| {
+            let setup = || {
+                let Some(profile) = profile(link)? else {
+                    return Ok(crate::wire::PairStage::Enrolled);
+                };
+                let selected = Store::open(profile)?;
+                let stage = selected.stage_enrollment(link)?;
+                store = Some(selected);
+                Ok::<_, kvalah_core::KvalahError>(stage)
+            };
+            setup().map_err(|e| TransportError::new(Diagnostic::Unknown, e.code.name()))
+        })
         .await?;
+        let Some(store) = store else {
+            return Ok(None);
+        };
         store.save_enrollment(&link)?;
-        Self::open(store, config, link, keys).await
+        Self::open(store, config, link, keys).await.map(Some)
     }
 
     pub async fn reopen(profile: Profile, config: Config, keys: Keys) -> Result<Arc<Self>> {

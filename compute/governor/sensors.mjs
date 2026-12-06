@@ -9,16 +9,45 @@ export function parseNvidiaLine(line){
   const bytes=v=>n(v)===null?null:n(v)*2**20;
   return {name:f[0].slice(0,60),utilization_pct:n(f[1]),memory_used_bytes:bytes(f[2]),memory_total_bytes:bytes(f[3]),temperature_c:n(f[4]),power_w:n(f[5]),memory_free_bytes:bytes(f[6]),source:'nvidia-smi'};
 }
-// Long-running nvidia-smi sampler (one process, 2 s period). Resolves null samples when NVIDIA tools are absent.
-export function startNvidia(onSample,{periodMs=2000}={}){
-  let child;
-  try{child=spawn('nvidia-smi',['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,memory.free','--format=csv,noheader,nounits','-lms',String(periodMs)],{windowsHide:true,stdio:['ignore','pipe','ignore']});}
-  catch{onSample(null);return ()=>{};}
-  let buf='';
-  child.on('error',()=>onSample(null));
-  child.stdout.on('data',d=>{buf+=d;let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);const s=parseNvidiaLine(line);if(s)onSample(s);}});
-  child.on('exit',()=>onSample(null));
-  return ()=>{try{child.kill();}catch{}};
+export function normalizeCudaUuid(value){
+  if(typeof value!=='string')return null;
+  const uuid=value.toLowerCase().replace(/^gpu-/,'');
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid)?uuid:null;
+}
+export function selectNvidiaSample(csv,selectedUuid=null){
+  const selected=normalizeCudaUuid(selectedUuid);
+  if(selectedUuid!==null&&!selected)return null;
+  const rows=csv.trim().split(/\r?\n/).filter(Boolean);
+  const devices=rows.map(row=>{
+    const comma=row.indexOf(',');
+    if(comma<0)return null;
+    const uuid=normalizeCudaUuid(row.slice(0,comma).trim());
+    const sample=parseNvidiaLine(row.slice(comma+1));
+    return uuid&&sample?{...sample,cuda_device_uuid:uuid}:null;
+  });
+  const candidates=selected?devices.filter(d=>d?.cuda_device_uuid===selected):devices;
+  return candidates.length===1?candidates[0]:null;
+}
+
+// Read an entire snapshot so a disappeared UUID clears its sample on the next poll.
+export function startNvidia(onSample,{periodMs=2000,selectedUuid=()=>null}={}){
+  const stop=new AbortController();
+  let next;
+  async function sample(){
+    const selected=selectedUuid();
+    let gpu=null;
+    try{
+      const {stdout}=await exec('nvidia-smi',['--query-gpu=uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,memory.free',
+        '--format=csv,noheader,nounits'],{windowsHide:true,timeout:periodMs,maxBuffer:64*1024,signal:stop.signal});
+      gpu=selectNvidiaSample(stdout,selected);
+    }catch{}
+    if(stop.signal.aborted)return;
+    onSample(selected===selectedUuid()?gpu:null);
+    next=setTimeout(sample,periodMs);
+    next.unref?.();
+  }
+  void sample();
+  return ()=>{clearTimeout(next);stop.abort();};
 }
 // Windows: SHQueryUserNotificationState tells whether a full-screen Direct3D app (game) or presentation is
 // running. A small PowerShell loop prints only the numeric state.

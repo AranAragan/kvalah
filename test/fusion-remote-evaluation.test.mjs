@@ -26,6 +26,7 @@ const GiB=2**30;
 const profile_id='ministral3b-ffa-r8-v1';
 const source=PINNED[profile_id]['cuda-nf4'];
 const deviceId='physical-fixture';
+const cudaDeviceUuid='a0123456-0123-0123-0123-0123456789ab';
 const rows=[{input_ids:[1,7,8,2],target_mask:[0,0,1,1]}];
 const data={group_audit:{ok:true},max_length:256,split_counts:{validation:1},tokens_by_split:{validation:{supervised:2}}};
 const modeNames={bare:['bare'],candidate:['candidate'],paired:['candidate','bare']};
@@ -39,9 +40,9 @@ function fixture(t,backend='cuda'){
     torch:backend==='cuda'?'2.11':null,mlx:backend==='mlx'?'0.31':null};
   const model_variant=backend==='mlx'?'mlx-4bit':'cuda-nf4';
   const device={id:deviceId,alias:'Fixture',state:'active',online:true,heartbeat_age_ms:20,status:{eligible:true},capabilities:{
-    backend,runtime,preflight_ok:true,preflight_max_length:256,fusion_evaluation_v1:true,variants:[{profile_id,variant_id:model_variant,files_digest:model_sha256}]
+    backend,runtime,...(backend==='cuda'?{cuda_device_uuid:cudaDeviceUuid}:{}),preflight_ok:true,preflight_max_length:256,fusion_evaluation_v1:true,variants:[{profile_id,variant_id:model_variant,files_digest:model_sha256}]
   },metrics:{fusion_opt_in:1,fusion_duty_pct:100,fusion_transport_age_ms:1,ram_sample_age_ms:1,gpu_sample_age_ms:1,temperature_c:42,
-    vram_free_bytes:8*GiB,ram_available_bytes:8*GiB,fusion_ram_reserve_bytes:GiB,fusion_vram_reserve_bytes:GiB/2,
+    cuda_device_uuid:backend==='cuda'?cudaDeviceUuid:null,vram_free_bytes:8*GiB,ram_available_bytes:8*GiB,fusion_ram_reserve_bytes:GiB,fusion_vram_reserve_bytes:GiB/2,
     fusion_cache_bytes:8*GiB,traffic_remaining:8*GiB,unified_memory:{
       version:1,available_bytes:8*GiB,reserve_bytes:GiB,total_bytes:16*GiB,pressure:'normal',source:'vm_stat'}}};
   const queue=()=>createEvaluationQueue(registry,{now:()=>at,devices:()=>[device],authDevice:()=>({public_key:keys.publicKey,session_id:session})});
@@ -282,7 +283,7 @@ function loopback(f,q,{loseAck=false}={}){
 
 function governorFixture(f){
   const sensors={ram_available_bytes:8*GiB,ram_total_bytes:16*GiB,ram_source:'vm_stat',memory_pressure:'normal',ram_observed_at:f.now,
-    gpu:{observed_at:f.now,memory_free_bytes:8*GiB,memory_total_bytes:12*GiB,temperature_c:46}};
+    gpu:{observed_at:f.now,cuda_device_uuid:cudaDeviceUuid,memory_free_bytes:8*GiB,memory_total_bytes:12*GiB,temperature_c:46}};
   return {sensors,policy:{fusion_training:true,cache_limit_gib:1,min_free_ram_gib:1,min_free_vram_gib:.5,temp_limit_c:80,gpu_target_pct:100},
     decide:()=>({run:true}),trafficRemaining:()=>GiB,accountTraffic(){},setServerOffset(){},account(){},afterStep:()=>0,
     cpuThreads:()=>1,setSensors:update=>Object.assign(sensors,update),save(){}};

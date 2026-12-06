@@ -386,6 +386,7 @@ impl Coordinator {
                     "fusion-work-v2",
                     "fusion-unified-memory-v1",
                     "fusion-paced-upload-v1",
+                    "fusion-paced-upload-small-parts-v1",
                 ]);
             }
             return Ok(json_reply(

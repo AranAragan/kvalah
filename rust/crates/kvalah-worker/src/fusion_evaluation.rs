@@ -22,7 +22,7 @@ use kvalah_protocol::{
     hash::sha256,
 };
 use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, Workload};
-use kvalah_security::{EvaluationScope, PublicIdentity, verify_envelope};
+use kvalah_security::{EnvelopeKind, EvaluationScope, PublicIdentity, verify_envelope};
 use kvalah_storage::{FileOutbox, OutboxEntry, StreamLayout};
 #[cfg(feature = "fault-injection")]
 use serde::Deserialize;
@@ -68,6 +68,15 @@ fn canonical(value: &Value) -> Result<Vec<u8>> {
 
 fn status_path(id: &AssignmentId, suffix: &str, session: &SessionId) -> String {
     format!("{BASE}/{id}/{suffix}?session_id={session}")
+}
+
+fn evaluation_authority(link: &crate::Enrollment, signer: Sha256Digest) -> Result<Sha256Digest> {
+    canonical(&json!({
+        "format":"kvalah-evaluation-outbox-authority/1","project":link.project,
+        "coordinator_key":link.coordinator_key,"pin":link.pin,
+        "device":link.device,"worker_key":link.key_digest,"evaluation_signer":signer,
+    }))
+    .map(|bytes| sha256(&bytes))
 }
 
 fn evaluation_artifact(kind: &Value) -> Result<(&'static str, &'static str)> {
@@ -255,28 +264,76 @@ impl Worker {
             return Err(invalid());
         }
         let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        verify_envelope(&bytes, self.remote.public_key())?;
-        let id = field::<AssignmentId>(&envelope["record"]["assignment_id"])?;
+        let proof = verify_envelope(&bytes, self.remote.public_key())?;
+        let record = &envelope["record"];
+        let id = field::<AssignmentId>(&record["assignment_id"])?;
+        let saved: Value =
+            serde_json::from_slice(&outbox.record(entry.key)?).map_err(|_| invalid())?;
+        let signer = self.store.evaluation_authority()?;
+        let authority = evaluation_authority(self.enrollment(), signer)?;
+        // Legacy outboxes belong to the immutable enrollment of their own profile.
+        let saved_authority = match saved.get("evaluation_authority") {
+            Some(value) => field(value)?,
+            None => evaluation_authority(&self.store.enrollment()?, signer)?,
+        };
+        if proof.kind() != &EnvelopeKind::Record
+            || saved["scope"] != "fusion-evaluation"
+            || saved["task"]["task_id"] != id.as_str()
+            || saved["task"]["lease_id"] != id.as_str()
+            || saved["evaluation_id"] != record["evaluation_id"]
+            || !record["evaluation_id"].is_string()
+            || record["device_id"] != self.device().as_str()
+            || saved_authority != authority
+        {
+            return Err(invalid());
+        }
         let status = self
             .remote
             .get(&status_path(&id, "status", session), &self.stop)
             .await?;
-        let observed = if status["status"] == "COMPLETE" {
-            status
-        } else {
-            self.authorize_transfer(entry.bytes).await?;
-            let ack = self
-                .remote
-                .post(
-                    &format!("{BASE}/{id}/receipt"),
-                    json!({"session_id":session,"envelope":envelope}),
-                    &self.stop,
-                )
-                .await?;
-            if self.inject_fault(FaultPoint::AfterCommit) {
+        if status["assignment_id"] != id.as_str()
+            || status["evaluation_id"] != record["evaluation_id"]
+        {
+            return Err(invalid());
+        }
+        let observed = match status["status"].as_str() {
+            Some("COMPLETE") => status,
+            Some("EXPIRED" | "CANCELLED") => {
+                let active = self.session.lock().unwrap();
+                if !active.as_ref().is_some_and(|s| {
+                    &s.session_id == session && s.state == crate::Registration::Active
+                }) || self.stop.is_cancelled()
+                {
+                    return Err(failure(
+                        ErrorCode::SessionSuperseded,
+                        "evaluation authority changed during status request",
+                    ));
+                }
+                outbox.retire_evaluation(entry.key, &status, Timestamp::try_from(wall_ms())?)?;
                 return Ok(());
             }
-            ack
+            Some("LEASED") => {
+                if self.session()? != *session {
+                    return Err(failure(
+                        ErrorCode::SessionSuperseded,
+                        "evaluation authority changed during status request",
+                    ));
+                }
+                self.authorize_transfer(entry.bytes).await?;
+                let ack = self
+                    .remote
+                    .post(
+                        &format!("{BASE}/{id}/receipt"),
+                        json!({"session_id":session,"envelope":envelope}),
+                        &self.stop,
+                    )
+                    .await?;
+                if self.inject_fault(FaultPoint::AfterCommit) {
+                    return Ok(());
+                }
+                ack
+            }
+            _ => return Err(invalid()),
         };
         outbox.acknowledge_evaluation(entry.key, &observed, Timestamp::try_from(wall_ms())?)?;
         self.state.lock().unwrap().snapshot.committed += 1;
@@ -339,7 +396,8 @@ impl Worker {
         let payload = sha256(&bytes);
         let key = sha256(format!("kc2-update|{id}|{id}|{payload}").as_bytes());
         let metadata = json!({"scope":"fusion-evaluation","key":key,"task":{"task_id":id,"lease_id":id},
-            "evaluation_id":f["evaluation_id"],"bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
+            "evaluation_id":f["evaluation_id"],"evaluation_authority":evaluation_authority(self.enrollment(),self.store.evaluation_authority()?)?,
+            "bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
         let entry = outbox.put(&canonical(&metadata)?, bytes.as_slice())?;
         if self.inject_fault(FaultPoint::AfterJournal) {
             return Ok(None);

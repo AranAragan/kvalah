@@ -33,11 +33,11 @@ impl Worker {
             "parent_sha256":job.expert.sha256,"train_sha256":job.train.sha256,"round_contract_sha256":job.value["round_contract_sha256"],
             "runtime":result["loaded_runtime"],"steps":job.steps,"supervised_tokens":job.tokens,"update_sha256":digest,"metrics":metrics,
             "governor_events":governor,"frozen_unchanged":true,"status":"UPDATE_READY"});
-        let upload_layout = if self.remote.automatic_upload() {
-            Some(StreamLayout::index_preferred(
+        let upload_layout = if let Some(width) = self.remote.preferred_upload_width() {
+            Some(StreamLayout::index_with_parts(
                 &mut Cursor::new(update),
                 ARTIFACT_LIMIT,
-                kvalah_transport::traffic::AUTOMATIC_UPLOAD_PART_BYTES,
+                width,
             )?)
         } else {
             None
@@ -182,8 +182,6 @@ impl Worker {
                         .filter(|_| seen.insert(i))
                         .ok_or_else(invalid)?;
                     self.training_allowed()?;
-                    self.authorize_transfer(part.bytes).await?;
-                    let data = layout.read_part(&mut file, i)?;
                     let deadline: u64 = field(&manifest["round_deadline_at"])?;
                     let remaining = deadline.saturating_sub(self.remote.now());
                     if remaining == 0 {
@@ -192,6 +190,12 @@ impl Worker {
                             "managed upload deadline elapsed",
                         ));
                     }
+                    self.remote.check_upload_window(
+                        part.bytes as usize,
+                        Duration::from_millis(remaining),
+                    )?;
+                    self.authorize_transfer(part.bytes).await?;
+                    let data = layout.read_part(&mut file, i)?;
                     let delivery = tokio::time::timeout(
                         Duration::from_millis(remaining),
                         self.remote.upload_managed_part(

@@ -22,14 +22,23 @@ const health='/v2/health/live';
 const payload={session_id:'session-alpha',text:'Привет 🌍'};
 const id='synthetic-loopback';
 
-function run(exe,args){
+function run(exe,args,traceUpload=false){
   return new Promise((resolve,reject)=>{
-    const child=spawn(exe,args,{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:90000});
+    const child=spawn(exe,args,{stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:90000,
+      env:traceUpload?{...process.env,KVALAH_LAB_PROFILE_PHASES:'1'}:process.env});
     let out='',err='';
     child.stdout.on('data',s=>out+=s);
     child.stderr.on('data',s=>err+=s);
     child.on('error',reject);
-    child.on('close',code=>code===0?resolve(JSON.parse(out)):reject(new Error(err.slice(-2048)||'subprocess failed')));
+    child.on('close',code=>{
+      if(code!==0)return reject(new Error(err.slice(-2048)||'subprocess failed'));
+      try{
+        const value=JSON.parse(out);
+        if(traceUpload)value.sender=err.split(/\r?\n/).filter(line=>line.startsWith('{"')).map(line=>JSON.parse(line))
+          .filter(event=>event.event==='upload_transport');
+        resolve(value);
+      }catch(error){reject(error);}
+    });
   });
 }
 function startNode(material,pub) {
@@ -226,6 +235,8 @@ async function main(){
     const line=createInterface({input:child.stdout});
     const [{endpoint}]=await Promise.race([once(line,'line').then(([s])=>[JSON.parse(s)]),once(child,'exit').then(()=>{throw new Error('rust listener exited');})]);
     const result={platform:process.platform,arch:process.arch,node:process.version,fixture:'ephemeral Node-generated CA:TRUE P-256 + enrolled leaf SHA-256',matrix:{}};
+    result.adaptive_upload=await run(exe,['adaptive-upload',dir,endpoint,material.fingerprint],true);
+    assert.equal(result.adaptive_upload.sender.length,2);
     for(const [name,url] of [['node',origin],['rust',endpoint]]){
       const n=await nodeMatrix(url,material.fingerprint,identity);
       const r=await run(exe,['matrix',dir,url,material.fingerprint]);

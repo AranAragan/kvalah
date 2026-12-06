@@ -22,7 +22,7 @@ import {decode,encode} from '../compute/protocol/safetensors.mjs';
 import {aggregateTensorFiles,checkUpdateFile,createTensorFile,verifyTensorFile} from '../compute/fusion/tensor-file.mjs';
 import {createFusionQueue} from '../compute/fusion/queue.mjs';
 import {indexStoredFile} from '../compute/fusion/stream.mjs';
-import {applyFusionCalibration,fusionFootprint,fusionMemoryMinimum,fitsFusionMemory} from '../compute/fusion/admission.mjs';
+import {applyFusionCalibration,assessTrainingMemory,fusionFootprint,fusionMemoryMinimum} from '../compute/fusion/admission.mjs';
 import {fusionEligibility} from '../compute/fusion/eligibility.mjs';
 import {assessUnifiedMemory,mlxMemoryProfile,unifiedBudget,unifiedRequirements,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION} from '../compute/fusion/unified-memory.mjs';
 import {adaptiveStepCap,partitionExpertLayers,planRound} from '../compute/fusion/round-plan.mjs';
@@ -419,15 +419,32 @@ test('Fusion explains the MSI deficit and fails closed on missing or stale hardw
   const block=validate();assert.equal(block.code,'INSUFFICIENT_VRAM');
   assert.equal(block.available.vram_bytes,5534842880);
   assert.ok(Math.abs((block.required.vram_bytes-block.available.vram_bytes)/2**20-581.58)<1);
+  const reserve=1.5*2**30;
+  d.metrics.fusion_vram_reserve_bytes=reserve;
+  d.metrics.vram_free_bytes=6.5*2**30;
+  assert.equal(block.required.vram_bytes,6144678452);
+  assert.equal(validate().code,'INSUFFICIENT_VRAM');
+  d.metrics.vram_free_bytes=block.required.vram_bytes+reserve;
+  for(const delta of [0,1]){
+    d.metrics.vram_free_bytes=block.required.vram_bytes+reserve+delta;
+    assert.equal(validate().code,null);
+  }
+  d.metrics.vram_free_bytes=block.required.vram_bytes+reserve-1;
+  assert.equal(validate().code,'INSUFFICIENT_VRAM');
+  delete d.metrics.fusion_vram_reserve_bytes;
+  delete d.metrics.vram_free_bytes;
   d.capabilities.preflight_peak_bytes=5*2**30;
   const legacy=validate();
   assert.equal(legacy.footprint.backbone,block.footprint.backbone);
   assert.equal(legacy.required.vram_bytes,Math.max(block.required.vram_bytes,5*2**30));
   assert.equal(legacy.required.legacy_memory_observation.kind,'whole_workload_peak');
   assert.equal(legacy.required.requirement_source,'static_estimate');
-  d.capabilities.preflight_peak_bytes=7*2**30;
-  assert.equal(validate().required.vram_bytes,7*2**30);
+  d.capabilities.preflight_peak_bytes=9*2**30;
+  d.metrics.vram_free_bytes=6.5*2**30;
+  assert.equal(validate().required.vram_bytes,block.required.vram_bytes);
+  assert.equal(validate().code,null);
   delete d.capabilities.preflight_peak_bytes;
+  delete d.metrics.vram_free_bytes;
   d.metrics.vram_used_bytes=0;
   assert.equal(validate().available.vram_bytes,null);
   d.metrics.vram_free_bytes=5480000000;
@@ -520,8 +537,9 @@ test('Fusion memory admission counts FFN gradients, AdamW state and temporary al
   assert.equal(footprint.gradients,footprint.weights);
   assert.equal(footprint.optimizer,2*footprint.weights);
   assert.ok(footprint.activations>0&&footprint.temporary>footprint.weights);
-  assert.equal(fitsFusionMemory(footprint,16*2**30,footprint.vram-1,0,'cuda'),false);
-  assert.equal(fitsFusionMemory(footprint,16*2**30,footprint.vram-footprint.backbone,footprint.backbone,'cuda'),true);
+  assert.equal(assessTrainingMemory(footprint,{ram:16*2**30,vram:footprint.vram-1,backend:'cuda'}).code,'INSUFFICIENT_VRAM');
+  assert.equal(assessTrainingMemory(footprint,{ram:16*2**30,vram:footprint.vram-footprint.backbone,
+    resident:footprint.backbone,backend:'cuda'}).code,null);
 });
 
 test('disk FedAvg keeps canonical frozen tensors and rejects duplicate, non-finite or off-schema updates',()=>{

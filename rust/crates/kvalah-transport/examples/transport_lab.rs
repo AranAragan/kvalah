@@ -96,7 +96,13 @@ async fn server(dir: &Path) {
                                     .check_session(Some(&"session-alpha".parse()?))
                             };
                             match verified() {
-                                Ok(()) => Response::new(req.into_body()),
+                                Ok(()) => {
+                                    if req.method() == hyper::Method::PUT {
+                                        // Body bytes reached the authenticated receiver before the response.
+                                        sleep(Duration::from_millis(350)).await;
+                                    }
+                                    Response::new(req.into_body())
+                                }
                                 Err(e) => problem(403, e.code.name()),
                             }
                         }
@@ -115,6 +121,78 @@ async fn server(dir: &Path) {
         )
         .await
         .unwrap();
+}
+
+async fn adaptive_upload(dir: &Path, origin: &str, pin: &str) -> Value {
+    use kvalah_transport::traffic::{Pacing, TrafficController};
+    let client = Client::new_with_traffic(
+        origin,
+        pin,
+        Limits::default(),
+        Some(TrafficController::new(64_000, Pacing::Adaptive).unwrap()),
+    )
+    .unwrap();
+    let width = client.managed_upload_part_width().unwrap() as usize;
+    let mut payload = br#"{"session_id":"session-alpha","data":""#.to_vec();
+    payload.resize(width - 2, b'x');
+    payload.extend_from_slice(br#""}"#);
+    let device: DeviceId = DEVICE.parse().unwrap();
+    let keys = SyntheticSecretStore::from_pkcs8_b64(
+        device.clone(),
+        &fs::read_to_string(dir.join("synthetic-identity")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .check_upload_window(4 << 20, true, Duration::from_secs(180))
+            .unwrap_err()
+            .code,
+        "RESOURCE_POLICY_BLOCKED"
+    );
+    let make = |nonce| {
+        signed_request(
+            &keys,
+            &Kc2Request {
+                method: "PUT",
+                target: "/v2/echo",
+                body: &payload,
+                timestamp: time(),
+                nonce,
+                device: &device,
+            },
+        )
+        .unwrap()
+    };
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let timer = tokio::spawn(async move {
+        sleep(Duration::from_millis(100)).await;
+        cancel.cancel()
+    });
+    let stopped = client
+        .request_managed_upload(
+            make("aaaabbbbccccddddaaaabbbbccccdddd"),
+            &mut Vec::new(),
+            &stop,
+        )
+        .await
+        .err()
+        .unwrap();
+    timer.await.unwrap();
+    assert_eq!(stopped.category, Diagnostic::Cancelled);
+    let start = Instant::now();
+    let mut reply = Vec::new();
+    client
+        .request_managed_upload(
+            make("abcdabcdabcdabcdabcdabcdabcdabcd"),
+            &mut reply,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply, payload);
+    json!({"status":"PASS","signed_receiver_bytes":reply.len(),"configured_bps":64000,
+        "legacy_part_rejected":true,"cancelled_first_request":true,"wall_ms":start.elapsed().as_secs_f64()*1000.})
 }
 fn req(path: &str) -> Request<RequestBody> {
     Request::builder()
@@ -444,6 +522,7 @@ async fn main() {
             println!("{}", json!({"rejected":true,"wire":e.code}));
         }
         "matrix" => println!("{}", matrix(Path::new(&a[2]), &a[3], &a[4]).await),
+        "adaptive-upload" => println!("{}", adaptive_upload(Path::new(&a[2]), &a[3], &a[4]).await),
         "oracle" => println!("{}", oracle_renew(Path::new(&a[2]), &a[3], &a[4]).await),
         "fault" => println!("{}", fault(&a[2], &a[3]).await),
         "cold" => {

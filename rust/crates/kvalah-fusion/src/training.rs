@@ -463,9 +463,7 @@ pub fn assess(
     let raw = &c["runtime_check"]["evidence"];
     let mlx = request.backend == Backend::Mlx;
     let cuda = request.backend == Backend::Cuda;
-    // Legacy q/v preflight reports the peak of a complete workload. It
-    // supplies a conservative floor for the corresponding memory class,
-    // never a measured resident backbone or a Fusion calibration.
+    // Legacy q/v peaks are diagnostic. They carry no exact Fusion workload binding.
     let legacy_peak = bytes(&c["preflight_peak_bytes"]).filter(|n| *n > 0);
     let mut footprint = estimate(
         request.expert,
@@ -498,13 +496,6 @@ pub fn assess(
     } else {
         None
     };
-    if let Some(peak) = legacy_peak {
-        if cuda {
-            footprint.vram = footprint.vram.max(peak);
-        } else {
-            footprint.ram = footprint.ram.max(peak);
-        }
-    }
     if mlx {
         footprint.unified_memory = Some(unified(&footprint, calibrated)?);
     }
@@ -513,7 +504,17 @@ pub fn assess(
     let resident = bytes(&m["fusion_resident_bytes"])
         .unwrap_or(0)
         .min(footprint.backbone);
-    let credit = if warm { resident } else { 0 };
+    let bound_gpu = c["cuda_device_uuid"]
+        .as_str()
+        .is_some_and(|id| m["cuda_device_uuid"] == id);
+    let bound_runtime = raw["fingerprint"]
+        .as_str()
+        .is_some_and(|id| m["resident_runtime_fingerprint"] == id);
+    let credit = if cuda && warm && bound_gpu && bound_runtime {
+        resident
+    } else {
+        0
+    };
     let vram = admission::vram(m, c);
     let fit = if mlx {
         let needs = Requirements {
@@ -527,10 +528,14 @@ pub fn assess(
     } else {
         None
     };
-    let ram_need = footprint.ram.saturating_sub(if cuda { 0 } else { credit });
+    let ram_need = footprint.ram;
     let vram_need = footprint.vram.saturating_sub(credit);
     let temp = m["temperature_c"].as_f64().filter(|v| v.is_finite());
-    let ram = m["ram_available_bytes"].as_f64().filter(|v| v.is_finite());
+    let ram = m["ram_available_bytes"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let ram_budget = spendable(ram, &m["fusion_ram_reserve_bytes"]);
+    let vram_budget = spendable(vram, &m["fusion_vram_reserve_bytes"]);
     let disk = bytes(&m["fusion_cache_bytes"]).unwrap_or(0);
     let traffic = bytes(&m["traffic_remaining"])
         .unwrap_or(0)
@@ -584,6 +589,9 @@ pub fn assess(
         Some("DEVICE_BUSY")
     } else if !fresh("ram_sample_age_ms")
         || cuda && !fresh("gpu_sample_age_ms")
+        || cuda && c["cuda_device_uuid"].is_string() && !bound_gpu
+        || !mlx && ram_budget.is_none()
+        || cuda && vram_budget.is_none()
         || m.get("fusion_telemetry_version").is_some_and(|v| v != 1)
     {
         Some("TELEMETRY_STALE")
@@ -596,13 +604,11 @@ pub fn assess(
         )
     {
         Some("THERMAL_LIMIT")
-    } else if cuda && vram.is_none() {
-        Some("TELEMETRY_STALE")
-    } else if cuda && vram.is_some_and(|v| v < vram_need as f64) {
+    } else if cuda && vram_budget.is_some_and(|v| v < vram_need as f64) {
         Some("INSUFFICIENT_VRAM")
     } else if let Some(code) = fit.as_ref().and_then(|p| p.0) {
         Some(code)
-    } else if !mlx && ram.is_none_or(|v| v < ram_need as f64) {
+    } else if !mlx && ram_budget.is_some_and(|v| v < ram_need as f64) {
         Some("INSUFFICIENT_RAM")
     } else if disk < transfer {
         Some("INSUFFICIENT_DISK")
@@ -632,8 +638,12 @@ pub fn assess(
             "memory":if cuda {"vram"} else {"ram"},
         })),
         "calibration":calibrated.map(|p|json!({"id":p.id,"verified":true})),"memory_fit":fit.map(|p|p.1)});
-    let available = json!({"ram_bytes":if mlx{budget.as_ref().map(|b|b.available_bytes as f64)}else{ram},
+    let mut available = json!({"ram_bytes":if mlx{budget.as_ref().map(|b|b.available_bytes as f64)}else{ram},
         "vram_bytes":vram,"unified_memory":budget,"disk_bytes":disk,"traffic_bytes":traffic,"temperature_c":temp,"heartbeat_age_ms":age});
+    if !mlx {
+        available["ram_budget_bytes"] = json!(ram_budget);
+        available["vram_budget_bytes"] = json!(vram_budget);
+    }
     Ok(Decision {
         code,
         required,
@@ -641,4 +651,13 @@ pub fn assess(
         footprint,
         profile,
     })
+}
+
+fn spendable(free: Option<f64>, reserve: &Value) -> Option<f64> {
+    let reserve = if reserve.is_null() {
+        0
+    } else {
+        bytes(reserve)?
+    };
+    Some((free? - reserve as f64).max(0.0))
 }

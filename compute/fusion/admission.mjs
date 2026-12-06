@@ -28,10 +28,21 @@ export function fusionFootprint(expert,{backend,context,modelLayout}){
     ram:backend==='cuda'?staging:staging+backbone+training,vram:backend==='cuda'?backbone+training:0};
 }
 
-export function fitsFusionMemory(requirements,freeRam,freeVram,resident=0,backend){
-  const minimum=fusionMemoryMinimum(requirements,resident,backend);
-  return Number.isFinite(freeRam)&&freeRam>=minimum.ram_bytes&&
-    (!minimum.vram_bytes||(Number.isFinite(freeVram)&&freeVram>=minimum.vram_bytes));
+export function spendableMemory(free,reserve=0){
+  if(!Number.isFinite(free)||free<0||!Number.isSafeInteger(reserve)||reserve<0)return null;
+  return Math.max(0,free-reserve);
+}
+
+export function assessTrainingMemory(requirements,{ram,vram,ramReserve,vramReserve,workerLimit,resident=0,backend}){
+  const {ram_bytes,vram_bytes}=fusionMemoryMinimum(requirements,resident,backend);
+  const ramBudget=spendableMemory(ram,ramReserve);
+  const vramBudget=spendableMemory(vram,vramReserve);
+  let code=null;
+  if(ramBudget===null||(backend==='cuda'&&vramBudget===null))code='TELEMETRY_STALE';
+  else if(backend==='cuda'&&vramBudget<vram_bytes)code='INSUFFICIENT_VRAM';
+  else if(ramBudget<ram_bytes)code='INSUFFICIENT_RAM';
+  else if(Number.isFinite(workerLimit)&&(backend==='cuda'?requirements.vram:requirements.ram)>workerLimit)code='RESOURCE_POLICY_BLOCKED';
+  return {code,ramBudget,vramBudget};
 }
 
 export function fusionMemoryMinimum(requirements,resident,backend){

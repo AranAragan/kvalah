@@ -10,6 +10,8 @@ pub(super) struct Link {
     pub project_id: String,
     pub fingerprint: String,
     pub device_id: DeviceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_scope: Option<Sha256Digest>,
 }
 
 impl From<&Enrollment> for Link {
@@ -19,6 +21,16 @@ impl From<&Enrollment> for Link {
             project_id: link.project.clone(),
             fingerprint: link.pin.clone(),
             device_id: link.device.clone(),
+            worker_scope: None,
+        }
+    }
+}
+
+impl Link {
+    fn scoped(enrollment: &Enrollment, worker_scope: Option<Sha256Digest>) -> Self {
+        Self {
+            worker_scope,
+            ..Self::from(enrollment)
         }
     }
 }
@@ -102,7 +114,7 @@ impl Participation {
             return Value::Null;
         };
         let observed = worker
-            .filter(|w| w.runtime.device() == &link.device_id)
+            .filter(|w| Link::scoped(w.runtime.enrollment(), link.worker_scope) == *link)
             .map(|w| w.runtime.snapshot());
         let state = observed
             .as_ref()
@@ -198,28 +210,39 @@ fn worker_error(error: kvalah_worker::WorkerError) -> ApiError {
     ))
 }
 
-fn worker_profile(app: &App) -> ApiResult<Profile> {
-    let target = app.profile.join(WORKER_STORE);
-    if target.try_exists().map_err(|_| unavailable())? {
-        app.data.child(WORKER_STORE, false).map_err(bridge_error)?;
+fn worker_store(scope: Option<Sha256Digest>) -> String {
+    scope.map_or_else(
+        || WORKER_STORE.to_owned(),
+        |digest| format!("{WORKER_STORE}-{digest}"),
+    )
+}
+
+fn worker_profile(app: &App, scope: Option<Sha256Digest>) -> kvalah_core::Result<Profile> {
+    let name = worker_store(scope);
+    let target = app.profile.join(&name);
+    if target
+        .try_exists()
+        .map_err(|_| KvalahError::new(ErrorCode::Unavailable, "cannot inspect Worker profile"))?
+    {
+        app.data.child(&name, false)?;
         Profile::open(&target)
     } else {
         Profile::create(&target, Backend::Rust)
     }
-    .map_err(bridge_error)
 }
 
-pub(super) fn enrollment(app: &App) -> ApiResult<Option<Enrollment>> {
+fn enrollment(app: &App, scope: Option<Sha256Digest>) -> ApiResult<Option<Enrollment>> {
+    let name = worker_store(scope);
     if !app
         .profile
-        .join(WORKER_STORE)
+        .join(&name)
         .try_exists()
         .map_err(|_| unavailable())?
     {
         return Ok(None);
     }
     app.data
-        .child(WORKER_STORE, false)
+        .child(&name, false)
         .map_err(bridge_error)?
         .read("worker-enrollment.json", 4096)
         .map_err(bridge_error)?
@@ -264,29 +287,24 @@ fn invitation_target(invitation: &str) -> ApiResult<(String, String)> {
 }
 
 impl DesktopCompute {
-    /// Reopen or explicitly enroll the local Worker. Merely connecting never enables assignments.
-    pub(super) async fn connect_worker(
+    fn worker_settings(
         &self,
         app: &App,
-        state: &mut Inner,
-        invite: Option<(&str, &str)>,
-    ) -> ApiResult<()> {
-        if invite.is_none() && state.worker.as_ref().is_some_and(|w| !w.task.is_finished()) {
-            return Ok(());
-        }
-        state.stop_worker().await.map_err(|_| unavailable())?;
+        preferences: &Preferences,
+        pairing: bool,
+    ) -> ApiResult<(WorkerFixture, Keys, WorkerConfig, bool)> {
         let fixture = self.fixture(app)?.worker.ok_or_else(unavailable)?;
-        let storage_opt_in = state.preferences.participation.storage_allowed();
-        let compute_preflight = state.preferences.setup.mock_ready()
-            && state.preferences.participation.compute_allowed();
+        let storage_opt_in = !pairing && preferences.participation.storage_allowed();
+        let compute_preflight = !pairing
+            && preferences.setup.mock_ready()
+            && preferences.participation.compute_allowed();
         let (python, python_root) = if compute_preflight || !storage_opt_in {
-            let python = state
-                .preferences
+            let python = preferences
                 .setup
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.python.clone())
-                .unwrap_or(fixture.python);
+                .unwrap_or_else(|| fixture.python.clone());
             match kvalah_platform::interpreter(&python) {
                 Ok(_) => (python, super::preparation::python_root(app)?),
                 Err(_) if storage_opt_in || !compute_preflight => (PathBuf::new(), PathBuf::new()),
@@ -305,26 +323,11 @@ impl DesktopCompute {
             SyntheticSecretStore::from_pkcs8_b64(fixture.device.clone(), &fixture.signer)
                 .map_err(bridge_error)?,
         );
-        let stored = enrollment(app)?;
-        let expected = state.preferences.participation.link.as_ref();
-        if invite.is_none()
-            && !stored.as_ref().is_some_and(|link| {
-                link.device == fixture.device
-                    && link.key_digest == keys.identity().digest()
-                    && expected == Some(&Link::from(link))
-            })
-        {
-            return Err(domain(
-                ErrorCode::Conflict,
-                "The saved Worker link does not match its enrollment and identity",
-            ));
-        }
-        let profile = worker_profile(app)?;
         let config = WorkerConfig {
             python,
             python_root,
             app_version: app.version.clone(),
-            policy: state.preferences.policy.clone(),
+            policy: preferences.policy.clone(),
             capacity: Resources {
                 cpu_millicores: 1000,
                 ram_bytes: fixture
@@ -349,13 +352,58 @@ impl DesktopCompute {
                 None
             },
         };
-        let runtime = match invite {
-            Some((pairing, alias)) => {
-                Worker::pair(profile, config, fixture.device, keys, pairing, alias).await
-            }
-            None => Worker::reopen(profile, config, keys).await,
+        Ok((fixture, keys, config, compute_configured))
+    }
+
+    /// Reopen the selected profile. Merely connecting never enables assignments.
+    pub(super) async fn connect_worker(&self, app: &App, state: &mut Inner) -> ApiResult<()> {
+        if state.worker.as_ref().is_some_and(|w| !w.task.is_finished()) {
+            return Ok(());
         }
+        state.stop_worker().await.map_err(|_| unavailable())?;
+        let (fixture, keys, config, compute_configured) =
+            self.worker_settings(app, &state.preferences, false)?;
+        let expected = state
+            .preferences
+            .participation
+            .link
+            .as_ref()
+            .ok_or_else(invalid)?;
+        let scope = expected.worker_scope;
+        if !enrollment(app, scope)?.is_some_and(|link| {
+            link.device == fixture.device
+                && link.key_digest == keys.identity().digest()
+                && *expected == Link::scoped(&link, scope)
+        }) {
+            return Err(domain(
+                ErrorCode::Conflict,
+                "The saved Worker link does not match its enrollment and identity",
+            ));
+        }
+        let runtime = Worker::reopen(
+            worker_profile(app, scope).map_err(bridge_error)?,
+            config,
+            keys,
+        )
+        .await
         .map_err(worker_error)?;
+        state.worker = Some(Self::start_worker(
+            app,
+            &state.preferences,
+            runtime,
+            fixture.sensors,
+            compute_configured,
+        )?);
+        Ok(())
+    }
+
+    fn start_worker(
+        app: &App,
+        preferences: &Preferences,
+        runtime: Arc<Worker>,
+        sensors: Option<kvalah_governor::Sensors>,
+        compute_configured: bool,
+    ) -> ApiResult<LocalWorker> {
         let path = app.profile.clone();
         runtime
             .fence_execution(Arc::new(move |workload| {
@@ -363,7 +411,7 @@ impl DesktopCompute {
             }))
             .map_err(worker_error)?;
         if compute_configured {
-            let preflight = &state.preferences.setup.preflight;
+            let preflight = &preferences.setup.preflight;
             runtime
                 .bind_local_preflight(
                     digest(preflight, "fingerprint")?,
@@ -378,7 +426,7 @@ impl DesktopCompute {
                 let sample = async {
                     loop {
                         // The synthetic sensors originate in the explicit disposable fixture.
-                        if let Some(mut sample) = fixture.sensors.clone() {
+                        if let Some(mut sample) = sensors.clone() {
                             sample.ram_observed_at = None;
                             runtime.set_sensors(sample);
                         }
@@ -388,8 +436,7 @@ impl DesktopCompute {
                 tokio::select! { result=runtime.run()=>result, ()=sample=>Ok(()) }
             }
         });
-        state.worker = Some(LocalWorker { runtime, task });
-        Ok(())
+        Ok(LocalWorker { runtime, task })
     }
 
     pub(super) async fn reconcile_participation(
@@ -406,7 +453,7 @@ impl DesktopCompute {
             && ((state.preferences.setup.mock_ready() && participation.compute_allowed())
                 || participation.storage_allowed());
         if state.worker.is_none() && run {
-            self.connect_worker(app, state, None).await?;
+            self.connect_worker(app, state).await?;
         }
         if let Some(worker) = &state.worker {
             worker
@@ -433,6 +480,197 @@ impl DesktopCompute {
         }
     }
 
+    pub(super) async fn pair_worker(
+        &self,
+        app: &App,
+        route: &str,
+        input: Value,
+    ) -> ApiResult<Value> {
+        let invite = input[if route == "onboarding/join" {
+            "invitation"
+        } else {
+            "pairing"
+        }]
+        .as_str()
+        .filter(|s| s.len() <= 4096)
+        .ok_or_else(invalid)?;
+        let target = invitation_target(invite)?;
+        let alias = input["alias"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Native Desktop Worker");
+        let replace = input["replace"] == true;
+        let (generation, stop, current, known, fixture, keys, config) = {
+            let mut state = self.inner.lock().await;
+            if !state.preferences.enabled {
+                return Err(disabled());
+            }
+            if state
+                .pairing
+                .as_ref()
+                .is_some_and(|stop| !stop.is_cancelled())
+            {
+                return Err(domain(
+                    ErrorCode::Conflict,
+                    "Worker pairing is already in progress",
+                ));
+            }
+            let current = state.preferences.participation.link.clone();
+            if let Some(link) = &current
+                && !replace
+                && (link.endpoint != target.0
+                    || !link
+                        .fingerprint
+                        .replace(':', "")
+                        .eq_ignore_ascii_case(&target.1))
+            {
+                return Err(domain(
+                    ErrorCode::InviteReplace,
+                    "Confirm switching to another Coordinator",
+                ));
+            }
+            let known = enrollment(app, current.as_ref().and_then(|link| link.worker_scope))?;
+            if current.is_some() && known.is_none() {
+                return Err(domain(
+                    ErrorCode::Conflict,
+                    "The current Worker enrollment could not be verified",
+                ));
+            }
+            let (fixture, keys, config, _) = self.worker_settings(app, &state.preferences, true)?;
+            state.invalidate_pairing();
+            let stop = CancellationToken::new();
+            state.pairing = Some(stop.clone());
+            (
+                state.pairing_generation,
+                stop,
+                current,
+                known,
+                fixture,
+                keys,
+                config,
+            )
+        };
+        let _cancel_on_drop = stop.clone().drop_guard();
+        let mut scope = None;
+        let result = Worker::pair_scoped(
+            config,
+            fixture.device,
+            keys,
+            invite,
+            alias,
+            &stop,
+            |proposed| {
+                if known.as_ref() == Some(proposed) {
+                    scope = current.as_ref().and_then(|link| link.worker_scope);
+                    if current.is_some() {
+                        return Ok(None);
+                    }
+                    return worker_profile(app, scope).map(Some);
+                }
+                if known.as_ref().is_some_and(|prior| {
+                    prior.project == proposed.project
+                        && prior.coordinator_key == proposed.coordinator_key
+                }) {
+                    return Err(KvalahError::new(
+                        ErrorCode::Conflict,
+                        "Use authenticated rebind to change the endpoint of a known authority",
+                    ));
+                }
+                if current.is_some() && !replace {
+                    return Err(KvalahError::new(
+                        ErrorCode::InviteReplace,
+                        "Confirm switching to another Coordinator authority",
+                    ));
+                }
+                let identity = serde_json::to_vec(proposed).map_err(|_| {
+                    KvalahError::new(ErrorCode::Internal, "could not encode Worker authority")
+                })?;
+                scope = Some(kvalah_protocol::hash::sha256(&identity));
+                worker_profile(app, scope).map(Some)
+            },
+        )
+        .await;
+        let mut state = self.inner.lock().await;
+        if state.pairing_generation != generation
+            || stop.is_cancelled()
+            || !state.preferences.enabled
+        {
+            return Err(domain(ErrorCode::Stopped, "Worker pairing was cancelled"));
+        }
+        state.pairing = None;
+        let Some(runtime) = result.map_err(worker_error)? else {
+            self.connect_worker(app, &mut state).await?;
+            return self.snapshot(app, &state).await;
+        };
+        let link = Link::scoped(runtime.enrollment(), scope);
+        if state.preferences.participation.link.as_ref() == Some(&link) {
+            if state.worker.is_none() {
+                self.connect_worker(app, &mut state).await?;
+            }
+            return self.snapshot(app, &state).await;
+        }
+        let mut prefs = state.preferences.clone();
+        prefs.participation.link = Some(link);
+        prefs.participation.enabled = false;
+        prefs.setup.clear_request();
+        // The active pointer lives in a single durable preferences revision.
+        // The destination profile is complete before this publication.
+        Self::save(app, &prefs)?;
+        state.cancel_setup();
+        state.cancel_mlx_probe();
+        let old = state.worker.take();
+        if let Some(worker) = &old {
+            worker.runtime.enable_locally(false);
+            worker.runtime.stop();
+        }
+        state.preferences = prefs;
+        state.worker = Some(Self::start_worker(
+            app,
+            &state.preferences,
+            runtime,
+            fixture.sensors,
+            false,
+        )?);
+        drop(state);
+        if let Some(worker) = old {
+            worker.stop().await.map_err(|_| unavailable())?;
+        }
+        let state = self.inner.lock().await;
+        self.snapshot(app, &state).await
+    }
+
+    pub(super) async fn refresh_worker(&self, app: &App) -> ApiResult<Value> {
+        let runtime = {
+            let mut state = self.inner.lock().await;
+            if !state.preferences.enabled {
+                return Err(disabled());
+            }
+            if state.preferences.participation.link.is_none() {
+                return self.snapshot(app, &state).await;
+            }
+            self.connect_worker(app, &mut state).await?;
+            state
+                .worker
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .runtime
+                .clone()
+        };
+        let prior = runtime.snapshot().last_heartbeat_at_ms;
+        runtime.refresh_connection();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.snapshot().last_heartbeat_at_ms == prior
+                && runtime.snapshot().last_error.is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| unavailable())?;
+        let state = self.inner.lock().await;
+        self.snapshot(app, &state).await
+    }
+
     pub(super) async fn participation_action(
         &self,
         app: &App,
@@ -443,64 +681,6 @@ impl DesktopCompute {
         let mut prefs = state.preferences.clone();
         let mut prepare = false;
         match route {
-            "link/pair" | "onboarding/join" => {
-                let invite = input[if route == "onboarding/join" {
-                    "invitation"
-                } else {
-                    "pairing"
-                }]
-                .as_str()
-                .filter(|s| s.len() <= 4096)
-                .ok_or_else(invalid)?;
-                let (endpoint, pin) = invitation_target(invite)?;
-                if let Some(link) = &prefs.participation.link {
-                    if link.endpoint == endpoint
-                        && link.fingerprint.replace(':', "").eq_ignore_ascii_case(&pin)
-                    {
-                        if state.worker.is_none() {
-                            self.connect_worker(app, state, None).await?;
-                        }
-                        return Ok(false);
-                    }
-                    if input["replace"] != true {
-                        return Err(domain(
-                            ErrorCode::InviteReplace,
-                            "Confirm switching to another Coordinator",
-                        ));
-                    }
-                }
-                state.cancel_setup();
-                let alias = input["alias"]
-                    .as_str()
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or("Native Desktop Worker");
-                self.connect_worker(app, state, Some((invite, alias)))
-                    .await?;
-                prefs.participation.link = state
-                    .worker
-                    .as_ref()
-                    .map(|w| Link::from(w.runtime.enrollment()));
-                prefs.participation.enabled = false;
-                prefs.setup.clear_request();
-            }
-            "link/refresh" => {
-                if prefs.participation.link.is_none() {
-                    return Ok(false);
-                }
-                self.connect_worker(app, state, None).await?;
-                let runtime = &state.worker.as_ref().ok_or_else(unavailable)?.runtime;
-                let prior = runtime.snapshot().last_heartbeat_at_ms;
-                runtime.refresh_connection();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while runtime.snapshot().last_heartbeat_at_ms == prior
-                        && runtime.snapshot().last_error.is_none()
-                    {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                })
-                .await
-                .map_err(|_| unavailable())?;
-            }
             "link/forget" => {
                 state.cancel_setup();
                 state.stop_worker().await.map_err(|_| unavailable())?;

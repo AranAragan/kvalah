@@ -10,7 +10,7 @@ import path from 'node:path';
 import app from '../package.json' with {type:'json'};
 import {createGovernor} from './governor/governor.mjs';
 import {DEFAULT_POLICY,nominalMonthlyHours} from './governor/policy.mjs';
-import {startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
+import {normalizeCudaUuid,startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
 import {createWorker} from './worker/worker.mjs';
 import {startSidecar as rawSidecar} from './worker/sidecar.mjs';
 import {loadIdentity,createIdentity,fileSecretBox} from './worker/identity.mjs';
@@ -90,7 +90,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- sensors ----------
   function sensorsOn(){
     if(stopSensors.length||!sensorsEnabled)return;
-    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null})));
+    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null}),{
+      selectedUuid:()=>st.runtime?.backend==='cuda'?st.runtime.probe?.cuda_device_uuid??null:null}));
     stopSensors.push(startWindowsGameSensor(s=>gov.setSensors(s)));
     let active=true,pending;
     refreshMemory=()=>pending??=(async()=>{
@@ -166,7 +167,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const checked=st.runtime?.verification?.app_version===app.version?runtimeCheck(st.runtime.verification):null;
     const runtime=checked?.evidence.runtime??runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
       mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
-    return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
+    const gpu=normalizeCudaUuid(p.cuda_device_uuid);
+    return {backend:st.runtime?.backend,...(gpu?{cuda_device_uuid:gpu}:{}),device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
       runtime,runtime_check:checked,app_build:app.kvalahBuild??null,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
@@ -241,13 +243,13 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(signal&&!probe.backend_ok)return false;
     const updated={python,backend:b,probe,checked_at:checkedAt,checked_app_version:app.version,verification};
     if(st.runtime?.python===python&&st.runtime.backend===b){
-      const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision'];
+      const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision','cuda_device_uuid'];
       if(keys.every(key=>st.runtime.probe?.[key]===probe[key])){
         st.runtime=updated;save();return !reconnect?probe.backend_ok:signal?true:reconcile();
       }
     }
     const sameBackendModel=st.runtime?.backend===b&&st.runtime?.python===python&&st.runtime.probe?.precision===probe.precision&&
-      ['python','torch','mlx','transformers','mlx_vlm'].every(key=>st.runtime.probe?.[key]===probe[key]);
+      ['python','torch','mlx','transformers','mlx_vlm','cuda_device_uuid'].every(key=>st.runtime.probe?.[key]===probe[key]);
     st.runtime=updated;if(!sameBackendModel)st.preflight=null;save();
     ev(probe.backend_ok?'info':'warn','runtime.checked',{backend:b,ok:!!probe.backend_ok,error:probe.backend_error?.message});
     return !reconnect?probe.backend_ok:signal?true:reconcile();
@@ -296,7 +298,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     sensorsOn();
     if(worker)await stopWorker();
     await refreshMemory();
-    const decision=()=>gov.decide({phase:'preflight',localAction:true});
+    const gpuRequired=st.runtime.backend==='cuda',cudaUuid=capabilities().cuda_device_uuid;
+    const decision=()=>gov.decide({phase:'preflight',localAction:true,gpuRequired,cudaUuid});
     const p=profile(),d=decision();
     if(!d.run){if(!signal)await reconcile();fail('PAUSED','the resource policy does not allow work now: '+d.reason,{reason:d.reason});}
     ev('info','preflight.started',{});
@@ -306,7 +309,14 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
         sc.send({cmd:g.run?'permit':'stop',id:e.id,reason:g.reason});
       }}});
     let r;
-    try{r=await sidecarCall(sc,'preflight',{model_dir:st.model.model_dir,model_files_digest:st.model.files_digest,backend:st.runtime.backend,vocab_hint:st.model.architecture?.vocab_size,task:{layers:p.layers,targets:p.targets,rank:p.rank,alpha:p.alpha,max_length}},signal);}
+    try{
+      if(gpuRequired){
+        const probe=await sidecarCall(sc,'probe',{backend:'cuda'},signal);
+        if(!probe.backend_ok||normalizeCudaUuid(probe.cuda_device_uuid)!==cudaUuid)
+          fail('RUNTIME_MISMATCH','CUDA runtime selected a different physical GPU');
+      }
+      r=await sidecarCall(sc,'preflight',{model_dir:st.model.model_dir,model_files_digest:st.model.files_digest,backend:st.runtime.backend,vocab_hint:st.model.architecture?.vocab_size,task:{layers:p.layers,targets:p.targets,rank:p.rank,alpha:p.alpha,max_length}},signal);
+    }
     catch(e){
       signal?.throwIfAborted();
       if(signal&&e.code==='STOPPED')fail('PAUSED','preflight paused by resource policy',{reason:decision().reason});
@@ -735,7 +745,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   async function boot(){
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
     if(shuttingDown)return;
-    if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version)){
+    if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version||
+      st.runtime.backend==='cuda'&&!normalizeCudaUuid(st.runtime.probe?.cuda_device_uuid))){
       try{await setRuntime(st.runtime,undefined,{reconnect:false});}
       catch(e){
         st.runtime={...st.runtime,verification:null,checked_app_version:app.version,checked_at:now(),probe:{backend_ok:false,backend_error:{code:e.code||'RUNTIME_REQUIRED'}}};

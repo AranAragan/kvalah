@@ -399,6 +399,10 @@ fn read_hash(input: &Value) -> Option<Sha256Digest> {
     input.as_str().and_then(|s| s.parse().ok())
 }
 
+fn cuda_uuid(input: &Value) -> Option<&str> {
+    input.as_str().filter(|id| crate::api::uuid(id))
+}
+
 pub(crate) fn sanitize_metrics(value: &Value) -> Value {
     let Some(input) = value.as_object() else {
         return Value::Null;
@@ -420,10 +424,17 @@ pub(crate) fn sanitize_metrics(value: &Value) -> Value {
             output.insert(key.into(), value.clone());
         }
     }
-    for name in ["resident_model_digest", "evaluation_resident_digest"] {
+    for name in [
+        "resident_model_digest",
+        "evaluation_resident_digest",
+        "resident_runtime_fingerprint",
+    ] {
         if let Some(value) = input.get(name) {
             output.insert(name.into(), json!(read_hash(value)));
         }
+    }
+    if let Some(value) = input.get("cuda_device_uuid") {
+        output.insert("cuda_device_uuid".into(), json!(cuda_uuid(value)));
     }
     if let Some(link) = input.get("network_link").and_then(Value::as_object) {
         let measurements = [
@@ -552,6 +563,9 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
         "preflight_max_length":context,"preflight_peak_bytes":value["preflight_peak_bytes"].as_u64().filter(|n| (1..=kvalah_core::MAX_SAFE_INTEGER).contains(n)),"variants":variants});
     if value["storage_delivery_v1"] == true {
         out["storage_delivery_v1"] = json!(true);
+    }
+    if let Some(uuid) = cuda_uuid(&value["cuda_device_uuid"]) {
+        out["cuda_device_uuid"] = json!(uuid);
     }
     if let Some(build) = value["app_build"].as_str().filter(|s| {
         !s.is_empty()

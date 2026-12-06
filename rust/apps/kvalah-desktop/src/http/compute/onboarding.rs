@@ -178,7 +178,7 @@ async fn prepare(
     let context = LocalContext::new(&app.compute, app, &prefs)?;
     {
         let mut inner = app.compute.inner.lock().await;
-        app.compute.connect_worker(app, &mut inner, None).await?;
+        app.compute.connect_worker(app, &mut inner).await?;
     }
     let ready=tokio::time::timeout(Duration::from_secs(45),async {
         loop {

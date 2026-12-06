@@ -46,17 +46,17 @@ class TorchBackend:
         if self.device == "cuda":
             if not torch.cuda.is_available():
                 raise SidecarError("NO_GPU", "CUDA GPU not available to PyTorch")
-            try:
-                bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
-            except TypeError:
-                bf16 = torch.cuda.is_bf16_supported()
-            free, total = torch.cuda.mem_get_info()
+            with torch.cuda.device(0):
+                try:
+                    bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+                except TypeError:
+                    bf16 = torch.cuda.is_bf16_supported()
+            free, total = torch.cuda.mem_get_info(0)
             info.update(cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(0), capability=list(torch.cuda.get_device_capability(0)),
                         bf16_native=bool(bf16), precision="bf16" if bf16 else "fp16", memory_free_bytes=int(free), memory_total_bytes=int(total))
-            if os.name == "nt":
-                uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
-                if uuid is not None:
-                    info["cuda_device_uuid"] = str(uuid).removeprefix("GPU-").lower()
+            uuid = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+            if uuid is not None:
+                info["cuda_device_uuid"] = str(uuid).removeprefix("GPU-").lower()
             try:
                 import bitsandbytes
                 info["bitsandbytes"] = bitsandbytes.__version__

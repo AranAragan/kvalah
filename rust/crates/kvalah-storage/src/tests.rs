@@ -64,6 +64,103 @@ fn legacy_outbox_publishes_atomically_and_fences_acknowledgements() {
         serde_json::from_slice(&outbox.record(key).unwrap()).unwrap();
     assert_eq!(persisted["state"], "committed");
 }
+
+#[test]
+fn terminal_evaluation_keeps_receipt_and_unblocks_the_next_entry() {
+    use std::io::Read;
+    let tmp = kvalah_platform::private_tempdir().unwrap();
+    let outbox = FileOutbox::open(tmp.path()).unwrap();
+    let stage = |id: &str, value: &[u8], at| {
+        let payload = sha256(value);
+        let key = sha256(format!("kc2-update|{id}|{id}|{payload}").as_bytes());
+        let meta = json!({"key":key,"scope":"fusion-evaluation","evaluation_id":"run-fixture",
+            "task":{"task_id":id,"lease_id":id},"payload_sha256":payload,"bytes":value.len(),
+            "created_at":at,"state":"pending"});
+        outbox
+            .put(&serde_json::to_vec(&meta).unwrap(), value)
+            .unwrap()
+            .key
+    };
+    let first = stage("eval-a", b"original signed receipt A", 1);
+    let second = stage("eval-b", b"original signed receipt B", 2);
+    let expired = json!({"status":"EXPIRED","assignment_id":"eval-a","evaluation_id":"run-fixture","receipt_sha256":null});
+    let mut invalid = expired.clone();
+    invalid["evaluation_id"] = json!("wrong-run");
+    assert!(
+        outbox
+            .retire_evaluation(first, &invalid, timestamp(3))
+            .is_err()
+    );
+    assert_eq!(outbox.pending().unwrap().len(), 2);
+    outbox
+        .retire_evaluation(first, &expired, timestamp(4))
+        .unwrap();
+    let reopened = FileOutbox::open(tmp.path()).unwrap();
+    assert_eq!(reopened.pending().unwrap()[0].key, second);
+    reopened
+        .retire_evaluation(first, &expired, timestamp(5))
+        .unwrap();
+    let retired: serde_json::Value =
+        serde_json::from_slice(&reopened.record(first).unwrap()).unwrap();
+    assert_eq!(retired["closed_at"], 4);
+    assert_eq!(retired["result"], expired);
+    let mut original = Vec::new();
+    reopened
+        .bytes(first)
+        .unwrap()
+        .read_to_end(&mut original)
+        .unwrap();
+    assert_eq!(original, b"original signed receipt A");
+}
+
+#[test]
+fn committed_receipts_are_retained_when_the_active_outbox_hits_4096() {
+    let tmp = kvalah_platform::private_tempdir().unwrap();
+    let bytes = b"finished result";
+    let digest = sha256(bytes);
+    let make_entry = |id, state| {
+        let name = format!("job-{id}");
+        let key = sha256(format!("kc2-update|{name}|{name}|{digest}").as_bytes());
+        let metadata =
+            serde_json::to_vec(&json!({"key":key,"task":{"task_id":name,"lease_id":name},
+            "payload_sha256":digest,"bytes":bytes.len(),"created_at":id,"state":state}))
+            .unwrap();
+        (key, metadata)
+    };
+    for id in 0..4096 {
+        let (key, metadata) = make_entry(id, "committed");
+        let entry = tmp.path().join(key.to_string());
+        std::fs::create_dir(&entry).unwrap();
+        std::fs::write(entry.join("meta.json"), &metadata).unwrap();
+        std::fs::write(entry.join("update.safetensors"), bytes).unwrap();
+    }
+    let outbox = FileOutbox::open(tmp.path()).unwrap();
+    let (key, metadata) = make_entry(4096, "pending");
+    assert_eq!(outbox.put(&metadata, bytes.as_slice()).unwrap().key, key);
+    let reopened = FileOutbox::open(tmp.path()).unwrap();
+    assert_eq!(reopened.pending().unwrap().len(), 1);
+    let retained = tmp
+        .path()
+        .join("retained")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let name = retained
+        .path()
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let committed = name.to_str().unwrap().parse().unwrap();
+    assert_eq!(
+        reopened.bytes(committed).unwrap().metadata().unwrap().len(),
+        bytes.len() as u64
+    );
+}
 fn seed(storage: &Storage) {
     storage.transaction(Store::Coordinator,|tx|{
         for id in ["dev-a","dev-b"] {

@@ -193,6 +193,15 @@ impl Assignment {
         if f["parent"] != json!(expert.sha256) || !f["spec"].is_object() {
             return Err(invalid());
         }
+        let result_bytes = f["result_bytes"]
+            .as_u64()
+            .or_else(|| f["spec"]["bytes"].as_u64());
+        if !result_bytes.is_some_and(|bytes| (1..=ARTIFACT_LIMIT).contains(&bytes)) {
+            return Err(failure(
+                ErrorCode::TooLarge,
+                "Fusion result exceeds this Worker's durable delivery contract",
+            ));
+        }
         w.store.pin_training_authority(key)?;
         Ok(Self {
             id,

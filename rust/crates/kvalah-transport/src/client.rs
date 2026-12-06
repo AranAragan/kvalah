@@ -244,6 +244,7 @@ struct ExchangeTrace {
     body_budget: Option<Duration>,
     confirmation_budget: Option<Duration>,
     reused: Option<bool>,
+    admission: Option<Duration>,
 }
 
 struct ReadLimits {
@@ -398,6 +399,39 @@ impl Client {
             .is_some_and(TrafficController::is_automatic)
     }
 
+    pub fn managed_upload_part_width(&self) -> Option<u64> {
+        self.traffic
+            .as_ref()
+            .map(TrafficController::managed_part_width)
+    }
+
+    pub fn check_upload_window(
+        &self,
+        bytes: usize,
+        managed: bool,
+        remaining: Duration,
+    ) -> Result<(), TransportError> {
+        let body_window = if managed {
+            self.limits
+                .read
+                .max(crate::traffic::upload_body_budget(bytes, true))
+        } else {
+            self.limits.read
+        };
+        if remaining.is_zero()
+            || self
+                .traffic
+                .as_ref()
+                .is_some_and(|pacer| pacer.minimum_send_time(bytes) >= body_window.min(remaining))
+        {
+            return Err(TransportError::new(
+                Diagnostic::Limit,
+                "RESOURCE_POLICY_BLOCKED",
+            ));
+        }
+        Ok(())
+    }
+
     async fn connect(
         &self,
         timings: &mut Timings,
@@ -499,6 +533,7 @@ impl Client {
         {
             return Err(TransportError::schema());
         }
+        self.check_upload_window(req.body().bytes, true, Duration::MAX)?;
         self.request_bounded(
             Channel::Data,
             req,
@@ -598,6 +633,9 @@ impl Client {
                     "event":"upload_transport","id":id,"total_ms":ms(started.elapsed()),
                     "status":result.as_ref().ok().map(|reply| reply.status).or_else(||result.as_ref().err().and_then(|e|e.http_status)),
                     "reused":trace.reused,
+                    "admission_ms":trace.admission.map(ms),
+                    "pacing_mode":self.traffic.as_ref().map(|p| format!("{:?}",p.mode())),
+                    "pacing_rate_bytes_s":self.traffic.as_ref().map(TrafficController::rate_bytes_s),
                     "offered_payload_bytes":offered,"released_application_bytes":frames.released.load(Ordering::Relaxed),
                     "progress_source":"hyper_frame_release",
                     "pacing_wait_us":frames.pacing_us.load(Ordering::Relaxed),
@@ -634,10 +672,10 @@ impl Client {
             Channel::Control => &self.control,
             Channel::Data => &self.data,
         };
-        let _permit = pool
-            .limits
-            .try_acquire()
-            .map_err(|_| TransportError::local(Diagnostic::QueueFull))?;
+        let admission = Instant::now();
+        let permit = pool.limits.try_acquire();
+        trace.admission = Some(admission.elapsed());
+        let _permit = permit.map_err(|_| TransportError::local(Diagnostic::QueueFull))?;
         let (parts, body) = req.into_parts();
         let uri: &Uri = &parts.uri;
         if uri.scheme().is_some()
@@ -657,12 +695,13 @@ impl Client {
             .traffic
             .as_ref()
             .filter(|_| channel == Channel::Data && body.bytes > 0);
-        let (released, completion) = if upload.is_some_and(TrafficController::is_automatic) {
-            let (sender, receiver) = oneshot::channel();
-            (Some(receiver), Some((body.bytes, sender)))
-        } else {
-            (None, None)
-        };
+        let (released, completion) =
+            if upload.is_some_and(|pacer| read.managed_upload || pacer.is_automatic()) {
+                let (sender, receiver) = oneshot::channel();
+                (Some(receiver), Some((body.bytes, sender)))
+            } else {
+                (None, None)
+            };
         let mut req = Request::from_parts(
             parts,
             match upload {
@@ -1023,6 +1062,50 @@ mod connect_tests {
         assert!(start.elapsed() > ordinary);
         assert_eq!(received, layout_part);
         assert_eq!(upload_body_budget(512 << 10, true), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_lower_bound_selects_a_bounded_part_and_declines_an_impossible_legacy_one() {
+        use crate::traffic::Pacing;
+        let pacer = TrafficController::new(64_000, Pacing::Adaptive).unwrap();
+        let width = pacer.managed_part_width() as usize;
+        assert_eq!(width, 16 << 10);
+        let legacy = crate::adaptive::MAX_PART_BYTES;
+        assert_eq!(
+            pacer.minimum_send_time(legacy),
+            Duration::from_millis(639_376)
+        );
+        let c = Client::new_with_traffic(
+            "https://127.0.0.1",
+            &"00".repeat(32),
+            Limits::default(),
+            Some(pacer.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            c.check_upload_window(legacy, true, Duration::from_secs(180))
+                .unwrap_err()
+                .code,
+            "RESOURCE_POLICY_BLOCKED"
+        );
+        assert!(
+            c.check_upload_window(width, true, Duration::from_secs(1))
+                .is_err()
+        );
+        assert!(
+            c.check_upload_window(width, true, Duration::from_secs(15))
+                .is_ok()
+        );
+        let source = Bytes::from(vec![42; width]);
+        let actual = timeout(
+            Duration::from_secs(30),
+            pace_body(full(source.clone()), pacer, None, None).collect(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+        assert_eq!(actual, source);
     }
 
     #[tokio::test]

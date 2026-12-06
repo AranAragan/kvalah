@@ -239,9 +239,17 @@ struct Inner {
     worker: Option<LocalWorker>,
     setup_job: Option<onboarding::Job>,
     mlx_probe: Option<(CancellationToken, watch::Receiver<bool>)>,
+    pairing: Option<CancellationToken>,
+    pairing_generation: u64,
 }
 
 impl Inner {
+    fn invalidate_pairing(&mut self) {
+        if let Some(stop) = self.pairing.take() {
+            stop.cancel();
+        }
+        self.pairing_generation = self.pairing_generation.wrapping_add(1);
+    }
     fn cancel_setup(&mut self) {
         if let Some(job) = &self.setup_job {
             job.stop.cancel();
@@ -255,6 +263,7 @@ impl Inner {
     }
 
     async fn stop_lab(&mut self) -> io::Result<()> {
+        self.invalidate_pairing();
         self.cancel_setup();
         self.cancel_mlx_probe();
         self.stop_worker().await?;
@@ -500,6 +509,8 @@ impl DesktopCompute {
                 worker: None,
                 setup_job: None,
                 mlx_probe: None,
+                pairing: None,
+                pairing_generation: 0,
             }),
             fixture_mode,
         })
@@ -808,6 +819,15 @@ impl DesktopCompute {
         } else {
             json!({"after":after})
         };
+        if method == Method::POST {
+            match route {
+                "link/pair" | "onboarding/join" => {
+                    return self.pair_worker(app, route, input).await.map(ok);
+                }
+                "link/refresh" => return self.refresh_worker(app).await.map(ok),
+                _ => (),
+            }
+        }
         let mut state = self.inner.lock().await;
         let value = match (&method, route) {
             (&Method::GET, "state") => return self.snapshot(app, &state).await.map(ok),
@@ -830,13 +850,11 @@ impl DesktopCompute {
             _ if !state.preferences.enabled => return Err(disabled()),
             (
                 &Method::POST,
-                "consent/accept" | "consent/revoke" | "link/forget" | "link/pair" | "link/refresh"
-                | "participation" | "pause" | "resume" | "onboarding/join",
+                "consent/accept" | "consent/revoke" | "link/forget" | "participation" | "pause"
+                | "resume",
             ) => {
-                if matches!(
-                    route,
-                    "pause" | "consent/revoke" | "link/forget" | "link/pair"
-                ) {
+                state.invalidate_pairing();
+                if matches!(route, "pause" | "consent/revoke" | "link/forget") {
                     state.cancel_mlx_probe();
                 }
                 if self
