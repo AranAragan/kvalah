@@ -324,6 +324,9 @@ jobs:
           (cd rust && cargo build --locked --release -p kvalah-worker --features fault-injection --example worker_lab)
           node rust/tests/rust06/desktop-transfer-only.mjs "$bin/kvalah-desktop$ext" "$bin/examples/coordinator_lab$ext" "$RUST01_EVIDENCE/desktop-transfer-only.json"
           node rust/tests/rust07final/participation-recovery.mjs "$bin/kvalah-desktop$ext" "$bin/examples/coordinator_lab$ext" "$RUST01_EVIDENCE/participation-recovery.json"
+          if [ "$RUNNER_OS" = Windows ]; then
+            node rust/tests/rust07final/storage-read-window.mjs "$bin/examples/coordinator_lab$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/storage-read-window.json"
+          fi
           node rust/tests/rust07final/implementation-a.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-a.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-b.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-b.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-c.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-c.json" "$KVALAH_RUST02_PYTHON"
