@@ -39,6 +39,14 @@ struct Consent {
 struct Scopes {
     remote_coordinator: bool,
     automatic_setup: bool,
+    #[serde(default)]
+    storage_delivery: bool,
+    #[serde(default = "compute_scope_default")]
+    compute: bool,
+}
+
+fn compute_scope_default() -> bool {
+    true
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -67,12 +75,22 @@ impl Participation {
         self.current().is_some_and(|c| c.scopes.automatic_setup)
     }
 
+    pub fn storage_allowed(&self) -> bool {
+        self.current()
+            .is_some_and(|consent| consent.scopes.storage_delivery)
+    }
+
+    pub fn compute_allowed(&self) -> bool {
+        self.current().is_some_and(|consent| consent.scopes.compute)
+    }
+
     pub fn consent_view(&self) -> Value {
         let link = self.link.as_ref();
         json!({"required":link.is_some() && !self.has_consent(),"current":self.current(),"history":self.consents,
         "text":{"text_revision":TERMS,"project_id":link.map(|l| &l.project_id),"endpoint":link.map(|l| &l.endpoint),
             "fingerprint":link.map(|l| &l.fingerprint),"remote":false,"facts":{
                 "downloads":"The Coordinator supplies task rows and adapters. Setup downloads require separate size approval.",
+                "storage_delivery":"Opt in to signed Storage assignments using the current network and resource limits.",
                 "uploads":"Only assigned adapter updates, task metrics, and runtime capabilities are sent.",
                 "resources":"Compute follows your local resource limits and current Governor decision.",
                 "control":"You can pause work, stop participation, or revoke consent at any time."
@@ -107,10 +125,22 @@ impl Participation {
             ));
         }
         let automatic = input["prepare"] == true;
-        if self
-            .current()
-            .is_none_or(|c| c.scopes.automatic_setup != automatic)
-        {
+        let compute = match input.get("compute") {
+            Some(value) => value.as_bool().ok_or_else(invalid)?,
+            None => true,
+        };
+        if automatic && !compute {
+            return Err(invalid());
+        }
+        let storage_delivery = match input.get("storage_delivery") {
+            Some(value) => value.as_bool().ok_or_else(invalid)?,
+            None => self.storage_allowed(),
+        };
+        if self.current().is_none_or(|c| {
+            c.scopes.automatic_setup != automatic
+                || c.scopes.storage_delivery != storage_delivery
+                || c.scopes.compute != compute
+        }) {
             let now = clock();
             for consent in self
                 .consents
@@ -130,6 +160,8 @@ impl Participation {
                 scopes: Scopes {
                     remote_coordinator: false,
                     automatic_setup: automatic,
+                    storage_delivery,
+                    compute,
                 },
                 policy_at_acceptance: automatic.then(|| policy.clone()),
             });
@@ -244,19 +276,31 @@ impl DesktopCompute {
         }
         state.stop_worker().await.map_err(|_| unavailable())?;
         let fixture = self.fixture(app)?.worker.ok_or_else(unavailable)?;
-        let python = state
-            .preferences
-            .setup
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.python.clone())
-            .unwrap_or(fixture.python);
-        kvalah_platform::interpreter(&python).map_err(|_| {
-            domain(
-                ErrorCode::RuntimeRequired,
-                "Choose an existing Python runtime",
-            )
-        })?;
+        let storage_opt_in = state.preferences.participation.storage_allowed();
+        let compute_preflight = state.preferences.setup.mock_ready()
+            && state.preferences.participation.compute_allowed();
+        let (python, python_root) = if compute_preflight || !storage_opt_in {
+            let python = state
+                .preferences
+                .setup
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.python.clone())
+                .unwrap_or(fixture.python);
+            match kvalah_platform::interpreter(&python) {
+                Ok(_) => (python, super::preparation::python_root(app)?),
+                Err(_) if storage_opt_in || !compute_preflight => (PathBuf::new(), PathBuf::new()),
+                Err(_) => {
+                    return Err(domain(
+                        ErrorCode::RuntimeRequired,
+                        "Choose an existing Python runtime",
+                    ));
+                }
+            }
+        } else {
+            (PathBuf::new(), PathBuf::new())
+        };
+        let compute_configured = compute_preflight && !python.as_os_str().is_empty();
         let keys: Keys = Arc::new(
             SyntheticSecretStore::from_pkcs8_b64(fixture.device.clone(), &fixture.signer)
                 .map_err(bridge_error)?,
@@ -278,7 +322,7 @@ impl DesktopCompute {
         let profile = worker_profile(app)?;
         let config = WorkerConfig {
             python,
-            python_root: super::preparation::python_root(app)?,
+            python_root,
             app_version: app.version.clone(),
             policy: state.preferences.policy.clone(),
             capacity: Resources {
@@ -296,7 +340,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
-            storage_opt_in: true,
+            storage_opt_in,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,
             unix_guard: if cfg!(unix) {
@@ -314,14 +358,11 @@ impl DesktopCompute {
         .map_err(worker_error)?;
         let path = app.profile.clone();
         runtime
-            .fence_execution(Arc::new(move || {
-                Ok(Box::new(crate::ownership::Lease::take(
-                    &path,
-                    kvalah_scheduler::Workload::Training,
-                )?))
+            .fence_execution(Arc::new(move |workload| {
+                Ok(Box::new(crate::ownership::Lease::take(&path, workload)?))
             }))
             .map_err(worker_error)?;
-        if state.preferences.setup.mock_ready() {
+        if compute_configured {
             let preflight = &state.preferences.setup.preflight;
             runtime
                 .bind_local_preflight(
@@ -362,7 +403,8 @@ impl DesktopCompute {
         }
         let run = participation.enabled
             && participation.has_consent()
-            && state.preferences.setup.mock_ready();
+            && ((state.preferences.setup.mock_ready() && participation.compute_allowed())
+                || participation.storage_allowed());
         if state.worker.is_none() && run {
             self.connect_worker(app, state, None).await?;
         }
@@ -374,6 +416,21 @@ impl DesktopCompute {
             worker.runtime.refresh_connection();
         }
         Ok(())
+    }
+
+    pub(in crate::http) async fn restore_storage(&self, app: &App) {
+        let mut state = self.inner.lock().await;
+        let participation = &state.preferences.participation;
+        if state.preferences.enabled
+            && participation.enabled
+            && participation.storage_allowed()
+            && let Err(error) = self.reconcile_participation(app, &mut state).await
+        {
+            eprintln!(
+                "Native Worker restore: {}",
+                error.code.unwrap_or("UNAVAILABLE")
+            );
+        }
     }
 
     pub(super) async fn participation_action(
@@ -455,6 +512,13 @@ impl DesktopCompute {
             }
             "consent/accept" => {
                 prepare = prefs.participation.accept(input, &prefs.policy)?;
+                if prefs.participation.storage_allowed()
+                    != state.preferences.participation.storage_allowed()
+                    || prefs.participation.compute_allowed()
+                        != state.preferences.participation.compute_allowed()
+                {
+                    state.stop_worker().await.map_err(|_| unavailable())?;
+                }
                 if prepare {
                     prefs.setup.requested = true;
                 }
@@ -463,6 +527,7 @@ impl DesktopCompute {
                 state.cancel_setup();
                 if let Some(worker) = &state.worker {
                     worker.runtime.enable_locally(false);
+                    worker.runtime.revoke_storage();
                 }
                 prefs.participation.revoke();
                 prefs.setup.clear_request();

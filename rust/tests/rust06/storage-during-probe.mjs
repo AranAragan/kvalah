@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pairingString } from '../../../compute/worker/client.mjs';
-import { eventually, lab } from '../rust04/lab.mjs';
+import { eventually, keys as coordinatorIdentity, lab } from '../rust04/lab.mjs';
 import { rustWorker, testIdentity, workerConfig } from '../rust05/worker-lab.mjs';
 
 const [coordinator, executable, python, output] = process.argv.slice(2);
@@ -100,9 +100,92 @@ for line in sys.stdin:
 }
 
 const coo = await lab(coordinator, path.join(directory, 'coordinator'));
+async function independentStorage(coo) {
+  const root = path.join(directory, 'independent');
+  fs.mkdirSync(root);
+  const keys = testIdentity();
+  const file = path.join(root, 'artifact.synth');
+  const data = Buffer.alloc(3 * 2**20, 7);
+  const chunk = 256 * 1024;
+  fs.writeFileSync(file, data);
+  const artifact = await coo.command({op:'storage_publish',file,chunk_bytes:chunk});
+  assert.equal(artifact.artifact, createHash('sha256').update(data).digest('hex'));
+  const config = {...workerConfig(python), python:'', python_root:'',
+    storage_opt_in:true, disk_available_bytes:0,
+    fusion_model:{directory:path.join(root,'missing-model'),files_digest:artifact.artifact,max_context:96},
+    policy:{gpu_target_pct:0}};
+  const sample = {on_battery:false,idle_s:1200,memory_pressure:'normal',
+    ram_available_bytes:2**31 + 32*2**20};
+  const profile = path.join(root, 'profile');
+  const {code} = await coo.command({op:'pair',alias:'Separate roles'});
+  const worker = await rustWorker(executable,profile,{keys,config,pairing:pairingString({...coo,code}),sample:()=>sample});
+  const device = () => coo.command({op:'device',device:keys.device});
+  try {
+    await coo.command({op:'approve',device:keys.device});
+    await eventually(async()=> (await device()).capabilities?.storage_delivery_v1, 'signed Storage capability');
+    const task = await coo.command({op:'storage_enqueue',device:keys.device,
+      artifact:artifact.artifact,layout:artifact.layout,window:{grant_ms:13000,lease_ms:22000,job_ms:90000}});
+    const unknown=await eventually(async()=>{
+      const status=await worker.sample();
+      return status.connected&&status.transfer_blocking_reason==='sensor_unavailable_game'&&status;
+    },'gentle retains the unknown game hold');
+    assert.equal(unknown.storage_ready,false);
+    assert.equal(unknown.runtime_error,'SETUP_REQUIRED');
+    assert.equal((await coo.command({op:'storage_status',id:task.id})).state,'pending');
+    sample.game=false;
+    sample.memory_pressure='warning';
+    const partial=await eventually(async()=>{
+      const status=await worker.sample();
+      return status.storage_delivery?.phase==='downloading'&&status.storage_delivery.durable_bytes>=chunk&&status;
+    },'durable signed download with GPU duty zero during memory warning',25000);
+    assert.equal(partial.ready,false);
+    assert.equal(partial.python_pid,null);
+    assert.equal(partial.storage_ready,true);
+    assert.equal(partial.compute_blocking_reason,'memory_warning');
+    sample.ram_available_bytes=2**31 + 2**20;
+    const held=await eventually(async()=>{
+      const status=await worker.sample();
+      return status.transfer_blocking_reason==='low_memory'&&status.storage_delivery?.error==='PAUSED'&&status;
+    },'active transfer pauses when the actual buffer cannot fit',10000);
+    assert.ok(held.storage_delivery.durable_bytes >= partial.storage_delivery.durable_bytes);
+    sample.ram_available_bytes=2**31 + 32*2**20;
+    sample.memory_pressure='normal';
+    sample.vram_total_bytes=8*2**30;
+    sample.vram_used_bytes=8*2**30-64*2**20;
+    await worker.command({op:'pause',value:true});
+    const paused=await worker.sample();
+    assert.equal(paused.transfer_blocking_reason,'manual_pause');
+    assert.equal(paused.storage_ready,false);
+    await worker.command({op:'pause',value:false});
+    const complete=await eventually(async()=>{
+      const status=await worker.sample();
+      return status.storage_delivery?.phase==='committed'&&status;
+    },'physical volume admission resumes the verified prefix and commits',55000);
+    assert.equal(complete.storage_delivery.artifact,artifact.artifact);
+    assert.equal(complete.storage_delivery.durable_bytes,data.length);
+    assert.ok(complete.storage_delivery.reused.length>=1);
+    const requested=complete.storage_delivery.events.filter(event=>event.event==='requested');
+    for(const entry of requested)assert.ok(!complete.storage_delivery.reused.includes(entry.index));
+    const disk=complete.storage_delivery.events.find(event=>event.event==='disk_admission');
+    assert.ok(disk.additional_bytes<data.length);
+    assert.equal(complete.training_invocations,0);
+    assert.equal(complete.python_pid,null);
+    report.push({timing:'independent-gentle',sha256:artifact.artifact,
+      bytes:data.length,manual_pause:paused.transfer_blocking_reason,unknown_game:unknown.transfer_blocking_reason,
+      warm_reused:complete.storage_delivery.reused,volume:disk,worker_peak_rss_bytes:complete.worker_peak_rss_bytes,
+      worker_cpu_us:complete.worker_cpu_us,optimizer_steps:complete.optimizer_steps,vram_free_on_resume_bytes:64*2**20,
+      staged_events:complete.storage_delivery.events});
+  } finally {
+    await worker.stop();
+  }
+}
+
 try {
   await run(coo, 'before-start');
   await run(coo, 'periodic');
+  const paced=await lab(coordinator,path.join(directory,'paced-coordinator'),{identity:{...coordinatorIdentity(),
+    loopback_rate_bps:2_000_000}});
+  try{await independentStorage(paced);}finally{await paced.stop();}
   fs.writeFileSync(output, JSON.stringify({ status: 'PASS', cases: report }, null, 2) + '\n');
 } finally {
   await coo.stop();

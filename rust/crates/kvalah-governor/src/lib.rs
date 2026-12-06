@@ -10,7 +10,7 @@ pub use resources::{Demand, ResourcePermit, Resources};
 
 use broker::Broker;
 use kvalah_core::{ErrorCode, KvalahError, Result};
-use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, admit};
+use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, Workload, admit};
 use policy::GIB;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -211,6 +211,9 @@ impl Governor {
     }
 
     pub fn enable_locally(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
         self.enabled = enabled;
         self.revoke(if enabled {
             State::ResumeRequested
@@ -220,6 +223,9 @@ impl Governor {
     }
 
     pub fn pause_locally(&mut self, value: bool) {
+        if self.manual_pause == value {
+            return;
+        }
         self.manual_pause = value;
         self.revoke(if value {
             State::PauseRequested
@@ -354,7 +360,9 @@ impl Governor {
         self.broker.reap(at.monotonic_ms);
         let blocked = self.block_reason(at, phase, local_action, network);
         if blocked.is_some() && phase != Phase::Network {
-            self.revoke(State::Paused);
+            // A compute-only hold must not revoke independent transfer reservations.
+            self.broker.revoke_compute();
+            self.state = State::Paused;
         } else if phase != Phase::Network && blocked.is_none() {
             self.state = if self.broker.busy() {
                 State::Running
@@ -367,6 +375,55 @@ impl Governor {
         Decision {
             run: blocked.is_none(),
             reason: blocked,
+        }
+    }
+
+    /// Report compute admission without yielding an already-held permit.
+    pub fn observe_admission(&mut self, at: Moment) -> Decision {
+        self.advance_day(at.day);
+        let reason = self.block_reason(at, Phase::Admission, false, None);
+        Decision {
+            run: reason.is_none(),
+            reason,
+        }
+    }
+
+    /// Admission and liveness for remotely assigned, CPU-only transfers.
+    /// The existing RAM floor applies to all workloads.
+    pub fn transfer_decision(&mut self, at: Moment, buffer_bytes: u64) -> Decision {
+        let gate = self.decide(at, Phase::Network, false, Some(Network::Lan));
+        let reason = gate.reason.or_else(|| {
+            if self.admin_pause {
+                Some(Reason::AdminPause)
+            } else if !self.online {
+                Some(Reason::CoordinatorOffline)
+            } else if self.policy.strict_activity {
+                Some(Reason::StrictOperationUnbounded)
+            } else {
+                self.ram_floor(at, buffer_bytes)
+            }
+        });
+        Decision {
+            run: reason.is_none(),
+            reason,
+        }
+    }
+
+    fn ram_floor(&self, at: Moment, buffer_bytes: u64) -> Option<Reason> {
+        let reserve = (self.policy.min_free_ram_gib * GIB as f64).ceil() as u64;
+        let required = reserve.saturating_add(buffer_bytes);
+        if required == 0 {
+            return None;
+        }
+        let ram = self
+            .sensors
+            .ram_available_bytes
+            .zip(self.sensors.ram_observed_at)
+            .filter(|(_, t)| at.wall_ms.checked_sub(*t).is_some_and(|age| age <= 20_000));
+        match ram {
+            None => Some(Reason::SensorUnavailableMemory),
+            Some((free, _)) if free < required => Some(Reason::LowMemory),
+            _ => None,
         }
     }
 
@@ -427,17 +484,8 @@ impl Governor {
             return Some(MemoryRecovering);
         }
         if matches!(phase, Phase::Admission | Phase::Resident | Phase::Preflight) {
-            if p.min_free_ram_gib > 0.0 {
-                let ram = s
-                    .ram_available_bytes
-                    .zip(s.ram_observed_at)
-                    .filter(|(_, t)| at.wall_ms.checked_sub(*t).is_some_and(|age| age <= 20_000));
-                let Some((free, _)) = ram else {
-                    return Some(SensorUnavailableMemory);
-                };
-                if (free as f64) < p.min_free_ram_gib * GIB as f64 {
-                    return Some(LowMemory);
-                }
+            if let Some(reason) = self.ram_floor(at, 0) {
+                return Some(reason);
             }
             if s.vram_total_bytes
                 .zip(s.vram_used_bytes)
@@ -503,7 +551,7 @@ impl Governor {
         } else if p.strict_activity {
             return Some(StrictOperationUnbounded);
         }
-        if p.gpu_target_pct == 0 {
+        if online_compute && p.gpu_target_pct == 0 {
             return Some(GpuZero);
         }
         if p.cpu_target_pct == 0 {
@@ -550,7 +598,33 @@ impl Governor {
         capacity: Resources,
         at: Moment,
     ) -> Result<ResourcePermit> {
-        if !self.decide(at, Phase::Admission, false, None).run
+        if request.requirement.workload == Workload::ModelTransfer {
+            if demand.resources.gpu_slots != 0
+                || demand.resources.vram_bytes != 0
+                || demand.resources.unified_bytes != 0
+                || demand.resident_model.is_some()
+                || request.requirement.runtime.is_some()
+                || request.requirement.model.is_some()
+                || request.requirement.calibration.is_some()
+                || request.requirement.vram_bytes != 0
+            {
+                return Err(KvalahError::new(
+                    ErrorCode::InvalidSchema,
+                    "transfer permit cannot authorize GPU work",
+                ));
+            }
+            let gate = self.transfer_decision(at, demand.resources.ram_bytes);
+            if let Some(reason) = gate.reason {
+                return Err(KvalahError::new(
+                    if reason == Reason::TrafficCap {
+                        ErrorCode::TrafficCap
+                    } else {
+                        ErrorCode::Paused
+                    },
+                    format!("transfer admission: {reason:?}"),
+                ));
+            }
+        } else if !self.decide(at, Phase::Admission, false, None).run
             || at.monotonic_ms < self.throttle_until
         {
             return Err(KvalahError::new(
@@ -578,13 +652,27 @@ impl Governor {
     }
 
     pub fn resource_active(&mut self, permit: &ResourcePermit, at: Moment) -> bool {
-        self.decide(at, Phase::Compute, false, None).run
-            && self.broker.resource_active(permit, at.monotonic_ms)
+        if !self.broker.resource_active(permit, at.monotonic_ms) {
+            return false;
+        }
+        if permit.workload == Workload::ModelTransfer {
+            let buffer = self
+                .broker
+                .demand(permit)
+                .expect("active reservation")
+                .resources
+                .ram_bytes;
+            self.transfer_decision(at, buffer).run
+        } else {
+            self.decide(at, Phase::Compute, false, None).run
+        }
     }
 
     pub fn renew_resources(&mut self, permit: &ResourcePermit, at: Moment, deadline: u64) -> bool {
-        self.broker
-            .renew_resources(permit, at.monotonic_ms, deadline)
+        (permit.workload != Workload::ModelTransfer || self.resource_active(permit, at))
+            && self
+                .broker
+                .renew_resources(permit, at.monotonic_ms, deadline)
     }
 
     pub fn resident_model(&self, permit: &ResourcePermit) -> Option<kvalah_core::Sha256Digest> {

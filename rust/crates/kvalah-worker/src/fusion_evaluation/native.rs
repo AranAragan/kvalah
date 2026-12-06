@@ -42,11 +42,10 @@ impl EvaluationModel {
 
 pub(crate) struct NativeLane {
     pub model: EvaluationModel,
-    outbox: FileOutbox,
 }
 
 impl NativeLane {
-    pub fn open(model: &EvaluationModel, store: &crate::Store) -> Result<Self> {
+    pub fn open(model: &EvaluationModel) -> Result<Self> {
         let platform = match model.backend {
             Backend::Cuda => cfg!(windows),
             Backend::Mlx => cfg!(all(target_os = "macos", target_arch = "aarch64")),
@@ -64,7 +63,6 @@ impl NativeLane {
         }
         Ok(Self {
             model: model.clone(),
-            outbox: store.evaluation_outbox()?,
         })
     }
 
@@ -237,12 +235,6 @@ impl Worker {
             return Ok(2_000);
         }
         let session = self.session()?;
-        if let Some(entry) = lane.outbox.pending()?.into_iter().next() {
-            self.deliver_evaluation(&lane.outbox, &session, entry)
-                .await?;
-            self.phase("IDLE", None);
-            return Ok(250);
-        }
         let sample = self.evaluation_sample(lane)?;
         self.install_sensors(sample.sensors);
         if !self
@@ -269,11 +261,7 @@ impl Worker {
         self.phase("PREPARING", Some(id.to_string()));
         let result = self.native_evaluation(lane, &job, &id, &session).await;
         match result {
-            Ok(entry) => {
-                if let Some(entry) = entry {
-                    self.deliver_evaluation(&lane.outbox, &session, entry)
-                        .await?;
-                }
+            Ok(_) => {
                 self.phase("IDLE", None);
                 Ok(250)
             }
@@ -297,6 +285,31 @@ impl Worker {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn drain_native_evaluation(&self) -> Result<bool> {
+        let Some(outbox) = &self.evaluation_outbox else {
+            return Ok(false);
+        };
+        if !self.remote.evaluation.load(Ordering::Acquire) || !self.snapshot().delivery_ready {
+            return Ok(false);
+        }
+        let Some(entry) = outbox.pending()?.into_iter().next() else {
+            return Ok(false);
+        };
+        let session = self.session()?;
+        let job = entry.key.to_string();
+        let buffer = (8 << 20) + 4 * entry.bytes.min(MIB);
+        self.fenced(
+            kvalah_scheduler::Workload::ModelTransfer,
+            self.with_delivery_permit(
+                &job,
+                buffer,
+                self.deliver_evaluation(outbox, &session, entry),
+            ),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn native_evaluation(
@@ -352,7 +365,8 @@ impl Worker {
             started.elapsed(),
             self.remote.now(),
         )?;
-        self.journal_evaluation(&lane.outbox, job, id, record)
+        let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
+        self.journal_evaluation(outbox, job, id, record)
     }
 
     async fn keep_evaluation(

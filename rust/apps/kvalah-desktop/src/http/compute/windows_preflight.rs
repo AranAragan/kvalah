@@ -73,7 +73,8 @@ fn current(device: &NvidiaGpu, governor: &mut Governor, started: Instant) -> Api
     }
     sensors.temperature_c = Some(f64::from(gpu.temperature_c));
     sensors.vram_total_bytes = Some(gpu.total_bytes);
-    // NVML free includes memory reserved by the graphics driver.
+    // NVML free is the reported device-wide free memory. Apply the user's
+    // reserve once and keep this separate from process allocator metrics.
     sensors.vram_used_bytes = Some(gpu.total_bytes - gpu.free_bytes);
     governor.set_sensors(sensors);
     preparation::verify_policy(governor, preparation::moment(started), Phase::Preflight)?;
@@ -120,38 +121,75 @@ fn footprint(recipe: &Recipe, detected: &Value, model: &Model) -> ApiResult<Foot
             intermediate: detected["intermediate"].as_u64(),
         },
         mask.as_deref(),
-        0,
     )
     .map_err(bridge_error)
 }
 
-fn allowance(sample: Sample, policy: &Policy, footprint: &Footprint) -> ApiResult<u64> {
+fn allowance(
+    sample: Sample,
+    policy: &Policy,
+    footprint: &Footprint,
+    uuid: &str,
+    stage: &str,
+    now: u64,
+) -> ApiResult<Value> {
     let ram_reserve = (policy.min_free_ram_gib * GIB).ceil() as u64;
     let vram_reserve = (policy.min_free_vram_gib * GIB).ceil() as u64;
-    if sample.ram.available_bytes.saturating_sub(ram_reserve) < footprint.ram {
-        return Err(bridge_error(KvalahError::new(
-            ErrorCode::Paused,
-            format!(
-                "Windows CUDA RAM available={} bytes, reserve={} bytes, required={} bytes",
-                sample.ram.available_bytes, ram_reserve, footprint.ram
-            ),
-        )));
+    let worker_cap = policy.max_worker_mem_gib.map(|v| (v * GIB) as u64);
+    let ram_budget = sample.ram.available_bytes.saturating_sub(ram_reserve);
+    let vram_budget = sample
+        .gpu
+        .free_bytes
+        .saturating_sub(vram_reserve)
+        .min(worker_cap.unwrap_or(u64::MAX));
+    let required_vram = footprint.vram.max(768 << 20);
+    let age = now.checked_sub(sample.at);
+    let diagnostics = json!({
+        "stage":stage,"requirement_source":"static_estimate","device_uuid":uuid,
+        "observed_at":sample.at,"sample_age_ms":age,"max_sample_age_ms":FRESH_MS,
+        "vram":{"sample_source":"nvml","total_bytes":sample.gpu.total_bytes,"free_bytes":sample.gpu.free_bytes,
+            "used_bytes":sample.gpu.used_bytes,"reserve_bytes":vram_reserve,"worker_cap_bytes":worker_cap,
+            "budget_bytes":vram_budget,"required_bytes":required_vram},
+        "ram":{"total_bytes":sample.ram.total_bytes,"free_bytes":sample.ram.available_bytes,
+            "reserve_bytes":ram_reserve,"budget_bytes":ram_budget,"required_bytes":footprint.ram},
+        "footprint":footprint,"gpu_target_pct":policy.gpu_target_pct,"policy_revision":policy.revision,
+        "workload_executed":false,
+    });
+    if age.is_none_or(|ms| ms > FRESH_MS) {
+        return Err(ApiError {
+            diagnostics: Some(diagnostics),
+            ..telemetry()
+        });
     }
-    let limit = sample.gpu.free_bytes.saturating_sub(vram_reserve).min(
-        policy
-            .max_worker_mem_gib
-            .map_or(u64::MAX, |v| (v * GIB) as u64),
-    );
-    if limit < footprint.vram || limit < 768 << 20 {
-        return Err(bridge_error(KvalahError::new(
-            ErrorCode::Paused,
-            format!(
-                "Windows CUDA free={} bytes, reserve={} bytes, budget={} bytes, required={} bytes",
-                sample.gpu.free_bytes, vram_reserve, limit, footprint.vram
-            ),
-        )));
+    for (memory, available, reserve, budget, required) in [
+        (
+            "RAM",
+            sample.ram.available_bytes,
+            ram_reserve,
+            ram_budget,
+            footprint.ram,
+        ),
+        (
+            "VRAM",
+            sample.gpu.free_bytes,
+            vram_reserve,
+            vram_budget,
+            required_vram,
+        ),
+    ] {
+        if budget < required {
+            return Err(ApiError {
+                diagnostics: Some(diagnostics),
+                ..bridge_error(KvalahError::new(
+                    ErrorCode::Paused,
+                    format!(
+                        "Windows CUDA {memory}: free={available} bytes, reserve={reserve} bytes, budget={budget} bytes, static required={required} bytes"
+                    ),
+                ))
+            });
+        }
     }
-    Ok(limit)
+    Ok(diagnostics)
 }
 
 struct Observed {
@@ -226,7 +264,7 @@ pub(super) async fn prepare(
     preparation::run_local(context, config, Workload::Training, true, stop, move |sidecar, governor, started, stop| {
         let device = NvidiaGpu::open(&uuid).map_err(|_| telemetry())?;
         let initial = current(&device, governor, started)?;
-        allowance(initial, &policy, &estimated)?;
+        allowance(initial, &policy, &estimated, &uuid, "before_runtime_probe", clock())?;
         super::mlx_preflight::trace(started, "native_runtime", json!({"state":"start",
             "ram_available_bytes":initial.ram.available_bytes,"vram_free_bytes":initial.gpu.free_bytes}));
         let probe = preparation::wait(
@@ -239,7 +277,8 @@ pub(super) async fn prepare(
                 && identity::hash_package(&package).is_ok_and(|hash| probe["package_sha256"] == hash))
             .ok_or_else(|| domain(ErrorCode::RuntimeMismatch, "CUDA runtime or physical GPU changed after verification"))?;
         let fresh = current(&device, governor, started)?;
-        let limit = allowance(fresh, &policy, &estimated)?;
+        let admission = allowance(fresh, &policy, &estimated, &uuid, "before_model_load", clock())?;
+        let limit = admission["vram"]["budget_bytes"].as_u64().ok_or_else(invalid)?;
         super::mlx_preflight::trace(started, "native_runtime", json!({"state":"end",
             "ram_available_bytes":fresh.ram.available_bytes,"vram_free_bytes":fresh.gpu.free_bytes}));
         let mut frame = recipe.frame;
@@ -248,7 +287,9 @@ pub(super) async fn prepare(
         let binding = json!({
             "model_files_digest":model.files_digest,"architecture_sha256":detected["architecture_sha256"],
             "tokenizer_sha256":detected["tokenizer_sha256"],"runtime_fingerprint":verified["fingerprint"],
-            "source_revision":detected["source_revision"],
+            "source_repo":detected["source_repo"],"source_revision":detected["source_revision"],
+            "measurement_contract":"cuda-training-memory/1",
+            "residencies":["cold","warm"],"batch_rows":1,
             "backend":"cuda","variant_id":"cuda-nf4","quantization":"nf4-double-quant",
             "cuda_device_uuid":uuid,"precision":probe["precision"],"context":frame["max_length"],
             "expert":frame["expert"],"training":frame["training"],
@@ -297,6 +338,7 @@ pub(super) async fn prepare(
             "ram_available_bytes":fresh.ram.available_bytes,"total_ram_bytes":fresh.ram.total_bytes,
             "vram_free_bytes":fresh.gpu.free_bytes,"observed_at":fresh.at,
             "policy_revision":policy.revision,"gpu_target_pct":policy.gpu_target_pct,
+            "diagnostics":admission,
         });
         result["recorded_at"] = json!(at);
         result["at"] = json!(at);
@@ -371,16 +413,46 @@ mod tests {
             vram: 4 << 30,
             unified_memory: None,
         };
-        assert!(allowance(sample, &policy, &needs).is_ok_and(|n| n == 9 << 29));
+        let admit = |sample, policy: &Policy, needs: &Footprint| {
+            allowance(
+                sample,
+                policy,
+                needs,
+                "device-uuid",
+                "before_runtime_probe",
+                2,
+            )
+        };
+        let accepted = admit(sample, &policy, &needs).unwrap();
+        assert_eq!(accepted["vram"]["budget_bytes"], 9_u64 << 29);
         let capped = Policy {
             max_worker_mem_gib: Some(3.0),
             ..policy.clone()
         };
-        assert!(allowance(sample, &capped, &needs).is_err());
+        let denied = admit(sample, &capped, &needs)
+            .unwrap_err()
+            .diagnostics
+            .unwrap();
+        assert_eq!(denied["vram"]["budget_bytes"], 3_u64 << 30);
+        assert_eq!(denied["requirement_source"], "static_estimate");
+        assert_eq!(denied["workload_executed"], false);
         needs.vram = 5 << 30;
-        assert!(allowance(sample, &policy, &needs).is_err());
+        assert!(admit(sample, &policy, &needs).is_err());
         needs.vram = 4 << 30;
         needs.ram = 7 << 30;
-        assert!(allowance(sample, &policy, &needs).is_err());
+        assert!(admit(sample, &policy, &needs).is_err());
+        assert_eq!(
+            allowance(
+                sample,
+                &policy,
+                &needs,
+                "device-uuid",
+                "before_runtime_probe",
+                FRESH_MS + 2
+            )
+            .unwrap_err()
+            .code,
+            Some("MEMORY_TELEMETRY"),
+        );
     }
 }

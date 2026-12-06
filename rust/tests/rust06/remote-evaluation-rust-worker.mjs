@@ -50,6 +50,7 @@ async function run(engine){
   let worker, rust, node, dataset, admin;
   const keys=testIdentity(), workerDir=path.join(directory,'worker');
   const config=workerConfig(python);
+  config.storage_opt_in=engine==='Rust';
   config.capacity={...config.capacity,ram_bytes:10*gb,vram_bytes:8*gb,gpu_slots:1};
   const sample=()=>({...sensors(),ram_available_bytes:10*gb,vram_total_bytes:12*gb,vram_used_bytes:4*gb,temperature_c:52});
   try{
@@ -113,17 +114,39 @@ async function run(engine){
     assert.equal(sha256(bytes),before.payload_sha256);
     assert.ok(verifyJSON(pre.worker_signing_key,persisted.record,persisted.signature));
     await worker.stop();
+    const storageCoexistence=[];
+    async function verifyStorage(preflightOk,tag){
+      const device=await eventually(async()=>{
+        const current=await rust.command({op:'device',device:keys.device});
+        return current.capabilities?.storage_delivery_v1===true&&
+          current.capabilities?.fusion_evaluation_v1===preflightOk&&current;
+      },`signed Storage and Evaluation heartbeat (${tag})`);
+      assert.equal(device.capabilities.preflight_ok,preflightOk);
+      const file=path.join(directory,`storage-${tag}`);
+      fs.writeFileSync(file,Buffer.alloc(64*1024,preflightOk?2:1));
+      const artifact=await rust.command({op:'storage_publish',file,chunk_bytes:256*1024});
+      const task=await rust.command({op:'storage_enqueue',device:keys.device,artifact:artifact.artifact,layout:artifact.layout,
+        window:{grant_ms:13000,lease_ms:22000,job_ms:60000}});
+      await eventually(async()=> (await rust.command({op:'storage_status',id:task.id})).state==='completed',`Storage commit (${tag})`);
+      storageCoexistence.push({tag,preflight_ok:preflightOk,sha256:artifact.artifact});
+    }
     if(privateBind&&rust){
       const identity=rust.identity,port=Number(new URL(rust.endpoint).port);
       await rust.crash();
       rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity,port});
       await rust.command({op:'enable_evaluation'});
     }
+    if(rust){
+      worker=await rustWorker(binary,workerDir,{keys,config:{...config,python:''},evaluationFixture,sample});
+      await verifyStorage(false,'evaluation-unready');
+      await worker.stop();
+    }
     worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
     await eventually(async()=>{
       const s=await worker.sample();
       return s.committed===1 && meta().state==='committed';
     },'Rust Worker reconciles committed preflight using a replacement session',30000);
+    if(rust)await verifyStorage(true,'evaluation-recovered');
     assert.equal((await admin.snapshot(preflight.id)).attempts.length,1);
     assert.ok((await admin.trust(calibration)).trusted_at);
     const holdout=await start({operation:'evaluate',split:'test'});
@@ -149,7 +172,7 @@ async function run(engine){
     assert.equal(receipt.record.rows_sha256,assignment.manifest.rows_sha256);
     assert.equal(observed.run.result.passes[0].nll,2);
     assert.equal(observed.run.result.passes[0].supervised_tokens,dataset.tokens);
-    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,
+    result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,storageCoexistence,
       coordinator_restart:!!privateBind&&engine==='Rust',bind:privateBind?'private_ipv4':'loopback',exact_tokens:dataset.tokens});
   }finally{
     await worker?.stop();

@@ -158,32 +158,56 @@ fn mlx_sample(at: u64) -> Result<EvaluationSample> {
     })
 }
 
+pub(super) fn transfer_sensors(at: u64) -> Result<Sensors> {
+    #[cfg(windows)]
+    {
+        cpu_sensors(at)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(mlx_sample(at)?.sensors)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = at;
+        Err(unavailable())
+    }
+}
+
+#[cfg(windows)]
+fn cpu_sensors(at: u64) -> Result<Sensors> {
+    use kvalah_platform::windows_sensors;
+    let ram = windows_sensors::memory().map_err(|_| unavailable())?;
+    let a = windows_sensors::activity();
+    Ok(Sensors {
+        on_battery: a.on_battery,
+        battery_pct: a.battery_pct,
+        idle_s: a.idle_s,
+        game: a.game,
+        fullscreen: a.fullscreen,
+        memory_pressure: Some(if ram.low {
+            MemoryPressure::Critical
+        } else {
+            MemoryPressure::Normal
+        }),
+        ram_available_bytes: Some(ram.available_bytes),
+        ram_observed_at: Some(at),
+        ..Default::default()
+    })
+}
+
 #[cfg(windows)]
 fn cuda_sample(uuid: Option<&str>, at: u64) -> Result<EvaluationSample> {
-    use kvalah_platform::windows_sensors::{self, NvidiaGpu};
+    use kvalah_platform::windows_sensors::NvidiaGpu;
     let gpu = NvidiaGpu::open(uuid.ok_or_else(unavailable)?)
         .and_then(|gpu| gpu.sample())
         .map_err(|_| unavailable())?;
-    let ram = windows_sensors::memory().map_err(|_| unavailable())?;
-    let a = windows_sensors::activity();
     Ok(EvaluationSample {
         sensors: Sensors {
-            on_battery: a.on_battery,
-            battery_pct: a.battery_pct,
-            idle_s: a.idle_s,
-            game: a.game,
-            fullscreen: a.fullscreen,
             temperature_c: Some(f64::from(gpu.temperature_c)),
-            memory_pressure: Some(if ram.low {
-                MemoryPressure::Critical
-            } else {
-                MemoryPressure::Normal
-            }),
-            ram_available_bytes: Some(ram.available_bytes),
-            ram_observed_at: Some(at),
             vram_total_bytes: Some(gpu.total_bytes),
             vram_used_bytes: Some(gpu.total_bytes - gpu.free_bytes),
-            ..Default::default()
+            ..cpu_sensors(at)?
         },
         unified: None,
     })

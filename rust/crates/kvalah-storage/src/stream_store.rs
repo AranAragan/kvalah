@@ -16,6 +16,8 @@ use std::{
 const LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 8192;
 const MAX_LEDGER: u64 = 1024 * 1024;
+// One atomic replacement of the bounded ledger and room for filesystem metadata.
+const DISK_HEADROOM: u64 = 2 * MAX_LEDGER;
 const ALLOWED_PART_BYTES: [u64; 5] = [256 << 10, 512 << 10, 1024 << 10, 2048 << 10, 4096 << 10];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,8 +167,19 @@ pub struct StreamTimings {
 
 #[derive(Clone, Copy, Debug)]
 pub enum StreamEvent {
-    Reused { index: usize, bytes: u64 },
-    Durable { index: usize, bytes: u64 },
+    Reused {
+        index: usize,
+        bytes: u64,
+    },
+    Durable {
+        index: usize,
+        bytes: u64,
+    },
+    DiskAdmission {
+        additional_bytes: u64,
+        available_bytes: u64,
+        headroom_bytes: u64,
+    },
 }
 
 type Observer = Box<dyn Fn(StreamEvent) + Send>;
@@ -175,6 +188,21 @@ type Observer = Box<dyn Fn(StreamEvent) + Send>;
 struct ReceiveHooks<'a> {
     observe: Option<&'a dyn Fn(StreamEvent)>,
     admit: Option<&'a dyn Fn(u64) -> Result<()>>,
+}
+
+fn check_volume_space(lock: &File, additional: u64) -> Result<u64> {
+    let available = kvalah_platform::volume_space(lock)
+        .map_err(io_error)?
+        .available;
+    let available = u64::try_from(available).unwrap_or(u64::MAX);
+    let required = additional.saturating_add(DISK_HEADROOM);
+    if available < required {
+        return Err(kvalah_core::KvalahError::new(
+            ErrorCode::DiskSpace,
+            format!("staging requires {required} additional bytes, {available} available"),
+        ));
+    }
+    Ok(available)
 }
 
 pub(crate) fn timed<T>(elapsed: Option<&mut f64>, operation: impl FnOnce() -> T) -> T {
@@ -575,7 +603,16 @@ impl StreamStore {
                     Err(e) => return Err(e),
                 }
             }
-            admit(layout.bytes - reused)?;
+            // The verified parts already occupy disk. Hard-link publication
+            // does not allocate another copy. Charge unverified holes and replacements.
+            let additional = layout.bytes - reused;
+            let available = check_volume_space(&lock, additional)?;
+            observe(StreamEvent::DiskAdmission {
+                additional_bytes: additional,
+                available_bytes: available,
+                headroom_bytes: DISK_HEADROOM,
+            });
+            admit(additional)?;
         }
         match self.check_quota(layout, &ledger_name) {
             Err(e)
@@ -647,6 +684,11 @@ impl StreamStore {
                     ErrorCode::ChunkRetry,
                     "streamed artifact part digest differs",
                 ));
+            }
+            if hooks.admit.is_some() {
+                // A process on the same volume can consume free space in flight.
+                // Leave the previous durable ledger intact if the write cannot fit.
+                check_volume_space(&lock, part.bytes)?;
             }
             timed(timings.as_deref_mut().map(|p| &mut p.write_ms), || {
                 file.seek(SeekFrom::Start(offset))?;

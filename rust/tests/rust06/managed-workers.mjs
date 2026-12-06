@@ -128,12 +128,16 @@ try{
     sample=async()=>{const s=await client.sample();return {ready:s.ready,phase:s.phase,steps:s.optimizer_steps,invocations:s.training_invocations,
       accepted:s.accepted,committed:s.committed,reason:s.last_error,runtime_error:s.runtime_error,fault:s.injected_fault,
       download_renew_retries:s.download_renew_retries,journal_bytes:s.journal_bytes,artifact_bytes:s.staged_received_bytes,
-      bytes_out:s.bytes_out,connected:s.connected,cancelled_uploads:s.fusion_upload_consent_cancellations};};
+      bytes_out:s.bytes_out,connected:s.connected,python_pid:s.python_pid,
+      cancelled_uploads:s.fusion_upload_consent_cancellations};};
     recover=async()=>{
       const before=await sample();if(!before.fault)return false;
       assert.equal(before.fault,'after_commit');assert.equal(before.invocations,1);assert.equal(before.steps,training.local_steps);
       result.before_ack=before;
-      await client.stop();client=await rustWorker(workerBin,local,{keys,config});dropped=true;return true;
+      await client.stop();
+      client=await rustWorker(workerBin,local,{keys,config:{...config,
+        python:'',fusion_model:{...config.fusion_model,directory:path.join(local,'missing-model')}}});
+      dropped=true;return true;
     };
     }
   }else{
@@ -245,6 +249,15 @@ try{
     }
     if(recover&&!dropped&&await recover())return false;
     const delivered=(physical||dropped&&worker.accepted===1)&&['EVALUATING','VALIDATED','REJECTED_QUALITY'].includes(row?.status);
+    if(delivered&&dropped&&implementation==='Rust'&&!physical){
+      assert.equal(worker.ready,false);
+      assert.equal(worker.python_pid,null);
+      assert.equal(worker.runtime_error,'SETUP_REQUIRED');
+      assert.equal(worker.invocations,0);
+      assert.equal(worker.steps,0);
+      result.delivery_only_reopen={runtime_error:worker.runtime_error,python_pid:worker.python_pid,steps:worker.steps,
+        accepted:worker.accepted,committed:worker.committed};
+    }
     return delivered&&(!withdrawConsent||worker.committed===1);
   // This combined diagnostic interrupts a PUT and watches a durable restart.
   // Its observer uses the existing 480-second physical fixture budget.

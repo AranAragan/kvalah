@@ -49,6 +49,7 @@ struct Startup {
     fixed_time: Option<u64>,
     replica: Option<Replica>,
     network: Option<PrivateLan>,
+    loopback_rate_bps: Option<u64>,
     bind_ip: Option<Ipv4Addr>,
 }
 
@@ -576,7 +577,20 @@ async fn run() -> Result<()> {
         }
         None => LocalServer::new(listener, cert, key, limits),
     }
-    .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?
+    .map_err(|_| error(ErrorCode::Unauthorized, "invalid laboratory TLS identity"))?;
+    let server = if let Some(rate) = startup.loopback_rate_bps {
+        if !bind.is_loopback() {
+            return Err(error(
+                ErrorCode::ForbiddenScope,
+                "fixture rate requires loopback",
+            ));
+        }
+        let traffic = TrafficController::new(rate, Pacing::Adaptive)
+            .map_err(|_| error(ErrorCode::InvalidSchema, "invalid fixture rate"))?;
+        server.with_traffic(traffic)
+    } else {
+        server
+    }
     // Retire the idle socket before the legacy Worker's 10-second heartbeat.
     .with_header_timeout(Duration::from_secs(8))
     .map_err(|_| {

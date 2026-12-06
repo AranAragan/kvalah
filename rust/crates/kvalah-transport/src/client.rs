@@ -82,7 +82,7 @@ fn pace_body(
     body: HttpBody,
     pacer: TrafficController,
     completion: Option<(usize, oneshot::Sender<()>)>,
-    released: Option<Arc<AtomicU64>>,
+    trace: Option<Arc<UploadFrames>>,
 ) -> HttpBody {
     let activity = pacer.track_body();
     let frames = futures_util::stream::try_unfold(
@@ -92,9 +92,15 @@ fn pace_body(
             Bytes::new(),
             completion,
             activity,
-            released,
+            trace,
+            None::<Instant>,
         ),
-        |(mut input, pacer, mut pending, mut completion, activity, released)| async move {
+        |(mut input, pacer, mut pending, mut completion, activity, trace, last_release)| async move {
+            if let Some((trace, last)) = trace.as_ref().zip(last_release) {
+                trace
+                    .poll_gap_us
+                    .fetch_add(last.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             while pending.is_empty() {
                 match input.try_next().await? {
                     Some(bytes) => pending = bytes,
@@ -102,10 +108,14 @@ fn pace_body(
                 }
             }
             let bytes = pending.len().min(pacer.frame_bytes());
+            let pacing_started = trace.as_ref().map(|_| Instant::now());
             pacer.send(bytes).await;
             let frame = Frame::data(pending.split_to(bytes));
-            if let Some(released) = released.as_ref() {
-                released.fetch_add(bytes as u64, Ordering::Relaxed);
+            if let Some((trace, started)) = trace.as_ref().zip(pacing_started) {
+                trace.released.fetch_add(bytes as u64, Ordering::Relaxed);
+                trace
+                    .pacing_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             if let Some((remaining, _)) = completion.as_mut() {
                 *remaining -= bytes.min(*remaining);
@@ -115,9 +125,18 @@ fn pace_body(
                     let _ = done.send(());
                 }
             }
+            let last_release = trace.as_ref().map(|_| Instant::now());
             Ok(Some((
                 frame,
-                (input, pacer, pending, completion, activity, released),
+                (
+                    input,
+                    pacer,
+                    pending,
+                    completion,
+                    activity,
+                    trace,
+                    last_release,
+                ),
             )))
         },
     );
@@ -208,7 +227,23 @@ pub struct Timings {
     pub headers: Duration,
     pub body: Duration,
     pub upload_body: Option<Duration>,
-    pub upload_ack_wait: Option<Duration>,
+    pub upload_confirmation: Option<Duration>,
+}
+
+#[derive(Default)]
+struct UploadFrames {
+    released: AtomicU64,
+    pacing_us: AtomicU64,
+    poll_gap_us: AtomicU64,
+}
+
+#[derive(Default)]
+struct ExchangeTrace {
+    exposed: Option<Arc<UploadFrames>>,
+    timing: Timings,
+    body_budget: Option<Duration>,
+    confirmation_budget: Option<Duration>,
+    reused: Option<bool>,
 }
 
 struct ReadLimits {
@@ -542,29 +577,37 @@ impl Client {
         let profile =
             read.managed_upload && std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
         let offered = req.body().bytes;
-        let released = profile.then(|| Arc::new(AtomicU64::new(0)));
+        let mut trace = ExchangeTrace {
+            exposed: profile.then(|| Arc::new(UploadFrames::default())),
+            ..ExchangeTrace::default()
+        };
         let result = tokio::select! {biased; _=self.closed.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)), _=cancel.cancelled()=>Err(TransportError::local(Diagnostic::Cancelled)),
-        result=self.exchange(channel,req,output,&id,read,released.clone())=>result};
+        result=self.exchange(channel,req,output,&id,read,&mut trace)=>result};
         if channel == Channel::Control
             && result.is_ok()
             && let Some(pacer) = &self.traffic
         {
             pacer.observe_control(started.elapsed());
         }
-        if let Some(released) = released {
-            let timing = result.as_ref().ok().map(|reply| reply.timings);
+        if let Some(frames) = trace.exposed {
+            let timing = trace.timing;
             let ms = |v: Duration| v.as_secs_f64() * 1000.;
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "event":"upload_transport","id":id,"total_ms":ms(started.elapsed()),
-                    "status":result.as_ref().ok().map(|reply| reply.status),
-                    "reused":result.as_ref().ok().map(|reply| reply.reused),
-                    "offered_payload_bytes":offered,"released_application_bytes":released.load(Ordering::Relaxed),
-                    "connect_ms":timing.and_then(|t| t.connect).map(ms),"tls_ms":timing.and_then(|t| t.tls).map(ms),
-                    "request_body_ms":timing.and_then(|t| t.upload_body).map(ms),
-                    "ack_wait_ms":timing.and_then(|t| t.upload_ack_wait).map(ms),
-                    "response_body_ms":timing.map(|t| ms(t.body)),
+                    "status":result.as_ref().ok().map(|reply| reply.status).or_else(||result.as_ref().err().and_then(|e|e.http_status)),
+                    "reused":trace.reused,
+                    "offered_payload_bytes":offered,"released_application_bytes":frames.released.load(Ordering::Relaxed),
+                    "progress_source":"hyper_frame_release",
+                    "pacing_wait_us":frames.pacing_us.load(Ordering::Relaxed),
+                    "application_poll_gap_us":frames.poll_gap_us.load(Ordering::Relaxed),
+                    "connect_ms":timing.connect.map(ms),"tls_ms":timing.tls.map(ms),
+                    "application_release_ms":timing.upload_body.map(ms),
+                    "unconfirmed_delivery_ms":timing.upload_confirmation.map(ms),
+                    "body_budget_ms":trace.body_budget.map(ms),
+                    "confirmation_budget_ms":trace.confirmation_budget.map(ms),
+                    "response_body_ms":ms(timing.body),
                     "code":result.as_ref().err().map(|error| &error.code),
                     "diagnostic":result.as_ref().err().map(|error| format!("{:?}",error.category)),
                     "phase":result.as_ref().err().and_then(|error| error.phase).map(|phase| format!("{phase:?}")),
@@ -585,7 +628,7 @@ impl Client {
         output: &mut W,
         id: &str,
         read: ReadLimits,
-        released: Option<Arc<AtomicU64>>,
+        trace: &mut ExchangeTrace,
     ) -> Result<Reply, TransportError> {
         let pool = match channel {
             Channel::Control => &self.control,
@@ -614,7 +657,7 @@ impl Client {
             .traffic
             .as_ref()
             .filter(|_| channel == Channel::Data && body.bytes > 0);
-        let (flushed, completion) = if upload.is_some_and(TrafficController::is_automatic) {
+        let (released, completion) = if upload.is_some_and(TrafficController::is_automatic) {
             let (sender, receiver) = oneshot::channel();
             (Some(receiver), Some((body.bytes, sender)))
         } else {
@@ -623,7 +666,9 @@ impl Client {
         let mut req = Request::from_parts(
             parts,
             match upload {
-                Some(pacer) => pace_body(body.body, pacer.clone(), completion, released),
+                Some(pacer) => {
+                    pace_body(body.body, pacer.clone(), completion, trace.exposed.clone())
+                }
                 None => body.body,
             },
         );
@@ -651,10 +696,10 @@ impl Client {
             .pop()
             .filter(|s| !s.send.is_closed());
         let reused = reused_socket.is_some();
-        let mut timings = Timings::default();
+        trace.reused = Some(reused);
         let mut socket = match reused_socket {
             Some(sock) => sock,
-            None => self.connect(&mut timings, channel).await?,
+            None => self.connect(&mut trace.timing, channel).await?,
         };
         let started = Instant::now();
         let headers_budget = if upload.is_some() {
@@ -662,23 +707,26 @@ impl Client {
         } else {
             self.limits.response
         };
-        let response = match flushed {
-            Some(flushed) => {
+        let response = match released {
+            Some(released) => {
                 let budget = crate::traffic::upload_body_budget(body.bytes, read.managed_upload);
-                self.automatic_upload_headers(&mut socket.send, req, flushed, budget, &mut timings)
-                    .await?
+                self.automatic_upload_headers(&mut socket.send, req, released, budget, trace)
+                    .await
             }
             None => timeout(headers_budget, async {
                 socket.send.ready().await?;
                 socket.send.send_request(req).await
             })
             .await
-            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))?
-            .map_err(|_| {
-                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
-            })?,
+            .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers))
+            .and_then(|result| {
+                result.map_err(|_| {
+                    TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
+                })
+            }),
         };
-        timings.headers = started.elapsed();
+        trace.timing.headers = started.elapsed();
+        let response = response?;
         let (meta, mut incoming) = response.into_parts();
         let status = meta.status.as_u16();
         let limit = if status >= 300 {
@@ -753,14 +801,15 @@ impl Client {
             }
             Ok::<(), TransportError>(())
         };
-        timeout(read.absolute, drain).await.map_err(|_| {
+        let drained = timeout(read.absolute, drain).await;
+        trace.timing.body = started.elapsed();
+        drained.map_err(|_| {
             TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body)
         })??;
-        timings.body = started.elapsed();
         if status < 300
             && let Some(traffic) = upload
         {
-            traffic.observe_upload_ack(body.bytes as u64, timings.headers);
+            traffic.observe_upload_ack(body.bytes as u64, trace.timing.headers);
         }
         {
             let mut idle = pool.idle.lock().expect("idle pool");
@@ -786,7 +835,7 @@ impl Client {
             return Err(error);
         }
         Ok(Reply {
-            timings,
+            timings: trace.timing,
             status,
             headers: meta.headers,
             bytes: seen,
@@ -799,9 +848,9 @@ impl Client {
         &self,
         socket: &mut SendRequest<HttpBody>,
         request: Request<HttpBody>,
-        flushed: oneshot::Receiver<()>,
+        released: oneshot::Receiver<()>,
         body_budget: Duration,
-        timings: &mut Timings,
+        trace: &mut ExchangeTrace,
     ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
         let header_timeout =
             || TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Headers);
@@ -810,34 +859,117 @@ impl Client {
             .await
             .map_err(|_| header_timeout())?
             .map_err(|_| reset())?;
-        let reply = socket.send_request(request);
-        tokio::pin!(reply);
-        let body_started = Instant::now();
-        let response = timeout(body_budget, async {
-            tokio::select! {
-                biased;
-                reply = &mut reply => reply.map(Some).map_err(|_| reset()),
-                sent = flushed => sent.map(|_| None).map_err(|_| {
-                    TransportError::local(Diagnostic::ConnectionReset).during(Phase::Body)
-                }),
-            }
-        })
+        wait_upload_confirmation(
+            socket.send_request(request),
+            released,
+            body_budget,
+            self.limits.response,
+            trace,
+        )
         .await
-        .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body))??;
-        match response {
-            Some(reply) => Ok(reply),
-            None => {
-                timings.upload_body = Some(body_started.elapsed());
-                let ack_started = Instant::now();
-                let reply = timeout(self.limits.response, reply)
-                    .await
-                    .map_err(|_| header_timeout())?
-                    .map_err(|_| reset())?;
-                timings.upload_ack_wait = Some(ack_started.elapsed());
-                Ok(reply)
-            }
+    }
+}
+
+async fn wait_upload_confirmation<T, E>(
+    reply: impl Future<Output = Result<T, E>>,
+    released: oneshot::Receiver<()>,
+    body_budget: Duration,
+    response_budget: Duration,
+    trace: &mut ExchangeTrace,
+) -> Result<T, TransportError> {
+    tokio::pin!(reply);
+    let body_started = Instant::now();
+    trace.body_budget = Some(body_budget);
+    let response = timeout(body_budget, async {
+        tokio::select! {
+            biased;
+            reply = &mut reply => reply.map(Some).map_err(|_| {
+                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Headers)
+            }),
+            sent = released => sent.map(|_| None).map_err(|_| {
+                TransportError::local(Diagnostic::ConnectionReset).during(Phase::Body)
+            }),
+        }
+    })
+    .await
+    .map_err(|_| TransportError::local(Diagnostic::ResponseTimeout).during(Phase::Body))??;
+    match response {
+        Some(reply) => Ok(reply),
+        None => {
+            let confirmation_started = Instant::now();
+            trace.timing.upload_body = Some(confirmation_started - body_started);
+            // Hyper accepted the final frame. TLS/TCP and the receiver may
+            // still be processing the request body. Keep the unused body
+            // budget until the response or the original combined deadline.
+            let deadline = body_started + body_budget + response_budget;
+            trace.confirmation_budget =
+                Some(deadline.saturating_duration_since(confirmation_started));
+            let response = tokio::time::timeout_at(deadline, reply).await;
+            trace.timing.upload_confirmation = Some(confirmation_started.elapsed());
+            response
+                .map_err(|_| {
+                    TransportError::local(Diagnostic::ResponseTimeout)
+                        .during(Phase::UploadConfirmation)
+                })?
+                .map_err(|_| {
+                    TransportError::local(Diagnostic::ConnectionReset)
+                        .during(Phase::UploadConfirmation)
+                })
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn application_release_does_not_start_a_short_ack_timer() {
+    let (last_frame, released) = oneshot::channel();
+    last_frame.send(()).unwrap();
+    let mut trace = ExchangeTrace::default();
+    let received = async {
+        // The receiver is still reading beyond the ordinary response window.
+        tokio::time::sleep(Duration::from_secs(19)).await;
+        Ok::<_, ()>(204)
+    };
+    let start = Instant::now();
+    let result = wait_upload_confirmation(
+        received,
+        released,
+        Duration::from_secs(30),
+        Duration::from_secs(15),
+        &mut trace,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, 204);
+    assert_eq!(start.elapsed(), Duration::from_secs(19));
+    assert!(trace.timing.upload_body.is_some());
+    assert_eq!(
+        trace.timing.upload_confirmation.unwrap(),
+        Duration::from_secs(19)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn released_upload_stall_is_bounded_by_the_combined_window() {
+    let (last_frame, released) = oneshot::channel();
+    last_frame.send(()).unwrap();
+    let mut trace = ExchangeTrace::default();
+    let started = Instant::now();
+    let error = wait_upload_confirmation(
+        std::future::pending::<Result<(), ()>>(),
+        released,
+        Duration::from_secs(30),
+        Duration::from_secs(15),
+        &mut trace,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(started.elapsed(), Duration::from_secs(45));
+    assert_eq!(error.category, Diagnostic::ResponseTimeout);
+    assert_eq!(error.phase, Some(Phase::UploadConfirmation));
+    assert_eq!(
+        trace.timing.upload_confirmation.unwrap(),
+        Duration::from_secs(45)
+    );
 }
 
 /// Node accepts UUIDs on renew and otherwise assigns a new server-side log ID.

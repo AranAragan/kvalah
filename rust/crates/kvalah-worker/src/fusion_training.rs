@@ -3,7 +3,7 @@
 mod delivery;
 mod run;
 
-use crate::{Config, Result, State, Worker, failure, paths::Store, task::ARTIFACT_LIMIT, wire};
+use crate::{Config, Result, State, Worker, failure, task::ARTIFACT_LIMIT, wire};
 use kvalah_core::{AssignmentId, ErrorCode, Sha256Digest};
 use kvalah_governor::Phase;
 use kvalah_protocol::{
@@ -11,8 +11,10 @@ use kvalah_protocol::{
     hash::sha256,
     legacy::TEST_PROFILE,
 };
+use kvalah_scheduler::Workload;
 use kvalah_security::{EnvelopeKind, PublicIdentity, verify_envelope};
-use kvalah_storage::{FileOutbox, StreamLayout};
+use kvalah_storage::{FileOutbox, OutboxEntry, StreamLayout};
+use kvalah_transport::CancellationToken;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::atomic::Ordering};
@@ -30,7 +32,6 @@ pub struct FusionModel {
 
 pub(super) struct Lane {
     pub model: FusionModel,
-    outbox: FileOutbox,
     instance: String,
 }
 
@@ -51,7 +52,7 @@ fn canonical(v: &Value) -> Result<Vec<u8>> {
 }
 
 impl Lane {
-    pub fn open(input: &FusionModel, store: &Store) -> Result<Self> {
+    pub fn open(input: &FusionModel) -> Result<Self> {
         if !input.directory.is_absolute()
             || !input.directory.is_dir()
             || !(2..=256).contains(&input.max_context)
@@ -79,7 +80,6 @@ impl Lane {
                 &s[16..20],
                 &s[20..]
             ),
-            outbox: store.training_outbox()?,
         })
     }
 
@@ -214,6 +214,15 @@ impl Assignment {
 }
 
 impl Worker {
+    fn managed_outbox(&self) -> Result<&FileOutbox> {
+        self.training_outbox.as_ref().ok_or_else(|| {
+            failure(
+                ErrorCode::ForbiddenScope,
+                "managed delivery is outside this profile",
+            )
+        })
+    }
+
     fn training_allowed(&self) -> Result<()> {
         if self.stop.is_cancelled() || !self.has_fusion_consent() {
             return Err(failure(
@@ -221,20 +230,49 @@ impl Worker {
                 "managed training consent withdrawn",
             ));
         }
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .governor
-            .decide(self.moment(), Phase::Network, false, None)
-            .run
+        self.allow_transfer(0)
+    }
+
+    pub(super) async fn drain_fusion(&self) -> Result<bool> {
+        if !self.has_fusion_consent()
+            || !self.remote.training.load(Ordering::Acquire)
+            || !self.snapshot().delivery_ready
         {
-            return Err(failure(
-                ErrorCode::Paused,
-                "Governor paused managed transfer",
-            ));
+            return Ok(false);
         }
-        Ok(())
+        let stop = self.fusion_stop()?;
+        let outbox = self.managed_outbox()?;
+        let mut entries = outbox.recoverable()?;
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        entries.sort_by_key(|entry| entry.state == "accepted");
+        let delivery = async {
+            for entry in entries {
+                self.deliver_reserved(outbox, &entry, &stop).await?;
+                if entry.state != "accepted" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let result = self.fenced(Workload::ModelTransfer, delivery).await;
+        self.phase("IDLE", None);
+        // If execution ownership is busy, leave the record intact and retry.
+        Ok(result?.unwrap_or(true))
+    }
+
+    async fn deliver_reserved(
+        &self,
+        outbox: &FileOutbox,
+        entry: &OutboxEntry,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        // Already journaled, with at most one legacy 4 MiB part in flight.
+        let buffer = (8 << 20) + 4 * entry.bytes.min(4 << 20);
+        let job = entry.key.to_string();
+        self.with_delivery_permit(&job, buffer, self.deliver_fusion(outbox, entry, stop))
+            .await
     }
 
     pub(super) async fn work_fusion(&self, lane: &Lane) -> Result<u64> {
@@ -242,13 +280,6 @@ impl Worker {
         self.training_allowed()?;
         if !self.remote.training.load(Ordering::Acquire) {
             return Ok(2000);
-        }
-        for entry in lane.outbox.recoverable()? {
-            let pending = entry.state != "accepted";
-            self.deliver_fusion(lane, &entry, &stop).await?;
-            if pending {
-                return Ok(250);
-            }
         }
         if !self
             .state
@@ -273,8 +304,7 @@ impl Worker {
         // Queue an update before starting delivery. A failed ACK never enters the compute branch again.
         let prepared = self.prepare_fusion(lane, &job, &stop).await;
         match prepared {
-            Ok(Some(entry)) => self.deliver_fusion(lane, &entry, &stop).await?,
-            Ok(None) => (),
+            Ok(_) => (),
             Err(error) => {
                 let reason = if error.code() == "RUNTIME_MISMATCH" {
                     "RUNTIME_MISMATCH"

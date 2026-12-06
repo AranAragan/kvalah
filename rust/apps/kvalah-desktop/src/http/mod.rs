@@ -47,6 +47,7 @@ struct ApiError {
     code: Option<&'static str>,
     parameter: Option<(&'static str, u32)>,
     detail: Option<String>,
+    diagnostics: Option<Value>,
 }
 
 impl ApiError {
@@ -63,6 +64,7 @@ impl ApiError {
             code: None,
             parameter: None,
             detail: None,
+            diagnostics: None,
         }
     }
     fn parameter(mut self, name: &'static str, value: u32) -> Self {
@@ -106,6 +108,9 @@ impl ApiError {
         let mut result = json!({"error":self.message(app)});
         if let Some(code) = self.code {
             result["code"] = json!(code)
+        }
+        if let Some(diagnostics) = self.diagnostics {
+            result["diagnostics"] = diagnostics;
         }
         response(self.status, result)
     }
@@ -588,6 +593,7 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
         token: hex(&random::<24>()?),
         shutdown: CancellationToken::new(),
     });
+    app.compute.restore_storage(&app).await;
     app.devices
         .set(devices::Devices::open(&app)?)
         .map_err(|_| io::Error::other("repeated device initialization"))?;

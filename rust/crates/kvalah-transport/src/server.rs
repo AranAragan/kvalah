@@ -474,20 +474,40 @@ where
             Instant::now(),
         )
     });
-    let reply = match timeout(body_budget, Limited::new(body, cap).collect()).await {
+    let mut received_body = 0_usize;
+    let limited = Limited::new(body, cap).map_frame(|frame| {
+        if upload_trace.is_some() {
+            received_body += frame.data_ref().map_or(0, |data| data.len());
+        }
+        frame
+    });
+    let read = timeout(body_budget, limited.collect()).await;
+    if let Some((id, started)) = &upload_trace {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"upload_body_read","id":id,
+            "offered_payload_bytes":length,"received_application_bytes":received_body,
+            "body_ms":started.elapsed().as_secs_f64()*1000.,
+            "body_budget_ms":body_budget.as_millis(),
+            "outcome":match &read {
+                Ok(Ok(_))=>"complete",
+                Ok(Err(_))=>"read_error",
+                Err(_)=>"body_deadline",
+            }}),
+        );
+    }
+    let mut response_source = "body";
+    let reply = match read {
         Ok(Ok(input)) => {
             let bytes = input.to_bytes();
-            if let Some((id, started)) = &upload_trace {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"upload_body_read","id":id,
-                    "received_application_bytes":bytes.len(),"body_ms":started.elapsed().as_secs_f64()*1000.})
-                );
-            }
+            response_source = "handler";
             match timeout(limits.response, handler(Request::from_parts(parts, bytes))).await {
                 Ok(r) if r.body().len() <= limits.body_bytes => r,
                 Ok(_) => problem(413, "TOO_LARGE"),
-                Err(_) => problem(503, "UNAVAILABLE"),
+                Err(_) => {
+                    response_source = "handler_deadline";
+                    problem(503, "UNAVAILABLE")
+                }
             }
         }
         Ok(Err(error)) => request_body_problem(error.as_ref()),
@@ -497,7 +517,8 @@ where
         eprintln!(
             "{}",
             serde_json::json!({"event":"upload_server_response","id":id,
-            "status":reply.status().as_u16(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.})
+                    "status":reply.status().as_u16(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.,
+                    "source":response_source})
         );
     }
     match transfer {

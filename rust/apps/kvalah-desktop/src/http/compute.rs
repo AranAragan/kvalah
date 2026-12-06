@@ -1347,7 +1347,18 @@ impl DesktopCompute {
             ("CONSENT_PENDING", Some("CONSENT_REQUIRED"))
         } else if participation.paused {
             ("PAUSED", Some("manual_pause"))
-        } else if !missing.is_empty() {
+        } else if participation.storage_allowed() && !participation.compute_allowed() {
+            if worker["connection_ready"] != true {
+                ("CONNECTING", worker["last_error"].as_str())
+            } else if let Some(reason) = worker["transfer_blocking_reason"].as_str() {
+                ("PAUSED", Some(reason))
+            } else {
+                (
+                    worker["state"].as_str().unwrap_or("READY"),
+                    worker["last_error"].as_str(),
+                )
+            }
+        } else if !missing.is_empty() && worker["transfer_ready"] != true {
             ("SETUP_REQUIRED", missing.first().copied())
         } else {
             (
@@ -1625,14 +1636,23 @@ fn worker_view(state: &Inner) -> Value {
     };
     let observed = native.runtime.snapshot();
     let preferences = &state.preferences;
-    let eligible = preferences.participation.enabled
+    let enabled = preferences.participation.enabled
         && !preferences.participation.paused
-        && preferences.participation.has_consent()
-        && preferences.setup.mock_ready();
+        && preferences.participation.has_consent();
+    let ready = enabled
+        && preferences.participation.compute_allowed()
+        && preferences.setup.mock_ready()
+        && observed.ready
+        && observed.compute_blocking_reason.is_none();
+    let transfer_ready = enabled && observed.storage_ready;
     json!({
-        "owner":"rust","mode":if eligible {"active"}else{"shadow"},"device_id":native.runtime.device(),
+        "owner":"rust","mode":if enabled {"active"}else{"shadow"},"device_id":native.runtime.device(),
         "state":observed.phase,"live":observed.live,"connected":observed.connected,
-        "ready":eligible && native.runtime.admission().run && observed.ready,"runtime_ready":observed.ready,"registration":observed.registration,
+        "connection_ready":observed.connected,"transfer_ready":transfer_ready,
+        "transfer_blocking_reason":observed.transfer_blocking_reason,
+        "compute_ready":ready,"compute_blocking_reason":observed.compute_blocking_reason,
+        "delivery_ready":enabled && observed.delivery_ready,
+        "ready":ready,"runtime_ready":observed.ready,"registration":observed.registration,
         "runtime_checked_at_ms":observed.runtime_checked_at_ms,"runtime_error":observed.runtime_error,
         "last_error":observed.last_error,"last_heartbeat_at_ms":observed.last_heartbeat_at_ms,
         "connection_epoch":observed.connection_epoch,"training_invocations":observed.training_invocations,

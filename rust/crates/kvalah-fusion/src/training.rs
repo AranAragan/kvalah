@@ -76,7 +76,6 @@ pub fn estimate(
     context: u64,
     layout: ModelLayout,
     mask: Option<&[String]>,
-    observed_base: u64,
 ) -> Result<Footprint> {
     let invalid = || error(ErrorCode::InvalidSchema, "invalid training footprint");
     let int = u128::from;
@@ -85,7 +84,6 @@ pub fn estimate(
         || expert.base.width == 0
         || expert.base.layers == 0
         || expert.base.parameters == 0
-        || observed_base > MAX_SAFE_INTEGER
     {
         return Err(invalid());
     }
@@ -120,7 +118,7 @@ pub fn estimate(
     } else {
         int(expert.base.parameters) * 4
     };
-    let backbone = baseline.max(int(observed_base));
+    let backbone = baseline;
     let declared = mask.map(<[String]>::len);
     let mask = mask.map(|m| m.iter().map(String::as_str).collect::<BTreeSet<_>>());
     let active = expert
@@ -465,14 +463,16 @@ pub fn assess(
     let raw = &c["runtime_check"]["evidence"];
     let mlx = request.backend == Backend::Mlx;
     let cuda = request.backend == Backend::Cuda;
-    let observed = bytes(&c["preflight_peak_bytes"]).unwrap_or(0);
+    // Legacy q/v preflight reports the peak of a complete workload. It
+    // supplies a conservative floor for the corresponding memory class,
+    // never a measured resident backbone or a Fusion calibration.
+    let legacy_peak = bytes(&c["preflight_peak_bytes"]).filter(|n| *n > 0);
     let mut footprint = estimate(
         request.expert,
         request.backend,
         request.context,
         request.layout,
         request.mask,
-        if mlx { 0 } else { observed },
     )?;
     let profile = if mlx {
         mlx_profile(request, device).ok()
@@ -498,8 +498,14 @@ pub fn assess(
     } else {
         None
     };
+    if let Some(peak) = legacy_peak {
+        if cuda {
+            footprint.vram = footprint.vram.max(peak);
+        } else {
+            footprint.ram = footprint.ram.max(peak);
+        }
+    }
     if mlx {
-        footprint.ram = footprint.ram.max(observed);
         footprint.unified_memory = Some(unified(&footprint, calibrated)?);
     }
     let budget = admission::Unified::from_metrics(&m["unified_memory"]);
@@ -620,6 +626,11 @@ pub fn assess(
     };
     let required = json!({"ram_bytes":fit.as_ref().map_or(json!(ram_need),|p|p.1["required_bytes"].clone()),"vram_bytes":vram_need,
         "context":request.context,"disk_bytes":transfer,"traffic_bytes":transfer,"temperature_limit_c":threshold,
+        "requirement_source":if calibrated.is_some() {"measured_profile"} else {"static_estimate"},
+        "legacy_memory_observation":legacy_peak.map(|peak|json!({
+            "source":"legacy_preflight","kind":"whole_workload_peak","bytes":peak,
+            "memory":if cuda {"vram"} else {"ram"},
+        })),
         "calibration":calibrated.map(|p|json!({"id":p.id,"verified":true})),"memory_fit":fit.map(|p|p.1)});
     let available = json!({"ram_bytes":if mlx{budget.as_ref().map(|b|b.available_bytes as f64)}else{ram},
         "vram_bytes":vram,"unified_memory":budget,"disk_bytes":disk,"traffic_bytes":traffic,"temperature_c":temp,"heartbeat_age_ms":age});

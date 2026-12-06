@@ -20,12 +20,13 @@ pub use wire::validate_lab_pairing;
 pub use wire::{Enrollment, Keys};
 
 use kvalah_core::{DeviceId, ErrorCode, KvalahError, SessionId, Timestamp};
-use kvalah_governor::{Governor, Moment, Network, Phase, Policy, Resources, Sensors};
+use kvalah_governor::{Governor, Moment, Network, Phase, Policy, Reason, Resources, Sensors};
 use kvalah_protocol::{
     dto::{DeviceSession, Registration},
     legacy::TEST_PROFILE,
 };
-use kvalah_storage::Profile;
+use kvalah_scheduler::Workload;
+use kvalah_storage::{FileOutbox, Profile};
 use kvalah_transport::{CancellationToken, Diagnostic, TransportError, lifecycle::retry_delay};
 use paths::Store;
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,9 @@ pub struct Snapshot {
     pub live: bool,
     pub ready: bool,
     pub storage_ready: bool,
+    pub transfer_blocking_reason: Option<Reason>,
+    pub compute_blocking_reason: Option<Reason>,
+    pub delivery_ready: bool,
     pub connected: bool,
     pub registration: Option<Registration>,
     pub phase: String,
@@ -226,8 +230,12 @@ pub struct Worker {
     clock: Instant,
     charged_payload_bytes: AtomicU64,
     training: Option<fusion_training::Lane>,
+    training_outbox: Option<FileOutbox>,
     evaluation: Option<fusion_evaluation::NativeLane>,
+    evaluation_outbox: Option<FileOutbox>,
     fusion_consent: Mutex<Option<CancellationToken>>,
+    storage_opt_in: AtomicBool,
+    storage_stop: CancellationToken,
     storage_delivery: storage_delivery::Observation,
     #[cfg(feature = "fault-injection")]
     prove_storage_expiry: AtomicBool,
@@ -243,7 +251,8 @@ pub trait ExecutionPermit: Send {
     fn quiesced(self: Box<Self>) -> std::io::Result<()>;
 }
 
-pub type ExecutionFence = Arc<dyn Fn() -> std::io::Result<Box<dyn ExecutionPermit>> + Send + Sync>;
+pub type ExecutionFence =
+    Arc<dyn Fn(Workload) -> std::io::Result<Box<dyn ExecutionPermit>> + Send + Sync>;
 
 impl Worker {
     pub async fn pair(
@@ -277,31 +286,56 @@ impl Worker {
         let remote = Remote::enrolled(&link, keys, config.data_path_bps)?;
         let now = wall_ms();
         let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
-        let training = config
-            .fusion_model
-            .as_ref()
-            .map(|model| fusion_training::Lane::open(model, &store))
-            .transpose()?;
-        let evaluation = config
-            .evaluation_model
-            .as_ref()
-            .map(|model| fusion_evaluation::NativeLane::open(model, &store))
-            .transpose()?;
-        if evaluation.is_some() && (training.is_some() || config.fusion_opt_in) {
+        if config.evaluation_model.is_some()
+            && (config.fusion_model.is_some() || config.fusion_opt_in)
+        {
             return Err(failure(
                 ErrorCode::Conflict,
                 "Configure a separate evaluation-only Worker profile",
             ));
         }
-        let consent = training.is_some() && store.fusion_consent(config.fusion_opt_in)?;
+        let consent = config.evaluation_model.is_none()
+            && store.fusion_consent(config.fusion_opt_in && config.fusion_model.is_some())?;
+        let training_outbox = (consent || config.fusion_model.is_some())
+            .then(|| store.training_outbox())
+            .transpose()?;
+        let training = config
+            .fusion_model
+            .as_ref()
+            .map(fusion_training::Lane::open)
+            .transpose();
+        let evaluation_outbox = config
+            .evaluation_model
+            .as_ref()
+            .map(|_| store.evaluation_outbox())
+            .transpose()?;
+        let evaluation = config
+            .evaluation_model
+            .as_ref()
+            .map(fusion_evaluation::NativeLane::open)
+            .transpose();
+        let (training, evaluation, runtime_error) = match (training, evaluation) {
+            (Ok(training), Ok(evaluation)) => (training, evaluation, None),
+            (Err(error), _) | (_, Err(error))
+                if (config.storage_opt_in || consent || evaluation_outbox.is_some())
+                    && error.code() == "SETUP_REQUIRED" =>
+            {
+                (None, None, Some(error.code().to_string()))
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
         let mut governor = Governor::new(config.policy.clone(), store.ledger()?)?;
         governor.set_online(false);
         let stop = CancellationToken::new();
         Ok(Arc::new(Self {
             store,
             training,
+            training_outbox,
             evaluation,
+            evaluation_outbox,
             fusion_consent: Mutex::new(consent.then(|| stop.child_token())),
+            storage_opt_in: AtomicBool::new(config.storage_opt_in),
+            storage_stop: stop.child_token(),
             storage_delivery: storage_delivery::Observation::default(),
             #[cfg(feature = "fault-injection")]
             prove_storage_expiry: AtomicBool::new(false),
@@ -311,6 +345,7 @@ impl Worker {
             state: Mutex::new(State {
                 snapshot: Snapshot {
                     phase: "CONNECTING".into(),
+                    runtime_error,
                     ..Snapshot::default()
                 },
                 governor,
@@ -446,7 +481,7 @@ impl Worker {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let mut result = state.snapshot.clone();
         result.storage_delivery = self.storage_delivery.report();
         let now = wall_ms();
@@ -457,7 +492,19 @@ impl Worker {
             result.connected = false;
         }
         result.ready = result.ready && result.connected && state.runtime_fresh(now);
-        result.storage_ready = self.storage_ready(&result);
+        let at = self.moment();
+        let transfer = state
+            .governor
+            .transfer_decision(at, storage_delivery::buffer_bytes(256 << 10));
+        result.transfer_blocking_reason = transfer.reason;
+        result.compute_blocking_reason = state.governor.observe_admission(at).reason;
+        result.storage_ready = self.storage_ready(&result) && transfer.run;
+        result.delivery_ready = result.connected
+            && result.registration == Some(Registration::Active)
+            && state.governor.transfer_decision(at, 0).run
+            && (self.remote.training.load(Ordering::Acquire) && self.has_fusion_consent()
+                || self.remote.evaluation.load(Ordering::Acquire)
+                    && self.evaluation_outbox.is_some());
         result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
         result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);
         result.charged_payload_bytes = self.traffic_used();
@@ -470,7 +517,7 @@ impl Worker {
     }
 
     fn storage_ready(&self, snapshot: &Snapshot) -> bool {
-        self.config.storage_opt_in
+        self.storage_opt_in.load(Ordering::Acquire)
             && self.remote.storage_delivery.load(Ordering::Acquire)
             && snapshot.connected
             && matches!(snapshot.registration, Some(Registration::Active))
@@ -494,6 +541,12 @@ impl Worker {
 
     pub fn enable_locally(&self, enabled: bool) {
         self.state.lock().unwrap().governor.enable_locally(enabled);
+        self.wake.notify_one();
+    }
+
+    pub fn revoke_storage(&self) {
+        self.storage_opt_in.store(false, Ordering::Release);
+        self.storage_stop.cancel();
         self.wake.notify_one();
     }
 
@@ -784,13 +837,11 @@ impl Worker {
             .evaluation
             .as_ref()
             .and_then(|lane| self.evaluation_sample(lane).ok());
-        if self.evaluation.is_some() {
-            self.install_sensors(
-                evaluation
-                    .as_ref()
-                    .map(|sample| sample.sensors.clone())
-                    .unwrap_or_default(),
-            );
+        if self.config.evaluation_model.is_some() {
+            self.install_sensors(evaluation.as_ref().map_or_else(
+                || evaluation_sensors::transfer_sensors(wall_ms()).unwrap_or_default(),
+                |sample| sample.sensors.clone(),
+            ));
         }
         let body = {
             let mut state = self.state.lock().unwrap();
@@ -830,21 +881,26 @@ impl Worker {
             if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
                 lane.heartbeat(&mut report, &state, &self.config, probed);
             }
-            if self.config.storage_opt_in {
-                report["capabilities"]["storage_delivery_v1"] = json!(true);
-                report["metrics"]["storage_delivery"] = json!(self.storage_delivery.heartbeat());
-            }
-            if let Some(lane) = &self.evaluation {
-                if let Some((sample, runtime)) = evaluation
+            if let Some(model) = &self.config.evaluation_model {
+                if let Some((sample, runtime, lane)) = evaluation
                     .as_ref()
                     .zip(state.runtime.as_ref())
+                    .and_then(|(sample, runtime)| {
+                        self.evaluation.as_ref().map(|lane| (sample, runtime, lane))
+                    })
                     .filter(|_| probed)
                 {
                     lane.heartbeat(&mut report, runtime, sample, state.governor.policy());
                 } else {
-                    report["capabilities"] = json!({"backend":lane.model.backend,"preflight_ok":false,"fusion_evaluation_v1":false});
+                    report["capabilities"] = json!({"backend":model.backend,"preflight_ok":false,"fusion_evaluation_v1":false});
                     report["status"]["eligible"] = json!(false);
                 }
+            }
+            // Backend-specific capabilities can replace compute fields. Compose
+            // independent Storage support only after choosing the compute role.
+            if self.storage_opt_in.load(Ordering::Acquire) {
+                report["capabilities"]["storage_delivery_v1"] = json!(true);
+                report["metrics"]["storage_delivery"] = json!(self.storage_delivery.heartbeat());
             }
             report
         };
@@ -913,17 +969,36 @@ impl Worker {
     }
 
     fn allow_transfer(&self, bytes: u64) -> Result<()> {
+        self.allow_transfer_buffer(bytes, 0)
+    }
+
+    fn allow_transfer_buffer(&self, bytes: u64, buffer_bytes: u64) -> Result<()> {
+        let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let budget = self
             .traffic_capacity(&state)
             .saturating_sub(self.traffic_used());
-        if !state
-            .governor
-            .decide(self.moment(), Phase::Network, false, Some(Network::Lan))
-            .run
-            || bytes > budget
-        {
-            return Err(failure(ErrorCode::TrafficCap, "local transfer policy"));
+        let decision = state.governor.transfer_decision(at, buffer_bytes);
+        if let Some(reason) = decision.reason.filter(|r| *r != Reason::TrafficCap) {
+            let reserve =
+                (state.governor.policy().min_free_ram_gib * (1_u64 << 30) as f64).ceil() as u64;
+            let age = state
+                .sensors
+                .ram_observed_at
+                .and_then(|t| at.wall_ms.checked_sub(t));
+            return Err(KvalahError::new(
+                ErrorCode::Paused,
+                format!("transfer policy: {reason:?}; RAM required {} bytes, available {:?}, age_ms {age:?}",
+                    reserve.saturating_add(buffer_bytes), state.sensors.ram_available_bytes),
+            )
+            .into());
+        }
+        if decision.reason == Some(Reason::TrafficCap) || bytes > budget {
+            return Err(KvalahError::new(
+                ErrorCode::TrafficCap,
+                format!("transfer quota: required {bytes} bytes, remaining {budget} bytes"),
+            )
+            .into());
         }
         Ok(())
     }

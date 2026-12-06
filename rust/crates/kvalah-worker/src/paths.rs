@@ -116,6 +116,19 @@ impl Store {
         )
     }
 
+    pub fn verify_training_authority(&self, key: &str) -> Result<()> {
+        self.verify()?;
+        let path = self.profile.path().join("fusion-training-authority");
+        if bounded(&path, 1024).is_ok_and(|pinned| pinned == key.as_bytes()) {
+            Ok(())
+        } else {
+            Err(KvalahError::new(
+                ErrorCode::BadSignature,
+                "training authority differs from the pinned key",
+            ))
+        }
+    }
+
     pub fn fusion_consent(&self, initial: bool) -> Result<bool> {
         self.verify()?;
         let path = self.profile.path().join("fusion-consent.json");

@@ -25,6 +25,7 @@ pub enum Phase {
     Tls,
     Headers,
     Body,
+    UploadConfirmation,
     ReadProgress,
 }
 

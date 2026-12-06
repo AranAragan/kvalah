@@ -377,9 +377,11 @@
       '<div data-hardware-preview>'+hardwarePreview()+'</div>'+notice(percent)+plain(tx('consentTransfer'))+
       '<details><summary>'+esc(tx('technicalDetails'))+'</summary>'+kv([[ct('consent.endpoint'),esc(c.endpoint)],[ct('consent.fingerprint'),esc(c.fingerprint)]])+'</details>'+
       '<label class="kc-check"><input type="checkbox" id="kcAgree" autocomplete="off"> '+esc(tx('consentApprove'))+'</label>',
-      btn('close-dialog',tx('cancel'))+'<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>');
+      btn('close-dialog',tx('cancel'))+(S.backend==='rust'&&c.facts?.storage_delivery?
+        '<button type="button" id="kcAcceptStorage" data-act="accept-storage" disabled>'+esc(fx('Только передача данных','Transfer data only'))+'</button>':'')+
+      '<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>');
     const agreed=dialog().querySelector('#kcAgree');
-    agreed.onchange=()=>{dialog().querySelector('#kcAccept').disabled=!agreed.checked;};
+    agreed.onchange=()=>{for(const button of dialog().querySelectorAll('#kcAccept, #kcAcceptStorage'))button.disabled=!agreed.checked;};
     void detectHardware();
   }
   function hardwarePreview(){
@@ -1418,6 +1420,11 @@
       }
     },'join'),
     'review-consent':consentDialog,
+    'accept-storage':()=>run(async()=>{
+      const c=S.consent.text;
+      await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,storage_delivery:true,compute:false});
+      clearDialog();setMode('contribution');
+    },'join'),
     'accept-preparation':()=>run(async()=>{
       const c=S.consent.text;
       await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:true});

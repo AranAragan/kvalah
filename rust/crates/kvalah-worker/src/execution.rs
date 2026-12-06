@@ -122,7 +122,10 @@ impl Lease {
 impl Worker {
     pub(crate) async fn run_work(&self) {
         let python = AsyncMutex::new(());
-        if self.config.python.as_os_str().is_empty() {
+        if self.config.python.as_os_str().is_empty()
+            || (self.config.fusion_model.is_some() && self.training.is_none())
+            || (self.config.evaluation_model.is_some() && self.evaluation.is_none())
+        {
             self.dispatch_work(&python).await;
         } else {
             // The probe and compute jobs share a Sidecar ownership lane.
@@ -137,6 +140,26 @@ impl Worker {
                 return;
             }
             let mut idle = 1_000;
+            // Deliver a durable result before claiming fresh work. A failed
+            // delivery defers new training but does not prevent Storage claims.
+            let delivery_pending = match async {
+                if self.drain_fusion().await? {
+                    return Ok(true);
+                }
+                self.drain_native_evaluation().await
+            }
+            .await
+            {
+                Ok(true) => {
+                    idle = 250;
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    self.note_error(&error);
+                    true
+                }
+            };
             let storage_worked = if self.snapshot().storage_ready {
                 match self.admitted_work(true).await {
                     Ok(Some(delay)) => {
@@ -152,7 +175,8 @@ impl Worker {
             } else {
                 false
             };
-            if !storage_worked
+            if !delivery_pending
+                && !storage_worked
                 && let Ok(_python) = python.try_lock()
                 && self.snapshot().ready
             {
@@ -192,22 +216,16 @@ impl Worker {
     }
 
     async fn admitted_work(&self, storage: bool) -> Result<Option<u64>> {
-        let execute = async {
-            if storage {
-                self.work_storage().await
-            } else {
-                self.work_once().await.map(Some)
-            }
+        let workload = if storage {
+            Workload::ModelTransfer
+        } else {
+            Workload::Training
         };
-        let Some(fence) = self.execution_fence.get() else {
-            return execute.await;
-        };
-        {
+        if !storage && self.execution_fence.get().is_some() {
             let mut state = self.state.lock().unwrap();
-            if !storage
-                && self
-                    .checked_context(state.snapshot.runtime.as_ref())
-                    .is_none()
+            if self
+                .checked_context(state.snapshot.runtime.as_ref())
+                .is_none()
             {
                 return Err(failure(
                     ErrorCode::RuntimeMismatch,
@@ -223,9 +241,27 @@ impl Worker {
                 return Ok(Some(500));
             }
         }
-        let permit = match fence() {
+        let execute = async {
+            if storage {
+                self.work_storage().await
+            } else {
+                self.work_once().await.map(Some)
+            }
+        };
+        Ok(self.fenced(workload, execute).await?.unwrap_or(Some(500)))
+    }
+
+    pub(super) async fn fenced<T>(
+        &self,
+        workload: Workload,
+        execute: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<Option<T>> {
+        let Some(fence) = self.execution_fence.get() else {
+            return execute.await.map(Some);
+        };
+        let permit = match fence(workload) {
             Ok(permit) => permit,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(Some(500)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(_) => {
                 return Err(failure(
                     ErrorCode::Unavailable,
@@ -234,7 +270,7 @@ impl Worker {
             }
         };
         let result = execute.await;
-        if !storage && self.snapshot().python_pid.is_some() {
+        if workload != Workload::ModelTransfer && self.snapshot().python_pid.is_some() {
             return Err(failure(
                 ErrorCode::Unavailable,
                 "Python did not confirm quiescence",
@@ -246,6 +282,52 @@ impl Worker {
                 "Desktop execution ownership could not be released",
             )
         })?;
+        result.map(Some)
+    }
+
+    pub(super) async fn with_delivery_permit<T>(
+        &self,
+        job: &str,
+        buffer: u64,
+        deliver: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        const PERMIT_MS: u64 = 120_000;
+        let permit = self.workload_permit(
+            TrainingDemand {
+                job,
+                backend: Backend::Mock,
+                model: None,
+                context: 0,
+                ram: buffer,
+                disk: 0,
+                traffic: 0,
+                remaining_ms: PERMIT_MS,
+            },
+            Workload::ModelTransfer,
+        )?;
+        let live = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.allow_transfer_buffer(0, buffer)?;
+                let at = self.moment();
+                if !self.state.lock().unwrap().governor.renew_resources(
+                    &permit,
+                    at,
+                    at.monotonic_ms + PERMIT_MS,
+                ) {
+                    return Err(failure(ErrorCode::Paused, "delivery permit withdrawn"));
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = deliver => result,
+            stopped = live => stopped,
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .governor
+            .release_quiesced(&permit);
         result
     }
 
@@ -668,7 +750,8 @@ impl Worker {
         };
         let device = DeviceSnapshot {
             approved: if storage {
-                self.storage_ready(&state.snapshot)
+                state.snapshot.connected
+                    && state.snapshot.registration == Some(crate::Registration::Active)
             } else {
                 state.snapshot.ready
             },
@@ -683,7 +766,7 @@ impl Worker {
             model: req.model,
             calibration_key: None,
             preflight_ok: if storage {
-                self.config.capacity.transfers > 0 && self.config.disk_available_bytes > 0
+                self.config.capacity.transfers > 0
             } else {
                 checked_context.is_some()
             },

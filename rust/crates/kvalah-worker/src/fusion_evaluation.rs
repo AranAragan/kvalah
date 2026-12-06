@@ -83,7 +83,7 @@ fn evaluation_artifact(kind: &Value) -> Result<(&'static str, &'static str)> {
 impl FixtureLane {
     pub fn heartbeat(&self, report: &mut Value, sensors: &Sensors, probed: bool) {
         let observed = &self.binding.runtime;
-        report["capabilities"] = json!({"backend":"cuda","fusion_evaluation_v1":true,"fusion_reliable_v1":true,
+        report["capabilities"] = json!({"backend":"cuda","fusion_evaluation_v1":probed,"fusion_reliable_v1":true,
             "runtime": observed["runtime"],"runtime_check":{
                 "evidence":observed,"app_version":observed["runtime"]["kvalah"],"checked_at":report["metrics"]["ram_sample_age_ms"].as_u64().map(|age|wall_ms().saturating_sub(age))},
             "preflight_ok":probed,"preflight_max_length":256,"laboratory_fixture":true,
@@ -264,6 +264,7 @@ impl Worker {
         let observed = if status["status"] == "COMPLETE" {
             status
         } else {
+            self.authorize_transfer(entry.bytes).await?;
             let ack = self
                 .remote
                 .post(

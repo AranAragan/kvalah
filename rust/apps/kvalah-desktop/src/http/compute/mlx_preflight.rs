@@ -294,6 +294,7 @@ pub(super) fn poll_probe<T>(
     mut sample: impl FnMut(&mut Governor, Instant) -> ApiResult<T>,
     mut observe: impl FnMut(T, bool) -> ApiResult<()>,
 ) -> ApiResult<(Value, u64)> {
+    const DEADLINE_MS: u64 = 180_000;
     let mut phases = 0;
     let max_wall_ms = (governor.policy().daily_hours * 3_600_000.0) as u64;
     let mut update_at = Instant::now();
@@ -303,17 +304,23 @@ pub(super) fn poll_probe<T>(
     let initial_wall = governor.ledger().wall_ms;
     let mut charged_ms = 0_u64;
     let mut diagnostic_frames = 0;
+    let mut policy_wait_ms = 0_u64;
+    let mut wait_started = None;
     trace(
         started,
         "measurement_started",
-        json!({"deadline_ms":180_000,"gpu_target_pct":governor.policy().gpu_target_pct}),
+        json!({"deadline_ms":DEADLINE_MS,"gpu_target_pct":governor.policy().gpu_target_pct,
+            "preparation_ms":started.elapsed().as_millis()}),
     );
     let mut loop_run = || {
         loop {
             let now = Instant::now();
             let when = preparation::moment(started);
-            if stop.is_cancelled() || started.elapsed() >= Duration::from_secs(180) {
+            if stop.is_cancelled() {
                 return Err(stopped());
+            }
+            if when.monotonic_ms >= DEADLINE_MS {
+                return Err(preflight_time_budget(when.monotonic_ms, 0, DEADLINE_MS));
             }
             if initial_wall.saturating_add(when.monotonic_ms) >= max_wall_ms {
                 return Err(domain(ErrorCode::Paused, "Governor: DailyBudget"));
@@ -374,7 +381,9 @@ pub(super) fn poll_probe<T>(
                             let delay_ms = governor
                                 .after_step(active_ms, since, when)
                                 .map_err(bridge_error)?;
-                            next_permit_at = now + Duration::from_millis(delay_ms.ceil() as u64);
+                            let delay_ms = delay_ms.ceil() as u64;
+                            next_permit_at = now + Duration::from_millis(delay_ms.min(DEADLINE_MS));
+                            wait_started = Some(when.monotonic_ms);
                             trace(
                                 started,
                                 "governor_wait",
@@ -382,6 +391,7 @@ pub(super) fn poll_probe<T>(
                                     "step":waiting,"active_ms":active_ms,"delay_ms":delay_ms
                                 }),
                             );
+                            fits_next_permit(when.monotonic_ms, delay_ms, DEADLINE_MS)?;
                         }
                     }
                     _ => {}
@@ -394,7 +404,11 @@ pub(super) fn poll_probe<T>(
                 }
                 request.permit_step(step).map_err(sidecar_error)?;
                 trace(started, "permit_granted", json!({"step":step}));
-                granted_at = Some(preparation::moment(started).monotonic_ms);
+                let now_ms = preparation::moment(started).monotonic_ms;
+                if let Some(since) = wait_started.take() {
+                    policy_wait_ms += now_ms.saturating_sub(since);
+                }
+                granted_at = Some(now_ms);
                 waiting = None;
             }
             if let Some(result) = request.try_reply() {
@@ -409,26 +423,58 @@ pub(super) fn poll_probe<T>(
         }
     };
     let outcome = loop_run();
+    let at = preparation::moment(started);
+    if let Some(since) = granted_at {
+        charged_ms = charged_ms.saturating_add(at.monotonic_ms.saturating_sub(since));
+    }
+    if let Some(since) = wait_started {
+        policy_wait_ms += at.monotonic_ms.saturating_sub(since);
+    }
     trace(
         started,
         "measurement_finished",
         json!({
             "ok":outcome.is_ok(),"cancelled":stop.is_cancelled(),
             "residencies_started":phases,
+            "active_gpu_ms":charged_ms,"policy_wait_ms":policy_wait_ms,
             "error":outcome.as_ref().err().and_then(|error| error.code)
         }),
     );
     if outcome.is_err() {
         request.cancel();
     }
-    let at = preparation::moment(started);
-    if let Some(since) = granted_at {
-        charged_ms = charged_ms.saturating_add(at.monotonic_ms.saturating_sub(since));
-    }
     governor.account(at, 0, charged_ms, 0, 0, None);
     Ok((outcome?, charged_ms))
 }
 
+fn preflight_time_budget(elapsed_ms: u64, wait_ms: u64, deadline_ms: u64) -> ApiError {
+    ApiError {
+        diagnostics: Some(json!({
+            "stage":"training_memory_preflight","budget":"wall_time",
+            "elapsed_ms":elapsed_ms,"next_permit_wait_ms":wait_ms,"deadline_ms":deadline_ms
+        })),
+        ..domain(
+            ErrorCode::PreflightFailed,
+            "The next governed step exceeds the memory preflight deadline",
+        )
+    }
+}
+
+fn fits_next_permit(elapsed_ms: u64, delay_ms: u64, deadline_ms: u64) -> ApiResult<()> {
+    if elapsed_ms.saturating_add(delay_ms) >= deadline_ms {
+        return Err(preflight_time_budget(elapsed_ms, delay_ms, deadline_ms));
+    }
+    Ok(())
+}
+
+#[test]
+fn warm_permit_keeps_the_original_deadline_at_low_duty() {
+    assert!(fits_next_permit(179_600, 333, 180_000).is_ok());
+    let refusal = fits_next_permit(179_954, 333, 180_000).unwrap_err();
+    assert_eq!(refusal.code, Some("PREFLIGHT_FAILED"));
+    assert_eq!(refusal.diagnostics.unwrap()["next_permit_wait_ms"], 333);
+    assert!(fits_next_permit(180_000, 0, 180_000).is_err());
+}
 fn measure(
     sidecar: &Supervisor,
     request: PythonRequest,

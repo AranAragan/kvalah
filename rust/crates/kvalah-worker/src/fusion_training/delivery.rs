@@ -8,7 +8,6 @@ use std::{collections::BTreeSet, io::Cursor, time::Duration};
 impl Worker {
     pub(super) fn stage_fusion(
         &self,
-        lane: &Lane,
         job: &Assignment,
         result: &Value,
         progress: &super::run::Progress,
@@ -62,7 +61,7 @@ impl Worker {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let entry = lane.outbox.put(&canonical(&meta)?, update)?;
+        let entry = self.managed_outbox()?.put(&canonical(&meta)?, update)?;
         {
             let mut s = self.state.lock().unwrap();
             s.snapshot.journal_bytes += entry.bytes;
@@ -76,15 +75,15 @@ impl Worker {
 
     pub(super) async fn deliver_fusion(
         &self,
-        lane: &Lane,
+        outbox: &FileOutbox,
         entry: &OutboxEntry,
         stop: &CancellationToken,
     ) -> Result<()> {
         self.training_allowed()?;
         let meta: Value =
-            serde_json::from_slice(&lane.outbox.record(entry.key)?).map_err(|_| invalid())?;
+            serde_json::from_slice(&outbox.record(entry.key)?).map_err(|_| invalid())?;
         let key = meta["authority"].as_str().ok_or_else(invalid)?;
-        self.store.pin_training_authority(key)?;
+        self.store.verify_training_authority(key)?;
         let authority = PublicIdentity::from_spki_b64(key)?;
         let proof = verify_envelope(&bytes(&meta["assignment"])?, &authority)?;
         let manifest: Value =
@@ -134,7 +133,7 @@ impl Worker {
                     renewed["control"]["state"].as_str(),
                     Some("CANCELLED" | "RESTART_REQUIRED")
                 ) {
-                    lane.outbox.note_delivery(
+                    outbox.note_delivery(
                         entry.key,
                         DeliveryState::Expired,
                         None,
@@ -150,7 +149,7 @@ impl Worker {
                     ));
                 }
             }
-            let mut file = lane.outbox.bytes(entry.key)?;
+            let mut file = outbox.bytes(entry.key)?;
             // Records created before automatic layout selection may already have
             // a registered 4 MiB descriptor. Keep their original geometry on replay.
             let layout = if meta["upload_layout"].is_null() {
@@ -240,13 +239,10 @@ impl Worker {
             status["status"].as_str(),
             Some("expired" | "stale" | "cancelled" | "rejected")
         ) {
-            lane.outbox
-                .note_delivery(entry.key, DeliveryState::Expired, None, now_timestamp()?)?;
+            outbox.note_delivery(entry.key, DeliveryState::Expired, None, now_timestamp()?)?;
             return Ok(());
         }
-        let ack = lane
-            .outbox
-            .acknowledge_training(entry.key, &status, now_timestamp()?)?;
+        let ack = outbox.acknowledge_training(entry.key, &status, now_timestamp()?)?;
         let mut s = self.state.lock().unwrap();
         if entry.state != "accepted" && entry.state != "committed" {
             s.snapshot.accepted += 1;

@@ -8,7 +8,6 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use kvalah_core::{AssignmentId, Sha256Digest};
 use kvalah_governor::ResourcePermit;
 use kvalah_protocol::{dto::Backend, hash::sha256};
-use kvalah_scheduler::Workload;
 use kvalah_security::{EnvelopeKind, verify_envelope};
 use kvalah_storage::{
     Artifact, StreamEvent,
@@ -20,6 +19,10 @@ use std::time::Duration;
 const SLOT: &str = "storage-delivery";
 const EVENT_LIMIT: usize = 1024;
 const DAY_MS: u64 = 86_400_000;
+
+pub(super) fn buffer_bytes(chunk: u64) -> u64 {
+    (8 << 20) + 4 * chunk
+}
 
 #[derive(Clone, Debug, Serialize)]
 struct Budget {
@@ -172,6 +175,17 @@ impl Observation {
                     (index, bytes, "reused")
                 }
                 StreamEvent::Durable { index, bytes } => (index, bytes, "durable"),
+                StreamEvent::DiskAdmission {
+                    additional_bytes,
+                    available_bytes,
+                    headroom_bytes,
+                } => {
+                    report.event(
+                        json!({"event":"disk_admission","additional_bytes":additional_bytes,
+                        "available_bytes":available_bytes,"headroom_bytes":headroom_bytes}),
+                    );
+                    return;
+                }
             };
             report.durable.push(index);
             report.durable_bytes += bytes;
@@ -326,9 +340,10 @@ impl Worker {
     }
 
     pub(super) async fn work_storage(&self) -> Result<Option<u64>> {
-        if !self.admission().run || self.allow_transfer(0).is_err() {
+        if self.storage_stop.is_cancelled() {
             return Ok(None);
         }
+        self.allow_transfer(0)?;
         let session = self.session()?;
         let acknowledged = self.storage_delivery.acknowledged.lock().unwrap().clone();
         let reply = self
@@ -387,30 +402,16 @@ impl Worker {
         )?);
         *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
         self.storage_delivery.grant(&grant.grant);
-        if self.config.disk_available_bytes < job.layout.bytes {
-            self.storage_delivery.update(|report| {
-                report.phase = "interrupted";
-                report.error = Some("DISK_SPACE".into());
-                report.budget = Some(Budget {
-                    required_bytes: job.layout.bytes,
-                    remaining_bytes: self.config.disk_available_bytes,
-                    deadline: job.deadline,
-                    reset_at: None,
-                    reason: Some("DISK_SPACE"),
-                });
-                report.event(json!({"event":"admission_refused","code":"DISK_SPACE",
-                    "required_bytes":job.layout.bytes,"remaining_bytes":self.config.disk_available_bytes}));
-            });
-            return Ok(Some(10_000));
-        }
         let permit = self.workload_permit(
             TrainingDemand {
                 job: job.binding.id.as_str(),
                 backend: Backend::Mock,
                 model: None,
                 context: 0,
-                ram: (8 << 20) + 4 * job.layout.chunk_bytes,
-                disk: job.layout.bytes,
+                ram: buffer_bytes(job.layout.chunk_bytes),
+                // The staging owner checks fresh volume space after verifying
+                // the durable ledger, while holding its cross-process lock.
+                disk: 0,
                 traffic: 0,
                 remaining_ms: grant.remaining()?.as_millis() as u64,
             },
@@ -433,7 +434,7 @@ impl Worker {
             authority: &authority,
             session: &session,
             latest: Mutex::new(grant.clone()),
-            cancel: self.stop.child_token(),
+            cancel: self.storage_stop.child_token(),
         };
         let result = self.receive_storage(&transfer, &permit, grant).await;
         self.state
@@ -458,7 +459,9 @@ impl Worker {
                     _ => "interrupted",
                 };
                 report.error = Some(error.code().into());
-                report.event(json!({"event":report.phase,"code":error.code()}));
+                report.event(
+                    json!({"event":report.phase,"code":error.code(),"detail":error.to_string()}),
+                );
             }
         });
         self.phase("IDLE", None);
@@ -671,18 +674,22 @@ impl Worker {
             }
             let current = transfer.current();
             let remaining = current.remaining()?;
-            self.allow_transfer(0)?;
+            if !self.storage_opt_in.load(Ordering::Acquire) {
+                return Err(failure(ErrorCode::Paused, "Storage consent withdrawn"));
+            }
+            self.allow_transfer_buffer(0, buffer_bytes(transfer.job.layout.chunk_bytes))?;
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();
-                if !state.governor.resource_active(permit, at)
-                    || !state.governor.renew_resources(
-                        permit,
-                        at,
-                        at.monotonic_ms + (remaining.as_millis() as u64).min(120_000),
-                    )
-                {
-                    return Err(failure(ErrorCode::Paused, "Storage resources withdrawn"));
+                if !state.governor.renew_resources(
+                    permit,
+                    at,
+                    at.monotonic_ms + (remaining.as_millis() as u64).min(120_000),
+                ) {
+                    return Err(failure(
+                        ErrorCode::Paused,
+                        "Storage buffer or permit no longer available",
+                    ));
                 }
             }
             let renew_target = transfer.target("renew");

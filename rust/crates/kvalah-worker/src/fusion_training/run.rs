@@ -325,7 +325,7 @@ impl Worker {
             );
             metrics["wall_ms"] = json!(p.started.elapsed().as_secs_f64() * 1000.);
             let update = self.store.result(&dir)?;
-            self.stage_fusion(lane, job, &result, &p, &metrics, &update)
+            self.stage_fusion(job, &result, &p, &metrics, &update)
         }
         .await;
         if self.state.lock().unwrap().snapshot.python_pid.is_none() {

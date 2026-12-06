@@ -419,6 +419,15 @@ test('Fusion explains the MSI deficit and fails closed on missing or stale hardw
   const block=validate();assert.equal(block.code,'INSUFFICIENT_VRAM');
   assert.equal(block.available.vram_bytes,5534842880);
   assert.ok(Math.abs((block.required.vram_bytes-block.available.vram_bytes)/2**20-581.58)<1);
+  d.capabilities.preflight_peak_bytes=5*2**30;
+  const legacy=validate();
+  assert.equal(legacy.footprint.backbone,block.footprint.backbone);
+  assert.equal(legacy.required.vram_bytes,Math.max(block.required.vram_bytes,5*2**30));
+  assert.equal(legacy.required.legacy_memory_observation.kind,'whole_workload_peak');
+  assert.equal(legacy.required.requirement_source,'static_estimate');
+  d.capabilities.preflight_peak_bytes=7*2**30;
+  assert.equal(validate().required.vram_bytes,7*2**30);
+  delete d.capabilities.preflight_peak_bytes;
   d.metrics.vram_used_bytes=0;
   assert.equal(validate().available.vram_bytes,null);
   d.metrics.vram_free_bytes=5480000000;
@@ -506,7 +515,7 @@ test('masked file FedAvg uses a per-tensor denominator and retains untouched and
 test('Fusion memory admission counts FFN gradients, AdamW state and temporary allocations',()=>{
   const model={base:{width:3072,layers:26,parameters:3300000000},layers:[4],bytes:324*2**20,rank:null,
     tensors:['gate','up','down'].map(name=>({name:`layers.4.fusion.${name}.weight`,shape:[9216,3072],trainable:true})),training:{optimizer:'adamw'}};
-  const footprint=fusionFootprint(model,{backend:'cuda',context:256,modelLayout:{vocab:131072,intermediate:9216},observedBase:3700*2**20});
+  const footprint=fusionFootprint(model,{backend:'cuda',context:256,modelLayout:{vocab:131072,intermediate:9216}});
   assert.equal(footprint.weights,324*2**20);
   assert.equal(footprint.gradients,footprint.weights);
   assert.equal(footprint.optimizer,2*footprint.weights);

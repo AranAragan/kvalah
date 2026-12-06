@@ -135,6 +135,16 @@ impl Broker {
         }
     }
 
+    pub fn revoke_compute(&mut self) {
+        self.held
+            .retain(|_, permit| permit.workload == Workload::ModelTransfer);
+        for reserved in self.reservations.values_mut() {
+            if reserved.permit.workload != Workload::ModelTransfer {
+                reserved.yielding = true;
+            }
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !self.held.is_empty() || !self.reservations.is_empty()
     }
@@ -236,6 +246,13 @@ impl Broker {
         self.reservations
             .get(&permit.generation)
             .is_some_and(|r| &r.permit == permit && !r.yielding && r.deadline > now)
+    }
+
+    pub fn demand(&self, permit: &ResourcePermit) -> Option<Demand> {
+        self.reservations
+            .get(&permit.generation)
+            .filter(|reservation| &reservation.permit == permit)
+            .map(|reservation| reservation.demand)
     }
 
     pub fn renew_resources(&mut self, permit: &ResourcePermit, now: u64, deadline: u64) -> bool {

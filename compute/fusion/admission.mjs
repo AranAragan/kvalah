@@ -4,7 +4,7 @@ export const validSampleAge=age=>Number.isFinite(age)&&age>=0&&age<=FUSION_SAMPL
 
 // Estimate a full step at the admitted context. Accumulation backpropagates one row at
 // a time, so grad_accum does not multiply the live activation estimate.
-export function fusionFootprint(expert,{backend,context,modelLayout,observedBase=0}){
+export function fusionFootprint(expert,{backend,context,modelLayout}){
   const {width,layers,parameters}=expert.base;
   const inner=expert.tensors.find(t=>t.name.endsWith('.gate.weight'))?.shape[0]??expert.rank;
   const text=modelLayout?.textParameters??parameters;
@@ -13,7 +13,7 @@ export function fusionFootprint(expert,{backend,context,modelLayout,observedBase
   const dense=Math.min(text,2*vocab*width);
   const quantized=backend==='cuda'||backend==='mlx';
   const baseline=quantized?(text-dense)*.65+(parameters-text+dense)*2:parameters*4;
-  const backbone=Math.max(Math.ceil(baseline),observedBase);
+  const backbone=Math.ceil(baseline);
   const weights=expert.bytes;
   const gradients=expert.tensors.filter(t=>t.trainable).reduce((n,t)=>n+4*t.shape.reduce((a,b)=>a*b,1),0);
   const adam=expert.training.optimizer==='adamw';
