@@ -193,10 +193,12 @@ impl Assignment {
         if f["parent"] != json!(expert.sha256) || !f["spec"].is_object() {
             return Err(invalid());
         }
-        let result_bytes = f["result_bytes"]
-            .as_u64()
-            .or_else(|| f["spec"]["bytes"].as_u64());
-        if !result_bytes.is_some_and(|bytes| (1..=ARTIFACT_LIMIT).contains(&bytes)) {
+        // Legacy full-expert Node assignments omit a separate result size.
+        // Their signed parent layout describes the complete tensor set.
+        let declared: Option<u64> = field(&f["result_bytes"])?;
+        let spec_bytes: Option<u64> = field(&f["spec"]["bytes"])?;
+        let result_bytes = declared.or(spec_bytes).unwrap_or(expert.bytes);
+        if !(1..=ARTIFACT_LIMIT).contains(&result_bytes) {
             return Err(failure(
                 ErrorCode::TooLarge,
                 "Fusion result exceeds this Worker's durable delivery contract",
