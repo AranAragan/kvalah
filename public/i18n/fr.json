@@ -405,6 +405,7 @@
   "prov.serverError": "Le serveur a renvoyé {status} : {text}",
   "prov.serverStream": "Le flux du serveur s’est interrompu avant la fin de la réponse",
   "desktop.startError": "kvalah — erreur de démarrage",
+  "desktop.nativeStorageKeychainTimeout": "Le trousseau macOS n’a pas répondu à temps. Rouvre Kvalah dans ta session macOS et confirme la demande du trousseau.",
   "desktop.shortcutDesc": "kvalah — assistant IA local",
   "desktop.shortcutFailed": "Impossible de créer le raccourci : {path}",
   "desktop.backendStopped": "Le serveur local s’est arrêté. Redémarrez l’application. Code : {code}",

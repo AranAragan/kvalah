@@ -405,6 +405,7 @@
   "prov.serverError": "El servidor devolvió {status}: {text}",
   "prov.serverStream": "El flujo del servidor se cortó antes de terminar la respuesta",
   "desktop.startError": "kvalah — error de inicio",
+  "desktop.nativeStorageKeychainTimeout": "El llavero de macOS no respondió a tiempo. Vuelve a abrir Kvalah en tu sesión de macOS y confirma la solicitud del llavero.",
   "desktop.shortcutDesc": "kvalah — asistente de IA local",
   "desktop.shortcutFailed": "No se pudo crear el acceso directo: {path}",
   "desktop.backendStopped": "El servidor local se detuvo. Reinicia la aplicación. Código: {code}",

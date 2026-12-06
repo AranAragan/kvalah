@@ -400,6 +400,7 @@
   "prov.serverError": "The server returned {status}: {text}",
   "prov.serverStream": "The server stream ended before the response was complete",
   "desktop.startError": "kvalah — startup error",
+  "desktop.nativeStorageKeychainTimeout": "macOS Keychain did not respond in time. Reopen Kvalah in your macOS session and confirm the Keychain request.",
   "desktop.shortcutDesc": "kvalah — local AI assistant",
   "desktop.shortcutFailed": "Could not create shortcut: {path}",
   "desktop.backendStopped": "The local server stopped. Restart the app. Code: {code}",

@@ -400,6 +400,7 @@
   "prov.serverError": "Der Server lieferte {status}: {text}",
   "prov.serverStream": "Der Server-Stream brach vor dem Ende der Antwort ab",
   "desktop.startError": "kvalah — Startfehler",
+  "desktop.nativeStorageKeychainTimeout": "Der macOS-Schlüsselbund hat nicht rechtzeitig geantwortet. Öffne Kvalah erneut in deiner macOS-Sitzung und bestätige die Anfrage des Schlüsselbunds.",
   "desktop.shortcutDesc": "kvalah — lokaler KI-Assistent",
   "desktop.shortcutFailed": "Verknüpfung konnte nicht erstellt werden: {path}",
   "desktop.backendStopped": "Der lokale Server wurde beendet. Starten Sie die App neu. Code: {code}",

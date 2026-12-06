@@ -395,6 +395,7 @@
   "prov.serverError": "サーバーが {status} を返しました: {text}",
   "prov.serverStream": "応答の完了前にサーバーのストリームが途切れました",
   "desktop.startError": "kvalah — 起動エラー",
+  "desktop.nativeStorageKeychainTimeout": "macOS のキーチェーンが時間内に応答しませんでした。macOS のセッションで Kvalah を開き直し、キーチェーンのアクセス要求を許可してください。",
   "desktop.shortcutDesc": "kvalah — ローカル AI アシスタント",
   "desktop.shortcutFailed": "ショートカットを作成できませんでした: {path}",
   "desktop.backendStopped": "ローカルサーバーが停止しました。アプリを再起動してください。コード: {code}",

@@ -160,15 +160,32 @@ async function launchBackend(){
 
 async function nativeStorageIdentity(profile){
   const dir=path.join(profile,'credentials');
-  const safe={
-    available:safeStorage.isEncryptionAvailable(),
-    scheme:'electron-safeStorage',
-    seal:async key=>safeStorage.encryptString(key).toString('base64'),
-    open:async sealed=>safeStorage.decryptString(Buffer.from(sealed,'base64'))
-  };
   const {loadIdentity,createIdentity}=await import('./compute/worker/identity.mjs');
   const options={requireSealed:true};
-  return await loadIdentity(dir,safe,options)??await createIdentity(dir,safe,options);
+  async function openIdentity(safe){
+    return await loadIdentity(dir,safe,options)??await createIdentity(dir,safe,options);
+  }
+  if(process.platform!=='darwin'){
+    return await openIdentity({
+      available:safeStorage.isEncryptionAvailable(),
+      scheme:'electron-safeStorage',
+      seal:async key=>safeStorage.encryptString(key).toString('base64'),
+      open:async sealed=>safeStorage.decryptString(Buffer.from(sealed,'base64'))
+    });
+  }
+  // A Keychain access dialog can block the synchronous API and stall Electron main.
+  let timer;
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(Error(L('desktop.nativeStorageKeychainTimeout'))),30000);
+  });
+  const identity=(async()=>openIdentity({
+    available:await safeStorage.isAsyncEncryptionAvailable(),
+    scheme:'electron-safeStorage',
+    seal:async key=>(await safeStorage.encryptStringAsync(key)).toString('base64'),
+    open:async sealed=>(await safeStorage.decryptStringAsync(Buffer.from(sealed,'base64'))).result,
+  }))();
+  try{return await Promise.race([identity,timeout]);}
+  finally{clearTimeout(timer);}
 }
 
 function launchNativeHttp(dataDir,logs,log,registration){

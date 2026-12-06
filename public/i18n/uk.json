@@ -410,6 +410,7 @@
   "prov.serverError": "Сервер повернув {status}: {text}",
   "prov.serverStream": "Потік сервера обірвався до завершення відповіді",
   "desktop.startError": "kvalah — помилка запуску",
+  "desktop.nativeStorageKeychainTimeout": "В’язка ключів macOS не відповіла вчасно. Знову відкрийте Kvalah у сеансі macOS і підтвердьте запит В’язки ключів.",
   "desktop.shortcutDesc": "kvalah — локальний ШІ-помічник",
   "desktop.shortcutFailed": "Не вдалося створити ярлик: {path}",
   "desktop.backendStopped": "Локальний сервер зупинено. Перезапустіть застосунок. Код: {code}",

@@ -1112,8 +1112,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "zip",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

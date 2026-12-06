@@ -400,6 +400,7 @@
   "prov.serverError": "Sunucu {status} döndürdü: {text}",
   "prov.serverStream": "Sunucu akışı yanıt tamamlanmadan kesildi",
   "desktop.startError": "kvalah — başlatma hatası",
+  "desktop.nativeStorageKeychainTimeout": "macOS Anahtar Zinciri zamanında yanıt vermedi. Kvalah’ı macOS oturumunuzda yeniden açın ve Anahtar Zinciri isteğini onaylayın.",
   "desktop.shortcutDesc": "kvalah — yerel yapay zekâ asistanı",
   "desktop.shortcutFailed": "Kısayol oluşturulamadı: {path}",
   "desktop.backendStopped": "Yerel sunucu durdu. Uygulamayı yeniden başlatın. Kod: {code}",

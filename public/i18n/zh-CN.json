@@ -395,6 +395,7 @@
   "prov.serverError": "服务器返回 {status}：{text}",
   "prov.serverStream": "服务器数据流在回复完成前中断",
   "desktop.startError": "kvalah — 启动错误",
+  "desktop.nativeStorageKeychainTimeout": "macOS 钥匙串未及时响应。请在 macOS 会话中重新打开 Kvalah，然后确认钥匙串访问请求。",
   "desktop.shortcutDesc": "kvalah — 本地 AI 助手",
   "desktop.shortcutFailed": "无法创建快捷方式：{path}",
   "desktop.backendStopped": "本地服务器已停止。请重启应用。代码：{code}",
