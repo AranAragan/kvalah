@@ -143,7 +143,19 @@ function remoteArgs(script){
 function ssh(script,input,timeout=25_000){
   const args=remoteArgs(script);
   const done=spawnSync('ssh',args,{input,encoding:'utf8',windowsHide:true,timeout,maxBuffer:24<<20});
-  if(done.status!==0)throw Error('laboratory SSH command failed, exit '+done.status+(done.error?' '+done.error.code:''));
+  if(done.status!==0){
+    const stderr=done.stderr??'';
+    const diagnostics=[
+      [/Connection timed out|Operation timed out/i,'connection timed out'],
+      [/Connection refused/i,'connection refused'],
+      [/No route to host|Network is unreachable/i,'host unreachable'],
+      [/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i,'host key verification failed'],
+      [/Permission denied \(publickey/i,'SSH authentication denied'],
+      [/Bootstrap failed:/i,'launchd bootstrap failed'],
+    ];
+    const reason=diagnostics.find(([pattern])=>pattern.test(stderr))?.[1]??done.error?.code;
+    throw Error('laboratory SSH command failed, exit '+done.status+(reason?' ('+reason+')':''));
+  }
   return done.stdout.trim();
 }
 
@@ -153,7 +165,7 @@ function physicalStart(){
   if(remotePlatform==='darwin'){
     assert.match(cfg.node_bin,/^[/][A-Za-z0-9_./-]+$/);
     const mode=cfg.mac_launch??'ssh_nohup';
-  assert.ok(['app','terminal','launch_agent','ssh_nohup'].includes(mode));
+    assert.ok(['app','terminal','launch_agent','ssh_nohup'].includes(mode));
     const terminalLauncher=Buffer.from([
       '#!/bin/bash',
       'set -eu',
@@ -256,6 +268,7 @@ function macUserAgentLaunch(){
     '/usr/bin/plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/worker-launcher" "$launch"',
     '/usr/bin/plutil -insert ProgramArguments.1 -string "$root/storage-delivery-worker.mjs" "$launch"',
     '/usr/bin/plutil -insert ProgramArguments.2 -string "$root" "$launch"',
+    '/usr/bin/plutil -insert ProgramArguments.3 -string "$root/startup.json" "$launch"',
     '/usr/bin/plutil -insert StandardOutPath -string "$root/worker.jsonl" "$launch"',
     '/usr/bin/plutil -insert StandardErrorPath -string "$root/worker.stderr.txt" "$launch"',
     '/bin/launchctl bootstrap "$domain" "$launch"',
