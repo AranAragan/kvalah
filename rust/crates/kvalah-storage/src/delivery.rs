@@ -12,6 +12,55 @@ pub const MAX_BYTES: u64 = 2 << 30;
 pub const MAX_GRANT_MS: u64 = 120_000;
 pub const MAX_LEASE_MS: u64 = 240_000;
 pub const MAX_JOB_MS: u64 = 4 * 60 * 60 * 1000;
+const MAX_SIGNED_PARTS: u64 = 4096;
+const PROBE_PART_BYTES: u64 = 64 << 10;
+
+pub fn part_time_ms(bytes: u64, bytes_per_second: u64, overhead_ms: u64) -> u64 {
+    bytes
+        .saturating_mul(1000)
+        .div_ceil(bytes_per_second.max(1))
+        .saturating_add(overhead_ms)
+}
+
+/// Plan before publishing the digest. The estimate is a conservative useful
+/// goodput, and the allowance leaves time for reconnect/verification.
+pub fn planned_chunk(
+    bytes: u64,
+    window: Window,
+    goodput_bytes_s: Option<u64>,
+    overhead_ms: u64,
+) -> Result<u64> {
+    window.validate()?;
+    if bytes == 0 || bytes > MAX_BYTES || goodput_bytes_s == Some(0) {
+        return Err(err(ErrorCode::InvalidSchema, "invalid Storage part plan"));
+    }
+    let width = crate::stream_store::ALLOWED_PART_BYTES
+        .into_iter()
+        .rev()
+        .find(|&chunk| {
+            bytes.div_ceil(chunk) <= MAX_SIGNED_PARTS
+                && goodput_bytes_s.map_or(chunk <= PROBE_PART_BYTES, |rate| {
+                    part_time_ms(bytes.min(chunk), rate, overhead_ms) < window.grant_ms / 2
+                })
+        });
+    width.ok_or_else(|| {
+        err(
+            ErrorCode::StoragePartWindow,
+            "No bounded Storage layout fits the transfer estimate. Measure a small artifact first, or choose another authorized window.",
+        )
+    })
+}
+
+/// A cap can prove impossibility, without claiming the network attains it.
+pub fn enforce_part_ceiling(bytes: u64, window_ms: u64, ceiling: Option<u64>) -> Result<()> {
+    if ceiling.is_some_and(|rate| part_time_ms(bytes, rate, 0) >= window_ms) {
+        return Err(err(
+            ErrorCode::StoragePartWindow,
+            "The immutable Storage part cannot fit the grant at the sender rate limit",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -105,5 +154,46 @@ impl Window {
             return Err(err(ErrorCode::InvalidSchema, "invalid Storage deadlines"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    #[test]
+    fn a_fixed_layout_can_be_impossible_even_with_the_maximum_grant() {
+        assert_eq!(part_time_ms(1 << 20, 6_560, 0), 159_844);
+        assert_eq!(
+            enforce_part_ceiling(1 << 20, MAX_GRANT_MS, Some(6_560))
+                .unwrap_err()
+                .code,
+            ErrorCode::StoragePartWindow
+        );
+        assert!(enforce_part_ceiling(64 << 10, 10_000, Some(6_560)).is_ok());
+        assert!(enforce_part_ceiling(64 << 10, 9_990, Some(6_560)).is_err());
+    }
+
+    #[test]
+    fn planning_reserves_time_and_bounds_the_signed_part_count() {
+        let window = Window {
+            grant_ms: 25_000,
+            lease_ms: 40_000,
+            job_ms: 270_000,
+        };
+        assert_eq!(
+            planned_chunk(1 << 20, window, Some(5_000), 500).unwrap(),
+            32 << 10
+        );
+        assert_eq!(
+            planned_chunk(1 << 20, window, None, 500).unwrap(),
+            PROBE_PART_BYTES
+        );
+        assert_eq!(
+            planned_chunk(MAX_BYTES, window, None, 500)
+                .unwrap_err()
+                .code,
+            ErrorCode::StoragePartWindow
+        );
     }
 }

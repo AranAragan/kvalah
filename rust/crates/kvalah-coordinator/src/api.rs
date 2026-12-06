@@ -263,10 +263,12 @@ impl Coordinator {
         stop: CancellationToken,
     ) -> io::Result<()> {
         let traffic = server.traffic().cloned();
-        self.storage_delivery
-            .bind(kvalah_core::Sha256Digest::from_bytes(
-                server.certificate_digest(),
-            ));
+        self.storage_delivery.bind(
+            kvalah_core::Sha256Digest::from_bytes(server.certificate_digest()),
+            traffic
+                .as_ref()
+                .map(kvalah_transport::traffic::TrafficController::ceiling_bytes_s),
+        );
         self.automatic_transport.store(
             traffic
                 .as_ref()

@@ -288,6 +288,16 @@ fn invitation_target(invitation: &str) -> ApiResult<(String, String)> {
 }
 
 impl DesktopCompute {
+    fn participation_requested(preferences: &Preferences) -> bool {
+        let participation = &preferences.participation;
+        preferences.enabled
+            && participation.link.is_some()
+            && participation.enabled
+            && !participation.paused
+            && ((preferences.setup.mock_ready() && participation.compute_allowed())
+                || participation.storage_allowed())
+    }
+
     fn worker_settings(
         &self,
         app: &App,
@@ -487,15 +497,8 @@ impl DesktopCompute {
         app: &App,
         state: &mut Inner,
     ) -> ApiResult<()> {
-        let participation = &state.preferences.participation;
-        if participation.link.is_none() {
-            return Ok(());
-        }
-        let run = participation.enabled
-            && participation.has_consent()
-            && ((state.preferences.setup.mock_ready() && participation.compute_allowed())
-                || participation.storage_allowed());
-        if state.worker.is_none() && run {
+        let run = Self::participation_requested(&state.preferences);
+        if run && state.worker.as_ref().is_none_or(|w| w.task.is_finished()) {
             self.connect_worker(app, state).await?;
         }
         if let Some(worker) = &state.worker {
@@ -508,13 +511,33 @@ impl DesktopCompute {
         Ok(())
     }
 
+    /// Reconcile the latest durable preferences after a Worker has quiesced.
+    /// A slow stop does not hold the lock used by pause, revoke and state.
+    pub(super) async fn reconcile_storage(
+        &self,
+        app: &App,
+    ) -> ApiResult<tokio::sync::MutexGuard<'_, Inner>> {
+        loop {
+            let mut state = self.inner.lock().await;
+            if Self::participation_requested(&state.preferences)
+                && let Some(pending) = state.worker_stop.as_ref()
+                && *pending.borrow() != Some(true)
+            {
+                let pending = pending.clone();
+                drop(state);
+                Inner::wait_worker(Some(pending))
+                    .await
+                    .map_err(|_| unavailable())?;
+                continue;
+            }
+            self.reconcile_participation(app, &mut state).await?;
+            return Ok(state);
+        }
+    }
+
     pub(in crate::http) async fn restore_storage(&self, app: &App) {
-        let mut state = self.inner.lock().await;
-        let participation = &state.preferences.participation;
-        if state.preferences.enabled
-            && participation.enabled
-            && participation.storage_allowed()
-            && let Err(error) = self.reconcile_participation(app, &mut state).await
+        if self.transfer_identity.is_some()
+            && let Err(error) = self.reconcile_storage(app).await
         {
             eprintln!(
                 "Native Worker restore: {}",
@@ -635,11 +658,22 @@ impl DesktopCompute {
         }
         state.pairing = None;
         let Some(runtime) = result.map_err(worker_error)? else {
+            if self.transfer_identity.is_some() {
+                drop(state);
+                let state = self.reconcile_storage(app).await?;
+                return self.snapshot(app, &state).await;
+            }
             self.connect_worker(app, &mut state).await?;
             return self.snapshot(app, &state).await;
         };
         let link = Link::scoped(runtime.enrollment(), scope);
         if state.preferences.participation.link.as_ref() == Some(&link) {
+            if self.transfer_identity.is_some() {
+                drop(runtime);
+                drop(state);
+                let state = self.reconcile_storage(app).await?;
+                return self.snapshot(app, &state).await;
+            }
             if state.worker.is_none() {
                 self.connect_worker(app, &mut state).await?;
             }
@@ -663,6 +697,10 @@ impl DesktopCompute {
         Inner::wait_worker(stopping)
             .await
             .map_err(|_| unavailable())?;
+        if self.transfer_identity.is_some() {
+            let state = self.reconcile_storage(app).await?;
+            return self.snapshot(app, &state).await;
+        }
         let mut state = self.inner.lock().await;
         if state.preferences.enabled && state.preferences.participation.link.as_ref() == Some(&link)
         {
@@ -674,11 +712,17 @@ impl DesktopCompute {
 
     pub(super) async fn refresh_worker(&self, app: &App) -> ApiResult<Value> {
         let runtime = {
-            let mut state = self.inner.lock().await;
+            let mut state = if self.transfer_identity.is_some() {
+                self.reconcile_storage(app).await?
+            } else {
+                self.inner.lock().await
+            };
             if !state.preferences.enabled {
                 return Err(disabled());
             }
-            if state.preferences.participation.link.is_none() {
+            if state.preferences.participation.link.is_none()
+                || (self.transfer_identity.is_some() && state.worker.is_none())
+            {
                 return self.snapshot(app, &state).await;
             }
             self.connect_worker(app, &mut state).await?;
@@ -713,10 +757,11 @@ impl DesktopCompute {
     ) -> ApiResult<bool> {
         let mut prefs = state.preferences.clone();
         let mut prepare = false;
+        let mut replace_worker = false;
         match route {
             "link/forget" => {
                 state.cancel_setup();
-                state.stop_worker().await.map_err(|_| unavailable())?;
+                replace_worker = true;
                 prefs.participation.link = None;
                 prefs.participation.enabled = false;
                 prefs.setup.clear_request();
@@ -735,7 +780,7 @@ impl DesktopCompute {
                     || prefs.participation.compute_allowed()
                         != state.preferences.participation.compute_allowed()
                 {
-                    state.stop_worker().await.map_err(|_| unavailable())?;
+                    replace_worker = true;
                 }
                 if prepare {
                     prefs.setup.requested = true;
@@ -749,6 +794,7 @@ impl DesktopCompute {
                 }
                 prefs.participation.revoke();
                 prefs.setup.clear_request();
+                replace_worker = self.transfer_identity.is_some();
             }
             "participation" => {
                 let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
@@ -762,6 +808,7 @@ impl DesktopCompute {
                     ));
                 }
                 if !enabled {
+                    replace_worker = self.transfer_identity.is_some();
                     state.cancel_setup();
                     prefs.setup.clear_request();
                     if let Some(worker) = &state.worker {
@@ -773,6 +820,7 @@ impl DesktopCompute {
             "pause" | "resume" => {
                 prefs.participation.paused = route == "pause";
                 if prefs.participation.paused {
+                    replace_worker = self.transfer_identity.is_some();
                     state.cancel_setup();
                     prefs.setup.clear_request();
                     if let Some(worker) = &state.worker {
@@ -782,9 +830,18 @@ impl DesktopCompute {
             }
             _ => return Err(invalid()),
         }
+        if replace_worker && self.transfer_identity.is_none() {
+            state.stop_worker().await.map_err(|_| unavailable())?;
+        }
         Self::save(app, &prefs)?;
         state.preferences = prefs;
-        self.reconcile_participation(app, state).await?;
+        if self.transfer_identity.is_some() {
+            if replace_worker {
+                state.begin_worker_stop();
+            }
+        } else {
+            self.reconcile_participation(app, state).await?;
+        }
         Ok(prepare)
     }
 }

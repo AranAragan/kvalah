@@ -34,7 +34,7 @@ async fn storage_renewal_fences_expires_and_preserves_the_assigned_geometry() {
     )
     .await
     .unwrap();
-    app.storage_delivery.bind(sha256(b"fixture tls"));
+    app.storage_delivery.bind(sha256(b"fixture tls"), None);
     let device: DeviceId = format!("dev-{}", "21".repeat(16)).parse().unwrap();
     let other: DeviceId = format!("dev-{}", "22".repeat(16)).parse().unwrap();
     let owner = device.clone();

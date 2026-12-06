@@ -8,7 +8,10 @@ use kvalah_core::{AssignmentId, DeviceId, SessionId, Sha256Digest};
 use kvalah_security::{EnvelopeKind, verify_envelope};
 use kvalah_storage::{
     Artifact, StreamLayout,
-    delivery::{Binding, FORMAT, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, Window},
+    delivery::{
+        Binding, FORMAT, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, Window, enforce_part_ceiling,
+        planned_chunk,
+    },
 };
 use kvalah_transport::{CancellationToken, server::TransferAuthority};
 use serde::de::DeserializeOwned;
@@ -36,7 +39,7 @@ fn signed_budget(tx: &Connection, id: &DeviceId, device: &Device, now: u64) -> R
 }
 
 pub(super) struct Service {
-    pin: Mutex<Option<Sha256Digest>>,
+    listener: Mutex<Option<(Sha256Digest, Option<u64>)>>,
     active: Mutex<HashMap<DeviceId, Active>>,
     journal: Mutex<EventJournal>,
 }
@@ -91,27 +94,38 @@ struct Active {
 impl Service {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
-            pin: Mutex::default(),
+            listener: Mutex::default(),
             active: Mutex::default(),
             journal: Mutex::new(EventJournal::new(uuid()?)),
         })
     }
 
-    pub(super) fn bind(&self, pin: Sha256Digest) {
-        *self.pin.lock().unwrap() = Some(pin);
+    pub(super) fn bind(&self, pin: Sha256Digest, part_ceiling: Option<u64>) {
+        *self.listener.lock().unwrap() = Some((pin, part_ceiling));
     }
 
     pub(super) fn bound(&self) -> bool {
-        self.pin.lock().unwrap().is_some()
+        self.listener.lock().unwrap().is_some()
     }
 
     fn pin(&self) -> Result<Sha256Digest> {
-        self.pin.lock().unwrap().ok_or_else(|| {
-            err(
-                ErrorCode::Unavailable,
-                "Storage requires an active TLS listener",
-            )
-        })
+        self.listener
+            .lock()
+            .unwrap()
+            .map(|(pin, _)| pin)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::Unavailable,
+                    "Storage requires an active TLS listener",
+                )
+            })
+    }
+
+    fn part_ceiling(&self) -> Option<u64> {
+        self.listener
+            .lock()
+            .unwrap()
+            .and_then(|(_, ceiling)| ceiling)
     }
 
     pub(super) fn close_device(&self, device: &DeviceId) {
@@ -354,8 +368,35 @@ fn grant_event(service: &Service, grant: &Grant) {
 }
 
 impl Coordinator {
+    pub async fn publish_planned_storage(
+        &self,
+        file: File,
+        window: Window,
+        goodput_bytes_s: Option<u64>,
+        overhead_ms: u64,
+    ) -> Result<Value> {
+        let bytes = file
+            .metadata()
+            .map_err(|_| err(ErrorCode::Unavailable, "Storage source is unavailable"))?
+            .len();
+        let ceiling = self.storage_delivery.part_ceiling();
+        let estimate = goodput_bytes_s.map(|rate| ceiling.map_or(rate, |cap| rate.min(cap)));
+        let chunk = planned_chunk(bytes, window, estimate, overhead_ms)?;
+        enforce_part_ceiling(bytes.min(chunk), window.grant_ms, ceiling)?;
+        self.publish_storage_layout(file, chunk, Some(bytes)).await
+    }
+
     /// Publish through the fenced CAS before advertising the precise layout.
-    pub async fn publish_storage(&self, mut file: File, chunk_bytes: u64) -> Result<Value> {
+    pub async fn publish_storage(&self, file: File, chunk_bytes: u64) -> Result<Value> {
+        self.publish_storage_layout(file, chunk_bytes, None).await
+    }
+
+    async fn publish_storage_layout(
+        &self,
+        mut file: File,
+        chunk_bytes: u64,
+        planned_size: Option<u64>,
+    ) -> Result<Value> {
         let (layout, file) = tokio::task::spawn_blocking(move || {
             StreamLayout::index_with_parts(&mut file, MAX_BYTES, chunk_bytes)
                 .map(|layout| (layout, file))
@@ -365,6 +406,12 @@ impl Coordinator {
         let artifact = layout.sha256;
         let geometry = layout.digest()?;
         let bytes = layout.bytes;
+        if planned_size.is_some_and(|size| size != bytes) {
+            return Err(err(
+                ErrorCode::HashMismatch,
+                "Storage source size changed after planning",
+            ));
+        }
         self.store
             .publish_coordinator(
                 Artifact {
@@ -395,6 +442,7 @@ impl Coordinator {
     ) -> Result<Value> {
         window.validate()?;
         let peer = self.storage_delivery.pin()?;
+        let ceiling = self.storage_delivery.part_ceiling();
         let clock = self.clock.clone();
         let project = self.identity.project.clone();
         let id: AssignmentId = uuid()?.parse()?;
@@ -419,6 +467,11 @@ impl Coordinator {
                     "Storage replica layout changed",
                 ));
             }
+            enforce_part_ceiling(
+                descriptor.chunk_bytes.min(descriptor.bytes),
+                window.grant_ms,
+                ceiling,
+            )?;
             let binding = Binding {
                 id: id.clone(),
                 device,
@@ -559,13 +612,20 @@ impl Coordinator {
                 return Ok((json!({"task":null,"admission":{"reason":"STALE","deadline":state.job.deadline,
                     "full_payload_bytes":state.job.layout.bytes,"remaining_bytes":null}}), None));
             }
+            let ceiling = service.part_ceiling();
+            if enforce_part_ceiling(
+                state.job.layout.chunk_bytes.min(state.job.layout.bytes), state.grant_ms, ceiling
+            ).is_err() {
+                return Ok((json!({"task":null,"admission":{"reason":ErrorCode::StoragePartWindow,
+                    "deadline":state.job.deadline,"part_ceiling_bytes_s":ceiling}}), None));
+            }
             if state.session.as_ref() != Some(&session) {
                 service.close_device(&id);
             }
             let grant = issue(tx, &mut state, session, now)?;
             state.job.validate()?;
             Ok((json!({"task":sign(&authority, JOB_KIND, &state.job)?,
-                "grant":sign(&authority,GRANT_KIND,&grant)?}),Some(grant)))
+                "grant":sign(&authority,GRANT_KIND,&grant)?,"part_ceiling_bytes_s":ceiling}),Some(grant)))
         }).await?;
         if let Some(grant) = grant {
             grant_event(&self.storage_delivery, &grant);
@@ -581,6 +641,7 @@ impl Coordinator {
     ) -> Result<Value> {
         let authority = self.identity.clone();
         let peer = self.storage_delivery.pin()?;
+        let ceiling = self.storage_delivery.part_ceiling();
         let clock = self.clock.clone();
         let (reply, grant) = self
             .write(move |tx| {
@@ -599,7 +660,7 @@ impl Coordinator {
                     ));
                 }
                 let grant = issue(tx, &mut state, session, now)?;
-                Ok((json!({"grant":sign(&authority,GRANT_KIND,&grant)?}), grant))
+                Ok((json!({"grant":sign(&authority,GRANT_KIND,&grant)?,"part_ceiling_bytes_s":ceiling}), grant))
             })
             .await?;
         grant_event(&self.storage_delivery, &grant);
@@ -668,6 +729,10 @@ impl Coordinator {
         index: usize,
         headers: &HeaderMap,
     ) -> Result<Response<Bytes>> {
+        let request_id = headers
+            .get("x-kc-request-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.parse::<Sha256Digest>().ok());
         let mut fields = headers.get_all("x-kc-storage-grant").iter();
         let encoded = fields
             .next()
@@ -727,6 +792,11 @@ impl Coordinator {
                         "Storage part is outside the signed layout",
                     ));
                 }
+                enforce_part_ceiling(
+                    state.job.layout.parts[index].bytes,
+                    grant.expires - now,
+                    service.part_ceiling(),
+                )?;
                 Ok((state.job.layout, service.permit(&grant, now)))
             })
             .await;
@@ -735,13 +805,14 @@ impl Coordinator {
             Err(error) => {
                 self.storage_delivery
                     .record(json!({"event":"part_rejected","id":id,"index":index,
-                    "generation":generation,"sequence":serial,"at":self.now(),"code":error.code}));
+                    "generation":generation,"sequence":serial,"request_id":request_id,
+                    "at":self.now(),"code":error.code}));
                 return Err(error);
             }
         };
         self.storage_delivery
             .record(json!({"event":"part_requested","id":id,"index":index,
-            "generation":generation,"sequence":serial,"at":self.now()}));
+            "generation":generation,"sequence":serial,"request_id":request_id,"at":self.now()}));
         let cas = self.cas.clone();
         let part = tokio::task::spawn_blocking(move || cas.read_part(&layout, index))
             .await

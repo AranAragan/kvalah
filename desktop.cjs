@@ -7,8 +7,21 @@ const {spawn}=require('node:child_process');
 const {createInterface}=require('node:readline');
 const {createUpdater}=require('./updater.cjs');
 app.setName('kvalah');
+const nativeStorage=process.argv.includes('--rust-storage');
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
-if(TEST_ROOT){fs.mkdirSync(TEST_ROOT,{recursive:true});app.setPath('userData',TEST_ROOT);}
+const requestedProfile=app.commandLine.getSwitchValue('user-data-dir');
+if(requestedProfile&&!path.isAbsolute(requestedProfile))throw Error('Desktop profile directory must be absolute');
+const explicitProfile=TEST_ROOT||(requestedProfile&&path.resolve(requestedProfile));
+const profileRoot=explicitProfile||app.getPath('userData');
+const shellProfile=nativeStorage?path.join(profileRoot,'rust-storage-shell'):profileRoot;
+if(explicitProfile||nativeStorage){
+  fs.mkdirSync(shellProfile,{recursive:true});
+  app.setPath('userData',shellProfile);
+}
+const relaunchArgs=[
+  ...(nativeStorage?['--rust-storage']:[]),
+  ...(requestedProfile&&!TEST_ROOT?['--user-data-dir="'+profileRoot+'"']:[]),
+].join(' ');
 // Interface language: same dictionaries as the web UI (public/i18n/<lang>.json).
 const LANGS=['ru','en','uk','de','fr','es','pt-BR','zh-CN','tr','ja'];
 const CHROMIUM_LOCALES={ru:'ru',en:'en-US',uk:'uk',de:'de',fr:'fr',es:'es','pt-BR':'pt-BR','zh-CN':'zh-CN',tr:'tr',ja:'ja'};
@@ -37,12 +50,11 @@ function L(key,params={}){
   if(typeof value==='object'){const n=Number(params.n??0);value=value[new Intl.PluralRules(uiLanguage).select(n)]??value.other;}
   return value.replace(/\{(\w+)\}/g,(m,name)=>name in params?String(params[name]):m);
 }
-app.setAppUserModelId('kvalah.Desktop');
-const APP_ID='kvalah.Desktop';
+const APP_ID=nativeStorage?'kvalah.Desktop.RustStorage':'kvalah.Desktop';
+app.setAppUserModelId(APP_ID);
 const LOCK=app.requestSingleInstanceLock();
 let win=null,backend=null,origin=null,token=null,quitting=false,updates=null;
 const nativeHttp=process.env.KVALAH_DESKTOP_BACKEND==='rust-native-lab';
-const nativeStorage=process.argv.includes('--rust-storage');
 const nativeBackend=nativeHttp||nativeStorage;
 const appTitle=nativeStorage?'kvalah · Rust Storage':'kvalah';
 let pendingComputeInvite=null;
@@ -70,9 +82,10 @@ const iconPath=path.join(__dirname,'public','favicon.ico');
 function shortcuts(){
   if(process.platform!=='win32'||TEST_ROOT)return {supported:false};
   const exe=process.execPath;
-  const options={target:exe,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:APP_ID};
-  const desktop=path.join(app.getPath('desktop'),'kvalah.lnk');
-  const menu=path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs','kvalah.lnk');
+  const options={target:exe,args:relaunchArgs,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:APP_ID};
+  const name=nativeStorage?'kvalah Rust Storage.lnk':'kvalah.lnk';
+  const desktop=path.join(app.getPath('desktop'),name);
+  const menu=path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs',name);
   fs.mkdirSync(path.dirname(menu),{recursive:true});
   const created=[];
   for(const dest of [desktop,menu]){
@@ -91,7 +104,9 @@ async function freePort(){
 async function launchBackend(){
   const userDir=app.getPath('userData');
   if(nativeStorage){
-    const profile=path.join(userDir,'rust-storage');
+    // The ProcessSingleton directory is separate. Keep existing Worker DBs,
+    // authority and the OS-sealed key at their original paths.
+    const profile=path.join(profileRoot,'rust-storage');
     const logs=path.join(profile,'logs');
     fs.mkdirSync(logs,{recursive:true,mode:0o700});
     fs.mkdirSync(path.join(profile,'workspace'),{recursive:true,mode:0o700});
@@ -112,10 +127,10 @@ async function launchBackend(){
   fs.mkdirSync(dataDir,{recursive:true});
   // Migrate portable history only on the first native launch; never overwrite.
   const oldData=path.join(path.dirname(process.execPath),'data');
-  if(!TEST_ROOT&&!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
+  if(!explicitProfile&&!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
     fs.cpSync(oldData,dataDir,{recursive:true,errorOnExist:false,force:false});
   }
-  const workspace=TEST_ROOT?path.join(TEST_ROOT,'workspace'):path.join(app.getPath('documents'),'kvalah');
+  const workspace=explicitProfile?path.join(explicitProfile,'workspace'):path.join(app.getPath('documents'),'kvalah');
   fs.mkdirSync(workspace,{recursive:true});
   const logs=path.join(userDir,'logs');fs.mkdirSync(logs,{recursive:true});
   const log=fs.createWriteStream(path.join(logs,'desktop.log'),{flags:'a'});
@@ -275,7 +290,7 @@ async function manualUpdateCheck(){
 const managedInstall=()=>process.platform==='win32'&&(fs.existsSync(path.join(path.dirname(process.execPath),'Uninstall kvalah.exe'))||/[\\/]scoop[\\/]apps[\\/]/i.test(process.execPath));
 async function start(){
   // macOS self-update: tells a waiting update helper that this version started (see mac-updater.cjs).
-  if(process.platform==='darwin'&&app.isPackaged&&!TEST_ROOT)require('./mac-updater.cjs').markLaunched(path.join(app.getPath('userData'),'updates'),app.getVersion());
+  if(process.platform==='darwin'&&app.isPackaged&&!explicitProfile&&!nativeStorage)require('./mac-updater.cjs').markLaunched(path.join(app.getPath('userData'),'updates'),app.getVersion());
   // app.getLocale() reflects our own --lang switch, so it only counts as a system hint when no manual choice is active.
   const locale=languagePref?.source==='user'?null:app.getLocale();
   try{systemLanguages=[...app.getPreferredSystemLanguages(),locale];}catch{systemLanguages=[locale];}
@@ -286,7 +301,7 @@ async function start(){
     width:1280,height:880,minWidth:780,minHeight:580,title:appTitle,icon:iconPath,backgroundColor:'#ffffff',show:false,
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}
   });
-  if(process.platform==='win32')win.setAppDetails({appId:APP_ID,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:'"'+process.execPath+'"',relaunchDisplayName:'kvalah'});
+  if(process.platform==='win32')win.setAppDetails({appId:APP_ID,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:['"'+process.execPath+'"',relaunchArgs].filter(Boolean).join(' '),relaunchDisplayName:appTitle});
   win.webContents.setWindowOpenHandler(({url})=>{if(/^https?:\/\//i.test(url))shell.openExternal(url);return {action:'deny'};});
   win.webContents.on('will-navigate',(event,url)=>{if(new URL(url).origin!==origin){event.preventDefault();if(/^https?:\/\//i.test(url))shell.openExternal(url);}});
   ipcMain.handle('kvalah:shortcuts',event=>{checkSender(event);return shortcuts();});
@@ -302,7 +317,7 @@ async function start(){
     try{fs.writeFileSync(languageFile(),JSON.stringify(languagePref));}catch(e){console.error('Language:',e.message);}
     installMenu();return {ok:true};
   });
-  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!TEST_ROOT||nativeStorage,t:L});
+  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!explicitProfile||nativeStorage,t:L});
   ipcMain.handle('kvalah:update-state',event=>{checkSender(event);return updates.getState();});
   ipcMain.handle('kvalah:update-install',event=>{checkSender(event);return updates.install();});
   ipcMain.handle('kvalah:update-open',event=>{checkSender(event);const url=updates.getState().url;if(/^https:\/\/github\.com\//.test(url))shell.openExternal(url);return true;});
@@ -313,7 +328,7 @@ async function start(){
     pendingComputeInvite=null;
     return value;
   });
-  if(app.isPackaged&&!TEST_ROOT&&!nativeStorage&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
+  if(app.isPackaged&&!explicitProfile&&!nativeStorage&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
   installMenu();
   win.once('ready-to-show',()=>{if(process.env.KVALAH_SMOKE_TEST!=='1')win.show();});
   win.on('page-title-updated',event=>{event.preventDefault();win.setTitle(appTitle);});
@@ -341,7 +356,7 @@ async function start(){
   }
   const flag=path.join(app.getPath('userData'),'shortcuts-v02.json');
   updates.start();
-  if(process.platform==='win32'&&!TEST_ROOT&&!nativeStorage&&!managedInstall()&&!fs.existsSync(flag)){
+  if(process.platform==='win32'&&!explicitProfile&&!nativeStorage&&!managedInstall()&&!fs.existsSync(flag)){
     try{shortcuts();fs.writeFileSync(flag,JSON.stringify({createdAt:Date.now()}));}catch(e){console.error('Shortcuts:',e.message);}
   }
 }

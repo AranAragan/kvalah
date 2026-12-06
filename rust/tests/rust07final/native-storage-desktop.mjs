@@ -15,6 +15,8 @@ const desktop = path.join(root, 'desktop');
 const identityFile = path.join(desktop, 'rust-storage', 'credentials', 'identity.json');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 let app, coordinator;
+const source=process.env.KVALAH_CANDIDATE_SHA??null;
+let stage='startup';
 
 async function open() {
   app = await launch(executable, { args:['--rust-storage'], env:{ KVALAH_TEST_ROOT:desktop } });
@@ -107,8 +109,38 @@ try {
   assert.equal(observation.capabilities.storage_delivery_v1, true);
   assert.equal(observation.capabilities.preflight_ok, false);
   assert.ok(observation.metrics.ram_available_bytes > 0);
+  const heartbeat = (await compute('state')).worker.last_heartbeat_at_ms;
+  stage='feature_off_on';
+  await compute('feature',{ enabled:false });
+  assert.equal((await compute('state')).feature_enabled,false);
+  await compute('feature',{ enabled:true });
+  await until(async () => {
+    const state=await compute('state');
+    return state.worker?.transfer_ready && state.worker.last_heartbeat_at_ms>heartbeat;
+  }, 'fresh Storage heartbeat after feature off/on without a Desktop restart', 18000);
+  const afterToggle = await enqueue(device, 'feature-off-on');
+  await committed(afterToggle);
+  stage='opt_out';
+
+  // Each durable opt-out must survive the same feature cycle and suppress
+  // creation of a Worker until the corresponding control enables it.
+  await compute('pause',{});
+  await compute('feature',{ enabled:false });
+  await compute('feature',{ enabled:true });
+  const held=await compute('state');
+  assert.equal(held.manual_pause,true);
+  assert.equal(held.worker,null);
+  await compute('resume',{});
+  await compute('participation',{ enabled:false });
+  await compute('feature',{ enabled:false });
+  await compute('feature',{ enabled:true });
+  const optedOut=await compute('state');
+  assert.equal(optedOut.participation,false);
+  assert.equal(optedOut.worker,null);
+  await compute('participation',{ enabled:true });
   await close();
 
+  stage='reopen';
   await open();
   const restored = await until(async () => {
     const state = await compute('state');
@@ -126,22 +158,29 @@ try {
   await compute('resume',{});
   await committed(second);
   await compute('consent/revoke',{});
+  await compute('feature',{ enabled:false });
+  await compute('feature',{ enabled:true });
   assert.equal((await compute('state')).consent.current, null);
-  assert.equal((await compute('state')).worker.transfer_ready, false);
+  assert.equal((await compute('state')).worker, null);
   const noFixture = await fs.readdir(path.join(desktop, 'rust-storage'));
   assert.ok(!noFixture.includes('compute-rust-fixture.json'));
   await close();
 
   await fs.writeFile(report, JSON.stringify({
-    status:'PASS', source:process.env.KVALAH_CANDIDATE_SHA??null, platform:process.platform,
+    status:'PASS', source, platform:process.platform,
     packaged:true, launcher:'--rust-storage', os_sealed:true, runtime_without_python:true,
     compute_ready:false, original_identity_persisted:true, original_consent_persisted:true,
     fresh_ram_bytes:observation.metrics.ram_available_bytes,
     traffic_remaining_after_reopen:rejoined.metrics.traffic_remaining,
-    pause_and_resume:true, revoke:true, transfers:[first,second],
+    feature_off_on:true, paused_off_on:true, participation_disabled_off_on:true,
+    pause_and_resume:true, revoke:true, transfers:[first,afterToggle,second],
   }, null, 2) + '\n');
+} catch(error) {
+  await fs.writeFile(report, JSON.stringify({ status:'FAIL', source, stage, error:error.message }, null, 2)+'\n');
+  throw error;
 } finally {
   app?.quit();
-  await coordinator?.stop();
-  await fs.rm(root,{ recursive:true, force:true });
+  await coordinator?.stop().catch(error=>console.error('Coordinator cleanup:',error.message));
+  await fs.rm(root,{ recursive:true, force:true, maxRetries:10, retryDelay:100 })
+    .catch(error=>console.error('Profile cleanup:',error.code));
 }

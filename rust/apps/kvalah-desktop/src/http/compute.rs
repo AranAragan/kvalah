@@ -477,6 +477,10 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 }
 
 impl DesktopCompute {
+    pub(super) fn storage_product(&self) -> bool {
+        self.transfer_identity.is_some()
+    }
+
     pub async fn published_chat_models(&self, app: &App) -> Vec<Value> {
         let state = self.inner.lock().await;
         if !state.preferences.enabled || !state.preferences.fusion {
@@ -879,6 +883,20 @@ impl DesktopCompute {
             (&Method::GET, "state") => return self.snapshot(app, &state).await.map(ok),
             (&Method::POST, "feature") => {
                 let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
+                if self.transfer_identity.is_some() {
+                    let mut prefs = state.preferences.clone();
+                    prefs.enabled = enabled;
+                    Self::save(app, &prefs)?;
+                    state.preferences = prefs;
+                    if !enabled {
+                        state.invalidate_pairing();
+                        state.begin_worker_stop();
+                    } else {
+                        drop(state);
+                        drop(self.reconcile_storage(app).await?);
+                    }
+                    return Ok(ok(json!({"feature_enabled":enabled})));
+                }
                 if !enabled && !self.fixture_mode && self.transfer_identity.is_none() {
                     return Ok(ok(json!({"feature_enabled":false})));
                 }
@@ -908,6 +926,11 @@ impl DesktopCompute {
                     .await?
                 {
                     self.start_onboarding(app, &mut state)?;
+                }
+                if self.transfer_identity.is_some() {
+                    drop(state);
+                    let state = self.reconcile_storage(app).await?;
+                    return self.snapshot(app, &state).await.map(ok);
                 }
                 return self.snapshot(app, &state).await.map(ok);
             }
@@ -1124,10 +1147,16 @@ impl DesktopCompute {
             }
             (&Method::GET, "diagnostics") => {
                 let setup = &state.preferences.setup;
+                let storage = state
+                    .worker
+                    .as_ref()
+                    .map(|worker| worker.runtime.snapshot());
                 json!({
                     "schema_version":1,"created_at":clock(),"owner":"rust","state":setup.preparation["status"],
                     "reason":setup.preparation["reason"],"coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
                     "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(self.transfer_identity.is_some()),
+                    "storage_delivery":storage.as_ref().and_then(|s| s.storage_delivery.as_ref()),
+                    "storage_charged_bytes":storage.as_ref().map(|s| s.charged_payload_bytes),
                     "local_memory_profiles":mlx_preflight::record(app, setup)?
                 })
             }
@@ -1137,14 +1166,10 @@ impl DesktopCompute {
                     let mut prefs = state.preferences.clone();
                     prefs.policy = next_policy(&prefs.policy, route, &input)?;
                     Self::save(app, &prefs)?;
-                    let stopping = state.begin_worker_stop();
+                    state.begin_worker_stop();
                     state.preferences = prefs;
                     drop(state);
-                    Inner::wait_worker(stopping)
-                        .await
-                        .map_err(|_| unavailable())?;
-                    let mut state = self.inner.lock().await;
-                    self.reconcile_participation(app, &mut state).await?;
+                    let state = self.reconcile_storage(app).await?;
                     return self.snapshot(app, &state).await.map(ok);
                 }
                 if state.worker.is_some()

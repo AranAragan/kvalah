@@ -166,6 +166,12 @@ enum Command {
         file: PathBuf,
         chunk_bytes: u64,
     },
+    StoragePublishPlanned {
+        file: PathBuf,
+        window: kvalah_storage::delivery::Window,
+        goodput_bytes_s: Option<u64>,
+        overhead_ms: u64,
+    },
     StorageEnqueue {
         device: DeviceId,
         artifact: Sha256Digest,
@@ -339,6 +345,23 @@ async fn command(
             let file = File::open(file)
                 .map_err(|_| error(ErrorCode::NotFound, "Storage file unavailable"))?;
             app.publish_storage(file, chunk_bytes).await
+        }
+        Command::StoragePublishPlanned {
+            file,
+            window,
+            goodput_bytes_s,
+            overhead_ms,
+        } => {
+            if !file.is_absolute() || !file.is_file() {
+                return Err(error(
+                    ErrorCode::InvalidSchema,
+                    "Storage needs an explicit local file",
+                ));
+            }
+            let file = File::open(file)
+                .map_err(|_| error(ErrorCode::NotFound, "Storage file unavailable"))?;
+            app.publish_planned_storage(file, window, goodput_bytes_s, overhead_ms)
+                .await
         }
         Command::StorageEnqueue {
             device,

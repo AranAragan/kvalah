@@ -121,3 +121,77 @@ pub fn refund_unsent_traffic(tx: &Transaction<'_>, key: Sha256Digest, bytes: u64
     )
     .map_err(sql_error)
 }
+
+fn storage_get_table(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS kvalah_storage_get_reservations_v1 (
+         id TEXT PRIMARY KEY, bytes INTEGER NOT NULL CHECK(bytes > 0))",
+    )
+    .map_err(sql_error)
+}
+
+/// Hold quota until the request owner records dispatch intent. No network call
+/// can use a merely reserved entry.
+pub fn reserve_storage_get(
+    tx: &Transaction<'_>,
+    key: Sha256Digest,
+    bytes: u64,
+    at: Timestamp,
+    limit: u64,
+) -> Result<()> {
+    storage_get_table(tx)?;
+    account_traffic(tx, key, bytes, at, limit)?;
+    tx.execute(
+        "INSERT INTO kvalah_storage_get_reservations_v1 VALUES (?,?)",
+        params![key.to_string(), bytes],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+/// The Worker must durably record intent before handing its request to HTTP.
+/// Once intent exists, a reboot must conservatively keep the charge.
+pub fn begin_storage_get(tx: &Transaction<'_>, key: Sha256Digest, bytes: u64) -> Result<u64> {
+    if tx
+        .execute(
+            "DELETE FROM kvalah_storage_get_reservations_v1 WHERE id=? AND bytes=?",
+            params![key.to_string(), bytes],
+        )
+        .map_err(sql_error)?
+        != 1
+    {
+        return Err(err(ErrorCode::Stale, "Storage GET reservation is absent"));
+    }
+    tx.query_row("SELECT bytes FROM traffic WHERE id=1", [], |row| row.get(0))
+        .map_err(sql_error)
+}
+
+/// Only the request owner calls this when it can prove it never initiated HTTP.
+pub fn refund_storage_get(tx: &Transaction<'_>, key: Sha256Digest, bytes: u64) -> Result<u64> {
+    storage_get_table(tx)?;
+    tx.execute(
+        "DELETE FROM kvalah_storage_get_reservations_v1 WHERE id=? AND bytes=?",
+        params![key.to_string(), bytes],
+    )
+    .map_err(sql_error)?;
+    refund_unsent_traffic(tx, key, bytes)
+}
+
+/// Runs when the Worker opens its fenced writer, before any new work starts.
+/// The surviving reservations have no durable dispatch intent.
+pub fn recover_storage_gets(tx: &Transaction<'_>) -> Result<()> {
+    storage_get_table(tx)?;
+    let pending = {
+        let mut rows = tx
+            .prepare("SELECT id,bytes FROM kvalah_storage_get_reservations_v1")
+            .map_err(sql_error)?;
+        rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
+            .map_err(sql_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql_error)?
+    };
+    for (key, bytes) in pending {
+        refund_storage_get(tx, key.parse()?, bytes)?;
+    }
+    Ok(())
+}

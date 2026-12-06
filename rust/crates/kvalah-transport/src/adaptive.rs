@@ -27,7 +27,7 @@ pub struct Observation {
 #[derive(Default)]
 struct Samples {
     rtt: VecDeque<(Instant, u64)>,
-    rates: VecDeque<u64>,
+    rates: VecDeque<(Instant, u64)>,
     stable_parts: u8,
     observation: Observation,
 }
@@ -110,7 +110,7 @@ impl DataTransfer {
                 values().zip(values().skip(1)).map(|(a, b)| a.abs_diff(b)),
                 95,
             ),
-            goodput_bytes_s: percentile(state.rates.iter().copied(), 50),
+            goodput_bytes_s: percentile(state.rates.iter().map(|(_, rate)| *rate), 50),
             ..state.observation
         }
     }
@@ -118,7 +118,8 @@ impl DataTransfer {
     pub fn commit_group(&self) -> usize {
         let state = self.0.lock().expect("data metrics");
         if state.stable_parts >= 4
-            && percentile(state.rates.iter().copied(), 50).is_some_and(|v| v >= 10 * 1024 * 1024)
+            && percentile(state.rates.iter().map(|(_, rate)| *rate), 50)
+                .is_some_and(|v| v >= 10 * 1024 * 1024)
             && percentile(state.rtt.iter().map(|(_, ms)| *ms), 95).is_some_and(|v| v < 150)
         {
             4
@@ -127,9 +128,19 @@ impl DataTransfer {
         }
     }
 
+    pub fn conservative_goodput(&self) -> Option<u64> {
+        let state = self.0.lock().expect("data metrics");
+        let now = Instant::now();
+        let fresh = |sample: &&(Instant, u64)| now - sample.0 <= Duration::from_secs(60);
+        if state.rates.iter().filter(fresh).count() < 3 {
+            return None;
+        }
+        percentile(state.rates.iter().filter(fresh).map(|(_, rate)| *rate), 25)
+    }
+
     fn read_timeout(&self, bytes: usize, attempt: u8) -> Duration {
         let state = self.0.lock().expect("data metrics");
-        let rate = percentile(state.rates.iter().copied(), 25)
+        let rate = percentile(state.rates.iter().map(|(_, rate)| *rate), 25)
             .unwrap_or(128 * 1024)
             .max(1);
         let rtt = percentile(state.rtt.iter().map(|(_, ms)| *ms), 95).unwrap_or(1_000);
@@ -189,7 +200,10 @@ impl DataTransfer {
                     let micros = u64::try_from(started.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(1);
-                    push(&mut state.rates, bytes as u64 * 1_000_000 / micros);
+                    push(
+                        &mut state.rates,
+                        (Instant::now(), bytes as u64 * 1_000_000 / micros),
+                    );
                     state.observation.successful_parts += 1;
                     state.stable_parts = state.stable_parts.saturating_add(1);
                     if let Some(at) = first_failure {
@@ -323,7 +337,7 @@ mod tests {
         let profile = DataTransfer::default();
         profile.observe_rtt(Duration::from_millis(1_000));
         let mut state = profile.0.lock().unwrap();
-        state.rates.push_back(64 * 1024 * 1024);
+        state.rates.push_back((Instant::now(), 64 * 1024 * 1024));
         state.stable_parts = 5;
         drop(state);
         assert_eq!(

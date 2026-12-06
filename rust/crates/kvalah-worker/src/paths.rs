@@ -8,7 +8,8 @@ use kvalah_governor::Ledger;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::{
     Backend, FileOutbox, Profile, Storage, Store as Database, StreamStore, account_traffic,
-    refund_unsent_traffic,
+    begin_storage_get, recover_storage_gets, refund_storage_get, refund_unsent_traffic,
+    reserve_storage_get,
 };
 use kvalah_transport::CancellationToken;
 use std::{
@@ -36,6 +37,88 @@ pub(crate) struct Store {
     storage: Storage,
     pub tasks: PathBuf,
     pub outbox: FileOutbox,
+}
+
+pub(super) struct StorageReadCharge {
+    storage: Storage,
+    key: kvalah_core::Sha256Digest,
+    bytes: u64,
+    before: std::time::Instant,
+    stop: CancellationToken,
+    handed_to_http: bool,
+}
+
+impl StorageReadCharge {
+    pub(super) fn request_id(&self) -> &kvalah_core::Sha256Digest {
+        &self.key
+    }
+
+    fn check(&self) -> impl Fn() -> Result<()> + use<> {
+        let before = self.before;
+        let stop = self.stop.clone();
+        move || {
+            if stop.is_cancelled() {
+                Err(KvalahError::new(
+                    ErrorCode::Stopped,
+                    "Storage GET cancelled",
+                ))
+            } else if std::time::Instant::now() >= before {
+                Err(KvalahError::new(
+                    ErrorCode::LeaseExpired,
+                    "Storage GET authorization elapsed",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) async fn reserve(&self, at: Timestamp, limit: u64) -> Result<()> {
+        let check = self.check();
+        let (key, bytes) = (self.key, self.bytes);
+        self.storage
+            .transaction(Database::StoragePeer, move |tx| {
+                check()?;
+                reserve_storage_get(tx, key, bytes, at, limit)?;
+                check()
+            })?
+            .resolve()
+            .await
+    }
+
+    pub(super) async fn arm(&self) -> Result<u64> {
+        let check = self.check();
+        let (key, bytes) = (self.key, self.bytes);
+        self.storage
+            .transaction(Database::StoragePeer, move |tx| {
+                check()?;
+                let used = begin_storage_get(tx, key, bytes)?;
+                check()?;
+                Ok(used)
+            })?
+            .resolve()
+            .await
+    }
+
+    pub(super) fn begin_http(&mut self) -> Result<()> {
+        self.check()()?;
+        self.handed_to_http = true;
+        Ok(())
+    }
+}
+
+impl Drop for StorageReadCharge {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if !self.handed_to_http {
+            let (key, bytes) = (self.key, self.bytes);
+            // The writer queue owns the operation even after the ticket is
+            // dropped. Its position is after any outstanding reserve/arm.
+            let _ = self.storage.transaction(Database::StoragePeer, move |tx| {
+                refund_storage_get(tx, key, bytes)
+            });
+        }
+    }
 }
 
 impl Store {
@@ -244,6 +327,32 @@ impl Store {
         })?.resolve().await
     }
 
+    pub async fn recover_storage_gets(&self) -> Result<()> {
+        self.storage
+            .transaction(Database::StoragePeer, |tx| recover_storage_gets(tx))?
+            .resolve()
+            .await
+    }
+
+    pub(super) fn storage_read_charge(
+        &self,
+        bytes: u64,
+        before: std::time::Instant,
+        stop: &CancellationToken,
+    ) -> Result<StorageReadCharge> {
+        let nonce = random::<24>().map_err(|_| {
+            KvalahError::new(ErrorCode::Unavailable, "system randomness unavailable")
+        })?;
+        Ok(StorageReadCharge {
+            storage: self.storage.clone(),
+            key: sha256(&nonce),
+            bytes,
+            before,
+            stop: stop.child_token(),
+            handed_to_http: false,
+        })
+    }
+
     pub async fn charge_transfer(&self, bytes: u64, at: Timestamp, limit: u64) -> Result<u64> {
         let id = random::<24>().map_err(|_| {
             KvalahError::new(ErrorCode::Unavailable, "system randomness unavailable")
@@ -441,5 +550,103 @@ mod quota_tests {
             0
         );
         assert_eq!(store.traffic_used(at).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn storage_get_expiry_and_dropped_waiter_cannot_debit_a_delayed_writer() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let profile = Profile::create(&temp.path().join("worker"), Backend::Rust).unwrap();
+        let store = Store::open(profile).unwrap();
+        let at = crate::execution::now_timestamp().unwrap();
+        for drop_waiter in [false, true] {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let queue = store
+                .storage
+                .read(Database::StoragePeer, move |_| {
+                    blocked.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            let stop = CancellationToken::new();
+            let cutoff = Instant::now() + Duration::from_millis(50);
+            let charge = store.storage_read_charge(16_384, cutoff, &stop).unwrap();
+            let mut reservation = Box::pin(charge.reserve(at, 65_536));
+            assert!(
+                tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff), &mut reservation)
+                    .await
+                    .is_err()
+            );
+            if drop_waiter {
+                drop(reservation);
+                drop(charge);
+                release.send(()).unwrap();
+            } else {
+                release.send(()).unwrap();
+                assert_eq!(reservation.await.unwrap_err().code, ErrorCode::LeaseExpired);
+                drop(charge);
+            }
+            queue.resolve().await.unwrap();
+            assert_eq!(store.traffic_used(at).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_get_cancelled_before_http_refunds_its_own_hold_once() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let profile = Profile::create(&temp.path().join("worker"), Backend::Rust).unwrap();
+        let store = Store::open(profile).unwrap();
+        let at = crate::execution::now_timestamp().unwrap();
+        let stop = CancellationToken::new();
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let mut charge = store.storage_read_charge(16_384, cutoff, &stop).unwrap();
+        charge.reserve(at, 32_768).await.unwrap();
+        assert_eq!(store.traffic_used(at).await.unwrap(), 16_384);
+        assert_eq!(charge.arm().await.unwrap(), 16_384);
+        stop.cancel();
+        assert_eq!(charge.begin_http().unwrap_err().code, ErrorCode::Stopped);
+        let key = charge.key;
+        drop(charge);
+        assert_eq!(store.traffic_used(at).await.unwrap(), 0);
+        assert_eq!(
+            store
+                .storage
+                .transaction(Database::StoragePeer, move |tx| {
+                    refund_storage_get(tx, key, 16_384)
+                })
+                .unwrap()
+                .resolve()
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_get_reopen_recovers_only_reservations_without_dispatch_intent() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let path = temp.path().join("worker");
+        let store = Store::open(Profile::create(&path, Backend::Rust).unwrap()).unwrap();
+        let at = crate::execution::now_timestamp().unwrap();
+        let a = sha256(b"undispatched read");
+        let b = sha256(b"uncertain response");
+        store
+            .storage
+            .transaction(Database::StoragePeer, move |tx| {
+                reserve_storage_get(tx, a, 16_384, at, 65_536)?;
+                reserve_storage_get(tx, b, 16_384, at, 65_536)?;
+                begin_storage_get(tx, b, 16_384)
+            })
+            .unwrap()
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(store.traffic_used(at).await.unwrap(), 32_768);
+        store.storage.close().unwrap().resolve().await.unwrap();
+        drop(store);
+        let restored = Store::open(Profile::open(&path).unwrap()).unwrap();
+        restored.recover_storage_gets().await.unwrap();
+        assert_eq!(restored.traffic_used(at).await.unwrap(), 16_384);
+        restored.recover_storage_gets().await.unwrap();
+        assert_eq!(restored.traffic_used(at).await.unwrap(), 16_384);
     }
 }

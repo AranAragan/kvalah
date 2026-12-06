@@ -32,7 +32,10 @@ pub use replay::{PersistentReplay, ReplayContext};
 pub use schema::{FusionFeature, Migration, Store, catalog, logical_digest};
 pub use sqlite::{Diagnostics, ReadOnly, diagnostics, write_transaction};
 pub use stream_store::{StreamEvent, StreamLayout, StreamReceipt, StreamStore, StreamTimings};
-pub use traffic::{TrafficCharge, account_traffic, refund_unsent_traffic};
+pub use traffic::{
+    TrafficCharge, account_traffic, begin_storage_get, recover_storage_gets, refund_storage_get,
+    refund_unsent_traffic, reserve_storage_get,
+};
 
 use kvalah_core::{ErrorCode, KvalahError};
 pub type Result<T> = kvalah_core::Result<T>;

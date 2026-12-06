@@ -314,6 +314,7 @@ impl Worker {
 
     async fn open(store: Store, config: Config, link: Enrollment, keys: Keys) -> Result<Arc<Self>> {
         let remote = Remote::enrolled(&link, keys, config.data_path_bps)?;
+        store.recover_storage_gets().await?;
         let now = wall_ms();
         let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
         if config.evaluation_model.is_some()

@@ -54,6 +54,7 @@ codes! {
     Paused => "PAUSED", 409, Domain;
     ChunkRetry => "CHUNK_RETRY", 409, Transport;
     LeaseExpired => "LEASE_EXPIRED", 410, Domain;
+    StoragePartWindow => "STORAGE_PART_WINDOW", 409, Domain;
     PairingExpired => "PAIRING_EXPIRED", 410, Security;
     TooLarge => "TOO_LARGE", 413, Domain;
     InvalidSchema => "INVALID_SCHEMA", 422, Domain;

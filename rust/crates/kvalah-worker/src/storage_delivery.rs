@@ -5,13 +5,15 @@ use crate::{
     execution::TrainingDemand,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use kvalah_core::{AssignmentId, Sha256Digest};
+use kvalah_core::{AssignmentId, Sha256Digest, Timestamp};
 use kvalah_governor::ResourcePermit;
 use kvalah_protocol::{dto::Backend, hash::sha256};
 use kvalah_security::{EnvelopeKind, verify_envelope};
 use kvalah_storage::{
     Artifact, StreamEvent,
-    delivery::{BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES},
+    delivery::{
+        BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, enforce_part_ceiling, part_time_ms,
+    },
 };
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -215,16 +217,18 @@ struct VerifiedGrant {
     header: String,
     until: Instant,
     lease_until: Instant,
+    part_ceiling_bytes_s: Option<u64>,
 }
 
 impl VerifiedGrant {
     fn verify(
         worker: &Worker,
-        signed: &Value,
+        reply: &Value,
         authority: &kvalah_security::PublicIdentity,
         job: &Job,
         session: &SessionId,
     ) -> Result<Self> {
+        let signed = &reply["grant"];
         let grant: Grant = manifest(signed, authority, GRANT_KIND)?;
         let server_now = worker.remote.now();
         if grant.binding != job.binding
@@ -247,6 +251,11 @@ impl VerifiedGrant {
             header,
             until,
             lease_until,
+            // This is a scheduling hint from the pinned TLS session. It
+            // cannot extend any signed permission or lifetime.
+            part_ceiling_bytes_s: reply["part_ceiling_bytes_s"]
+                .as_u64()
+                .filter(|rate| (1..=1_250_000_000).contains(rate)),
         })
     }
 
@@ -263,6 +272,7 @@ struct Transfer<'a> {
     authority: &'a kvalah_security::PublicIdentity,
     session: &'a SessionId,
     latest: Mutex<Arc<VerifiedGrant>>,
+    until: Instant,
     cancel: CancellationToken,
 }
 
@@ -394,11 +404,7 @@ impl Worker {
             return Ok(Some(500));
         }
         let grant = Arc::new(VerifiedGrant::verify(
-            self,
-            &reply["grant"],
-            &authority,
-            &job,
-            &session,
+            self, &reply, &authority, &job, &session,
         )?);
         *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
         self.storage_delivery.grant(&grant.grant);
@@ -434,6 +440,8 @@ impl Worker {
             authority: &authority,
             session: &session,
             latest: Mutex::new(grant.clone()),
+            until: Instant::now()
+                + Duration::from_millis(job.deadline.saturating_sub(self.remote.now())),
             cancel: self.storage_stop.child_token(),
         };
         let result = self.receive_storage(&transfer, &permit, grant).await;
@@ -606,11 +614,36 @@ impl Worker {
         part: Artifact,
     ) -> Result<Vec<u8>> {
         let path = transfer.target(&format!("parts/{index}"));
-        let read = self.remote.data.read(part.bytes as usize, Duration::MAX, &transfer.cancel, |read| {
+        let remaining = transfer.until.saturating_duration_since(Instant::now());
+        let read = self.remote.data.read(part.bytes as usize, remaining, &transfer.cancel, |read| {
             let path = &path;
             async move {
                 let admission = Instant::now();
-                if let Err(error) = self.authorize_transfer(part.bytes).await {
+                let grant = transfer.current();
+                let server_left=Duration::from_millis(grant.grant.expires.saturating_sub(self.remote.now()));
+                let cutoff=grant.until.min(transfer.until).min(admission+server_left);
+                enforce_part_ceiling(part.bytes,grant.grant.expires-grant.grant.issued,grant.part_ceiling_bytes_s)
+                    .map_err(|error|wire_error(error.into()))?;
+                let estimated_rate=match (grant.part_ceiling_bytes_s,self.remote.data.conservative_goodput()) {
+                    (Some(a),Some(b))=>Some(a.min(b)),
+                    (cap,rate)=>cap.or(rate),
+                };
+                let overhead=self.remote.data.observation().rtt_p95_ms.unwrap_or(250);
+                let body=estimated_rate.map_or(0,|rate|part_time_ms(part.bytes,rate,overhead));
+                let Some(before)=cutoff.checked_sub(Duration::from_millis(body)).filter(|at| *at>admission) else {
+                    return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
+                };
+                let mut charge=self.store.storage_read_charge(part.bytes,before,&transfer.cancel)
+                    .map_err(|error|wire_error(error.into()))?;
+                let request_id=*charge.request_id();
+                let now=wall_ms();
+                let at=Timestamp::try_from(now).map_err(|error|wire_error(error.into()))?;
+                let limit=self.traffic_capacity(&self.state.lock().unwrap());
+                let reservation=match self.allow_transfer(part.bytes) {
+                    Err(error)=>Err(error),
+                    Ok(())=>charge.reserve(at,limit).await.map_err(Into::into),
+                };
+                if let Err(error)=reservation {
                     if error.code() == "TRAFFIC_CAP" {
                         let remaining_bytes = self.available_transfer();
                         self.storage_delivery.update(|report| {
@@ -622,18 +655,34 @@ impl Worker {
                     }
                     return Err(wire_error(error));
                 }
-                let grant = transfer.current();
-                let time = grant.until.saturating_duration_since(Instant::now());
-                if time.is_zero() {
+                self.storage_delivery.update(|report| report.event(json!({
+                    "event":"quota_reserved","index":index,"request_id":request_id,"bytes":part.bytes
+                })));
+                let used=charge.arm().await.map_err(|error|wire_error(error.into()))?;
+                self.allow_transfer(0).map_err(wire_error)?;
+                if !self.storage_opt_in.load(Ordering::Acquire)
+                    || self.session().map_err(wire_error)?!=*transfer.session {
+                    return Err(TransportError::new(Diagnostic::Cancelled, "STOPPED"));
+                }
+                if wall_ms()/DAY_MS!=now/DAY_MS {
                     return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
                 }
+                if self.remote.now()>=grant.grant.expires || Instant::now()>=cutoff {
+                    return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
+                }
+                let request=self.remote.storage_part_request(path,&grant.header,Some(request_id))?;
+                charge.begin_http().map_err(|error|wire_error(error.into()))?;
+                self.charged_payload_bytes.store(used,Ordering::Release);
+                self.traffic_day.store(now/DAY_MS,Ordering::Release);
                 self.storage_delivery.update(|report| {
                     report.requests += 1;
                     report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence,
+                        "request_id":request_id,"cutoff_ms":grant.grant.expires,"quota_used_bytes":used,
+                        "estimated_part_ms":body,"estimated_goodput_bytes_s":estimated_rate,
                         "admission_ms":admission.elapsed().as_secs_f64()*1000.0}));
                 });
-                let request = self.remote.get_storage_part(path,&grant.header,part.bytes as usize,read,&transfer.cancel);
-                let (content, timing) = tokio::time::timeout_at(tokio::time::Instant::from_std(grant.until),request).await
+                let request = self.remote.read_signed_part(request,part.bytes as usize,read,&transfer.cancel);
+                let (content, timing) = tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff),request).await
                     .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE"))?
                     .map_err(|error| if error.code == "LEASE_EXPIRED" {
                         TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
@@ -645,7 +694,7 @@ impl Worker {
                 self.storage_delivery.update(|report| {
                     report.received_bytes += part.bytes;
                     let ms = |d: Duration| d.as_secs_f64()*1000.0;
-                    report.event(json!({"event":"received","index":index,"bytes":part.bytes,
+                    report.event(json!({"event":"received","index":index,"request_id":request_id,"bytes":part.bytes,
                         "connect_ms":timing.connect.map(ms),"tls_ms":timing.tls.map(ms),"headers_ms":ms(timing.headers),
                         "body_ms":ms(timing.body),"sha256_ms":ms(hash.elapsed())}));
                 });
@@ -709,7 +758,7 @@ impl Worker {
             };
             let grant = Arc::new(VerifiedGrant::verify(
                 self,
-                &reply["grant"],
+                &reply,
                 transfer.authority,
                 transfer.job,
                 transfer.session,
@@ -743,16 +792,22 @@ impl Worker {
         }
         // Use the idle Data slot between parts so the refusal comes from the Coordinator.
         let first = &transfer.job.layout.parts[0];
-        let result = self
-            .remote
-            .get_storage_part(
+        let result = async {
+            let request = self.remote.storage_part_request(
                 &transfer.target("parts/0"),
                 &initial.header,
-                first.bytes as usize,
-                Duration::from_secs(2),
-                &transfer.cancel,
-            )
-            .await;
+                None,
+            )?;
+            self.remote
+                .read_signed_part(
+                    request,
+                    first.bytes as usize,
+                    Duration::from_secs(2),
+                    &transfer.cancel,
+                )
+                .await
+        }
+        .await;
         let code = result.map_or_else(|error| error.code, |_| "UNEXPECTED_SUCCESS".into());
         self.storage_delivery.update(|report| {
             report.expired_grant_result = Some(code.clone());

@@ -355,22 +355,26 @@ impl Remote {
             .map(|(data, _)| data)
     }
 
-    pub async fn get_storage_part(
+    pub fn storage_part_request(
         &self,
         path: &str,
         grant: &str,
-        bytes: usize,
-        read: Duration,
-        stop: &CancellationToken,
-    ) -> WireResult<(Vec<u8>, Timings)> {
+        request_id: Option<Sha256Digest>,
+    ) -> WireResult<Request<RequestBody>> {
         let mut request = self.signed(Method::GET, path, &[])?;
         request
             .headers_mut()
             .insert("x-kc-storage-grant", grant.parse().map_err(|_| invalid())?);
-        self.read_signed_part(request, bytes, read, stop).await
+        if let Some(id) = request_id {
+            request.headers_mut().insert(
+                "x-kc-request-id",
+                id.to_string().parse().map_err(|_| invalid())?,
+            );
+        }
+        Ok(request)
     }
 
-    async fn read_signed_part(
+    pub(super) async fn read_signed_part(
         &self,
         request: Request<RequestBody>,
         bytes: usize,

@@ -241,6 +241,10 @@ impl TrafficController {
         self.mode == Pacing::Automatic
     }
 
+    pub fn ceiling_bytes_s(&self) -> u64 {
+        self.ceiling
+    }
+
     pub(crate) fn reset(&self) {
         if self.is_automatic() {
             let mut bucket = self.bucket.lock().expect("traffic bucket");

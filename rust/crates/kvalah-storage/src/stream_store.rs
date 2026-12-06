@@ -18,7 +18,7 @@ const MAX_PARTS: usize = 8192;
 const MAX_LEDGER: u64 = 1024 * 1024;
 // One atomic replacement of the bounded ledger and room for filesystem metadata.
 const DISK_HEADROOM: u64 = 2 * MAX_LEDGER;
-const ALLOWED_PART_BYTES: [u64; 9] = [
+pub(crate) const ALLOWED_PART_BYTES: [u64; 9] = [
     16 << 10,
     32 << 10,
     64 << 10,
