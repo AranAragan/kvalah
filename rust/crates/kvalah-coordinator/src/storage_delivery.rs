@@ -13,13 +13,17 @@ use kvalah_storage::{
         planned_chunk,
     },
 };
-use kvalah_transport::{CancellationToken, server::TransferAuthority};
+use kvalah_transport::{CancellationToken, PART_READ_LIMIT, server::TransferAuthority};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{collections::VecDeque, fs::File, time::Duration};
 
 const EVENT_WINDOW: usize = 8192;
 const EVENT_PAGE_LIMIT: usize = 256;
+
+fn part_window_ms(grant_ms: u64) -> u64 {
+    grant_ms.min(PART_READ_LIMIT.as_millis() as u64)
+}
 
 fn signed_budget(tx: &Connection, id: &DeviceId, device: &Device, now: u64) -> Result<Option<u64>> {
     let signed_at: Option<u64> = tx.query_row(
@@ -380,9 +384,13 @@ impl Coordinator {
             .map_err(|_| err(ErrorCode::Unavailable, "Storage source is unavailable"))?
             .len();
         let ceiling = self.storage_delivery.part_ceiling();
-        let estimate = goodput_bytes_s.map(|rate| ceiling.map_or(rate, |cap| rate.min(cap)));
-        let chunk = planned_chunk(bytes, window, estimate, overhead_ms)?;
-        enforce_part_ceiling(bytes.min(chunk), window.grant_ms, ceiling)?;
+        window.validate()?;
+        let read_window = Window {
+            grant_ms: part_window_ms(window.grant_ms),
+            ..window
+        };
+        let chunk = planned_chunk(bytes, read_window, goodput_bytes_s, ceiling, overhead_ms)?;
+        enforce_part_ceiling(bytes.min(chunk), read_window.grant_ms, ceiling)?;
         self.publish_storage_layout(file, chunk, Some(bytes)).await
     }
 
@@ -469,9 +477,20 @@ impl Coordinator {
             }
             enforce_part_ceiling(
                 descriptor.chunk_bytes.min(descriptor.bytes),
-                window.grant_ms,
+                part_window_ms(window.grant_ms),
                 ceiling,
             )?;
+            let pending: u32 = tx.query_row(
+                "SELECT COUNT(*) FROM kvalah_storage_jobs_v1 WHERE device_id=? AND state='pending'",
+                [device.as_str()],
+                |row| row.get(0),
+            ).map_err(sql_error)?;
+            if pending >= 32 {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "The device's Storage queue is full",
+                ));
+            }
             let binding = Binding {
                 id: id.clone(),
                 device,
@@ -570,7 +589,9 @@ impl Coordinator {
                     params![at, id.as_str()],
                 )
                 .map_err(sql_error)?;
-                service.close_device(&job.job.binding.device);
+                if job.status == "active" {
+                    service.close_device(&job.job.binding.device);
+                }
                 Ok((json!({"id":id,"state":"cancelled","at":at}), Some(at)))
             })
             .await?;
@@ -592,32 +613,53 @@ impl Coordinator {
             let session = session(tx, &id, &device, body["session_id"].as_str(), now)?;
             expire(tx, now)?;
             let acknowledged: Option<AssignmentId> = field(body["acknowledged"].clone())?;
-            let next: Option<String> = tx.query_row("SELECT id FROM kvalah_storage_jobs_v1
-                WHERE device_id=? AND (state IN ('pending','active') OR (state='completed' AND id<>?))
-                ORDER BY CASE WHEN state='completed' THEN 1 ELSE 0 END, rowid DESC LIMIT 1",
-                params![id.as_str(),acknowledged.as_ref().map_or("",AssignmentId::as_str)], |r| r.get(0))
-                .optional().map_err(sql_error)?;
-            let Some(job) = next else { return Ok((json!({"task":null}), None)); };
-            let mut state = load(tx, &job.parse()?)?;
-            state.owner(&id, &device, pinned)?;
+            let mut candidates = tx.prepare("SELECT id FROM kvalah_storage_jobs_v1
+                WHERE device_id=? AND (state IN ('pending','active') OR id=(
+                    SELECT id FROM kvalah_storage_jobs_v1 WHERE device_id=? AND state='completed'
+                    ORDER BY rowid DESC LIMIT 1))
+                ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, rowid DESC")
+                .map_err(sql_error)?;
+            let mut rows=candidates.query(params![id.as_str(),id.as_str()]).map_err(sql_error)?;
+            let ceiling=service.part_ceiling();
+            let mut blocked=None;
+            let mut selected=None;
+            while let Some(row)=rows.next().map_err(sql_error)? {
+                let job: String=row.get(0).map_err(sql_error)?;
+                let state=load(tx,&job.parse()?)?;
+                state.owner(&id,&device,pinned)?;
+                if acknowledged.as_ref() == Some(&state.job.binding.id) && state.status=="completed" {
+                    continue;
+                }
+                let part_valid_ms = state.grant_ms.min(state.lease_ms).min(state.job.deadline.saturating_sub(now));
+                if state.status=="completed" || enforce_part_ceiling(
+                    state.job.layout.chunk_bytes.min(state.job.layout.bytes),
+                    part_window_ms(part_valid_ms),ceiling,
+                ).is_ok(){
+                    selected=Some(state);
+                    break;
+                }
+                blocked.get_or_insert(state.job.deadline);
+                // A live grant can still own an in-flight read. Keep its
+                // exclusive active slot until completion, cancel or expiry.
+                if state.status=="active" {
+                    break;
+                }
+            }
+            drop(rows);
+            drop(candidates);
+            let Some(mut state) = selected else {
+                return Ok((match blocked {
+                    Some(deadline)=>json!({"task":null,"admission":{"reason":"STORAGE_PART_WINDOW",
+                        "deadline":deadline,"part_ceiling_bytes_s":ceiling}}),
+                    None=>json!({"task":null}),
+                },None));
+            };
             if state.status == "completed" {
-                // Only replay the latest completion. Older completed rows are evidence.
-                let latest: String = tx.query_row("SELECT id FROM kvalah_storage_jobs_v1
-                    WHERE device_id=? AND state='completed' ORDER BY rowid DESC LIMIT 1",
-                    [id.as_str()], |r| r.get(0)).map_err(sql_error)?;
-                if latest != job { return Ok((json!({"task":null}), None)); }
                 return Ok((json!({"task":sign(&authority,JOB_KIND,&state.job)?,"receipt":state.receipt()}), None));
             }
             if signed_budget(tx, &id, &device, now)?.is_none() {
                 return Ok((json!({"task":null,"admission":{"reason":"STALE","deadline":state.job.deadline,
                     "full_payload_bytes":state.job.layout.bytes,"remaining_bytes":null}}), None));
-            }
-            let ceiling = service.part_ceiling();
-            if enforce_part_ceiling(
-                state.job.layout.chunk_bytes.min(state.job.layout.bytes), state.grant_ms, ceiling
-            ).is_err() {
-                return Ok((json!({"task":null,"admission":{"reason":"STORAGE_PART_WINDOW",
-                    "deadline":state.job.deadline,"part_ceiling_bytes_s":ceiling}}), None));
             }
             if state.session.as_ref() != Some(&session) {
                 service.close_device(&id);
@@ -794,7 +836,7 @@ impl Coordinator {
                 }
                 enforce_part_ceiling(
                     state.job.layout.parts[index].bytes,
-                    grant.expires - now,
+                    part_window_ms(grant.expires - now),
                     service.part_ceiling(),
                 )?;
                 Ok((state.job.layout, service.permit(&grant, now)))

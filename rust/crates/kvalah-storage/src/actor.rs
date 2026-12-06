@@ -9,13 +9,10 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        mpsc::{self, SyncSender, TrySendError},
-    },
+    sync::{Arc, mpsc as blocking},
     thread,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 type Operation = Box<dyn FnOnce(&mut Writer) + Send>;
 struct Writer {
@@ -73,9 +70,70 @@ pub(crate) fn closed_node_watermark(lease: &WriterLease) -> Result<Sha256Digest>
 
 #[derive(Clone)]
 pub struct Storage {
-    sender: SyncSender<Operation>,
+    sender: mpsc::Sender<Operation>,
 }
 pub struct Ticket<T>(oneshot::Receiver<Result<T>>);
+
+/// Capacity owned before a compensatable operation starts. Submitting its
+/// compensation cannot be delayed or rejected by ordinary queue pressure.
+pub struct ReservedTransaction(mpsc::OwnedPermit<Operation>);
+
+impl ReservedTransaction {
+    pub fn transaction<T: Send + 'static>(
+        self,
+        store: Store,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Ticket<T> {
+        let (command, receipt) = command(transaction_operation(store, |tx, _| operation(tx)));
+        self.0.send(command);
+        receipt
+    }
+}
+
+fn command<T: Send + 'static>(
+    operation: impl FnOnce(&mut Writer) -> Result<T> + Send + 'static,
+) -> (Operation, Ticket<T>) {
+    let (sender, receiver) = oneshot::channel();
+    let command = Box::new(move |writer: &mut Writer| {
+        let result = if writer.quiesced {
+            Err(err(ErrorCode::Stale, "writer relinquished the profile"))
+        } else {
+            writer.profile.verify().and_then(|_| operation(writer))
+        };
+        let _ = sender.send(result);
+    });
+    (command, Ticket(receiver))
+}
+
+fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> kvalah_core::KvalahError {
+    match error {
+        mpsc::error::TrySendError::Full(_) => err(ErrorCode::RateLimited, "storage queue full"),
+        mpsc::error::TrySendError::Closed(_) => {
+            err(ErrorCode::Unavailable, "storage writer stopped")
+        }
+    }
+}
+
+fn transaction_operation<T: Send + 'static>(
+    store: Store,
+    operation: impl FnOnce(&mut Transaction<'_>, &Observer) -> Result<T> + Send + 'static,
+) -> impl FnOnce(&mut Writer) -> Result<T> + Send + 'static {
+    move |writer| {
+        let observe = &*writer.observe;
+        let conn = writer
+            .connections
+            .get_mut(&store)
+            .expect("store established at startup");
+        observe(Phase::BeforeTransaction)?;
+        let result = crate::write_transaction(conn, store.timeout(), |tx| {
+            let result = operation(tx, observe)?;
+            observe(Phase::BeforeCommit)?;
+            Ok(result)
+        })?;
+        observe(Phase::AfterCommit)?;
+        Ok(result)
+    }
+}
 
 impl<T> Ticket<T> {
     /// Only for blocking callers. Async Coordinator code uses `resolve`.
@@ -126,8 +184,8 @@ impl Storage {
                 "invalid storage queue or build identity",
             ));
         }
-        let (sender, queue) = mpsc::sync_channel::<Operation>(queue_capacity);
-        let (startup, ready) = mpsc::sync_channel(1);
+        let (sender, mut queue) = mpsc::channel::<Operation>(queue_capacity);
+        let (startup, ready) = blocking::sync_channel(1);
         let build = build.to_owned();
         thread::Builder::new()
             .name("kvalah-sqlite-writer".into())
@@ -169,7 +227,7 @@ impl Storage {
                 if startup.send(Ok(())).is_err() {
                     return;
                 }
-                for command in queue {
+                while let Some(command) = queue.blocking_recv() {
                     command(&mut writer);
                 }
             })
@@ -184,20 +242,17 @@ impl Storage {
         &self,
         operation: impl FnOnce(&mut Writer) -> Result<T> + Send + 'static,
     ) -> Result<Ticket<T>> {
-        let (sender, receiver) = oneshot::channel();
-        let command = Box::new(move |writer: &mut Writer| {
-            let result = if writer.quiesced {
-                Err(err(ErrorCode::Stale, "writer relinquished the profile"))
-            } else {
-                writer.profile.verify().and_then(|_| operation(writer))
-            };
-            let _ = sender.send(result);
-        });
-        self.sender.try_send(command).map_err(|e| match e {
-            TrySendError::Full(_) => err(ErrorCode::RateLimited, "storage queue full"),
-            TrySendError::Disconnected(_) => err(ErrorCode::Unavailable, "storage writer stopped"),
-        })?;
-        Ok(Ticket(receiver))
+        let (command, receipt) = command(operation);
+        self.sender.try_send(command).map_err(queue_error)?;
+        Ok(receipt)
+    }
+
+    pub fn reserve_transaction(&self) -> Result<ReservedTransaction> {
+        self.sender
+            .clone()
+            .try_reserve_owned()
+            .map(ReservedTransaction)
+            .map_err(queue_error)
     }
 
     /// Submit trusted application SQL. Do not put network input in query text.
@@ -214,21 +269,7 @@ impl Storage {
         store: Store,
         operation: impl FnOnce(&mut Transaction<'_>, &Observer) -> Result<T> + Send + 'static,
     ) -> Result<Ticket<T>> {
-        self.submit(move |writer| {
-            let observe = &*writer.observe;
-            let conn = writer
-                .connections
-                .get_mut(&store)
-                .expect("store established at startup");
-            observe(Phase::BeforeTransaction)?;
-            let result = crate::write_transaction(conn, store.timeout(), |tx| {
-                let result = operation(tx, observe)?;
-                observe(Phase::BeforeCommit)?;
-                Ok(result)
-            })?;
-            observe(Phase::AfterCommit)?;
-            Ok(result)
-        })
+        self.submit(transaction_operation(store, operation))
     }
 
     /// Mutate one database while consulting another on the same fenced writer

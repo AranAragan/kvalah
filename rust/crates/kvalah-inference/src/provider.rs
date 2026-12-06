@@ -1,8 +1,11 @@
 use crate::{DEFAULT_RESPONSE_MINUTES, Failure, Invocation};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::time::Instant;
+use std::{
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    time::Instant,
+};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -14,7 +17,7 @@ mod deadline_tests;
 const FRAME_LIMIT: usize = 2 << 20;
 const ERROR_BODY_LIMIT: usize = 64 << 10;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Ollama,
@@ -40,7 +43,27 @@ pub struct Provider {
     base: String,
     client: reqwest::Client,
     peer: bool,
+    local_address: Option<SocketAddrV4>,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalExecution {
+    address: SocketAddrV4,
+    kind: Kind,
+    pid: u32,
+    created: u64,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub enum Dispatch {
+    #[default]
+    Unsent,
+    Unconfirmed,
+    Terminal,
+}
+
+type ObserveExecution<'a> = &'a mut (dyn FnMut(LocalExecution) -> Result<(), Failure> + Send);
 
 impl Provider {
     pub fn open(config: Endpoint) -> Result<Self, Failure> {
@@ -61,6 +84,11 @@ impl Provider {
         }
         let mut headers = HeaderMap::new();
         let peer = !config.peer_token.is_empty();
+        let local_address = if cfg!(windows) && !peer {
+            local_address(&url, config.kind)
+        } else {
+            None
+        };
         if peer && !config.api_key.is_empty() {
             return Err(Failure::InvalidSettings);
         }
@@ -82,7 +110,7 @@ impl Provider {
             }
         }
         let mut builder = reqwest::Client::builder().default_headers(headers);
-        if peer || config.local_only {
+        if peer || config.local_only || local_address.is_some() {
             builder = builder
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
@@ -101,12 +129,18 @@ impl Provider {
                 _ => return Err(Failure::InvalidSettings),
             }
         }
+        if local_address.is_some() {
+            // Tracked requests and probes cannot reuse a socket that was
+            // established before the listener identity check.
+            builder = builder.pool_max_idle_per_host(0);
+        }
         let client = builder.build().map_err(|_| Failure::ModelConnectionLost)?;
         Ok(Self {
             kind: config.kind,
             base: base.to_owned(),
             client,
             peer,
+            local_address,
         })
     }
 
@@ -115,7 +149,17 @@ impl Provider {
     }
 
     async fn probe(&self, suffix: &str, payload: Option<Value>) -> Result<Value, Failure> {
-        let url = format!("{}{suffix}", self.base);
+        self.probe_at(&self.base, suffix, payload, None).await
+    }
+
+    async fn probe_at(
+        &self,
+        base: &str,
+        suffix: &str,
+        payload: Option<Value>,
+        address: Option<SocketAddr>,
+    ) -> Result<Value, Failure> {
+        let url = format!("{base}{suffix}");
         let request = match payload {
             Some(payload) => self.client.post(url).json(&payload),
             None => self.client.get(url),
@@ -125,7 +169,9 @@ impl Provider {
             .send()
             .await
             .map_err(|_| Failure::ModelConnectionLost)?;
-        if !response.status().is_success() {
+        if !response.status().is_success()
+            || address.is_some_and(|expected| response.remote_addr() != Some(expected))
+        {
             return Err(Failure::ModelProviderError);
         }
         let mut body = Vec::new();
@@ -194,10 +240,8 @@ impl Provider {
                 .map(|models| json!({"online":true,"running":[],"models":models.len()}));
         }
         let data = self.probe("/api/ps", None).await?;
-        let running: Vec<_> = data["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let running: Vec<_> = ollama_models(&data)?
+            .iter()
             .map(|m| {
                 let mut view = json!({});
                 for (wire, field) in [
@@ -216,11 +260,65 @@ impl Provider {
         Ok(json!({"online":true,"running":running}))
     }
 
+    fn local_execution(&self) -> Option<LocalExecution> {
+        let address = self.local_address?;
+        let process = kvalah_platform::local_listener(address).ok()??;
+        let name = process.executable.to_ascii_lowercase();
+        let expected = match self.kind {
+            Kind::Openai => ["llama-server", "llama-server.exe"],
+            Kind::Ollama => ["ollama", "ollama.exe"],
+        };
+        expected.contains(&name.as_str()).then_some(LocalExecution {
+            address,
+            kind: self.kind,
+            pid: process.pid,
+            created: process.created,
+        })
+    }
+
+    /// Evidence here covers execution. Resident weights still consume memory
+    /// and continue to be accounted for by resource admission.
+    pub async fn execution_idle(&self, previous: LocalExecution) -> bool {
+        if kvalah_platform::process_has_exited(previous.pid).is_ok_and(|exited| exited) {
+            return true;
+        }
+        if self.local_execution() != Some(previous) {
+            return false;
+        }
+        let idle = async {
+            let address = Some(SocketAddr::V4(previous.address));
+            if self.kind == Kind::Ollama {
+                let data = self.probe_at(&self.base, "/api/ps", None, address).await?;
+                // Ollama only describes residency. An empty validated list
+                // after observed execution also excludes a running model.
+                return Ok(ollama_models(&data)?.is_empty());
+            }
+            let root = self.base.strip_suffix("/v1").unwrap_or(&self.base);
+            let properties = self.probe_at(root, "/props", None, address).await?;
+            let slots = self.probe_at(root, "/slots", None, address).await?;
+            Ok(llama_slots_idle(&properties, &slots))
+        }
+        .await;
+        matches!(idle, Ok::<bool, Failure>(true)) && self.local_execution() == Some(previous)
+    }
+
     pub async fn generate(
         &self,
         input: &Value,
         cancel: CancellationToken,
         output: Sender<Value>,
+    ) -> Result<(), Failure> {
+        self.generate_tracked(input, cancel, output, &mut Dispatch::Unsent, None)
+            .await
+    }
+
+    pub async fn generate_tracked(
+        &self,
+        input: &Value,
+        cancel: CancellationToken,
+        output: Sender<Value>,
+        dispatch: &mut Dispatch,
+        observe: Option<ObserveExecution<'_>>,
     ) -> Result<(), Failure> {
         let minutes = match input.get("responseTimeoutMinutes") {
             None => DEFAULT_RESPONSE_MINUTES,
@@ -230,7 +328,8 @@ impl Provider {
                 .ok_or(Failure::InvalidSettings)?,
         };
         let deadline = Invocation::new(minutes, cancel)?;
-        self.generate_in(input, deadline, output).await
+        self.generate_in(input, deadline, output, dispatch, observe)
+            .await
     }
 
     async fn generate_in(
@@ -238,6 +337,8 @@ impl Provider {
         input: &Value,
         deadline: Invocation,
         output: Sender<Value>,
+        dispatch: &mut Dispatch,
+        mut observe: Option<ObserveExecution<'_>>,
     ) -> Result<(), Failure> {
         let mut payload = payload(self.kind, input)?;
         let suffix = if self.kind == Kind::Ollama {
@@ -247,6 +348,7 @@ impl Provider {
         };
         let url = format!("{}{suffix}", self.base);
         let start = Instant::now();
+        let mut candidate = observe.as_ref().and_then(|_| self.local_execution());
         let mut retried = false;
         let mut response = loop {
             let mut req = self
@@ -260,13 +362,19 @@ impl Provider {
                     deadline.remaining().as_millis().max(1).to_string(),
                 );
             }
-            let mut response = deadline.wait(req.send()).await?.map_err(|e| {
-                if e.is_timeout() {
-                    Failure::ModelTimeout
-                } else {
-                    Failure::ModelConnectionLost
-                }
-            })?;
+            let mut response = deadline
+                .wait(async {
+                    *dispatch = Dispatch::Unconfirmed;
+                    req.send().await
+                })
+                .await?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        Failure::ModelTimeout
+                    } else {
+                        Failure::ModelConnectionLost
+                    }
+                })?;
             if response.status().is_success() {
                 break response;
             }
@@ -298,6 +406,18 @@ impl Provider {
             obj.remove("response_format");
             retried = true;
         };
+        let connected = response.remote_addr();
+        let mut observed = |state: &StreamState| {
+            if state.executing
+                && let Some(identity) = candidate.take()
+                && connected == Some(SocketAddr::V4(identity.address))
+                && self.local_execution() == Some(identity)
+                && let Some(write) = observe.take()
+            {
+                write(identity)?;
+            }
+            Ok(())
+        };
         let mut state = StreamState::new(self.kind, start);
         let mut line = Vec::new();
         loop {
@@ -315,7 +435,12 @@ impl Provider {
                 }
                 line.extend_from_slice(part);
                 if line.ends_with(b"\n") {
-                    for event in state.parse(&line)? {
+                    let events = state.parse(&line)?;
+                    if state.terminal {
+                        *dispatch = Dispatch::Terminal;
+                    }
+                    observed(&state)?;
+                    for event in events {
                         send(&output, &deadline, event).await?;
                     }
                     line.clear();
@@ -329,15 +454,66 @@ impl Provider {
             }
         }
         if !line.is_empty() {
-            for event in state.parse(&line)? {
+            let events = state.parse(&line)?;
+            if state.terminal {
+                *dispatch = Dispatch::Terminal;
+            }
+            observed(&state)?;
+            for event in events {
                 send(&output, &deadline, event).await?;
             }
         }
-        for event in state.finish()? {
+        let events = state.finish()?;
+        *dispatch = Dispatch::Terminal;
+        for event in events {
             send(&output, &deadline, event).await?;
         }
         Ok(())
     }
+}
+
+fn local_address(url: &Url, kind: Kind) -> Option<SocketAddrV4> {
+    if url.scheme() != "http" || url.query().is_some() {
+        return None;
+    }
+    match (kind, url.path()) {
+        (Kind::Ollama, "/") | (Kind::Openai, "/v1" | "/") => {}
+        _ => return None,
+    }
+    let ip = match url.host()? {
+        url::Host::Ipv4(ip) if ip.is_loopback() => ip,
+        url::Host::Domain("localhost") => Ipv4Addr::LOCALHOST,
+        _ => return None,
+    };
+    Some(SocketAddrV4::new(ip, url.port_or_known_default()?))
+}
+
+fn ollama_models(data: &Value) -> Result<&[Value], Failure> {
+    data.get("models")
+        .and_then(Value::as_array)
+        .filter(|models| {
+            models
+                .iter()
+                .all(|model| model["name"].as_str().is_some_and(|name| !name.is_empty()))
+        })
+        .map(Vec::as_slice)
+        .ok_or(Failure::ModelProviderError)
+}
+
+fn llama_slots_idle(properties: &Value, status: &Value) -> bool {
+    let Some(slots) = status.as_array() else {
+        return false;
+    };
+    if slots.is_empty()
+        || slots.len() > 1024
+        || properties["total_slots"].as_u64() != Some(slots.len() as u64)
+    {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    slots.iter().all(|slot| {
+        slot["is_processing"] == false && slot["id"].as_u64().is_some_and(|id| ids.insert(id))
+    })
 }
 
 async fn send(out: &Sender<Value>, deadline: &Invocation, event: Value) -> Result<(), Failure> {
@@ -478,6 +654,7 @@ struct StreamState {
     start: Instant,
     first: Option<Instant>,
     terminal: bool,
+    executing: bool,
     reason: Option<String>,
     calls: Vec<Value>,
     usage: Value,
@@ -490,6 +667,7 @@ impl StreamState {
             start,
             first: None,
             terminal: false,
+            executing: false,
             reason: None,
             calls: vec![],
             usage: Value::Null,
@@ -543,11 +721,13 @@ impl StreamState {
             ("content", msg.get("content")),
         ] {
             if let Some(s) = value.and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                self.executing = true;
                 self.first.get_or_insert_with(Instant::now);
                 events.push(json!({"type":kind,"text":s}));
             }
         }
         if let Some(calls) = msg["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+            self.executing = true;
             if self.kind == Kind::Ollama {
                 events.push(json!({"type":"tool_calls","calls":calls}));
             } else {

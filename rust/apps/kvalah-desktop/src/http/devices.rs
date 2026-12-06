@@ -34,13 +34,12 @@ struct Surface {
 
 struct PeerPermit {
     lease: Option<Lease>,
-    provider: Provider,
 }
 
 impl Permit for PeerPermit {
     fn complete(self: Box<Self>, terminal: bool) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            let _ = generation::release(self.lease, &self.provider, terminal).await;
+            let _ = generation::release(self.lease, terminal);
         })
     }
 }
@@ -77,7 +76,7 @@ impl PeerWorkloads for Surface {
             let config = config.clone();
             let base = base.clone();
             Box::pin(async move {
-                let provider = Provider::open(settings::endpoint(&config))
+                Provider::open(settings::endpoint(&config))
                     .map_err(|_| io::Error::other("invalid provider"))?;
                 let token = CancellationToken::new();
                 let lease = tokio::time::timeout_at(
@@ -87,7 +86,7 @@ impl PeerWorkloads for Surface {
                 .await
                 .map_err(io::Error::other)?
                 .map_err(|_| io::Error::other("resource unavailable"))?;
-                let permit: Box<dyn Permit> = Box::new(PeerPermit { lease, provider });
+                let permit: Box<dyn Permit> = Box::new(PeerPermit { lease });
                 Ok(permit)
             })
         });

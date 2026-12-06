@@ -72,9 +72,14 @@ impl ApiError {
         self
     }
     fn blocked(code: &'static str) -> Self {
+        let key = if code == "RESOURCE_QUIESCENCE_UNCONFIRMED" {
+            "srv.resourceQuiescence"
+        } else {
+            "srv.notFound"
+        };
         Self {
             code: Some(code),
-            ..Self::new(StatusCode::CONFLICT, "srv.notFound")
+            ..Self::new(StatusCode::CONFLICT, key)
         }
     }
     fn model(failure: Failure, minutes: u32) -> Self {

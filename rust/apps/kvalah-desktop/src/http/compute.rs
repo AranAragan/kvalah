@@ -1455,6 +1455,8 @@ impl DesktopCompute {
                 ("CONNECTING", worker["last_error"].as_str())
             } else if let Some(reason) = worker["transfer_blocking_reason"].as_str() {
                 ("PAUSED", Some(reason))
+            } else if worker["storage_admission"]["reason"] == "STORAGE_PART_WINDOW" {
+                ("PAUSED", Some("STORAGE_PART_WINDOW"))
             } else {
                 (
                     worker["state"].as_str().unwrap_or("READY"),
@@ -1757,6 +1759,7 @@ fn worker_view(state: &Inner) -> Value {
         "state":observed.phase,"live":observed.live,"connected":observed.connected,
         "connection_ready":observed.connected,"transfer_ready":transfer_ready,
         "transfer_blocking_reason":observed.transfer_blocking_reason,
+        "storage_admission":observed.storage_admission,
         "compute_ready":ready,"compute_blocking_reason":observed.compute_blocking_reason,
         "delivery_ready":enabled && observed.delivery_ready,
         "ready":ready,"runtime_ready":observed.ready,"registration":observed.registration,

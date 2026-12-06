@@ -15,12 +15,27 @@ use kvalah_storage::{
         BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, enforce_part_ceiling, part_time_ms,
     },
 };
+use kvalah_transport::PART_READ_LIMIT;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const SLOT: &str = "storage-delivery";
 const EVENT_LIMIT: usize = 1024;
 const DAY_MS: u64 = 86_400_000;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct StorageAdmission {
+    pub reason: StorageAdmissionReason,
+    pub deadline: u64,
+    pub part_ceiling_bytes_s: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StorageAdmissionReason {
+    StoragePartWindow,
+    Stale,
+}
 
 pub(super) fn buffer_bytes(chunk: u64) -> u64 {
     (8 << 20) + 4 * chunk
@@ -146,9 +161,17 @@ impl Report {
 pub(super) struct Observation {
     last: Arc<Mutex<Option<Report>>>,
     acknowledged: Arc<Mutex<Option<AssignmentId>>>,
+    pending: Arc<Mutex<Option<StorageAdmission>>>,
 }
 
 impl Observation {
+    pub(super) fn pending_admission(&self, now: u64) -> Option<StorageAdmission> {
+        self.pending
+            .lock()
+            .unwrap()
+            .filter(|outcome| outcome.deadline > now)
+    }
+
     pub(super) fn report(&self) -> Option<Report> {
         self.last.lock().unwrap().clone()
     }
@@ -318,6 +341,16 @@ fn matches_receipt(receipt: &Value, job: &Job) -> bool {
 }
 
 impl Worker {
+    fn allow_storage(&self, bytes: u64, buffer_bytes: u64, stage: &'static str) -> Result<()> {
+        self.check_transfer(bytes, buffer_bytes, |detail| {
+            self.storage_delivery.update(|report| {
+                report.event(json!({
+                "event":"governor_denied","role":"model_transfer","stage":stage,"governor":detail,
+            }))
+            });
+        })
+    }
+
     /// Cumulative bytes are sampled on the same clock as the signed probe.
     /// A caller can exclude samples that straddle an assignment boundary.
     pub fn storage_read_progress(&self) -> (Option<AssignmentId>, bool, u64) {
@@ -365,8 +398,11 @@ impl Worker {
             )
             .await?;
         if reply["task"].is_null() {
+            *self.storage_delivery.pending.lock().unwrap() =
+                serde_json::from_value(reply["admission"].clone()).ok();
             return Ok(None);
         }
+        *self.storage_delivery.pending.lock().unwrap() = None;
         let authority = kvalah_security::PublicIdentity::from_spki_b64(&self.link.coordinator_key)?;
         let job: Job = manifest(&reply["task"], &authority, JOB_KIND)?;
         job.validate()?;
@@ -429,7 +465,8 @@ impl Worker {
                 self.storage_delivery.update(|report| {
                     report.phase = "interrupted";
                     report.error = Some(error.code().into());
-                    report.event(json!({"event":"admission_refused","detail":error.to_string()}));
+                    report.event(json!({"event":"admission_refused","role":"model_transfer",
+                        "code":error.code(),"permit":"not_acquired"}));
                 });
                 return Err(error);
             }
@@ -468,7 +505,9 @@ impl Worker {
                 };
                 report.error = Some(error.code().into());
                 report.event(
-                    json!({"event":report.phase,"code":error.code(),"detail":error.to_string()}),
+                    json!({"event":report.phase,"code":error.code(),"role":"model_transfer",
+                        "storage_consent":self.storage_opt_in.load(Ordering::Acquire),
+                        "worker_stopping":self.stop.is_cancelled(),"storage_stopping":self.storage_stop.is_cancelled()}),
                 );
             }
         });
@@ -615,31 +654,44 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let path = transfer.target(&format!("parts/{index}"));
         let remaining = transfer.until.saturating_duration_since(Instant::now());
-        let read = self.remote.data.read(part.bytes as usize, remaining, &transfer.cancel, |read| {
+        let read = self.remote.data.read_with_deadline(part.bytes as usize, remaining, &transfer.cancel, |read,retry_deadline| {
             let path = &path;
             async move {
                 let admission = Instant::now();
                 let grant = transfer.current();
                 let server_left=Duration::from_millis(grant.grant.expires.saturating_sub(self.remote.now()));
-                let cutoff=grant.until.min(transfer.until).min(admission+server_left);
-                enforce_part_ceiling(part.bytes,grant.grant.expires-grant.grant.issued,grant.part_ceiling_bytes_s)
+                let grant_cutoff=grant.until.min(admission+server_left);
+                let retry_cutoff=retry_deadline.into_std();
+                let cutoff=grant_cutoff.min(transfer.until).min(retry_cutoff);
+                enforce_part_ceiling(part.bytes,
+                    (grant.grant.expires-grant.grant.issued).min(PART_READ_LIMIT.as_millis() as u64),
+                    grant.part_ceiling_bytes_s)
                     .map_err(|error|wire_error(error.into()))?;
-                let estimated_rate=match (grant.part_ceiling_bytes_s,self.remote.data.conservative_goodput()) {
-                    (Some(a),Some(b))=>Some(a.min(b)),
-                    (cap,rate)=>cap.or(rate),
-                };
+                let goodput=self.remote.data.conservative_goodput();
+                let estimated_rate=goodput.into_iter().chain(grant.part_ceiling_bytes_s).min();
                 let overhead=self.remote.data.observation().rtt_p95_ms.unwrap_or(250);
-                let body=estimated_rate.map_or(0,|rate|part_time_ms(part.bytes,rate,overhead));
-                let Some(before)=cutoff.checked_sub(Duration::from_millis(body)).filter(|at| *at>admission) else {
+                let body=estimated_rate.map_or(0,|rate| part_time_ms(part.bytes,rate,0));
+                if body>=PART_READ_LIMIT.as_millis() as u64 {
+                    return Err(TransportError::new(Diagnostic::Unknown,"CONFLICT"));
+                }
+                let estimate=body.saturating_add(if estimated_rate.is_some(){overhead}else{0});
+                let Some(before)=cutoff.checked_sub(Duration::from_millis(estimate)).filter(|at| *at>admission) else {
                     return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
                 };
                 let mut charge=self.store.storage_read_charge(part.bytes,before,&transfer.cancel)
                     .map_err(|error|wire_error(error.into()))?;
                 let request_id=*charge.request_id();
+                let mut trace=ReadAttempt {
+                    observation:&self.storage_delivery, index, request_id, started:admission,
+                    cutoff, cutoff_reason: if cutoff==transfer.until {"job_deadline"}
+                        else if cutoff==retry_cutoff {"retry_budget"} else {"signed_grant"},
+                    stop:&transfer.cancel, handed_to_http:false, recorded:false,
+                };
+                let result = async {
                 let now=wall_ms();
                 let at=Timestamp::try_from(now).map_err(|error|wire_error(error.into()))?;
                 let limit=self.traffic_capacity(&self.state.lock().unwrap());
-                let reservation=match self.allow_transfer(part.bytes) {
+                let reservation=match self.allow_storage(part.bytes,0,"before_reserve") {
                     Err(error)=>Err(error),
                     Ok(())=>charge.reserve(at,limit).await.map_err(Into::into),
                 };
@@ -659,7 +711,7 @@ impl Worker {
                     "event":"quota_reserved","index":index,"request_id":request_id,"bytes":part.bytes
                 })));
                 let used=charge.arm().await.map_err(|error|wire_error(error.into()))?;
-                self.allow_transfer(0).map_err(wire_error)?;
+                self.allow_storage(0,0,"before_http").map_err(wire_error)?;
                 if !self.storage_opt_in.load(Ordering::Acquire)
                     || self.session().map_err(wire_error)?!=*transfer.session {
                     return Err(TransportError::new(Diagnostic::Cancelled, "STOPPED"));
@@ -672,21 +724,22 @@ impl Worker {
                 }
                 let request=self.remote.storage_part_request(path,&grant.header,Some(request_id))?;
                 charge.begin_http().map_err(|error|wire_error(error.into()))?;
+                trace.handed_to_http=true;
                 self.charged_payload_bytes.store(used,Ordering::Release);
                 self.traffic_day.store(now/DAY_MS,Ordering::Release);
                 self.storage_delivery.update(|report| {
                     report.requests += 1;
                     report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence,
                         "request_id":request_id,"cutoff_ms":grant.grant.expires,"quota_used_bytes":used,
-                        "estimated_part_ms":body,"estimated_goodput_bytes_s":estimated_rate,
+                        "estimated_part_ms":estimate,"observed_goodput_bytes_s":goodput,
+                        "configured_ceiling_bytes_s":grant.part_ceiling_bytes_s,
+                        "dispatch_window_remaining_ms":cutoff.saturating_duration_since(Instant::now()).as_millis() as u64,
+                        "dispatch_window_source":trace.cutoff_reason,
                         "admission_ms":admission.elapsed().as_secs_f64()*1000.0}));
                 });
                 let request = self.remote.read_signed_part(request,part.bytes as usize,read,&transfer.cancel);
                 let (content, timing) = tokio::time::timeout_at(tokio::time::Instant::from_std(cutoff),request).await
-                    .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE"))?
-                    .map_err(|error| if error.code == "LEASE_EXPIRED" {
-                        TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
-                    } else { error })?;
+                    .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE"))??;
                 let hash = Instant::now();
                 if sha256(&content) != part.sha256 {
                     return Err(TransportError::new(Diagnostic::Unknown,"HASH_MISMATCH"));
@@ -699,6 +752,11 @@ impl Worker {
                         "body_ms":ms(timing.body),"sha256_ms":ms(hash.elapsed())}));
                 });
                 Ok(content)
+                }.await;
+                trace.finish(result.as_ref().err());
+                result.map_err(|error| if error.code=="LEASE_EXPIRED" {
+                    TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
+                } else { error })
             }
         });
         with_live_authority(&|| transfer.current().remaining(), read).await
@@ -726,7 +784,11 @@ impl Worker {
             if !self.storage_opt_in.load(Ordering::Acquire) {
                 return Err(failure(ErrorCode::Paused, "Storage consent withdrawn"));
             }
-            self.allow_transfer_buffer(0, buffer_bytes(transfer.job.layout.chunk_bytes))?;
+            self.allow_storage(
+                0,
+                buffer_bytes(transfer.job.layout.chunk_bytes),
+                "renew_buffer",
+            )?;
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();
@@ -735,6 +797,12 @@ impl Worker {
                     at,
                     at.monotonic_ms + (remaining.as_millis() as u64).min(120_000),
                 ) {
+                    drop(state);
+                    self.storage_delivery.update(|report| report.event(json!({
+                        "event":"governor_permit_lost","role":"model_transfer","stage":"renew_permit",
+                        "generation":current.grant.generation,"grant_sequence":current.grant.sequence,
+                        "remaining_ms":remaining.as_millis() as u64,
+                    })));
                     return Err(failure(
                         ErrorCode::Paused,
                         "Storage buffer or permit no longer available",
@@ -742,12 +810,24 @@ impl Worker {
                 }
             }
             let renew_target = transfer.target("renew");
+            let sent_at = Instant::now();
             let renewed = tokio::select! {
                 biased;
                 _ = done.cancelled() => return Ok(()),
                 reply = tokio::time::timeout(remaining,self.remote.post(&renew_target,
                     json!({"session_id":transfer.session,"generation":current.grant.generation}),&transfer.cancel)) => reply,
             };
+            self.storage_delivery.update(|report| report.event(json!({
+                "event":"control_renew",
+                "grant_sequence":current.grant.sequence,
+                "round_trip_ms":sent_at.elapsed().as_secs_f64()*1000.0,
+                "remaining_ms":current.lease_until.saturating_duration_since(Instant::now()).as_millis() as u64,
+                "code": match &renewed {
+                    Ok(Ok(_))=>None,
+                    Ok(Err(error))=>Some(error.code.as_str()),
+                    Err(_)=>Some("LEASE_DEADLINE"),
+                },
+            })));
             let reply = match renewed {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(error)) if error.code == "UNAVAILABLE" || error.code == "RATE_LIMITED" => {
@@ -813,5 +893,72 @@ impl Worker {
             report.expired_grant_result = Some(code.clone());
             report.event(json!({"event":"expired_grant_probe","code":code,"sequence":initial.grant.sequence}));
         });
+    }
+}
+
+struct ReadAttempt<'a> {
+    observation: &'a Observation,
+    index: usize,
+    request_id: Sha256Digest,
+    started: Instant,
+    cutoff: Instant,
+    cutoff_reason: &'static str,
+    stop: &'a CancellationToken,
+    handed_to_http: bool,
+    recorded: bool,
+}
+
+impl ReadAttempt<'_> {
+    fn finish(&mut self, error: Option<&TransportError>) {
+        use kvalah_transport::Phase;
+        let reason = match error {
+            None => "received",
+            Some(error) if error.code == "LEASE_EXPIRED" && !self.handed_to_http => {
+                self.cutoff_reason
+            }
+            Some(error) if error.code == "LEASE_EXPIRED" => "signed_grant",
+            Some(error) if error.category == Diagnostic::Cancelled => "cancelled",
+            Some(error) if error.category == Diagnostic::ResponseTimeout => match error.phase {
+                Some(Phase::ReadProgress) => "body_progress",
+                Some(Phase::Body) => "absolute_body",
+                _ if Instant::now() >= self.cutoff => self.cutoff_reason,
+                _ => "response_timeout",
+            },
+            Some(error) if error.code == "PAUSED" => "governor",
+            Some(error) if error.code == "TRAFFIC_CAP" => "quota",
+            Some(_) => "request_error",
+        };
+        self.recorded = true;
+        self.record(reason, error);
+    }
+
+    fn record(&self, reason: &str, error: Option<&TransportError>) {
+        self.observation.update(|report| {
+            report.event(json!({
+                "event":"request_terminal","index":self.index,"request_id":self.request_id,
+                "outcome":reason,"code":error.map(|e| e.code.as_str()),
+                "transport_phase":error.and_then(|e| e.phase).map(|p| format!("{p:?}")),
+                "handed_to_http":self.handed_to_http,
+                "attempt_ms":self.started.elapsed().as_millis() as u64,
+                "remaining_ms":self.cutoff.saturating_duration_since(Instant::now()).as_millis() as u64,
+            }));
+        });
+    }
+}
+
+impl Drop for ReadAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.record(
+                if self.stop.is_cancelled() {
+                    "cancelled"
+                } else if Instant::now() >= self.cutoff {
+                    self.cutoff_reason
+                } else {
+                    "attempt_dropped"
+                },
+                None,
+            );
+        }
     }
 }

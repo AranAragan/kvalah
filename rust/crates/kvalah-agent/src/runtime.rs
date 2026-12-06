@@ -259,9 +259,7 @@ async fn receive_reply(
                 _ => {}
             }
         }
-        stop.map(|e| (e, calls)).ok_or_else(|| {
-            TurnError::model("MODEL_STREAM_INTERRUPTED", host.text("srv.streamBroken"))
-        })
+        Ok::<_, TurnError>(stop.map(|e| (e, calls)))
     };
     let generation = async {
         let begin = Instant::now();
@@ -270,8 +268,10 @@ async fn receive_reply(
         result
     };
     let (generation, output) = tokio::join!(generation, pump);
+    let output = output?;
     generation?;
     output
+        .ok_or_else(|| TurnError::model("MODEL_STREAM_INTERRUPTED", host.text("srv.streamBroken")))
 }
 
 fn provider_message(assistant: &Value) -> Value {
@@ -457,8 +457,13 @@ async fn steps(
             if length_retries < 2 {
                 length_retries += 1;
                 notice(host, "srv.lengthRetry").await?;
+                let continuation = if tool_mode == ToolMode::Chat {
+                    "Continue the previous answer from where it ended. Keep the same language and format."
+                } else {
+                    "Nothing from the cut-off answer was executed. Continue with smaller steps: create large files in parts (write_file for the first part, then append_file), or use edit_file/apply_patch for focused changes."
+                };
                 history.push(json!({"role":"user","synthetic":true,
-                    "content":format!("Your previous answer was cut off by the generation limit ({} tokens). Nothing from it was executed. Continue with smaller steps: create large files in parts (write_file for the first part, then append_file), or use edit_file/apply_patch for focused changes.",context::predict_tokens(config.context))}));
+                    "content":format!("Your previous answer was cut off by the generation limit ({} tokens). {continuation}",context::predict_tokens(config.context))}));
                 continue;
             }
             notice(host, "srv.lengthPaused").await?;

@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, App, Body, chats, clock, id, ok, settings};
-use crate::ownership::Lease;
+use crate::ownership::{self, Lease};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
 use http_body_util::{BodyExt, StreamBody};
@@ -10,7 +10,7 @@ use hyper::{
 };
 use kvalah_inference::{
     Failure,
-    provider::{Kind, Provider},
+    provider::{Dispatch, LocalExecution, Provider},
 };
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
@@ -24,6 +24,49 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+const IDLE_PROBE_BUDGET: Duration = Duration::from_millis(2500);
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_full_output_queue_times_out_or_obeys_stop() {
+    let (output, mut input) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    output.try_send(json!("first")).unwrap();
+    let (sent, first) = tokio::join!(send_live(&output, &stop, json!("second")), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        input.recv().await
+    });
+    assert_eq!(sent, Ok(()));
+    assert_eq!(first, Some(json!("first")));
+    assert_eq!(
+        send_live(&output, &stop, json!("third")).await,
+        Err(Failure::ModelStreamInterrupted)
+    );
+    let (sent, ()) = tokio::join!(send_live(&output, &stop, json!("fourth")), async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stop.cancel();
+    });
+    assert_eq!(sent, Err(Failure::ModelCancelled));
+    assert_eq!(input.recv().await, Some(json!("second")));
+}
+
+pub async fn send_live(
+    output: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+    event: Value,
+) -> Result<(), Failure> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Failure::ModelCancelled),
+        result = tokio::time::timeout(OUTPUT_WAIT, output.send(event)) => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(Failure::ModelCancelled),
+            Err(_) => Err(Failure::ModelStreamInterrupted),
+        }
+    }
+}
 
 pub struct Run {
     pub id: String,
@@ -291,7 +334,7 @@ pub fn start(
             );
         }
         profile.report();
-        let _ = send.send(event).await;
+        let _ = tokio::time::timeout(OUTPUT_WAIT, send.send(event)).await;
     });
     Ok(response)
 }
@@ -404,20 +447,68 @@ pub async fn local_permit(
     }
 }
 
-pub async fn release(lease: Option<Lease>, provider: &Provider, confirmed: bool) -> ApiResult<()> {
-    if let Some(lease) = lease {
-        let idle = if confirmed {
-            true
-        } else if provider.kind() == Kind::Ollama {
-            provider.health().await.is_ok_and(|state| {
-                state["online"] == true && state["running"].as_array().is_some_and(Vec::is_empty)
-            })
-        } else {
-            false
-        };
-        if idle {
-            lease.quiesced().map_err(|_| ApiError::internal())?;
+pub async fn provider_permit(
+    app: &App,
+    endpoint: &str,
+    provider: &Provider,
+    cancel: &CancellationToken,
+    workload: Workload,
+) -> ApiResult<Option<Lease>> {
+    let error = match local_permit(app, endpoint, cancel, workload).await {
+        Err(error) if error.code == Some("RESOURCE_QUIESCENCE_UNCONFIRMED") => error,
+        result => return result,
+    };
+    let Some(previous) =
+        ownership::retained_execution(&app.profile).map_err(|_| ApiError::internal())?
+    else {
+        return Err(error);
+    };
+    let idle = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ApiError::model(Failure::ModelCancelled, 10)),
+        idle = wait_idle(provider, previous.provider) => idle,
+    };
+    if idle {
+        return Lease::take_reconciled(&app.profile, workload, previous)
+            .map(Some)
+            .map_err(|_| error);
+    }
+    Err(error)
+}
+
+async fn wait_idle(provider: &Provider, execution: LocalExecution) -> bool {
+    tokio::time::timeout(IDLE_PROBE_BUDGET, async {
+        loop {
+            if provider.execution_idle(execution).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(125)).await;
         }
+    })
+    .await
+    .is_ok()
+}
+
+pub fn release(lease: Option<Lease>, terminal: bool) -> ApiResult<()> {
+    if let Some(lease) = lease.filter(|_| terminal) {
+        lease.quiesced().map_err(|_| ApiError::internal())?;
+    }
+    Ok(())
+}
+
+pub async fn release_provider(
+    lease: Option<Lease>,
+    provider: &Provider,
+    dispatch: Dispatch,
+) -> ApiResult<()> {
+    if let Some(lease) = lease
+        && (dispatch != Dispatch::Unconfirmed
+            || match lease.execution() {
+                Some(execution) => wait_idle(provider, execution).await,
+                None => false,
+            })
+    {
+        lease.quiesced().map_err(|_| ApiError::internal())?;
     }
     Ok(())
 }

@@ -7,9 +7,9 @@ use kvalah_core::{ErrorCode, KvalahError, Result, Timestamp};
 use kvalah_governor::Ledger;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::{
-    Backend, FileOutbox, Profile, Storage, Store as Database, StreamStore, account_traffic,
-    begin_storage_get, recover_storage_gets, refund_storage_get, refund_unsent_traffic,
-    reserve_storage_get,
+    Backend, FileOutbox, Profile, ReservedTransaction, Storage, Store as Database, StreamStore,
+    account_traffic, begin_storage_get, recover_storage_gets, refund_storage_get,
+    refund_unsent_traffic, reserve_storage_get,
 };
 use kvalah_transport::CancellationToken;
 use std::{
@@ -45,7 +45,7 @@ pub(super) struct StorageReadCharge {
     bytes: u64,
     before: std::time::Instant,
     stop: CancellationToken,
-    handed_to_http: bool,
+    compensation: Option<ReservedTransaction>,
 }
 
 impl StorageReadCharge {
@@ -102,7 +102,7 @@ impl StorageReadCharge {
 
     pub(super) fn begin_http(&mut self) -> Result<()> {
         self.check()()?;
-        self.handed_to_http = true;
+        self.compensation.take();
         Ok(())
     }
 }
@@ -110,11 +110,11 @@ impl StorageReadCharge {
 impl Drop for StorageReadCharge {
     fn drop(&mut self) {
         self.stop.cancel();
-        if !self.handed_to_http {
+        if let Some(slot) = self.compensation.take() {
             let (key, bytes) = (self.key, self.bytes);
             // The writer queue owns the operation even after the ticket is
             // dropped. Its position is after any outstanding reserve/arm.
-            let _ = self.storage.transaction(Database::StoragePeer, move |tx| {
+            let _receipt = slot.transaction(Database::StoragePeer, move |tx| {
                 refund_storage_get(tx, key, bytes)
             });
         }
@@ -349,7 +349,7 @@ impl Store {
             bytes,
             before,
             stop: stop.child_token(),
-            handed_to_http: false,
+            compensation: Some(self.storage.reserve_transaction()?),
         })
     }
 
@@ -618,6 +618,79 @@ mod quota_tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn armed_storage_get_refund_has_a_writer_slot_even_when_ordinary_queue_is_full() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let path = temp.path().join("worker");
+        let store = Store::open(Profile::create(&path, Backend::Rust).unwrap()).unwrap();
+        let at = crate::execution::now_timestamp().unwrap();
+        let stop = CancellationToken::new();
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let mut charge = store.storage_read_charge(16_384, cutoff, &stop).unwrap();
+        charge.reserve(at, 65_536).await.unwrap();
+        assert_eq!(charge.arm().await.unwrap(), 16_384);
+        let foreign = sha256(b"independent attempt");
+        store
+            .storage
+            .transaction(Database::StoragePeer, move |tx| {
+                account_traffic(tx, foreign, 8_192, at, 65_536)
+            })
+            .unwrap()
+            .resolve()
+            .await
+            .unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let writer = store
+            .storage
+            .read(Database::StoragePeer, move |_| {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        waiting.await.unwrap();
+        let mut queued = Vec::new();
+        loop {
+            match store.storage.read(Database::StoragePeer, |_| Ok(())) {
+                Ok(ticket) => queued.push(ticket),
+                Err(error) => {
+                    assert_eq!(error.code, ErrorCode::RateLimited);
+                    break;
+                }
+            }
+        }
+        let queued_count = queued.len();
+        stop.cancel();
+        let rejected = charge.begin_http();
+        let key = charge.key;
+        drop(charge);
+        release.send(()).unwrap();
+        assert_eq!(queued_count, 31);
+        assert_eq!(rejected.unwrap_err().code, ErrorCode::Stopped);
+        writer.resolve().await.unwrap();
+        for ticket in queued {
+            ticket.resolve().await.unwrap();
+        }
+        assert_eq!(store.traffic_used(at).await.unwrap(), 8_192);
+        store.storage.close().unwrap().resolve().await.unwrap();
+        drop(store);
+        let restored = Store::open(Profile::open(&path).unwrap()).unwrap();
+        restored.recover_storage_gets().await.unwrap();
+        assert_eq!(
+            restored
+                .storage
+                .transaction(Database::StoragePeer, move |tx| {
+                    refund_storage_get(tx, key, 16_384)
+                })
+                .unwrap()
+                .resolve()
+                .await
+                .unwrap(),
+            8_192
         );
     }
 

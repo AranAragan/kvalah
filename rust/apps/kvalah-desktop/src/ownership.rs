@@ -1,5 +1,6 @@
 //! Host-wide execution exclusion underneath the existing workload admission.
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
+use kvalah_inference::provider::LocalExecution;
 use kvalah_scheduler::Workload;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,15 @@ struct Fence {
     local_transfer_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovered_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_execution: Option<LocalExecution>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RetainedExecution {
+    generation: u64,
+    owner: Workload,
+    pub provider: LocalExecution,
 }
 
 pub struct Lease {
@@ -29,6 +39,22 @@ pub struct Lease {
 impl Lease {
     /// Shares exactly the same lock and durable generation record as CLI callers.
     pub fn take(path: &Path, workload: Workload) -> io::Result<Self> {
+        Self::take_inner(path, workload, None)
+    }
+
+    pub fn take_reconciled(
+        path: &Path,
+        workload: Workload,
+        previous: RetainedExecution,
+    ) -> io::Result<Self> {
+        Self::take_inner(path, workload, Some(previous))
+    }
+
+    fn take_inner(
+        path: &Path,
+        workload: Workload,
+        reconciled: Option<RetainedExecution>,
+    ) -> io::Result<Self> {
         let directory = Directory::open(path).map_err(io::Error::other)?;
         let lock = directory
             .lock_file(".resource-lock")
@@ -38,7 +64,14 @@ impl Lease {
             TryLockError::Error(error) => error,
         })?;
         let mut fence = load(&directory)?;
-        reconcile_local_transfer(&mut fence)?;
+        if let Some(previous) = reconciled {
+            if retained(&fence) != Some(previous) {
+                return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
+            }
+            fence.recovered_generation = Some(previous.generation);
+        } else {
+            reconcile_local_transfer(&mut fence)?;
+        }
         fence.generation = fence
             .generation
             .checked_add(1)
@@ -47,6 +80,7 @@ impl Lease {
         // This in-process lane does not launch a child. The CLI ownership
         // bridge intentionally never writes a recoverable local process.
         fence.local_transfer_pid = (workload == Workload::ModelTransfer).then(std::process::id);
+        fence.provider_execution = None;
         write(&directory, &fence)?;
         Ok(Self {
             directory,
@@ -58,8 +92,38 @@ impl Lease {
     pub fn quiesced(mut self) -> io::Result<()> {
         self.fence.owner = None;
         self.fence.local_transfer_pid = None;
+        self.fence.provider_execution = None;
         write(&self.directory, &self.fence)
     }
+
+    pub fn record_execution(&mut self, proof: Option<LocalExecution>) -> io::Result<()> {
+        if self.fence.provider_execution != proof {
+            self.fence.provider_execution = proof;
+            write(&self.directory, &self.fence)?;
+        }
+        Ok(())
+    }
+
+    pub fn execution(&self) -> Option<LocalExecution> {
+        self.fence.provider_execution
+    }
+}
+
+pub fn retained_execution(path: &Path) -> io::Result<Option<RetainedExecution>> {
+    let directory = Directory::open(path).map_err(io::Error::other)?;
+    Ok(retained(&load(&directory)?))
+}
+
+fn retained(fence: &Fence) -> Option<RetainedExecution> {
+    let owner = fence.owner?;
+    if !matches!(owner, Workload::Inference | Workload::AgentTask) {
+        return None;
+    }
+    Some(RetainedExecution {
+        generation: fence.generation,
+        owner,
+        provider: fence.provider_execution?,
+    })
 }
 
 fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
@@ -139,6 +203,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     }
     fence.owner = Some(workload);
     fence.local_transfer_pid = None;
+    fence.provider_execution = None;
     write(&dir, &fence)?;
     send(json!({"state":"owned","generation":generation}))?;
     if command(&mut input)? != json!({"op":"quiesced","generation":generation}) {
@@ -152,6 +217,33 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_execution_can_only_recover_its_own_generation() {
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let proof = serde_json::from_value(json!({
+            "address":"127.0.0.1:1234","kind":"openai","pid":42,"created":10
+        }))
+        .unwrap();
+        let mut first = Lease::take(dir.path(), Workload::Inference).unwrap();
+        first.record_execution(Some(proof)).unwrap();
+        drop(first);
+        let retained = retained_execution(dir.path()).unwrap().unwrap();
+        assert!(Lease::take(dir.path(), Workload::AgentTask).is_err());
+        let mut second = Lease::take_reconciled(dir.path(), Workload::AgentTask, retained).unwrap();
+        assert_eq!(second.fence.recovered_generation, Some(1));
+        assert!(second.execution().is_none());
+        second.record_execution(Some(proof)).unwrap();
+        drop(second);
+        assert!(Lease::take_reconciled(dir.path(), Workload::Inference, retained).is_err());
+        let new = retained_execution(dir.path()).unwrap().unwrap();
+        assert_eq!(new.generation, 2);
+        Lease::take_reconciled(dir.path(), Workload::Inference, new)
+            .unwrap()
+            .quiesced()
+            .unwrap();
+        assert!(retained_execution(dir.path()).unwrap().is_none());
+    }
 
     #[test]
     fn killed_transfer_owner_reconciles_without_clearing_live_or_unknown_owners() {

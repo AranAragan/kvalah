@@ -106,8 +106,7 @@ pub async fn complete(
         })
     };
     let (result, output) = tokio::join!(provider.generate(&request, cancel.clone(), send), output);
-    generation::release(permit, &provider, result.is_ok())
-        .await
+    generation::release(permit, result.is_ok())
         .map_err(|error| TurnError::message(error.message(app)))?;
     let minutes = config["modelResponseTimeoutMinutes"].as_u64().unwrap_or(10) as u32;
     result
@@ -345,8 +344,7 @@ async fn execute(
                             .map_err(|e| TurnError::message(e.message(app)))?
                     };
                     let result = provider.generate(&input, cancel.clone(), output).await;
-                    generation::release(permit, provider, result.is_ok())
-                        .await
+                    generation::release(permit, result.is_ok())
                         .map_err(|e| TurnError::message(e.message(app)))?;
                     result.map_err(|e| {
                         TurnError::message(super::ApiError::model(e, minutes as u32).message(app))

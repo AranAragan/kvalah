@@ -170,6 +170,23 @@ impl DataTransfer {
         F: FnMut(Duration) -> Ahead,
         Ahead: Future<Output = Result<T, TransportError>>,
     {
+        self.read_with_deadline(bytes, authority_budget, cancel, |idle, _| fetch(idle))
+            .await
+    }
+
+    /// Every attempt shares this monotonic deadline, including its admission
+    /// and accounting. A refresh may replace the grant within this budget.
+    pub async fn read_with_deadline<T, F, Ahead>(
+        &self,
+        bytes: usize,
+        authority_budget: Duration,
+        cancel: &CancellationToken,
+        mut fetch: F,
+    ) -> Result<T, TransportError>
+    where
+        F: FnMut(Duration, Instant) -> Ahead,
+        Ahead: Future<Output = Result<T, TransportError>>,
+    {
         if !(1..=MAX_PART_BYTES).contains(&bytes) {
             return Err(TransportError::local(Diagnostic::Limit));
         }
@@ -191,7 +208,7 @@ impl DataTransfer {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(TransportError::local(Diagnostic::Cancelled)),
-                result = timeout_at(deadline, async { fetch(timeout).await }) =>
+                result = timeout_at(deadline, async { fetch(timeout, deadline).await }) =>
                     result.unwrap_or_else(|_| Err(TransportError::local(Diagnostic::ResponseTimeout))),
             };
             match result {
@@ -242,6 +259,46 @@ impl DataTransfer {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn the_second_attempt_cannot_reuse_the_first_attempts_read_budget() {
+        let transfer = DataTransfer::default();
+        let started = Instant::now();
+        let attempts = AtomicUsize::new(0);
+        let space = std::sync::Mutex::new(Vec::new());
+        let error = transfer
+            .read_with_deadline(
+                1 << 20,
+                Duration::from_secs(150),
+                &CancellationToken::new(),
+                |_, end| {
+                    let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                    space
+                        .lock()
+                        .unwrap()
+                        .push(end.saturating_duration_since(Instant::now()));
+                    async move {
+                        if attempt == 0 {
+                            sleep(Duration::from_secs(90)).await;
+                            Err::<(), _>(
+                                TransportError::local(Diagnostic::ResponseTimeout)
+                                    .during(crate::Phase::Body),
+                            )
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+        let budgets = space.into_inner().unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(budgets[0], PART_BUDGET);
+        assert!(budgets[1] < Duration::from_secs(30));
+        assert_eq!(started.elapsed(), PART_BUDGET);
+        assert_eq!(error.category, Diagnostic::ResponseTimeout);
+    }
 
     #[tokio::test]
     async fn certificate_and_lease_failures_are_terminal_for_a_part() {

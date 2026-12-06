@@ -385,6 +385,7 @@
   "srv.approvalInactive": "This approval is no longer active",
   "srv.approvalOtherTask": "This approval belongs to a different task",
   "srv.notFound": "Not found",
+  "srv.resourceQuiescence": "Waiting for the local model to confirm the previous request has stopped. Check the status in the model server, then retry.",
   "srv.consoleWorkspace": "Workspace folder: {path}",
   "srv.consoleKeepOpen": "Keep this window open. To stop: Ctrl+C.",
   "srv.portBusy": "Port in use. kvalah may already be running: {origin}",

@@ -7,6 +7,8 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { createInterface } from 'node:readline';
 import { launch, until } from '../../../scripts/compute-desktop-review.mjs';
 
 const [executable,llama,model,report]=process.argv.slice(2,6).map(value=>path.resolve(value));
@@ -57,33 +59,33 @@ async function api(app,route,body){
 }
 
 async function chat(app,id,text,cancel=false){
-  return app.evaluate(`(async()=>{
-    const headers={'X-Local-Token':await window.kvalahDesktop.getToken(),'Content-Type':'application/json'};
-    const response=await fetch('/api/chat',{method:'POST',headers,body:JSON.stringify(${JSON.stringify({chatId:id,text,agent:false})})});
-    if(!response.ok)throw Error(await response.text());
-    const reader=response.body.getReader();
-    const decoder=new TextDecoder();
-    let pending='',frames=[],cancelled=false,runId;
-    while(true){
-      const {done,value}=await reader.read();
-      if(done) break;
-      pending+=decoder.decode(value,{stream:true});
-      const lines=pending.split(String.fromCharCode(10));
-      pending=lines.pop();
-      for(const line of lines){
-        if(!line.trim())continue;
-        const event=JSON.parse(line);frames.push(event);
-        if(event.type==='start')runId=event.runId;
-        if(${cancel}&&event.type==='delta'&&!cancelled){
-          cancelled=true;
-          const stop=await fetch('/api/cancel',{method:'POST',headers,body:JSON.stringify({id:runId})});
-          if(!stop.ok)throw Error(await stop.text());
-        }
-      }
+  const {origin,token}=await app.evaluate('(async()=>({origin:location.origin,token:await window.kvalahDesktop.getToken()}))()');
+  assert.equal(new URL(origin).hostname,'127.0.0.1');
+  const headers={'X-Local-Token':token,'Content-Type':'application/json',Origin:origin};
+  const signal=AbortSignal.timeout(120000);
+  const response=await fetch(origin+'/api/chat',{method:'POST',headers,signal,
+    body:JSON.stringify({chatId:id,text,agent:false})});
+  if(!response.ok)assert.fail(await response.text());
+  const stream=createInterface({input:Readable.fromWeb(response.body),crlfDelay:Infinity});
+  const frames=[];
+  let runId,cancelled=false;
+  for await(const line of stream){
+    if(!line.trim())continue;
+    const event=JSON.parse(line);
+    frames.push(event);
+    if(event.type==='start')runId=event.runId;
+    if(cancel&&event.type==='delta'&&!cancelled){
+      const stop=await fetch(origin+'/api/cancel',{method:'POST',headers,signal,body:JSON.stringify({id:runId})});
+      assert.equal(stop.status,200);
+      cancelled=true;
     }
-    if(pending.trim())frames.push(JSON.parse(pending));
-    return frames;
-  })()`);
+  }
+  return frames;
+}
+
+function completed(frames) {
+  assert.deepEqual(frames.at(-1),{type:'done',reason:'completed'});
+  assert.ok(frames.some(event=>event.type==='delta'));
 }
 
 async function closeNative(){
@@ -134,7 +136,7 @@ try{
   assert.equal(modelSha,expectedModel);
   const apiKey=randomUUID();
   provider=spawn(llama,['--host','127.0.0.1','--port',String(port),'-ngl','0','-m',model,
-    '--alias',alias,'-c','4096','-t','1','--api-key',apiKey,
+    '--alias',alias,'-c','4096','-t','1','-np','1','--slots','--api-key',apiKey,
     ...(chatTemplate?['--chat-template',chatTemplate]:[])],
     {windowsHide:true,stdio:['ignore','ignore','pipe']});
   providerExit=once(provider,'exit');
@@ -144,30 +146,45 @@ try{
     if(provider.exitCode!==null)throw Error('CPU provider exited');
     try{return (await fetch(endpoint+'/health')).ok;}catch{return false;}
   },'real CPU llama.cpp server is ready',30000);
-  const settings=await api(native,'/api/settings',{context:4096,provider:'openai',model:alias,temperature:0,
+  const settings=await api(native,'/api/settings',{context:4096,provider:'openai',model:alias,temperature:0.25,replyLanguage:'auto',
     baseUrl:endpoint+'/v1',workspace:path.join(scope,'rust-storage','workspace'),agent:false,apiKey});
   assert.equal(settings.apiKeySet,true);
   assert.equal(settings.apiKey,undefined);
   assert.ok((await api(native,'/api/models')).models.some(item=>item.name===alias));
   const conversation=await api(native,'/api/chats',{});
-  const first=await chat(native,conversation.id,'Once upon a time, a little cat named Pip found a ball. Finish the story.');
+  const first=await chat(native,conversation.id,'What is 2 + 2?');
   const deltas=first.filter(event=>event.type==='delta');
   evidence.provider={kind:'OpenAI-compatible loopback',engine:'llama.cpp CPU',model_sha256:modelSha,
     engine_sha256:await digest(llama),delta_events:deltas.length,terminal:first.at(-1)};
-  assert.equal(first.at(-1)?.type,'done',JSON.stringify(first.at(-1)));
-  assert.ok(deltas.length>0);
+  completed(first);
+  const next=await api(native,'/api/chats',{});
+  completed(await chat(native,next.id,'What is 2 + 2?'));
+  evidence.provider.completion_then_next=true;
   const cancelConversation=await api(native,'/api/chats',{});
-  const cancelled=await chat(native,cancelConversation.id,'Once upon a time, a new story began.',true);
+  const cancelled=await chat(native,cancelConversation.id,'Write a story about a cat in 30 sentences.',true);
   assert.equal(cancelled.at(-1)?.code,'MODEL_CANCELLED',JSON.stringify(cancelled.at(-1)));
+  assert.ok(cancelled.some(event=>event.type==='delta'));
   evidence.provider.cancelled=true;
+  const recovered=await api(native,'/api/chats',{});
+  const followup=await chat(native,recovered.id,'What is 2 + 2?');
+  evidence.provider.followup_terminal=followup.at(-1);
+  completed(followup);
+  evidence.provider.cancel_then_next=true;
   const stored=await api(native,'/api/chats/get?id='+conversation.id);
+  const storedCancelled=await api(native,'/api/chats/get?id='+cancelConversation.id);
+  assert.equal(storedCancelled.taskStatus,'cancelled');
+  assert.ok(storedCancelled.messages.some(row=>row.role==='assistant' && row.content.length>0));
   await closeNative();
   evidence.stage='preview_reopen';
   native=await open(['--rust-storage']);
   assert.deepEqual(await api(native,'/api/chats/get?id='+conversation.id),stored);
+  assert.deepEqual(await api(native,'/api/chats/get?id='+cancelConversation.id),storedCancelled);
   assert.equal((await api(normal,'/api/chats/get?id='+existing.id)).id,existing.id);
   assert.equal(await digest(legacyPath),legacyHash);
   evidence.provider.chat_persisted=true;
+  const reopened=await api(native,'/api/chats',{});
+  completed(await chat(native,reopened.id,'What is 2 + 2?'));
+  evidence.provider.reopen_then_next=true;
   await closeNative();
   evidence.status='PASS';
 }catch(error){

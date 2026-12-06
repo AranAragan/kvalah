@@ -28,18 +28,21 @@ pub fn planned_chunk(
     bytes: u64,
     window: Window,
     goodput_bytes_s: Option<u64>,
+    ceiling_bytes_s: Option<u64>,
     overhead_ms: u64,
 ) -> Result<u64> {
     window.validate()?;
-    if bytes == 0 || bytes > MAX_BYTES || goodput_bytes_s == Some(0) {
+    if bytes == 0 || bytes > MAX_BYTES || goodput_bytes_s == Some(0) || ceiling_bytes_s == Some(0) {
         return Err(err(ErrorCode::InvalidSchema, "invalid Storage part plan"));
     }
+    let rate_bound = goodput_bytes_s.into_iter().chain(ceiling_bytes_s).min();
     let width = crate::stream_store::ALLOWED_PART_BYTES
         .into_iter()
         .rev()
         .find(|&chunk| {
             bytes.div_ceil(chunk) <= MAX_SIGNED_PARTS
-                && goodput_bytes_s.map_or(chunk <= PROBE_PART_BYTES, |rate| {
+                && (goodput_bytes_s.is_some() || chunk <= PROBE_PART_BYTES)
+                && rate_bound.is_none_or(|rate| {
                     part_time_ms(bytes.min(chunk), rate, overhead_ms) < window.grant_ms / 2
                 })
         });
@@ -56,7 +59,7 @@ pub fn enforce_part_ceiling(bytes: u64, window_ms: u64, ceiling: Option<u64>) ->
     if ceiling.is_some_and(|rate| part_time_ms(bytes, rate, 0) >= window_ms) {
         return Err(err(
             ErrorCode::Conflict,
-            "The immutable Storage part cannot fit the grant at the sender rate limit",
+            "The immutable Storage part cannot fit the read window at the sender rate limit",
         ));
     }
     Ok(())
@@ -182,15 +185,39 @@ mod part_tests {
             job_ms: 270_000,
         };
         assert_eq!(
-            planned_chunk(1 << 20, window, Some(5_000), 500).unwrap(),
+            planned_chunk(1 << 20, window, Some(5_000), None, 500).unwrap(),
             32 << 10
         );
         assert_eq!(
-            planned_chunk(1 << 20, window, None, 500).unwrap(),
+            planned_chunk(1 << 20, window, None, None, 500).unwrap(),
             PROBE_PART_BYTES
         );
         assert_eq!(
-            planned_chunk(MAX_BYTES, window, None, 500)
+            planned_chunk(MAX_BYTES, window, None, None, 500)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+    }
+
+    #[test]
+    fn unknown_goodput_probes_a_smaller_part_under_a_known_ceiling() {
+        let window = Window {
+            grant_ms: 8_000,
+            lease_ms: 12_000,
+            job_ms: 20_000,
+        };
+        assert_eq!(part_time_ms(16 << 10, 6_560, 500), 2_998);
+        assert_eq!(
+            planned_chunk(1 << 20, window, None, Some(6_560), 500).unwrap(),
+            16 << 10
+        );
+        let short = Window {
+            grant_ms: 2_000,
+            ..window
+        };
+        assert_eq!(
+            planned_chunk(1 << 20, short, None, Some(6_560), 500)
                 .unwrap_err()
                 .code,
             ErrorCode::Conflict

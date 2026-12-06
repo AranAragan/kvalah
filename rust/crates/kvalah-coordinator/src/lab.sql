@@ -47,5 +47,8 @@ CREATE TABLE IF NOT EXISTS kvalah_storage_jobs_v1 (
   finished_at INTEGER,
   FOREIGN KEY(artifact,layout_digest) REFERENCES kvalah_storage_replicas_v1(artifact,layout_digest)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS kvalah_storage_live_owner_v1
-  ON kvalah_storage_jobs_v1(device_id) WHERE state IN ('pending','active');
+CREATE UNIQUE INDEX IF NOT EXISTS kvalah_storage_active_owner_v2
+  ON kvalah_storage_jobs_v1(device_id) WHERE state='active';
+CREATE INDEX IF NOT EXISTS kvalah_storage_queue_v2
+  ON kvalah_storage_jobs_v1(device_id,state);
+DROP INDEX IF EXISTS kvalah_storage_live_owner_v1;

@@ -1,4 +1,4 @@
-use super::{Endpoint, Kind, Provider};
+use super::{Dispatch, Endpoint, Kind, Provider, llama_slots_idle, ollama_models};
 use crate::{Failure, Invocation};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
@@ -109,6 +109,8 @@ async fn compatibility_retry_and_forwarded_peer_budget_keep_one_native_deadline(
             &input(),
             Invocation::with_window(Duration::from_millis(900), CancellationToken::new()),
             send,
+            &mut Dispatch::Unsent,
+            None,
         )
         .await;
     assert_eq!(result, Err(Failure::ModelTimeout));
@@ -146,6 +148,8 @@ async fn pauses_between_tokens_use_the_original_native_deadline() {
             &input(),
             Invocation::with_window(Duration::from_millis(800), CancellationToken::new()),
             send,
+            &mut Dispatch::Unsent,
+            None,
         )
         .await;
     assert_eq!(result, Err(Failure::ModelTimeout));
@@ -180,9 +184,87 @@ async fn local_openai_retry_preserves_its_original_timer() {
             &input(),
             Invocation::with_window(Duration::from_millis(800), CancellationToken::new()),
             send,
+            &mut Dispatch::Unsent,
+            None,
         )
         .await;
     assert_eq!(result, Err(Failure::ModelTimeout));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    job.abort();
+}
+
+#[test]
+fn malformed_health_and_partial_slot_reports_do_not_prove_quiescence() {
+    for data in [json!({}), json!({"models":{}}), json!({"models":[{}]})] {
+        assert!(ollama_models(&data).is_err());
+    }
+    assert!(ollama_models(&json!({"models":[]})).unwrap().is_empty());
+    assert_eq!(
+        ollama_models(&json!({"models":[{"name":"resident"}]}))
+            .unwrap()
+            .len(),
+        1
+    );
+    let properties = json!({"total_slots":2});
+    for slots in [
+        json!({}),
+        json!([{"id":0,"is_processing":false}]),
+        json!([{"id":0,"is_processing":false},{"id":0,"is_processing":false}]),
+        json!([{"id":0,"is_processing":false},{"id":1}]),
+        json!([{"id":0,"is_processing":false},{"id":1,"is_processing":true}]),
+    ] {
+        assert!(!llama_slots_idle(&properties, &slots));
+    }
+    assert!(llama_slots_idle(
+        &properties,
+        &json!([
+            {"id":0,"is_processing":false},{"id":1,"is_processing":false}
+        ])
+    ));
+}
+
+#[tokio::test]
+async fn cancellation_before_dispatch_and_after_terminal_have_distinct_ownership() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (url, job) = fixture({
+        let requests = requests.clone();
+        move |_| {
+            requests.fetch_add(1, Ordering::Relaxed);
+            async { full(StatusCode::OK, "{\"done\":true}\n") }
+        }
+    })
+    .await;
+    let client = provider(Kind::Ollama, url, false);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let (send, _receive) = mpsc::channel(1);
+    let mut dispatch = Dispatch::Unsent;
+    assert_eq!(
+        client
+            .generate_tracked(&input(), stop, send.clone(), &mut dispatch, None)
+            .await,
+        Err(Failure::ModelCancelled)
+    );
+    assert!(dispatch == Dispatch::Unsent);
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    // Full output queue, followed by cancellation, must not obscure the
+    // already-decoded terminal frame from the provider.
+    send.try_send(json!({})).unwrap();
+    let stop = CancellationToken::new();
+    let driver = async {
+        while requests.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.cancel();
+    };
+    let input = input();
+    let (result, ()) = tokio::join!(
+        client.generate_tracked(&input, stop.clone(), send, &mut dispatch, None,),
+        driver
+    );
+    assert_eq!(result, Err(Failure::ModelCancelled));
+    assert!(dispatch == Dispatch::Terminal);
     job.abort();
 }

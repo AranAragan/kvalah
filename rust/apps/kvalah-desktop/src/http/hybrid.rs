@@ -153,7 +153,7 @@ pub fn start(app: Arc<App>, wire: Value) -> ApiResult<Response<Body>> {
                 stats
             };
             let (result,stats)=tokio::join!(provider.generate(&input,stop.clone(),emitter),consume);
-            generation::release(lease,&provider,result.is_ok()).await?;
+            generation::release(lease,result.is_ok())?;
             result.map_err(|error|ApiError::model(error,minutes as u32))?;
             let charged=if let Some(cloud)=cloud{
                 let input=stats["promptTokens"].as_u64().ok_or_else(||ApiError::blocked("HYBRID_USAGE_UNAVAILABLE"))?;

@@ -32,7 +32,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_util::io::ReaderStream;
 
-pub(crate) const PART_READ_LIMIT: Duration = Duration::from_secs(90);
+pub const PART_READ_LIMIT: Duration = Duration::from_secs(90);
 
 pub(crate) type HttpBody = UnsyncBoxBody<Bytes, io::Error>;
 // Apply one connect budget across name resolution and all returned addresses.
@@ -1036,6 +1036,75 @@ fn correlation_id() -> Result<String, TransportError> {
 #[cfg(test)]
 mod connect_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn moving_body_obeys_its_absolute_limit_and_idle_has_its_own_diagnostic() {
+        use hyper::{Response, server::conn::http1::Builder, service::service_fn};
+
+        for (frames, gap, phase, seconds) in [
+            (12, 7, None, 84),
+            (13, 7, Some(Phase::Body), 90),
+            (2, 9, Some(Phase::ReadProgress), 8),
+        ] {
+            let client = Client::new(
+                "https://127.0.0.1:49100",
+                &"11".repeat(32),
+                Limits::default(),
+            )
+            .unwrap();
+            let (left, right) = tokio::io::duplex(8192);
+            let (send, connection) = http1::handshake(TokioIo::new(left)).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .data
+                .idle
+                .lock()
+                .unwrap()
+                .push(Socket { send, driver });
+            let server = tokio::spawn(async move {
+                let service = service_fn(|_| async move {
+                    let body = futures_util::stream::unfold(frames, move |left| async move {
+                        if left == 0 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_secs(gap)).await;
+                        Some((
+                            Ok::<_, io::Error>(Frame::data(Bytes::from_static(b"x"))),
+                            left - 1,
+                        ))
+                    });
+                    Ok::<_, io::Error>(Response::new(StreamBody::new(body).boxed_unsync()))
+                });
+                let _ = Builder::new()
+                    .serve_connection(TokioIo::new(right), service)
+                    .await;
+            });
+            let start = Instant::now();
+            let mut output = Vec::new();
+            let result = client
+                .request_part(
+                    Request::get("/part").body(RequestBody::default()).unwrap(),
+                    &mut output,
+                    &CancellationToken::new(),
+                    frames,
+                    Duration::from_secs(8),
+                )
+                .await;
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+            if let Some(phase) = phase {
+                let error = result.err().expect("expected the body to time out");
+                assert_eq!(error.category, Diagnostic::ResponseTimeout);
+                assert_eq!(error.phase, Some(phase));
+                assert!(output.len() < frames);
+            } else {
+                assert_eq!(result.unwrap().bytes, frames);
+            }
+            server.abort();
+            client.close();
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn legacy_fusion_part_fits_the_bounded_upload_window_at_the_automatic_floor() {

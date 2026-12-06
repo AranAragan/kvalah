@@ -6,7 +6,10 @@ use kvalah_agent::{
     tools::{Approval, BatchCompletion, ToolHost, ToolWorkspace},
     workspace::Workspace,
 };
-use kvalah_inference::{Failure, provider::Provider};
+use kvalah_inference::{
+    Failure,
+    provider::{Dispatch, Provider},
+};
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
 use std::{
@@ -24,6 +27,7 @@ struct Events<'a> {
     app: &'a App,
     run: &'a str,
     cancel: &'a CancellationToken,
+    model_cancel: CancellationToken,
     sender: &'a mpsc::Sender<Value>,
     tools_us: AtomicU64,
     persist_us: AtomicU64,
@@ -87,10 +91,12 @@ impl Events<'_> {
         if matches!(event["type"].as_str(), Some("done" | "error")) {
             return Ok(());
         }
-        self.sender
-            .send(event)
+        generation::send_live(self.sender, self.cancel, event)
             .await
-            .map_err(|_| TurnError::model("MODEL_CANCELLED", self.app.text("srv.replyStopped")))
+            .map_err(|failure| {
+                self.model_cancel.cancel();
+                to_turn(ApiError::model(failure, 10), self.app)
+            })
     }
 }
 
@@ -233,21 +239,49 @@ impl TurnHost for Host<'_> {
             Workload::Inference
         };
         let waiting = self.events.profile.now();
-        let permit = if self.remote {
+        let mut permit = if self.remote {
             None
         } else if let Some(lease) = self.events.take_model().await? {
             Some(lease)
         } else {
-            generation::local_permit(self.events.app, self.base, self.events.cancel, kind)
-                .await
-                .map_err(|e| to_turn(e, self.events.app))?
+            generation::provider_permit(
+                self.events.app,
+                self.base,
+                self.provider,
+                &self.events.model_cancel,
+                kind,
+            )
+            .await
+            .map_err(|e| to_turn(e, self.events.app))?
         };
         self.events.profile.finished("resource_admission", waiting);
         let generating = self.events.profile.now();
-        let result = self
-            .provider
-            .generate(&request, self.events.cancel.clone(), output)
-            .await;
+        let mut dispatch = Dispatch::Unsent;
+        let result = if let Some(lease) = permit.as_mut() {
+            // Each invocation, including reuse of a parked lease, must earn
+            // its own evidence. Never let a new dispatch inherit old proof.
+            lease
+                .record_execution(None)
+                .map_err(|_| to_turn(ApiError::internal(), self.events.app))?;
+            let mut observe = |execution| {
+                lease
+                    .record_execution(Some(execution))
+                    .map_err(|_| Failure::ModelStreamInterrupted)
+            };
+            self.provider
+                .generate_tracked(
+                    &request,
+                    self.events.model_cancel.clone(),
+                    output,
+                    &mut dispatch,
+                    Some(&mut observe),
+                )
+                .await
+        } else {
+            self.provider
+                .generate(&request, self.events.model_cancel.clone(), output)
+                .await
+        };
         self.events
             .profile
             .finished("provider_generation", generating);
@@ -257,7 +291,7 @@ impl TurnHost for Host<'_> {
             }
         } else {
             let releasing = self.events.profile.now();
-            generation::release(permit, self.provider, result.is_ok())
+            generation::release_provider(permit, self.provider, dispatch)
                 .await
                 .map_err(|e| to_turn(e, self.events.app))?;
             self.events
@@ -473,13 +507,17 @@ pub async fn run(
     };
     // The accepted turn is durable and cancellable at this point. The existing
     // Desktop start event precedes the checkpoint in the Node contract as well.
-    send.send(json!({"type":"start","runId":run,"user":user,"title":chat["title"],"model":name,
+    generation::send_live(send, cancel, json!({"type":"start","runId":run,"user":user,"title":chat["title"],"model":name,
         "toolMode":match mode{ToolMode::Chat=>None,ToolMode::Native=>Some("native"),ToolMode::Text=>Some("text")} }))
-        .await.map_err(|_| ApiError::model(Failure::ModelCancelled, minutes))?;
+        .await.map_err(|failure| ApiError::model(failure, minutes))?;
     if chat["project"].is_object() {
-        let _ = send
-            .send(json!({"type":"project","project":chat["project"]}))
-            .await;
+        generation::send_live(
+            send,
+            cancel,
+            json!({"type":"project","project":chat["project"]}),
+        )
+        .await
+        .map_err(|failure| ApiError::model(failure, minutes))?;
     }
     if cancel.is_cancelled() {
         return Err(ApiError::model(Failure::ModelCancelled, minutes));
@@ -494,7 +532,9 @@ pub async fn run(
             let text = app
                 .text("srv.checkpointsUnavailable")
                 .replace("{error}", &error.to_string());
-            let _ = send.send(json!({"type":"warning","text":text})).await;
+            generation::send_live(send, cancel, json!({"type":"warning","text":text}))
+                .await
+                .map_err(|failure| ApiError::model(failure, minutes))?;
             chat["checkpointWarned"] = json!(true);
         }
         profile.finished("workspace_checkpoint", checkpoint);
@@ -566,6 +606,7 @@ pub async fn run(
             app,
             run,
             cancel,
+            model_cancel: cancel.child_token(),
             sender: send,
             config,
             tools_us: AtomicU64::new(0),

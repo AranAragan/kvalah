@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { persistEvidence, rollingJournal } from './storage-journal.mjs';
 
 const [mode, sourceRoot, ...args] = process.argv.slice(2);
 const at = file => pathToFileURL(path.resolve(sourceRoot, file)).href;
@@ -54,35 +55,11 @@ async function tail(file, limit) {
   }
 }
 
-async function collectPages(fetch, entries, sequence, deadline) {
-  const pages=[];
-  let epoch,after=0,latest;
-  for(let count=0;count<128;count++){
-    const remaining=Math.floor(deadline-performance.now());
-    if(remaining<=0)return {pages,complete:false,reason:'capture_deadline'};
-    let page;
-    try{page=await fetch(epoch,after,remaining);}
-    catch(error){return {pages,complete:false,reason:error.message};}
-    if(!page)return {pages,complete:false,reason:'journal_unavailable'};
-    pages.push(page);
-    if(page.gap){
-      if(epoch!==undefined||page.oldest<=1)return {pages,complete:false,reason:'journal_epoch_or_gap'};
-      epoch=page.epoch;latest=page.latest;after=page.oldest-1;
-      continue;
-    }
-    epoch=page.epoch; latest??=page.latest;
-    after=page[entries].at(-1)?.[sequence]??after;
-    if(after>=latest)return {pages,complete:pages.every(item=>!item.gap),reason:pages[0].gap?'journal_prefix_evicted':null};
-    if(!page[entries].length)return {pages,complete:false,reason:'journal_stopped_progressing'};
-  }
-  return {pages,complete:false,reason:'page_limit'};
-}
-
 // A stalled SSH session cannot shorten the signed assignment window or
 // prevent the local observer from saving evidence before teardown.
-async function observe(server, device, job, cancelMs) {
+export async function observe(server, device, job, cancelMs, checkpoint, jobMs=window.job_ms) {
   const started=performance.now();
-  const deadline=started+window.job_ms+2000;
+  const deadline=started+jobMs+2000;
   let assignment,cancelIssued=false,error,commandLost=false;
   const call=(input,remaining)=> {
     if(commandLost)throw Error('local Coordinator command stream unavailable');
@@ -91,6 +68,17 @@ async function observe(server, device, job, cancelMs) {
       throw error;
     });
   };
+  const events = rollingJournal('events','journal_seq');
+  const decisions = rollingJournal('decisions','seq');
+  let checkpointError;
+  let pendingCheckpoint;
+  const journalPage = (epoch,after,remaining) => call({
+    op:'storage_observation_page',epoch,after,limit:128,
+  },remaining);
+  const decisionPage = async (epoch,after,remaining) => (await call({
+    op:'storage_traffic',decision_epoch:epoch,decision_after:after,decision_limit:128,
+  },remaining)).decision_page;
+  let nextSample = started;
   try {
     while(performance.now()<deadline) {
       const remaining=Math.max(1,deadline-performance.now());
@@ -100,6 +88,23 @@ async function observe(server, device, job, cancelMs) {
       }
       assignment=await call({op:'storage_status',id:job.id},remaining);
       if(['completed','cancelled','expired'].includes(assignment.state))break;
+      if(performance.now()>=nextSample){
+        const sampleDeadline=Math.min(deadline,performance.now()+3000);
+        const journal=await events.collect(journalPage,sampleDeadline);
+        const pacing=await decisions.collect(decisionPage,sampleDeadline);
+        if(!pendingCheckpoint) {
+          pendingCheckpoint=checkpoint({job,assignment,journal,pacing,cancel_issued:cancelIssued,
+            wall_ms:Math.round(performance.now()-started),terminal:false})
+            .finally(()=>{pendingCheckpoint=undefined;});
+          try {
+            await bounded('rolling checkpoint',Math.min(1000,Math.max(1,deadline-performance.now())),
+              ()=>pendingCheckpoint);
+          } catch(failure) {
+            checkpointError??=failure.message;
+          }
+        }
+        nextSample=performance.now()+5000;
+      }
       await sleep(250);
     }
     if(assignment?.state!=='completed'&&!(cancelIssued&&assignment?.state==='cancelled')) {
@@ -107,16 +112,16 @@ async function observe(server, device, job, cancelMs) {
     }
   } catch(failure) {
     error=failure.message;
+    // Losing the in-host observer cannot shorten the actual job.
+    // An observer or command-stream failure has no authority to end the job.
+    await sleep(Math.max(0,deadline-performance.now()));
   }
   const wallMs=Math.round(performance.now()-started);
   const captureDeadline=performance.now()+20000;
-  const journal=await collectPages((epoch,after,remaining)=>call({
-    op:'storage_observation_page',epoch,after,limit:128
-  },remaining),'events','journal_seq',captureDeadline);
-  const pacing=await collectPages(async(epoch,after,remaining)=>(await call({
-    op:'storage_traffic',decision_epoch:epoch,decision_after:after,decision_limit:128,
-  },remaining)).decision_page,'decisions','seq',captureDeadline);
+  const journal=await events.collect(journalPage,captureDeadline);
+  const pacing=await decisions.collect(decisionPage,captureDeadline);
   const missing={};
+  if(checkpointError)missing.rolling_checkpoint=checkpointError;
   const optional=async(key,input)=>{
     const remaining=Math.floor(captureDeadline-performance.now());
     if(remaining<=0){missing[key]='capture_deadline';return null;}
@@ -163,11 +168,11 @@ async function startServer() {
           const value=await server.command({ op:'storage_enqueue', device:input.device,
             artifact:asset.artifact, layout:asset.layout, window });
           process.stdout.write(JSON.stringify({ value })+'\n');
-          const proof=await observe(server,input.device,value,cancelMs);
+          const proof=await observe(server,input.device,value,cancelMs,
+            progress=>persistEvidence(evidence+'.checkpoint.json',{ticket,progress}));
           const stderr=await tail(evidence+'.stderr.log',2*1024*1024);
           const result={ticket,proof,stderr};
-          await fs.writeFile(evidence+'.tmp',JSON.stringify(result)+'\n',{flag:'wx',mode:0o600});
-          await fs.rename(evidence+'.tmp',evidence+'.json');
+          await persistEvidence(evidence+'.json',result);
           process.stdout.write(JSON.stringify(result)+'\n');
           break;
         } else {
@@ -272,9 +277,9 @@ async function startClient() {
     }
   }
 
-  async function readEvidence(includeStderr=false) {
+  async function readEvidence(mode='terminal') {
     const fetch=[...remote,'exec '+node+' scripts/lab/native-storage-lan.mjs evidence "$PWD" '+ticket+
-      (includeStderr?' stderr':'')].join(' && ');
+      (mode==='terminal'?'':' '+mode)].join(' && ');
     const {stdout}=await promisify(execFile)('ssh',[...sshArgs,fetch],{
       timeout:8000,windowsHide:true,maxBuffer:8*1024*1024,
     });
@@ -351,7 +356,8 @@ async function startClient() {
   } finally {
     try {
       await sampleWorker();
-      if(!serverStderr)serverStderr=(await readEvidence(true).catch(()=>null))?.stderr;
+      if(!serverStderr)serverStderr=(await readEvidence('stderr').catch(()=>null))?.stderr;
+      const retained=proof?null:(await readEvidence('checkpoint').catch(()=>null))?.progress;
       const missing={...proof?.missing};
       if(!workerSnapshot)missing.worker='not_available';
       if(!assignment)missing.assignment='not_available';
@@ -359,7 +365,9 @@ async function startClient() {
       const unavailable={pages:[],complete:false,reason:'Coordinator terminal evidence unavailable'};
       const diagnostics={assignment,worker:workerSnapshot,worker_events:[...workerEvents.values()],
         worker_events_truncated:workerEventsTruncated,worker_quota:proof?.worker_quota,
-        journal:proof?.journal??unavailable,pacing:proof?.pacing??unavailable,pacer:proof?.pacer,missing};
+        journal:proof?.journal??retained?.journal??unavailable,
+        pacing:proof?.pacing??retained?.pacing??unavailable,pacer:proof?.pacer,
+        checkpoint_wall_ms:retained?.wall_ms,missing};
       const events=diagnostics.journal?.pages.flatMap(page=>page.events)??[];
       const requested=events.filter(event=>event.event==='part_requested').map(event=>event.index);
       const queued=milestones.find(event=>event.phase==='queued');
@@ -394,12 +402,12 @@ async function startClient() {
 if(mode==='server')await startServer();
 else if(mode==='client')await startClient();
 else if(mode==='evidence'){
-  const [ticket,includeStderr]=args;
+  const [ticket,mode]=args;
   const evidence=evidencePath(ticket);
-  const result=await fs.readFile(evidence+'.json','utf8').catch(error=>{
+  const result=await fs.readFile(evidence+(mode==='checkpoint'?'.checkpoint.json':'.json'),'utf8').catch(error=>{
     if(error.code!=='ENOENT')throw error;
     return null;
   });
-  const stderr=result===null&&includeStderr==='stderr'?await tail(evidence+'.stderr.log',2*1024*1024):null;
+  const stderr=result===null&&mode==='stderr'?await tail(evidence+'.stderr.log',2*1024*1024):null;
   process.stdout.write(result??JSON.stringify({ticket,stderr})+'\n');
-} else throw Error('Expected server, client, or evidence');
+} else if(import.meta.main) throw Error('Expected server, client, or evidence');

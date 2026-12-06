@@ -6,7 +6,7 @@ pub mod lifecycle;
 pub mod server;
 mod tls;
 pub mod traffic;
-pub use client::{Channel, Client, Limits, Reply, RequestBody, Timings};
+pub use client::{Channel, Client, Limits, PART_READ_LIMIT, Reply, RequestBody, Timings};
 pub use error::{Diagnostic, Phase, TransportError, response_error};
 pub use hyper::http::{HeaderMap, Method, Request};
 pub use tokio_util::sync::CancellationToken;

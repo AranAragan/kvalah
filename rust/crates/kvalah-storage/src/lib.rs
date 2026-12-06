@@ -16,7 +16,7 @@ mod stream_store;
 mod tests;
 mod traffic;
 
-pub use actor::{Storage, Ticket};
+pub use actor::{ReservedTransaction, Storage, Ticket};
 pub use backup::{
     SnapshotManifest, SnapshotMember, parse_manifest, restore_snapshot, verify_snapshot,
 };

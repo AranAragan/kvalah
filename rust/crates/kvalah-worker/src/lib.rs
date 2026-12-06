@@ -175,6 +175,8 @@ pub struct Snapshot {
     pub fusion_upload_consent_cancellations: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_delivery: Option<storage_delivery::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_admission: Option<storage_delivery::StorageAdmission>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub charged_payload_bytes: u64,
@@ -515,6 +517,7 @@ impl Worker {
         let mut state = self.state.lock().unwrap();
         let mut result = state.snapshot.clone();
         result.storage_delivery = self.storage_delivery.report();
+        result.storage_admission = self.storage_delivery.pending_admission(self.remote.now());
         let now = wall_ms();
         if result
             .last_heartbeat_at_ms
@@ -1004,6 +1007,15 @@ impl Worker {
     }
 
     fn allow_transfer_buffer(&self, bytes: u64, buffer_bytes: u64) -> Result<()> {
+        self.check_transfer(bytes, buffer_bytes, |_| {})
+    }
+
+    fn check_transfer(
+        &self,
+        bytes: u64,
+        buffer_bytes: u64,
+        denied: impl FnOnce(Value),
+    ) -> Result<()> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let budget = self
@@ -1017,14 +1029,23 @@ impl Worker {
                 .sensors
                 .ram_observed_at
                 .and_then(|t| at.wall_ms.checked_sub(t));
+            let ram = state.sensors.ram_available_bytes;
+            drop(state);
+            denied(
+                json!({"reason":reason,"ram_required_bytes":reserve.saturating_add(buffer_bytes),
+                "ram_available_bytes":ram,"sample_age_ms":age,"buffer_bytes":buffer_bytes}),
+            );
             return Err(KvalahError::new(
                 ErrorCode::Paused,
                 format!("transfer policy: {reason:?}; RAM required {} bytes, available {:?}, age_ms {age:?}",
-                    reserve.saturating_add(buffer_bytes), state.sensors.ram_available_bytes),
+                    reserve.saturating_add(buffer_bytes), ram),
             )
             .into());
         }
         if decision.reason == Some(Reason::TrafficCap) || bytes > budget {
+            drop(state);
+            denied(json!({"reason":Reason::TrafficCap,"required_bytes":bytes,
+                "remaining_bytes":budget,"buffer_bytes":buffer_bytes}));
             return Err(KvalahError::new(
                 ErrorCode::TrafficCap,
                 format!("transfer quota: required {bytes} bytes, remaining {budget} bytes"),
