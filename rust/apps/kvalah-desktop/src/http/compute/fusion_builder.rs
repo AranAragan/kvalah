@@ -193,11 +193,6 @@ pub(super) fn inspect(model: &preparation::Model) -> ApiResult<Value> {
     record["text_parameters"] = json!((text > 0).then_some(text));
     record["variant_id"] = json!(model.variant_id);
     record["provenance"] = json!(model.provenance);
-    record["source_repo"] = if model.provenance == "verified" {
-        model.pinned["source_repo"].clone()
-    } else {
-        Value::Null
-    };
     record["source_revision"] = if model.provenance == "verified" {
         model.pinned["source_revision"].clone()
     } else {

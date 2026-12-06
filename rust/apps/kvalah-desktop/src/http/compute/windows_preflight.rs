@@ -284,10 +284,15 @@ pub(super) async fn prepare(
         let mut frame = recipe.frame;
         frame["memory_limit_bytes"] = json!(limit);
         frame["cuda_device_uuid"] = json!(uuid);
+        let source_repo = if model.provenance == "verified" {
+            model.pinned["source_repo"].clone()
+        } else {
+            Value::Null
+        };
         let binding = json!({
             "model_files_digest":model.files_digest,"architecture_sha256":detected["architecture_sha256"],
             "tokenizer_sha256":detected["tokenizer_sha256"],"runtime_fingerprint":verified["fingerprint"],
-            "source_repo":detected["source_repo"],"source_revision":detected["source_revision"],
+            "source_repo":source_repo,"source_revision":detected["source_revision"],
             "measurement_contract":"cuda-training-memory/1",
             "residencies":["cold","warm"],"batch_rows":1,
             "backend":"cuda","variant_id":"cuda-nf4","quantization":"nf4-double-quant",
