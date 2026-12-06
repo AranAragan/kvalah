@@ -63,7 +63,8 @@ pub fn local_listener(address: SocketAddrV4) -> io::Result<Option<ListenerProces
         return Err(io::Error::other("truncated TCP listener table"));
     }
     let mut owner = None;
-    for row in table[1..].chunks_exact(6).take(count) {
+    let (rows, _) = table[1..].as_chunks::<6>();
+    for row in rows.iter().take(count) {
         let ip = Ipv4Addr::from(row[1].to_ne_bytes());
         let [first, second, ..] = row[2].to_ne_bytes();
         if u16::from_be_bytes([first, second]) == address.port()

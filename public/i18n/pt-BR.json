@@ -390,6 +390,7 @@
   "srv.approvalInactive": "Esta confirmação não está mais ativa",
   "srv.approvalOtherTask": "Esta confirmação pertence a outra tarefa",
   "srv.notFound": "Não encontrado",
+  "srv.resourceQuiescence": "Aguardando o servidor do modelo local confirmar que a solicitação anterior foi interrompida. Verifique o estado do servidor e tente novamente.",
   "srv.consoleWorkspace": "Pasta de trabalho: {path}",
   "srv.consoleKeepOpen": "Deixe esta janela aberta. Para parar: Ctrl+C.",
   "srv.portBusy": "Porta em uso. O kvalah talvez já esteja aberto: {origin}",

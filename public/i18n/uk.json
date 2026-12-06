@@ -395,6 +395,7 @@
   "srv.approvalInactive": "Підтвердження більше не активне",
   "srv.approvalOtherTask": "Підтвердження стосується іншої задачі",
   "srv.notFound": "Не знайдено",
+  "srv.resourceQuiescence": "Чекаємо на підтвердження зупинки попереднього запиту. Перевірте стан локального сервера моделі й повторіть запит.",
   "srv.consoleWorkspace": "Робоча папка: {path}",
   "srv.consoleKeepOpen": "Залиште це вікно відкритим. Щоб зупинити: Ctrl+C.",
   "srv.portBusy": "Порт зайнятий. Можливо, kvalah уже відкрито: {origin}",

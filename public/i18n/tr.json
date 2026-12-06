@@ -385,6 +385,7 @@
   "srv.approvalInactive": "Bu onay artık etkin değil",
   "srv.approvalOtherTask": "Bu onay başka bir göreve ait",
   "srv.notFound": "Bulunamadı",
+  "srv.resourceQuiescence": "Yerel model sunucusunun önceki isteğin durduğunu onaylaması bekleniyor. Sunucunun durumunu kontrol edip yeniden deneyin.",
   "srv.consoleWorkspace": "Çalışma klasörü: {path}",
   "srv.consoleKeepOpen": "Bu pencereyi açık bırakın. Durdurmak için: Ctrl+C.",
   "srv.portBusy": "Port kullanımda. kvalah zaten açık olabilir: {origin}",

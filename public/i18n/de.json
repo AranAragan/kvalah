@@ -385,6 +385,7 @@
   "srv.approvalInactive": "Diese Bestätigung ist nicht mehr aktiv",
   "srv.approvalOtherTask": "Diese Bestätigung gehört zu einer anderen Aufgabe",
   "srv.notFound": "Nicht gefunden",
+  "srv.resourceQuiescence": "Der lokale Modellserver muss noch bestätigen, dass die vorherige Anfrage beendet wurde. Prüfe seinen Status und versuche es erneut.",
   "srv.consoleWorkspace": "Arbeitsordner: {path}",
   "srv.consoleKeepOpen": "Lassen Sie dieses Fenster geöffnet. Zum Beenden: Strg+C.",
   "srv.portBusy": "Port belegt. kvalah läuft möglicherweise bereits: {origin}",

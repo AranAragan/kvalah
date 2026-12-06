@@ -380,6 +380,7 @@
   "srv.approvalInactive": "この確認はもう有効ではありません",
   "srv.approvalOtherTask": "この確認は別のタスクのものです",
   "srv.notFound": "見つかりません",
+  "srv.resourceQuiescence": "前のリクエストが停止したことをローカルモデルサーバーが確認するまで待機しています。サーバーの状態を確認してから再試行してください。",
   "srv.consoleWorkspace": "作業フォルダー: {path}",
   "srv.consoleKeepOpen": "このウィンドウは開いたままにしてください。停止するには Ctrl+C を押します。",
   "srv.portBusy": "ポートが使用中です。kvalah はすでに起動している可能性があります: {origin}",

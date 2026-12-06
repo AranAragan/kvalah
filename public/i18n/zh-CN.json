@@ -380,6 +380,7 @@
   "srv.approvalInactive": "此确认已失效",
   "srv.approvalOtherTask": "此确认属于其他任务",
   "srv.notFound": "未找到",
+  "srv.resourceQuiescence": "正在等待本地模型服务器确认上一个请求已停止。请检查服务器状态后重试。",
   "srv.consoleWorkspace": "工作文件夹：{path}",
   "srv.consoleKeepOpen": "请保持此窗口打开。按 Ctrl+C 停止。",
   "srv.portBusy": "端口已被占用。kvalah 可能已在运行：{origin}",
