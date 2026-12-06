@@ -14,7 +14,7 @@ export function keys(){
     key:createPrivateKey(tls.key).export({format:'der',type:'pkcs8'}).toString('base64')};
 }
 
-export async function lab(binary,profile,{mode='new',identity=keys(),port=0,fixed_time=null}={}){
+export async function lab(binary,profile,{mode='new',identity=keys(),port=0,fixed_time=null,adjustable_time=false}={}){
   const child=spawn(binary,[mode,profile],{stdio:['pipe','pipe','pipe'],windowsHide:true});
   const closed=once(child,'exit');
   let stderr='';
@@ -29,7 +29,7 @@ export async function lab(binary,profile,{mode='new',identity=keys(),port=0,fixe
     assert.ok(!done,'laboratory Coordinator exited: '+stderr);
     return JSON.parse(value);
   }
-  child.stdin.write(JSON.stringify({...identity,port,fixed_time})+'\n');
+  child.stdin.write(JSON.stringify({...identity,port,fixed_time,...(adjustable_time?{adjustable_time}:{})})+'\n');
   const ready=await response();
   assert.equal(ready.ready,true);
   async function command(input){

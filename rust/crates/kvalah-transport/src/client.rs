@@ -405,6 +405,12 @@ impl Client {
             .map(TrafficController::managed_part_width)
     }
 
+    pub fn minimum_upload_duration(&self, bytes: usize) -> Duration {
+        self.traffic
+            .as_ref()
+            .map_or(Duration::ZERO, |pacer| pacer.minimum_send_time(bytes))
+    }
+
     pub fn check_upload_window(
         &self,
         bytes: usize,
@@ -418,11 +424,7 @@ impl Client {
         } else {
             self.limits.read
         };
-        if remaining.is_zero()
-            || self
-                .traffic
-                .as_ref()
-                .is_some_and(|pacer| pacer.minimum_send_time(bytes) >= body_window.min(remaining))
+        if remaining.is_zero() || self.minimum_upload_duration(bytes) >= body_window.min(remaining)
         {
             return Err(TransportError::new(
                 Diagnostic::Limit,

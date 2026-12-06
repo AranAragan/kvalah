@@ -1,3 +1,4 @@
+use super::transfer::SensorSource;
 use super::*;
 use kvalah_core::ErrorCode;
 use kvalah_worker::ExecutionPermit;
@@ -292,9 +293,24 @@ impl DesktopCompute {
         app: &App,
         preferences: &Preferences,
         pairing: bool,
-    ) -> ApiResult<(WorkerFixture, Keys, WorkerConfig, bool)> {
-        let fixture = self.fixture(app)?.worker.ok_or_else(unavailable)?;
+    ) -> ApiResult<(DeviceId, Keys, WorkerConfig, bool, SensorSource)> {
         let storage_opt_in = !pairing && preferences.participation.storage_allowed();
+        if let Some(identity) = &self.transfer_identity {
+            return Ok((
+                identity.device.clone(),
+                identity.keys.clone(),
+                Self::worker_config(
+                    app,
+                    preferences,
+                    (PathBuf::new(), PathBuf::new()),
+                    storage_opt_in,
+                    32 << 20,
+                )?,
+                false,
+                SensorSource::Platform,
+            ));
+        }
+        let fixture = self.fixture(app)?.worker.ok_or_else(unavailable)?;
         let compute_preflight = !pairing
             && preferences.setup.mock_ready()
             && preferences.participation.compute_allowed();
@@ -323,18 +339,42 @@ impl DesktopCompute {
             SyntheticSecretStore::from_pkcs8_b64(fixture.device.clone(), &fixture.signer)
                 .map_err(bridge_error)?,
         );
-        let config = WorkerConfig {
+        let ram = fixture
+            .sensors
+            .as_ref()
+            .and_then(|sample| sample.ram_available_bytes)
+            .unwrap_or_default();
+        let config =
+            Self::worker_config(app, preferences, (python, python_root), storage_opt_in, ram)?;
+        Ok((
+            fixture.device,
+            keys,
+            config,
+            compute_configured,
+            SensorSource::Fixture(fixture.sensors),
+        ))
+    }
+
+    fn worker_config(
+        app: &App,
+        preferences: &Preferences,
+        (python, python_root): (PathBuf, PathBuf),
+        storage_opt_in: bool,
+        ram_bytes: u64,
+    ) -> ApiResult<WorkerConfig> {
+        let unix_guard = if cfg!(unix) && !python.as_os_str().is_empty() {
+            Some(std::env::current_exe().map_err(|_| unavailable())?)
+        } else {
+            None
+        };
+        Ok(WorkerConfig {
             python,
             python_root,
             app_version: app.version.clone(),
             policy: preferences.policy.clone(),
             capacity: Resources {
                 cpu_millicores: 1000,
-                ram_bytes: fixture
-                    .sensors
-                    .as_ref()
-                    .and_then(|sample| sample.ram_available_bytes)
-                    .unwrap_or_default(),
+                ram_bytes,
                 traffic_bytes: 1 << 30,
                 transfers: 1,
                 ..Default::default()
@@ -346,13 +386,8 @@ impl DesktopCompute {
             storage_opt_in,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,
-            unix_guard: if cfg!(unix) {
-                Some(std::env::current_exe().map_err(|_| unavailable())?)
-            } else {
-                None
-            },
-        };
-        Ok((fixture, keys, config, compute_configured))
+            unix_guard,
+        })
     }
 
     /// Reopen the selected profile. Merely connecting never enables assignments.
@@ -360,8 +395,18 @@ impl DesktopCompute {
         if state.worker.as_ref().is_some_and(|w| !w.task.is_finished()) {
             return Ok(());
         }
+        if state
+            .worker_stop
+            .as_ref()
+            .is_some_and(|stop| *stop.borrow() != Some(true))
+        {
+            return Err(domain(
+                ErrorCode::Unavailable,
+                "Previous Worker is still shutting down",
+            ));
+        }
         state.stop_worker().await.map_err(|_| unavailable())?;
-        let (fixture, keys, config, compute_configured) =
+        let (device, keys, config, compute_configured, sensors) =
             self.worker_settings(app, &state.preferences, false)?;
         let expected = state
             .preferences
@@ -371,7 +416,7 @@ impl DesktopCompute {
             .ok_or_else(invalid)?;
         let scope = expected.worker_scope;
         if !enrollment(app, scope)?.is_some_and(|link| {
-            link.device == fixture.device
+            link.device == device
                 && link.key_digest == keys.identity().digest()
                 && *expected == Link::scoped(&link, scope)
         }) {
@@ -391,7 +436,7 @@ impl DesktopCompute {
             app,
             &state.preferences,
             runtime,
-            fixture.sensors,
+            sensors,
             compute_configured,
         )?);
         Ok(())
@@ -401,7 +446,7 @@ impl DesktopCompute {
         app: &App,
         preferences: &Preferences,
         runtime: Arc<Worker>,
-        sensors: Option<kvalah_governor::Sensors>,
+        sensors: SensorSource,
         compute_configured: bool,
     ) -> ApiResult<LocalWorker> {
         let path = app.profile.clone();
@@ -425,9 +470,7 @@ impl DesktopCompute {
             async move {
                 let sample = async {
                     loop {
-                        // The synthetic sensors originate in the explicit disposable fixture.
-                        if let Some(mut sample) = sensors.clone() {
-                            sample.ram_observed_at = None;
+                        if let Some(sample) = sensors.sample() {
                             runtime.set_sensors(sample);
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -500,7 +543,7 @@ impl DesktopCompute {
             .filter(|s| !s.is_empty())
             .unwrap_or("Native Desktop Worker");
         let replace = input["replace"] == true;
-        let (generation, stop, current, known, fixture, keys, config) = {
+        let (generation, stop, current, known, device, keys, config) = {
             let mut state = self.inner.lock().await;
             if !state.preferences.enabled {
                 return Err(disabled());
@@ -536,7 +579,8 @@ impl DesktopCompute {
                     "The current Worker enrollment could not be verified",
                 ));
             }
-            let (fixture, keys, config, _) = self.worker_settings(app, &state.preferences, true)?;
+            let (device, keys, config, _, _) =
+                self.worker_settings(app, &state.preferences, true)?;
             state.invalidate_pairing();
             let stop = CancellationToken::new();
             state.pairing = Some(stop.clone());
@@ -545,50 +589,42 @@ impl DesktopCompute {
                 stop,
                 current,
                 known,
-                fixture,
+                device,
                 keys,
                 config,
             )
         };
         let _cancel_on_drop = stop.clone().drop_guard();
         let mut scope = None;
-        let result = Worker::pair_scoped(
-            config,
-            fixture.device,
-            keys,
-            invite,
-            alias,
-            &stop,
-            |proposed| {
-                if known.as_ref() == Some(proposed) {
-                    scope = current.as_ref().and_then(|link| link.worker_scope);
-                    if current.is_some() {
-                        return Ok(None);
-                    }
-                    return worker_profile(app, scope).map(Some);
+        let result = Worker::pair_scoped(config, device, keys, invite, alias, &stop, |proposed| {
+            if known.as_ref() == Some(proposed) {
+                scope = current.as_ref().and_then(|link| link.worker_scope);
+                if current.is_some() {
+                    return Ok(None);
                 }
-                if known.as_ref().is_some_and(|prior| {
-                    prior.project == proposed.project
-                        && prior.coordinator_key == proposed.coordinator_key
-                }) {
-                    return Err(KvalahError::new(
-                        ErrorCode::Conflict,
-                        "Use authenticated rebind to change the endpoint of a known authority",
-                    ));
-                }
-                if current.is_some() && !replace {
-                    return Err(KvalahError::new(
-                        ErrorCode::InviteReplace,
-                        "Confirm switching to another Coordinator authority",
-                    ));
-                }
-                let identity = serde_json::to_vec(proposed).map_err(|_| {
-                    KvalahError::new(ErrorCode::Internal, "could not encode Worker authority")
-                })?;
-                scope = Some(kvalah_protocol::hash::sha256(&identity));
-                worker_profile(app, scope).map(Some)
-            },
-        )
+                return worker_profile(app, scope).map(Some);
+            }
+            if known.as_ref().is_some_and(|prior| {
+                prior.project == proposed.project
+                    && prior.coordinator_key == proposed.coordinator_key
+            }) {
+                return Err(KvalahError::new(
+                    ErrorCode::Conflict,
+                    "Use authenticated rebind to change the endpoint of a known authority",
+                ));
+            }
+            if current.is_some() && !replace {
+                return Err(KvalahError::new(
+                    ErrorCode::InviteReplace,
+                    "Confirm switching to another Coordinator authority",
+                ));
+            }
+            let identity = serde_json::to_vec(proposed).map_err(|_| {
+                KvalahError::new(ErrorCode::Internal, "could not encode Worker authority")
+            })?;
+            scope = Some(kvalah_protocol::hash::sha256(&identity));
+            worker_profile(app, scope).map(Some)
+        })
         .await;
         let mut state = self.inner.lock().await;
         if state.pairing_generation != generation
@@ -610,7 +646,7 @@ impl DesktopCompute {
             return self.snapshot(app, &state).await;
         }
         let mut prefs = state.preferences.clone();
-        prefs.participation.link = Some(link);
+        prefs.participation.link = Some(link.clone());
         prefs.participation.enabled = false;
         prefs.setup.clear_request();
         // The active pointer lives in a single durable preferences revision.
@@ -618,24 +654,21 @@ impl DesktopCompute {
         Self::save(app, &prefs)?;
         state.cancel_setup();
         state.cancel_mlx_probe();
-        let old = state.worker.take();
-        if let Some(worker) = &old {
-            worker.runtime.enable_locally(false);
-            worker.runtime.stop();
-        }
+        let stopping = state.begin_worker_stop();
         state.preferences = prefs;
-        state.worker = Some(Self::start_worker(
-            app,
-            &state.preferences,
-            runtime,
-            fixture.sensors,
-            false,
-        )?);
+        // The pairing instance has no work permissions. Rebuild from the
+        // selected profile so a previously accepted scope is advertised.
+        drop(runtime);
         drop(state);
-        if let Some(worker) = old {
-            worker.stop().await.map_err(|_| unavailable())?;
+        Inner::wait_worker(stopping)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut state = self.inner.lock().await;
+        if state.preferences.enabled && state.preferences.participation.link.as_ref() == Some(&link)
+        {
+            self.connect_worker(app, &mut state).await?;
+            self.reconcile_participation(app, &mut state).await?;
         }
-        let state = self.inner.lock().await;
         self.snapshot(app, &state).await
     }
 
@@ -691,6 +724,11 @@ impl DesktopCompute {
                 // Re-pairing requires an explicit invitation; the old link alone cannot enable work.
             }
             "consent/accept" => {
+                if self.transfer_identity.is_some()
+                    && (input["compute"] != false || input["prepare"] == true)
+                {
+                    return Err(blocked());
+                }
                 prepare = prefs.participation.accept(input, &prefs.policy)?;
                 if prefs.participation.storage_allowed()
                     != state.preferences.participation.storage_allowed()

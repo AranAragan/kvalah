@@ -42,6 +42,9 @@ const APP_ID='kvalah.Desktop';
 const LOCK=app.requestSingleInstanceLock();
 let win=null,backend=null,origin=null,token=null,quitting=false,updates=null;
 const nativeHttp=process.env.KVALAH_DESKTOP_BACKEND==='rust-native-lab';
+const nativeStorage=process.argv.includes('--rust-storage');
+const nativeBackend=nativeHttp||nativeStorage;
+const appTitle=nativeStorage?'kvalah · Rust Storage':'kvalah';
 let pendingComputeInvite=null;
 function queueComputeInvite(args){
   for(const value of args){
@@ -87,6 +90,24 @@ async function freePort(){
 }
 async function launchBackend(){
   const userDir=app.getPath('userData');
+  if(nativeStorage){
+    const profile=path.join(userDir,'rust-storage');
+    const logs=path.join(profile,'logs');
+    fs.mkdirSync(logs,{recursive:true,mode:0o700});
+    fs.mkdirSync(path.join(profile,'workspace'),{recursive:true,mode:0o700});
+    const log=fs.createWriteStream(path.join(logs,'desktop.log'),{flags:'a'});
+    try{
+      if(process.platform!=='win32'&&(process.platform!=='darwin'||process.arch!=='arm64'))
+        throw Error('Native Storage is available on Windows and Apple Silicon');
+      const binary=process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop';
+      const executable=app.isPackaged?path.join(process.resourcesPath,'native',binary)
+        :process.env.KVALAH_RUST_DESKTOP_BINARY;
+      if(!executable||!path.isAbsolute(executable)||!fs.statSync(executable).isFile())
+        throw Error('The Native Storage runtime is missing from this build');
+      const identity=await nativeStorageIdentity(profile);
+      return await launchNativeHttp(profile,logs,log,{executable,identity});
+    }catch(error){log.end();throw error;}
+  }
   const dataDir=path.join(userDir,'data');
   fs.mkdirSync(dataDir,{recursive:true});
   // Migrate portable history only on the first native launch; never overwrite.
@@ -137,20 +158,42 @@ async function launchBackend(){
   });
 }
 
-function launchNativeHttp(dataDir,logs,log){
-  const executable=process.env.KVALAH_RUST_DESKTOP_BINARY;
-  if(!TEST_ROOT||!executable||!path.isAbsolute(executable)||
-      fs.readFileSync(path.join(dataDir,'.kvalah-desktop-lab'),'utf8')!=='kvalah-desktop-lab/1'){
+async function nativeStorageIdentity(profile){
+  const dir=path.join(profile,'credentials');
+  const safe={
+    available:safeStorage.isEncryptionAvailable(),
+    scheme:'electron-safeStorage',
+    seal:async key=>safeStorage.encryptString(key).toString('base64'),
+    open:async sealed=>safeStorage.decryptString(Buffer.from(sealed,'base64'))
+  };
+  const {loadIdentity,createIdentity}=await import('./compute/worker/identity.mjs');
+  const options={requireSealed:true};
+  return await loadIdentity(dir,safe,options)??await createIdentity(dir,safe,options);
+}
+
+function launchNativeHttp(dataDir,logs,log,registration){
+  const executable=registration?.executable??process.env.KVALAH_RUST_DESKTOP_BINARY;
+  if(!registration&&(!TEST_ROOT||!executable||!path.isAbsolute(executable)||
+      fs.readFileSync(path.join(dataDir,'.kvalah-desktop-lab'),'utf8')!=='kvalah-desktop-lab/1')){
     log.end();
     throw Error(L('desktop.backendExited',{path:logs}));
   }
-  backend=spawn(executable,[dataDir,'--http'],{
+  backend=spawn(executable,[dataDir,registration?'--storage-http':'--http'],{
     cwd:__dirname,windowsHide:true,
     env:{...process.env,KVALAH_LANG:uiLanguage,KVALAH_DESKTOP_PUBLIC:path.join(__dirname,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1'},
     stdio:['pipe','pipe','pipe']
   });
   backend.stderr.pipe(log,{end:false});
   backend.stdin.on('error',()=>{});
+  if(registration){
+    const {device_id,public_key,private_key}=registration.identity;
+    const material=Buffer.from(JSON.stringify({device:device_id,public_key,pkcs8:private_key}));
+    const size=Buffer.alloc(4);
+    size.writeUInt32BE(material.length);
+    backend.stdin.write(size);
+    backend.stdin.write(material,()=>material.fill(0));
+    registration.identity=null;
+  }
   backend.once('exit',code=>{
     log.end();
     if(!quitting&&origin){dialog.showErrorBox('kvalah',L('desktop.backendStopped',{code}));app.quit();}
@@ -223,7 +266,7 @@ async function start(){
   if(languagePref?.source!=='user')uiLanguage=matchLanguage(systemLanguages);
   origin=await launchBackend();
   win=new BrowserWindow({
-    width:1280,height:880,minWidth:780,minHeight:580,title:'kvalah',icon:iconPath,backgroundColor:'#ffffff',show:false,
+    width:1280,height:880,minWidth:780,minHeight:580,title:appTitle,icon:iconPath,backgroundColor:'#ffffff',show:false,
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}
   });
   if(process.platform==='win32')win.setAppDetails({appId:APP_ID,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:'"'+process.execPath+'"',relaunchDisplayName:'kvalah'});
@@ -242,7 +285,7 @@ async function start(){
     try{fs.writeFileSync(languageFile(),JSON.stringify(languagePref));}catch(e){console.error('Language:',e.message);}
     installMenu();return {ok:true};
   });
-  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!TEST_ROOT,t:L});
+  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!TEST_ROOT||nativeStorage,t:L});
   ipcMain.handle('kvalah:update-state',event=>{checkSender(event);return updates.getState();});
   ipcMain.handle('kvalah:update-install',event=>{checkSender(event);return updates.install();});
   ipcMain.handle('kvalah:update-open',event=>{checkSender(event);const url=updates.getState().url;if(/^https:\/\/github\.com\//.test(url))shell.openExternal(url);return true;});
@@ -253,17 +296,17 @@ async function start(){
     pendingComputeInvite=null;
     return value;
   });
-  if(app.isPackaged&&!TEST_ROOT&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
+  if(app.isPackaged&&!TEST_ROOT&&!nativeStorage&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
   installMenu();
   win.once('ready-to-show',()=>{if(process.env.KVALAH_SMOKE_TEST!=='1')win.show();});
-  win.on('page-title-updated',event=>{event.preventDefault();win.setTitle('kvalah');});
+  win.on('page-title-updated',event=>{event.preventDefault();win.setTitle(appTitle);});
   await win.loadURL(origin);
   if(TEST_ROOT&&process.env.KVALAH_SMOKE_TEST==='1'){
     await new Promise(resolve=>setTimeout(resolve,2000));
     if(process.env.KVALAH_SMOKE_UPDATE)win.webContents.send('kvalah:update',{state:'ready',mode:'install',version:process.env.KVALAH_SMOKE_UPDATE});
     const result=await win.webContents.executeJavaScript(`(async()=>{for(let i=0;i<150&&!document.querySelector('.history-item');i++)await new Promise(r=>setTimeout(r,100));if(document.querySelector('.history-item'))await showProject();return {title:document.title,review:!!document.querySelector('.project-review'),composer:!!document.querySelector('#prompt'),projectPanel:!!document.querySelector('.workflow-phase'),htmlLang:document.documentElement.lang,uiLanguage:kvI18n.lang,missing:document.body.innerText.includes('\u27e6'),body:document.body.innerText.slice(0,1000)};})()`);
     result.desktop={language:uiLanguage,source:languagePref?.source||'auto',system:systemLanguages,chromiumLang:app.commandLine.getSwitchValue('lang'),menu:Menu.getApplicationMenu().items.map(i=>i.label)};
-    if(nativeHttp){
+    if(nativeBackend){
       const observed=await win.webContents.executeJavaScript(`(async()=>{
         const token=await window.kvalahDesktop.getToken();
         const response=await fetch('/api/runtime/ownership',{headers:{'X-Local-Token':token}});
@@ -281,14 +324,14 @@ async function start(){
   }
   const flag=path.join(app.getPath('userData'),'shortcuts-v02.json');
   updates.start();
-  if(process.platform==='win32'&&!TEST_ROOT&&!managedInstall()&&!fs.existsSync(flag)){
+  if(process.platform==='win32'&&!TEST_ROOT&&!nativeStorage&&!managedInstall()&&!fs.existsSync(flag)){
     try{shortcuts();fs.writeFileSync(flag,JSON.stringify({createdAt:Date.now()}));}catch(e){console.error('Shortcuts:',e.message);}
   }
 }
 function checkSender(event){if(!origin||new URL(event.senderFrame.url).origin!==origin)throw Error(L('srv.badOrigin'));}
 app.on('window-all-closed',()=>app.quit());
 app.on('before-quit',event=>{
-  if(nativeHttp&&backend?.pid&&backend.exitCode===null){
+  if(nativeBackend&&backend?.pid&&backend.exitCode===null){
     if(quitting){event.preventDefault();return;}
     event.preventDefault();
     quitting=true;

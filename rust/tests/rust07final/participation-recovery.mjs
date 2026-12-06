@@ -28,6 +28,20 @@ const api=async (name,input,code)=>{
   else assert.equal(reply.status,200,JSON.stringify(reply.body));
   return reply.body;
 };
+const storage=[];
+async function storageDelivery(server,label){
+  const file=path.join(root,label+'.bin');
+  const bytes=Buffer.from('retained Storage consent: '+label);
+  await fs.writeFile(file,bytes);
+  await eventually(async()=> (await server.command({op:'device',device:worker.device})).capabilities?.storage_delivery_v1===true,
+    'Storage capability after '+label);
+  const info=await server.command({op:'storage_publish',file,chunk_bytes:256*1024});
+  const job=await server.command({op:'storage_enqueue',device:worker.device,artifact:info.artifact,layout:info.layout,
+    window:{grant_ms:13000,lease_ms:22000,job_ms:60000}});
+  await eventually(async()=> (await server.command({op:'storage_status',id:job.id})).state==='completed','signed Storage commit: '+label);
+  assert.equal(info.artifact,createHash('sha256').update(bytes).digest('hex'));
+  storage.push({label,bytes:bytes.length,sha256:info.artifact});
+}
 
 try {
   await fs.mkdir(data);
@@ -49,6 +63,20 @@ try {
   const same=await api('link/pair',{pairing:aInvite,replace:true});
   assert.equal(same.link.device_state,'active');
   assert.equal(same.consent.current.project_id,identity.project);
+  await api('link/forget',{});
+  const restored=await api('link/pair',{pairing:aInvite});
+  assert.equal(restored.consent.current.project_id,identity.project);
+  await api('participation',{enabled:true});
+  await storageDelivery(a,'forget-a-return-a');
+
+  b=await lab(coordinator,path.join(root,'b'));
+  const bInvite=await pair(b);
+  const other=await api('link/pair',{pairing:bInvite,replace:true});
+  assert.equal(other.consent.current,null);
+  assert.equal(other.participation,false);
+  await api('link/pair',{pairing:aInvite,replace:true});
+  await api('participation',{enabled:true});
+  await storageDelivery(a,'a-switch-b-return-a');
 
   blackhole=createServer();
   blackhole.listen(0,'127.0.0.1');
@@ -71,8 +99,6 @@ try {
   await new Promise(resolve=>blackhole.close(resolve));
   blackhole=null;
 
-  b=await lab(coordinator,path.join(root,'b'));
-  const bInvite=await pair(b);
   const invalid=new URL(bInvite);
   invalid.searchParams.set('fp','00'.repeat(32));
   await api('link/pair',{pairing:invalid.href,replace:true},'UNAUTHORIZED');
@@ -112,7 +138,7 @@ try {
     revision:process.env.KVALAH_CANDIDATE_SHA??null,control_limit_ms:limit,control_latency_ms:durations,
     same_invitation:true,cancelled_blackholed_pairing:true,invalid_pin_kept_old_link:true,
     authority_scopes:3,replace:true,reopen:true,same_endpoint_and_pin_changed_signer:true,
-    forget_then_previous_authority:true},null,2)+'\n');
+    forget_then_previous_authority:true,storage_without_desktop_restart:storage},null,2)+'\n');
 } finally {
   socket?.destroy();
   if(blackhole)await new Promise(resolve=>blackhole.close(resolve));

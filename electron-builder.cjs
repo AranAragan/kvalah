@@ -3,6 +3,8 @@
 // and fork builds stay unsigned. See docs/SIGNING.md.
 const pkg=require('./package.json');
 const env=process.env;
+const path=require('node:path');
+const nativeStorageBinary=env.KVALAH_NATIVE_STORAGE_BINARY;
 
 // Chromium UI packs to keep (context menus, file dialogs) — the languages kvalah itself supports.
 // en-US is Chromium's mandatory fallback. Underscore forms are the macOS .lproj names.
@@ -27,10 +29,18 @@ module.exports={
   appId:'kvalah.Desktop', // same AppUserModelID as desktop.cjs: keeps taskbar pins and toasts of existing installs
   productName:'kvalah',
   executableName:'kvalah',
-  beforePack:({electronPlatformName})=>{
+  beforePack:({electronPlatformName,arch})=>{
     if(electronPlatformName==='darwin'&&process.platform!=='darwin')
       throw Error('macOS app bundles must be assembled and packaged on macOS');
+    if(nativeStorageBinary){
+      const {Arch}=require('builder-util');
+      const expected=electronPlatformName==='win32'?Arch.x64:electronPlatformName==='darwin'?Arch.arm64:null;
+      if(!path.isAbsolute(nativeStorageBinary)||expected===null||arch!==expected||
+          electronPlatformName!==process.platform||(process.arch==='x64'?Arch.x64:Arch.arm64)!==arch)
+        throw Error('Native Storage must be built on the same supported platform and architecture');
+    }
   },
+  extraResources:nativeStorageBinary?[{from:nativeStorageBinary,to:'native/'+(process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop')}]:[],
   protocols:[{name:'Kvalah Compute invitation',schemes:['kvalah-compute']}],
   copyright:'Copyright (c) 2026 Enver Abdullaev',
   directories:{output:'release',buildResources:'packaging/electron'},

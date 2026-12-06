@@ -33,6 +33,14 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub(super) fn evaluation_restart_revision(&self, device: &DeviceId) -> Option<u64> {
+        (self.kind == "evaluation"
+            && self.device == device.as_str()
+            && self.state == State::RestartRequired
+            && self.revision > 0)
+            .then_some(self.revision)
+    }
+
     pub(crate) fn read(db: &Connection, id: &str, at: u64) -> Result<Option<Self>> {
         let raw = db.query_row("SELECT device,kind,state,revision,hold_until,reason,changed_at FROM fusion_assignment_controls_v1 WHERE id=?",
             [id], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,String>(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))

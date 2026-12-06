@@ -184,15 +184,15 @@ impl WorkerRecord {
     }
 }
 
-/// Isolated in-memory provider for generated test identities. The daemon does
-/// not instantiate this provider or read any production credential.
-pub struct SyntheticSecretStore {
+/// In-memory signer for an installation's Ed25519 key. Its caller owns
+/// provisioning, including the OS-protected key store used by Desktop.
+pub struct WorkerSigningKey {
     signing: SigningKey,
     identity: PublicIdentity,
     device: DeviceId,
 }
 
-impl SyntheticSecretStore {
+impl WorkerSigningKey {
     pub fn from_pkcs8_b64(device: DeviceId, pkcs8_b64: &str) -> Result<Self> {
         if pkcs8_b64.len() > MAX_KEY_B64 {
             return Err(err(ErrorCode::TooLarge));
@@ -216,7 +216,7 @@ impl SyntheticSecretStore {
     }
 }
 
-impl SecretStore for SyntheticSecretStore {
+impl SecretStore for WorkerSigningKey {
     fn identity(&self) -> &PublicIdentity {
         &self.identity
     }

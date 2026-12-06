@@ -8,7 +8,9 @@ use kvalah_governor::Ledger;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::{
     Backend, FileOutbox, Profile, Storage, Store as Database, StreamStore, account_traffic,
+    refund_unsent_traffic,
 };
+use kvalah_transport::CancellationToken;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -193,13 +195,17 @@ impl Store {
     }
 
     pub fn evaluation_authority(&self) -> Result<kvalah_core::Sha256Digest> {
+        Ok(self.evaluation_signer()?.digest())
+    }
+
+    pub fn evaluation_signer(&self) -> Result<kvalah_security::PublicIdentity> {
         self.verify()?;
         let key = bounded(
             &self.profile.path().join("fusion-evaluation-authority"),
             512,
         )?;
         let spki = std::str::from_utf8(&key).map_err(|_| unsafe_file())?;
-        kvalah_security::PublicIdentity::from_spki_b64(spki).map(|key| key.digest())
+        kvalah_security::PublicIdentity::from_spki_b64(spki)
     }
 
     fn verify(&self) -> Result<()> {
@@ -245,6 +251,57 @@ impl Store {
         self.storage
             .transaction(Database::StoragePeer, move |tx| {
                 Ok(account_traffic(tx, sha256(&id), bytes, at, limit)?.consumed)
+            })?
+            .resolve()
+            .await
+    }
+
+    pub async fn reserve_upload(
+        &self,
+        bytes: u64,
+        at: Timestamp,
+        limit: u64,
+        before: std::time::Instant,
+        stop: CancellationToken,
+    ) -> Result<(kvalah_core::Sha256Digest, u64)> {
+        let nonce = random::<24>().map_err(|_| {
+            KvalahError::new(ErrorCode::Unavailable, "system randomness unavailable")
+        })?;
+        let key = sha256(&nonce);
+        let check = move || {
+            if stop.is_cancelled() {
+                Err(KvalahError::new(
+                    ErrorCode::Stopped,
+                    "Fusion consent withdrawn",
+                ))
+            } else if std::time::Instant::now() >= before {
+                Err(KvalahError::new(
+                    ErrorCode::LeaseExpired,
+                    "managed upload deadline elapsed",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        self.storage
+            .transaction(Database::StoragePeer, move |tx| {
+                check()?;
+                let charge = account_traffic(tx, key, bytes, at, limit)?;
+                check()?;
+                Ok((key, charge.consumed))
+            })?
+            .resolve()
+            .await
+    }
+
+    pub async fn refund_unsent_upload(
+        &self,
+        key: kvalah_core::Sha256Digest,
+        bytes: u64,
+    ) -> Result<u64> {
+        self.storage
+            .transaction(Database::StoragePeer, move |tx| {
+                refund_unsent_traffic(tx, key, bytes)
             })?
             .resolve()
             .await
@@ -342,4 +399,47 @@ fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(windows)]
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn upload_reservation_after_cutoff_or_revoke_leaves_the_durable_budget_unchanged() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let profile = Profile::create(&temp.path().join("worker"), Backend::Rust).unwrap();
+        let store = Store::open(profile).unwrap();
+        let at = crate::execution::now_timestamp().unwrap();
+        let expired = store
+            .reserve_upload(16_384, at, 65_536, Instant::now(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(expired.code, ErrorCode::LeaseExpired);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let revoked = store
+            .reserve_upload(16_384, at, 65_536, cutoff, stopped)
+            .await
+            .unwrap_err();
+        assert_eq!(revoked.code, ErrorCode::Stopped);
+        assert_eq!(store.traffic_used(at).await.unwrap(), 0);
+
+        let (attempt, used) = store
+            .reserve_upload(16_384, at, 65_536, cutoff, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(used, 16_384);
+        assert_eq!(
+            store.refund_unsent_upload(attempt, 16_384).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            store.refund_unsent_upload(attempt, 16_384).await.unwrap(),
+            0
+        );
+        assert_eq!(store.traffic_used(at).await.unwrap(), 0);
+    }
 }

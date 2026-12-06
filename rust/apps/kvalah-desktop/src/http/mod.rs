@@ -497,13 +497,16 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
     Ok(full(StatusCode::OK, kind, data))
 }
 
-pub async fn serve(profile: &Path) -> io::Result<()> {
-    let workspace = profile
+pub(crate) use compute::TransferIdentity;
+
+pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Result<()> {
+    let parent = profile
         .parent()
-        .ok_or_else(|| io::Error::other("missing lab directory"))?
-        .join("workspace");
+        .ok_or_else(|| io::Error::other("missing profile directory"))?;
+    let workspace_root = if transfer.is_some() { profile } else { parent };
+    let workspace = workspace_root.join("workspace");
     let workspace = workspace.canonicalize()?;
-    if !workspace.is_dir() || workspace.parent() != profile.parent() || workspace == profile {
+    if !workspace.is_dir() || workspace.parent() != Some(workspace_root) {
         return Err(io::Error::other("invalid laboratory workspace"));
     }
     let public = PathBuf::from(
@@ -522,7 +525,9 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
         .try_lock()
         .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
     let store = ChatStore::open(profile)?;
-    let compute = compute::DesktopCompute::open(&data)?;
+    let parent_owned =
+        transfer.is_some() || std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some();
+    let compute = compute::DesktopCompute::open(&data, transfer)?;
     let mut chats = store.list()?;
     for chat in chats
         .iter_mut()
@@ -609,7 +614,7 @@ pub async fn serve(profile: &Path) -> io::Result<()> {
         )?;
         stdout.flush()?;
     }
-    if std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some() {
+    if parent_owned {
         // A closed parent pipe cancels the current turn before dropping the profile lock.
         let (closed, parent) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()

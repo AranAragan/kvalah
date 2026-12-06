@@ -79,6 +79,44 @@ fn evaluation_authority(link: &crate::Enrollment, signer: Sha256Digest) -> Resul
     .map(|bytes| sha256(&bytes))
 }
 
+fn verify_restart(
+    status: &Value,
+    saved: &Value,
+    record: &Value,
+    signer: &PublicIdentity,
+    session: &SessionId,
+) -> Result<()> {
+    let proof = verify_envelope(&canonical(&status["retirement"])?, signer)?;
+    let scope: Value = serde_json::from_slice(proof.canonical_payload()).map_err(|_| invalid())?;
+    let valid_revision = scope["control_revision"].as_u64().is_some_and(|n| n > 0);
+    let generation = field::<Timestamp>(&scope["assignment_generation"])?;
+    let digest = field::<Sha256Digest>(&scope["assignment_sha256"])?;
+    // Prior signed receipts identify their assignment generation by UUID.
+    // A new journal additionally pins the original signed manifest and expiry.
+    let binding = match saved.get("assignment_binding") {
+        None => true,
+        Some(binding) => {
+            binding["sha256"] == json!(digest) && binding["generation"] == json!(generation)
+        }
+    };
+    if proof.kind() != &EnvelopeKind::Manifest
+        || scope["kind"] != "evaluation-retirement/v1"
+        || scope["status"] != "RESTART_REQUIRED"
+        || scope["device_id"] != record["device_id"]
+        || scope["assignment_id"] != record["assignment_id"]
+        || scope["evaluation_id"] != record["evaluation_id"]
+        || scope["session_id"] != session.as_str()
+        || !valid_revision
+        || !binding
+    {
+        return Err(failure(
+            ErrorCode::ForbiddenScope,
+            "evaluation restart scope differs",
+        ));
+    }
+    Ok(())
+}
+
 fn evaluation_artifact(kind: &Value) -> Result<(&'static str, &'static str)> {
     match kind.as_str() {
         Some("validation" | "test") => Ok(("evaluation-rows", "rows.json")),
@@ -269,12 +307,12 @@ impl Worker {
         let id = field::<AssignmentId>(&record["assignment_id"])?;
         let saved: Value =
             serde_json::from_slice(&outbox.record(entry.key)?).map_err(|_| invalid())?;
-        let signer = self.store.evaluation_authority()?;
-        let authority = evaluation_authority(self.enrollment(), signer)?;
+        let signer = self.store.evaluation_signer()?;
+        let authority = evaluation_authority(self.enrollment(), signer.digest())?;
         // Legacy outboxes belong to the immutable enrollment of their own profile.
         let saved_authority = match saved.get("evaluation_authority") {
             Some(value) => field(value)?,
-            None => evaluation_authority(&self.store.enrollment()?, signer)?,
+            None => evaluation_authority(&self.store.enrollment()?, signer.digest())?,
         };
         if proof.kind() != &EnvelopeKind::Record
             || saved["scope"] != "fusion-evaluation"
@@ -298,7 +336,10 @@ impl Worker {
         }
         let observed = match status["status"].as_str() {
             Some("COMPLETE") => status,
-            Some("EXPIRED" | "CANCELLED") => {
+            Some("EXPIRED" | "CANCELLED" | "RESTART_REQUIRED") => {
+                if status["status"] == "RESTART_REQUIRED" {
+                    verify_restart(&status, &saved, record, &signer, session)?;
+                }
                 let active = self.session.lock().unwrap();
                 if !active.as_ref().is_some_and(|s| {
                     &s.session_id == session && s.state == crate::Registration::Active
@@ -397,6 +438,7 @@ impl Worker {
         let key = sha256(format!("kc2-update|{id}|{id}|{payload}").as_bytes());
         let metadata = json!({"scope":"fusion-evaluation","key":key,"task":{"task_id":id,"lease_id":id},
             "evaluation_id":f["evaluation_id"],"evaluation_authority":evaluation_authority(self.enrollment(),self.store.evaluation_authority()?)?,
+            "assignment_binding":{"sha256":sha256(&canonical(f)?),"generation":f["lease_expires_at"]},
             "bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
         let entry = outbox.put(&canonical(&metadata)?, bytes.as_slice())?;
         if self.inject_fault(FaultPoint::AfterJournal) {

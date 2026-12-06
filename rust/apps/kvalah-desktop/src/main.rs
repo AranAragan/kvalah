@@ -162,14 +162,31 @@ async fn main() -> io::Result<()> {
         }
         return kvalah_platform::guard_sidecar(&program, owner);
     }
+    let mode = args.next();
+    if mode
+        .as_deref()
+        .is_some_and(|value| value == "--storage-http")
+    {
+        let path = PathBuf::from(first);
+        if !path.is_absolute()
+            || args.next().is_some()
+            || path.file_name().is_none_or(|name| name != "rust-storage")
+            || fs::symlink_metadata(&path)?.file_type().is_symlink()
+        {
+            return Err(io::Error::other("isolated Native Storage profile required"));
+        }
+        let path = path.canonicalize()?;
+        let credentials = http::TransferIdentity::read_from_parent()?;
+        return http::serve(&path, Some(credentials)).await;
+    }
     let path = profile(Path::new(&first))?;
     let mut inference_only = false;
-    if let Some(mode) = args.next() {
+    if let Some(mode) = mode {
         if mode == "--http" {
             if args.next().is_some() {
                 return Err(io::Error::other("unexpected HTTP argument"));
             }
-            return http::serve(&path).await;
+            return http::serve(&path, None).await;
         }
         if mode == "--resource-owner" {
             let name = args

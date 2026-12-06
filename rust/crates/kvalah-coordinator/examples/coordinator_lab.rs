@@ -47,6 +47,8 @@ struct Startup {
     cert: String,
     key: String,
     fixed_time: Option<u64>,
+    #[serde(default)]
+    adjustable_time: bool,
     replica: Option<Replica>,
     network: Option<PrivateLan>,
     loopback_rate_bps: Option<u64>,
@@ -609,9 +611,17 @@ async fn run() -> Result<()> {
     } else {
         return Err(error(ErrorCode::InvalidSchema, "expected new/open"));
     };
-    let injected = startup.fixed_time.map(|t| Arc::new(AtomicU64::new(t)));
+    let adjustable = startup.adjustable_time;
+    let injected = startup
+        .fixed_time
+        .or(adjustable.then_some(0))
+        .map(|t| Arc::new(AtomicU64::new(t)));
     let clock: Clock = if let Some(clock) = injected.clone() {
-        Arc::new(move || clock.load(Ordering::Acquire))
+        let wall = system_clock();
+        Arc::new(move || {
+            let at = clock.load(Ordering::Acquire);
+            if adjustable && at == 0 { wall() } else { at }
+        })
     } else {
         system_clock()
     };

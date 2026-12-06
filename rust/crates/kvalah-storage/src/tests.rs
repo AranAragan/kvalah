@@ -115,6 +115,27 @@ fn terminal_evaluation_keeps_receipt_and_unblocks_the_next_entry() {
 
 #[test]
 fn committed_receipts_are_retained_when_the_active_outbox_hits_4096() {
+    outbox_retains_terminal_records([
+        "committed",
+        "committed",
+        "committed",
+        "committed",
+        "committed",
+    ]);
+}
+
+#[test]
+fn expired_cancelled_rejected_and_restart_records_make_room_without_discarding_payloads() {
+    outbox_retains_terminal_records([
+        "cancelled",
+        "expired",
+        "restart_required",
+        "rejected",
+        "pending",
+    ]);
+}
+
+fn outbox_retains_terminal_records(states: [&str; 5]) {
     let tmp = kvalah_platform::private_tempdir().unwrap();
     let bytes = b"finished result";
     let digest = sha256(bytes);
@@ -128,7 +149,7 @@ fn committed_receipts_are_retained_when_the_active_outbox_hits_4096() {
         (key, metadata)
     };
     for id in 0..4096 {
-        let (key, metadata) = make_entry(id, "committed");
+        let (key, metadata) = make_entry(id, states[id % states.len()]);
         let entry = tmp.path().join(key.to_string());
         std::fs::create_dir(&entry).unwrap();
         std::fs::write(entry.join("meta.json"), &metadata).unwrap();
@@ -138,7 +159,12 @@ fn committed_receipts_are_retained_when_the_active_outbox_hits_4096() {
     let (key, metadata) = make_entry(4096, "pending");
     assert_eq!(outbox.put(&metadata, bytes.as_slice()).unwrap().key, key);
     let reopened = FileOutbox::open(tmp.path()).unwrap();
-    assert_eq!(reopened.pending().unwrap().len(), 1);
+    assert_eq!(
+        reopened.pending().unwrap().len(),
+        1 + (0..4096)
+            .filter(|id| states[id % states.len()] == "pending")
+            .count()
+    );
     let retained = tmp
         .path()
         .join("retained")

@@ -48,6 +48,7 @@ async function run(engine){
   const directory=path.join(root,engine), coordinator=path.join(directory,'coord');
   fs.mkdirSync(directory);
   let worker, rust, node, dataset, admin;
+  let clockOffset=0;
   const keys=testIdentity(), workerDir=path.join(directory,'worker');
   const config=workerConfig(python);
   config.storage_opt_in=engine==='Rust';
@@ -60,20 +61,27 @@ async function run(engine){
       const seed=createCoordinator({dir:path.join(coordinator,'coordinator')});
       try{dataset=await catalog(seed,engine.toLowerCase());}finally{seed.close();}
       rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',
-        identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})}});
+        identity:{...initial.identity,...(privateBind?{bind_ip:privateBind}:{})},adjustable_time:true});
       await rust.command({op:'enable_evaluation'});
       admin={pair:async()=>pairingString({...rust,code:(await rust.command({op:'pair'})).code}),
         approve:()=>rust.command({op:'approve',device:keys.device}),
         start:request=>rust.command({op:'start_evaluation',request}),
         snapshot:id=>rust.command({op:'evaluation_evidence',id}),
+        expire:async expiry=>{
+          await rust.command({op:'clock',at:expiry+1});
+          await rust.command({op:'tick'});
+        },
+        resetClock:()=>rust.command({op:'clock',at:0}),
         trust:id=>rust.command({op:'trust_evaluation_calibration',id,trusted:true}),
         cancel:(run,assignment)=>rust.command({op:'control_evaluation',id:assignment,device:keys.device,action:'cancel'})};
     } else {
-      node=createCoordinatorService({dir:path.join(coordinator,'coordinator')});
+      node=createCoordinatorService({dir:path.join(coordinator,'coordinator'),now:()=>Date.now()+clockOffset});
       dataset=await catalog(node.coord,engine.toLowerCase());
       await node.start({bindIp,port:0});
       admin={pair:()=>node.createPairing().pairing,approve:()=>node.coord.approveDevice(keys.device),
         start:request=>node.remoteEvaluationStart(request),snapshot:id=>node.remoteEvaluationExport({id}),
+        expire:expiry=>{clockOffset=expiry-Date.now()+1;},
+        resetClock:()=>{clockOffset=0;},
         trust:id=>node.remoteEvaluationTrust({id,trusted:true}),cancel:run=>node.remoteEvaluationCancel({id:run})};
     }
     const runtime={protocol:1,backend:'cuda',fingerprint:sha256('RUST-06 synthetic protocol discriminator'),
@@ -134,7 +142,7 @@ async function run(engine){
     if(privateBind&&rust){
       const identity=rust.identity,port=Number(new URL(rust.endpoint).port);
       await rust.crash();
-      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity,port});
+      rust=await lab(path.resolve(coordinatorBinary),coordinator,{mode:'open',identity,port,adjustable_time:true});
       await rust.command({op:'enable_evaluation'});
     }
     if(rust){
@@ -203,8 +211,66 @@ async function run(engine){
     },'authenticated CANCELLED retires the receipt without charging a POST',15000);
     const next=await start({operation:'evaluate',split:'test'});
     await eventually(async()=> (await admin.snapshot(next.id)).run.status==='COMPLETE','valid next Evaluation after terminal head',30000);
+    await worker.stop();
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample,fault:'after_journal'});
+    const interrupted=await start({operation:'evaluate',split:'test'});
+    const undelivered=await eventually(async()=>{
+      const state=await worker.sample();
+      return state.injected_fault==='after_journal'&&state;
+    },'controlled Evaluation journal before lease expiry',30000);
+    const source=await admin.snapshot(interrupted.id);
+    const manifest=source.attempts[0].assignment.manifest;
+    const filename=fs.readdirSync(pending).filter(name=>/^[a-f0-9]{64}$/.test(name)).map(name=>path.join(pending,name,'meta.json')).find(file=>{
+      const entry=JSON.parse(fs.readFileSync(file,'utf8'));
+      return entry.evaluation_id===interrupted.id&&entry.state==='pending';
+    });
+    assert.ok(filename);
+    const unacknowledged=JSON.parse(fs.readFileSync(filename,'utf8'));
+    const receiptFile=path.join(path.dirname(filename),'update.safetensors');
+    const original=fs.readFileSync(receiptFile);
+    await worker.crash();
+    await admin.expire(manifest.expiration);
+    const restarted=await eventually(async()=>{
+      const state=await admin.snapshot(interrupted.id);
+      return state.run.status==='RESTART_REQUIRED'&&state;
+    },'Coordinator tick retires the controlled assignment',15000);
+    assert.equal(restarted.attempts[0].status,'RESTART_REQUIRED');
+    await admin.resetClock();
+    const wrongGeneration={...unacknowledged,assignment_binding:{...unacknowledged.assignment_binding,generation:manifest.lease_expires_at+1}};
+    fs.writeFileSync(filename,JSON.stringify(wrongGeneration));
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+    await eventually(async()=>{
+      const state=await worker.sample();
+      if(state.last_error!=='FORBIDDEN_SCOPE')return null;
+      assert.equal(state.charged_payload_bytes,undelivered.charged_payload_bytes);
+      assert.equal(JSON.parse(fs.readFileSync(filename,'utf8')).state,'pending');
+      return true;
+    },'signed restart for a different generation leaves the journal pending',15000);
+    await worker.stop();
+    fs.writeFileSync(filename,JSON.stringify(unacknowledged));
+    worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+    const closed=await eventually(async()=>{
+      const state=await worker.sample();
+      const entry=JSON.parse(fs.readFileSync(filename,'utf8'));
+      if(entry.state!=='restart_required')return null;
+      assert.equal(state.charged_payload_bytes,undelivered.charged_payload_bytes);
+      assert.equal(state.committed,0);
+      assert.deepEqual(fs.readFileSync(receiptFile),original);
+      assert.equal(entry.payload_sha256,unacknowledged.payload_sha256);
+      const {retirement}=entry.result;
+      assert.ok(verifyJSON(restarted.coordinator_signing_key,retirement.manifest,retirement.signature));
+      assert.equal(retirement.manifest.device_id,keys.device);
+      assert.equal(retirement.manifest.assignment_id,manifest.assignment_id);
+      assert.equal(retirement.manifest.assignment_generation,manifest.lease_expires_at);
+      assert.equal(retirement.manifest.assignment_sha256,hashJSON(manifest));
+      assert.ok(retirement.manifest.control_revision>0);
+      return retirement.manifest;
+    },'authenticated RESTART_REQUIRED closes the saved result without a receipt upload',15000);
+    const replacement=await start({operation:'evaluate',split:'test'});
+    await eventually(async()=> (await admin.snapshot(replacement.id)).run.status==='COMPLETE','next Evaluation after RESTART_REQUIRED',30000);
     result.push({coordinator:engine,worker:'Rust',status:'PASS',calibration:true,worker_restart:true,ack_loss:true,
       terminalCancellation:{persistedOriginal:true,noPayloadCharge:true,nextEvaluationCompleted:true},storageCoexistence,
+      controlledExpiry:{...closed,persistedOriginal:true,noPayloadCharge:true,nextEvaluationCompleted:true,rejectedWrongGeneration:true},
       coordinator_restart:!!privateBind&&engine==='Rust',bind:privateBind?'private_ipv4':'loopback',exact_tokens:dataset.tokens});
   }finally{
     await worker?.stop();

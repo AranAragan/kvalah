@@ -236,6 +236,10 @@ impl Remote {
         )
     }
 
+    pub fn minimum_upload_duration(&self, bytes: usize) -> Duration {
+        self.wire.minimum_upload_duration(bytes)
+    }
+
     pub fn network_report(&self) -> Value {
         let data = self.data.observation();
         json!({

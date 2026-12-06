@@ -21,6 +21,8 @@ use std::{
 };
 
 const MAX_PENDING: usize = 4096;
+const MAX_TOTAL_ENTRIES: usize = 2 * MAX_PENDING;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const RETAINED: &str = "retained";
 const MAX_ENTRY: u64 = 1024 * 1024;
 const STEP_BATCH: usize = 32;
@@ -222,7 +224,7 @@ impl FileOutbox {
             Err(e) if e.code == ErrorCode::NotFound => {}
             Err(e) => return Err(e),
         }
-        self.ensure_publication_capacity()?;
+        self.ensure_publication_capacity(entry.bytes)?;
         // Publish a complete directory, not a digest path visible before its
         // metadata. A killed writer can leave only an unreferenced stage.
         let stage = files::random_name("outbox-stage")?;
@@ -261,8 +263,10 @@ impl FileOutbox {
         result
     }
 
-    fn ensure_publication_capacity(&self) -> Result<()> {
+    fn ensure_publication_capacity(&self, new_payload: u64) -> Result<()> {
         let mut count = 0;
+        let mut bytes = entry_budget(new_payload);
+        let mut candidate = None;
         for item in self.root.entries().map_err(io_error)? {
             let file_name = item.map_err(io_error)?.file_name();
             if file_name == RETAINED || file_name == "publication.lock" {
@@ -272,15 +276,49 @@ impl FileOutbox {
             if count > MAX_PENDING {
                 return Err(err(ErrorCode::TooLarge, "outbox limit exceeded"));
             }
+            bytes = bytes.saturating_add(directory_budget(&self.root, &file_name)?);
+        }
+        let mut total = count;
+        match files::subdir(&self.root, Path::new(RETAINED)) {
+            Ok(retained) => {
+                for prefix in retained.entries().map_err(io_error)? {
+                    let name = prefix.map_err(io_error)?.file_name();
+                    if !name
+                        .to_str()
+                        .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        return Err(err(
+                            ErrorCode::HashMismatch,
+                            "invalid retained outbox directory",
+                        ));
+                    }
+                    let bucket = files::subdir(&retained, Path::new(&name))?;
+                    for dir in bucket.entries().map_err(io_error)? {
+                        let dir = dir.map_err(io_error)?.file_name();
+                        total += 1;
+                        bytes = bytes.saturating_add(directory_budget(&bucket, &dir)?);
+                        if total >= MAX_TOTAL_ENTRIES || bytes > MAX_TOTAL_BYTES {
+                            return Err(retained_pressure());
+                        }
+                    }
+                }
+            }
+            Err(error) if error.code == ErrorCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if total >= MAX_TOTAL_ENTRIES || bytes > MAX_TOTAL_BYTES {
+            return Err(retained_pressure());
         }
         if count < MAX_PENDING {
             return Ok(());
         }
-        let mut candidate = None;
         for item in self.root.entries().map_err(io_error)? {
             let file_name = item.map_err(io_error)?.file_name();
             if let Some(key) = file_name.to_str().and_then(|s| s.parse().ok())
-                && self.raw(key)?.1.state == "committed"
+                && matches!(
+                    self.raw(key)?.1.state.as_str(),
+                    "committed" | "rejected" | "cancelled" | "expired" | "restart_required"
+                )
             {
                 candidate = Some(key);
                 break;
@@ -288,8 +326,8 @@ impl FileOutbox {
         }
         let key = candidate
             .ok_or_else(|| err(ErrorCode::RateLimited, "durable outbox capacity reached"))?;
-        // A committed directory is immutable. Move it intact, preserving the
-        // original signed bytes and key lookup for idempotent replay.
+        // Finalized entries can no longer be delivered. Keep the original
+        // directory, payload and key lookup for audit and idempotency.
         let name = key.to_string();
         self.bytes(key)?;
         let retained = files::ensure_dir(&self.root, RETAINED)?;
@@ -329,7 +367,10 @@ impl FileOutbox {
         if entry.state == "committed"
             || matches!(entry.state.as_str(), "accepted" | "acked")
                 && !matches!(state, Accepted | Committed)
-            || matches!(entry.state.as_str(), "rejected" | "quarantined" | "expired")
+            || matches!(
+                entry.state.as_str(),
+                "rejected" | "quarantined" | "expired" | "cancelled" | "restart_required"
+            )
         {
             return Ok(());
         }
@@ -556,6 +597,15 @@ impl FileOutbox {
         let state = match response["status"].as_str() {
             Some("EXPIRED") => "expired",
             Some("CANCELLED") => "cancelled",
+            Some("RESTART_REQUIRED")
+                if response["retirement"]["manifest"]["kind"] == "evaluation-retirement/v1"
+                    && response["retirement"]["manifest"]["assignment_id"]
+                        == entry.task.task_id
+                    && response["retirement"]["manifest"]["evaluation_id"]
+                        == saved["evaluation_id"] =>
+            {
+                "restart_required"
+            }
             _ => {
                 return Err(err(
                     ErrorCode::InvalidTransition,
@@ -606,6 +656,31 @@ fn delivery_serialization(_: serde_json::Error) -> kvalah_core::KvalahError {
     )
 }
 
+fn retained_pressure() -> kvalah_core::KvalahError {
+    err(
+        ErrorCode::DiskSpace,
+        "active and retained outbox storage budget reached",
+    )
+}
+
+fn entry_budget(payload: u64) -> u64 {
+    // Hold space for both metadata generations even as their status changes.
+    payload.saturating_add(2 * MAX_ENTRY)
+}
+
+fn directory_budget(dir: &Dir, name: &std::ffi::OsStr) -> Result<u64> {
+    let entry = files::subdir(dir, Path::new(name))?;
+    let payload = match entry.symlink_metadata("update.safetensors") {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Err(err(ErrorCode::HashMismatch, "invalid outbox payload")),
+        // A publication interrupted before writing its payload still occupies
+        // an active slot. It is never erased as a side effect of admission.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(io_error(error)),
+    };
+    Ok(entry_budget(payload))
+}
+
 fn terminal(s: &str) -> bool {
     matches!(
         s,
@@ -619,6 +694,7 @@ fn terminal(s: &str) -> bool {
             | "quarantined"
             | "corrupt"
             | "cancelled"
+            | "restart_required"
     )
 }
 

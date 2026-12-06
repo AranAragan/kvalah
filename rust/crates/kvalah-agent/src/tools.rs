@@ -43,6 +43,7 @@ pub struct BatchCompletion {
 pub trait ToolHost: Sync {
     fn next_id(&self) -> String;
     fn cancelled(&self) -> bool;
+    fn shell_phase(&self, _phase: &'static str, _pid: Option<u32>) {}
     fn approve(
         &self,
         name: &str,
@@ -990,7 +991,9 @@ impl ToolWorkspace {
         };
         let timeout = args["timeoutSeconds"].as_u64().unwrap_or(300);
         if !policy.automatic {
+            host.shell_phase("approval_dispatch", None);
             let answer=host.approve("run_shell",json!({"command":prepared,"cwd":display(&cwd),"timeoutSeconds":timeout,"reason":policy.reason,"rule":policy.suggested_rule})).await?;
+            host.shell_phase("approval_returned", None);
             if answer == Approval::Denied {
                 return Ok(denied());
             }
@@ -1011,8 +1014,10 @@ impl ToolWorkspace {
             ));
         }
         if !policy.read_only {
+            host.shell_phase("workflow_save", None);
             workflow::dirty(chat, &format!("Command started: {prepared}"));
             self.save_workflow(chat)?;
+            host.shell_phase("workflow_saved", None);
         }
         let mut result = command::run(
             &prepared,
@@ -1020,6 +1025,7 @@ impl ToolWorkspace {
             timeout,
             || host.cancelled(),
             |kind, s| host.terminal(kind, s),
+            |phase, pid| host.shell_phase(phase, pid),
         )
         .await?;
         if policy.automatic {

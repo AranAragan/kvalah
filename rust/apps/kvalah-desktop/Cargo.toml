@@ -42,6 +42,7 @@ tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net",
 tokio-util = { version = "0.7", features = ["rt"] }
 url.workspace = true
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zeroize = "1"
 
 [lints]
 workspace = true

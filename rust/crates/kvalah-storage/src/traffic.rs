@@ -92,3 +92,32 @@ pub fn account_traffic(
         duplicate: false,
     })
 }
+
+/// Undo this process's own reservation only while the request is known unsent.
+/// The storage-peer accounting database is shared with other local request lanes.
+pub fn refund_unsent_traffic(tx: &Transaction<'_>, key: Sha256Digest, bytes: u64) -> Result<u64> {
+    let key = key.to_string();
+    let charge = tx
+        .query_row(
+            "SELECT day FROM kvalah_traffic_charges_v1 WHERE id=? AND bytes=?",
+            params![key, bytes],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if let Some(day) = charge {
+        tx.execute(
+            "UPDATE traffic SET bytes=bytes-? WHERE id=1 AND day=? AND bytes>=?",
+            params![bytes, day, bytes],
+        )
+        .map_err(sql_error)?;
+        tx.execute("DELETE FROM kvalah_traffic_charges_v1 WHERE id=?", [&key])
+            .map_err(sql_error)?;
+    }
+    tx.query_row(
+        "SELECT coalesce((SELECT bytes FROM traffic WHERE id=1),0)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}

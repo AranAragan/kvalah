@@ -15,6 +15,8 @@ mod participation;
 mod preparation;
 mod reports;
 mod smoke;
+mod transfer;
+pub(crate) use transfer::TransferIdentity;
 #[cfg(windows)]
 mod windows_preflight;
 
@@ -237,6 +239,7 @@ struct Inner {
     preferences: Preferences,
     lab: Option<Lab>,
     worker: Option<LocalWorker>,
+    worker_stop: Option<watch::Receiver<Option<bool>>>,
     setup_job: Option<onboarding::Job>,
     mlx_probe: Option<(CancellationToken, watch::Receiver<bool>)>,
     pairing: Option<CancellationToken>,
@@ -256,8 +259,33 @@ impl Inner {
         }
     }
     async fn stop_worker(&mut self) -> io::Result<()> {
+        Self::wait_worker(self.begin_worker_stop()).await?;
+        self.worker_stop = None;
+        Ok(())
+    }
+
+    fn begin_worker_stop(&mut self) -> Option<watch::Receiver<Option<bool>>> {
         if let Some(worker) = self.worker.take() {
-            worker.stop().await?;
+            worker.runtime.enable_locally(false);
+            worker.runtime.stop();
+            let (done, pending) = watch::channel(None);
+            tokio::spawn(async move {
+                done.send_replace(Some(worker.stop().await.is_ok()));
+            });
+            self.worker_stop = Some(pending);
+        }
+        self.worker_stop.clone()
+    }
+
+    async fn wait_worker(pending: Option<watch::Receiver<Option<bool>>>) -> io::Result<()> {
+        if let Some(mut pending) = pending {
+            let result = pending
+                .wait_for(Option::is_some)
+                .await
+                .map_err(io::Error::other)?;
+            if *result != Some(true) {
+                return Err(io::Error::other("Previous Worker did not confirm shutdown"));
+            }
         }
         Ok(())
     }
@@ -283,6 +311,7 @@ impl Inner {
 pub struct DesktopCompute {
     inner: Mutex<Inner>,
     fixture_mode: bool,
+    transfer_identity: Option<TransferIdentity>,
 }
 
 fn bridge_error(error: KvalahError) -> ApiError {
@@ -490,10 +519,13 @@ impl DesktopCompute {
         fusion_generation::launch(app, lab, &state.preferences, input, true).await
     }
 
-    pub fn open(profile: &Directory) -> io::Result<Self> {
-        let fixture_mode =
-            std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
-        let preferences = if fixture_mode {
+    pub fn open(
+        profile: &Directory,
+        transfer_identity: Option<TransferIdentity>,
+    ) -> io::Result<Self> {
+        let fixture_mode = transfer_identity.is_none()
+            && std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
+        let preferences = if fixture_mode || transfer_identity.is_some() {
             match profile.read(CONFIG, 512 << 10).map_err(io::Error::other)? {
                 Some(bytes) => serde_json::from_slice::<Preferences>(&bytes)?,
                 None => Preferences::default(),
@@ -507,12 +539,14 @@ impl DesktopCompute {
                 preferences,
                 lab: None,
                 worker: None,
+                worker_stop: None,
                 setup_job: None,
                 mlx_probe: None,
                 pairing: None,
                 pairing_generation: 0,
             }),
             fixture_mode,
+            transfer_identity,
         })
     }
 
@@ -819,6 +853,18 @@ impl DesktopCompute {
         } else {
             json!({"after":after})
         };
+        if self.transfer_identity.is_some() {
+            match (method.clone(), route) {
+                (Method::GET, "state" | "diagnostics" | "events")
+                | (
+                    Method::POST,
+                    "feature" | "link/pair" | "onboarding/join" | "link/refresh" | "link/forget"
+                    | "consent/accept" | "consent/revoke" | "participation" | "pause" | "resume"
+                    | "policy" | "policy/preset",
+                ) => (),
+                _ => return Err(blocked()),
+            }
+        }
         if method == Method::POST {
             match route {
                 "link/pair" | "onboarding/join" => {
@@ -833,12 +879,12 @@ impl DesktopCompute {
             (&Method::GET, "state") => return self.snapshot(app, &state).await.map(ok),
             (&Method::POST, "feature") => {
                 let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
-                if !enabled && !self.fixture_mode {
+                if !enabled && !self.fixture_mode && self.transfer_identity.is_none() {
                     return Ok(ok(json!({"feature_enabled":false})));
                 }
-                if enabled {
+                if enabled && self.transfer_identity.is_none() {
                     self.fixture(app)?;
-                } else {
+                } else if !enabled {
                     state.stop_lab().await.map_err(|_| unavailable())?;
                 }
                 let mut prefs = state.preferences.clone();
@@ -1081,12 +1127,26 @@ impl DesktopCompute {
                 json!({
                     "schema_version":1,"created_at":clock(),"owner":"rust","state":setup.preparation["status"],
                     "reason":setup.preparation["reason"],"coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
-                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(),
+                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(self.transfer_identity.is_some()),
                     "local_memory_profiles":mlx_preflight::record(app, setup)?
                 })
             }
             (&Method::GET, "events") => json!([]),
             (&Method::POST, "policy" | "policy/preset") => {
+                if self.transfer_identity.is_some() {
+                    let mut prefs = state.preferences.clone();
+                    prefs.policy = next_policy(&prefs.policy, route, &input)?;
+                    Self::save(app, &prefs)?;
+                    let stopping = state.begin_worker_stop();
+                    state.preferences = prefs;
+                    drop(state);
+                    Inner::wait_worker(stopping)
+                        .await
+                        .map_err(|_| unavailable())?;
+                    let mut state = self.inner.lock().await;
+                    self.reconcile_participation(app, &mut state).await?;
+                    return self.snapshot(app, &state).await.map(ok);
+                }
                 if state.worker.is_some()
                     || state.setup_job.is_some()
                     || state.mlx_probe.is_some()
@@ -1296,7 +1356,7 @@ impl DesktopCompute {
     async fn snapshot(&self, app: &App, state: &Inner) -> ApiResult<Value> {
         if !state.preferences.enabled {
             return Ok(
-                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities()}),
+                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities(self.transfer_identity.is_some())}),
             );
         }
         let lab = match state.lab.as_ref().filter(|lab| lab.active()) {
@@ -1386,7 +1446,7 @@ impl DesktopCompute {
         };
         Ok(json!({
             "backend":"rust","feature_enabled":true,"expert_fusion_enabled":state.preferences.fusion,
-            "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":true,
+            "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":self.fixture_mode,
             "platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},
             "state":phase,"reason":reason,"missing":missing,
             "participation":participation.enabled,"manual_pause":participation.paused,"preparation":setup.preparation,
@@ -1398,7 +1458,7 @@ impl DesktopCompute {
             "local_memory_profiles":mlx_preflight::record(app, setup)?,"local_memory_preflight_running":state.mlx_probe.is_some(),
             "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1","auto"],
             "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
-            "capabilities":capabilities()
+            "capabilities":capabilities(self.transfer_identity.is_some())
         }))
     }
 
@@ -1638,7 +1698,11 @@ impl DesktopCompute {
     }
 }
 
-fn capabilities() -> Value {
+fn capabilities(transfer_only: bool) -> Value {
+    if transfer_only {
+        return json!({"owner":"rust","worker":"native_storage","storage_only":true,"coordinator":false,
+            "training":false,"evaluation":false,"native_smoke":false,"node_delegation":false,"identity":"os_sealed"});
+    }
     json!({
         "owner":"rust","coordinator":"native_kc2_loopback_fixture",
         "worker":"native_governed_mock","python_sidecar":"supervised_local_runtime","compute_onboarding":"native_lab",

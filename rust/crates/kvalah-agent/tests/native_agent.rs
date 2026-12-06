@@ -129,6 +129,8 @@ struct Fixture {
     stop_after_output: bool,
     block_terminal: bool,
     stopped: AtomicBool,
+    shell_phases: Mutex<Vec<(&'static str, Option<u32>, u128)>>,
+    shell_started: Option<std::time::Instant>,
 }
 impl ToolHost for Fixture {
     fn next_id(&self) -> String {
@@ -136,6 +138,14 @@ impl ToolHost for Fixture {
     }
     fn cancelled(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+    fn shell_phase(&self, phase: &'static str, pid: Option<u32>) {
+        if let Some(started) = self.shell_started {
+            self.shell_phases
+                .lock()
+                .unwrap()
+                .push((phase, pid, started.elapsed().as_millis()));
+        }
     }
     async fn approve(&self, name: &str, _: Value) -> Result<Approval, TurnError> {
         self.approved.lock().unwrap().push(name.into());
@@ -191,6 +201,7 @@ async fn assert_shell_cancellation(block_terminal: bool) {
         allow: true,
         stop_after_output: true,
         block_terminal,
+        shell_started: Some(std::time::Instant::now()),
         ..Fixture::default()
     };
     let mut tools =
@@ -227,11 +238,12 @@ async fn assert_shell_cancellation(block_terminal: bool) {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "shell cancellation timed out; block_terminal={block_terminal}, approved={}, windows_shell_started={}, cancelled={}, output={:?}",
+            "shell cancellation timed out; block_terminal={block_terminal}, approved={}, windows_shell_started={}, cancelled={}, output={:?}, phases_ms={:?}",
             !host.approved.lock().unwrap().is_empty(),
             project.join("fixture-shell-started").is_file(),
             host.stopped.load(Ordering::Acquire),
-            host.shell.lock().unwrap().concat()
+            host.shell.lock().unwrap().concat(),
+            host.shell_phases.lock().unwrap()
         )
     })
     .unwrap_err();
@@ -240,6 +252,14 @@ async fn assert_shell_cancellation(block_terminal: bool) {
     let output = host.shell.lock().unwrap().concat();
     assert!(output.contains("started"));
     assert!(!output.contains("continued"));
+    let phases = host.shell_phases.lock().unwrap();
+    assert!(
+        phases
+            .iter()
+            .any(|(phase, pid, _)| *phase == "reaped" && pid.is_some()),
+        "{phases:?}"
+    );
+    eprintln!("Shell cancellation phases, block_terminal={block_terminal}: {phases:?}");
 }
 
 #[tokio::test]

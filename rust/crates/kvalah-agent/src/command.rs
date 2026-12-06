@@ -279,6 +279,7 @@ pub(crate) async fn run<Fut>(
     timeout: u64,
     cancelled: impl Fn() -> bool,
     mut emit: impl FnMut(&'static str, String) -> Fut,
+    trace: impl Fn(&'static str, Option<u32>),
 ) -> Result<Value, TurnError>
 where
     Fut: Future<Output = Result<(), TurnError>> + Send,
@@ -289,7 +290,12 @@ where
             "Команда остановлена пользователем",
         ));
     }
-    let mut child = make(command, cwd).spawn()?;
+    trace("spawn_attempt", None);
+    let mut child = make(command, cwd)
+        .spawn()
+        .inspect_err(|_| trace("spawn_failed", None))?;
+    let pid = child.id();
+    trace("spawn_result", pid);
     let mut out = child
         .stdout()
         .take()
@@ -322,6 +328,16 @@ where
                 continue;
             }
         };
+        if output.is_empty() && !piece.is_empty() {
+            trace(
+                if kind == "stdout" {
+                    "first_stdout"
+                } else {
+                    "first_stderr"
+                },
+                pid,
+            );
+        }
         if bytes >= 200_000 {
             failure = Some("Вывод превысил 200 КБ".into());
             break;
@@ -365,8 +381,20 @@ where
         break;
     }
     if failure.is_some() {
+        if cancelled() {
+            trace("cancel_observed", pid);
+        }
+        trace("terminate_attempt", pid);
         let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(Ok(_)) => trace("reaped", pid),
+            _ => {
+                trace("reap_failed", pid);
+                return Err(TurnError::message(
+                    "Shell process did not confirm termination",
+                ));
+            }
+        }
     }
     if cancelled() {
         return Err(TurnError::model(

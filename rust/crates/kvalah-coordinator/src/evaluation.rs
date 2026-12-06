@@ -512,22 +512,44 @@ impl Coordinator {
         session: Option<String>,
     ) -> Result<Value> {
         let clock = self.clock.clone();
+        let identity = self.identity.clone();
         self.evaluation_write(move |tx, coordinator| {
             let d = Device::get(coordinator, &device, false)?;
-            d.check_session(session.as_deref())?;
-            let l = lease(tx, &id)?;
+            let session = d.check_session(session.as_deref())?;
+            let mut l = lease(tx, &id)?;
             if l.device != device.as_str() {
                 return Err(err(
                     ErrorCode::NotOwner,
                     "evaluation assignment is unavailable for this Worker",
                 ));
             }
-            let state = if l.status == "LEASED" && l.expiry <= clock() {
-                "EXPIRED"
-            } else {
-                &l.status
-            };
-            Ok(ack(&id, &l.run, l.receipt.as_deref(), state))
+            let at = clock();
+            if l.status == "LEASED"
+                && (l.expiry <= at
+                    || Control::read(tx, &id, at)?.is_some_and(|c| c.state == State::RestartRequired))
+            {
+                stop_or_retry(tx, &id, &l, "EXPIRED", "LEASE_EXPIRED", true, at)?;
+                l = lease(tx, &id)?;
+            }
+            let mut response = ack(&id, &l.run, l.receipt.as_deref(), &l.status);
+            if l.status == "RESTART_REQUIRED" {
+                let revision = Control::read(tx, &id, at)?
+                    .and_then(|c| c.evaluation_restart_revision(&device))
+                    .ok_or_else(|| err(ErrorCode::HashMismatch, "missing evaluation restart record"))?;
+                let assignment = verify(&l, &id, &device, &identity)?;
+                let f = assignment.manifest();
+                if f["worker_signing_key"] != d.key || l.receipt.is_some() {
+                    return Err(err(ErrorCode::Conflict, "evaluation restart scope has changed"));
+                }
+                let manifest = json!({
+                    "format":"kvalah-expert-fusion/v1","kind":"evaluation-retirement/v1",
+                    "status":"RESTART_REQUIRED","device_id":device,"session_id":session,
+                    "assignment_id":id,"evaluation_id":l.run,"control_revision":revision,
+                    "assignment_sha256":sha256(&canonical(f)?),"assignment_generation":f["lease_expires_at"],
+                });
+                response["retirement"] = json!({"signature":identity.sign(&manifest)?,"manifest":manifest});
+            }
+            Ok(response)
         })
         .await
     }

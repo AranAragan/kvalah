@@ -196,6 +196,7 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     timer=setInterval(()=>{try{
       coord.tick();
       fusionQueue?.tick();
+      fusionEvaluation?.tick();
       void runFusionEvaluation().catch(e=>log('Fusion evaluation: '+e.message));
       if(!compositionTask&&!fusionEvalBusy){
         compositionTask=runCompositionJob().catch(e=>log('Fusion composition: '+e.message)).finally(()=>{compositionTask=null;});
