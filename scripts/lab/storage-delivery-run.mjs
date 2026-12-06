@@ -529,9 +529,15 @@ try{
     const sample=measured.trials.normal;
     const goodput=sample.bytes*1000/sample.wall_ms;
     const eta_ms=Math.ceil(expected*1.25/goodput*1000);
+    const registered=await coordinator.command({op:'device',device});
+    const remainingTraffic=registered.metrics?.traffic_remaining;
     result.large_gate={goodput_bytes_s:goodput,eta_ms,reserve:1.25,signed_job_ms:window.job_ms,
-      maximum_job_ms:bounds.maximum_job_ms,bytes:expected};
+      maximum_job_ms:bounds.maximum_job_ms,bytes:expected,
+      signed_remaining_traffic_bytes:remainingTraffic??null};
     result.stage='size_preflight';
+    if(!Number.isSafeInteger(remainingTraffic)||remainingTraffic<expected){
+      throw Error('Signed Worker traffic budget cannot admit the planned file');
+    }
     if(eta_ms>Math.min(window.job_ms,bounds.maximum_job_ms))throw Error('Measured goodput cannot meet the signed job deadline');
     if(cfg.disk_available_bytes<expected||fs.statfsSync(root).bavail*fs.statfsSync(root).bsize<expected*2){
       throw Error('Measured available disk does not fit the receiver and source CAS');
