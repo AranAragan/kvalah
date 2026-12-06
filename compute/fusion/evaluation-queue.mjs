@@ -104,6 +104,7 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       lease_expires_at:lease?.expiry??null,result:parse(testResult??row.result)};
   }
   return {
+    tick(){transaction(expire);},
     active,
     preview:assess,
     start(config){
@@ -189,11 +190,28 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       });
     },
     status(device,id,session){
-      activeDevice(device,session);
-      const lease=findLease(id);
-      if(!lease||lease.device!==device)fail('NOT_OWNER','evaluation assignment is unavailable for this Worker');
-      const state=lease.status==='LEASED'&&lease.expiry<=now()?'EXPIRED':lease.status;
-      return {assignment_id:id,evaluation_id:lease.run,receipt_sha256:lease.receipt_sha256,status:state};
+      return transaction(()=>{
+        const registered=activeDevice(device,session);
+        let lease=findLease(id);
+        if(!lease||lease.device!==device)fail('NOT_OWNER','evaluation assignment is unavailable for this Worker');
+        if(lease.status==='LEASED'&&(lease.expiry<=now()||controls.inspect(id)?.state==='RESTART_REQUIRED')){
+          expire();
+          lease=findLease(id);
+        }
+        const status={assignment_id:id,evaluation_id:lease.run,receipt_sha256:lease.receipt_sha256,status:lease.status};
+        if(lease.status==='RESTART_REQUIRED'){
+          const control=controls.inspect(id);
+          const f=parse(lease.envelope).manifest;
+          if(control?.device!==device||control.kind!=='evaluation'||control.state!=='RESTART_REQUIRED'||!Number.isSafeInteger(control.revision)||control.revision<1)
+            fail('HASH_MISMATCH','missing evaluation restart record');
+          if(f.assignment_id!==id||f.evaluation_id!==lease.run||f.device_id!==device||f.worker_signing_key!==registered.public_key||lease.receipt_sha256!==null)
+            fail('CONFLICT','evaluation restart scope has changed');
+          status.retirement=registry.signed({kind:'evaluation-retirement/v1',status:'RESTART_REQUIRED',
+            device_id:device,session_id:session,assignment_id:id,evaluation_id:lease.run,control_revision:control.revision,
+            assignment_sha256:hashJSON(f),assignment_generation:f.lease_expires_at});
+        }
+        return status;
+      });
     },
     renew(device,id,input){
       return transaction(()=>{

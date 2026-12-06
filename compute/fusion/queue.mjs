@@ -139,14 +139,19 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
       architecture:expert.base.architecture_sha256,schema:expert.schema_sha256,quantization:MLX_MEMORY_QUANTIZATION,
       context:cfg.maxLength,training:{...expert.training,local_steps:task.steps??expert.training.local_steps},mask:task.parameter_mask});
     if(!device.runtime_version||!c.precision||!digest)return null;
+    const fingerprint=c.runtime_check?.evidence?.fingerprint;
+    if(c.backend==='cuda'&&(!c.cuda_device_uuid||c.cuda_device_uuid!==device.metrics?.cuda_device_uuid||!fingerprint))return null;
     return {device:device.id,backend:c.backend,digest,precision:c.precision,runtime:device.runtime_version,revision:expert.base.revision,
+      ...(c.backend==='cuda'?{cuda_device_uuid:c.cuda_device_uuid,runtime_fingerprint:fingerprint}:{}),
       model_variant:c.variants?.find(v=>v.files_digest===digest)?.variant_id??null,expert_quantization:expert.quantization,
       expert_schema:expert.schema_sha256,context:cfg.maxLength,
       training:{...expert.training,local_steps:task.steps??expert.training.local_steps},parameter_mask:task.parameter_mask??null};
   }
   function observedMemory(profile){
     if(!profile)return null;
-    const row=db.prepare('SELECT at,peak FROM fusion_memory_profiles WHERE key=?').get(hashJSON(profile));
+    const at=now();
+    const row=db.prepare('SELECT at,peak FROM fusion_memory_profiles WHERE key=? AND at BETWEEN ? AND ?')
+      .get(hashJSON(profile),at-7*24*60*60*1000,at);
     const trusted=profile.backend==='mlx'?db.prepare(`SELECT record FROM fusion_memory_calibrations_v1
       WHERE profile_key=? AND trusted_at IS NOT NULL AND expires>? ORDER BY trusted_at DESC,rowid DESC LIMIT 1`).get(hashJSON(profile),now()):null;
     const verified=profile.backend==='mlx'?(trusted?decode(trusted.record):null):verifiedCalibration(profile);
@@ -647,7 +652,9 @@ export function createFusionQueue(registry,{now=Date.now,devices=()=>[],readTrai
         const current=devices().find(d=>d.id===device),cfg=decode(r.config),task=cfg.tasks[l.slot];
         return current?assess(registry.get(r.expert),cfg,task,current,{at:now(),digest:m.manifest.model_sha256}).code:'DEVICE_OFFLINE';
       });
-      return {expires,control:decision??undefined,step_ack:acks};
+      const signingLease=progress.signing_lease===true&&decision?.state==='RUNNING'&&
+        step===m.manifest.training.local_steps?registry.signed({...m.manifest,expires}):undefined;
+      return {expires,control:decision??undefined,step_ack:acks,signing_lease:signingLease};
       });
     },
     release(device,id,{reason}={}){

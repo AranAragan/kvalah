@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {testSocket} from './helpers.mjs';
 
 async function run(opts){
   const {startService,connectService}=await import('../compute/service.mjs');
-  const dir=await mkdtemp(path.join(tmpdir(),'kv4a-'));const socketPath=path.join(dir,'s.sock'),tokenFile=path.join(dir,'t');
+  const dir=await mkdtemp(path.join(tmpdir(),'kv4a-'));const socketPath=testSocket(dir),tokenFile=path.join(dir,'t');
   const work=ms=>new Promise(r=>setTimeout(r,ms));
   const app={cfg:{model:'m',maxParallel:1,workspace:null},status:async()=>({}),state:async()=>({}),
     engine:{metrics:()=>({}),delegate:async(a)=>{await work(10);return {n:a.n};}},compute:async()=>({})};

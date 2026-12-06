@@ -1,4 +1,4 @@
-import {applyFusionCalibration,availableVram,fusionFootprint,fusionMemoryMinimum,validSampleAge} from './admission.mjs';
+import {applyFusionCalibration,assessTrainingMemory,availableVram,fusionFootprint,fusionMemoryMinimum,validSampleAge} from './admission.mjs';
 import {assessUnifiedMemory,unifiedBudget,unifiedRequirements,UNIFIED_MEMORY_VERSION} from './unified-memory.mjs';
 
 const guidance={FUSION_DISABLED:'enable_fusion',DEVICE_OFFLINE:'connect_device',HEARTBEAT_EXPIRED:'refresh_heartbeat',
@@ -34,17 +34,25 @@ export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,
   const resultBytes=(task.result_bytes??expert.bytes)+1024**2;
   const mask=task.parameter_mask?new Set(task.parameter_mask):null;
   const trainingExpert=mask?{...expert,tensors:expert.tensors.map(t=>({...t,trainable:t.trainable&&mask.has(t.name)}))}:expert;
-  const estimated=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout,
-    observedBase:backend==='mlx'?0:c.preflight_peak_bytes??0});
-  if(backend==='mlx'&&Number.isSafeInteger(c.preflight_peak_bytes))estimated.ram=Math.max(estimated.ram,c.preflight_peak_bytes);
+  const estimated=fusionFootprint(trainingExpert,{backend,context:cfg.maxLength,modelLayout:cfg.modelLayout});
+  const legacyPeak=Number.isSafeInteger(c.preflight_peak_bytes)&&c.preflight_peak_bytes>0?c.preflight_peak_bytes:null;
+  const peakMemory=backend==='cuda'?'vram':'ram';
+  // A legacy q/v workload has no exact Fusion profile binding.
   const footprint=applyFusionCalibration(estimated,backend,calibration);
-  const resident=m.resident_model===1?m.fusion_resident_bytes??0:0;
-  const warm=backend==='mlx'&&m.resident_model===1&&modelDigest!==null&&m.resident_model_digest===modelDigest;
+  const residentMatches=m.resident_model===1&&modelDigest!==null&&m.resident_model_digest===modelDigest;
+  const resident=residentMatches&&(backend==='mlx'||cudaResidentMatches(device))?m.fusion_resident_bytes??0:0;
+  const warm=backend==='mlx'&&residentMatches;
   if(backend==='mlx')footprint.unified_memory=unifiedRequirements(footprint,calibration?.verified);
   const fit=backend==='mlx'?assessUnifiedMemory(footprint.unified_memory,unified,{warm,workerLimit:m.fusion_worker_limit_bytes??null}):null;
+  const dedicated=fit?null:assessTrainingMemory(footprint,{ram:available.ram_bytes,vram:gpu.bytes,
+    ramReserve:m.fusion_ram_reserve_bytes??undefined,vramReserve:m.fusion_vram_reserve_bytes??undefined,
+    workerLimit:m.fusion_worker_limit_bytes,resident,backend});
+  if(dedicated)Object.assign(available,{ram_budget_bytes:dedicated.ramBudget,vram_budget_bytes:dedicated.vramBudget});
   const required={...fusionMemoryMinimum(footprint,resident,backend),
     ...(fit?{ram_bytes:fit.required_bytes??null,calibration_margin_bytes:fit.calibration_margin_bytes,
       working_set_bytes:fit.working_set_bytes,residency:fit.residency}:null),footprint,context:cfg.maxLength,
+    requirement_source:footprint.measured_total||fit?.calibration_margin_bytes>0?'measured_profile':'static_estimate',
+    legacy_memory_observation:legacyPeak===null?null:{source:'legacy_preflight',kind:'whole_workload_peak',bytes:legacyPeak,memory:peakMemory},
     calibration:calibration?{peak_bytes:calibration.peak_bytes??null,verified:!!calibration.verified}:null,
     disk_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,traffic_bytes:task.train.bytes+cfg.weight.bytes+resultBytes,
     temperature_limit_c:m.fusion_temp_limit??80};
@@ -63,17 +71,20 @@ export function fusionEligibility(device,{expert,cfg,task,compatible,busy=false,
     (backend==='cuda'&&!fresh('gpu_sample_age_ms')))code='TELEMETRY_STALE';
   else if(backend==='cuda'&&!Number.isFinite(temperature))code='TEMPERATURE_UNAVAILABLE';
   else if((temperature!==null&&temperature>=required.temperature_limit_c)||['temperature','thermal_state'].includes(device.status?.blocking_reason))code='THERMAL_LIMIT';
-  else if(backend==='cuda'&&gpu.bytes==null)code='TELEMETRY_STALE';
-  else if(backend==='cuda'&&gpu.bytes<required.vram_bytes)code='INSUFFICIENT_VRAM';
+  else if(backend==='cuda'&&c.cuda_device_uuid&&c.cuda_device_uuid!==m.cuda_device_uuid)code='TELEMETRY_STALE';
   else if(backend==='mlx'&&fit.code)code=fit.code;
-  else if(backend!=='mlx'&&(!Number.isFinite(available.ram_bytes)||available.ram_bytes<required.ram_bytes))code='INSUFFICIENT_RAM';
+  else if(dedicated?.code)code=dedicated.code;
   else if((available.disk_bytes??0)<required.disk_bytes)code='INSUFFICIENT_DISK';
   else if(available.traffic_bytes<required.traffic_bytes)code='TRAFFIC_CAP';
-  else if(device.status?.eligible!==true||!(m.fusion_duty_pct>0)||
-    (backend!=='mlx'&&Number.isFinite(m.fusion_worker_limit_bytes)&&(backend==='cuda'?footprint.vram:footprint.ram)>m.fusion_worker_limit_bytes))code='RESOURCE_POLICY_BLOCKED';
+  else if(device.status?.eligible!==true||!(m.fusion_duty_pct>0))code='RESOURCE_POLICY_BLOCKED';
   return {code,required,available,footprint,candidate:code?null:{id:device.id,state:device.state,consent:true,
     governor:{allowed:true,target_pct:m.fusion_duty_pct},last_seen:at-device.heartbeat_age_ms,runtime,group:cfg.group,
-    free_ram:available.ram_bytes,free_vram:gpu.bytes??0,temp_c:temperature??0,max_temp_c:required.temperature_limit_c,
+    free_ram:dedicated?.ramBudget??available.ram_bytes,free_vram:dedicated?.vramBudget??0,temp_c:temperature??0,max_temp_c:required.temperature_limit_c,
     remaining_traffic:available.traffic_bytes,free_disk:available.disk_bytes,resident:resident?cfg.modelDigest:null,
     tokens_per_s:m.tokens_per_s??1,bytes_per_s:Math.max(1,m.fusion_link_bytes_s??10**6),cold_start_s:m.model_load_s??0}};
+}
+
+function cudaResidentMatches({capabilities:c,metrics:m}){
+  return c?.backend==='cuda'&&!!c.cuda_device_uuid&&c.cuda_device_uuid===m?.cuda_device_uuid&&
+    !!c.runtime_check?.evidence?.fingerprint&&c.runtime_check.evidence.fingerprint===m.resident_runtime_fingerprint;
 }

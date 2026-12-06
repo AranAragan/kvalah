@@ -9,12 +9,12 @@ import path from 'node:path';
 import {createKvalahOffload} from '../compute/index.mjs';
 import {startService,connectService} from '../compute/service.mjs';
 import {mockOllama} from './mock-ollama.mjs';
-import {workspace,sleep} from './helpers.mjs';
+import {workspace,sleep,testSocket} from './helpers.mjs';
 
 async function setup(){
   const o=await mockOllama({tokens:5,tokenMs:10});const root=await workspace({'a.txt':'x\n'});const dir=await mkdtemp(path.join(tmpdir(),'kv4s-'));
   const app=await createKvalahOffload({env:{KVALAH_MODEL:'m',KVALAH_LOCAL_URL:o.url,KVALAH_WORKSPACE:root,KVALAH_CACHE:'off',KVALAH_MAX_PARALLEL:'1',KVALAH_DATA_DIR:dir}});
-  const sp={socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t')};const svc=await startService({app,...sp});
+  const sp={socketPath:testSocket(dir),tokenFile:path.join(dir,'t')};const svc=await startService({app,...sp});
   return {o,root,app,svc,sp,async close(){await svc.close();await app.close();await o.stop();}};
 }
 

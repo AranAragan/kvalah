@@ -67,12 +67,13 @@ async function measureVolume(root){
   return null;
 }
 
-export async function scanStorage(dataDir,{maxEntries=18000,maxMs=3500,now=Date.now}={}){
+export async function scanStorage(dataDir,{maxEntries=18000,maxMs=3500,now=Date.now,summarize}={}){
   const root=await fs.realpath(dataDir);
   const disk=await fs.stat(root,{bigint:true}),volume=await measureVolume(root);
   const index=await artifactIndex(root);
   const counts=new Map(categories.map(id=>[id,{id,files:0,logical:0n,physical:0n,unknown:false}]));
   const files=new Map(),dirs=[root];
+  const entries=[];
   let visited=0,skipped=0,complete=true;
   const deadline=performance.now()+maxMs;
   scan:while(dirs.length){
@@ -86,7 +87,15 @@ export async function scanStorage(dataDir,{maxEntries=18000,maxMs=3500,now=Date.
         if(stat.isSymbolicLink()||stat.dev!==disk.dev){skipped++;continue;}
         if(stat.isDirectory()){dirs.push(file);continue;}
         if(!stat.isFile())continue;
-        const group=counts.get(categoryFor(path.relative(root,file),index.hashes));
+        const relative=path.relative(root,file);
+        if(summarize){
+          const [scope,section='',place='']=relative.split(path.sep);
+          const known=stat.blocks!=null&&stat.blocks>=0n&&(stat.ino!==0n||stat.nlink<=1n);
+          entries.push({compute:scope==='compute-v2',section:section.slice(0,256),place:place.slice(0,256),indexed:index.hashes.get(entry.name)??null,
+            size:String(stat.size),allocation:known?String(stat.blocks*512n):null,link:known&&stat.nlink!==1n?stat.dev+':'+stat.ino:null});
+          continue;
+        }
+        const group=counts.get(categoryFor(relative,index.hashes));
         group.files++;group.logical+=stat.size;
         if(stat.blocks==null||stat.blocks<0n||stat.ino===0n&&stat.nlink>1n){group.unknown=true;continue;}
         const bytes=stat.blocks*512n;
@@ -102,6 +111,9 @@ export async function scanStorage(dataDir,{maxEntries=18000,maxMs=3500,now=Date.
       }
     }catch{complete=false;}
   }
+  const metadata={schema:1,scope:'managed_app_data_on_local_volume',source:'filesystem',measured_at:now(),complete,skipped_links_or_mounts:skipped,
+    classifications_complete:index.complete,volume};
+  if(summarize)return {...metadata,...await summarize({entries,complete,index_complete:index.complete,used:volume?.used_bytes??null})};
   const usage=[...counts.values()];
   const groups=usage.map(c=>{
     const known=complete&&(index.complete||!indexCategories.has(c.id));
@@ -109,16 +121,15 @@ export async function scanStorage(dataDir,{maxEntries=18000,maxMs=3500,now=Date.
       allocated_bytes:known&&!c.unknown?exact(c.physical):null};
   });
   const physical=complete&&usage.every(c=>!c.unknown)?exact(usage.reduce((sum,c)=>sum+c.physical,0n)):null;
-  return {schema:1,scope:'managed_app_data_on_local_volume',source:'filesystem',measured_at:now(),complete,skipped_links_or_mounts:skipped,
-    classifications_complete:index.complete,volume,groups,app_allocated_bytes:physical,
+  return {...metadata,groups,app_allocated_bytes:physical,
     unclassified_used_bytes:physical!=null&&volume?.used_bytes>=physical?volume.used_bytes-physical:null};
 }
 
-export function createStorageInventory(root,{ttl=10000}={}){
+export function createStorageInventory(root,{ttl=10000,summarize}={}){
   let recent,pending;
   return async()=>{
     if(recent&&Date.now()-recent.measured_at<ttl)return recent;
-    pending??=scanStorage(root).then(result=>recent=result).finally(()=>{pending=null;});
+    pending??=scanStorage(root,{summarize}).then(result=>recent=result).finally(()=>{pending=null;});
     return pending;
   };
 }

@@ -8,7 +8,7 @@ Ollama · LM Studio · llama.cpp · vLLM — Windows, macOS, Linux</p>
 <p align="center">
 <a href="https://github.com/AranAragan/kvalah/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/AranAragan/kvalah"></a>
 <a href="https://github.com/AranAragan/kvalah/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AranAragan/kvalah/actions/workflows/ci.yml/badge.svg"></a>
-<a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue"></a>
+<a href="LICENSE"><img alt="Kvalah Source Available License 1.0" src="https://img.shields.io/badge/license-Kvalah_Source_Available_1.0-blue"></a>
 </p>
 
 <p align="center"><a href="README.ru.md">Русская версия</a></p>
@@ -279,7 +279,7 @@ Data locations: settings, chats and logs are in the Electron user-data folder (`
 
 Windows releases are built and signed exclusively by the [release workflow](.github/workflows/release.yml) from this repository's source; the signing setup is described in [docs/SIGNING.md](docs/SIGNING.md).
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(applies once the project is accepted into the SignPath Foundation program; until then releases are unsigned)*.
+Windows signing supports SignPath and Azure with an appropriately licensed account and certificate. Source-available Kvalah releases do not qualify for the SignPath Foundation free OSS program. Signing is enabled only when the required credentials are configured; see [the signing setup](docs/SIGNING.md).
 
 - Committers and reviewers: [Enver Abdullaev (@AranAragan)](https://github.com/AranAragan)
 - Approvers: [Enver Abdullaev (@AranAragan)](https://github.com/AranAragan)
@@ -301,4 +301,8 @@ Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 Enver Abdullaev. Bundled third-party components keep their own licenses (Electron — MIT, pdf.js — Apache-2.0, electron-updater — MIT).
+[Kvalah Source Available License 1.0](LICENSE) © 2026 Enver Abdullaev.
+
+Personal use and internal work, including commercial work, are free. Source inspection, permitted modifications and voluntary direct device sharing are allowed. Redistribution, resale, white-label products, embedding in products distributed to third parties and hosted access for third parties require a separate written license; see [the licensing policy](docs/LICENSING.md) and LICENSE for the exact scope.
+
+This source-available license is not an OSI-approved open-source license. Previously published MIT copies retain their terms. Bundled third-party components keep their own licenses (Electron — MIT, pdf.js — Apache-2.0, electron-updater — MIT).

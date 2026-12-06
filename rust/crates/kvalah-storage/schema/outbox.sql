@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS steps (assignment TEXT NOT NULL,step INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(assignment,step));

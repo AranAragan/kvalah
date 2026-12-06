@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {validatePolicy,DEFAULT_POLICY} from './policy.mjs';
+import {availableVram,validSampleAge} from '../fusion/admission.mjs';
 const MIN=60e3;
 const localDay=ts=>{const d=new Date(ts);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');};
 const minutesOf=s=>{const [h,m]=s.split(':').map(Number);return h*60+m;};
@@ -32,7 +33,7 @@ export function createGovernor({stateDir,now=Date.now,mono=()=>performance.now()
   }
   const budgetMs=()=>pol.daily_hours*3600e3;
   // Decision in the spec's priority order. Returns {run, reason, resume}.
-  function decide({phase='compute',localAction=false,scope}={}){
+  function decide({phase='compute',localAction=false,scope,memoryHeadroom=false,gpuRequired=false,cudaUuid=null}={}){
     const s=sensors,t=now();
     if(disabled&&!localAction)return {run:false,reason:'disabled',resume:'enable participation'};
     if(manualPause)return {run:false,reason:'manual_pause',resume:'press Resume'};
@@ -52,15 +53,21 @@ export function createGovernor({stateDir,now=Date.now,mono=()=>performance.now()
     if(phase!=='network'&&s.memory_pressure==='warning')return {run:false,reason:'memory_warning',resume:'memory pressure back to normal'};
     if(phase!=='network'&&memoryRecovery)
       return {run:false,reason:'memory_recovering',resume:'10 seconds of normal memory pressure with fresh samples'};
-    if(pol.min_free_ram_gib>0&&['preflight','admission','resident'].includes(phase)){
+    const checkMemory=phase!=='network'&&(memoryHeadroom||['preflight','admission','resident'].includes(phase));
+    if(pol.min_free_ram_gib>0&&checkMemory){
       const ram=s.ram_available_bytes??s.ram_free_bytes;
       const age=Number.isFinite(s.ram_observed_at)?t-s.ram_observed_at:NaN;
       if(!Number.isFinite(ram)||ram<0||!Number.isFinite(age)||age<0||age>20000)return {run:false,reason:'sensor_unavailable_memory',resume:'wait for a fresh RAM sample'};
-      if(ram<pol.min_free_ram_gib*2**30)return {run:false,reason:'low_memory',resume:`at least ${pol.min_free_ram_gib} GiB available RAM`};
+      if(ram<Math.ceil(pol.min_free_ram_gib*2**30))return {run:false,reason:'low_memory',resume:`at least ${pol.min_free_ram_gib} GiB available RAM`};
     }
-    const total=s.gpu?.memory_total_bytes,used=s.gpu?.memory_used_bytes;
-    if(['resident','admission','preflight'].includes(phase)&&Number.isFinite(total)&&Number.isFinite(used)&&
-      total-used<pol.min_free_vram_gib*2**30)return {run:false,reason:'low_vram',resume:'release GPU memory'};
+    if(checkMemory){
+      const gpu=s.gpu;
+      const free=availableVram({free:gpu?.memory_free_bytes,used:gpu?.memory_used_bytes,total:gpu?.memory_total_bytes}).bytes;
+      if(gpuRequired&&(!cudaUuid||gpu?.cuda_device_uuid!==cudaUuid||!validSampleAge(t-(gpu?.observed_at??NaN))||free===null||!Number.isFinite(temp)))
+        return {run:false,reason:'sensor_unavailable_gpu',resume:'wait for a fresh sample from the selected GPU'};
+      if(free!==null&&free<Math.ceil(pol.min_free_vram_gib*2**30))
+        return {run:false,reason:'low_vram',resume:'release GPU memory'};
+    }
     if(pol.max_worker_mem_gib!=null&&Number.isFinite(s.worker_memory_bytes)&&
       s.worker_memory_bytes>pol.max_worker_mem_gib*2**30)return {run:false,reason:'worker_memory_limit',resume:'lower context or stop the worker'};
     // Resource broker: Kvalah's own agent/chat and the Offload service have priority.

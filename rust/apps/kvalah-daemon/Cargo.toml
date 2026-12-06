@@ -1,0 +1,19 @@
+[package]
+name = "kvalah-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+kvalah-python = { path = "../../crates/kvalah-python" }
+kvalah-platform = { path = "../../crates/kvalah-platform" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

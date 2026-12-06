@@ -18,6 +18,7 @@ import {parsePatch,decodeText} from './patch.mjs';
 import {tr,setLanguage,match as matchLanguage,allValues,localesScript,LANGS,ENGLISH_NAMES} from './i18n.mjs';
 import {gitStatus,gitDiff,gitCommit,repoRoot,excludeKvalah,snapshot as gitSnapshot,restore as gitRestore} from './git.mjs';
 import {createProvider} from './providers.mjs';
+import {DEFAULT_RESPONSE_MINUTES, MAX_RESPONSE_MINUTES, validResponseMinutes, responseDeadline} from './offload/compute/model-deadline.mjs';
 import {openStore,chatSummary} from './storage.mjs';
 import {createStorageInventory} from './storage-inventory.mjs';
 import {createDevices} from './devices.mjs';
@@ -33,30 +34,42 @@ const DATA=path.resolve(process.env.LOCAL_CODEX_DATA||path.join(ROOT,'data'));
 const PORT=Number(process.env.LOCAL_CODEX_PORT||4317);
 const TOKEN=randomBytes(24).toString('hex');
 const ORIGIN='http://127.0.0.1:'+PORT;
+const nativeDesktop=process.env.KVALAH_DESKTOP_BACKEND==='rust-lab'
+  ?await (await import('./rust/desktop/backend.mjs')).openNativeDesktop(DATA)
+  :null;
 await fs.mkdir(DATA,{recursive:true});
 await fs.mkdir(path.join(DATA,'uploads'),{recursive:true});
-const storageInventory=createStorageInventory(DATA);
-const DEFAULT_WORKSPACE=process.env.KVALAH_WORKSPACE||path.join(ROOT,'workspace');
+const storageInventory=createStorageInventory(DATA,{summarize:nativeDesktop?input=>nativeDesktop.call({op:'inventory',...input}):undefined});
+const DEFAULT_WORKSPACE=nativeDesktop?.workspace||process.env.KVALAH_WORKSPACE||path.join(ROOT,'workspace');
 await fs.mkdir(DEFAULT_WORKSPACE,{recursive:true});
 const CONTEXTS=[4096,8192,16384,32768,65536,131072];
 let settings={model:'qwen3.5:4b',context:16384,thinking:false,agent:true,workspace:DEFAULT_WORKSPACE,maxSteps:24,provider:'ollama',ollamaUrl:process.env.OLLAMA_URL||'http://127.0.0.1:11434',baseUrl:'http://127.0.0.1:8080/v1',apiKey:'',toolMode:'auto',approvalMode:'ask',temperature:0.25,allowRules:{},tokenRatios:{}};
 try{settings={...settings,...JSON.parse(await fs.readFile(path.join(DATA,'settings.json'),'utf8'))};}catch{}
+if(!validResponseMinutes(settings.modelResponseTimeoutMinutes))settings.modelResponseTimeoutMinutes=DEFAULT_RESPONSE_MINUTES;
 // Server messages follow the UI language; before the UI reports it, use the OS language passed by the desktop shell.
 setLanguage(LANGS.includes(settings.language)?settings.language:matchLanguage([process.env.KVALAH_LANG,Intl.DateTimeFormat().resolvedOptions().locale]));
 const DEFAULT_TITLES=allValues('chat.new');
-await fs.mkdir(settings.workspace,{recursive:true});
-const store=await openStore(DATA);
+if(nativeDesktop){
+  try{settings.workspace=await nativeDesktop.checkWorkspace(settings.workspace);}catch{settings.workspace=await nativeDesktop.checkWorkspace(DEFAULT_WORKSPACE);}
+}else await fs.mkdir(settings.workspace,{recursive:true});
+const store=nativeDesktop?await nativeDesktop.store():await openStore(DATA);
 let chats=store.chats;
 let settingsQueue=Promise.resolve();
 function persistSettings(){
   const config=JSON.stringify(settings);
+  if(nativeDesktop){settingsQueue=settingsQueue.catch(()=>{}).then(()=>nativeDesktop.call({op:'save_settings',settings:JSON.parse(config)}));return settingsQueue;}
   settingsQueue=settingsQueue.catch(()=>{}).then(async()=>{const dest=path.join(DATA,'settings.json'),tmp=dest+'.tmp';await fs.writeFile(tmp,config);await fs.rename(tmp,dest);});
   return settingsQueue;
 }
 // Saves only the chat that changed (per-chat file), not the whole history.
 function persist(chat){return chat?store.save(chat):Promise.resolve();}
 function publicSettings(){const {apiKey,allowRules,tokenRatios,poolPrevious,...rest}=settings;return {...rest,apiKeySet:!!apiKey,poolInUse:!!poolPrevious};}
-const provider=()=>createProvider(settings);
+const provider=()=>{
+  const getMinutes=()=>settings.modelResponseTimeoutMinutes;
+  const current=createProvider(settings,getMinutes);
+  if(!nativeDesktop)return current;
+  return nativeDesktop.provider({kind:current.kind,base:current.base,apiKey:current.kind==='openai'?settings.apiKey:''},current,getMinutes);
+};
 // Multi-device mode (Settings → Devices). Stopping a memory pool that the agent uses restores the previous backend.
 // Optional link to the Kvalah Compute Offload service: shared queue/GPU budget with cloud agents (see compute-link.mjs).
 const compute=createComputeLink({dataDir:DATA,log:m=>console.error('[compute] '+m)});
@@ -75,12 +88,35 @@ process.on('message',m=>{
 });
 if(settings.computeV2)computeV2.start().catch(e=>console.error('[compute-v2] '+e.message));
 // Resource broker: a generation on this machine's model server pauses Compute training at the next microstep.
-const computeGate={lease:o=>{
+const computeGate={lease:async o=>{
   if(!localBackend())return Promise.resolve(()=>{});
   const id='ai-'+randomUUID();computeV2.broker(id,true);
-  return compute.lease(o).then(release=>()=>{computeV2.broker(id,false);release();},e=>{computeV2.broker(id,false);throw e;});
+  let release;
+  try{
+    release=await compute.lease(o);
+    const resident=nativeDesktop&&settings.provider==='openai'&&devices.ownsPool(settings.baseUrl,settings.apiKey);
+    const authority=nativeDesktop&&!resident?await import('./rust/desktop/ownership.mjs'):null;
+    const permit=await authority?.acquireLocalOwnership('inference',o);
+    const kind=settings.provider,base=kind==='ollama'?settings.ollamaUrl:settings.baseUrl;
+    return async(confirmed=true)=>{
+      try{
+        if(permit){
+          if(confirmed||await authority.noResidentModels(kind,base))await permit.release();
+          else{await permit.quarantine();console.error('[compute] RESOURCE_QUIESCENCE_UNCONFIRMED');}
+        }
+      }finally{computeV2.broker(id,false);release();}
+    };
+  }catch(error){computeV2.broker(id,false);release?.();throw error;}
 }};
-const devices=await createDevices({dataDir:DATA,version:VERSION,getLocalBackend:()=>settings,localModels:()=>provider().models(),
+let latestRuntime;
+async function measuredRuntime(){
+  const p=provider(),key=p.kind+'|'+p.base;
+  if(p.kind!=='ollama')return null;
+  if(latestRuntime?.key===key&&Date.now()-latestRuntime.at<10000)return latestRuntime.value;
+  const value=await p.health().catch(()=>null);
+  latestRuntime={key,at:Date.now(),value:value?.online?value:null};return latestRuntime.value;
+}
+const devices=await createDevices({dataDir:DATA,version:VERSION,getLocalBackend:()=>settings,localModels:()=>provider().models(),localRuntime:measuredRuntime,nativeDesktop,peerLease:nativeDesktop?o=>computeGate.lease(o):undefined,
   onPoolStopped:base=>{if(base&&settings.provider==='openai'&&settings.baseUrl===base.replace(/\/+$/,'')&&settings.poolPrevious){settings={...settings,...settings.poolPrevious};delete settings.poolPrevious;persistSettings().catch(()=>{});}}});
 const active=new Map(),approvals=new Map();
 const fusionEnabled=()=>settings.computeV2&&settings.expertFusion;
@@ -133,13 +169,14 @@ async function body(req){
   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))||'{}');
 }
 async function attachmentMessage(a,vision,maxChars){
-  const data=await fs.readFile(path.join(DATA,'uploads',a.id));
+  const get=async preview=>nativeDesktop?Buffer.from(await nativeDesktop.call({op:'attachment',attachment_id:a.id,preview}),'base64'):fs.readFile(path.join(DATA,'uploads',a.id+(preview?'.txt':'')));
+  const data=await get(false);
   if(a.kind==='image'){
     if(!vision)throw Error(tr('srv.noVision'));
     return {text:'\nИзображение: '+a.name,images:[data.toString('base64')]};
   }
   let text;
-  try{text=await fs.readFile(path.join(DATA,'uploads',a.id+'.txt'),'utf8');}
+  try{text=(await get(true)).toString('utf8');}
   catch{text=await extractAttachment(a.name,a.mime,data);}
   if(text===null)return {text:'\nВложен файл '+a.name+'. Содержимое этого формата не извлечено. Не утверждай, что прочитал его.',images:[]};
   const cut=text.slice(0,Math.min(45000,maxChars));
@@ -256,7 +293,7 @@ async function checkRules(run,target){
 // Text read with paging so the model always knows whether it saw the whole file.
 async function readText(run,target,args){
   const stat=await fs.stat(target);if(stat.size>2000000)throw Error('Файл больше 2 МБ; используйте search_code или outline_file');
-  const raw=await fs.readFile(target),info=decodeText(raw);
+  const raw=nativeDesktop?await nativeDesktop.files.read(target):await fs.readFile(target),info=decodeText(raw);
   if(!info.utf8&&raw.subarray(0,8000).includes(0))throw Error('Бинарный файл; чтение текста невозможно');
   const lines=info.text.split('\n'),start=Math.min(args.startLine||1,Math.max(1,lines.length)),maxBytes=Math.min(60000,run.resultChars||12000);
   let end=Math.min(args.endLine||start+399,lines.length),content=lines.slice(start-1,end).join('\n');
@@ -275,7 +312,7 @@ async function execute(call,run,send){
   const denied={denied:true,message:'Пользователь не разрешил действие. Не повторяй его и не обходи отказ другими инструментами.'};
   const permit=grant=>askApproval(run,send,'request_access',{...grant,reason:args.reason||'Доступ необходим для операции '+name,duration:'До завершения текущей задачи'});
   if(name==='create_project'){
-    const project=await createProject(settings.workspace,args.name);
+    const project=await createProject(settings.workspace,args.name,nativeDesktop?.files);
     run.chat.project=project;run.conf.workspace=project.path;run.grants=[];
     delete run.chat.workflow;taskFor(run.chat,run.goal||args.name);await inspectProject(run.chat,settings.workspace);await saveWorkflow(run.chat);
     send('project',{project});return {created:true,project};
@@ -300,13 +337,14 @@ async function execute(call,run,send){
     return findFiles(base,{pattern:args.pattern,start:dir});
   }
   if(name==='git_status'||name==='git_diff'){
+    if(nativeDesktop)return nativeDesktop.files.git(root,name==='git_status'?{kind:'status'}:{kind:'diff',file:args.file,staged:args.staged===true,max_chars:Math.min(30000,run.resultChars||12000)});
     if(name==='git_status')return gitStatus(root);
     return gitDiff(root,{file:args.file,staged:args.staged===true,maxChars:Math.min(30000,run.resultChars||12000)});
   }
   if(name==='git_commit'){
     if(!await repoRoot(root))return {error:'Not a Git repository.'};
     if(settings.approvalMode!=='full'&&!await askApproval(run,send,'git_commit',{message:args.message,files:args.files||[],cwd:root}))return denied;
-    return gitCommit(root,{message:args.message,files:args.files});
+    return nativeDesktop?nativeDesktop.files.git(root,{kind:'commit',message:args.message,files:args.files||[]}):gitCommit(root,{message:args.message,files:args.files});
   }
   if(name==='apply_patch'){
     const ops=parsePatch(args.patch),resolved=[];
@@ -316,7 +354,7 @@ async function execute(call,run,send){
       for(const t of [file,moveTo].filter(Boolean)){const blocked=await checkRules(run,t);if(blocked)return blocked;}
       resolved.push({...op,path:file,moveTo});
     }
-    return applyPatch(run.chat,resolved,DATA,root);
+    return applyPatch(run.chat,resolved,DATA,root,nativeDesktop?.files);
   }
   let target;
   if(['list_files','read_file','write_file','edit_file','append_file','outline_file'].includes(name)){
@@ -342,6 +380,7 @@ async function execute(call,run,send){
     return policy.automatic?{...result,autoApproved:policy.reason}:result;
   }
   if(name==='list_files'){
+    if(nativeDesktop)return {path:target,...await nativeDesktop.files.list(target)};
     const entries=await fs.readdir(target,{withFileTypes:true});
     return {path:target,entries:entries.slice(0,200).map(e=>({name:e.name,type:e.isDirectory()?'directory':e.isSymbolicLink()?'link':'file'})),total:entries.length,truncated:entries.length>200};
   }
@@ -351,20 +390,23 @@ async function execute(call,run,send){
     const text=(await fs.readFile(target,'utf8'));const result=outline(target,text);
     return {path:target,totalLines:text.split('\n').length,...result,...(result.supported?{}:{notice:'Тип файла не поддерживается outline; используйте search_code или read_file.'})};
   }
-  if(name==='edit_file')return editFile(run.chat,target,args,DATA,root);
-  if(name==='append_file')return appendFile(run.chat,target,args.content,DATA,root);
+  if(name==='edit_file')return editFile(run.chat,target,args,DATA,root,nativeDesktop?.files);
+  if(name==='append_file')return appendFile(run.chat,target,args.content,DATA,root,nativeDesktop?.files);
   if(name==='write_file'){
     const file=await accessPath(run,args.path,'write','file',permit);if(!file)return denied;
     if(file!==target)throw Error('Путь изменился после подтверждения');
-    await fs.mkdir(path.dirname(file),{recursive:true});
+    if(!nativeDesktop)await fs.mkdir(path.dirname(file),{recursive:true});
     if(await accessPath(run,args.path,'write','file',permit)!==file)throw Error('Путь изменился');
-    return writeFile(run.chat,file,args.content,DATA,args.expectedHash||run.readHashes?.get(file),root);
+    return writeFile(run.chat,file,args.content,DATA,args.expectedHash||run.readHashes?.get(file),root,nativeDesktop?.files);
   }
 }
 // ---------- distributed tasks (parallel_tasks / batch_files) ----------
+const localTaskPerformance=new Map();
 function taskScheduler(run,send){
   const lp=Number(devices.tasks.localParallel??1);
-  return createScheduler({registry:devices.registry,local:{provider:provider(),model:run.conf.model,maxParallel:Math.max(1,lp),fallbackOnly:lp<=0,gate:computeGate},
+  return createScheduler({registry:devices.registry,local:{provider:provider(),model:run.conf.model,maxParallel:Math.max(1,lp),fallbackOnly:lp<=0,gate:computeGate,
+    performance:localTaskPerformance,observe:measuredRuntime},
+    choose:nativeDesktop?(candidates,task)=>nativeDesktop.call({op:'route',candidates,task}):undefined,taskProfile:{context:run.conf.context},
     onEvent:e=>{if(e.type==='retry')send('warning',{text:tr('dist.retry',{device:e.node})});}});
 }
 const capsCache=new Map();
@@ -389,6 +431,10 @@ async function helperTool(root,name,args){
   throw Error('Unknown tool '+name);
 }
 const deviceSummary=results=>{const counts={};for(const r of results)if(r?.node)counts[r.node]=(counts[r.node]||0)+1;return counts;};
+function estimatedTaskProfile(text,outputTokens){
+  const transferBytes=Buffer.byteLength(text);
+  return {promptTokens:Math.ceil(transferBytes/4),outputTokens,transferBytes};
+}
 async function parallelTasks(args,run,send){
   const root=run.conf.workspace;
   const list=(Array.isArray(args.tasks)?args.tasks:[]).slice(0,8).map((t,i)=>({title:String(t?.title||'Task '+(i+1)).slice(0,120),instruction:String(t?.instruction||'').slice(0,4000),files:Array.isArray(t?.files)?t.files.filter(f=>typeof f==='string').slice(0,6):[]})).filter(t=>t.instruction.trim());
@@ -399,8 +445,9 @@ async function parallelTasks(args,run,send){
     if(ctx)t.context=ctx.slice(0,16000);
   }
   send('status',{text:tr('dist.progress',{done:0,total:list.length})});
-  const results=await taskScheduler(run,send).map(list,async(task,index,prov,model,node)=>runSubagent({provider:prov,model,native:await useNativeTools(prov,model,node,run),task,tools,execTool:(n,a)=>helperTool(root,n,a),maxSteps:6,signal:run.controller.signal,context:run.conf.context}),
-    {model:run.conf.model,signal:run.controller.signal,onProgress:(done,total)=>send('status',{text:tr('dist.progress',{done,total})})});
+  const results=await taskScheduler(run,send).map(list,async(task,index,prov,model,node)=>runSubagent({provider:prov,model,native:await useNativeTools(prov,model,node,run),task,tools,execTool:(n,a)=>helperTool(root,n,a),maxSteps:6,signal:run.controller.signal,context:run.conf.context,
+    decide:nativeDesktop?input=>nativeDesktop.call({op:'subagent_step',input}):undefined}),
+    {model:run.conf.model,signal:run.controller.signal,profileFor:t=>estimatedTaskProfile(t.instruction+(t.context||''),2048),onProgress:(done,total)=>send('status',{text:tr('dist.progress',{done,total})})});
   return {devices:deviceSummary(results),tasks:list.map((t,i)=>{const r=results[i];return r.ok?{title:t.title,device:r.node,report:r.value.text.slice(0,4000),toolCalls:r.value.toolCalls}:{title:t.title,error:r.error};})};
 }
 async function batchFiles(args,run,send,permit,denied){
@@ -426,7 +473,7 @@ async function batchFiles(args,run,send,permit,denied){
     const maxTokens=mode==='edit'?Math.min(16384,Math.ceil(item.content.length/2.5)+768):768;
     const r=await complete(prov,{model,messages:[{role:'system',content:'You are a precise file-processing helper of kvalah. Work only on the file you are given.'},{role:'user',content:batchPrompt({instruction,file:item.path,content:item.content,mode})}],tools:[],signal:run.controller.signal,maxTokens,temperature:0.1,context:run.conf.context});
     return r;
-  },{model:run.conf.model,signal:run.controller.signal,onProgress:(done,total)=>send('status',{text:tr('dist.progress',{done,total})})});
+  },{model:run.conf.model,signal:run.controller.signal,profileFor:item=>estimatedTaskProfile(instruction+item.content,mode==='edit'?Math.min(16384,Math.ceil(item.content.length/2.5)+768):768),onProgress:(done,total)=>send('status',{text:tr('dist.progress',{done,total})})});
   const out=[];let changed=0;
   // Edits are applied here, sequentially and in input order: deterministic, undoable, never on a changed file.
   for(const [i,item] of items.entries()){
@@ -467,10 +514,25 @@ async function turnCheckpoint(chat,user,send){
     (chat.checkpoints??=[]).push({id:user.id,commit,time:Date.now(),label:String(user.content||'').slice(0,80)});chat.checkpoints=chat.checkpoints.slice(-50);
   }catch(e){if(!chat.checkpointWarned){chat.checkpointWarned=true;send('warning',{text:tr('srv.checkpointsUnavailable',{error:e.message})});}}
 }
-async function chatTurn(req,res,input){
+async function chatTurn(req,res,input,intervals){
+  const measure=()=>intervals?performance.now():0;
+  const record=(name,start)=>{if(intervals)intervals.push([name,Math.round((performance.now()-start)*1000)]);};
+  const timings=process.env.KVALAH_DESKTOP_TIMINGS==='1'?
+    {start:performance.now(),context_us:0,provider_us:0,tools_us:0,persistence_us:0}:null;
+  const elapsed=()=>timings?performance.now():0;
+  const mark=(phase,start)=>{if(timings)timings[phase]+=(performance.now()-start)*1000;};
+  const save=async record=>{
+    const start=elapsed();
+    try{return await persist(record);}finally{mark('persistence_us',start);}
+  };
+  const validation=measure();
   if(active.size)throw Error(tr('busy.stopFirst'));
+  const chatLookup=measure();
   const chat=chats.find(c=>c.id===input.chatId);if(!chat)throw Error(tr('srv.chatNotFound'));
+  record('chat_memory_lookup',chatLookup);
+  const settingsLoad=measure();
   const conf={...settings,model:input.model||settings.model,agent:input.agent!==false};
+  record('settings_memory_load',settingsLoad);
   const composition=fusionModel(conf.model);
   if(composition){
     if(!fusionEnabled()||!fusionLab.publishedModels().some(m=>m.name===conf.model))throw Error(tr('srv.notFound'));
@@ -478,8 +540,12 @@ async function chatTurn(req,res,input){
     conf.agent=false;conf.fusion=true;
     conf.context=Math.min(conf.context,8192);
   }
+  const providerSetup=measure();
   const backend=composition?null:provider();
+  record('provider_initialization',providerSetup);
+  const providerProbe=measure();
   const caps=composition?[]:await backend.capabilities(conf.model);
+  record('provider_capabilities',providerProbe);
   if(res.destroyed)throw Error(tr('srv.requestCancelled'));
   conf.toolMode=composition?'native':toolMode(caps);
   if(conf.agent&&conf.context<8192)throw Error(tr('srv.contextTooSmall'));
@@ -487,41 +553,70 @@ async function chatTurn(req,res,input){
   if(!text.trim()&&!(input.attachments?.length))throw Error(tr('srv.emptyMessage'));
   const attachments=(input.attachments||[]).slice(0,8).map(id=>chat.uploads?.find(a=>a.id===id)).filter(Boolean);
   if(attachments.some(a=>a.kind==='image')&&!caps.includes('vision'))throw Error(tr('srv.noVision'));
+  record('request_validation_and_setup',validation);
   const user={id:randomUUID(),role:'user',content:text,attachments,time:Date.now()};
   if(!Array.isArray(chat.taskMemory)){
     chat.taskMemory=[];
     for(const old of chat.messages.filter(m=>m.role==='tool').slice(-80)){
-      try{rememberResult(chat,{function:{name:old.tool_name,arguments:old.args||{}}},settings.workspace,JSON.parse(old.content));}catch{}
+      let result;
+      try{result=JSON.parse(old.content);}catch{continue;}
+      if(result===null&&['edit_file','write_file'].includes(old.tool_name))continue;
+      await rememberResult(chat,{function:{name:old.tool_name,arguments:old.args||{}}},settings.workspace,result,nativeDesktop);
     }
   }
   chat.messages.push(user);chat.model=conf.model;chat.updated=Date.now();
   if(DEFAULT_TITLES.has(chat.title))chat.title=(text||attachments[0]?.name||tr('chat.filesTitle')).slice(0,60);
-  const run={id:randomUUID(),chatId:chat.id,controller:new AbortController(),conf,child:null,chat,goal:text};
+  const run={id:randomUUID(),chatId:chat.id,controller:new AbortController(),conf,child:null,chat,goal:text,
+    pathGrant:nativeDesktop?input=>nativeDesktop.call({op:'access',...input}):undefined};
   active.set(run.id,run);
+  const stream=measure();
   res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-cache','X-Accel-Buffering':'no'});
-  const send=(type,data)=>{if(!res.destroyed)res.write(JSON.stringify({type,...data})+'\n');};
+  record('stream_creation',stream);
+  const send=(type,data)=>{if(!res.destroyed){
+    const start=type==='start'?measure():0;
+    const frame=JSON.stringify({type,...data})+'\n';
+    if(type==='start')record('first_event_serialization',start);
+    res.write(frame);
+  }};
   const heartbeat=setInterval(()=>send('heartbeat',{}),15000);
   res.on('close',()=>{if(!res.writableEnded)run.controller.abort();});
   let assistant=null;
   try{
     if(conf.agent){
+      const workspaceOpen=measure();
       if(!chat.project){
         const previousTools=chat.messages.some(m=>m.role==='tool');
-        chat.project=await createProject(settings.workspace,chat.title);
+        chat.project=await createProject(settings.workspace,chat.title,nativeDesktop?.files);
         if(previousTools)chat.legacyWorkspace=settings.workspace;
       }
       conf.workspace=chat.project.existing?await fs.realpath(chat.project.path):await safePath(settings.workspace,chat.project.path);
+      if(nativeDesktop){
+        conf.workspace=await nativeDesktop.checkWorkspace(conf.workspace);
+        if(chat.project.rulesRoot)await nativeDesktop.checkWorkspace(chat.project.rulesRoot);
+        if(chat.legacyWorkspace)await nativeDesktop.checkWorkspace(chat.legacyWorkspace);
+      }
       await fs.mkdir(conf.workspace,{recursive:true});
+      record('workspace_open',workspaceOpen);
+      const workflow=measure();
       taskFor(chat,text);
       if(!chat.workflow.inspection)await inspectProject(chat,rulesBase(chat,settings.workspace));
       await saveWorkflow(chat);
+      record('workflow_preparation',workflow);
     }
     chat.previousTaskStatus=chat.taskStatus;chat.taskStatus='running';
     send('start',{runId:run.id,user,title:chat.title,model:conf.model,toolMode:conf.agent?conf.toolMode:null});
     if(chat.project)send('project',{project:chat.project});
+    const checkpoint=measure();
     if(conf.agent)await turnCheckpoint(chat,user,send);
-    await persist(chat);
+    record('workspace_checkpoint',checkpoint);
+    const initialSave=measure();
+    await save(chat);
+    record('initial_persistence',initialSave);
+    const buildStarted=elapsed();
+    const contextSetup=measure();
     const messages=await buildMessages(chat,caps,conf);
+    record('context_preparation',contextSetup);
+    mark('context_us',buildStarted);
     const nativeTools=conf.agent&&conf.toolMode==='native'?activeTools():[];
     const ratio=()=>settings.tokenRatios?.[conf.model]||1;
     run.resultChars=Math.max(4000,Math.floor((conf.context-predictTokens(conf.context))*0.28*3/ratio()));
@@ -529,21 +624,32 @@ async function chatTurn(req,res,input){
     for(let step=0;step<conf.maxSteps;step++){
       if(run.controller.signal.aborted)throw Error(tr('srv.stoppedByUser'));
       send('status',{text:tr(step?'status.analyzing':'status.preparing'),step:step+1});
+      const compactStarted=elapsed();
       const compacted=composition?messages:compactMessages(messages,conf.context,nativeTools,chat,{ratio:ratio(),onTruncate:p=>{if(p)run.readHashes?.delete(p);else run.readHashes?.clear();}});
       const outgoing=conf.toolMode==='text'?toTextProtocol(compacted):compacted;
+      mark('context_us',compactStarted);
       assistant={id:randomUUID(),role:'assistant',content:'',thinking:'',time:Date.now(),model:conf.model};
       chat.messages.push(assistant);send('assistant',{message:assistant});
       let calls=[],last=null;
       const signal=run.controller.signal;
+      const generationStarted=elapsed();
+      const admission=measure();
       const unlease=await (composition?compute:computeGate).lease({label:'chat',signal});
+      record('resource_admission',admission);
+      const generating=measure();
       try{
         if(composition){
           const show=text=>{assistant.content=text;send('content',{id:assistant.id,text});};
           const history=outgoing.slice(1).filter(m=>['user','assistant'].includes(m.role)&&m.content.trim()&&!m.tool_calls?.length).slice(-63);
           while(history[0]?.role==='assistant')history.shift();
           const turns=[outgoing[0],...history].map(({role,content})=>({role,content}));
-          const result=await computeV2.request('POST','fusion/generate',{hash:composition,messages:turns,stream:true,max_length:conf.context,
-            max_new_tokens:Math.min(predictTokens(conf.context),4096)},{signal,onEvent:e=>show(e.text)});
+          const deadline=responseDeadline(settings.modelResponseTimeoutMinutes,signal);
+          let result;
+          try{
+            result=await computeV2.request('POST','fusion/generate',{hash:composition,messages:turns,stream:true,max_length:conf.context,
+              max_new_tokens:Math.min(predictTokens(conf.context),4096)},{signal:deadline.signal,onEvent:e=>{deadline.check();show(e.text);}});
+            deadline.check();
+          }catch(error){deadline.check();throw error;}finally{deadline.close();}
           show(result.text);
           assistant.fusion={hash:result.hash,stop_reason:result.stop_reason,expert_selections:result.expert_selections};
           last={reason:result.stop_reason==='eos'?'stop':'length',
@@ -558,7 +664,7 @@ async function chatTurn(req,res,input){
           else if(event.type==='done')last=event;
         }
         }
-      }finally{unlease();}
+      }finally{record('provider_generation',generating);await unlease(!!last);mark('provider_us',generationStarted);}
       if(!last)throw Error(tr('srv.streamBroken'));
       const st=last.stats||{};
       assistant.stats={tokens:st.tokens,tps:st.tokens&&st.evalSeconds?Math.round(st.tokens/st.evalSeconds*10)/10:null,promptTokens:st.promptTokens,seconds:Math.round((st.seconds||0)*10)/10,context:conf.context,
@@ -606,17 +712,19 @@ async function chatTurn(req,res,input){
         if(!skipped){
           send('tool',{id,name,args:call.function?.arguments,status:'running'});
           const cwd=run.conf.workspace,requested=structuredClone(call);
+          const toolStarted=elapsed();
           try{
-            if(repeatBlocked(chat,requested,cwd)){result={blocked:true,error:'Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход.'};blocked=true;}
+            if(await repeatBlocked(chat,requested,cwd,nativeDesktop)){result={blocked:true,error:'Две одинаковые попытки уже завершились ошибкой без изменения проекта. Повтор остановлен. Изучите предыдущую ошибку и измените подход.'};blocked=true;}
             else result=await execute(call,run,send);
           }catch(e){if(run.controller.signal.aborted)throw e;result={error:e.message};}
-          rememberResult(chat,requested,cwd,result);
+          finally{mark('tools_us',toolStarted);}
+          await rememberResult(chat,requested,cwd,result,nativeDesktop);
           if(result?.denied)denied=true;
         }
         const record={id,role:'tool',tool_name:name,tool_call_id:call.id,content:JSON.stringify(result??{}),time:Date.now(),args:call.function?.arguments,...(skipped?{skipped:true}:{})};
         chat.messages.push(record);messages.push({role:'tool',tool_name:name,tool_call_id:call.id,content:record.content});
         if(!skipped)send('tool_result',{id,result});
-        await persist(chat);
+        await save(chat);
       }
       if(denied||blocked){stopReason=denied?'denied':'repeated_error';const text=tr(denied?'srv.deniedStop':'srv.repeatedStop');chat.messages.push({id:randomUUID(),role:'activity',content:text,time:Date.now(),error:true});send('warning',{text});completed=true;break;}
     }
@@ -631,10 +739,22 @@ async function chatTurn(req,res,input){
     chat.taskStatus=run.controller.signal.aborted?'cancelled':'error';
     if(chat.workflow){chat.workflow.phase='blocked';chat.workflow.note=e.message;await saveWorkflow(chat).catch(()=>{});}
     if(assistant&&!assistant.content&&!assistant.tool_calls)assistant.error=true;
-    const msg=run.controller.signal.aborted?tr('srv.replyStopped'):e.name==='TimeoutError'?tr('srv.timeout'):e.message;
-    chat.messages.push({id:randomUUID(),role:'activity',content:msg,time:Date.now(),error:true});
-    send('error',{message:msg});
-  }finally{clearInterval(heartbeat);active.delete(run.id);chat.updated=Date.now();await persist(chat).catch(()=>{});await persistSettings().catch(()=>{});res.end();}
+    const code=run.controller.signal.aborted?'MODEL_CANCELLED':e.code;
+    const msg=code==='MODEL_CANCELLED'?tr('srv.replyStopped'):code==='MODEL_TIMEOUT'?tr('srv.timeout',{minutes:e.minutes}):e.message;
+    chat.messages.push({id:randomUUID(),role:'activity',content:msg,time:Date.now(),error:true,...(code?{code}:{})});
+    send('error',{message:msg,code});
+  }finally{
+    const terminalSave=measure();
+    clearInterval(heartbeat);active.delete(run.id);chat.updated=Date.now();await save(chat).catch(()=>{});await persistSettings().catch(()=>{});
+    record('terminal_persistence',terminalSave);
+    if(timings){
+      const {start,...phases}=timings;
+      console.error(JSON.stringify({event:'agent_timings',owner:nativeDesktop?'node-rust-bridge':'node',
+        ...phases,runtime_us:(performance.now()-start)*1000,...(!nativeDesktop?{ipc_us:0}:{})}));
+    }
+    if(intervals)console.error(JSON.stringify({event:'b09_phases',owner:'node',intervals_us:intervals}));
+    res.end();
+  }
 }
 function validToken(value){
   if(typeof value!=='string'||value.length!==TOKEN.length)return false;
@@ -653,6 +773,8 @@ async function openFolder(chat,input){
   return project;
 }
 const server=http.createServer(async(req,res)=>{
+  const intervals=process.env.KVALAH_B09_PROFILE==='1'&&req.method==='POST'&&req.url==='/api/chat'?[]:null;
+  const authentication=intervals?performance.now():0;
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'");
@@ -673,7 +795,7 @@ const server=http.createServer(async(req,res)=>{
       if(chatStarting||active.size)throw Error(tr('srv.stopTaskFirst'));
       const b=await body(req),chat=chats.find(c=>c.id===b.chatId);if(!chat)throw Error(tr('srv.chatNotFound'));
       if(b.path===null){delete chat.project;delete chat.workflow;await persist(chat);return json(res,{project:null});}
-      const project=await openFolder(chat,b.path);await persist(chat);return json(res,{project});
+      const project=await openFolder(chat,nativeDesktop?await nativeDesktop.checkWorkspace(b.path):b.path);await persist(chat);return json(res,{project});
     }
     if(route==='/api/project/rules'&&req.method==='POST'){
       const b=await body(req),chat=chats.find(c=>c.id===b.chatId);if(!chat?.project)throw Error(tr('srv.projectNotFound'));
@@ -683,7 +805,7 @@ const server=http.createServer(async(req,res)=>{
     if(route==='/api/project/undo'&&req.method==='POST'){
       if(chatStarting||active.size)throw Error(tr('srv.stopTaskFirst'));
       const b=await body(req),chat=chats.find(c=>c.id===b.chatId);if(!chat)throw Error(tr('srv.chatNotFound'));
-      const result=await undoChange(chat,b.changeId,DATA);chat.taskEpoch=(chat.taskEpoch||0)+1;await persist(chat);return json(res,result);
+      const result=await undoChange(chat,b.changeId,DATA,nativeDesktop?.files);chat.taskEpoch=(chat.taskEpoch||0)+1;await persist(chat);return json(res,result);
     }
     if(route==='/api/project/rewind'&&req.method==='POST'){
       if(chatStarting||active.size)throw Error(tr('srv.stopTaskFirst'));
@@ -777,8 +899,11 @@ const server=http.createServer(async(req,res)=>{
     }
     if(route==='/api/settings'&&req.method==='POST'){
       const b=await body(req),context=Number(b.context);
+      const modelResponseTimeoutMinutes=b.modelResponseTimeoutMinutes===undefined?settings.modelResponseTimeoutMinutes:b.modelResponseTimeoutMinutes;
+      if(!validResponseMinutes(modelResponseTimeoutMinutes))throw Error(tr('srv.badResponseTimeout',{max:MAX_RESPONSE_MINUTES}));
       if(!CONTEXTS.includes(context))throw Error(tr('srv.badContext'));
       if(typeof b.workspace!=='string'||!path.isAbsolute(b.workspace))throw Error(tr('srv.absWorkspace'));
+      if(nativeDesktop)await nativeDesktop.checkWorkspace(b.workspace);
       const stat=await fs.stat(b.workspace);if(!stat.isDirectory())throw Error(tr('srv.workspaceMissing'));
       const providerKind=b.provider===undefined?settings.provider:b.provider;
       if(!['ollama','openai'].includes(providerKind))throw Error(tr('srv.badProvider'));
@@ -790,7 +915,7 @@ const server=http.createServer(async(req,res)=>{
       if(!(temperature>=0&&temperature<=2))throw Error(tr('srv.badTemperature'));
       const replyLanguage=b.replyLanguage===undefined?settings.replyLanguage||'ui':b.replyLanguage;if(!['ui','auto'].includes(replyLanguage))throw Error(tr('srv.badLanguage'));
       settings={...settings,model:String(b.model||settings.model),context,thinking:!!b.thinking,workspace:await fs.realpath(b.workspace),maxSteps:Math.min(60,Math.max(1,Number(b.maxSteps)||24)),provider:providerKind,ollamaUrl:httpUrl(b.ollamaUrl,settings.ollamaUrl),baseUrl:httpUrl(b.baseUrl,settings.baseUrl),approvalMode,toolMode:mode,temperature,replyLanguage,
-        apiKey:b.clearApiKey?'':typeof b.apiKey==='string'&&b.apiKey.trim()?b.apiKey.trim():settings.apiKey};
+        modelResponseTimeoutMinutes,apiKey:b.clearApiKey?'':typeof b.apiKey==='string'&&b.apiKey.trim()?b.apiKey.trim():settings.apiKey};
       await persistSettings();return json(res,publicSettings());
     }
     if(route==='/api/chats'&&req.method==='POST'){
@@ -835,12 +960,24 @@ const server=http.createServer(async(req,res)=>{
       let kind=/^image\/(png|jpeg|webp)$/.test(mime)?'image':'binary',preview=null;
       if(kind!=='image'){preview=await extractAttachment(name,mime,buffer);if(preview!==null)kind='text';}
       const a={id:randomUUID(),name,mime,size:buffer.length,kind,characters:preview?.length};
-      await fs.writeFile(path.join(DATA,'uploads',a.id),buffer);if(preview!==null)await fs.writeFile(path.join(DATA,'uploads',a.id+'.txt'),preview,'utf8');(chat.uploads??=[]).push(a);await persist(chat);return json(res,a);
+      if(nativeDesktop){
+        await nativeDesktop.call({op:'attachment',attachment_id:a.id,preview:false,contents:buffer.toString('base64')});
+        if(preview!==null)await nativeDesktop.call({op:'attachment',attachment_id:a.id,preview:true,contents:Buffer.from(preview).toString('base64')});
+      }else{
+        await fs.writeFile(path.join(DATA,'uploads',a.id),buffer);if(preview!==null)await fs.writeFile(path.join(DATA,'uploads',a.id+'.txt'),preview,'utf8');
+      }
+      (chat.uploads??=[]).push(a);await persist(chat);return json(res,a);
     }
     if(route==='/api/chat'&&req.method==='POST'){
+      if(intervals)intervals.push(['authentication',Math.round((performance.now()-authentication)*1000)]);
       if(chatStarting||active.size||labGeneration)throw Error(tr('busy.stopFirst'));
       chatStarting=true;
-      try{return await chatTurn(req,res,await body(req));}finally{chatStarting=false;}
+      try{
+        const parsing=intervals?performance.now():0;
+        const input=await body(req);
+        if(intervals)intervals.push(['request_body_and_json',Math.round((performance.now()-parsing)*1000)]);
+        return await chatTurn(req,res,input,intervals);
+      }finally{chatStarting=false;}
     }
     if(route==='/api/cancel'&&req.method==='POST'){const b=await body(req),run=active.get(b.id);run?.controller.abort();return json(res,{ok:true});}
     if(route==='/api/shutdown'&&req.method==='POST'){

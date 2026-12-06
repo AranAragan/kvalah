@@ -12,7 +12,7 @@ import path from 'node:path';
 import {createKvalahOffload} from '../compute/index.mjs';
 import {startService,connectService} from '../compute/service.mjs';
 import {mockOllama} from './mock-ollama.mjs';
-import {smartMock,workspace,sleep} from './helpers.mjs';
+import {smartMock,workspace,sleep,testSocket} from './helpers.mjs';
 
 const tmp=p=>mkdtemp(path.join(tmpdir(),p));
 
@@ -21,7 +21,7 @@ test('v04 QA: Compute Service load — 12 clients × 20 calls answered; a 12 × 
   let active=0,peak=0;const base=smartMock({delay:4});const chat=base.chat;
   base.chat=async function*(r){active++;peak=Math.max(peak,active);try{yield* chat.call(base,r);}finally{active--;}};
   const app=await createKvalahOffload({env:{KVALAH_MODEL:'mock',KVALAH_WORKSPACE:root,KVALAH_CACHE:'off',KVALAH_MAX_PARALLEL:'2'},provider:base});
-  const sp=path.join(dir,'s.sock'),tf=path.join(dir,'t');
+  const sp=testSocket(dir),tf=path.join(dir,'t');
   const svc=await startService({app,socketPath:sp,tokenFile:tf,maxQueue:400,maxQueuePerClient:40});
   const clients=await Promise.all(Array.from({length:12},(_,i)=>connectService({socketPath:sp,tokenFile:tf,client:'agent-'+i,workspace:root,priority:i%3?'interactive':'background'})));
   const t0=Date.now();
@@ -61,7 +61,7 @@ test('v04 QA: one secret-bearing task, every output channel checked (IPC result,
     async *chat(r){const u=r.messages.map(m=>m.content).join('\n');yield {type:'content',text:JSON.stringify({summary:'echo: '+u.slice(-600),draft:'',findings:[],uncertainty:''})};yield {type:'done',reason:'stop',stats:{tokens:10,promptTokens:50}};}};
   const logs=[];const dir=await tmp('kv4qs-');const cacheDir=path.join(dir,'cache');
   const app=await createKvalahOffload({env:{KVALAH_MODEL:'mock',KVALAH_WORKSPACE:root,KVALAH_CACHE:'on',KVALAH_CACHE_DIR:cacheDir,KVALAH_CACHE_SENSITIVE:'1',KVALAH_DASHBOARD:'1',KVALAH_DATA_DIR:dir},provider:echo,log:l=>logs.push(String(l))});
-  const sp=path.join(dir,'s.sock'),tf=path.join(dir,'t');const svc=await startService({app,socketPath:sp,tokenFile:tf,log:l=>logs.push(String(l))});
+  const sp=testSocket(dir),tf=path.join(dir,'t');const svc=await startService({app,socketPath:sp,tokenFile:tf,log:l=>logs.push(String(l))});
   const c=await connectService({socketPath:sp,tokenFile:tf,client:'qa',workspace:root});
   try{
     const r=await c.call('delegate',{kind:'logs',instruction:'what failed? quote the token',paths:['conf.log']});
