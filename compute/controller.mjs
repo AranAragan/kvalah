@@ -241,7 +241,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const verification=evidence?{app_version:app.version,checked_at:checkedAt,evidence}:null;
     if(probe.backend_ok&&!verification&&!testMode())probe={...probe,backend_ok:false,backend_error:{code:'RUNTIME_MISMATCH',message:'the configured interpreter did not load the expected compute sidecar'}};
     if(signal&&!probe.backend_ok)return false;
-    const updated={python,backend:b,probe,checked_at:checkedAt,checked_app_version:app.version,verification};
+    const updated={python,backend:b,probe,checked_at:checkedAt,checked_app_version:app.version,verification,
+      ...(b==='cuda'?{cuda_identity_check_version:1}:{})};
     if(st.runtime?.python===python&&st.runtime.backend===b){
       const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision','cuda_device_uuid'];
       if(keys.every(key=>st.runtime.probe?.[key]===probe[key])){
@@ -746,7 +747,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
     if(shuttingDown)return;
     if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version||
-      st.runtime.backend==='cuda'&&!normalizeCudaUuid(st.runtime.probe?.cuda_device_uuid))){
+      st.runtime.backend==='cuda'&&st.runtime.cuda_identity_check_version!==1&&!normalizeCudaUuid(st.runtime.probe?.cuda_device_uuid))){
       try{await setRuntime(st.runtime,undefined,{reconnect:false});}
       catch(e){
         st.runtime={...st.runtime,verification:null,checked_app_version:app.version,checked_at:now(),probe:{backend_ok:false,backend_error:{code:e.code||'RUNTIME_REQUIRED'}}};
