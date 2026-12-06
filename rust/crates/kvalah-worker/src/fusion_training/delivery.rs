@@ -38,7 +38,7 @@ impl Worker {
             Some(StreamLayout::index_preferred(
                 &mut Cursor::new(update),
                 ARTIFACT_LIMIT,
-                kvalah_transport::traffic::AUTOMATIC_START_PART_BYTES,
+                kvalah_transport::traffic::AUTOMATIC_UPLOAD_PART_BYTES,
             )?)
         } else {
             None

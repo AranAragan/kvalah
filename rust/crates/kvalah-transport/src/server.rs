@@ -5,7 +5,7 @@ use crate::{
     traffic::TrafficController,
 };
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited, StreamBody};
+use http_body_util::{BodyExt, LengthLimitError, Limited, StreamBody};
 use hyper::{Method, Uri, body::Frame, header};
 use hyper::{
     Request, Response,
@@ -490,7 +490,7 @@ where
                 Err(_) => problem(503, "UNAVAILABLE"),
             }
         }
-        Ok(Err(_)) => problem(413, "TOO_LARGE"),
+        Ok(Err(error)) => request_body_problem(error.as_ref()),
         Err(_) => problem(408, "UNAVAILABLE"),
     };
     if let Some((id, started)) = upload_trace {
@@ -503,6 +503,14 @@ where
     match transfer {
         Some(slot) => transfer_response(reply, slot, slots.traffic, slots.profile),
         None => reply.map(full),
+    }
+}
+
+fn request_body_problem(error: &(dyn std::error::Error + 'static)) -> Response<Bytes> {
+    if error.is::<LengthLimitError>() {
+        problem(413, "TOO_LARGE")
+    } else {
+        problem(503, "UNAVAILABLE")
     }
 }
 
@@ -596,4 +604,20 @@ fn problem(status: u16, code: &str) -> Response<Bytes> {
                 .to_string(),
         ))
         .expect("fixed HTTP response")
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_body_is_retryable_and_the_size_limit_remains_terminal() {
+        let interrupted = io::Error::new(io::ErrorKind::UnexpectedEof, "controlled half body");
+        assert_eq!(request_body_problem(&interrupted).status(), 503);
+        let oversized = Limited::new(http_body_util::Full::new(Bytes::from_static(b"abc")), 2)
+            .collect()
+            .await
+            .unwrap_err();
+        assert_eq!(request_body_problem(oversized.as_ref()).status(), 413);
+    }
 }

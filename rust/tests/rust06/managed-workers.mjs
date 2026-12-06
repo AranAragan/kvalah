@@ -221,9 +221,9 @@ try{
         throw Error('physical assignment entered '+latest.state+' before output');
       }
     }
-    if(withdrawConsent&&!result.consent_recovery&&worker.phase==='UPLOADING'&&worker.bytes_out>=512*2**10){
+    if(withdrawConsent&&!result.consent_recovery&&worker.phase==='UPLOADING'&&worker.bytes_out>=256*2**10){
       assert.equal(worker.invocations,1);
-      // Observe the first PUT before its paced 512 KiB body can finish.
+      // Observe the first PUT before its paced 256 KiB body can finish.
       await delay(180);
       await client.command({op:'fusion_consent',value:false});
       const stopped=await until(async()=>{

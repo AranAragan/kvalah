@@ -16,6 +16,9 @@ const FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RATE: u64 = 80_000;
 const MIN_RATE: u64 = 56_000;
 pub const AUTOMATIC_START_PART_BYTES: u64 = 512 << 10;
+/// Start new result uploads with smaller durable ACK boundaries. The opposite
+/// direction has its own receive feedback and may keep its larger layout.
+pub const AUTOMATIC_UPLOAD_PART_BYTES: u64 = 256 << 10;
 const MAX_AUTO_RATE: u64 = 25_000_000;
 const FRESH: Duration = Duration::from_secs(3);
 const BASELINE_AGE: Duration = Duration::from_secs(6);
