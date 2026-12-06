@@ -50,8 +50,9 @@ function L(key,params={}){
   if(typeof value==='object'){const n=Number(params.n??0);value=value[new Intl.PluralRules(uiLanguage).select(n)]??value.other;}
   return value.replace(/\{(\w+)\}/g,(m,name)=>name in params?String(params[name]):m);
 }
-const APP_ID=nativeStorage?'kvalah.Desktop.RustStorage':'kvalah.Desktop';
-app.setAppUserModelId(APP_ID);
+const APP_ID='kvalah.Desktop';
+const appId=nativeStorage?APP_ID+'.RustStorage':APP_ID;
+app.setAppUserModelId(appId);
 const LOCK=app.requestSingleInstanceLock();
 let win=null,backend=null,origin=null,token=null,quitting=false,updates=null;
 const nativeHttp=process.env.KVALAH_DESKTOP_BACKEND==='rust-native-lab';
@@ -82,7 +83,7 @@ const iconPath=path.join(__dirname,'public','favicon.ico');
 function shortcuts(){
   if(process.platform!=='win32'||TEST_ROOT)return {supported:false};
   const exe=process.execPath;
-  const options={target:exe,args:relaunchArgs,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:APP_ID};
+  const options={target:exe,args:relaunchArgs,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:appId};
   const name=nativeStorage?'kvalah Rust Storage.lnk':'kvalah.lnk';
   const desktop=path.join(app.getPath('desktop'),name);
   const menu=path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs',name);
@@ -301,7 +302,7 @@ async function start(){
     width:1280,height:880,minWidth:780,minHeight:580,title:appTitle,icon:iconPath,backgroundColor:'#ffffff',show:false,
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}
   });
-  if(process.platform==='win32')win.setAppDetails({appId:APP_ID,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:['"'+process.execPath+'"',relaunchArgs].filter(Boolean).join(' '),relaunchDisplayName:appTitle});
+  if(process.platform==='win32')win.setAppDetails({appId,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:['"'+process.execPath+'"',relaunchArgs].filter(Boolean).join(' '),relaunchDisplayName:appTitle});
   win.webContents.setWindowOpenHandler(({url})=>{if(/^https?:\/\//i.test(url))shell.openExternal(url);return {action:'deny'};});
   win.webContents.on('will-navigate',(event,url)=>{if(new URL(url).origin!==origin){event.preventDefault();if(/^https?:\/\//i.test(url))shell.openExternal(url);}});
   ipcMain.handle('kvalah:shortcuts',event=>{checkSender(event);return shortcuts();});

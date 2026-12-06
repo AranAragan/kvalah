@@ -39,10 +39,10 @@ try{
   await assert.rejects(server.command({
     op:'storage_enqueue',device,artifact:digest,layout:legacy.layout,
     window:{grant_ms:120_000,lease_ms:135_000,job_ms:270_000},
-  }),{code:'STORAGE_PART_WINDOW'});
+  }),{code:'CONFLICT'});
   assert.deepEqual(await server.command({op:'storage_observations'}),[]);
   assert.equal((await worker.sample()).charged_payload_bytes,0);
-  report.impossible_legacy={layout:legacy.layout,reason:'STORAGE_PART_WINDOW',requests:0,charge:0};
+  report.impossible_legacy={layout:legacy.layout,code:'CONFLICT',requests:0,charge:0};
 
   const plan=await server.command({op:'storage_publish_planned',file,window,goodput_bytes_s:5000,overhead_ms:500});
   assert.equal(plan.chunk_bytes,32*1024);

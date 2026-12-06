@@ -45,7 +45,7 @@ pub fn planned_chunk(
         });
     width.ok_or_else(|| {
         err(
-            ErrorCode::StoragePartWindow,
+            ErrorCode::Conflict,
             "No bounded Storage layout fits the transfer estimate. Measure a small artifact first, or choose another authorized window.",
         )
     })
@@ -55,7 +55,7 @@ pub fn planned_chunk(
 pub fn enforce_part_ceiling(bytes: u64, window_ms: u64, ceiling: Option<u64>) -> Result<()> {
     if ceiling.is_some_and(|rate| part_time_ms(bytes, rate, 0) >= window_ms) {
         return Err(err(
-            ErrorCode::StoragePartWindow,
+            ErrorCode::Conflict,
             "The immutable Storage part cannot fit the grant at the sender rate limit",
         ));
     }
@@ -168,7 +168,7 @@ mod part_tests {
             enforce_part_ceiling(1 << 20, MAX_GRANT_MS, Some(6_560))
                 .unwrap_err()
                 .code,
-            ErrorCode::StoragePartWindow
+            ErrorCode::Conflict
         );
         assert!(enforce_part_ceiling(64 << 10, 10_000, Some(6_560)).is_ok());
         assert!(enforce_part_ceiling(64 << 10, 9_990, Some(6_560)).is_err());
@@ -193,7 +193,7 @@ mod part_tests {
             planned_chunk(MAX_BYTES, window, None, 500)
                 .unwrap_err()
                 .code,
-            ErrorCode::StoragePartWindow
+            ErrorCode::Conflict
         );
     }
 }

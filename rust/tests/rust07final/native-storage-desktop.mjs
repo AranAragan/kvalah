@@ -17,6 +17,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 let app, coordinator;
 const source=process.env.KVALAH_CANDIDATE_SHA??null;
 let stage='startup';
+let lastState;
 
 async function open() {
   app = await launch(executable, { args:['--rust-storage'], env:{ KVALAH_TEST_ROOT:desktop } });
@@ -39,7 +40,11 @@ async function request(route, body, expected = 200) {
   return response.body;
 }
 
-const compute = (route, body, expected) => request('/api/compute/v2/' + route, body, expected);
+async function compute(route, body, expected) {
+  const value=await request('/api/compute/v2/'+route, body, expected);
+  if(route==='state')lastState=value;
+  return value;
+}
 
 async function close() {
   const { pid } = await request('/api/runtime/ownership');
@@ -176,7 +181,12 @@ try {
     pause_and_resume:true, revoke:true, transfers:[first,afterToggle,second],
   }, null, 2) + '\n');
 } catch(error) {
-  await fs.writeFile(report, JSON.stringify({ status:'FAIL', source, stage, error:error.message }, null, 2)+'\n');
+  await fs.writeFile(report, JSON.stringify({
+    status:'FAIL',source,stage,error:error.message,available_ram_bytes:os.freemem(),
+    feature_enabled:lastState?.feature_enabled,participation:lastState?.participation,
+    manual_pause:lastState?.manual_pause,worker:lastState?.worker,
+    governor:lastState?.governor?.decision,
+  },null,2)+'\n');
   throw error;
 } finally {
   app?.quit();

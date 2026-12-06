@@ -616,7 +616,7 @@ impl Coordinator {
             if enforce_part_ceiling(
                 state.job.layout.chunk_bytes.min(state.job.layout.bytes), state.grant_ms, ceiling
             ).is_err() {
-                return Ok((json!({"task":null,"admission":{"reason":ErrorCode::StoragePartWindow,
+                return Ok((json!({"task":null,"admission":{"reason":"STORAGE_PART_WINDOW",
                     "deadline":state.job.deadline,"part_ceiling_bytes_s":ceiling}}), None));
             }
             if state.session.as_ref() != Some(&session) {

@@ -536,8 +536,9 @@ impl DesktopCompute {
     }
 
     pub(in crate::http) async fn restore_storage(&self, app: &App) {
-        if self.transfer_identity.is_some()
-            && let Err(error) = self.reconcile_storage(app).await
+        let mut state = self.inner.lock().await;
+        if state.preferences.participation.storage_allowed()
+            && let Err(error) = self.reconcile_participation(app, &mut state).await
         {
             eprintln!(
                 "Native Worker restore: {}",
