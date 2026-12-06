@@ -32,6 +32,7 @@ const mlx={format:'kvalah-mlx-conversion/1',profile_id:lane,variant_id:'mlx-4bit
     quantization:{mode:'affine',bits:4,group_size:64}}};
 const runtime={os:'win32',os_version:'11',python:'3.12.10',mlx:null,torch:'2.9.1+cu128',sidecar:'0.4.0',kvalah:'v0.10.0-fusion.1.dev.8'};
 const runtimeEvidence={protocol:1,backend:'cuda',fingerprint:sha256('synthetic remote evaluation interpreter'),runtime};
+const cudaDeviceUuid='a0123456-0123-0123-0123-0123456789ab';
 const gb=2**30,guard=new AbortController();
 const cases=[];
 let server,client;
@@ -62,7 +63,7 @@ try {
   const pair=await server.command({op:'pair'});
   const keys=newKeyPair();
   const identity={device_id:'dev-'+'1'.repeat(32),private_key:keys.privateKey,public_key:keys.publicKey};
-  const caps={runtime,backend:'cuda',fusion_evaluation_v1:true,fusion_reliable_v1:true,preflight_ok:true,
+  const caps={runtime,backend:'cuda',cuda_device_uuid:cudaDeviceUuid,fusion_evaluation_v1:true,fusion_reliable_v1:true,preflight_ok:true,
     preflight_max_length:256,runtime_check:{evidence:runtimeEvidence,app_version:runtime.kvalah,checked_at:Date.now()},
     variants:[{profile_id:lane,variant_id:'cuda-nf4',files_digest:BF16}]};
   const connection=await pairWithCoordinator({pairing:pairingString({...server,code:pair.code}),identity,alias:'Node evaluation fixture',capabilities:caps});
@@ -73,7 +74,7 @@ try {
   let session=(await client.post('/v2/devices/session',{})).session_id;
   async function heartbeat(){
     await client.post('/v2/devices/heartbeat',{session_id:session,status:{state:'IDLE',eligible:true},capabilities:caps,metrics:{
-      fusion_opt_in:1,ram_available_bytes:10*gb,vram_free_bytes:8*gb,vram_total_bytes:12*gb,temperature_c:52,
+      fusion_opt_in:1,cuda_device_uuid:cudaDeviceUuid,ram_available_bytes:10*gb,vram_free_bytes:8*gb,vram_total_bytes:12*gb,temperature_c:52,
       ram_sample_age_ms:0,gpu_sample_age_ms:0,fusion_duty_pct:25,fusion_ram_reserve_bytes:gb,fusion_vram_reserve_bytes:gb,
       fusion_cache_bytes:2*gb,traffic_remaining:gb}});
   }
@@ -82,7 +83,7 @@ try {
   fs.mkdirSync(path.join(workerRoot,'tasks'),{recursive:true});
   const outbox=createOutbox(path.join(workerRoot,'outbox'));
   const memory=()=>({ram_available_bytes:10*gb,ram_observed_at:Date.now(),memory_pressure:'normal',
-    gpu:{observed_at:Date.now(),temperature_c:52,memory_free_bytes:8*gb,memory_total_bytes:12*gb}});
+    gpu:{observed_at:Date.now(),cuda_device_uuid:cudaDeviceUuid,temperature_c:52,memory_free_bytes:8*gb,memory_total_bytes:12*gb}});
   const governor={policy:{fusion_training:true,cache_limit_gib:1,min_free_ram_gib:1,min_free_vram_gib:1},get sensors(){return memory();}};
   let job,dropAck=false,receiptCalls=0,executions=0;
   const transport={
