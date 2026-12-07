@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn stale_and_replayed_links_report_the_rejected_sample_without_raising_the_rate() {
-        let pacer = TrafficController::new(50_000_000, Pacing::Automatic).unwrap();
+        let pacer = TrafficController::automatic();
         let observe = |stamp, age, rtt| {
             pacer.observe_link(LinkObservation {
                 source: "worker",
