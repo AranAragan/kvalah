@@ -1,5 +1,6 @@
 use crate::{
-    FaultPoint, Result, Runtime, Worker, failure, sample_latency, task::Task, wire::wall_ms,
+    FaultPoint, Result, Runtime, WORK_LANE, WorkLane, Worker, failure, sample_latency, task::Task,
+    wire::wall_ms,
 };
 use kvalah_core::{ErrorCode, RuntimeFingerprint, Sha256Digest, Timestamp};
 use kvalah_governor::{Demand, PermitRequest, Phase, ResourcePermit, Resources};
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -37,20 +38,21 @@ impl LaneRetry {
         }
     }
 
-    fn ready(&self) -> bool {
-        self.due <= tokio::time::Instant::now()
-    }
-
     fn record(&mut self, worker: &Worker, result: Result<u64>) {
         let delay = match result {
             Ok(delay) => {
                 self.failures = 0;
+                worker.lane_update(|lane| {
+                    lane.last_error = None;
+                    lane.retry_at_ms = None;
+                });
                 delay
             }
             Err(error) => {
                 worker.note_error(&error);
                 let delay = 250 << self.failures.min(5);
                 self.failures = self.failures.saturating_add(1);
+                worker.lane_update(|lane| lane.retry_at_ms = Some(wall_ms().saturating_add(delay)));
                 delay
             }
         };
@@ -154,73 +156,93 @@ impl Lease {
 }
 
 impl Worker {
-    pub(crate) async fn run_work(&self) {
-        let python = AsyncMutex::new(());
-        if self.config.python.as_os_str().is_empty()
-            || (self.config.fusion_model.is_some() && self.training.is_none())
-            || (self.config.evaluation_model.is_some() && self.evaluation.is_none())
+    pub(crate) async fn run_work(self: &Arc<Self>) -> Result<()> {
+        let python = Arc::new(AsyncMutex::new(()));
+        let mut roles = tokio::task::JoinSet::new();
+        for lane in [WorkLane::Storage, WorkLane::Delivery, WorkLane::Compute] {
+            let worker = self.clone();
+            let python = python.clone();
+            roles.spawn(async move {
+                WORK_LANE
+                    .scope(lane, worker.dispatch_role(lane, &python))
+                    .await;
+            });
+        }
+        if !self.config.python.as_os_str().is_empty()
+            && (self.config.fusion_model.is_none() || self.training.is_some())
+            && (self.config.evaluation_model.is_none() || self.evaluation.is_some())
         {
-            self.dispatch_work(&python).await;
-        } else {
-            // The probe and compute jobs share a Sidecar ownership lane.
-            // Storage has its own authority and never waits for that lane.
-            tokio::join!(self.dispatch_work(&python), self.run_runtime_probe(&python));
+            let worker = self.clone();
+            roles.spawn(async move { worker.run_runtime_probe(&python).await });
+        }
+        let mut panicked = false;
+        while let Some(result) = roles.join_next().await {
+            if result.is_err() {
+                panicked = true;
+                self.stop();
+            }
+        }
+        if panicked {
+            return Err(failure(
+                ErrorCode::Internal,
+                "Worker role terminated without quiescing",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn dispatch_role(&self, lane: WorkLane, python: &AsyncMutex<()>) {
+        let mut retry = LaneRetry::new();
+        while !self.stop.is_cancelled() {
+            let result = match lane {
+                WorkLane::Storage if self.snapshot().storage_ready => self
+                    .admitted_work(true)
+                    .await
+                    .map(|next| next.unwrap_or(1_000)),
+                WorkLane::Delivery => self.drain_results().await,
+                WorkLane::Compute => {
+                    if let Ok(_python) = python.try_lock()
+                        && self.snapshot().ready
+                    {
+                        self.admitted_work(false)
+                            .await
+                            .map(|next| next.unwrap_or(1_000))
+                    } else {
+                        Ok(500)
+                    }
+                }
+                WorkLane::Storage => Ok(1_000),
+            };
+            retry.record(self, result);
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = tokio::time::sleep_until(retry.due) => {}
+            }
         }
     }
 
-    async fn dispatch_work(&self, python: &AsyncMutex<()>) {
-        let mut training_delivery = LaneRetry::new();
-        let mut evaluation_delivery = LaneRetry::new();
-        let mut storage = LaneRetry::new();
-        let mut compute = LaneRetry::new();
-        while !self.stop.is_cancelled() {
-            if training_delivery.ready() {
-                training_delivery.record(
-                    self,
-                    self.drain_fusion()
-                        .await
-                        .map(|worked| if worked { 250 } else { 1000 }),
-                );
-            }
-            if evaluation_delivery.ready() {
-                evaluation_delivery.record(
-                    self,
-                    self.drain_native_evaluation()
-                        .await
-                        .map(|worked| if worked { 250 } else { 1000 }),
-                );
-            }
-            if storage.ready() {
-                let result = if self.snapshot().storage_ready {
-                    self.admitted_work(true)
-                        .await
-                        .map(|next| next.unwrap_or(1_000))
-                } else {
-                    Ok(1_000)
-                };
-                storage.record(self, result);
-            }
-            if compute.ready() {
-                let result = if let Ok(_python) = python.try_lock()
-                    && self.snapshot().ready
-                {
-                    self.admitted_work(false)
-                        .await
-                        .map(|next| next.unwrap_or(1_000))
-                } else {
-                    Ok(500)
-                };
-                compute.record(self, result);
-            }
-            let due = training_delivery
-                .due
-                .min(evaluation_delivery.due)
-                .min(storage.due)
-                .min(compute.due);
-            tokio::select! {
-                _=self.stop.cancelled()=>return,
-                _=tokio::time::sleep_until(due)=>{},
-            }
+    async fn drain_results(&self) -> Result<u64> {
+        let worked = if self.evaluation_outbox.is_some() {
+            self.drain_native_evaluation().await?
+        } else {
+            self.drain_fusion().await?
+        };
+        if !worked {
+            self.phase("IDLE", None);
+        }
+        Ok(if worked { 250 } else { 1_000 })
+    }
+
+    pub(super) async fn transfer_slot(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        // One FIFO slot bounds in-flight Data from this profile. Control uses
+        // its own channel and no role holds the slot across retry backoff.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(failure(ErrorCode::Stopped, "data role was cancelled")),
+            permit = self.data_slot.acquire() => permit.map_err(|_| failure(ErrorCode::Stopped, "data slot closed")),
         }
     }
 
@@ -231,10 +253,14 @@ impl Worker {
                 let refresh = {
                     let state = self.state.lock().unwrap();
                     state.snapshot.connected
+                        && (self.evaluation.is_none()
+                            || !self.native_evaluation_stop.is_cancelled())
                         && state.snapshot.python_pid.is_none()
                         && !state.runtime_fresh(wall_ms())
                 };
-                if refresh && let Err(error) = self.probe().await {
+                if refresh
+                    && let Err(error) = self.fenced(Workload::ModelLoading, self.probe()).await
+                {
                     self.probe_error(&error);
                     delay = Duration::from_secs(5);
                 }
@@ -249,6 +275,8 @@ impl Worker {
     async fn admitted_work(&self, storage: bool) -> Result<Option<u64>> {
         let workload = if storage {
             Workload::ModelTransfer
+        } else if self.evaluation.is_some() {
+            Workload::Evaluation
         } else {
             Workload::Training
         };
@@ -268,10 +296,15 @@ impl Worker {
                 .decide(self.moment(), Phase::Admission, false, None)
                 .run
             {
-                state.snapshot.phase = "PAUSED".into();
+                self.lane_update_with(&mut state, |lane| lane.phase = "PAUSED".into());
                 return Ok(Some(500));
             }
         }
+        let _slot = if storage {
+            Some(self.transfer_slot(&self.storage_stop).await?)
+        } else {
+            None
+        };
         let execute = async {
             if storage {
                 self.work_storage().await
@@ -290,7 +323,15 @@ impl Worker {
         let Some(fence) = self.execution_fence.get() else {
             return execute.await.map(Some);
         };
-        let permit = match fence(workload) {
+        let fence = fence.clone();
+        let permit = match tokio::task::spawn_blocking(move || fence(workload))
+            .await
+            .map_err(|_| {
+                failure(
+                    ErrorCode::Unavailable,
+                    "Desktop ownership acquisition stopped",
+                )
+            })? {
             Ok(permit) => permit,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(_) => {
@@ -307,12 +348,15 @@ impl Worker {
                 "Python did not confirm quiescence",
             ));
         }
-        permit.quiesced().map_err(|_| {
-            failure(
+        if !matches!(
+            tokio::task::spawn_blocking(move || permit.quiesced()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(failure(
                 ErrorCode::Unavailable,
                 "Desktop execution ownership could not be released",
-            )
-        })?;
+            ));
+        }
         result.map(Some)
     }
 
@@ -369,6 +413,37 @@ impl Worker {
         state.snapshot.runtime_error = Some(error.code().into());
     }
 
+    pub(super) fn shared_cpu_budget(&self) -> u64 {
+        (self.config.capacity.cpu_millicores * u64::from(self.config.policy.cpu_target_pct) / 100)
+            .max(1)
+    }
+
+    pub(super) fn transfer_cpu_budget(&self) -> u64 {
+        (self.shared_cpu_budget() / 5).max(1)
+    }
+
+    pub(super) fn shared_ram_limit(&self, state: &mut crate::State, reserve: u64) -> u64 {
+        let held = state.governor.resources_held();
+        if !held {
+            state.shared_ram_epoch = state.sensors.ram_available_bytes.unwrap_or_default();
+        }
+        let reserve = if held {
+            let policy = state.governor.policy();
+            reserve
+                .max(policy.ram_reserve_bytes())
+                .max(policy.storage_reserve_bytes())
+        } else {
+            reserve
+        };
+        // Each new request checks present free bytes. Use the same combined
+        // budget across active reservations because current free RAM already
+        // reflects any committed buffers for those reservations.
+        self.config
+            .capacity
+            .ram_bytes
+            .min(state.shared_ram_epoch.saturating_sub(reserve))
+    }
+
     async fn work_once(&self) -> Result<u64> {
         #[cfg(feature = "fault-injection")]
         if let Some(fixture) = self.fixture_evaluation.get() {
@@ -387,7 +462,7 @@ impl Worker {
                 .governor
                 .decide(self.moment(), Phase::Admission, false, None);
             if !d.run {
-                state.snapshot.phase = "PAUSED".into();
+                self.lane_update_with(&mut state, |lane| lane.phase = "PAUSED".into());
             }
             d.run
         };
@@ -687,7 +762,12 @@ impl Worker {
     async fn probe(&self) -> Result<()> {
         let epoch = self.state.lock().unwrap().snapshot.connection_epoch;
         let sidecar = self.supervisor().await?;
-        let probe = self.checked_probe(&sidecar, &self.stop).await;
+        let cancel = if self.evaluation.is_some() {
+            &self.native_evaluation_stop
+        } else {
+            &self.stop
+        };
+        let probe = self.checked_probe(&sidecar, cancel).await;
         self.finish_python(sidecar).await?;
         let runtime = probe?;
         let mut state = self.state.lock().unwrap();
@@ -850,12 +930,22 @@ impl Worker {
             busy: false,
         };
         let mut capacity = self.config.capacity;
-        capacity.ram_bytes = capacity
-            .ram_bytes
-            .min(available.unwrap_or(0).saturating_sub(reserve_ram));
+        capacity.cpu_millicores = (capacity.cpu_millicores * u64::from(cpu_budget) / 100).max(1);
+        let shared_evaluation = self.evaluation.is_some();
+        let cpu = if storage && shared_evaluation {
+            self.transfer_cpu_budget()
+        } else {
+            capacity.cpu_millicores
+        };
+        let live_ram_limit = available.unwrap_or(0).saturating_sub(reserve_ram);
+        capacity.ram_bytes = if shared_evaluation {
+            self.shared_ram_limit(&mut state, reserve_ram)
+        } else {
+            capacity.ram_bytes.min(live_ram_limit)
+        };
         let demand = Demand {
             resources: Resources {
-                cpu_millicores: (capacity.cpu_millicores * u64::from(cpu_budget) / 100).max(1),
+                cpu_millicores: cpu,
                 ram_bytes,
                 transfers: u64::from(workload == Workload::ModelTransfer),
                 ..Resources::default()
@@ -1021,11 +1111,11 @@ impl Worker {
                     lease.check(self)?;
                     request.permit_step(step)?;
                     lease.phase.store(COMPUTE, Ordering::Release);
-                    state.snapshot.phase = "TRAINING".into();
+                    self.lane_update_with(&mut state, |lane| lane.phase = "TRAINING".into());
                     waiting = None;
                     step_at = at.monotonic_ms;
                 } else if waiting.is_some() {
-                    state.snapshot.phase = "PAUSED".into();
+                    self.lane_update_with(&mut state, |lane| lane.phase = "PAUSED".into());
                 }
             }
             tokio::select! {

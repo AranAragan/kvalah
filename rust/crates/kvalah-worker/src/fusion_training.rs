@@ -257,6 +257,7 @@ impl Worker {
         if entries.is_empty() {
             return Ok(false);
         }
+        let _slot = self.transfer_slot(&stop).await?;
         entries.sort_by_key(|entry| entry.state == "accepted");
         let delivery = async {
             for entry in entries {

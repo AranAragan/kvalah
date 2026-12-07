@@ -1,5 +1,6 @@
 use super::*;
 use crate::{EvaluationSample, Phase};
+use kvalah_fusion::evaluation::verify_calibration;
 use kvalah_python::{NativeEvaluation, Supervisor};
 use kvalah_storage::EvaluationReservation;
 use kvalah_transport::CancellationToken;
@@ -129,9 +130,11 @@ impl NativeLane {
             || claims["model_variant"] != self.model.variant()
             || claims["source_repo"] != MODEL_REPO
             || claims["source_revision"] != MODEL_REVISION
-            || claims["context"]
-                .as_u64()
-                .is_none_or(|n| n > u64::from(self.model.max_context))
+            || claims["context"].as_u64().is_none_or(|n| {
+                n > u64::from(self.model.max_context)
+                    || worker.local_preflight.get().is_some()
+                        && n != u64::from(self.model.max_context)
+            })
         {
             return Err(failure(
                 ErrorCode::RuntimeMismatch,
@@ -146,6 +149,18 @@ impl NativeLane {
             &runtime.evidence["runtime"],
         )?;
         drop(state);
+        if worker.local_preflight.get().is_some() && claims["operation"] == "evaluate" {
+            let wanted = claims["memory_requirements"]["calibration_id"].as_str();
+            let tested = worker.current_evaluation_calibrations(self)?;
+            if !tested.iter().any(|entry| {
+                Some(entry.id.as_str()) == wanted && entry.profile == claims["memory_profile"]
+            }) {
+                return Err(failure(
+                    ErrorCode::PreflightFailed,
+                    "No fresh approved Evaluation preflight for the signed execution profile",
+                ));
+            }
+        }
         worker.store.pin_evaluation_authority(announced)?;
         Ok(job)
     }
@@ -158,7 +173,10 @@ struct Lease {
     reachable: AtomicBool,
 }
 
-fn evaluation_reservation(job: &Assignment, id: &AssignmentId) -> Result<EvaluationReservation> {
+pub(super) fn evaluation_reservation(
+    job: &Assignment,
+    id: &AssignmentId,
+) -> Result<EvaluationReservation> {
     let f = job.manifest();
     Ok(EvaluationReservation {
         assignment_id: id.clone(),
@@ -175,7 +193,7 @@ impl Lease {
         Self {
             expires: Mutex::new((expires, deadline)),
             progress: Mutex::new(json!({"phase":"DOWNLOADING","rows":0})),
-            stop: worker.stop.child_token(),
+            stop: worker.native_evaluation_stop.child_token(),
             reachable: AtomicBool::new(true),
         }
     }
@@ -229,7 +247,117 @@ impl Observations {
     }
 }
 
+const PREFLIGHT_HISTORY: &str = "native-evaluation-preflights.json";
+const PREFLIGHT_LIMIT: usize = 16;
+const PREFLIGHT_BYTES: usize = 512 << 10;
+
+struct LocalCalibration {
+    id: String,
+    profile: Value,
+}
+
 impl Worker {
+    fn calibration_history(&self) -> Result<Vec<Value>> {
+        let dir = self.store.storage_pause_directory()?;
+        let history = dir
+            .read(PREFLIGHT_HISTORY, PREFLIGHT_BYTES as u64)?
+            .map(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).map_err(|_| invalid()))
+            .transpose()?
+            .unwrap_or_default();
+        if history.len() > PREFLIGHT_LIMIT {
+            return Err(invalid());
+        }
+        Ok(history)
+    }
+
+    fn current_evaluation_calibrations(&self, lane: &NativeLane) -> Result<Vec<LocalCalibration>> {
+        let device = self.device().as_str();
+        let now: Timestamp = self.remote.now().try_into()?;
+        let present = {
+            let state = self.state.lock().unwrap();
+            state
+                .runtime
+                .as_ref()
+                .filter(|_| state.runtime_fresh(wall_ms()))
+                .map(|runtime| runtime.evidence["fingerprint"].clone())
+        };
+        let Some(fingerprint) = present else {
+            return Ok(Vec::new());
+        };
+        let history = self.calibration_history()?;
+        Ok(history
+            .into_iter()
+            .filter_map(|envelope| {
+                let proof = verify_calibration(
+                    &canonical(&envelope).ok()?,
+                    self.remote.public_key(),
+                    device,
+                    now,
+                )
+                .ok()?;
+                let record = proof.record();
+                let profile = &record["profile"];
+                (record["runtime_evidence"]["fingerprint"] == fingerprint
+                    && profile["backend"] == lane.model.backend_name()
+                    && profile["model_sha256"]
+                        .as_str()?
+                        .parse::<Sha256Digest>()
+                        .ok()?
+                        == lane.model.files_digest
+                    && profile["context"].as_u64()? == u64::from(lane.model.max_context))
+                .then(|| LocalCalibration {
+                    id: proof.id().to_string(),
+                    profile: profile.clone(),
+                })
+            })
+            .collect())
+    }
+
+    pub(super) fn remember_evaluation_preflight(
+        &self,
+        envelope: &Value,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if self.local_preflight.get().is_none()
+            || self.evaluation.is_none()
+            || envelope["record"]["method"] != "fusion-evaluation-cold-warm-v1"
+        {
+            return Ok(());
+        }
+        let now = self.remote.now();
+        if envelope["record"]["expires_at"]
+            .as_u64()
+            .is_some_and(|end| end <= now)
+        {
+            return Ok(());
+        }
+        let verified = verify_calibration(
+            bytes,
+            self.remote.public_key(),
+            self.device().as_str(),
+            now.try_into()?,
+        )?;
+        let mut history = self.calibration_history()?;
+        history.retain(|record| {
+            record["record"]["profile"] != verified.record()["profile"]
+                && record["record"]["expires_at"]
+                    .as_u64()
+                    .is_some_and(|end| end > now)
+        });
+        if history.len() == PREFLIGHT_LIMIT {
+            history.remove(0);
+        }
+        history.push(envelope.clone());
+        let data = serde_json::to_vec(&history).map_err(|_| invalid())?;
+        if data.len() > PREFLIGHT_BYTES {
+            return Err(invalid());
+        }
+        self.store
+            .storage_pause_directory()?
+            .replace(PREFLIGHT_HISTORY, &data)?;
+        Ok(())
+    }
+
     pub(crate) fn evaluation_sample(&self, lane: &NativeLane) -> Result<EvaluationSample> {
         let uuid = self
             .state
@@ -244,6 +372,7 @@ impl Worker {
     pub(crate) async fn work_native_evaluation(&self, lane: &NativeLane) -> Result<u64> {
         let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
         if outbox.recover_evaluation(self.remote.now())? || !outbox.pending()?.is_empty() {
+            self.phase("AWAITING_DELIVERY", None);
             return Ok(500);
         }
         if !self.remote.evaluation.load(Ordering::Acquire) {
@@ -263,17 +392,51 @@ impl Worker {
             self.phase("PAUSED", None);
             return Ok(500);
         }
-        let reply = self.remote.post(&format!("{BASE}/claim"),
-            json!({"session_id":session,"protocol_version":1,"consent":true,"backend":lane.model.backend,
-                "model_sha256":lane.model.files_digest,"available_bytes":self.available_transfer()}),
-            &self.stop).await?;
+        let mut request = json!({"session_id":session,"protocol_version":1,"consent":true,
+            "backend":lane.model.backend,"model_sha256":lane.model.files_digest,"available_bytes":self.available_transfer()});
+        let requires_preflight = self.local_preflight.get().is_some();
+        let mut needs_preflight = false;
+        if requires_preflight {
+            let current = self.current_evaluation_calibrations(lane)?;
+            needs_preflight = current.is_empty();
+            request["calibration_ids"] =
+                json!(current.iter().map(|entry| &entry.id).collect::<Vec<_>>());
+            request["evaluation_context"] = json!(lane.model.max_context);
+            self.state.lock().unwrap().snapshot.evaluation_preflights = current.len();
+        }
+        let reply = self
+            .remote
+            .post(
+                &format!("{BASE}/claim"),
+                request,
+                &self.native_evaluation_stop,
+            )
+            .await?;
+        if requires_preflight {
+            let approved = reply["approved_calibration_ids"]
+                .as_array()
+                .map_or(0, Vec::len);
+            self.state
+                .lock()
+                .unwrap()
+                .snapshot
+                .evaluation_approved_preflights = approved;
+            needs_preflight |= approved == 0;
+        }
         if reply["task"].is_null() {
-            self.phase("IDLE", None);
+            let phase = if needs_preflight {
+                "EVALUATION_PREFLIGHT_REQUIRED"
+            } else {
+                "IDLE"
+            };
+            self.phase(phase, None);
+            self.lane_update(|role| role.progress = reply.get("decision").cloned());
             return Ok(500);
         }
         let job = lane.verify(self, &reply)?;
         let id: AssignmentId = field(&job.manifest()["assignment_id"])?;
         self.phase("PREPARING", Some(id.to_string()));
+        self.lane_update(|role| role.generation = job.manifest()["lease_expires_at"].as_u64());
         let result = self.native_evaluation(lane, &job, &id, &session).await;
         match result {
             Ok(_) => {
@@ -281,7 +444,12 @@ impl Worker {
                 Ok(250)
             }
             Err(error) => {
-                if !matches!(error.code(), "LEASE_EXPIRED" | "STALE") {
+                let binding = evaluation_reservation(&job, &id)?;
+                // A recoverable local publication error does not relinquish
+                // a completed assignment. Delivery rechecks live authority.
+                if !matches!(error.code(), "LEASE_EXPIRED" | "STALE")
+                    && matches!(outbox.has_ready_evaluation(&binding), Ok(false))
+                {
                     let reason = if error.code() == "PAUSED" {
                         "WORKER_STOPPED"
                     } else {
@@ -303,8 +471,7 @@ impl Worker {
                         && self.session().is_ok_and(|active| active == session)
                         && self.snapshot().python_pid.is_none()
                     {
-                        outbox
-                            .cancel_evaluation_reservation(&evaluation_reservation(&job, &id)?)?;
+                        outbox.cancel_evaluation_reservation(&binding)?;
                     }
                 }
                 self.phase("ERROR_RECOVERABLE", None);
@@ -326,16 +493,29 @@ impl Worker {
         };
         let session = self.session()?;
         let job = entry.key.to_string();
+        let stop = &self.native_evaluation_stop;
+        let saved: Value =
+            serde_json::from_slice(&outbox.record(entry.key)?).map_err(|_| invalid())?;
+        self.phase(
+            "UPLOADING",
+            saved["task"]["task_id"].as_str().map(str::to_owned),
+        );
+        self.lane_update(|role| {
+            role.generation = saved["assignment_binding"]["generation"].as_u64();
+            role.progress = Some(json!({"bytes":entry.bytes,"status":"PENDING_ACK"}));
+        });
+        let _slot = self.transfer_slot(stop).await?;
         let buffer = (8 << 20) + 4 * entry.bytes.min(MIB);
         self.fenced(
             kvalah_scheduler::Workload::ModelTransfer,
             self.with_delivery_permit(
                 &job,
                 buffer,
-                self.deliver_evaluation(outbox, &session, entry),
+                self.deliver_evaluation(outbox, &session, entry, stop),
             ),
         )
         .await?;
+        self.phase("IDLE", None);
         Ok(true)
     }
 
@@ -355,7 +535,7 @@ impl Worker {
             .post(
                 &format!("{BASE}/{id}/renew"),
                 json!({"session_id":session,"phase":"DOWNLOADING","rows":0}),
-                &self.stop,
+                &self.native_evaluation_stop,
             )
             .await?;
         let expires = self.evaluation_expiry(&ack, f)?;
@@ -371,6 +551,7 @@ impl Worker {
         let lease = Lease::new(self, expires);
         let reserved = lease.remaining(self).and_then(|_| {
             outbox.reserve_evaluation(&reservation, self.remote.now())?;
+            outbox.mark_evaluation_running(&reservation)?;
             Ok(())
         });
         if let Err(error) = reserved {
@@ -406,7 +587,7 @@ impl Worker {
             started.elapsed(),
             self.remote.now(),
         )?;
-        self.journal_evaluation(outbox, job, id, record, Some(&reservation))
+        self.journal_evaluation(outbox, job, id, record, &reservation)
     }
 
     async fn keep_evaluation(
@@ -422,6 +603,7 @@ impl Worker {
                 _ = tokio::time::sleep(Duration::from_millis((remaining / 3).clamp(100, 8_000))) => {}
             }
             let mut progress = lease.progress.lock().unwrap().clone();
+            self.lane_update(|role| role.progress = Some(progress.clone()));
             progress["session_id"] = json!(session);
             let renewed = self
                 .remote
@@ -474,6 +656,7 @@ impl Worker {
         let python = self
             .native_evaluation_supervisor(lane, scratch.path().to_path_buf())
             .await?;
+        self.state.lock().unwrap().snapshot.evaluation_invocations += 1;
         let result = self
             .evaluate_with(&python, lane, job, lease, permit, &directory)
             .await;
@@ -491,6 +674,9 @@ impl Worker {
     ) -> Result<()> {
         let f = job.manifest();
         for artifact in f["artifacts"].as_array().ok_or_else(invalid)? {
+            let _slot = self.transfer_slot(&lease.stop).await?;
+            lease.remaining(self)?;
+
             let (slot, name) = evaluation_artifact(&artifact["kind"])?;
             let layout: StreamLayout = field(
                 &json!({"sha256":artifact["sha256"],"bytes":artifact["bytes"],

@@ -110,7 +110,18 @@ pub(crate) fn conversion(model: &Model) -> Result<&Value> {
 }
 
 fn source_tokenizer(proof: &Value) -> Option<Sha256Digest> {
-    let files = proof["source"]["files"].as_array()?;
+    tokenizer_inventory(proof["source"]["files"].as_array()?)
+}
+
+fn official_tokenizer(model: &Model) -> Option<Sha256Digest> {
+    let files = &model.manifest["file_list"];
+    if sha256(&canonical(files).ok()?) != model.digest {
+        return None;
+    }
+    tokenizer_inventory(files.as_array()?)
+}
+
+fn tokenizer_inventory(files: &[Value]) -> Option<Sha256Digest> {
     let mut bytes = Vec::new();
     for name in TOKENIZER_NAMES {
         if let Some(file) = files.iter().find(|f| f["path"] == name) {
@@ -538,7 +549,12 @@ fn model_plan(
         }
         Some(e.checkpoint.as_ref().ok_or_else(mismatched)?.hash)
     } else {
-        if local.and_then(source_tokenizer) != Some(data.tokenizer) {
+        let tokenizer = if mlx {
+            local.and_then(source_tokenizer)
+        } else {
+            official_tokenizer(official_model).or_else(|| local.and_then(source_tokenizer))
+        };
+        if tokenizer != Some(data.tokenizer) {
             return Err(mismatched());
         }
         None

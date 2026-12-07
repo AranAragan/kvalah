@@ -844,6 +844,10 @@ impl Governor {
         )
     }
 
+    pub fn resources_held(&self) -> bool {
+        self.broker.busy()
+    }
+
     /// Called by a local interactive dispatcher. Busy reservations are kept
     /// until their runtime has acknowledged release of the underlying resource.
     pub fn request_yield(&mut self, priority: u8) -> usize {

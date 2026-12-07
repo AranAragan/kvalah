@@ -24,6 +24,7 @@ use kvalah_protocol::{
 use kvalah_scheduler::{DeviceSnapshot, MemoryPressure, Requirement, Workload};
 use kvalah_security::{EnvelopeKind, EvaluationScope, PublicIdentity, verify_envelope};
 use kvalah_storage::{FileOutbox, OutboxEntry, StreamLayout};
+use kvalah_transport::CancellationToken;
 #[cfg(feature = "fault-injection")]
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -227,10 +228,14 @@ impl Worker {
             return Ok(2_000);
         }
         let session = self.session()?;
+        let recovery = lane.outbox.recover_evaluation(self.remote.now())?;
         if let Some(entry) = lane.outbox.pending()?.into_iter().next() {
-            self.deliver_evaluation(&lane.outbox, &session, entry)
+            self.deliver_evaluation(&lane.outbox, &session, entry, &self.stop)
                 .await?;
             return Ok(250);
+        }
+        if recovery {
+            return Ok(500);
         }
         if !self
             .state
@@ -257,7 +262,7 @@ impl Worker {
             .await;
         match result {
             Ok(Some(entry)) => {
-                self.deliver_evaluation(&lane.outbox, &session, entry)
+                self.deliver_evaluation(&lane.outbox, &session, entry, &self.stop)
                     .await?
             }
             Ok(None) => {}
@@ -268,14 +273,20 @@ impl Worker {
                     code => code,
                 };
                 eprintln!("evaluation fixture stopped for {id}: {error:?}");
-                let _ = self
-                    .remote
-                    .post(
-                        &format!("{BASE}/{id}/release"),
-                        json!({"session_id":session,"reason":reason}),
-                        &self.stop,
-                    )
-                    .await;
+                let binding = native::evaluation_reservation(&assignment, &id)?;
+                if matches!(lane.outbox.has_ready_evaluation(&binding), Ok(false)) {
+                    let released = self
+                        .remote
+                        .post(
+                            &format!("{BASE}/{id}/release"),
+                            json!({"session_id":session,"reason":reason}),
+                            &self.stop,
+                        )
+                        .await;
+                    if released.is_ok() {
+                        lane.outbox.cancel_evaluation_reservation(&binding)?;
+                    }
+                }
                 return Err(error);
             }
         }
@@ -287,6 +298,7 @@ impl Worker {
         outbox: &FileOutbox,
         session: &SessionId,
         entry: OutboxEntry,
+        stop: &CancellationToken,
     ) -> Result<()> {
         let invalid = || failure(ErrorCode::HashMismatch, "saved evaluation receipt changed");
         if entry.bytes > MIB {
@@ -327,7 +339,7 @@ impl Worker {
         }
         let status = self
             .remote
-            .get(&status_path(&id, "status", session), &self.stop)
+            .get(&status_path(&id, "status", session), stop)
             .await?;
         if status["assignment_id"] != id.as_str()
             || status["evaluation_id"] != record["evaluation_id"]
@@ -343,7 +355,7 @@ impl Worker {
                 let active = self.session.lock().unwrap();
                 if !active.as_ref().is_some_and(|s| {
                     &s.session_id == session && s.state == crate::Registration::Active
-                }) || self.stop.is_cancelled()
+                }) || stop.is_cancelled()
                 {
                     return Err(failure(
                         ErrorCode::SessionSuperseded,
@@ -354,7 +366,7 @@ impl Worker {
                 return Ok(());
             }
             Some("LEASED") => {
-                if self.session()? != *session {
+                if stop.is_cancelled() || self.session()? != *session {
                     return Err(failure(
                         ErrorCode::SessionSuperseded,
                         "evaluation authority changed during status request",
@@ -366,7 +378,7 @@ impl Worker {
                     .post(
                         &format!("{BASE}/{id}/receipt"),
                         json!({"session_id":session,"envelope":envelope}),
-                        &self.stop,
+                        stop,
                     )
                     .await?;
                 if self.inject_fault(FaultPoint::AfterCommit) {
@@ -376,6 +388,22 @@ impl Worker {
             }
             _ => return Err(invalid()),
         };
+        let active = self.session.lock().unwrap();
+        if stop.is_cancelled()
+            || !active.as_ref().is_some_and(|active| {
+                &active.session_id == session && active.state == crate::Registration::Active
+            })
+        {
+            return Err(failure(
+                ErrorCode::SessionSuperseded,
+                "Evaluation delivery authority changed",
+            ));
+        }
+        if observed["status"] == "COMPLETE"
+            && observed["receipt_sha256"] == json!(entry.payload_sha256)
+        {
+            self.remember_evaluation_preflight(&envelope, &bytes)?;
+        }
         outbox.acknowledge_evaluation(entry.key, &observed, Timestamp::try_from(wall_ms())?)?;
         self.state.lock().unwrap().snapshot.committed += 1;
         Ok(())
@@ -401,15 +429,22 @@ impl Worker {
             .await?;
         let expiry = self.evaluation_expiry(&renewal, f)?;
         let permit = self.reserve_evaluation(f, id, expiry, 256)?;
-        let result = self
-            .run_evaluation_fixture(job, session, id, expiry, &permit, started)
-            .await;
+        let binding = native::evaluation_reservation(job, id)?;
+        let result = async {
+            lane.outbox
+                .reserve_evaluation(&binding, self.remote.now())?;
+            lane.outbox.mark_evaluation_running(&binding)?;
+            self.state.lock().unwrap().snapshot.evaluation_invocations += 1;
+            self.run_evaluation_fixture(job, session, id, expiry, &permit, started)
+                .await
+        }
+        .await;
         self.state
             .lock()
             .unwrap()
             .governor
             .release_quiesced(&permit);
-        self.journal_evaluation(&lane.outbox, job, id, result?, None)
+        self.journal_evaluation(&lane.outbox, job, id, result?, &binding)
     }
 
     fn journal_evaluation(
@@ -418,7 +453,7 @@ impl Worker {
         job: &Assignment,
         id: &AssignmentId,
         record: Value,
-        reservation: Option<&kvalah_storage::EvaluationReservation>,
+        reservation: &kvalah_storage::EvaluationReservation,
     ) -> Result<Option<OutboxEntry>> {
         let f = job.manifest();
         let envelope = self.remote.sign_evaluation(record)?;
@@ -442,10 +477,20 @@ impl Worker {
             "assignment_binding":{"sha256":sha256(&canonical(f)?),"generation":f["lease_expires_at"]},
             "bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
         let metadata = canonical(&metadata)?;
-        let entry = match reservation {
-            Some(reservation) => outbox.put_reserved_evaluation(reservation, &metadata, &bytes)?,
-            None => outbox.put(&metadata, bytes.as_slice())?,
-        };
+        let entry = outbox.put_reserved_evaluation_before_publish(
+            reservation,
+            &metadata,
+            &bytes,
+            || {
+                if self.inject_fault(FaultPoint::EvaluationBeforeMetadata) {
+                    return Err(kvalah_core::KvalahError::new(
+                        ErrorCode::Unavailable,
+                        "evaluation metadata publication interrupted after receipt sync",
+                    ));
+                }
+                Ok(())
+            },
+        )?;
         if self.inject_fault(FaultPoint::AfterJournal) {
             return Ok(None);
         }
@@ -477,6 +522,13 @@ impl Worker {
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
+        let shared = self.evaluation.is_some();
+        let mut capacity = self.config.capacity;
+        if shared {
+            let reserve = state.governor.policy().ram_reserve_bytes();
+            capacity.ram_bytes = self.shared_ram_limit(&mut state, reserve);
+            capacity.cpu_millicores = self.shared_cpu_budget();
+        }
         let s = &state.sensors;
         let ram = field(&f["memory_requirements"]["ram_bytes"])?;
         let vram = field(&f["memory_requirements"]["vram_bytes"])?;
@@ -547,7 +599,14 @@ impl Worker {
         };
         let demand = Demand {
             resources: Resources {
-                cpu_millicores: 100,
+                cpu_millicores: if shared {
+                    capacity
+                        .cpu_millicores
+                        .saturating_sub(self.transfer_cpu_budget())
+                        .max(1)
+                } else {
+                    100
+                },
                 gpu_slots: 1,
                 ram_bytes: ram,
                 vram_bytes: vram,
@@ -567,7 +626,7 @@ impl Worker {
                     + expiry.saturating_sub(self.remote.now()).min(120_000),
             },
             demand,
-            self.config.capacity,
+            capacity,
             at,
         )?)
     }

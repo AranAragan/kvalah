@@ -104,6 +104,7 @@ pub enum FaultPoint {
     AfterPart,
     AfterCommit,
     StorageCompleteAckLoss,
+    EvaluationBeforeMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +136,57 @@ pub struct Config {
     pub unix_guard: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct LaneSnapshot {
+    pub phase: String,
+    pub assignment: Option<String>,
+    pub generation: Option<u64>,
+    pub progress: Option<Value>,
+    pub last_error: Option<String>,
+    pub retry_at_ms: Option<u64>,
+}
+
+impl Default for LaneSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: "IDLE".into(),
+            assignment: None,
+            generation: None,
+            progress: None,
+            last_error: None,
+            retry_at_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Lanes {
+    pub storage: LaneSnapshot,
+    pub delivery: LaneSnapshot,
+    pub compute: LaneSnapshot,
+}
+
+#[derive(Clone, Copy)]
+enum WorkLane {
+    Storage,
+    Delivery,
+    Compute,
+}
+
+impl WorkLane {
+    fn get_mut(self, lanes: &mut Lanes) -> &mut LaneSnapshot {
+        match self {
+            Self::Storage => &mut lanes.storage,
+            Self::Delivery => &mut lanes.delivery,
+            Self::Compute => &mut lanes.compute,
+        }
+    }
+}
+
+tokio::task_local! {
+    static WORK_LANE: WorkLane;
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Snapshot {
     pub live: bool,
@@ -147,6 +199,7 @@ pub struct Snapshot {
     pub registration: Option<Registration>,
     pub phase: String,
     pub active_task: Option<String>,
+    pub lanes: Lanes,
     pub last_error: Option<String>,
     pub retry_at_ms: Option<u64>,
     pub connection_failures: u64,
@@ -160,6 +213,10 @@ pub struct Snapshot {
     pub python_pid: Option<u32>,
     pub optimizer_steps: u64,
     pub training_invocations: u64,
+    pub evaluation_invocations: u64,
+    pub evaluation_preflights: usize,
+    pub evaluation_approved_preflights: usize,
+    pub evaluation_sensor_reason: Option<String>,
     pub resumed_steps: u64,
     pub accepted: u64,
     pub committed: u64,
@@ -201,6 +258,7 @@ struct Runtime {
 struct State {
     snapshot: Snapshot,
     governor: Governor,
+    shared_ram_epoch: u64,
     sensors: Sensors,
     runtime: Option<Runtime>,
 }
@@ -229,6 +287,8 @@ pub struct Worker {
     started: AtomicBool,
     execution_fence: std::sync::OnceLock<ExecutionFence>,
     local_preflight: std::sync::OnceLock<(kvalah_core::Sha256Digest, u16)>,
+    native_evaluation_stop: CancellationToken,
+    data_slot: tokio::sync::Semaphore,
     clock: Instant,
     charged_payload_bytes: AtomicU64,
     training: Option<fusion_training::Lane>,
@@ -369,6 +429,8 @@ impl Worker {
             fusion_consent: Mutex::new(consent.then(|| stop.child_token())),
             storage_opt_in: AtomicBool::new(config.storage_opt_in),
             storage_stop: stop.child_token(),
+            native_evaluation_stop: stop.child_token(),
+            data_slot: tokio::sync::Semaphore::new(1),
             storage_delivery: storage_delivery::Observation::default(),
             #[cfg(feature = "fault-injection")]
             prove_storage_expiry: AtomicBool::new(false),
@@ -382,6 +444,7 @@ impl Worker {
                     ..Snapshot::default()
                 },
                 governor,
+                shared_ram_epoch: 0,
                 sensors: Sensors::default(),
                 runtime: None,
             }),
@@ -400,6 +463,10 @@ impl Worker {
             #[cfg(feature = "fault-injection")]
             fixture_evaluation: std::sync::OnceLock::new(),
         }))
+    }
+
+    pub fn native_evaluation_configured(&self) -> bool {
+        self.evaluation.is_some()
     }
 
     pub fn device(&self) -> &DeviceId {
@@ -444,8 +511,19 @@ impl Worker {
     fn checked_context(&self, evidence: Option<&Value>) -> Option<u16> {
         if let Some(lane) = &self.evaluation {
             return evidence
-                .is_some_and(|value| value["backend"] == json!(lane.model.backend))
-                .then_some(lane.model.max_context);
+                .filter(|value| value["backend"] == json!(lane.model.backend))
+                .and_then(|value| match self.local_preflight.get() {
+                    Some((fingerprint, context))
+                        if value["fingerprint"]
+                            .as_str()
+                            .and_then(|digest| digest.parse().ok())
+                            == Some(*fingerprint) =>
+                    {
+                        Some(lane.model.max_context.min(*context))
+                    }
+                    None => Some(lane.model.max_context),
+                    _ => None,
+                });
         }
         self.local_preflight
             .get()
@@ -518,6 +596,16 @@ impl Worker {
         let mut result = state.snapshot.clone();
         result.storage_delivery = self.storage_delivery.report();
         result.storage_admission = self.storage_delivery.pending_admission(self.remote.now());
+        if let Some(report) = &result.storage_delivery {
+            let lane = &mut result.lanes.storage;
+            lane.assignment = Some(report.id.to_string());
+            lane.generation = Some(report.generation);
+            lane.progress = Some(json!({"phase":report.phase,"bytes":report.durable_bytes,
+                "total":report.bytes,"verified_parts":report.durable.len()}));
+            if report.error.is_some() {
+                lane.last_error.clone_from(&report.error);
+            }
+        }
         let now = wall_ms();
         if result
             .last_heartbeat_at_ms
@@ -525,8 +613,14 @@ impl Worker {
         {
             result.connected = false;
         }
-        result.ready = result.ready && result.connected && state.runtime_fresh(now);
+        result.ready = result.ready
+            && result.connected
+            && state.runtime_fresh(now)
+            && self.checked_context(result.runtime.as_ref()).is_some()
+            && (self.evaluation.is_none() || !self.native_evaluation_stop.is_cancelled());
+        Self::summarize_lanes(&mut result);
         let at = self.moment();
+        self.observe_storage_memory(state.governor.transfer_buffer_limit(at));
         let transfer = state.governor.signed_storage_decision(at, 0);
         let buffer = result
             .storage_delivery
@@ -543,7 +637,8 @@ impl Worker {
             && state.governor.transfer_decision(at, 0).run
             && (self.remote.training.load(Ordering::Acquire) && self.has_fusion_consent()
                 || self.remote.evaluation.load(Ordering::Acquire)
-                    && self.evaluation_outbox.is_some());
+                    && self.evaluation_outbox.is_some()
+                    && !self.native_evaluation_stop.is_cancelled());
         result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
         result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);
         result.charged_payload_bytes = self.traffic_used();
@@ -564,7 +659,12 @@ impl Worker {
 
     pub fn set_sensors(&self, mut sample: Sensors) {
         if self.evaluation.is_some() {
-            return;
+            // The native Evaluation sampler owns GPU readings. A generic
+            // platform sample still supplies RAM when that sampler is offline.
+            let state = self.state.lock().unwrap();
+            sample.vram_total_bytes = state.sensors.vram_total_bytes;
+            sample.vram_used_bytes = state.sensors.vram_used_bytes;
+            sample.temperature_c = state.sensors.temperature_c;
         }
         if sample.ram_available_bytes.is_some() && sample.ram_observed_at.is_none() {
             sample.ram_observed_at = Some(wall_ms());
@@ -576,6 +676,7 @@ impl Worker {
         let mut state = self.state.lock().unwrap();
         state.governor.set_sensors(sample.clone());
         state.sensors = sample;
+        self.observe_storage_memory(state.governor.transfer_buffer_limit(self.moment()));
     }
 
     pub fn enable_locally(&self, enabled: bool) {
@@ -586,6 +687,11 @@ impl Worker {
     pub fn revoke_storage(&self) {
         self.storage_opt_in.store(false, Ordering::Release);
         self.storage_stop.cancel();
+        self.wake.notify_one();
+    }
+
+    pub fn revoke_evaluation(&self) {
+        self.native_evaluation_stop.cancel();
         self.wake.notify_one();
     }
 
@@ -636,14 +742,14 @@ impl Worker {
             return Err(failure(ErrorCode::Conflict, "Worker already started"));
         }
         self.state.lock().unwrap().snapshot.live = true;
-        tokio::join!(self.run_connection(), self.run_work(), self.report_link());
+        let (_, work, _) = tokio::join!(self.run_connection(), self.run_work(), self.report_link());
         self.remote.close();
         let mut state = self.state.lock().unwrap();
         state.snapshot.live = false;
         state.snapshot.ready = false;
         state.snapshot.connected = false;
         state.snapshot.phase = "STOPPED".into();
-        Ok(())
+        work
     }
 
     /// The owner joins the Worker first. Drain queued durable operations and
@@ -666,10 +772,48 @@ impl Worker {
         }
     }
 
+    fn summarize_lanes(snapshot: &mut Snapshot) {
+        if !snapshot.connected {
+            return;
+        }
+        let lanes = [
+            &snapshot.lanes.compute,
+            &snapshot.lanes.storage,
+            &snapshot.lanes.delivery,
+        ];
+        if let Some(lane) = lanes
+            .iter()
+            .find(|lane| lane.phase != "IDLE" && lane.assignment.is_some())
+            .or_else(|| lanes.iter().find(|lane| lane.phase != "IDLE"))
+        {
+            snapshot.phase.clone_from(&lane.phase);
+            snapshot.active_task.clone_from(&lane.assignment);
+        } else {
+            snapshot.phase = "IDLE".into();
+            snapshot.active_task = None;
+        }
+        if snapshot.last_error.is_none() {
+            snapshot.last_error = lanes.iter().find_map(|lane| lane.last_error.clone());
+        }
+    }
+
     fn phase(&self, phase: &str, task: Option<String>) {
-        let mut state = self.state.lock().unwrap();
-        state.snapshot.phase = phase.into();
-        state.snapshot.active_task = task;
+        self.lane_update(|lane| {
+            if lane.assignment != task {
+                lane.generation = None;
+                lane.progress = None;
+            }
+            lane.phase = phase.into();
+            lane.assignment = task;
+        });
+    }
+
+    fn lane_update(&self, update: impl FnOnce(&mut LaneSnapshot)) {
+        self.lane_update_with(&mut self.state.lock().unwrap(), update);
+    }
+
+    fn lane_update_with(&self, state: &mut State, update: impl FnOnce(&mut LaneSnapshot)) {
+        let _ = WORK_LANE.try_with(|lane| update(lane.get_mut(&mut state.snapshot.lanes)));
     }
 
     fn session(&self) -> Result<SessionId> {
@@ -683,16 +827,18 @@ impl Worker {
     }
 
     fn note_error(&self, error: &WorkerError) {
-        self.state.lock().unwrap().snapshot.last_error = Some(error.code().into());
+        let scoped = WORK_LANE.try_with(|_| ()).is_ok();
+        if scoped {
+            self.lane_update(|lane| lane.last_error = Some(error.code().into()));
+        } else {
+            self.state.lock().unwrap().snapshot.last_error = Some(error.code().into());
+        }
         let WorkerError::Transport(error) = error else {
             return;
         };
-        if error.channel == Some(kvalah_transport::Channel::Data)
-            && matches!(
-                error.category,
-                Diagnostic::ConnectionReset | Diagnostic::ResponseTimeout | Diagnostic::Unavailable
-            )
-            && error.code == "UNAVAILABLE"
+        if (scoped || error.channel == Some(kvalah_transport::Channel::Data))
+            && !error.terminal()
+            && matches!(error.code.as_str(), "UNAVAILABLE" | "RATE_LIMITED")
             && self
                 .state
                 .lock()
@@ -701,8 +847,8 @@ impl Worker {
                 .last_heartbeat_at_ms
                 .is_some_and(|at| wall_ms().abs_diff(at) < 20_000)
         {
-            // The failed Data connection was dropped by Client. Outbox replay
-            // can retry it while fresh Control keeps the same enrolled session.
+            // A workload endpoint may be busy while the signed heartbeat
+            // still confirms the session. Only the affected role backs off.
             if std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some() {
                 eprintln!(
                     "{}",
@@ -884,7 +1030,15 @@ impl Worker {
         let evaluation = self
             .evaluation
             .as_ref()
-            .and_then(|lane| self.evaluation_sample(lane).ok());
+            .map(|lane| self.evaluation_sample(lane));
+        let sensor_reason = evaluation.as_ref().and_then(|sample| match sample {
+            Ok(sample) => sample
+                .admit(&self.config.policy, 0, 0)
+                .err()
+                .map(|error| error.code.name().to_owned()),
+            Err(error) => Some(error.code().to_owned()),
+        });
+        let evaluation = evaluation.and_then(|sample| sample.ok());
         if self.config.evaluation_model.is_some() {
             self.install_sensors(evaluation.as_ref().map_or_else(
                 || evaluation_sensors::transfer_sensors(wall_ms()).unwrap_or_default(),
@@ -896,6 +1050,7 @@ impl Worker {
             let at = self.moment();
             // A new signed heartbeat is allowed to restore connection state.
             let eligibility = state.governor.decide(at, Phase::Admission, false, None);
+            state.snapshot.evaluation_sensor_reason = sensor_reason;
             let checked_context = self.checked_context(state.snapshot.runtime.as_ref());
             let probed = state.runtime_fresh(at.wall_ms) && checked_context.is_some();
             let network = self
@@ -910,7 +1065,7 @@ impl Worker {
                     "runtime": state.snapshot.runtime.as_ref().map(|v| &v["runtime"]),
                 },
                 "runtime_version":"kvalah-compute-sidecar/0.4.0",
-                "status":{"state":state.snapshot.phase,"eligible":eligibility.run && probed && network>0,
+                "status":{"state":state.snapshot.lanes.compute.phase,"eligible":eligibility.run && probed && network>0,
                          "blocking_reason":eligibility.reason},
                 "metrics":{
                     "ram_available_bytes":state.sensors.ram_available_bytes,
@@ -936,7 +1091,7 @@ impl Worker {
                     .and_then(|(sample, runtime)| {
                         self.evaluation.as_ref().map(|lane| (sample, runtime, lane))
                     })
-                    .filter(|_| probed)
+                    .filter(|_| probed && !self.native_evaluation_stop.is_cancelled())
                 {
                     lane.heartbeat(&mut report, runtime, sample, state.governor.policy());
                 } else {

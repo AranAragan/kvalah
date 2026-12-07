@@ -472,24 +472,66 @@ impl Coordinator {
                 if old.session==session {return Ok(json!({"task":null}));}
                 stop_or_retry(tx,&id,&old,"EXPIRED","SESSION_SUPERSEDED",true,at)?;
             }
-            let queued=tx.query_row("SELECT id,config FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED' ORDER BY created,rowid LIMIT 1",
-                [device.as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(sql_error)?;
-            let Some((run,raw))=queued else {return Ok(json!({"task":null}));};
+            let calibration_ids = body.get("calibration_ids").map(safe::<Vec<Sha256Digest>>).transpose()?;
+            if calibration_ids.as_ref().is_some_and(|ids| ids.len() > 16) {
+                return Err(err(ErrorCode::InvalidSchema, "too many Evaluation preflight identities"));
+            }
+            let context = body.get("evaluation_context").map(safe::<u16>).transpose()?;
+            if context.is_some_and(|context| !matches!(context, 256 | 512)) {
+                return Err(err(ErrorCode::InvalidSchema, "unsupported strict Evaluation context"));
+            }
+            let approved = |response: Value| -> Result<Value> {
+                let Some(ids) = calibration_ids.as_ref() else { return Ok(response) };
+                let mut response = response;
+                let mut select = tx.prepare(
+                    "SELECT envelope FROM fusion_evaluation_calibrations_v1
+                     WHERE id=? AND device=? AND trusted_at IS NOT NULL AND trusted_at>0 AND trusted_at<=?"
+                ).map_err(sql_error)?;
+                let key = PublicIdentity::from_spki_b64(&d.key)?;
+                let mut matched = Vec::new();
+                for id in ids {
+                    let row: Option<String> = select.query_row(params![id.to_string(),device.as_str(),at],|r| r.get(0))
+                        .optional().map_err(sql_error)?;
+                    if let Some(encoded) = row
+                        && let Ok(proof) = contract::verify_calibration(encoded.as_bytes(), &key, device.as_str(), at.try_into()?)
+                        && proof.id() == *id
+                    {
+                        matched.push(id);
+                    }
+                }
+                response["approved_calibration_ids"] = json!(matched);
+                Ok(response)
+            };
+            let queued=tx.query_row("SELECT id,config FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED'
+                ORDER BY CASE WHEN ?2 AND json_extract(config,'$.operation')='preflight' THEN 0 ELSE 1 END,created,rowid LIMIT 1",
+                params![device.as_str(),calibration_ids.is_some()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(sql_error)?;
+            let Some((run,raw))=queued else {return approved(json!({"task":null}));};
             let config:Value=decode(&raw)?;
             if config["backend"]!=body["backend"]||config["model_sha256"]!=body["model_sha256"]{
-                return Ok(json!({"task":null,"decision":{"code":"MODEL_DIGEST_MISMATCH"}}));
+                return approved(json!({"task":null,"decision":{"code":"MODEL_DIGEST_MISMATCH"}}));
             }
             if config["worker_signing_key"]!=d.key {
                 return Err(err(ErrorCode::BadSignature,"evaluation Worker identity changed"));
             }
             let id=uuid()?;
             let assignment=prepare(config,&d,&run,&id,at)?;
+            if context.is_some_and(|context| assignment.manifest()["context"] != json!(context)) {
+                return approved(json!({"task":null,"decision":{"code":"CONTEXT_UNSUPPORTED"}}));
+            }
             let decision=assess(tx,coordinator,&assignment,&d,at.try_into()?,training_busy(tx,coordinator,&device,at)?,available)?;
-            if decision.code.is_some(){return Ok(json!({"task":null,"decision":decision}));}
+            if decision.code.is_some(){return approved(json!({"task":null,"decision":decision}));}
+            if let Some(ids) = calibration_ids.as_ref()
+                && assignment.manifest()["operation"] == "evaluate"
+                && !decision.required["calibration_id"].as_str()
+                    .and_then(|value| value.parse().ok())
+                    .is_some_and(|id| ids.contains(&id))
+            {
+                return approved(json!({"task":null,"decision":{"code":"EVALUATION_PREFLIGHT_REQUIRED"}}));
+            }
             let transfer = assignment.manifest()["artifacts"].as_array().into_iter().flatten()
                 .filter_map(|part| part["bytes"].as_u64()).fold(0_u64, u64::saturating_add);
             if d.network_quality(at).cannot_finish(kvalah_scheduler::NetworkUse::Evaluation, transfer, DEADLINE_MS) {
-                return Ok(json!({"task":null,"decision":{"code":"NETWORK_TRANSFER_BUDGET"}}));
+                return approved(json!({"task":null,"decision":{"code":"NETWORK_TRANSFER_BUDGET"}}));
             }
             let mut f=assignment.manifest().clone();
             f["memory_requirements"]=decision.required;
@@ -501,7 +543,7 @@ impl Coordinator {
             if !f["runtime_evidence"].is_null(){Control::create(tx,&id,&device,"evaluation",at)?;}
             tx.execute("UPDATE fusion_evaluation_runs_v1 SET status='RUNNING',assignment=?,reason=NULL,updated=? WHERE id=?",
                 params![id,at,run]).map_err(sql_error)?;
-            Ok(json!({"task":envelope,"public_key":identity.public}))
+            approved(json!({"task":envelope,"public_key":identity.public}))
         }).await
     }
 

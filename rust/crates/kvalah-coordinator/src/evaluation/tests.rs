@@ -848,7 +848,22 @@ async fn evaluation_only_protocol_verifies_calibration_and_isolates_test_receipt
         app.trust_evaluation_calibration(id, true).await.unwrap()["trusted_at"],
         app.now()
     );
-    let f = w.claim(&app).await["task"]["manifest"].clone();
+    let claim = |ids| {
+        json!({"session_id":w.session,"protocol_version":1,
+        "consent":true,"backend":"cuda","model_sha256":w.model,"available_bytes":1<<30,
+        "calibration_ids":ids})
+    };
+    for ids in [json!([]), json!([sha256(b"wrong preflight")])] {
+        let blocked = w
+            .call(&app, "POST", &format!("{ROOT}/claim"), claim(ids))
+            .await;
+        assert!(blocked["task"].is_null());
+        assert_eq!(blocked["decision"]["code"], "EVALUATION_PREFLIGHT_REQUIRED");
+    }
+    let f = w
+        .call(&app, "POST", &format!("{ROOT}/claim"), claim(json!([id])))
+        .await["task"]["manifest"]
+        .clone();
     assert_eq!(f["split"], "test");
     assert_eq!(f["expected_supervised_tokens"], 1);
     assert_eq!(f["memory_requirements"]["calibration_id"], json!(id));
