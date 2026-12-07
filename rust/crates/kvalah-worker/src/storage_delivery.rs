@@ -47,7 +47,18 @@ struct MemoryReentry {
 
 impl MemoryReentry {
     fn hold(&mut self, required: u64) {
-        self.paused = Some((required, None));
+        let required = required.max(self.paused.map_or(0, |(bytes, _)| bytes));
+        if required > 0 {
+            self.paused = Some((required, None));
+        }
+    }
+
+    fn observe_drop(&mut self, available: u64) {
+        if let Some((required, above_since)) = self.paused.as_mut()
+            && available < *required
+        {
+            *above_since = None;
+        }
     }
 
     fn limit(&mut self, available: u64, now: Instant) -> u64 {
@@ -382,24 +393,41 @@ fn matches_receipt(receipt: &Value, job: &Job) -> bool {
 }
 
 impl Worker {
+    pub(super) fn observe_storage_memory(&self, available: u64) {
+        self.storage_delivery
+            .memory
+            .lock()
+            .unwrap()
+            .observe_drop(available);
+    }
+
     fn allow_storage(&self, bytes: u64, buffer_bytes: u64, stage: &'static str) -> Result<()> {
-        self.check_transfer(bytes, buffer_bytes, true, |detail| {
-            if buffer_bytes > 0
-                && matches!(
-                    detail["reason"].as_str(),
-                    Some("low_memory" | "sensor_unavailable_memory")
-                )
-            {
+        self.allow_storage_reentry(bytes, buffer_bytes, buffer_bytes, stage)
+    }
+
+    fn allow_storage_reentry(
+        &self,
+        bytes: u64,
+        additional_ram: u64,
+        reentry_ram: u64,
+        stage: &'static str,
+    ) -> Result<()> {
+        self.check_transfer(bytes, additional_ram, true, |detail| {
+            if matches!(
+                detail["reason"].as_str(),
+                Some("low_memory" | "sensor_unavailable_memory")
+            ) {
                 self.storage_delivery
                     .memory
                     .lock()
                     .unwrap()
-                    .hold(buffer_bytes);
+                    .hold(reentry_ram);
             }
             self.storage_delivery.update(|report| {
                 report.event(json!({
-                "event":"governor_denied","role":"model_transfer","stage":stage,"governor":detail,
-            }))
+                    "event":"governor_denied","role":"model_transfer","stage":stage,
+                    "reentry_buffer_bytes":reentry_ram,"governor":detail,
+                }))
             });
         })
     }
@@ -460,7 +488,7 @@ impl Worker {
                 &format!("{BASE}/claim"),
                 json!({"session_id":session,"acknowledged":acknowledged,"rearm":true,
                     "payload_buffer_limit_bytes":buffer}),
-                &self.stop,
+                &self.storage_stop,
             )
             .await?;
         if reply["task"].is_null() {
@@ -893,6 +921,13 @@ impl Worker {
         let interval = Duration::from_millis(
             ((initial.grant.expires - initial.grant.issued) / 4).clamp(200, 2000),
         );
+        let reentry_ram = part_buffer_bytes(
+            transfer
+                .job
+                .layout
+                .chunk_bytes
+                .min(transfer.job.layout.bytes),
+        );
         loop {
             tokio::select! {
                 biased;
@@ -905,7 +940,9 @@ impl Worker {
             if !self.storage_opt_in.load(Ordering::Acquire) {
                 return Err(failure(ErrorCode::Paused, "Storage consent withdrawn"));
             }
-            self.allow_storage(0, 0, "renew_reservation")?;
+            // The operating system's free-memory sample already reflects the
+            // held buffer. Fence a future attempt without reserving it again.
+            self.allow_storage_reentry(0, 0, reentry_ram, "renew_reservation")?;
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();
