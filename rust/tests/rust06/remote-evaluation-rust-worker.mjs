@@ -25,6 +25,7 @@ const model=sha256('RUST-06 fixture model registry identity');
 const proof=sha256('RUST-06 fixture tokenizer file');
 const tokenizer=createHash('sha256').update('tekken.json\0').update(Buffer.from(proof,'hex')).digest('hex');
 const result=[];
+const firstMetadataOnly=process.env.KVALAH_EVAL_FIRST_METADATA_ONLY==='1';
 
 async function catalog(coord, label){
   const built=await buildDataset({rows:parseJSONL(fs.readFileSync(FIXTURE,'utf8')).rows,
@@ -88,7 +89,7 @@ async function run(engine){
       runtime:{os:process.platform,os_version:'fixture',python:'3.12.10',mlx:null,torch:'synthetic-fixture',sidecar:'0.4.0',kvalah:config.app_version}};
     const evaluationFixture={model,source_repo:pin.source_repo,source_revision:pin.source_revision,dataset:dataset.hash,runtime};
     const binary=path.resolve(workerBinary);
-    worker=await rustWorker(binary,workerDir,{keys,config,pairing:await admin.pair(),evaluationFixture,sample,fault:'after_commit'});
+    worker=await rustWorker(binary,workerDir,{keys,config,pairing:await admin.pair(),evaluationFixture,sample,fault:firstMetadataOnly?'evaluation_before_metadata':'after_commit'});
     await admin.approve();
     const request={device_id:keys.device,backend:'cuda',dataset_id:dataset.id,evaluation_mode:'bare'};
     async function start(extra){
@@ -101,6 +102,53 @@ async function run(engine){
           catch(error){lastError=error;return null;}
         },'Coordinator starts admitted evaluation',30000);
       }catch(error){throw new Error(lastError?.stack??error.message);}
+    }
+    if(firstMetadataOnly){
+      const run=await start({operation:'preflight',split:'validation'});
+      const fault=await eventually(async()=>{
+        const state=await worker.sample();
+        return state.injected_fault==='evaluation_before_metadata'&&state;
+      },'sealed result prior to first metadata file',30000);
+      assert.equal(fault.evaluation_invocations,1);
+      const folder=path.join(workerDir,'fusion-evaluation-outbox','evaluation-reservation');
+      assert.ok(!fs.existsSync(path.join(folder,'meta.json')));
+      assert.ok(!fs.existsSync(path.join(folder,'previous.json')));
+      const journal=fs.readFileSync(path.join(folder,'receipt-journal.bin'));
+      assert.equal(journal.toString('ascii',0,8),'KC2EDON1');
+      const start=48+journal.readUInt32BE(8);
+      const bytes=journal.subarray(start,start+journal.readUInt32BE(12));
+      const receipt=JSON.parse(bytes);
+      const staged=await admin.snapshot(run.id);
+      assert.equal(staged.attempts.length,1);
+      assert.equal(staged.attempts[0].status,'LEASED');
+      assert.ok(verifyJSON(staged.worker_signing_key,receipt.record,receipt.signature));
+      await worker.stop();
+      worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample,fault:'after_commit'});
+      await eventually(async()=>{
+        const state=await worker.sample();
+        assert.equal(state.evaluation_invocations,0);
+        return state.injected_fault==='after_commit';
+      },'recovered receipt reaches the Coordinator, ACK lost',20000);
+      const committed=await admin.snapshot(run.id);
+      assert.equal(committed.attempts.length,1);
+      assert.equal(committed.attempts[0].receipt_sha256,sha256(bytes));
+      await worker.stop();
+      worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+      await eventually(async()=>{
+        const state=await worker.sample();
+        assert.equal(state.evaluation_invocations,0);
+        return state.committed===1;
+      },'second reopen acknowledges the receipt without evaluating',20000);
+      await admin.trust(committed.run.result.calibration_id);
+      const next=await start({operation:'evaluate',split:'validation'});
+      await eventually(async()=>(await admin.snapshot(next.id)).run.status==='COMPLETE','next assignment after ACK replay',30000);
+      const after=await worker.sample();
+      assert.equal(after.evaluation_invocations,1);
+      result.push({status:'PASS',mode:'signed HTTPS, synthetic executor; no hardware claim',
+        assignment:staged.attempts[0].assignment,receipt,receipt_sha256:sha256(bytes),
+        worker_signing_key:staged.worker_signing_key,coordinator_signing_key:staged.coordinator_signing_key,
+        executor_invocations:[fault.evaluation_invocations,0,0,after.evaluation_invocations],attempts:committed.attempts.length});
+      return;
     }
     const preflight=await start({operation:'preflight',split:'validation'});
     await eventually(async()=>{
@@ -280,7 +328,7 @@ async function run(engine){
 }
 
 try{
-  for(const engine of ['Rust','Node']) await run(engine);
+  for(const engine of firstMetadataOnly?['Rust']:['Rust','Node']) await run(engine);
   fs.writeFileSync(output,JSON.stringify({status:'PASS',scope:'evaluation-only TLS matrix; stock coordinators, Rust Worker and synthetic numerical executor',
     commit:process.env.KVALAH_CANDIDATE_SHA??null,runs:result},null,2)+'\n');
 }finally{

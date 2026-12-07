@@ -497,7 +497,7 @@ async fn route(
             "backend":"rust","pid":std::process::id(),"legacyDelegation":false,
             "http":"kvalah-desktop","chatStore":"kvalah-agent","provider":"kvalah-inference",
             "unsupportedRoutes":"reject",
-            "mode":if app.compute.storage_product() {"rust-storage"} else {"rust-native-lab"}
+            "mode":if app.compute.evaluation_preview() {"rust-native-preview"} else if app.compute.storage_product() {"rust-storage"} else {"rust-native-lab"}
         }))),
         _ if path == "/api/compute" || path.starts_with("/api/compute/") => {
             app.compute.handle(&app, req).await

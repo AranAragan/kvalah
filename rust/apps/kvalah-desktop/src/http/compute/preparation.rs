@@ -43,6 +43,7 @@ pub(super) struct Setup {
     pub runtime: Option<Runtime>,
     pub model: Option<Model>,
     pub preflight: Value,
+    pub evaluation_context: u16,
     pub requested: bool,
     pub preparation: Value,
     pub offer: Option<super::model_assets::Offer>,
@@ -56,6 +57,7 @@ impl Default for Setup {
             runtime: None,
             model: None,
             preflight: Value::Null,
+            evaluation_context: 256,
             requested: false,
             preparation: json!({"phase":null,"status":"idle"}),
             offer: None,
@@ -106,6 +108,91 @@ impl Setup {
         };
         json!({"id":self.profile_id,"available":[TEST_PROFILE,OFFICIAL_PROFILE],"variants":variants,"runtime_variants":variants})
     }
+}
+
+pub(super) fn evaluation_setup<'a>(
+    app: &App,
+    setup: &'a Setup,
+) -> ApiResult<(&'a Runtime, kvalah_worker::EvaluationModel, Sha256Digest)> {
+    use kvalah_protocol::dto::Backend;
+
+    if setup.profile_id != OFFICIAL_PROFILE || !matches!(setup.evaluation_context, 256 | 512) {
+        return Err(domain(
+            ErrorCode::SetupRequired,
+            "Select a supported Evaluation profile",
+        ));
+    }
+    let runtime = setup
+        .runtime
+        .as_ref()
+        .filter(|runtime| {
+            runtime.checked_app_version == app.version
+                && runtime.probe["backend_ok"] == true
+                && kvalah_platform::interpreter(&runtime.python).is_ok()
+        })
+        .ok_or_else(|| {
+            domain(
+                ErrorCode::RuntimeRequired,
+                "Verify a local Evaluation runtime",
+            )
+        })?;
+    let (backend, expected) = match runtime.backend.as_str() {
+        "cuda" if cfg!(windows) && runtime.probe["cuda_device_uuid"].is_string() => {
+            (Backend::Cuda, "cuda-nf4")
+        }
+        "mlx" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+            (Backend::Mlx, "mlx-4bit")
+        }
+        _ => {
+            return Err(domain(
+                ErrorCode::RuntimeMismatch,
+                "Unsupported local Evaluation backend",
+            ));
+        }
+    };
+    let fingerprint = digest(&runtime.verification, "fingerprint")?;
+    let model = setup
+        .model
+        .as_ref()
+        .filter(|model| {
+            model.variant_id == expected
+                && model.architecture_ok
+                && model.model_dir.is_absolute()
+                && model.model_dir.is_dir()
+                && model.files > 0
+                && model.files == model.file_list.len()
+                && model.pinned["source_repo"] == super::model_assets::SOURCE
+                && model.pinned["source_revision"] == super::model_assets::REVISION
+                && match backend {
+                    Backend::Cuda => {
+                        model.provenance == "verified" && model.provenance_check["verified"] == true
+                    }
+                    Backend::Mlx => {
+                        model.provenance == "locally_attested"
+                            && model.provenance_check["source"]["status"]
+                                == "official_revision_verified"
+                            && model.provenance_check["conversion"]["status"] == "local_attestation"
+                            && model.provenance_check["files_digest"] == json!(model.files_digest)
+                    }
+                    _ => false,
+                }
+        })
+        .ok_or_else(|| {
+            domain(
+                ErrorCode::ModelUnverified,
+                "Verify the model and its pinned provenance",
+            )
+        })?;
+    Ok((
+        runtime,
+        kvalah_worker::EvaluationModel {
+            directory: model.model_dir.clone(),
+            files_digest: model.files_digest,
+            backend,
+            max_context: setup.evaluation_context,
+        },
+        fingerprint,
+    ))
 }
 
 pub(super) fn python_root(app: &App) -> ApiResult<PathBuf> {
@@ -914,11 +1001,40 @@ impl DesktopCompute {
                     .unwrap_or(256);
                 setup.preflight = preflight(ctx, setup, length, stop).await?;
             }
+            "evaluation/profile" => {
+                let context: u16 = decode(input["context"].clone())?;
+                if !matches!(context, 256 | 512) || !self.evaluation_preview() {
+                    return Err(invalid());
+                }
+                if context != setup.evaluation_context {
+                    state.stop_worker().await.map_err(|_| unavailable())?;
+                    setup.evaluation_context = context;
+                }
+            }
+            "model/local-conversion" => {
+                state.stop_worker().await.map_err(|_| unavailable())?;
+                let (output, hash, proof) =
+                    super::mlx_conversion::verify_import(app, &setup.profile_id, input).await?;
+                let mut model = verify_model(ctx, setup, output, Some("mlx-4bit"), stop).await?;
+                if model.files_digest != hash || !model.architecture_ok {
+                    return Err(domain(
+                        ErrorCode::ModelUnverified,
+                        "The checked model inventory differs from the conversion",
+                    ));
+                }
+                model.provenance_check = proof;
+                model.provenance = "locally_attested".into();
+                setup.model = Some(model);
+                setup.preflight = Value::Null;
+            }
             "model/provenance" => {
                 let model = setup.model.as_mut().ok_or_else(|| {
                     domain(ErrorCode::ModelRequired, "Verify the local model first")
                 })?;
                 super::model_assets::check_provenance(model, &setup.profile_id, stop).await?;
+                if self.evaluation_preview() {
+                    state.stop_worker().await.map_err(|_| unavailable())?;
+                }
             }
             _ => return Err(invalid()),
         }

@@ -14,6 +14,8 @@ import { launch, until } from '../../../scripts/compute-desktop-review.mjs';
 const [executable,llama,model,report]=process.argv.slice(2,6).map(value=>path.resolve(value));
 const expectedModel=process.argv[6];
 const chatTemplate=process.argv[7];
+const preview=process.env.KVALAH_PROVIDER_NATIVE_PREVIEW==='1';
+const mode=preview?'--rust-native-preview':'--rust-storage';
 assert.ok(executable&&llama&&model&&report);
 assert.match(expectedModel??'',/^[0-9a-f]{64}$/);
 const scope=await fs.mkdtemp(path.join(os.tmpdir(),'kvalah packaged modes-'));
@@ -107,9 +109,9 @@ try{
   const legacyPath=path.join(scope,'data','chats',existing.id+'.json');
   const legacyHash=await digest(legacyPath);
   evidence.stage='preview_start';
-  native=await open(['--rust-storage']);
+  native=await open([mode]);
   const owner=await api(native,'/api/runtime/ownership');
-  assert.equal(owner.mode,'rust-storage');
+  assert.equal(owner.mode,mode.slice(2));
   assert.equal(owner.legacyDelegation,false);
   assert.equal(owner.chatStore,'kvalah-agent');
   assert.equal(owner.provider,'kvalah-inference');
@@ -118,7 +120,7 @@ try{
   assert.equal((await api(native,'/api/compute/v2/state')).test_mode,false);
 
   const invite='kvalah-compute://pair?e=https%3A%2F%2F127.0.0.1%3A4319&fp='+('11'.repeat(32))+'&c=123456';
-  const forwarded=spawn(executable,[...launchArgs,'--rust-storage',invite],
+  const forwarded=spawn(executable,[...launchArgs,mode,invite],
     {env:{...process.env,...isolation},windowsHide:true,stdio:'ignore'});
   const forwardedExit=once(forwarded,'exit');
   try {
@@ -165,6 +167,13 @@ try{
   assert.equal(cancelled.at(-1)?.code,'MODEL_CANCELLED',JSON.stringify(cancelled.at(-1)));
   assert.ok(cancelled.some(event=>event.type==='delta'));
   evidence.provider.cancelled=true;
+  await until(async()=>{
+    const slots=await fetch(endpoint+'/slots',{headers:{Authorization:'Bearer '+apiKey}});
+    if(!slots.ok)return false;
+    const rows=await slots.json();
+    return rows.length===1&&rows[0].is_processing===false;
+  },'the actual llama.cpp slot is idle before the next request',15000);
+  evidence.provider.local_slot_idle_before_next=true;
   const recovered=await api(native,'/api/chats',{});
   const followup=await chat(native,recovered.id,'What is 2 + 2?');
   evidence.provider.followup_terminal=followup.at(-1);
@@ -176,7 +185,7 @@ try{
   assert.ok(storedCancelled.messages.some(row=>row.role==='assistant' && row.content.length>0));
   await closeNative();
   evidence.stage='preview_reopen';
-  native=await open(['--rust-storage']);
+  native=await open([mode]);
   assert.deepEqual(await api(native,'/api/chats/get?id='+conversation.id),stored);
   assert.deepEqual(await api(native,'/api/chats/get?id='+cancelConversation.id),storedCancelled);
   assert.equal((await api(normal,'/api/chats/get?id='+existing.id)).id,existing.id);

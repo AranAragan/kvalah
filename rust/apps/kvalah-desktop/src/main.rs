@@ -165,7 +165,7 @@ async fn main() -> io::Result<()> {
     let mode = args.next();
     if mode
         .as_deref()
-        .is_some_and(|value| value == "--storage-http")
+        .is_some_and(|value| value == "--storage-http" || value == "--preview-http")
     {
         let path = PathBuf::from(first);
         if !path.is_absolute()
@@ -176,7 +176,9 @@ async fn main() -> io::Result<()> {
             return Err(io::Error::other("isolated Native Storage profile required"));
         }
         let path = path.canonicalize()?;
-        let credentials = http::TransferIdentity::read_from_parent()?;
+        let credentials = http::TransferIdentity::read_from_parent(
+            mode.as_deref().is_some_and(|m| m == "--preview-http"),
+        )?;
         return http::serve(&path, Some(credentials)).await;
     }
     let path = profile(Path::new(&first))?;

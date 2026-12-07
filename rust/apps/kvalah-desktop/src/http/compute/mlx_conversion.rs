@@ -575,9 +575,18 @@ pub(super) async fn register(
     lab: &Lab,
     input: Value,
 ) -> ApiResult<Value> {
+    let (_, hash, proof) = verify_import(app, &state.preferences.setup.profile_id, input).await?;
+    persist(&lab.coordinator, hash, proof).await
+}
+
+pub(super) async fn verify_import(
+    app: &App,
+    profile: &str,
+    input: Value,
+) -> ApiResult<(PathBuf, Sha256Digest, Value)> {
     let mut request: Request = decode(input)?;
     if !request.reviewed
-        || state.preferences.setup.profile_id != OFFICIAL_PROFILE
+        || profile != OFFICIAL_PROFILE
         || ![
             &request.manifest_file,
             &request.source_dir,
@@ -632,11 +641,12 @@ pub(super) async fn register(
         )
     })?;
     let manifest = sha256(&raw);
+    let output = request.output_dir.clone();
     let (hash, proof) =
         tokio::task::spawn_blocking(move || verify(request, m, manifest, hub, &stop))
             .await
             .map_err(|_| unavailable())??;
-    persist(&lab.coordinator, hash, proof).await
+    Ok((output, hash, proof))
 }
 
 async fn persist(coordinator: &Coordinator, hash: Sha256Digest, proof: Value) -> ApiResult<Value> {

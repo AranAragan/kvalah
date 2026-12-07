@@ -213,6 +213,58 @@
   function workerControls(blocked){
     return row((S.manual_pause?btn('resume',tx('resume'),{primary:true}):btn('pause',tx(blocked?'pauseManual':'pause')))+btn('stop',tx('stop')));
   }
+  function previewRole(label,role){
+    const activity=role?.activity;
+    const phase=activity?.phase;
+    const running=['STORAGE_DOWNLOADING','PREPARING','EVALUATING','UPLOADING'].includes(phase);
+    const reasons={
+      EVALUATION_PREFLIGHT_REQUIRED:fx('Нужен одобренный Evaluation Preflight для этого профиля.','An approved Evaluation preflight is required for this profile.'),
+      MODEL_UNVERIFIED:fx('Подтвердите происхождение установленной модели.','Verify the installed model provenance.'),
+      RUNTIME_REQUIRED:fx('Подтвердите локальную вычислительную среду.','Verify the local compute runtime.'),
+      MEMORY_TELEMETRY:fx('Недоступен свежий замер памяти устройства.','A fresh device memory sample is unavailable.'),
+      CONNECTING:tx('reconnecting')
+    };
+    const blocked=activity?.last_error||role?.reason;
+    const status=!role?.consented?tx('roleNotAllowed'):running?tx('inProgress'):role.ready?tx('ready'):tx('checking');
+    const progress=activity?.progress;
+    const detail=role?.consented&&blocked?(reasons[blocked]||friendly(blocked)):null;
+    return '<li><span><strong>'+esc(label)+'</strong>'+
+      (detail?'<small>'+esc(detail)+'</small>':'')+
+      (Number.isFinite(progress?.bytes)&&Number.isFinite(progress?.total)?
+        '<small>'+esc(tx('storageProgress',{done:fmtB(progress.bytes),total:fmtB(progress.total)}))+'</small>':
+        Number.isFinite(progress?.rows)?'<small>'+esc(fx('Проверено записей','Rows evaluated')+' '+fmtN(progress.rows))+'</small>':'')+
+      '</span>'+pill(status,running||role?.ready?'good':blocked?'warn':'')+'</li>';
+  }
+  function nativePreviewStatus(){
+    const {storage,evaluation,delivery}=S.roles||{};
+    return '<ul class="dev-list">'+previewRole(tx('storageRole'),storage)+
+      previewRole(fx('Оценка модели','Model evaluation'),evaluation)+
+      previewRole(fx('Доставка результатов','Result delivery'),delivery)+'</ul>'+
+      (Number(delivery?.committed)>0?plain(fx('Подтверждено результатов','Acknowledged results')+' '+fmtN(delivery.committed),'kc-caption'):'')+
+      (S.participation?workerControls(!!S.manual_pause):row(btn('start-participation',tx('resume'),{primary:true})))+
+      row(btn('review-consent',fx('Разрешения','Permissions')));
+  }
+  function nativePreviewSetup(){
+    const cuda=S.platform==='win32';
+    const option=(value,label,on)=>'<option value="'+esc(value)+'"'+(on?' selected':'')+'>'+esc(label)+'</option>';
+    const model=S.model;
+    const context=S.roles?.evaluation?.context||256;
+    return '<details class="kc-panel kc-extra" data-expand="evaluation-preparation"><summary>'+
+      esc(fx('Подготовка оценки модели','Model evaluation setup'))+'</summary>'+
+      plain(fx('Выберите установленную среду и модель. Затем координатор должен назначить Evaluation Preflight на это устройство и одобрить подписанный замер.',
+        'Choose the installed runtime and model. Then the Coordinator must assign an Evaluation preflight to this device and approve the signed measurement.'))+
+      row(btn('preview-detect',fx('Найти установленные файлы','Find installed files')))+
+      '<div class="kc-grid">'+field('kcPython',tx('stageRuntime'),S.runtime?.python,{browse:'file'})+
+      field('kcModelDir',tx('stageModel'),model?.model_dir,{browse:'folder'})+'</div>'+
+      '<select id="kcBackend" aria-label="'+esc(tx('stageRuntime'))+'">'+option(cuda?'cuda':'mlx',cuda?'CUDA':'Native MLX',true)+'</select>'+
+      '<select id="kcVariant" aria-label="'+esc(tx('stageModel'))+'">'+option(cuda?'cuda-nf4':'mlx-4bit',cuda?'Ministral CUDA NF4':'Ministral Native MLX 4-bit',true)+'</select>'+
+      '<select id="kcEvaluationContext" aria-label="'+esc(ct('data.context'))+'">'+option('256','256',context===256)+option('512','512',context===512)+'</select>'+
+      row(btn('runtime',fx('Проверить среду','Verify runtime'))+btn('model',fx('Проверить файлы','Verify files'))+
+        (cuda?btn('provenance',ct('data.checkHub'),{disabled:!model}):btn('show-mlx-import',fx('Импорт манифеста MLX','Import MLX manifest')))+
+        btn('preview-context',fx('Сохранить контекст','Save context')))+
+      (model?plain(model.variant_id+' · '+trust(model.provenance)+' · '+short(model.files_digest),'kc-caption'):'')+
+      msg('runtime')+msg('model')+'</details>';
+  }
   function storageStatus(storage,compute){
     const progress=S.worker?.transfer_progress;
     const connected=S.worker?.connection_ready===true;
@@ -242,6 +294,7 @@
     if(S.link.device_state==='revoked')return pill(tx('revoked'),'bad')+h2(tx('revoked'))+plain(friendly('REVOKED'))+row(btn('join-wizard',tx('join'),{primary:true}));
     if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+
       plain(tx(S.capabilities?.storage_only?'roleNotAllowed':'consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
+    if(S.capabilities?.worker==='native_preview')return nativePreviewStatus();
     if(S.roles){
       const {storage,compute}=S.roles;
       const transfer=storage.supported&&storage.consented;
@@ -361,7 +414,8 @@
   }
   function participate(){
     const p=S.policy,w=S.worker?.metrics,l=S.link,preset=activeProfile();
-    const storageOnly=S.capabilities?.storage_only||S.roles?.storage.consented&&!S.roles?.compute.consented;
+    const preview=S.capabilities?.worker==='native_preview';
+    const storageOnly=S.capabilities?.storage_only||S.roles?.storage.consented&&!S.roles?.compute.consented&&!preview;
     const profiles='<div class="kc-profiles">'+Object.entries(presets).map(([id,percent])=>
       '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(preset===id)+'"><strong>'+esc(tx(id))+'</strong>'+
       (storageOnly?'':esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small>')+'</button>').join('')+'</div>';
@@ -380,7 +434,7 @@
       panel(tx('resources'),plain(tx(storageOnly?'storageLimits':'resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy(storageOnly))+'</div><div class="kc-stack">'+
       panel(tx('stats'),contribution)+
       panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>'+connectionDetails())+
-      '</div></div>'+computeAdministration();
+      '</div></div>'+(preview?nativePreviewSetup():'')+computeAdministration();
   }
   function computeAdministration(){
     const header='<details class="kc-panel kc-extra" data-expand="compute-admin"><summary>'+esc(fx('Управление Compute','Compute administration'))+'</summary>';
@@ -474,6 +528,17 @@
     const c=S?.consent?.text;
     if(!c||!S.link)return;
     const storageOnly=S.capabilities?.storage_only===true;
+    if(S.capabilities?.worker==='native_preview'){
+      const check=(id,label,checked)=>'<label class="kc-check"><input type="checkbox" id="'+id+'"'+(checked?' checked':'')+'> '+esc(label)+'</label>';
+      openDialog('consent',tx('consentTitle'),
+        plain(fx('Оценка запускает проверенную модель на устройстве и отправляет координатору подписанный результат. Обе роли используют заданные лимиты.',
+          'Evaluation runs the verified model locally and sends a signed result to the Coordinator. Both roles follow your resource limits.'))+
+        check('kcConsentStorage',tx('storageRole'),S.roles?.storage.consented||!S.consent.current)+
+        check('kcConsentEvaluation',fx('Оценка модели','Model evaluation'),S.roles?.evaluation.consented)+
+        '<details><summary>'+esc(tx('technicalDetails'))+'</summary>'+kv([[ct('consent.endpoint'),esc(c.endpoint)],[ct('consent.fingerprint'),esc(c.fingerprint)]])+'</details>',
+        btn('close-dialog',tx('cancel'))+btn('preview-consent',fx('Сохранить','Save'),{primary:true}));
+      return;
+    }
     const name=S.lab?.info?.project_id===S.link.project_id?tx('laboratory'):tx('network');
     const percent=S.policy.gpu_target_pct+'% GPU · '+S.policy.cpu_target_pct+'% CPU · '+ct('hours.unit',{n:S.policy.daily_hours});
     openDialog('consent',tx('consentTitle'),notice(name)+(storageOnly?
@@ -1524,6 +1589,19 @@
       }
     },'join'),
     'review-consent':consentDialog,
+    'preview-consent':()=>run(async()=>{
+      const c=S.consent.text;
+      await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,compute:false,
+        storage_delivery:dialog().querySelector('#kcConsentStorage').checked,
+        evaluation:dialog().querySelector('#kcConsentEvaluation').checked});
+      clearDialog();
+    },'join'),
+    'preview-context':()=>run(()=>call('evaluation/profile',{context:Number(val('kcEvaluationContext'))}),'model'),
+    'preview-detect':()=>run(async()=>{
+      const found=await call('onboarding/detect');
+      if(found.runtime_candidates?.[0]&&!val('kcPython'))form.kcPython=found.runtime_candidates[0];
+      if(found.model_candidates?.[0]&&!val('kcModelDir'))form.kcModelDir=found.model_candidates[0];
+    },'model'),
     'accept-storage':()=>run(async()=>{
       const c=S.consent.text;
       await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,storage_delivery:true,compute:false});
@@ -1596,9 +1674,10 @@
       const progress=dialog().querySelector('[data-mlx-progress]'),button=dialog().querySelector('[data-act=import-mlx]');
       progress.textContent=tx('verifyingMlx');button.disabled=true;
       try{
-        const result=await call('lab/import-mlx-conversion',{manifest_file:val('kcMlxManifest'),source_dir:val('kcMlxSource'),
+        const preview=S.capabilities?.worker==='native_preview';
+        const result=await call(preview?'model/local-conversion':'lab/import-mlx-conversion',{manifest_file:val('kcMlxManifest'),source_dir:val('kcMlxSource'),
           output_dir:val('kcMlxOutput'),reviewed:fieldElement('kcMlxReviewed').checked});
-        clearDialog();note('model',tx('mlxVerified',{hash:short(result.files_digest)}));
+        clearDialog();note('model',tx('mlxVerified',{hash:short(result.files_digest||result.model?.files_digest)}));
       }finally{progress.textContent='';button.disabled=false;}
     },'model'),
     'register-device-model':el=>{const [device_id,variant_id]=el.dataset.arg.split('|');run(async()=>{await call('lab/register-model',{device_id,variant_id});note('model',ct('saved'));},'model');},

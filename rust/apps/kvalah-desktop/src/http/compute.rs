@@ -54,14 +54,33 @@ const CONFIG: &str = "compute-rust-desktop.json";
 const STORE: &str = "compute-rust-lab";
 const WORKER_STORE: &str = "compute-rust-worker";
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Preferences {
+    #[serde(skip_serializing_if = "original_preferences")]
+    format_version: u8,
     enabled: bool,
     fusion: bool,
     policy: Policy,
     participation: participation::Participation,
     setup: preparation::Setup,
+}
+
+fn original_preferences(version: &u8) -> bool {
+    *version == 1
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            format_version: 1,
+            enabled: false,
+            fusion: false,
+            policy: Policy::default(),
+            participation: participation::Participation::default(),
+            setup: preparation::Setup::default(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -502,6 +521,12 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 }
 
 impl DesktopCompute {
+    pub(super) fn evaluation_preview(&self) -> bool {
+        self.transfer_identity
+            .as_ref()
+            .is_some_and(|identity| identity.evaluation_preview)
+    }
+
     pub(super) fn storage_product(&self) -> bool {
         self.transfer_identity.is_some()
     }
@@ -554,7 +579,7 @@ impl DesktopCompute {
     ) -> io::Result<Self> {
         let fixture_mode = transfer_identity.is_none()
             && std::env::var_os("KVALAH_NATIVE_COMPUTE_FIXTURE").is_some_and(|v| v == "1");
-        let preferences = if fixture_mode || transfer_identity.is_some() {
+        let mut preferences = if fixture_mode || transfer_identity.is_some() {
             match profile.read(CONFIG, 512 << 10).map_err(io::Error::other)? {
                 Some(bytes) => serde_json::from_slice::<Preferences>(&bytes)?,
                 None => Preferences::default(),
@@ -562,6 +587,23 @@ impl DesktopCompute {
         } else {
             Preferences::default()
         };
+        if !matches!(preferences.format_version, 1 | 2) {
+            return Err(io::Error::other(
+                "unsupported Native Compute preferences version",
+            ));
+        }
+        if transfer_identity
+            .as_ref()
+            .is_some_and(|identity| identity.evaluation_preview)
+        {
+            preferences.format_version = 2;
+            if preferences.setup.profile_id == preparation::TEST_PROFILE
+                && preferences.setup.runtime.is_none()
+                && preferences.setup.model.is_none()
+            {
+                preferences.setup.profile_id = preparation::OFFICIAL_PROFILE.into();
+            }
+        }
         preferences.policy.validate().map_err(io::Error::other)?;
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -891,6 +933,16 @@ impl DesktopCompute {
                     | "consent/accept" | "consent/revoke" | "participation" | "pause" | "resume"
                     | "policy" | "policy/preset",
                 ) => (),
+                (Method::GET, "onboarding/detect") if self.evaluation_preview() => (),
+                (
+                    Method::POST,
+                    "profile"
+                    | "runtime"
+                    | "model"
+                    | "model/provenance"
+                    | "model/local-conversion"
+                    | "evaluation/profile",
+                ) if self.evaluation_preview() => (),
                 _ => return Err(blocked()),
             }
         }
@@ -971,7 +1023,16 @@ impl DesktopCompute {
                 }
                 return self.snapshot(app, &state).await.map(ok);
             }
-            (&Method::POST, "runtime" | "profile" | "model" | "model/provenance" | "preflight") => {
+            (
+                &Method::POST,
+                "runtime"
+                | "profile"
+                | "model"
+                | "model/provenance"
+                | "preflight"
+                | "model/local-conversion"
+                | "evaluation/profile",
+            ) => {
                 if state.mlx_probe.is_some() {
                     return Err(participation::domain(
                         kvalah_core::ErrorCode::Conflict,
@@ -1179,7 +1240,7 @@ impl DesktopCompute {
                 json!({
                     "schema_version":1,"created_at":clock(),"owner":"rust","state":setup.preparation["status"],
                     "reason":setup.preparation["reason"],"coordinator_running":state.lab.as_ref().is_some_and(Lab::active),
-                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(self.transfer_identity.is_some()),
+                    "runtime":setup.runtime,"model":setup.model,"worker":worker_view(&state),"events":[],"capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview()),
                     "storage_delivery":storage.as_ref().and_then(|s| s.storage_delivery.as_ref()),
                     "storage_charged_bytes":storage.as_ref().map(|s| s.charged_payload_bytes),
                     "local_memory_profiles":mlx_preflight::record(app, setup)?
@@ -1406,7 +1467,7 @@ impl DesktopCompute {
     async fn snapshot(&self, app: &App, state: &Inner) -> ApiResult<Value> {
         if !state.preferences.enabled {
             return Ok(
-                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities(self.transfer_identity.is_some())}),
+                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())}),
             );
         }
         let lab = match state.lab.as_ref().filter(|lab| lab.active()) {
@@ -1471,6 +1532,34 @@ impl DesktopCompute {
         let worker = worker_view(state);
         let storage_supported = self.transfer_identity.is_some() || self.fixture_mode;
         let compute_supported = self.transfer_identity.is_none();
+        let evaluation_supported = self.evaluation_preview();
+        let evaluation_setup =
+            evaluation_supported.then(|| preparation::evaluation_setup(app, setup));
+        let evaluation_configured = evaluation_setup.as_ref().is_some_and(|setup| setup.is_ok());
+        let evaluation_reason = if !evaluation_supported {
+            None
+        } else if !participation.evaluation_allowed() {
+            Some("CONSENT_REQUIRED")
+        } else if let Some(Err(error)) = evaluation_setup.as_ref() {
+            error.code.or(Some("SETUP_REQUIRED"))
+        } else if worker["connection_ready"] != true {
+            Some("CONNECTING")
+        } else if let Some(reason) = worker["evaluation_sensor_reason"]
+            .as_str()
+            .or_else(|| worker["runtime_error"].as_str())
+            .or_else(|| worker["compute_blocking_reason"].as_str())
+        {
+            Some(reason)
+        } else if worker["lanes"]["compute"]["progress"]["code"] == "EVALUATION_PREFLIGHT_REQUIRED"
+            || worker["evaluation_approved_preflights"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0
+        {
+            Some("EVALUATION_PREFLIGHT_REQUIRED")
+        } else {
+            worker["lanes"]["compute"]["last_error"].as_str()
+        };
         let storage_reason = worker["transfer_blocking_reason"].as_str().or_else(|| {
             worker["storage_admission"]["reason"]
                 .as_str()
@@ -1483,7 +1572,8 @@ impl DesktopCompute {
         });
         let roles = json!({
             "storage":{
-                "supported":storage_supported,"consented":participation.storage_allowed(),
+                "supported":storage_supported,"configured":!link.is_null(),"consented":participation.storage_allowed(),
+                "activity":worker["lanes"]["storage"],
                 "ready":storage_supported && worker["transfer_ready"] == true && storage_reason.is_none(),
                 "reason":storage_reason
             },
@@ -1491,6 +1581,21 @@ impl DesktopCompute {
                 "supported":compute_supported,"consented":participation.compute_allowed(),
                 "ready":compute_supported && worker["compute_ready"] == true,
                 "reason":worker["compute_blocking_reason"],"missing":missing
+            },
+            "evaluation":{
+                "supported":evaluation_supported,"configured":evaluation_configured,
+                "consented":evaluation_supported && participation.evaluation_allowed(),
+                "ready":evaluation_supported && worker["runtime_ready"]==true && evaluation_reason.is_none(),
+                "reason":evaluation_reason,"activity":worker["lanes"]["compute"],
+                "context":setup.evaluation_context,"preflights":worker["evaluation_preflights"],
+                "approved_preflights":worker["evaluation_approved_preflights"]
+            },
+            "delivery":{
+                "supported":evaluation_supported,"configured":evaluation_configured,
+                "consented":evaluation_supported && participation.evaluation_allowed(),
+                "ready":evaluation_supported && worker["delivery_ready"]==true,
+                "reason":worker["lanes"]["delivery"]["last_error"],"activity":worker["lanes"]["delivery"],
+                "committed":worker["committed"]
             }
         });
         let (phase, reason) = if !participation.enabled {
@@ -1542,7 +1647,7 @@ impl DesktopCompute {
             "local_memory_profiles":mlx_preflight::record(app, setup)?,"local_memory_preflight_running":state.mlx_probe.is_some(),
             "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1","auto"],
             "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
-            "capabilities":capabilities(self.transfer_identity.is_some())
+            "capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())
         }))
     }
 
@@ -1782,8 +1887,13 @@ impl DesktopCompute {
     }
 }
 
-fn capabilities(transfer_only: bool) -> Value {
-    if transfer_only {
+fn capabilities(sealed_worker: bool, preview: bool) -> Value {
+    if preview {
+        return json!({"owner":"rust","worker":"native_preview","storage_only":false,"coordinator":false,
+            "training":false,"evaluation":true,"native_smoke":false,"node_delegation":false,
+            "identity":"os_sealed","roles_schema":2,"evaluation_preflight":"signed_remote_profile"});
+    }
+    if sealed_worker {
         return json!({"owner":"rust","worker":"native_storage","storage_only":true,"coordinator":false,
             "training":false,"evaluation":false,"native_smoke":false,"node_delegation":false,"identity":"os_sealed"});
     }
@@ -1827,7 +1937,10 @@ fn worker_view(state: &Inner) -> Value {
         "last_error":observed.last_error,"last_heartbeat_at_ms":observed.last_heartbeat_at_ms,
         "connection_epoch":observed.connection_epoch,"training_invocations":observed.training_invocations,
         "optimizer_steps":observed.optimizer_steps,"python_backend":observed.runtime.as_ref().map(|r|&r["backend"]),
-        "accepted":observed.accepted,"committed":observed.committed,"task":observed.active_task
+        "accepted":observed.accepted,"committed":observed.committed,"task":observed.active_task,
+        "lanes":observed.lanes,"evaluation_invocations":observed.evaluation_invocations,
+        "evaluation_preflights":observed.evaluation_preflights,"evaluation_approved_preflights":observed.evaluation_approved_preflights,"evaluation_sensor_reason":observed.evaluation_sensor_reason,
+        "python_pid":observed.python_pid
     })
 }
 

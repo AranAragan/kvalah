@@ -56,6 +56,8 @@ struct Scopes {
     storage_delivery: bool,
     #[serde(default = "compute_scope_default")]
     compute: bool,
+    #[serde(default)]
+    evaluation: bool,
 }
 
 fn compute_scope_default() -> bool {
@@ -97,6 +99,11 @@ impl Participation {
         self.current().is_some_and(|consent| consent.scopes.compute)
     }
 
+    pub fn evaluation_allowed(&self) -> bool {
+        self.current()
+            .is_some_and(|consent| consent.scopes.evaluation)
+    }
+
     pub fn consent_view(&self) -> Value {
         let link = self.link.as_ref();
         json!({"required":link.is_some() && !self.has_consent(),"current":self.current(),"history":self.consents,
@@ -104,6 +111,7 @@ impl Participation {
             "fingerprint":link.map(|l| &l.fingerprint),"remote":false,"facts":{
                 "downloads":"The Coordinator supplies task rows and adapters. Setup downloads require separate size approval.",
                 "storage_delivery":"Opt in to signed Storage assignments using the current network and resource limits.",
+                "evaluation":"Opt in to signed Evaluation jobs, which load your verified local model and return a signed measurement.",
                 "uploads":"Only assigned adapter updates, task metrics, and runtime capabilities are sent.",
                 "resources":"Compute follows your local resource limits and current Governor decision.",
                 "control":"You can pause work, stop participation, or revoke consent at any time."
@@ -149,10 +157,15 @@ impl Participation {
             Some(value) => value.as_bool().ok_or_else(invalid)?,
             None => self.storage_allowed(),
         };
+        let evaluation = match input.get("evaluation") {
+            Some(value) => value.as_bool().ok_or_else(invalid)?,
+            None => self.evaluation_allowed(),
+        };
         if self.current().is_none_or(|c| {
             c.scopes.automatic_setup != automatic
                 || c.scopes.storage_delivery != storage_delivery
                 || c.scopes.compute != compute
+                || c.scopes.evaluation != evaluation
         }) {
             let now = clock();
             for consent in self
@@ -175,6 +188,7 @@ impl Participation {
                     automatic_setup: automatic,
                     storage_delivery,
                     compute,
+                    evaluation,
                 },
                 policy_at_acceptance: automatic.then(|| policy.clone()),
             });
@@ -288,14 +302,15 @@ fn invitation_target(invitation: &str) -> ApiResult<(String, String)> {
 }
 
 impl DesktopCompute {
-    fn participation_requested(preferences: &Preferences) -> bool {
+    fn participation_requested(&self, preferences: &Preferences) -> bool {
         let participation = &preferences.participation;
         preferences.enabled
             && participation.link.is_some()
             && participation.enabled
             && !participation.paused
             && ((preferences.setup.mock_ready() && participation.compute_allowed())
-                || participation.storage_allowed())
+                || participation.storage_allowed()
+                || self.evaluation_preview() && participation.evaluation_allowed())
     }
 
     fn worker_settings(
@@ -306,16 +321,48 @@ impl DesktopCompute {
     ) -> ApiResult<(DeviceId, Keys, WorkerConfig, bool, SensorSource)> {
         let storage_opt_in = !pairing && preferences.participation.storage_allowed();
         if let Some(identity) = &self.transfer_identity {
+            let evaluation = (!pairing
+                && identity.evaluation_preview
+                && preferences.participation.evaluation_allowed())
+            .then(|| super::preparation::evaluation_setup(app, &preferences.setup))
+            .transpose();
+            let selected = match evaluation {
+                Ok(selected) => selected,
+                Err(error) => {
+                    eprintln!(
+                        "Native Evaluation setup: {}",
+                        error.code.unwrap_or("SETUP_REQUIRED")
+                    );
+                    None
+                }
+            };
+            let python_paths = selected.as_ref().map(|(runtime, _, _)| {
+                (runtime.python.clone(), super::preparation::python_root(app))
+            });
+            let (python, root) = match python_paths {
+                Some((python, root)) => (python, root?),
+                None => (PathBuf::new(), PathBuf::new()),
+            };
+            let mut config = Self::worker_config(
+                app,
+                preferences,
+                (python, root),
+                storage_opt_in,
+                if selected.is_some() {
+                    kvalah_core::MAX_SAFE_INTEGER
+                } else {
+                    32 << 20
+                },
+            )?;
+            if let Some((_, model, _)) = selected {
+                config.capacity.gpu_slots = 1;
+                config.capacity.vram_bytes = kvalah_core::MAX_SAFE_INTEGER;
+                config.evaluation_model = Some(model);
+            }
             return Ok((
                 identity.device.clone(),
                 identity.keys.clone(),
-                Self::worker_config(
-                    app,
-                    preferences,
-                    (PathBuf::new(), PathBuf::new()),
-                    storage_opt_in,
-                    32 << 20,
-                )?,
+                config,
                 false,
                 SensorSource::Platform,
             ));
@@ -459,13 +506,19 @@ impl DesktopCompute {
         sensors: SensorSource,
         compute_configured: bool,
     ) -> ApiResult<LocalWorker> {
-        let path = app.profile.clone();
+        let ownership = crate::ownership::WorkerOwnership::new(app.profile.clone());
         runtime
             .fence_execution(Arc::new(move |workload| {
-                Ok(Box::new(crate::ownership::Lease::take(&path, workload)?))
+                Ok(Box::new(ownership.take(workload)?))
             }))
             .map_err(worker_error)?;
-        if compute_configured {
+        if runtime.native_evaluation_configured() {
+            let (_, model, fingerprint) =
+                super::preparation::evaluation_setup(app, &preferences.setup)?;
+            runtime
+                .bind_local_preflight(fingerprint, model.max_context)
+                .map_err(worker_error)?;
+        } else if compute_configured {
             let preflight = &preferences.setup.preflight;
             runtime
                 .bind_local_preflight(
@@ -497,7 +550,7 @@ impl DesktopCompute {
         app: &App,
         state: &mut Inner,
     ) -> ApiResult<()> {
-        let run = Self::participation_requested(&state.preferences);
+        let run = self.participation_requested(&state.preferences);
         if run && state.worker.as_ref().is_none_or(|w| w.task.is_finished()) {
             self.connect_worker(app, state).await?;
         }
@@ -519,7 +572,7 @@ impl DesktopCompute {
     ) -> ApiResult<tokio::sync::MutexGuard<'_, Inner>> {
         loop {
             let mut state = self.inner.lock().await;
-            if Self::participation_requested(&state.preferences)
+            if self.participation_requested(&state.preferences)
                 && let Some(pending) = state.worker_stop.as_ref()
                 && *pending.borrow() != Some(true)
             {
@@ -537,7 +590,8 @@ impl DesktopCompute {
 
     pub(in crate::http) async fn restore_storage(&self, app: &App) {
         let mut state = self.inner.lock().await;
-        if state.preferences.participation.storage_allowed()
+        if (state.preferences.participation.storage_allowed()
+            || self.evaluation_preview() && state.preferences.participation.evaluation_allowed())
             && let Err(error) = self.reconcile_participation(app, &mut state).await
         {
             eprintln!(
@@ -771,17 +825,24 @@ impl DesktopCompute {
             }
             "consent/accept" => {
                 if self.transfer_identity.is_some()
-                    && (input["compute"] != false || input["prepare"] == true)
+                    && (input["compute"] != false
+                        || input["prepare"] == true
+                        || !self.evaluation_preview() && input["evaluation"] == true)
                 {
                     return Err(blocked());
                 }
                 prepare = prefs.participation.accept(input, &prefs.policy)?;
-                if prefs.participation.storage_allowed()
-                    != state.preferences.participation.storage_allowed()
-                    || prefs.participation.compute_allowed()
-                        != state.preferences.participation.compute_allowed()
-                {
-                    replace_worker = true;
+                let previous = &state.preferences.participation;
+                if self.evaluation_preview() {
+                    prefs.participation.enabled = previous.enabled;
+                }
+                let next = &prefs.participation;
+                if self.transfer_identity.is_some() {
+                    replace_worker = next.storage_allowed() && !previous.storage_allowed()
+                        || next.evaluation_allowed() && !previous.evaluation_allowed();
+                } else {
+                    replace_worker = next.storage_allowed() != previous.storage_allowed()
+                        || next.compute_allowed() != previous.compute_allowed();
                 }
                 if prepare {
                     prefs.setup.requested = true;
@@ -792,6 +853,7 @@ impl DesktopCompute {
                 if let Some(worker) = &state.worker {
                     worker.runtime.enable_locally(false);
                     worker.runtime.revoke_storage();
+                    worker.runtime.revoke_evaluation();
                 }
                 prefs.participation.revoke();
                 prefs.setup.clear_request();
@@ -835,6 +897,16 @@ impl DesktopCompute {
             state.stop_worker().await.map_err(|_| unavailable())?;
         }
         Self::save(app, &prefs)?;
+        if self.transfer_identity.is_some()
+            && let Some(worker) = &state.worker
+        {
+            if !prefs.participation.storage_allowed() {
+                worker.runtime.revoke_storage();
+            }
+            if self.evaluation_preview() && !prefs.participation.evaluation_allowed() {
+                worker.runtime.revoke_evaluation();
+            }
+        }
         state.preferences = prefs;
         if self.transfer_identity.is_some() {
             if replace_worker {

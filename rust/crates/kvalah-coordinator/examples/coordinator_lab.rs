@@ -250,6 +250,16 @@ enum Command {
         id: ExperimentId,
     },
     EnableEvaluation,
+    RegisterEvaluationDataset {
+        manifest: Value,
+        shards: Vec<(Sha256Digest, String)>,
+    },
+    RegisterEvaluationModel {
+        variant: String,
+        files_digest: Sha256Digest,
+        provenance: String,
+        manifest: Value,
+    },
     StartEvaluation {
         request: EvaluationRequest,
     },
@@ -462,6 +472,41 @@ async fn command(
         Command::EnableEvaluation => {
             app.enable_fusion_evaluation().await?;
             Ok(json!({"evaluation_enabled":true}))
+        }
+        Command::RegisterEvaluationDataset { manifest, shards } => {
+            if shards.is_empty() || shards.len() > 64 {
+                return Err(error(
+                    ErrorCode::InvalidSchema,
+                    "invalid laboratory dataset shard count",
+                ));
+            }
+            let count = shards.len();
+            let artifacts = shards
+                .into_iter()
+                .map(|(hash, data)| Ok((*hash.as_bytes(), decode(&data)?)))
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+            if artifacts.len() != count {
+                return Err(error(
+                    ErrorCode::InvalidSchema,
+                    "duplicate laboratory dataset shard",
+                ));
+            }
+            app.desktop_register_dataset(manifest, artifacts).await
+        }
+        Command::RegisterEvaluationModel {
+            variant,
+            files_digest,
+            provenance,
+            manifest,
+        } => {
+            app.desktop_register_variant(
+                "ministral3b-ffa-r8-v1".into(),
+                variant,
+                files_digest,
+                provenance,
+                manifest,
+            )
+            .await
         }
         Command::StartEvaluation { request } => app.start_evaluation(request).await,
         Command::EvaluationEvidence { id } => app.evaluation_evidence(id).await,

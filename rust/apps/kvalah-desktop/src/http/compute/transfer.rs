@@ -7,12 +7,13 @@ use zeroize::Zeroizing;
 pub(crate) struct TransferIdentity {
     pub(super) device: DeviceId,
     pub(super) keys: Keys,
+    pub(super) evaluation_preview: bool,
 }
 
 impl TransferIdentity {
     /// Electron sends a bounded frame on the anonymous parent pipe, after
     /// opening the installation key with the platform credential store.
-    pub(crate) fn read_from_parent() -> io::Result<Self> {
+    pub(crate) fn read_from_parent(evaluation_preview: bool) -> io::Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Bootstrap<'a> {
@@ -42,6 +43,7 @@ impl TransferIdentity {
         Ok(Self {
             device: boot.device,
             keys: Arc::new(signing),
+            evaluation_preview,
         })
     }
 }

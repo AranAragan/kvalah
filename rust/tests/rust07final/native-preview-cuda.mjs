@@ -1,0 +1,256 @@
+// Physical CUDA acceptance. Uses the installed model and interpreter read-only.
+// Only a fresh loopback Coordinator and an isolated Electron profile are created.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {createHash,createPrivateKey} from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {launch,until} from '../../../scripts/compute-desktop-review.mjs';
+import {pairingString} from '../../../compute/worker/client.mjs';
+import {buildDataset,parseJSONL} from '../../../compute/datasets/engine.mjs';
+import {verifyJSON} from '../../../compute/protocol/sign.mjs';
+import {hashJSON} from '../../../compute/protocol/hash.mjs';
+import {FIXTURE} from '../../../test/compute-helpers.mjs';
+import {lab} from '../rust04/lab.mjs';
+
+const [executable,binary,output]=process.argv.slice(2).map(value=>path.resolve(value));
+assert.ok(process.platform==='win32'&&executable&&binary&&output);
+const profile=await fs.mkdtemp(path.join(os.tmpdir(),'kvalah-native-preview-'));
+const installation=path.join(os.homedir(),'kvalah-compute');
+const python=path.join(installation,'.venv','Scripts','python.exe');
+const modelPath=path.join(installation,'models','ministral-3b');
+const result={revision:process.env.KVALAH_CANDIDATE_SHA??null,host:os.hostname(),
+  evidence_kind:'packaged Windows, actual CUDA; synthetic licensed rows',profile,stages:{},events:[],roles:[]};
+const digest=input=>createHash('sha256').update(input).digest('hex');
+const feature='/api/compute/v2/';
+let app,coordinator,stage='open_storage',last,observedPid;
+const deadline={connection:20000,setup:180000,evaluation:240000,storage:45000};
+
+async function api(route,value,timeout=15000){
+  const response=await app.evaluate(`(async()=>{
+    const input=${JSON.stringify(value??null)};
+    const headers={'X-Local-Token':await window.kvalahDesktop.getToken()};
+    if(input!==null)headers['Content-Type']='application/json';
+    const response=await fetch(${JSON.stringify(route)},{
+      headers,method:input===null?'GET':'POST', body:input===null?null:JSON.stringify(input),
+      signal:AbortSignal.timeout(${Number(timeout)})
+    });
+    return {status:response.status,body:await response.json()};
+  })()`);
+  if(value!==undefined||response.status!==200){
+    result.events.push({at:Date.now(),route,status:response.status,code:response.body?.code});
+  }
+  if(response.status!==200){
+    throw Object.assign(Error(route+' '+JSON.stringify({status:response.status,code:response.body?.code,
+      error:response.body?.error,detail:response.body?.detail})),{code:response.body?.code});
+  }
+  return response.body;
+}
+const compute=(route,value,timeout)=>api(feature+route,value,timeout);
+async function read(){
+  last=await compute('state');
+  return last;
+}
+async function open(flag){
+  app=await launch(executable,{args:[flag,'--user-data-dir='+profile],env:{KVALAH_TEST_ROOT:''}});
+  await until(()=>app.evaluate('Boolean(window.kvalahDesktop&&window.kvCompute)'), 'Electron renderer');
+  const owner=await api('/api/runtime/ownership');
+  assert.equal(owner.legacyDelegation,false);
+  assert.equal(owner.mode,flag.slice(2));
+  return owner;
+}
+async function close(){
+  if(!app)return;
+  const {pid}=await api('/api/runtime/ownership');
+  await app.evaluate('window.kvalahDesktop.quit()');
+  await until(()=>{
+    try{process.kill(pid,0);return false;}catch(error){return error.code==='ESRCH';}
+  },'Native child quiescence',15000);
+  app.quit();
+  app=null;
+}
+function scopes(state,storage_delivery,evaluation){
+  return {text_revision:state.consent.text.text_revision,project_id:state.link.project_id,
+    compute:false,prepare:false,storage_delivery,evaluation};
+}
+async function storage(device,label){
+  const payload=Buffer.from(label.repeat(4096));
+  const file=path.join(profile,label+'.bin');
+  await fs.writeFile(file,payload);
+  const signed=await coordinator.command({op:'storage_publish',file,chunk_bytes:262144});
+  assert.equal(signed.artifact,digest(payload));
+  const task=await coordinator.command({op:'storage_enqueue',device,artifact:signed.artifact,layout:signed.layout,
+    window:{grant_ms:13000,lease_ms:22000,job_ms:60000}});
+  return {id:task.id,digest:signed.artifact,bytes:payload.length};
+}
+function dataset(){
+  const root=path.join(path.dirname(executable),'resources','app','compute','python');
+  const tx=String.raw`import json,sys
+from kvalah_compute.tokenize_rows import run
+request=json.load(sys.stdin)
+print(json.dumps(run(sys.argv[1],request['rows'],request['max_length'])))`;
+  return fs.readFile(FIXTURE,'utf8').then(text=>buildDataset({rows:parseJSONL(text).rows,
+    datasetId:'native-preview-cc0',revision:'1',profileId:'ministral3b-ffa-r8-v1',maxLength:256,
+    tokenizer:async(rows,max_length)=>JSON.parse(execFileSync(python,['-c',tx,modelPath],{
+      input:JSON.stringify({rows,max_length}),cwd:root,encoding:'utf8',timeout:30000,maxBuffer:4*2**20,
+      env:{...process.env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1',HF_HUB_OFFLINE:'1'}
+    }))
+  }));
+}
+function processTree(pid){
+  if(!pid)return [];
+  const command=`$ProgressPreference='SilentlyContinue'; $procs=Get-CimInstance Win32_Process; $procs | Where-Object { $_.ProcessId -in ${pid},${coordinator.pid} -or $_.ParentProcessId -eq ${pid} } | Select-Object Name,ProcessId,ParentProcessId,SessionId | ConvertTo-Json -Compress`;
+  return JSON.parse(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],
+    {encoding:'utf8',windowsHide:true,timeout:10000}));
+}
+async function finish(run,owner,{concurrent=false}={}){
+  let signedStorage;
+  let overlapped=false;
+  const proof=await until(async()=>{
+    const status=await read();
+    const current=status.worker;
+    const observation=await coordinator.command({op:'evaluation_evidence',id:run.id});
+    if(current?.python_pid&&current.lanes.compute.phase==='EVALUATING'){
+      if(observedPid!==current.python_pid){
+        observedPid=current.python_pid;
+        result.events.push({at:Date.now(),stage:'actual_sidecar',pid:observedPid,
+          evaluations:current.evaluation_invocations,processes:processTree(owner.pid)});
+      }
+      if(concurrent&&!signedStorage)signedStorage=await storage(status.link.device_id,'concurrent-storage');
+    }
+    if(signedStorage&&!overlapped&&current?.lanes.compute.phase==='EVALUATING'){
+      const progress=await coordinator.command({op:'storage_status',id:signedStorage.id});
+      if(progress.state==='completed'){
+        overlapped=true;
+        result.roles.push({at:Date.now(),storage:signedStorage,compute:current.lanes.compute});
+      }
+    }
+    if(['FAILED','RESTART_REQUIRED','CANCELLED'].includes(observation.run.status)){
+      throw Error(JSON.stringify({run:observation.run.status,reason:observation.run.reason,worker:current,
+        attempts:observation.attempts.map(attempt=>attempt.status)}));
+    }
+    return observation.run.status==='COMPLETE'&&current?.committed>0&&observation;
+  },'native Evaluation receives durable Coordinator ACK',deadline.evaluation);
+  const {assignment,receipt,receipt_sha256}=proof.attempts[0];
+  assert.equal(proof.attempts.length,1);
+  assert.ok(verifyJSON(proof.coordinator_signing_key,assignment.manifest,assignment.signature));
+  assert.ok(verifyJSON(proof.worker_signing_key,receipt.record,receipt.signature));
+  assert.equal(hashJSON(receipt),receipt_sha256);
+  return {run:proof.run,assignment,receipt,receipt_sha256,overlapped,storage:signedStorage,
+    worker_signing_key:proof.worker_signing_key,coordinator_signing_key:proof.coordinator_signing_key};
+}
+
+try{
+  coordinator=await lab(binary,path.join(profile,'coordinator'));
+  await coordinator.command({op:'enable_evaluation'});
+  await open('--rust-storage');
+  await compute('feature',{enabled:true});
+  const {code}=await coordinator.command({op:'pair',alias:'ROG Native preview evidence'});
+  const pair=await compute('link/pair',{pairing:pairingString({...coordinator,code})});
+  const device=pair.link.device_id;
+  await coordinator.command({op:'approve',device});
+  await compute('consent/accept',scopes(pair,true,false));
+  const identity=path.join(profile,'rust-storage','credentials','identity.json');
+  const old=await fs.readFile(identity);
+  const sealed=JSON.parse(old);
+  assert.equal(sealed.sealed,true);
+  assert.equal(sealed.device_id,device);
+  assert.throws(()=>createPrivateKey({key:Buffer.from(sealed.private_key,'base64'),format:'der',type:'pkcs8'}));
+  await close();
+
+  stage='preview_identity';
+  const owner=await open('--rust-native-preview');
+  const upgraded=await until(async()=>{
+    const state=await read();
+    return state.worker?.connection_ready&&state;
+  },'original enrolled Worker reopens',deadline.connection);
+  assert.equal(upgraded.link.device_id,device);
+  assert.ok(upgraded.roles.storage.consented);
+  assert.equal(upgraded.roles.evaluation.consented,false);
+  assert.equal(upgraded.worker.python_pid,null);
+  assert.equal(upgraded.capabilities.node_delegation,false);
+  assert.equal(upgraded.test_mode,false);
+  assert.deepEqual(await fs.readFile(identity),old);
+  result.stages.preview_identity={owner,os_sealed:true,same_device:true,explicit_evaluation_required:true,
+    worker:upgraded.worker,api_processes:processTree(owner.pid)};
+  await app.evaluate("document.getElementById('openCompute').click()");
+  result.stages.gui=await until(()=>app.evaluate(`(()=>{
+    const text=document.getElementById('computeView')?.textContent||'';
+    return /Model evaluation|Оценка модели/.test(text) && /Result delivery|Доставка результатов/.test(text)
+      && {displayed:true,locale:document.documentElement.lang,roleCount:3};
+  })()`),'all three Native roles in the renderer');
+
+  stage='verify_runtime';
+  const runtime=await compute('runtime',{python,backend:'cuda'},deadline.setup);
+  result.stages.runtime=runtime.runtime.verification;
+  stage='verify_files';
+  const checked=await compute('model',{model_dir:modelPath,variant_id:'cuda-nf4'},deadline.setup);
+  result.stages.files={digest:checked.model.files_digest,files:checked.model.files,total_bytes:checked.model.total_bytes};
+  stage='verify_provenance';
+  const verified=await compute('model/provenance',{},deadline.setup);
+  const model=verified.model;
+  assert.equal(model.provenance,'verified');
+  result.stages.provenance={verified:model.provenance_check.verified,revision:model.pinned.source_revision,digest:model.files_digest};
+  assert.equal(verified.roles.evaluation.configured,true);
+  assert.equal(verified.roles.evaluation.consented,false);
+  stage='synthetic_dataset';
+  const built=await dataset();
+  assert.ok(built.manifest.split_counts.validation>0);
+  const datasetRow=await coordinator.command({op:'register_evaluation_dataset',manifest:built.manifest,
+    shards:Object.entries(built.shards).map(([hash,data])=>[hash,Buffer.from(data).toString('base64')])});
+  result.stages.dataset={id:datasetRow.id,manifest_sha256:hashJSON(built.manifest),counts:built.manifest.split_counts,
+    target_tokens:built.manifest.tokens_by_split.validation.supervised};
+  await coordinator.command({op:'register_evaluation_model',variant:model.variant_id,files_digest:model.files_digest,
+    provenance:model.provenance,manifest:{pinned:model.pinned,provenance_check:model.provenance_check,
+      file_list:model.file_list,architecture:model.architecture,total_bytes:model.total_bytes}});
+  await coordinator.command({op:'approve',device});
+  stage='evaluation_consent';
+  await compute('consent/accept',scopes(verified,true,true));
+  const active=await until(async()=>{
+    const state=await read();
+    const record=await coordinator.command({op:'device',device});
+    return state.roles.evaluation.consented&&record.capabilities?.fusion_evaluation_v1&&{state,record};
+  },'physical CUDA runtime and live sensor heartbeat',deadline.connection);
+  result.stages.evaluation_consent={reason:active.state.roles.evaluation.reason,device:active.record};
+  const params={device_id:device,backend:'cuda',evaluation_mode:'bare',dataset_id:datasetRow.id,split:'validation'};
+  stage='signed_cold_warm_preflight';
+  const preflight=await coordinator.command({op:'start_evaluation',request:{...params,operation:'preflight'}});
+  result.stages.preflight=await finish(preflight,owner);
+  const calibration=result.stages.preflight.run.result.calibration_id;
+  const trusted=await coordinator.command({op:'trust_evaluation_calibration',id:calibration,trusted:true});
+  result.stages.approved_calibration=trusted;
+  await until(async()=>(await read()).roles.evaluation.preflights>0,'retained local signed calibration',15000);
+  stage='evaluation';
+  const evaluation=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
+  result.stages.evaluation=await finish(evaluation,owner,{concurrent:true});
+  assert.equal(result.stages.evaluation.assignment.manifest.memory_requirements.calibration_id,calibration);
+  assert.equal(result.stages.evaluation.receipt.record.passes[0].supervised_tokens,
+    built.manifest.tokens_by_split.validation.supervised);
+  await until(async()=>(await read()).worker?.committed===2,'second ACK retained',15000);
+  stage='reopen';
+  await close();
+  await open('--rust-native-preview');
+  await until(async()=>{
+    const state=await read();
+    return state.link.device_id===device&&state.roles.evaluation.preflights>0;
+  },'local signed calibration restores with installed runtime',deadline.connection);
+  result.stages.reopen={same_identity:true,preflights:last.roles.evaluation.preflights,worker:last.worker};
+  await compute('consent/accept',scopes(last,true,false));
+  const independent=await storage(device,'after-revoke');
+  await until(async()=>(await coordinator.command({op:'storage_status',id:independent.id})).state==='completed',
+    'signed Storage after Evaluation revoke',deadline.storage);
+  result.stages.revoke={storage:independent,roles:(await read()).roles};
+  result.status='PASS';
+}catch(error){
+  result.status='FAIL';
+  result.stage=stage;
+  result.error=error.message;
+  if(last?.roles)result.last={roles:last.roles,worker:last.worker};
+  throw error;
+}finally{
+  result.finished_utc=new Date().toISOString();
+  await fs.writeFile(output,JSON.stringify(result,null,2)+'\n');
+  try{await close();}catch{app?.quit();}
+  await coordinator?.stop();
+}

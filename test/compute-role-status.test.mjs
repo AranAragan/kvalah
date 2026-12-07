@@ -145,3 +145,23 @@ test('Compute-only, both roles and canonical Gentle remain distinct',()=>{
   assert.match(markup,/data-arg="gentle" aria-pressed="true"/);
   assert.doesNotMatch(markup,/Пользовательский профиль/);
 });
+
+
+test('Native preview renders three activities without inheriting training consent', ()=>{
+  const state=ready();
+  state.platform='win32';
+  state.capabilities={worker:'native_preview'};
+  state.roles.storage.activity={phase:'STORAGE_DOWNLOADING',progress:{bytes:4096,total:8192}};
+  state.roles.evaluation={supported:true,consented:true,ready:false,reason:'EVALUATION_PREFLIGHT_REQUIRED'};
+  state.roles.delivery={supported:true,consented:true,ready:false,reason:'UNAVAILABLE',
+    activity:{phase:'UPLOADING',last_error:'UNAVAILABLE'}};
+  const {status,page}=render(state);
+  assert.match(status,/Подтверждено 4\.0 KB из 8\.0 KB/);
+  assert.match(status,/Нужен одобренный Evaluation Preflight/);
+  assert.match(status,/Доставка результатов/);
+  assert.match(page,/data-act="preview-context"/);
+  assert.doesNotMatch(status,/data-act="setup-retry"/);
+  state.roles.evaluation={supported:true,consented:false,ready:false};
+  assert.match(render(state).status,/Оценка модели/);
+  assert.match(render(state).status,/Подтверждено 4\.0 KB из 8\.0 KB/);
+});
