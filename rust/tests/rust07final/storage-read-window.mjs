@@ -19,7 +19,7 @@ const window=longPause?{grant_ms:18_000,lease_ms:30_000,job_ms:180_000}
 const data=Buffer.alloc((longPause?256:1024)*1024,0x72);
 const file=path.join(scope,'synthetic.bin');
 const digest=createHash('sha256').update(data).digest('hex');
-const report={source:process.env.KVALAH_CANDIDATE_SHA??null,rate_cap_bits_s:64_000,sha256:digest,
+const report={source:process.env.KVALAH_CANDIDATE_SHA??process.env.RUST01_CANDIDATE??null,rate_cap_bits_s:64_000,sha256:digest,
   bytes:data.length,physical:false,window};
 let server,worker,job;
 
@@ -109,6 +109,20 @@ try{
   report.status='FAIL';
   report.error=error.message;
   if(job)report.assignment=await server.command({op:'storage_status',id:job.id}).catch(()=>null);
+  if(worker){
+    report.worker_at_failure=await worker.sample().catch(()=>null);
+    report.worker_stderr=worker.diagnostics();
+  }
+  if(server){
+    report.server_events=await server.command({op:'storage_observations'}).catch(()=>null);
+    const traffic=await server.command({op:'storage_traffic',decision_after:0,decision_limit:32}).catch(()=>null);
+    report.pacing_at_failure=traffic;
+    if(traffic?.decision_page){
+      const {epoch,oldest,latest}=traffic.decision_page;
+      report.pacing_tail_at_failure=(await server.command({op:'storage_traffic',decision_epoch:epoch,
+        decision_after:Math.max(oldest-1,latest-96),decision_limit:96}).catch(()=>null))?.decision_page;
+    }
+  }
   throw error;
 }finally{
   await fs.writeFile(output,JSON.stringify(report,null,2)+'\n');

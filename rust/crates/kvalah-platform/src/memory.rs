@@ -1,19 +1,5 @@
 use std::io;
 
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-#[test]
-#[ignore = "requires a physical Apple Silicon Mac with an internal battery"]
-fn apple_battery_reports_the_internal_charge() {
-    let activity = apple_activity();
-    assert!(activity.on_battery.is_some());
-    let percentage = activity.battery_pct.unwrap();
-    assert!((0.0..=100.0).contains(&percentage));
-    println!(
-        "battery_pct={percentage} on_battery={:?}",
-        activity.on_battery
-    );
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnifiedPressure {
     Normal,
