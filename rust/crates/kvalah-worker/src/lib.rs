@@ -527,15 +527,15 @@ impl Worker {
         }
         result.ready = result.ready && result.connected && state.runtime_fresh(now);
         let at = self.moment();
-        let transfer = state.governor.transfer_decision(at, 0);
+        let transfer = state.governor.signed_storage_decision(at, 0);
         let buffer = result
             .storage_delivery
             .as_ref()
-            .filter(|report| matches!(report.phase, "downloading" | "interrupted"))
+            .filter(|report| report.phase == "interrupted")
             .map_or(0, |report| {
                 kvalah_storage::delivery::part_buffer_bytes(report.chunk_bytes.min(report.bytes))
             });
-        result.transfer_blocking_reason = state.governor.transfer_decision(at, buffer).reason;
+        result.transfer_blocking_reason = state.governor.signed_storage_decision(at, buffer).reason;
         result.compute_blocking_reason = state.governor.observe_admission(at).reason;
         result.storage_ready = self.storage_ready(&result) && transfer.run;
         result.delivery_ready = result.connected
@@ -1021,13 +1021,14 @@ impl Worker {
     }
 
     fn allow_transfer_buffer(&self, bytes: u64, buffer_bytes: u64) -> Result<()> {
-        self.check_transfer(bytes, buffer_bytes, |_| {})
+        self.check_transfer(bytes, buffer_bytes, false, |_| {})
     }
 
     fn check_transfer(
         &self,
         bytes: u64,
         buffer_bytes: u64,
+        signed_storage: bool,
         denied: impl FnOnce(Value),
     ) -> Result<()> {
         let at = self.moment();
@@ -1035,10 +1036,18 @@ impl Worker {
         let budget = self
             .traffic_capacity(&state)
             .saturating_sub(self.traffic_used());
-        let decision = state.governor.transfer_decision(at, buffer_bytes);
+        let decision = if signed_storage {
+            state.governor.signed_storage_decision(at, buffer_bytes)
+        } else {
+            state.governor.transfer_decision(at, buffer_bytes)
+        };
         if let Some(reason) = decision.reason.filter(|r| *r != Reason::TrafficCap) {
-            let reserve =
-                (state.governor.policy().min_free_ram_gib * (1_u64 << 30) as f64).ceil() as u64;
+            let policy = state.governor.policy();
+            let reserve = if signed_storage {
+                policy.storage_reserve_bytes()
+            } else {
+                policy.ram_reserve_bytes()
+            };
             let age = state
                 .sensors
                 .ram_observed_at
@@ -1047,7 +1056,8 @@ impl Worker {
             drop(state);
             denied(
                 json!({"reason":reason,"ram_required_bytes":reserve.saturating_add(buffer_bytes),
-                "ram_available_bytes":ram,"sample_age_ms":age,"buffer_bytes":buffer_bytes}),
+                "ram_available_bytes":ram,"sample_age_ms":age,"buffer_bytes":buffer_bytes,
+                "ram_reserve_bytes":reserve,"signed_storage":signed_storage}),
             );
             return Err(KvalahError::new(
                 ErrorCode::Paused,

@@ -11,7 +11,7 @@ pub enum Profile {
     Full,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub revision: u32,
@@ -28,6 +28,10 @@ pub struct Policy {
     pub pause_on_fullscreen: bool,
     pub min_free_vram_gib: f64,
     pub min_free_ram_gib: f64,
+    /// Explicit reserve for signed Storage assignments. Older policies have
+    /// no role-specific setting and continue to use the common floor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_free_ram_mib: Option<u32>,
     pub max_worker_mem_gib: Option<f64>,
     pub temp_limit_c: f64,
     pub temp_hysteresis_c: f64,
@@ -57,6 +61,7 @@ impl Default for Policy {
             pause_on_fullscreen: false,
             min_free_vram_gib: 1.5,
             min_free_ram_gib: 2.0,
+            storage_free_ram_mib: None,
             max_worker_mem_gib: None,
             temp_limit_c: 80.0,
             temp_hysteresis_c: 5.0,
@@ -85,6 +90,9 @@ impl Policy {
             || !(0.0..=64.0).contains(&self.min_free_vram_gib)
             || !(0.0..=256.0).contains(&self.min_free_ram_gib)
             || self
+                .storage_free_ram_mib
+                .is_some_and(|mib| !(1024..=262_144).contains(&mib))
+            || self
                 .max_worker_mem_gib
                 .is_some_and(|n| !(1.0..=256.0).contains(&n))
             || !(50.0..=95.0).contains(&self.temp_limit_c)
@@ -107,5 +115,14 @@ impl Policy {
 
     pub fn cpu_threads(&self, logical: u32) -> u32 {
         (u64::from(logical) * u64::from(self.cpu_target_pct) / 100).max(1) as u32
+    }
+
+    pub fn ram_reserve_bytes(&self) -> u64 {
+        (self.min_free_ram_gib * GIB as f64).ceil() as u64
+    }
+
+    pub fn storage_reserve_bytes(&self) -> u64 {
+        self.storage_free_ram_mib
+            .map_or_else(|| self.ram_reserve_bytes(), |mib| u64::from(mib) << 20)
     }
 }

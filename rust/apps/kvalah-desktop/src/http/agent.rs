@@ -202,6 +202,7 @@ struct Host<'a> {
     base: &'a str,
     minutes: u32,
     remote: bool,
+    supports_tool_schema: bool,
     terminal_committed: &'a AtomicBool,
 }
 
@@ -214,6 +215,13 @@ impl TurnHost for Host<'_> {
     }
     fn text(&self, key: &str) -> String {
         self.events.app.text(key)
+    }
+    fn text_count(&self, key: &str, n: usize) -> String {
+        let app = self.events.app;
+        app.i18n.format(&app.language(), key, Some(n), &[])
+    }
+    fn supports_tool_schema(&self) -> bool {
+        self.supports_tool_schema
     }
     fn timing(&self, phase: &str, elapsed: Duration) {
         if phase == "context_preparation" {
@@ -603,6 +611,9 @@ pub async fn run(
         remote: config["_runtimePeer"]["token"]
             .as_str()
             .is_some_and(|token| !token.is_empty()),
+        supports_tool_schema: caps
+            .iter()
+            .any(|cap| matches!(cap.as_str(), "structured_outputs" | "json_schema")),
         terminal_committed,
     };
     let execution = Instant::now();
@@ -616,7 +627,7 @@ pub async fn run(
             "ipc_us":0,"setup_us":setup_us.saturating_sub(context_us),"owner":"rust"})
         );
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() && !terminal_committed.load(Ordering::Relaxed) {
         return Err(ApiError::model(Failure::ModelCancelled, minutes));
     }
     result.map_err(from_turn)

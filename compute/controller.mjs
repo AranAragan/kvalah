@@ -36,6 +36,13 @@ export const VERSION='0.3.0';
 const PROD_PROFILE='ministral3b-ffa-r8-v1';
 const DEFAULT_STATE={schema:1,participation:false,consents:[],policy:{...DEFAULT_POLICY},manual_pause:false,profile_id:PROD_PROFILE,
   runtime:null,model:null,preflight:null,link:null,lab:{bind_ip:null,port:DEFAULT_PORT,was_running:false}};
+function activePreset(policy){
+  return Object.keys(participationProfiles).find(id=>{
+    const canonical={...DEFAULT_POLICY,...participationProfiles[id],profile:id==='gentle'?'gentle':'custom'};
+    return Object.keys(canonical).every(key=>key==='revision'||(key==='quiet_hours'?
+      Object.entries(canonical[key]).every(([k,v])=>policy[key]?.[k]===v):canonical[key]===policy[key]));
+  })??null;
+}
 const isPrivate=h=>h==='localhost'||(isIPv4(h)&&/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/.test(h));
 // One GPU job at a time on this computer (worker training, preflight, evaluation, tokenization).
 function createLock(){let tail=Promise.resolve();return ()=>{let release;const p=new Promise(r=>{release=r;});const ready=tail.then(()=>release);tail=tail.then(()=>p);return ready;};}
@@ -705,7 +712,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     return {version:VERSION,app_version:app.version,app_build:app.kvalahBuild??null,revision:++revision,test_mode:testMode(),platform,state:d.state,reason:d.reason,missing:d.missing||setup(),participation:st.participation,manual_pause:st.manual_pause,
       preparation:preparation.state,download_offer:preparation.state.reason==='DOWNLOAD_APPROVAL'?downloadOffer:null,
       consent:{required:!!st.link&&!consentFor(st.link),current:consentFor(st.link)||null,text:consentText(),history:st.consents.slice(-10)},
-      policy:gov.policy,nominal_monthly_hours:nominalMonthlyHours(gov.policy),budget:gov.budget(),month:gov.month(),measured:gov.measured(),
+      policy:gov.policy,active_preset:activePreset(gov.policy),nominal_monthly_hours:nominalMonthlyHours(gov.policy),budget:gov.budget(),month:gov.month(),measured:gov.measured(),
       governor:{decision,broker:gov.brokerBusy,sensors:redactSensors(gov.sensors)},
       profile:{id:st.profile_id,available:listProfiles().map(p=>p.id),variants:Object.keys(profile().variants),
         runtime_variants:Object.entries(profile().variants).filter(([,v])=>v.backend===st.runtime?.backend).map(([id])=>id)},

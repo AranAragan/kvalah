@@ -103,11 +103,18 @@ pub trait TurnHost {
             "srv.toolCallMissing" => "Модель пропустила вызов инструмента.",
             "srv.deniedStop" => "Задача остановлена после отказа в доступе.",
             "srv.repeatedStop" => "Задача остановлена после повторяющейся ошибки.",
-            "srv.stepLimit" => "Достигнут предел шагов агента.",
+            "srv.stepLimit" => "Агент достиг предела в {n} шагов.",
+            "done.completed" => "Задача завершена.",
             "srv.notVerified" => "Для завершения задачи нужна успешная проверка текущей ревизии.",
             _ => key,
         }
         .into()
+    }
+    fn text_count(&self, key: &str, n: usize) -> String {
+        self.text(key).replace("{n}", &n.to_string())
+    }
+    fn supports_tool_schema(&self) -> bool {
+        false
     }
 }
 
@@ -314,12 +321,35 @@ fn canonical_calls(calls: Vec<Value>, tools: &[Value], host: &impl TurnHost) -> 
         .collect()
 }
 
+enum TurnEnd {
+    Ordinary(&'static str),
+    Verified {
+        result_event: Value,
+        prior_workflow: Value,
+        assistant: usize,
+    },
+}
+
+fn verified_finish(previous: &Value, current: &Value, result: &Value) -> bool {
+    previous["id"].as_str().is_some_and(|id| !id.is_empty())
+        && previous["revision"].is_u64()
+        && previous["phase"] != "completed"
+        && current["id"] == previous["id"]
+        && current["revision"] == previous["revision"]
+        && current["phase"] == "completed"
+        && result["completed"] == true
+        && !["error", "denied", "blocked"]
+            .iter()
+            .any(|k| present(&result[k]))
+}
+
 async fn call_tools(
     chat: &mut Value,
     history: &mut Vec<Value>,
     calls: Vec<Value>,
+    assistant: usize,
     host: &mut impl TurnHost,
-) -> Result<Option<&'static str>, TurnError> {
+) -> Result<Option<TurnEnd>, TurnError> {
     let mut stop = None;
     for (index, call) in calls.into_iter().enumerate() {
         check_cancel(host)?;
@@ -327,6 +357,7 @@ async fn call_tools(
         let f = &call["function"];
         let name = f["name"].as_str().unwrap_or("unknown");
         let mut skipped = false;
+        let mut verified = None;
         let result = if stop.is_some() || index >= 6 {
             skipped = true;
             let reason = match stop {
@@ -351,8 +382,19 @@ async fn call_tools(
                 json!({"error":e})
             } else {
                 let begin = Instant::now();
+                let previous = (name == "finish_task").then(|| chat["workflow"].clone());
                 let execution = host.execute(&call, chat).await;
                 host.timing("tool_execution", begin.elapsed());
+                if let Some(previous) = previous {
+                    if execution
+                        .as_ref()
+                        .is_ok_and(|result| verified_finish(&previous, &chat["workflow"], result))
+                    {
+                        verified = Some(previous);
+                    } else {
+                        chat["workflow"] = previous;
+                    }
+                }
                 match execution {
                     Ok(result) => result,
                     Err(error) if host.cancelled() => return Err(error),
@@ -371,13 +413,25 @@ async fn call_tools(
         }
         history.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":row["content"]}));
         messages(chat).push(row);
+        let result_event = json!({"type":"tool_result","id":id,"result":result});
+        if let Some(prior_workflow) = verified {
+            if let Some(offered) = messages(chat)[assistant]["tool_calls"].as_array_mut() {
+                offered.truncate(index + 1);
+            }
+            // The receipt, workflow, assistant summary and terminal status
+            // are published together after the model lease has been released.
+            return Ok(Some(TurnEnd::Verified {
+                result_event,
+                prior_workflow,
+                assistant,
+            }));
+        }
         persist(host, chat).await?;
         if !skipped {
-            host.emit(json!({"type":"tool_result","id":id,"result":result}))
-                .await?;
+            host.emit(result_event).await?;
         }
     }
-    Ok(stop)
+    Ok(stop.map(TurnEnd::Ordinary))
 }
 
 async fn steps(
@@ -385,7 +439,7 @@ async fn steps(
     mut history: Vec<Value>,
     config: &TurnConfig,
     host: &mut impl TurnHost,
-) -> Result<&'static str, TurnError> {
+) -> Result<TurnEnd, TurnError> {
     static FALSE_DENIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)нет доступа к файловой|не могу (?:напрямую )?(?:создавать|создать|выполнять команды)|cannot (?:create files|execute commands)").unwrap()
     });
@@ -399,7 +453,10 @@ async fn steps(
     let mut repairs = 0;
     let mut length_retries = 0;
     let mut force_format = false;
-    for step in 0..config.max_steps.clamp(1, 60) {
+    let mut short_reply = false;
+    let mut previous_text_action = None;
+    let max_steps = config.max_steps.clamp(1, 60);
+    for step in 0..max_steps {
         check_cancel(host)?;
         host.emit(json!({"type":"status","step":step+1,"text":host.text(if step==0{"status.preparing"}else{"status.analyzing"})})).await?;
         let context_begin = Instant::now();
@@ -414,16 +471,18 @@ async fn steps(
             compact.messages
         };
         host.timing("context_preparation", context_begin.elapsed());
+        let max_tokens = context::predict_tokens(config.context);
         let mut request = json!({"model":config.model,"messages":messages_for_model,"tools":offered,
             "responseTimeoutMinutes":config.response_minutes,
-            "options":{"context":config.context,"maxTokens":context::predict_tokens(config.context),"temperature":config.temperature}});
+            "options":{"context":config.context,"maxTokens":if short_reply {max_tokens.min(512)} else {max_tokens},"temperature":config.temperature}});
+        short_reply = false;
         if let Some(think) = config.thinking {
             request["think"] = json!(think);
         }
-        if force_format {
+        if force_format && host.supports_tool_schema() {
             request["format"] = json!({"type":"object","properties":{"name":{"type":"string","enum":names},"arguments":{"type":"object"}},"required":["name","arguments"]});
-            force_format = false;
         }
+        force_format = false;
         let assistant = json!({"id":host.next_id(),"role":"assistant","content":"","thinking":"","time":now(),"model":config.model});
         let i = messages(chat).len();
         messages(chat).push(assistant.clone());
@@ -440,34 +499,38 @@ async fn steps(
         row["stats"] = json!({"tokens":stats["tokens"],"tps":rate,"promptTokens":stats["promptTokens"],"seconds":(stats["seconds"].as_f64().unwrap_or(0.0)*10.0).round()/10.0,"context":config.context});
         host.emit(json!({"type":"stats","id":row["id"],"stats":row["stats"]}))
             .await?;
+        if done["reason"] == "length" {
+            row["truncated"] = json!(true);
+            if tool_mode == ToolMode::Chat {
+                history.push(provider_message(row));
+            }
+            let retries = if tool_mode == ToolMode::Text { 1 } else { 2 };
+            if length_retries < retries && step + 1 < max_steps {
+                length_retries += 1;
+                short_reply = tool_mode == ToolMode::Text;
+                notice(host, "srv.lengthRetry").await?;
+                let continuation = if tool_mode == ToolMode::Chat {
+                    "Continue the previous answer from where it ended. Keep the same language and format."
+                } else {
+                    "No action from that response was executed. Choose the next single action, returning only its tool call. If no action is needed, give a short answer. Use focused edits or smaller writes."
+                };
+                history.push(json!({"role":"user","synthetic":true,
+                    "content":format!("Your previous answer reached the generation limit. {continuation}")}));
+                continue;
+            }
+            notice(host, "srv.lengthPaused").await?;
+            return Ok(TurnEnd::Ordinary("length"));
+        }
         let mut malformed = false;
         if tool_mode != ToolMode::Chat && calls.is_empty() {
             let parsed = toolcalls::parse_text(row["content"].as_str().unwrap_or(""), &names);
             malformed = parsed.malformed;
-            if !parsed.calls.is_empty() {
+            if !parsed.calls.is_empty() && !(tool_mode == ToolMode::Text && malformed) {
                 calls = parsed.calls;
                 row["content"] = json!(parsed.cleaned);
                 host.emit(json!({"type":"content","id":row["id"],"text":row["content"]}))
                     .await?;
             }
-        }
-        if done["reason"] == "length" {
-            row["truncated"] = json!(true);
-            history.push(provider_message(row));
-            if length_retries < 2 {
-                length_retries += 1;
-                notice(host, "srv.lengthRetry").await?;
-                let continuation = if tool_mode == ToolMode::Chat {
-                    "Continue the previous answer from where it ended. Keep the same language and format."
-                } else {
-                    "Nothing from the cut-off answer was executed. Continue with smaller steps: create large files in parts (write_file for the first part, then append_file), or use edit_file/apply_patch for focused changes."
-                };
-                history.push(json!({"role":"user","synthetic":true,
-                    "content":format!("Your previous answer was cut off by the generation limit ({} tokens). {continuation}",context::predict_tokens(config.context))}));
-                continue;
-            }
-            notice(host, "srv.lengthPaused").await?;
-            return Ok("length");
         }
         if calls.is_empty() {
             let content = row["content"].as_str().unwrap_or("");
@@ -495,12 +558,30 @@ async fn steps(
                 history.push(json!({"role":"user","synthetic":true,"content":repair}));
                 continue;
             }
-            return Ok("completed");
+            return Ok(TurnEnd::Ordinary("completed"));
         }
         if tool_mode == ToolMode::Chat {
             return Err(TurnError::message(host.text("srv.toolsDisabled")));
         }
         let calls = canonical_calls(calls, &config.tools, host);
+        if tool_mode == ToolMode::Text {
+            let signature: Vec<_> = calls
+                .iter()
+                .map(|call| &call["function"])
+                .cloned()
+                .collect();
+            let current = (
+                journal(chat).epoch,
+                chat["workflow"]["revision"].clone(),
+                signature,
+            );
+            if previous_text_action.as_ref() == Some(&current) {
+                notice(host, "srv.repeatedStop").await?;
+                return Ok(TurnEnd::Ordinary("repeated_error"));
+            }
+            previous_text_action = Some(current);
+        }
+        let row = &mut messages(chat)[i];
         row["tool_calls"] = json!(
             calls
                 .iter()
@@ -515,19 +596,62 @@ async fn steps(
                 .collect::<Vec<_>>()
         );
         history.push(provider_message(row));
-        if let Some(reason) = call_tools(chat, &mut history, calls, host).await? {
-            let label = if reason == "denied" {
-                "srv.deniedStop"
-            } else {
-                "srv.repeatedStop"
-            };
-            messages(chat).push(json!({"id":host.next_id(),"role":"activity","content":host.text(label),"time":now(),"error":true}));
-            notice(host, label).await?;
-            return Ok(reason);
+        if let Some(end) = call_tools(chat, &mut history, calls, i, host).await? {
+            if let TurnEnd::Ordinary(reason) = end {
+                let label = if reason == "denied" {
+                    "srv.deniedStop"
+                } else {
+                    "srv.repeatedStop"
+                };
+                messages(chat).push(json!({"id":host.next_id(),"role":"activity","content":host.text(label),"time":now(),"error":true}));
+                notice(host, label).await?;
+            }
+            return Ok(end);
         }
     }
-    notice(host, "srv.stepLimit").await?;
-    Ok("step_limit")
+    host.emit(json!({"type":"warning","text":host.text_count("srv.stepLimit",max_steps)}))
+        .await?;
+    Ok(TurnEnd::Ordinary("step_limit"))
+}
+
+fn completion_summary(result: &Value, host: &impl TurnHost) -> String {
+    let mut text = result["summary"].as_str().unwrap_or_default().to_owned();
+    if text.trim().is_empty() {
+        text = host.text("done.completed");
+    }
+    for item in result["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(
+            result["artifacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|artifact| artifact["exists"] == true)
+                .filter_map(|artifact| artifact["path"].as_str()),
+        )
+    {
+        text.push_str("\n\n- ");
+        text.push_str(item);
+    }
+    text
+}
+
+fn discard_finish(chat: &mut Value, assistant: usize, prior_workflow: Value) {
+    messages(chat).pop();
+    if let Some(calls) = messages(chat)[assistant]["tool_calls"].as_array_mut() {
+        calls.pop();
+        if calls.is_empty() {
+            messages(chat)[assistant]
+                .as_object_mut()
+                .expect("assistant row")
+                .remove("tool_calls");
+        }
+    }
+    chat["workflow"] = prior_workflow;
+    chat["taskStatus"] = json!("running");
 }
 
 /// Run from an already-validated user message. Backend ownership includes persistence
@@ -558,15 +682,50 @@ pub async fn run_persisted(
         return Err(io::Error::other("Agent turn was not prepared").into());
     }
     let begin = Instant::now();
-    let final_state = steps(chat, history, config, host).await;
+    let end = steps(chat, history, config, host).await;
     let released = host.finish().await;
-    let final_state = final_state.and_then(|reason| released.map(|()| reason));
     host.timing("agent_loop_inclusive", begin.elapsed());
     chat["updated"] = json!(now());
+    let final_state = match end {
+        Ok(TurnEnd::Verified {
+            result_event,
+            prior_workflow,
+            assistant,
+        }) => {
+            if let Err(error) = released.and_then(|()| check_cancel(host)) {
+                discard_finish(chat, assistant, prior_workflow);
+                Err(error)
+            } else {
+                let message = json!({"id":host.next_id(),"role":"assistant",
+                    "content":completion_summary(&result_event["result"],host),"model":config.model,"time":now()});
+                messages(chat).push(message.clone());
+                chat["taskStatus"] = json!("completed");
+                if let Err(error) = persist(host, chat).await {
+                    messages(chat).pop();
+                    discard_finish(chat, assistant, prior_workflow);
+                    Err(error)
+                } else {
+                    // Delivery is best-effort once the durable receipt exists.
+                    // The same completed record is available after reconnect.
+                    let _ = host.emit(result_event).await;
+                    let _ = host
+                        .emit(json!({"type":"assistant","message":message}))
+                        .await;
+                    let _ = host.emit(json!({"type":"done","reason":"completed"})).await;
+                    return Ok("completed".into());
+                }
+            }
+        }
+        Ok(TurnEnd::Ordinary(reason)) => released.map(|()| reason),
+        Err(error) => Err(error),
+    };
     match final_state {
         Ok(mut reason) => {
             if reason == "completed"
-                && chat["workflow"]["revision"].as_u64().unwrap_or(0) > 0
+                && (chat["workflow"]["revision"].as_u64().unwrap_or(0) > 0
+                    || chat["workflow"]["steps"]
+                        .as_array()
+                        .is_some_and(|steps| !steps.is_empty()))
                 && chat["workflow"]["phase"] != "completed"
             {
                 reason = "awaiting_verification";

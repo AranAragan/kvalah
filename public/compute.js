@@ -11,7 +11,10 @@
     for(const [name, replacement] of Object.entries(values))value=value.replaceAll('{'+name+'}',String(replacement));
     return value;
   };
-  const friendly=code=>X[code]?tx(code):code&&D[lang()]['r.'+code]?ct('r.'+code):tx('errorDefault');
+  const friendly=code=>{
+    const lower=typeof code==='string'?code.toLowerCase():'';
+    return X[code]?tx(code):X[lower]?tx(lower):D[lang()]['r.'+lower]?ct('r.'+lower):tx('errorDefault');
+  };
   const trust=p=>tx(p==='locally_attested'?'trustLocal':p==='verified'?'trustReady':'trustUnknown');
   const reason=r=>r?(X[r]?tx(r):D[lang()]['r.'+r]?ct('r.'+r):String(r)):'';
   const short=h=>h?String(h).slice(0,12):ct('none');
@@ -174,9 +177,7 @@
     (value==='—'?' title="'+esc(tx('noMeasure'))+'"':'')+'>'+esc(value)+'</dd></div>').join('')+'</dl>';
   const notice=(message,tone='')=>'<p class="kc-notice" data-tone="'+tone+'">'+esc(message)+'</p>';
   const meter=ms=>ms==null?'—':Math.floor(ms/60000)+' '+(lang()==='ru'?'мин':'min');
-  const activeProfile=()=>Object.keys(presets).find(key=>{
-    const p=S.policy;return p?p.gpu_target_pct===presets[key]&&p.cpu_target_pct===presets[key]&&p.daily_hours===4:key==='gentle';
-  });
+  const activeProfile=()=>Object.hasOwn(presets,S.active_preset)?S.active_preset:null;
   const stateText=state=>({
     CREATED:tx('draft'),RUNNING:tx('inProgress'),PAUSED:tx('paused'),BLOCKED:tx('blocked'),
     COMPLETED:tx('completion'),CANCELLED:tx('cancelled'),COMMITTED:tx('completion'),
@@ -192,15 +193,8 @@
     }).join('')+'</ol>'+
       (p.total_bytes?'<progress class="kc-bytes-progress" aria-label="'+esc(tx('stageModel'))+'" max="'+p.total_bytes+'" value="'+(p.bytes||0)+'"></progress>'+plain(fmtB(p.bytes||0)+' / '+fmtB(p.total_bytes),'kc-caption'):'');
   }
-  function participationStatus(){
+  function setupStatus(){
     const p=S.preparation||{},active=['running','waiting'].includes(p.status);
-    if(S.startup==='CHECKING_RUNTIME')return pill(tx('checking'),'warn')+
-      h2(fx('Проверяем вычислительную среду','Checking the compute runtime'))+
-      plain(fx('Состояние сети обновится после запуска Compute.','Network status updates as Compute starts.'));
-    if(!S.link)return pill(tx('offline'))+h2(tx('joinTitle'))+plain(tx('joinText'))+
-      row(btn('join-wizard',tx('join'),{primary:true})+btn('switch-lab',tx('ownLab')));
-    if(S.link.device_state==='revoked')return pill(tx('revoked'),'bad')+h2(tx('actionNeeded'))+plain(friendly('REVOKED'))+row(btn('join-wizard',tx('join'),{primary:true}));
-    if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+plain(tx('consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
     if(active||p.status==='blocked'||p.status==='cancelled'){
       const offer=S.download_offer;
       const head=active?tx('preparing'):tx('actionNeeded');
@@ -212,19 +206,66 @@
         row(btn('setup-retry',tx('retry'),{primary:true})+btn('expert-open',tx('expert')));
       return pill(head,active?'warn':'bad')+h2(head)+plain(tx('preparingText'))+progressList(p)+action;
     }
-    if(S.missing?.size||S.missing?.length)return pill(tx('temporary'),'warn')+h2(tx('actionNeeded'))+
-      row(btn('review-consent',tx('finishSetup'),{primary:true})+btn('expert-open',tx('expert')));
+    if(S.missing?.length)return pill(tx('temporary'),'warn')+h2(tx('actionNeeded'))+
+      row(btn(S.roles?'setup-retry':'review-consent',tx('finishSetup'),{primary:true})+btn('expert-open',tx('expert')));
+    return '';
+  }
+  function workerControls(blocked){
+    return row((S.manual_pause?btn('resume',tx('resume'),{primary:true}):btn('pause',tx(blocked?'pauseManual':'pause')))+btn('stop',tx('stop')));
+  }
+  function storageStatus(storage,compute){
+    const progress=S.worker?.transfer_progress;
+    const connected=S.worker?.connection_ready===true;
+    const blocked=!storage.ready||!!storage.reason||S.manual_pause||!!S.connection?.error;
+    const title=S.manual_pause?tx('paused'):S.connection?.error||!connected?tx('reconnecting'):
+      blocked?tx('paused'):tx(progress?.phase==='downloading'?'storageActive':'storageReady');
+    const detail=S.manual_pause?friendly('manual_pause'):S.connection?.error?connectionReason(S.connection.error):
+      storage.reason?friendly(storage.reason):tx(blocked?'checking':'readyText');
+    const computeState=!compute.supported?tx('roleUnavailable'):!compute.consented?tx('roleNotAllowed'):
+      compute.ready?tx('ready'):compute.missing?.length?tx('roleNotReady'):
+      compute.reason?friendly(compute.reason):tx('checking');
+    const computeLine=plain(tx('computeRole')+' · '+computeState,'kc-caption');
+    const prepare=compute.supported&&compute.consented&&compute.missing?.length?
+      computeLine+setupStatus():computeLine;
+    return pill(tx('storageRole'),blocked?'warn':'good')+h2(title)+plain(detail)+
+      (progress?.total_bytes?plain(tx('storageProgress',{done:fmtB(progress.durable_bytes),total:fmtB(progress.total_bytes)}),'kc-caption'):'')+
+      workerControls(blocked)+prepare;
+  }
+  function participationStatus(){
+    if(stale)return pill(tx('stale'),'warn')+h2(tx('stale'))+row(btn('refresh-now',fx('Обновить','Refresh')));
+    if(S.startup==='CHECKING_RUNTIME')return pill(tx('checking'),'warn')+
+      h2(fx('Проверяем вычислительную среду','Checking the compute runtime'))+
+      plain(fx('Состояние сети обновится после запуска Compute.','Network status updates as Compute starts.'));
+    if(!S.link)return pill(tx('offline'))+h2(tx(S.capabilities?.storage_only?'storageRole':'joinTitle'))+
+      plain(tx(S.capabilities?.storage_only?'storageIntro':'joinText'))+
+      row(btn('join-wizard',tx('join'),{primary:true})+btn('switch-lab',tx('ownLab')));
+    if(S.link.device_state==='revoked')return pill(tx('revoked'),'bad')+h2(tx('revoked'))+plain(friendly('REVOKED'))+row(btn('join-wizard',tx('join'),{primary:true}));
+    if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+
+      plain(tx(S.capabilities?.storage_only?'roleNotAllowed':'consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
+    if(S.roles){
+      if(S.link.device_state==='pending')return pill(tx('approval'),'warn')+h2(tx('approval'));
+      const {storage,compute}=S.roles;
+      if(storage.supported&&storage.consented){
+        if(!S.participation)return pill(tx('storageRole'))+h2(tx('stopped'))+row(btn('start-participation',tx('resume'),{primary:true}));
+        return storageStatus(storage,compute);
+      }
+      if(!compute.supported||!compute.consented)return pill(tx('checking'))+h2(tx('chooseParticipationRole'))+
+        row(btn('review-consent',tx('next'),{primary:true}));
+    }
+    const setup=setupStatus();
+    if(setup)return setup;
     if(!S.participation)return pill(tx('stopped'))+h2(tx('stopped'))+plain(tx('readyText'))+row(btn('start-participation',tx('resume'),{primary:true}));
     const linkFailure=S.connection?.error;
-    const blocked=stale||!!linkFailure||['PAUSED','BLOCKED_BY_TRAFFIC_POLICY','ERROR_RECOVERABLE'].includes(S.state);
+    const waiting=!!S.roles&&!S.roles.compute.ready;
+    const blocked=!!linkFailure||['PAUSED','BLOCKED_BY_TRAFFIC_POLICY','ERROR_RECOVERABLE'].includes(S.state);
     const moving={TRAINING:'busyTraining',EVALUATING:'inProgress',UPLOADING:'busyUpload',PREPARING:'preparing',CONNECTING:'checking',STOPPING:'stopped'}[S.state];
     const head=linkFailure?tx(S.connection.state==='BLOCKED'?'actionNeeded':'reconnecting'):
-      blocked?(stale?tx('stale'):tx('paused')):tx(moving||'ready');
-    const reasonCode=S.worker?.last_rpc_error?.code&&S.state==='ERROR_RECOVERABLE'?S.worker.last_rpc_error.code:S.reason;
+      blocked?tx('paused'):tx(moving||(waiting?'checking':'ready'));
+    const reasonCode=S.worker?.last_rpc_error?.code&&S.state==='ERROR_RECOVERABLE'?S.worker.last_rpc_error.code:S.reason||S.roles?.compute.reason;
     return pill(blocked?tx('temporary'):moving?head:tx('connected'),blocked?'warn':'good')+h2(head)+
-      plain(blocked?(linkFailure?connectionReason(linkFailure):stale?tx('stale'):friendly(reasonCode)):tx('readyText'))+
+      plain(blocked?(linkFailure?connectionReason(linkFailure):friendly(reasonCode)):waiting&&reasonCode?friendly(reasonCode):tx('readyText'))+
       (S.worker?.task?plain(ct('task',{round:(S.worker.task.round??0)+1,step:S.worker.task.step,steps:S.worker.task.steps,tokens:S.worker.task.expected_tokens}),'kc-caption'):'')+
-      row((S.manual_pause?btn('resume',tx('resume'),{primary:true}):btn('pause',tx(blocked?'pauseManual':'pause')))+btn('stop',tx('stop')));
+      workerControls(blocked);
   }
   function connectionReason(error){
     if(error.code==='UNAUTHORIZED'&&error.stage==='tls')
@@ -305,16 +346,17 @@
     return s?kv([...memoryRows(s),[ct('gpu.info'),esc(s.gpu?.name||tx('unsupported'))]]):'';
   }
   function participate(){
-    const p=S.policy,w=S.worker?.metrics,l=S.link;
+    const p=S.policy,w=S.worker?.metrics,l=S.link,preset=activeProfile();
     const profiles='<div class="kc-profiles">'+Object.entries(presets).map(([id,percent])=>
-      '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(activeProfile()===id)+'"><strong>'+esc(tx(id))+'</strong>'+
+      '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(preset===id)+'"><strong>'+esc(tx(id))+'</strong>'+
       esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small></button>').join('')+'</div>';
     const network=l?(S.lab?.info?.project_id===l.project_id?tx('laboratory'):tx('network')):tx('offline');
     const linkState=l?(stale?tx('stale'):S.connection?.error?connectionReason(S.connection.error):
+      S.roles&&l.device_state==='active'&&S.worker?.connection_ready!==true?tx('reconnecting'):
       tx(l.device_state==='active'?'authorised':l.device_state==='revoked'?'revoked':'approval')):tx('offlineInfo');
-    return title(tx('contribution'),tx('contributionIntro'))+
+    return title(tx('contribution'),tx(S.capabilities?.storage_only?'storageIntro':'contributionIntro'))+
       '<div class="kc-experience-grid"><div class="kc-stack">'+panel('',participationStatus()+msg('join'),'kc-hero')+
-      panel(tx('resources'),plain(tx('resourcesNote'))+profiles+advancedPolicy())+'</div><div class="kc-stack">'+
+      panel(tx('resources'),plain(tx('resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy())+'</div><div class="kc-stack">'+
       panel(tx('stats'),scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
       plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption'))+
       panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>'+connectionDetails())+

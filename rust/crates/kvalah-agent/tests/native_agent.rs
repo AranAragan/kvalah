@@ -514,6 +514,239 @@ async fn normal_turn_runs_tools_and_partial_turn_is_persisted_before_terminal_er
     }
 }
 
+struct FinishTurn {
+    fixture: Fixture,
+    tools: ToolWorkspace,
+    store: kvalah_agent::store::ChatStore,
+    frames: Vec<Vec<Value>>,
+    requests: Mutex<Vec<Value>>,
+    events: Mutex<Vec<Value>>,
+    effects: Vec<String>,
+    fail_commit: bool,
+    lose_delivery: bool,
+    cancel_before_commit: bool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl TurnHost for FinishTurn {
+    fn next_id(&self) -> String {
+        ToolHost::next_id(&self.fixture)
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel_before_commit && self.released.load(Ordering::Relaxed)
+    }
+    async fn generate(&self, request: Value, output: Sender<Value>) -> Result<(), TurnError> {
+        let sequence = {
+            let mut requests = self.requests.lock().unwrap();
+            let step = requests.len();
+            requests.push(request);
+            self.frames.get(step).cloned()
+        };
+        for event in sequence.ok_or_else(|| TurnError::message("Unexpected provider call"))? {
+            output.send(event).await.unwrap();
+        }
+        Ok(())
+    }
+    async fn execute(&mut self, call: &Value, chat: &mut Value) -> Result<Value, TurnError> {
+        let name = call["function"]["name"].as_str().unwrap();
+        self.effects.push(name.into());
+        if name == "get_environment" {
+            return Ok(json!({"completed":true,"summary":"untrusted result"}));
+        }
+        self.tools.execute(&self.fixture, call, chat).await
+    }
+    async fn persist(&self, chat: &Value) -> Result<(), TurnError> {
+        if chat["taskStatus"] == "completed" {
+            assert!(self.released.load(Ordering::Relaxed));
+            if self.fail_commit {
+                return Err(TurnError::message("Fixture refused the durable completion"));
+            }
+        }
+        self.store.save(chat).map_err(Into::into)
+    }
+    async fn emit(&self, event: Value) -> Result<(), TurnError> {
+        if event["result"]["completed"] == true && event["result"]["summary"] != "untrusted result"
+        {
+            let saved = self.store.list().unwrap();
+            assert_eq!(saved[0]["taskStatus"], "completed");
+            assert_eq!(saved[0]["workflow"]["phase"], "completed");
+            if self.lose_delivery {
+                return Err(TurnError::message("Fixture client disconnected"));
+            }
+        }
+        self.events.lock().unwrap().push(event);
+        Ok(())
+    }
+    async fn finish(&self) -> Result<(), TurnError> {
+        self.released.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_following_tools() {
+    for (fail_commit, lose_delivery, cancel_before_commit) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let lab = tempfile::tempdir().unwrap();
+        let root = lab.path().join("workspace");
+        let project = root.join("project");
+        let profile = lab.path().join("data");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir(&profile).unwrap();
+        let file = project.join("fixture.txt");
+        fs::write(&file, b"unchanged").unwrap();
+        let mut chat =
+            json!({"id":"finish-proof","project":{"path":project,"existing":true},"messages":[]});
+        let fixture = Fixture {
+            allow: true,
+            ..Fixture::default()
+        };
+        let mut tools =
+            ToolWorkspace::new(&root, &profile, &project, json!({"approvalMode":"ask"})).unwrap();
+        tools
+            .prepare(&mut chat, "Verify project", "verified-task")
+            .unwrap();
+        workflow::update_plan(&mut chat, &json!({"steps":[{"title":"Verify project"}]})).unwrap();
+        let command = if cfg!(windows) {
+            "Write-Output 'ok'"
+        } else {
+            "printf 'ok'"
+        };
+        let check = tools
+            .execute(
+                &fixture,
+                &call(
+                    "verify_project",
+                    json!({
+                        "command":command,"artifacts":[{"path":"fixture.txt","kind":"file"}]
+                    }),
+                ),
+                &mut chat,
+            )
+            .await
+            .unwrap();
+        assert_eq!(check["passed"], true);
+        let finish = call("finish_task", json!({"summary":"Verified fixture."}));
+        let mut host = FinishTurn {
+            fixture,
+            tools,
+            store: kvalah_agent::store::ChatStore::open(&profile).unwrap(),
+            frames: vec![vec![
+                json!({"type":"tool_calls","calls":[call("get_environment",json!({})),finish.clone(),finish,call("write_file",json!({"path":"fixture.txt","content":"unexpected"}))]}),
+                json!({"type":"done","reason":"stop"}),
+            ]],
+            requests: Mutex::default(),
+            events: Mutex::default(),
+            effects: Vec::new(),
+            fail_commit,
+            lose_delivery,
+            cancel_before_commit,
+            released: Default::default(),
+        };
+        let config = TurnConfig {
+            model: "fixture".into(),
+            context: 8192,
+            max_steps: 1,
+            tool_mode: ToolMode::Native,
+            tools: toolcalls::definitions(false),
+            temperature: 0.0,
+            thinking: None,
+            response_minutes: 1,
+            ratio: 1.0,
+        };
+        let result = runtime::run(&mut chat, vec![], &config, &mut host).await;
+        assert_eq!(host.effects, ["get_environment", "finish_task"]);
+        assert_eq!(host.requests.lock().unwrap().len(), 1);
+        assert_eq!(fs::read(&file).unwrap(), b"unchanged");
+        let reopened = kvalah_agent::store::ChatStore::open(&profile)
+            .unwrap()
+            .list()
+            .unwrap()
+            .remove(0);
+        let done = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "done");
+        if fail_commit || cancel_before_commit {
+            assert!(result.is_err());
+            assert!(!done);
+            assert_ne!(reopened["workflow"]["phase"], "completed");
+            assert_ne!(reopened["taskStatus"], "completed");
+        } else {
+            assert_eq!(result.unwrap(), "completed");
+            assert!(done);
+            assert_eq!(reopened["workflow"]["id"], "verified-task");
+            assert_eq!(reopened["workflow"]["phase"], "completed");
+            assert_eq!(reopened["taskStatus"], "completed");
+            assert!(
+                reopened["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Verified fixture.")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cut_off_tools_are_never_executed_and_text_agent_has_one_short_retry() {
+    let lab = tempfile::tempdir().unwrap();
+    let root = lab.path().join("workspace");
+    let project = root.join("project");
+    let profile = lab.path().join("data");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir(&profile).unwrap();
+    let tools =
+        ToolWorkspace::new(&root, &profile, &project, json!({"approvalMode":"ask"})).unwrap();
+    let frames = vec![
+        json!({"type":"content","text":"<tool_call>{\"name\":\"get_environment\",\"arguments\":{}}</tool_call>"}),
+        json!({"type":"done","reason":"length"}),
+    ];
+    let mut host = FinishTurn {
+        fixture: Fixture::default(),
+        tools,
+        store: kvalah_agent::store::ChatStore::open(&profile).unwrap(),
+        frames: vec![frames.clone(), frames],
+        requests: Mutex::default(),
+        events: Mutex::default(),
+        effects: vec![],
+        fail_commit: false,
+        lose_delivery: false,
+        cancel_before_commit: false,
+        released: Default::default(),
+    };
+    let config = TurnConfig {
+        model: "fixture".into(),
+        context: 8192,
+        max_steps: 8,
+        tool_mode: ToolMode::Text,
+        tools: toolcalls::definitions(false),
+        temperature: 0.0,
+        thinking: None,
+        response_minutes: 1,
+        ratio: 1.0,
+    };
+    let mut chat = json!({"id":"length-proof","messages":[]});
+    assert_eq!(
+        runtime::run(&mut chat, vec![], &config, &mut host)
+            .await
+            .unwrap(),
+        "length"
+    );
+    assert!(host.effects.is_empty());
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["options"]["maxTokens"], 512);
+    assert!(requests[1]["format"].is_null());
+    assert!(!requests[1]["messages"].to_string().contains("<tool_call>"));
+}
+
 #[tokio::test]
 async fn subagent_runs_only_scoped_read_tools_and_finishes_with_report() {
     let root = tempfile::tempdir().unwrap();

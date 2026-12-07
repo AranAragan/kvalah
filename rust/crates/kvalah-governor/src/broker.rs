@@ -1,4 +1,4 @@
-use crate::resources::{Demand, ResourcePermit, Resources};
+use crate::resources::{Demand, ResourcePermit, ResourceScope, Resources};
 use kvalah_core::{ErrorCode, KvalahError, Result, Sha256Digest};
 use kvalah_scheduler::Workload;
 use std::collections::HashMap;
@@ -152,7 +152,7 @@ impl Broker {
     pub fn reserve_resources(
         &mut self,
         job: &str,
-        workload: Workload,
+        scope: impl Into<ResourceScope>,
         demand: Demand,
         capacity: Resources,
         now: u64,
@@ -211,10 +211,15 @@ impl Broker {
                 })?;
             }
         }
+        let (workload, signed_storage) = match scope.into() {
+            ResourceScope::General(workload) => (workload, false),
+            ResourceScope::SignedStorage => (Workload::ModelTransfer, true),
+        };
         let permit = ResourcePermit {
             job: job.into(),
             workload,
             generation: self.next_generation()?,
+            signed_storage,
         };
         self.reservations.insert(
             permit.generation,

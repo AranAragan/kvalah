@@ -31,7 +31,7 @@ use kvalah_fusion::{
     composition::{ExpertRef, Loop, Recipe, Router, Routing},
     registry::{Base, CursorMode, Fork, SpecInput, Status, Training},
 };
-use kvalah_governor::{Policy, Resources};
+use kvalah_governor::{Policy, Profile as GovernorProfile, Resources};
 use kvalah_scheduler::RoundContract;
 use kvalah_security::SyntheticSecretStore;
 use kvalah_storage::{Backend, Directory, Profile};
@@ -425,6 +425,31 @@ fn minute(value: &Value) -> ApiResult<u16> {
     Ok(hours * 60 + minutes)
 }
 
+fn apply_preset(policy: &mut Policy, id: &str) -> Option<()> {
+    let (percent, profile) = match id {
+        "gentle" => (10, GovernorProfile::Gentle),
+        "balanced" => (25, GovernorProfile::Custom),
+        "productive" => (50, GovernorProfile::Custom),
+        _ => return None,
+    };
+    policy.cpu_target_pct = percent;
+    policy.gpu_target_pct = percent;
+    policy.daily_hours = 4.0;
+    policy.profile = profile;
+    Some(())
+}
+
+fn active_preset(policy: &Policy) -> Option<&'static str> {
+    ["gentle", "balanced", "productive"].into_iter().find(|id| {
+        let mut canonical = Policy {
+            revision: policy.revision,
+            ..Policy::default()
+        };
+        apply_preset(&mut canonical, id).expect("known preset");
+        canonical == *policy
+    })
+}
+
 fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy> {
     let revision = input["revision"].as_u64().ok_or_else(invalid)?;
     if revision != u64::from(policy.revision) {
@@ -436,16 +461,9 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
     }
     let mut value = serde_json::to_value(policy).map_err(|_| ApiError::internal())?;
     if route == "policy/preset" {
-        let (percent, profile) = match input["id"].as_str() {
-            Some("gentle") => (10, "gentle"),
-            Some("balanced") => (25, "custom"),
-            Some("productive") => (50, "custom"),
-            _ => return Err(invalid()),
-        };
-        value["gpu_target_pct"] = json!(percent);
-        value["cpu_target_pct"] = json!(percent);
-        value["daily_hours"] = json!(4);
-        value["profile"] = json!(profile);
+        let mut preset = policy.clone();
+        apply_preset(&mut preset, input["id"].as_str().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        value = serde_json::to_value(preset).map_err(|_| ApiError::internal())?;
     } else {
         let patch = input["policy"].as_object().ok_or_else(invalid)?;
         for (name, patch) in patch {
@@ -466,9 +484,15 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
                     });
                 }
                 "revision" => return Err(invalid()),
+                "storage_free_ram_mib" => value[name] = patch.clone(),
                 _ if value.get(name).is_some() => value[name] = patch.clone(),
                 _ => return Err(invalid()),
             }
+        }
+        if !patch.contains_key("storage_free_ram_mib")
+            && value["min_free_ram_gib"].as_f64() != Some(policy.min_free_ram_gib)
+        {
+            value["storage_free_ram_mib"] = Value::Null;
         }
     }
     let mut next: Policy = decode(value)?;
@@ -1445,6 +1469,30 @@ impl DesktopCompute {
             missing.push("preflight");
         }
         let worker = worker_view(state);
+        let storage_supported = self.transfer_identity.is_some() || self.fixture_mode;
+        let compute_supported = self.transfer_identity.is_none();
+        let storage_reason = worker["transfer_blocking_reason"].as_str().or_else(|| {
+            worker["storage_admission"]["reason"]
+                .as_str()
+                .filter(|reason| {
+                    matches!(
+                        *reason,
+                        "STORAGE_PART_WINDOW" | "STORAGE_PAYLOAD_MEMORY" | "TRAFFIC_CAP"
+                    )
+                })
+        });
+        let roles = json!({
+            "storage":{
+                "supported":storage_supported,"consented":participation.storage_allowed(),
+                "ready":storage_supported && worker["transfer_ready"] == true && storage_reason.is_none(),
+                "reason":storage_reason
+            },
+            "compute":{
+                "supported":compute_supported,"consented":participation.compute_allowed(),
+                "ready":compute_supported && worker["compute_ready"] == true,
+                "reason":worker["compute_blocking_reason"],"missing":missing
+            }
+        });
         let (phase, reason) = if !participation.enabled {
             ("DISABLED", None)
         } else if !participation.has_consent() {
@@ -1480,6 +1528,11 @@ impl DesktopCompute {
             "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":self.fixture_mode,
             "platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},
             "state":phase,"reason":reason,"missing":missing,
+            "roles":roles,"active_preset":active_preset(&state.preferences.policy),
+            "storage_memory":{
+                "reserve_bytes":state.preferences.policy.storage_reserve_bytes(),
+                "source":if state.preferences.policy.storage_free_ram_mib.is_some() {"explicit_role_reserve"} else {"shared_reserve"}
+            },
             "participation":participation.enabled,"manual_pause":participation.paused,"preparation":setup.preparation,
             "download_offer":setup.offer,"consent":participation.consent_view(),"policy":policy,
             "nominal_monthly_hours":nominal,"budget":null,"month":null,"measured":null,
@@ -1764,6 +1817,9 @@ fn worker_view(state: &Inner) -> Value {
         "connection_ready":observed.connected,"transfer_ready":transfer_ready,
         "transfer_blocking_reason":observed.transfer_blocking_reason,
         "storage_admission":observed.storage_admission,
+        "transfer_progress":observed.storage_delivery.as_ref().map(|report| json!({
+            "phase":report.phase,"durable_bytes":report.durable_bytes,"total_bytes":report.bytes
+        })),
         "compute_ready":ready,"compute_blocking_reason":observed.compute_blocking_reason,
         "delivery_ready":enabled && observed.delivery_ready,
         "ready":ready,"runtime_ready":observed.ready,"registration":observed.registration,

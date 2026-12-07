@@ -6,6 +6,7 @@ mod policy;
 pub use broker::Permit;
 pub use policy::{Policy, Profile};
 mod resources;
+use resources::ResourceScope;
 pub use resources::{Demand, ResourcePermit, Resources};
 
 use broker::Broker;
@@ -92,6 +93,72 @@ mod transfer_tests {
             governor.set_sensors(sensors.clone());
             assert_eq!(governor.transfer_decision(now, 0).reason, reason);
         }
+    }
+
+    #[test]
+    fn legacy_floor_is_preserved_and_only_signed_storage_can_opt_into_a_separate_reserve() {
+        let (mut governor, now, mut sensors) = setup();
+        let legacy: Policy =
+            serde_json::from_value(serde_json::json!({"min_free_ram_gib":2.0})).unwrap();
+        assert_eq!(legacy.storage_reserve_bytes(), 2 * GIB);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("storage_free_ram_mib")
+                .is_none()
+        );
+        let mut split = governor.policy().clone();
+        split.storage_free_ram_mib = Some(1024);
+        let revision = split.revision;
+        governor.set_policy(split, revision).unwrap();
+        sensors.ram_available_bytes = Some(GIB + (10 << 20));
+        governor.set_sensors(sensors.clone());
+        assert!(governor.signed_storage_decision(now, 10 << 20).run);
+        assert_eq!(
+            governor.transfer_decision(now, 0).reason,
+            Some(Reason::LowMemory)
+        );
+        assert_eq!(
+            governor.observe_admission(now).reason,
+            Some(Reason::LowMemory)
+        );
+
+        let demand = Demand {
+            resources: Resources {
+                ram_bytes: 10 << 20,
+                transfers: 1,
+                ..Resources::default()
+            },
+            priority: 0,
+            preemptible: true,
+            resident_model: None,
+        };
+        let permit = governor
+            .broker
+            .reserve_resources(
+                "signed-storage",
+                ResourceScope::SignedStorage,
+                demand,
+                demand.resources,
+                now.monotonic_ms,
+                now.monotonic_ms + 30,
+            )
+            .unwrap();
+        sensors.ram_available_bytes = Some(GIB);
+        governor.set_sensors(sensors.clone());
+        assert!(governor.renew_resources(&permit, now, now.monotonic_ms + 60));
+        assert_eq!(
+            governor.signed_storage_decision(now, 10 << 20).reason,
+            Some(Reason::LowMemory)
+        );
+        sensors.memory_pressure = Some(MemoryPressure::Critical);
+        governor.set_sensors(sensors);
+        assert!(!governor.renew_resources(&permit, now, now.monotonic_ms + 90));
+        assert_eq!(
+            governor.signed_storage_decision(now, 0).reason,
+            Some(Reason::MemoryPressure)
+        );
+        assert!(governor.release_quiesced(&permit));
     }
 }
 
@@ -460,8 +527,23 @@ impl Governor {
     }
 
     /// Admission and liveness for remotely assigned, CPU-only transfers.
-    /// The existing RAM floor applies to all workloads.
     pub fn transfer_decision(&mut self, at: Moment, buffer_bytes: u64) -> Decision {
+        self.transfer_with_ram(
+            at,
+            self.policy.ram_reserve_bytes().saturating_add(buffer_bytes),
+        )
+    }
+
+    pub fn signed_storage_decision(&mut self, at: Moment, extra_bytes: u64) -> Decision {
+        self.transfer_with_ram(
+            at,
+            self.policy
+                .storage_reserve_bytes()
+                .saturating_add(extra_bytes),
+        )
+    }
+
+    fn transfer_with_ram(&mut self, at: Moment, required: u64) -> Decision {
         let gate = self.decide(at, Phase::Network, false, Some(Network::Lan));
         let reason = gate.reason.or_else(|| {
             if self.admin_pause {
@@ -471,7 +553,7 @@ impl Governor {
             } else if self.policy.strict_activity {
                 Some(Reason::StrictOperationUnbounded)
             } else {
-                self.ram_floor(at, buffer_bytes)
+                self.ram_floor(at, required)
             }
         });
         Decision {
@@ -480,9 +562,7 @@ impl Governor {
         }
     }
 
-    fn ram_floor(&self, at: Moment, buffer_bytes: u64) -> Option<Reason> {
-        let reserve = (self.policy.min_free_ram_gib * GIB as f64).ceil() as u64;
-        let required = reserve.saturating_add(buffer_bytes);
+    fn ram_floor(&self, at: Moment, required: u64) -> Option<Reason> {
         if required == 0 {
             return None;
         }
@@ -504,10 +584,9 @@ impl Governor {
     /// Advisory upper bound for a metadata claim. Admission of each actual
     /// part and ongoing resource ownership are checked independently.
     pub fn transfer_buffer_limit(&self, at: Moment) -> u64 {
-        let reserve = (self.policy.min_free_ram_gib * GIB as f64).ceil() as u64;
         self.fresh_ram(at)
             .unwrap_or_default()
-            .saturating_sub(reserve)
+            .saturating_sub(self.policy.storage_reserve_bytes())
     }
 
     fn block_reason(
@@ -569,7 +648,7 @@ impl Governor {
             return Some(MemoryRecovering);
         }
         if matches!(phase, Phase::Admission | Phase::Resident | Phase::Preflight) {
-            if let Some(reason) = self.ram_floor(at, 0) {
+            if let Some(reason) = self.ram_floor(at, p.ram_reserve_bytes()) {
                 return Some(reason);
             }
             if s.vram_total_bytes
@@ -683,6 +762,36 @@ impl Governor {
         capacity: Resources,
         at: Moment,
     ) -> Result<ResourcePermit> {
+        let scope = ResourceScope::General(request.requirement.workload);
+        self.reserve_scoped(request, demand, capacity, at, scope)
+    }
+
+    pub fn reserve_signed_storage(
+        &mut self,
+        request: PermitRequest<'_>,
+        demand: Demand,
+        capacity: Resources,
+        at: Moment,
+    ) -> Result<ResourcePermit> {
+        if request.requirement.workload != Workload::ModelTransfer
+            || demand.resources.transfers != 1
+        {
+            return Err(KvalahError::new(
+                ErrorCode::InvalidSchema,
+                "invalid signed Storage permit",
+            ));
+        }
+        self.reserve_scoped(request, demand, capacity, at, ResourceScope::SignedStorage)
+    }
+
+    fn reserve_scoped(
+        &mut self,
+        request: PermitRequest<'_>,
+        demand: Demand,
+        capacity: Resources,
+        at: Moment,
+        scope: ResourceScope,
+    ) -> Result<ResourcePermit> {
         if request.requirement.workload == Workload::ModelTransfer {
             if demand.resources.gpu_slots != 0
                 || demand.resources.vram_bytes != 0
@@ -698,7 +807,12 @@ impl Governor {
                     "transfer permit cannot authorize GPU work",
                 ));
             }
-            let gate = self.transfer_decision(at, demand.resources.ram_bytes);
+            let gate = match scope {
+                ResourceScope::SignedStorage => {
+                    self.signed_storage_decision(at, demand.resources.ram_bytes)
+                }
+                ResourceScope::General(_) => self.transfer_decision(at, demand.resources.ram_bytes),
+            };
             if let Some(reason) = gate.reason {
                 return Err(KvalahError::new(
                     if reason == Reason::TrafficCap {
@@ -722,7 +836,7 @@ impl Governor {
         })?;
         self.broker.reserve_resources(
             request.job,
-            request.requirement.workload,
+            scope,
             demand,
             capacity,
             at.monotonic_ms,
@@ -740,7 +854,11 @@ impl Governor {
         if !self.broker.resource_active(permit, at.monotonic_ms) {
             return false;
         }
-        if permit.workload == Workload::ModelTransfer {
+        if permit.signed_storage {
+            // A live owner already reserved its working allowance. Every new
+            // part checks its full allowance just before starting I/O.
+            self.signed_storage_decision(at, 0).run
+        } else if permit.workload == Workload::ModelTransfer {
             let buffer = self
                 .broker
                 .demand(permit)

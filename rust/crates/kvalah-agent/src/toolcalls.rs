@@ -76,7 +76,7 @@ pub fn text_prompt(tools: &[Value]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "\n\nTOOLS (text protocol). Native tool calling is unavailable for this model. To call a tool, output exactly one or more blocks and nothing after them:\n<tool_call>\n{{\"name\": \"tool_name\", \"arguments\": {{\"param\": \"value\"}}}}\n</tool_call>\nUse valid JSON with double quotes. Wait for <tool_result> before continuing. Available tools:\n{rows}"
+        "\n\nTOOLS (text protocol). Choose one next tool action or give a short final answer. For an action, return one block and stop:\n<tool_call>\n{{\"name\": \"tool_name\", \"arguments\": {{\"param\": \"value\"}}}}\n</tool_call>\nUse valid JSON with double quotes. Wait for <tool_result> before choosing another action. Available tools:\n{rows}"
     )
 }
 

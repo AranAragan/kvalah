@@ -383,7 +383,7 @@ fn matches_receipt(receipt: &Value, job: &Job) -> bool {
 
 impl Worker {
     fn allow_storage(&self, bytes: u64, buffer_bytes: u64, stage: &'static str) -> Result<()> {
-        self.check_transfer(bytes, buffer_bytes, |detail| {
+        self.check_transfer(bytes, buffer_bytes, true, |detail| {
             if buffer_bytes > 0
                 && matches!(
                     detail["reason"].as_str(),
@@ -439,7 +439,7 @@ impl Worker {
         if self.storage_stop.is_cancelled() {
             return Ok(None);
         }
-        self.allow_transfer(0)?;
+        self.allow_storage(0, 0, "claim")?;
         let session = self.session()?;
         let acknowledged = self.storage_delivery.acknowledged.lock().unwrap().clone();
         let available = self
@@ -528,21 +528,18 @@ impl Worker {
             });
             return Err(error);
         }
-        let permit = self.workload_permit(
-            TrainingDemand {
-                job: job.binding.id.as_str(),
-                backend: Backend::Mock,
-                model: None,
-                context: 0,
-                ram: buffer,
-                // The staging owner checks fresh volume space after verifying
-                // the durable ledger, while holding its cross-process lock.
-                disk: 0,
-                traffic: 0,
-                remaining_ms: grant.remaining()?.as_millis() as u64,
-            },
-            Workload::ModelTransfer,
-        );
+        let permit = self.signed_storage_permit(TrainingDemand {
+            job: job.binding.id.as_str(),
+            backend: Backend::Mock,
+            model: None,
+            context: 0,
+            ram: buffer,
+            // The staging owner checks fresh volume space after verifying
+            // the durable ledger, while holding its cross-process lock.
+            disk: 0,
+            traffic: 0,
+            remaining_ms: grant.remaining()?.as_millis() as u64,
+        });
         let permit = match permit {
             Ok(permit) => permit,
             Err(error) => {
@@ -692,7 +689,7 @@ impl Worker {
     async fn complete_storage(&self, transfer: &Transfer<'_>) -> Result<()> {
         let grant = transfer.current();
         grant.remaining()?;
-        self.allow_transfer(0)?;
+        self.allow_storage(0, 0, "complete")?;
         let binding = &transfer.job.binding;
         let finished = self.remote.post(&transfer.target("complete"),json!({
             "session_id":transfer.session,"generation":grant.grant.generation,"artifact":binding.artifact,
@@ -738,7 +735,7 @@ impl Worker {
                     }
                     transfer.current().remaining()?;
                     self.storage_budget(required, transfer.job.deadline)?;
-                    self.allow_transfer(0)
+                    self.allow_storage(0, 0, "before_staging")
                 },
             )
             .await?;
@@ -909,17 +906,7 @@ impl Worker {
             if !self.storage_opt_in.load(Ordering::Acquire) {
                 return Err(failure(ErrorCode::Paused, "Storage consent withdrawn"));
             }
-            self.allow_storage(
-                0,
-                part_buffer_bytes(
-                    transfer
-                        .job
-                        .layout
-                        .chunk_bytes
-                        .min(transfer.job.layout.bytes),
-                ),
-                "renew_buffer",
-            )?;
+            self.allow_storage(0, 0, "renew_reservation")?;
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();

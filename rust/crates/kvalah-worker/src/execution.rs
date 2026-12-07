@@ -740,6 +740,19 @@ impl Worker {
         req: TrainingDemand<'_>,
         workload: Workload,
     ) -> Result<ResourcePermit> {
+        self.workload_permit_scoped(req, workload, false)
+    }
+
+    pub(super) fn signed_storage_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
+        self.workload_permit_scoped(req, Workload::ModelTransfer, true)
+    }
+
+    fn workload_permit_scoped(
+        &self,
+        req: TrainingDemand<'_>,
+        workload: Workload,
+        signed_storage: bool,
+    ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let storage = workload == Workload::ModelTransfer;
@@ -763,8 +776,12 @@ impl Worker {
         };
         let available = state.sensors.ram_available_bytes;
         let cpu_budget = self.config.policy.cpu_target_pct;
-        let reserve_ram =
-            (self.config.policy.min_free_ram_gib * (1_u64 << 30) as f64).ceil() as u64;
+        let policy = state.governor.policy();
+        let reserve_ram = if signed_storage {
+            policy.storage_reserve_bytes()
+        } else {
+            policy.ram_reserve_bytes()
+        };
         let ram_bytes = req.ram;
         let requirement = Requirement {
             workload,
@@ -847,18 +864,22 @@ impl Worker {
             preemptible: true,
             resident_model: None,
         };
-        let reservation = state.governor.reserve_resources(
-            PermitRequest {
-                resource: "local-compute",
-                job: req.job,
-                requirement: &requirement,
-                device: &device,
-                deadline_ms: at.monotonic_ms + req.remaining_ms.min(120_000),
-            },
-            demand,
-            capacity,
-            at,
-        );
+        let request = PermitRequest {
+            resource: "local-compute",
+            job: req.job,
+            requirement: &requirement,
+            device: &device,
+            deadline_ms: at.monotonic_ms + req.remaining_ms.min(120_000),
+        };
+        let reservation = if signed_storage {
+            state
+                .governor
+                .reserve_signed_storage(request, demand, capacity, at)
+        } else {
+            state
+                .governor
+                .reserve_resources(request, demand, capacity, at)
+        };
         if workload == Workload::ModelTransfer
             && reservation
                 .as_ref()

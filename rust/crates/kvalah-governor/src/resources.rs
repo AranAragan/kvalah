@@ -50,6 +50,18 @@ pub struct ResourcePermit {
     pub(crate) job: String,
     pub(crate) workload: Workload,
     pub(crate) generation: u64,
+    pub(crate) signed_storage: bool,
+}
+
+pub(crate) enum ResourceScope {
+    General(Workload),
+    SignedStorage,
+}
+
+impl From<Workload> for ResourceScope {
+    fn from(value: Workload) -> Self {
+        Self::General(value)
+    }
 }
 
 impl ResourcePermit {
