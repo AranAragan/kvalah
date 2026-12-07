@@ -1,0 +1,542 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "inspect_project",
+      "description": "Inspect project tree (.gitignore-aware), README/configs, Git status and applicable AGENTS rules. Call for subdirectories before editing their files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "search_code",
+      "description": "Search file contents in the project (ripgrep, .gitignore-aware). Returns path:line:text. Use before reading files to find relevant code.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory to search, default project root"
+          },
+          "glob": {
+            "type": "string",
+            "description": "File filter, e.g. *.ts or src/**/*.py"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "caseSensitive": {
+            "type": "boolean"
+          },
+          "maxResults": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "find_files",
+      "description": "Find files by glob pattern, e.g. **/*.cs or *config*. .gitignore-aware.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "outline_file",
+      "description": "List classes/functions/methods of a source file with line numbers. Cheap way to navigate large files before read_file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "description": "Read UTF-8 lines with content hash. Large files are returned in pages: continue with startLine from the notice.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "startLine": {
+            "type": "integer"
+          },
+          "endLine": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "edit_file",
+      "description": "Replace one text fragment (line endings and indentation differences are tolerated). Read the file first. Set replace_all for every occurrence. Returns a unified diff.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "old_text": {
+            "type": "string"
+          },
+          "new_text": {
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean"
+          },
+          "expectedHash": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "old_text",
+          "new_text"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "apply_patch",
+      "description": "Edit several files at once. Format:\n*** Begin Patch\n*** Update File: path\n@@ optional context line\n unchanged line\n-old line\n+new line\n*** Add File: path\n+content\n*** Delete File: path\n*** End Patch\nUnified git diffs are accepted too.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "patch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "patch"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "write_file",
+      "description": "Create a file or replace it completely (existing files only after a full read_file). Keep each call small; continue long files with append_file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "append_file",
+      "description": "Append text to the end of a file (creates it if missing). Use to write long files in parts.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "list_files",
+      "description": "List one directory. Use path \".\" for the project root.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_plan",
+      "description": "Save steps and acceptance checks to PLAN.md and STATUS.md. Include checks in titles. Use before changes; note blockers honestly.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "done"
+                  ]
+                }
+              },
+              "required": [
+                "title"
+              ]
+            }
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "steps",
+          "note"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "verify_project",
+      "description": "Run actual test/build command, verify artifacts and record evidence for this revision. Version checks and read-only commands do not qualify. For requested EXEs include kind exe and launchArtifact for a 3-second startup check.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "file",
+                    "exe"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "kind"
+              ]
+            }
+          },
+          "launchArtifact": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "artifacts"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "finish_task",
+      "description": "Mark project complete only after successful verification for current source/artifacts. Fails if missing, stale, or requested EXE has not launched.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "git_status",
+      "description": "Git branch and changed files of the project repository.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "git_diff",
+      "description": "Unified diff of uncommitted changes (optionally one file or staged only).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "staged": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "git_commit",
+      "description": "Commit changes to the project repository ONLY when the user asked for a commit. Requires user approval.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "message"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "create_project",
+      "description": "Create a separate NEW project folder below the configured workspace/projects and switch tools to it. Only when the user requests a different new project.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "get_environment",
+      "description": "Get actual user folder paths (Desktop, Documents, Downloads), workspace, approval mode and available tools. Call before saving to Desktop; never guess paths.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "request_access",
+      "description": "Ask the user for read or write access to an absolute directory outside the project, for this task only. A denial must be respected. File tools also request access automatically.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "mode",
+          "reason"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "run_shell",
+      "description": "Run a Windows PowerShell 5.1 command (no &&). Read-only inspection commands may run automatically depending on the approval mode; others show an approval card. Optional cwd. Runs with current user permissions, not administrator. Prefer search/file tools for files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 900,
+            "description": "Command time limit in seconds. Default 300. Up to 900 for installs/builds."
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "parallel_tasks",
+      "description": "Run 2-8 INDEPENDENT read-only sub-tasks at the same time on the paired devices (Settings → Devices), e.g. find all usages of X, review module Y, list missing tests for Z, explain file W. Each helper can read/search the project but cannot change files or run commands. Returns one report per task, in order.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "instruction": {
+                  "type": "string"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "title",
+                "instruction"
+              ]
+            }
+          }
+        },
+        "required": [
+          "tasks"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "batch_files",
+      "description": "Apply ONE instruction to many files in parallel across devices. mode \"report\": a short answer per file (review, summarize, find issues). mode \"edit\": each file is rewritten by a helper; changes are recorded like edit_file and need verify_project afterwards. Give files and/or a glob pattern.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "instruction": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "report",
+              "edit"
+            ]
+          }
+        },
+        "required": [
+          "instruction"
+        ]
+      }
+    }
+  }
+]

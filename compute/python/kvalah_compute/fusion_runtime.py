@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -102,11 +103,11 @@ def _training(spec):
 
 
 class TorchFusion:
-    def __init__(self,model_dir,digest,device):
+    def __init__(self,model_dir,digest,device,*,stage=None,permit_load=None):
         from .fusion_ministral import attach_to_mistral, load_verified_model
         self.device=device
         if device=="cuda":
-            self.model,self.layers=load_verified_model(model_dir,digest)
+            self.model,self.layers=load_verified_model(model_dir,digest,stage=stage,permit_load=permit_load)
         else:
             from transformers import AutoModelForCausalLM
             self.model=AutoModelForCausalLM.from_pretrained(model_dir,local_files_only=True,use_safetensors=True,trust_remote_code=False)
@@ -224,23 +225,30 @@ class TorchFusion:
             gc.collect();torch.cuda.empty_cache()
 
 
-def acquire(msg,permit,emit):
+def acquire(msg,permit,emit,*,stage=None,cuda_memory_probe=False):
     global _resident
     from .sidecar import verify_model
     cid=msg["id"]
     paths=msg["paths"]
+    stage = stage or (lambda _name: nullcontext())
     mode=msg.get("backend")
     if mode not in ("cuda","mlx") and not (mode=="torch-cpu-test" and os.getenv("KVALAH_COMPUTE_TEST")=="1"):
         raise SidecarError("INVALID_SCHEMA","unsupported Fusion backend")
     model=checked_path(paths["model_dir"])
     signature=(mode,str(model.resolve()),msg["model_files_digest"])
-    permit(cid,0)
     warm=_resident is not None and _resident[0]==signature
+    # In a cold CUDA memory probe the loader always checks the full digest.
+    # Charge the GPU permit from placement onward. CPU hashing has already
+    # acquired Desktop ownership, and sampling/cancellation stay active.
+    defer_permit = cuda_memory_probe and mode == "cuda" and _resident is None and not msg.get("evaluation_mode")
+    if not defer_permit:
+        permit(cid,0)
     t0=time.perf_counter()
     if not warm:
         release()
-    if not warm or msg.get("evaluation_mode"):
-        manifest=verify_model({"model_dir":str(model)})
+    if not defer_permit and (not warm or msg.get("evaluation_mode")):
+        with stage("authority_model_digest"):
+            manifest=verify_model({"model_dir":str(model)})
         if manifest["files_digest"]!=msg["model_files_digest"]:
             raise SidecarError("MODEL_UNVERIFIED","Fusion model digest mismatch")
         if msg.get("evaluation_mode") and mode=="mlx":
@@ -254,7 +262,9 @@ def acquire(msg,permit,emit):
             from .fusion_mlx import MLXFusion
             backend=MLXFusion(model)
         else:
-            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu")
+            before_load = (lambda: permit(cid,0)) if defer_permit else None
+            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu",
+                                stage=stage,permit_load=before_load)
         _resident=(signature,backend)
     backend=_resident[1]
     resident_bytes=0

@@ -371,16 +371,20 @@
   function consentDialog(){
     const c=S?.consent?.text;
     if(!c||!S.link)return;
+    const storageOnly=S.capabilities?.storage_only===true;
     const name=S.lab?.info?.project_id===S.link.project_id?tx('laboratory'):tx('network');
     const percent=S.policy.gpu_target_pct+'% GPU · '+S.policy.cpu_target_pct+'% CPU · '+ct('hours.unit',{n:S.policy.daily_hours});
-    openDialog('consent',tx('consentTitle'),notice(name)+plain(tx('consentText'))+
-      '<div data-hardware-preview>'+hardwarePreview()+'</div>'+notice(percent)+plain(tx('consentTransfer'))+
+    openDialog('consent',tx('consentTitle'),notice(name)+(storageOnly?
+      plain(fx('Rust Storage получает подписанные файлы от выбранного координатора в пределах политики устройства.','Rust Storage receives signed files from your selected Coordinator within the device policy.')) :
+      plain(tx('consentText'))+'<div data-hardware-preview>'+hardwarePreview()+'</div>'+notice(percent)+plain(tx('consentTransfer')))+
       '<details><summary>'+esc(tx('technicalDetails'))+'</summary>'+kv([[ct('consent.endpoint'),esc(c.endpoint)],[ct('consent.fingerprint'),esc(c.fingerprint)]])+'</details>'+
       '<label class="kc-check"><input type="checkbox" id="kcAgree" autocomplete="off"> '+esc(tx('consentApprove'))+'</label>',
-      btn('close-dialog',tx('cancel'))+'<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>');
+      btn('close-dialog',tx('cancel'))+(S.backend==='rust'&&c.facts?.storage_delivery?
+        '<button type="button" id="kcAcceptStorage" data-act="accept-storage" disabled>'+esc(fx('Только передача данных','Transfer data only'))+'</button>':'')+
+      (storageOnly?'':'<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>'));
     const agreed=dialog().querySelector('#kcAgree');
-    agreed.onchange=()=>{dialog().querySelector('#kcAccept').disabled=!agreed.checked;};
-    void detectHardware();
+    agreed.onchange=()=>{for(const button of dialog().querySelectorAll('#kcAccept, #kcAcceptStorage'))button.disabled=!agreed.checked;};
+    if(!storageOnly)void detectHardware();
   }
   function hardwarePreview(){
     if(!hardware)return plain(tx('hardwareUnknown'),'kc-subtle');
@@ -1418,6 +1422,11 @@
       }
     },'join'),
     'review-consent':consentDialog,
+    'accept-storage':()=>run(async()=>{
+      const c=S.consent.text;
+      await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,storage_delivery:true,compute:false});
+      clearDialog();setMode('contribution');
+    },'join'),
     'accept-preparation':()=>run(async()=>{
       const c=S.consent.text;
       await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:true});

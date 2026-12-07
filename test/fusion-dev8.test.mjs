@@ -332,6 +332,7 @@ test('app update invalidates the old runtime probe and checks the configured Pyt
   assert.equal(ready.runtime.verification.evidence.runtime.sidecar,FUSION_SIDECAR_VERSION);
   assert.equal(ready.preflight.files_digest,official);
   assert.equal(ready.runtime.loaded_evidence,null);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8')).runtime.cuda_identity_check_version,1);
   assert.equal(checkedRuntimeProbe({...probe,executable:python+'-other'},{python,backend:'cuda',appVersion:app.version}),null);
   assert.throws(()=>assertLoadedRuntime({...ready.runtime.verification.evidence,fingerprint:'e'.repeat(64)},ready.runtime.verification.evidence),{code:'RUNTIME_MISMATCH'});
   await controller.boot();assert.equal(count,1);

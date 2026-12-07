@@ -10,6 +10,13 @@ export const MAX_STREAM_BYTES=32*1024**3;
 export const MAX_PARTS=8192;
 export const STREAM_CHUNK=chunkSizes.at(-1);
 
+function timed(profile,key,operation){
+  if(!profile)return operation();
+  const started=performance.now();
+  try{return operation();}
+  finally{profile[key]=(profile[key]??0)+performance.now()-started;}
+}
+
 export function checkStreamLayout(artifact,{maxBytes=MAX_STREAM_BYTES}={}){
   const {sha256:hash,bytes,chunk_bytes:chunk,parts}=artifact??{};
   if(!isHex64(hash)||!Number.isSafeInteger(bytes)||bytes<1||bytes>maxBytes||!chunkSizes.includes(chunk)||
@@ -44,13 +51,16 @@ function writeAt(fd,bytes,offset){
   }
 }
 
-export function hashFile(file,{limit=MAX_STREAM_BYTES,expectedBytes}={}){
+export function hashFile(file,{limit=MAX_STREAM_BYTES,expectedBytes,profile}={}){
   const info=stat(file);
   if(!info||info.size>limit||(expectedBytes!==undefined&&expectedBytes!==info.size))fail('HASH_MISMATCH','artifact size mismatch');
   const whole=createHash('sha256');
   const fd=fs.openSync(file,'r');
   try{
-    for(let start=0;start<info.size;start+=STREAM_CHUNK)whole.update(readAt(fd,Math.min(STREAM_CHUNK,info.size-start),start));
+    for(let start=0;start<info.size;start+=STREAM_CHUNK){
+      const bytes=timed(profile,'read_ms',()=>readAt(fd,Math.min(STREAM_CHUNK,info.size-start),start));
+      timed(profile,'hash_ms',()=>whole.update(bytes));
+    }
     if(fs.fstatSync(fd).size!==info.size)fail('HASH_MISMATCH','artifact size changed while reading');
     return whole.digest('hex');
   }finally{fs.closeSync(fd);}
@@ -72,14 +82,14 @@ export function indexStoredFile(file,{chunk=STREAM_CHUNK,maxBytes=MAX_STREAM_BYT
   }finally{fs.closeSync(fd);}
 }
 
-export function readStoredPart(file,artifact,index){
+export function readStoredPart(file,artifact,index,profile){
   const part=artifact.parts[index];
   if(!part||part.bytes!==partLength(artifact.bytes,artifact.chunk_bytes,index)||stat(file)?.size!==artifact.bytes)
     fail('HASH_MISMATCH','invalid stored checkpoint part');
   const fd=fs.openSync(file,'r');
   try{
-    const bytes=readAt(fd,part.bytes,index*artifact.chunk_bytes);
-    if(sha256(bytes)!==part.sha256)fail('HASH_MISMATCH','stored checkpoint part digest mismatch');
+    const bytes=timed(profile,'read_ms',()=>readAt(fd,part.bytes,index*artifact.chunk_bytes));
+    if(timed(profile,'hash_ms',()=>sha256(bytes))!==part.sha256)fail('HASH_MISMATCH','stored checkpoint part digest mismatch');
     return bytes;
   }finally{fs.closeSync(fd);}
 }
@@ -141,7 +151,7 @@ export function createStreamStore(root,{quotaBytes,artifactLimit=MAX_STREAM_BYTE
     return file;
   }
   return {
-    async receive(artifact,fetch,{permit=()=>0,signal}={}){
+    async receive(artifact,fetch,{permit=()=>0,signal,profile}={}){
       checkStreamLayout(artifact,{maxBytes:artifactLimit});
       const existing=resolve(artifact);
       if(existing)return {file:existing,reused:artifact.parts.length,received:0};
@@ -159,7 +169,9 @@ export function createStreamStore(root,{quotaBytes,artifactLimit=MAX_STREAM_BYTE
           }
         }
         if(!stat(partial))received.clear();
-        const save=()=>atomic(ledger,JSON.stringify({bytes:artifact.bytes,chunk_bytes:artifact.chunk_bytes,received:[...received]}));
+        const save=()=>timed(profile,'ledger_replace_ms',()=>atomic(ledger,JSON.stringify({
+          bytes:artifact.bytes,chunk_bytes:artifact.chunk_bytes,received:[...received],
+        })));
         save();
         fd=fs.openSync(partial,stat(partial)?'r+':'wx+',0o600);
         let reused=0,downloads=0;
@@ -169,17 +181,20 @@ export function createStreamStore(root,{quotaBytes,artifactLimit=MAX_STREAM_BYTE
           if(received.has(i)&&start+part.bytes<=fs.fstatSync(fd).size&&sha256(readAt(fd,part.bytes,start))===part.sha256){reused++;continue;}
           if(permit()<part.bytes)fail('TRAFFIC_CAP','artifact part exceeds transfer budget');
           const bytes=await fetch(part,i,{signal,maxBytes:part.bytes});
-          if(!Buffer.isBuffer(bytes)||bytes.length!==part.bytes||sha256(bytes)!==part.sha256)fail('CHUNK_RETRY','artifact part failed its checksum');
+          if(!Buffer.isBuffer(bytes)||bytes.length!==part.bytes||timed(profile,'hash_ms',()=>sha256(bytes))!==part.sha256)
+            fail('CHUNK_RETRY','artifact part failed its checksum');
           signal?.throwIfAborted();
-          writeAt(fd,bytes,start);
-          fs.fsyncSync(fd);
+          timed(profile,'write_ms',()=>writeAt(fd,bytes,start));
+          timed(profile,'data_sync_ms',()=>fs.fsyncSync(fd));
           received.add(i);downloads++;
           save();
           onEvent({part:i,bytes:part.bytes,received:received.size,parts:artifact.parts.length});
         }
-        fs.ftruncateSync(fd,artifact.bytes);fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;
-        if(hashFile(partial,{expectedBytes:artifact.bytes})!==artifact.sha256)fail('HASH_MISMATCH','completed artifact checksum mismatch');
-        fs.renameSync(partial,complete);
+        timed(profile,'write_ms',()=>fs.ftruncateSync(fd,artifact.bytes));
+        timed(profile,'data_sync_ms',()=>fs.fsyncSync(fd));
+        fs.closeSync(fd);fd=undefined;
+        if(hashFile(partial,{expectedBytes:artifact.bytes,profile})!==artifact.sha256)fail('HASH_MISMATCH','completed artifact checksum mismatch');
+        timed(profile,'atomic_publish_ms',()=>fs.renameSync(partial,complete));
         fs.rmSync(ledger,{force:true});
         return {file:complete,reused,received:downloads};
       }finally{if(fd!==undefined)fs.closeSync(fd);running.delete(artifact.sha256);}

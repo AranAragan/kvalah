@@ -10,7 +10,17 @@ import {mockModel,startApp,tempDir,freePort} from './helpers.mjs';
 const isHelper=body=>/read-only helper sub-agent|file-processing helper/.test(body.messages?.[0]?.content||'');
 
 test('distributed tasks across paired devices: pairing, peer proxy auth, parallel_tasks, failover, batch_files',{timeout:90000},async()=>{
-  const root=await tempDir(),ws=path.join(root,'ws');fs.mkdirSync(path.join(ws,'src'),{recursive:true});
+  const root=await tempDir(),host=path.join(root,'host'),worker=path.join(root,'worker');
+  const ws=path.join(host,'workspace'),wsb=path.join(worker,'workspace');
+  fs.mkdirSync(path.join(ws,'src'),{recursive:true});fs.mkdirSync(wsb,{recursive:true});
+  const dataFor=lab=>path.join(lab,'data');
+  const backendFor=lab=>{
+    const binary=process.env.KVALAH_RUST07_TEST_BINARY;
+    if(!binary)return {};
+    const data=dataFor(lab);fs.mkdirSync(data,{recursive:true});
+    fs.writeFileSync(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+    return {KVALAH_TEST_ROOT:lab,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(binary)};
+  };
   for(const n of ['a','b','c'])fs.writeFileSync(path.join(ws,'src',n+'.js'),'export const '+n+' = 1;\n');
   let bFailures=1,editStep=-1;
   const modelB=await mockModel(async(url,body)=>{
@@ -37,8 +47,8 @@ test('distributed tasks across paired devices: pairing, peer proxy auth, paralle
   const common={KVALAH_PEER_BIND:'127.0.0.1',KVALAH_DISCOVERY_PORT:String(await freePort()),KVALAH_DISCOVERY_TARGET:'127.0.0.1'};
   let a,b;
   try{
-    b=await startApp({modelUrl:modelB.url,data:path.join(root,'b'),workspace:path.join(root,'wsb'),env:common});
-    a=await startApp({modelUrl:modelA.url,data:path.join(root,'a'),workspace:ws,env:common});
+    b=await startApp({modelUrl:modelB.url,data:dataFor(worker),workspace:wsb,env:{...common,...backendFor(worker)}});
+    a=await startApp({modelUrl:modelA.url,data:dataFor(host),workspace:ws,env:{...common,...backendFor(host)}});
     // Nothing is shared until the user turns it on.
     let sb=(await b.api('/api/devices')).body;
     assert.equal(sb.share.enabled,false);assert.equal(sb.share.listening,false);
@@ -56,7 +66,7 @@ test('distributed tasks across paired devices: pairing, peer proxy auth, paralle
     assert.deepEqual(node.status.info?.pool,{running:false},'the worker tells whether its GPUs run its own pool');
     assert.ok(!JSON.stringify(sa).includes('"token"'),'the pairing token never reaches the UI');
     sb=(await b.api('/api/devices')).body;assert.equal(sb.share.hosts.length,1);assert.equal(sb.share.hosts[0].hash,undefined);
-    const stored=JSON.parse(fs.readFileSync(path.join(root,'a','devices.json'),'utf8')).nodes[0].token;
+    const stored=JSON.parse(fs.readFileSync(path.join(dataFor(host),'devices.json'),'utf8')).nodes[0].token;
     const denied=await fetch(peer+'/peer/llm/api/pull',{method:'POST',headers:{'x-kvalah-token':stored}});assert.equal(denied.status,404,'only chat/model routes are proxied');
     // Tasks: B does the work, A only as a fallback.
     sa=(await a.api('/api/devices/tasks',{enabled:true,localParallel:0})).body;assert.equal(sa.tasks.enabled,true);
@@ -103,7 +113,7 @@ test('distributed tasks across paired devices: pairing, peer proxy auth, paralle
     // Sharing off closes the port.
     await b.api('/api/devices/share',{enabled:false});
     await assert.rejects(fetch(peer+'/peer/info'));
-  }finally{await a?.stop();await b?.stop();await modelA.close();await modelB.close();}
+  }finally{await a?.stop();await b?.stop();await modelA.close();await modelB.close();fs.rmSync(root,{recursive:true,force:true,maxRetries:5});}
 });
 
 test('devices API validation and pool preconditions',{timeout:60000},async()=>{

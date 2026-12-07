@@ -20,7 +20,8 @@ import {ComputeError} from '../protocol/errors.mjs';
 import {isPrivateAddress} from '../../lan.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
 import {createStreamStore,indexArtifact,STREAM_CHUNK,checkStreamLayout} from '../fusion/stream.mjs';
-import {availableVram,fitsFusionMemory,validSampleAge} from '../fusion/admission.mjs';
+import {assessTrainingMemory,availableVram,validSampleAge} from '../fusion/admission.mjs';
+import {normalizeCudaUuid} from '../governor/sensors.mjs';
 import {assessUnifiedMemory,unifiedBudgetFromSensors} from '../fusion/unified-memory.mjs';
 import {createStorageDownload} from '../fusion/storage-peer.mjs';
 import {createRemoteEvaluationWorker} from './evaluation.mjs';
@@ -53,6 +54,9 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   const cache=createArtifactCache(path.join(stateDir,'cache-v1',scope),{limitBytes:()=>governor.policy.cache_limit_gib*2**30,onEvent:(code,details)=>ev(code,details)});
   const serverNow=()=>now()+(client.offset||0);
   const nativeMlx=runtime?.backend==='mlx';
+  const cuda=runtime?.backend==='cuda';
+  const cudaUuid=()=>normalizeCudaUuid(capabilities().cuda_device_uuid);
+  const computePolicy=options=>governor.decide({...options,gpuRequired:cuda,cudaUuid:cuda?cudaUuid():null});
   let runtimeMismatch=false,refreshingRuntime=null,runtimeRefreshNeeded=false;
   const advertisedCapabilities=()=>({...capabilities(),...(runtimeMismatch||refreshingRuntime||runtimeRefreshNeeded?{runtime_check:null}:{}),
     fusion_evaluation_v1:['cuda','mlx'].includes(runtime?.backend),fusion_reliable_v1:true});
@@ -64,13 +68,15 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null;
   let lastHeartbeat=null,heartbeatInFlight=null,maintenance=null,linkError=null,failures=0,retryAt=null,retryDelay=10000;
   let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null,sidecarLane=null,lastEvaluation=false;
-  let loadedEvidence=null;
+  let loadedEvidence=null,residentAllocation=null;
   const runtimeMode=()=>governor.policy.runtime_mode??(governor.policy.keep_warm?'warm':'cold');
   const metrics={tasks_accepted:0,tasks_rejected:0,accepted_tokens:0,supervised_tokens:0,optimizer_steps:0,busy_ms:0,bytes_in:0,bytes_out:0,last_loss:null,tokens_per_s:null,model_load_s:null,peak_allocated_bytes:null,peak_reserved_bytes:null,mlx_peak_bytes:null,cpu_fraction:null};
   const acceptedIds=new Set();
   const submittedCalibrations=new Set();
   const residentDigest=()=>sidecar?.running&&metrics.resident_model===1?runtime.files_digest:null;
-  const evaluationResident=()=>sidecarLane==='fusion'?residentDigest():null;
+  const cudaResident=()=>cuda&&sidecar?.running&&residentAllocation?.owner===sidecar&&residentAllocation.uuid===cudaUuid()&&
+    residentAllocation.fingerprint===capabilities().runtime_check?.evidence?.fingerprint?residentAllocation:null;
+  const evaluationResident=()=>sidecarLane==='fusion'&&(!cuda||cudaResident())?residentDigest():null;
   const remoteEvaluation=createRemoteEvaluationWorker({stateDir,scope:'fusion-evaluation:'+scope,client,outbox,identity,runtime,governor,
     capabilities,now,serverNow,networkDecision,trafficRemaining,ev,watchRenew,checkRuntime:verifyAssignmentRuntime,
     residentDigest:evaluationResident,residentBytes:()=>metrics.fusion_resident_bytes??0});
@@ -165,7 +171,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   async function sendHeartbeat(){
     const b=client.bytes;metrics.bytes_in=b.in;metrics.bytes_out=b.out;
     const caps=advertisedCapabilities();
-      const admission=governor.decide({phase:'admission'}),network=networkDecision();
+      const admission=computePolicy({phase:'admission'}),network=networkDecision();
       const disk=fs.statfsSync(stateDir);
       const sensors=governor.sensors,gpu=sensors?.gpu;
       const age=at=>Number.isFinite(at)?now()-at:null;
@@ -177,7 +183,8 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         metrics:{...metrics,traffic_remaining:trafficRemaining(),temperature_c:governor.sensors?.gpu?.temperature_c??null,
           ram_available_bytes:sensors?.ram_available_bytes??sensors?.ram_free_bytes??null,
           ...(sensors?.ram_source?{ram_free_bytes:sensors.ram_free_bytes??null}:{}),
-          ...(['mlx','cuda'].includes(runtime?.backend)?{resident_model_digest:residentDigest()}:{}),
+          ...(nativeMlx||cuda?{resident_model_digest:cuda?cudaResident()?.digest??null:residentDigest()}:{}),
+          ...(cuda?{cuda_device_uuid:gpu?.cuda_device_uuid??null,resident_runtime_fingerprint:cudaResident()?.fingerprint??null}:{}),
           evaluation_resident_digest:evaluationResident(),
           ...(nativeMlx?{unified_memory:unified,
             swap_in_bytes_per_sec:sensors.swap_in_bytes_per_sec??null,swap_out_bytes_per_sec:sensors.swap_out_bytes_per_sec??null}:{}),
@@ -433,7 +440,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     clearInterval(idleWatch);idleWatch=null;
     if(sidecar){
       const sc=sidecar;sidecar=null;sidecarLane=null;lastEvaluation=false;
-      loadedEvidence=null;
+      loadedEvidence=null;residentAllocation=null;
       metrics.resident_model=0;metrics.fusion_resident_bytes=0;governor.setSensors?.({worker_memory_bytes:null});
       sidecarClosing=sc.stop(10000).catch(()=>{});
     }
@@ -443,7 +450,10 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     const timer=setTimeout(()=>sc.kill(),60000);
     try{
       const probe=await sc.call('probe',{backend:runtime.backend}).promise;
-      return assertLoadedRuntime(checkedRuntimeProbe(probe,runtime),expected);
+      if(cuda&&(!cudaUuid()||normalizeCudaUuid(probe.cuda_device_uuid)!==cudaUuid()))
+        throw new ComputeError('RUNTIME_MISMATCH','loaded CUDA runtime selected a different physical GPU');
+      const evidence=checkedRuntimeProbe(probe,runtime);
+      return expected?assertLoadedRuntime(evidence,expected):evidence;
     }catch(error){
       runtimeMismatch=error.code==='RUNTIME_MISMATCH';
       if(runtimeMismatch&&refreshRuntime)runtimeRefreshNeeded=true;
@@ -452,8 +462,8 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     finally{clearTimeout(timer);}
   }
   async function verifyAssignmentRuntime(expected,signal){
-    if(!expected)return null;
-    const decision=governor.decide({phase:'preflight'});
+    if(!expected&&!cuda)return null;
+    const decision=computePolicy({phase:'preflight'});
     if(!decision.run)throw new ComputeError('STOPPED','local resource policy blocked runtime verification');
     clearInterval(idleWatch);idleWatch=null;
     await sidecarClosing;
@@ -514,6 +524,8 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           metrics.model_load_s=e.model_load_s??null;metrics.model_cache_hits=(metrics.model_cache_hits||0)+(e.cache_hit?1:0);
           metrics.resident_model=retain?1:0;
           metrics.fusion_resident_bytes=fusionArgs&&retain&&Number.isSafeInteger(e.resident_bytes)?e.resident_bytes:0;
+          residentAllocation=cuda&&metrics.fusion_resident_bytes&&loadedEvidence?.fingerprint?
+            {owner:sidecar,uuid:cudaUuid(),fingerprint:loadedEvidence.fingerprint,digest:runtime.files_digest,bytes:metrics.fusion_resident_bytes}:null;
           if(fusionArgs){current.phase=doingWork;current.telemetry.model_load_ms=Number.isFinite(e.model_load_s)?e.model_load_s*1000:null;}
           setState(doingWork);
         }
@@ -559,7 +571,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       }
       sidecarLane=lane;
       lastEvaluation=!!evaluation;
-      if(current.runtimeExpected){
+      if(current.runtimeExpected||cuda){
         const verify=()=>sidecar.kill();
         signal.addEventListener('abort',verify,{once:true});
         try{signal.throwIfAborted();current.runtimeLoaded=loadedEvidence=await probeLoaded(sidecar,current.runtimeExpected);}
@@ -582,7 +594,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         }
         let cacheReleased=false;
         const stepDecision=()=>{
-          const d=governor.decide({phase:e.step===0||evaluation&&runtime.backend==='cuda'?'preflight':'compute'});
+          const d=computePolicy({phase:e.step===0||evaluation&&cuda?'preflight':'compute',memoryHeadroom:!!fusionArgs});
           if(d.run&&fusionArgs&&nativeMlx){
             const s=governor.sensors,budget=unifiedBudgetFromSensors(s,governor.policy);
             if(!budget||!validSampleAge(now()-(s.ram_observed_at??NaN)))return {run:false,reason:'sensor_unavailable_memory'};
@@ -650,7 +662,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           if(!cacheReleased&&fusionArgs&&runtime.backend==='mlx'&&d.reason==='memory_warning'){
             cacheReleased=true;sidecar.send({cmd:'release_mlx_cache',id:e.id});
           }
-          const hardBlock=['disabled','temperature','thermal_state','memory_pressure','low_memory','low_vram','worker_memory_limit','strict_operation_unbounded','cpu_zero','gpu_zero'].includes(d.reason);
+          const hardBlock=['disabled','temperature','thermal_state','memory_pressure','low_memory','low_vram','sensor_unavailable_gpu','sensor_unavailable_memory','worker_memory_limit','strict_operation_unbounded','cpu_zero','gpu_zero'].includes(d.reason);
           if(hardBlock||d.reason!=='admin_pause'&&performance.now()-pausedSince>pauseHoldMs||
             current.control?.hold_until!=null&&current.control.hold_until<=serverNow()){
             if(fusionArgs)current.releaseReason=d.reason==='low_memory'?'INSUFFICIENT_RAM':d.reason==='low_vram'?'INSUFFICIENT_VRAM':'RESOURCE_POLICY_BLOCKED';
@@ -768,10 +780,9 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       const s=governor.sensors,g=s?.gpu??{},ram=s?.ram_available_bytes??s?.ram_free_bytes;
       const vram=availableVram({free:g.memory_free_bytes,used:g.memory_used_bytes,total:g.memory_total_bytes}).bytes;
       const local=governor.policy.max_worker_mem_gib;
-      const measured=runtime.backend==='cuda'?f.requirements.vram:f.requirements.ram;
       const at=now();
       if(!validSampleAge(at-(s?.ram_observed_at??NaN))||
-        (runtime.backend==='cuda'&&(!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
+        (cuda&&(!cudaUuid()||g.cuda_device_uuid!==cudaUuid()||!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
         current.releaseReason='TELEMETRY_STALE';throw new ComputeError('STOPPED','Fusion assignment needs fresh resource telemetry');
       }
       if(runtime.backend==='mlx'){
@@ -780,12 +791,13 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         if(result.code){current.releaseReason=result.code;throw new ComputeError('STOPPED','Fusion assignment exceeds local unified memory budget',result);}
         return;
       }
-      const resident=metrics.fusion_resident_bytes??0;
-      if(!fitsFusionMemory(f.requirements,ram,vram,resident,runtime.backend)||
-        (Number.isFinite(local)&&measured>local*2**30)){
-        current.releaseReason=runtime.backend==='cuda'&&!(vram>=f.requirements.vram-Math.min(f.requirements.backbone,resident))?
-          'INSUFFICIENT_VRAM':'INSUFFICIENT_RAM';
-        throw new ComputeError('STOPPED','Fusion assignment exceeds current local memory limits');
+      const allocation=cudaResident();
+      const result=assessTrainingMemory(f.requirements,{ram,vram,backend:runtime.backend,
+        ramReserve:Math.ceil(governor.policy.min_free_ram_gib*2**30),vramReserve:Math.ceil(governor.policy.min_free_vram_gib*2**30),
+        workerLimit:local==null?null:Math.floor(local*2**30),resident:allocation?.digest===f.model_sha256?allocation.bytes:0});
+      if(result.code){
+        current.releaseReason=result.code;
+        throw new ComputeError('STOPPED','Fusion assignment exceeds current local memory limits',result);
       }
     };
     const m={task_id:f.id,lease_id:f.id,experiment_id:f.run,run_id:f.run,round:f.round??1,local_steps:f.training.local_steps,expected_supervised_tokens:f.expected_tokens,

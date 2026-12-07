@@ -14,7 +14,7 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {createKvalahOffload} from '../compute/index.mjs';
 import {startService,connectService} from '../compute/service.mjs';
 import {mockOllama} from './mock-ollama.mjs';
-import {workspace,sleep} from './helpers.mjs';
+import {workspace,sleep,testSocket} from './helpers.mjs';
 
 const until=async(f,ms=3000)=>{const t=Date.now();while(!f()){if(Date.now()-t>ms)return false;await sleep(10);}return true;};
 const task=i=>({kind:'summarize',instruction:'sum '+i,context:'text number '+i});
@@ -33,9 +33,9 @@ test('v04 COMPUTE-03: in-process engine — abort closes the model stream and ge
 
 test('v04 COMPUTE-03: Compute Service — cancel of a running job, of a queued job, and of one of two subscribers', async()=>{
   const o=await mockOllama({tokens:100,tokenMs:20});const e=await env(o);const app=await createKvalahOffload({env:e});
-  const dir=e.KVALAH_DATA_DIR;const svc=await startService({app,socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t')});
-  const c1=await connectService({socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t'),workspace:e.KVALAH_WORKSPACE});
-  const c2=await connectService({socketPath:path.join(dir,'s.sock'),tokenFile:path.join(dir,'t'),workspace:e.KVALAH_WORKSPACE,client:'gui'});
+  const dir=e.KVALAH_DATA_DIR;const svc=await startService({app,socketPath:testSocket(dir),tokenFile:path.join(dir,'t')});
+  const c1=await connectService({socketPath:testSocket(dir),tokenFile:path.join(dir,'t'),workspace:e.KVALAH_WORKSPACE});
+  const c2=await connectService({socketPath:testSocket(dir),tokenFile:path.join(dir,'t'),workspace:e.KVALAH_WORKSPACE,client:'gui'});
   try{
     // running + queued (maxParallel 1): cancel both, the queued one must never reach the model
     const a1=new AbortController(),a2=new AbortController();

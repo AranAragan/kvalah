@@ -25,10 +25,21 @@ scratch=$(mktemp -d)
 mount="$scratch/image"
 mounted=false
 
+detach_image() {
+  local delay
+  "$mounted" || return 0
+  for delay in 0 1 2 4 8; do
+    sleep "$delay"
+    if /usr/bin/hdiutil detach "$mount"; then
+      mounted=false
+      return 0
+    fi
+  done
+  return 1
+}
+
 cleanup() {
-  if "$mounted"; then
-    /usr/bin/hdiutil detach "$mount" || return
-  fi
+  detach_image || return 1
   rm -rf -- "$scratch"
 }
 trap cleanup EXIT
@@ -41,6 +52,7 @@ verify_bundle() {
   test "$executable" = kvalah
   test -x "$app/Contents/MacOS/$executable"
   test "$(/usr/bin/lipo -archs "$app/Contents/MacOS/$executable")" = "$native_arch"
+  node "$scripts_dir/verify-package-licenses.mjs" "$app/Contents/Resources/app"
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 }
 
@@ -131,6 +143,9 @@ PY
   verify_distribution "$image_app"
 fi
 
+# Release the verified image before asking LaunchServices to discover the
+# renamed ZIP bundle. Only the extracted copy is needed for the launch.
+detach_image
 if [[ "$launch" == --launch ]]; then
   mv "$zip_app" "$scratch/zip/kvalah 4.app"
   check_smoke "$scratch/zip/kvalah 4.app"

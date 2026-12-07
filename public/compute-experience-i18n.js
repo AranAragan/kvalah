@@ -118,6 +118,8 @@ window.KC_EXPERIENCE={
   thermal_state:['Устройство остывает.','The device is cooling down.'],
   local_ai:['Локальный ИИ сейчас использует ресурсы.','Local AI is using resources.'],
   manual_pause:['Участие приостановлено вами.','You paused participation.'],
+  STORAGE_PART_WINDOW:['Задание ждёт подходящего окна передачи. Coordinator проверит доступность при следующем запросе.','The assignment is waiting for a suitable transfer window. The Coordinator will check again on the next request.'],
+  STORAGE_PAYLOAD_MEMORY:['Передача ждёт свободной памяти для следующей части. Сохранённые части останутся на диске.','The transfer is waiting for enough memory for its next part. Saved parts will stay on disk.'],
   sensor_unavailable_memory:['Датчик памяти пока недоступен.','The memory sensor is unavailable.'],
   sensor_unavailable_power:['Состояние питания пока неизвестно.','Power status is unknown.'],
   sensor_unavailable_game:['Обнаружение игр недоступно. Проверьте расширенные настройки.','Game detection is unavailable. Review advanced settings.'],

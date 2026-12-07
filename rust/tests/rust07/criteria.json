@@ -1,0 +1,198 @@
+{
+  "format": 1,
+  "stage": "RUST-07",
+  "pre_implementation_source": "07d65cce380eec42a791d13e54cfb85cc5150895",
+  "node_oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "verdicts": {
+    "PASS": "Run the real stage entry point in an isolated profile and verify the recorded effects on the specified contracts. The three native targets use one final candidate.",
+    "FAIL": "An observed result contradicts a criterion.",
+    "BLOCKED": "A required prerequisite or proof is missing.",
+    "NOT_RUN": "The case has no qualifying execution."
+  },
+  "scope": "Synthetic and tiny CPU providers, loopback and lab profiles only. Physical three-device inference is separately NOT RUN. RUST-06 original historical criterion 16 remains separate.",
+  "groups": [
+    {
+      "id": 1,
+      "test": "desktop-core",
+      "expect": "Open an old lab profile from Electron, exercise the Rust Desktop API for projects, storage inventory, files and settings. Compare API responses, persistent effects and reopening with Node."
+    },
+    {
+      "id": 2,
+      "test": "agent-runtime",
+      "expect": "Execute a multi-turn tool workflow in the lab. Verify event and tool order, approval waits, role/context, memory, cancel and recovery after restart."
+    },
+    {
+      "id": 3,
+      "test": "user-settings",
+      "expect": "Persist validated settings across restarts, preserve unknown fields, secrets and defaults, and never return provider credentials to the renderer."
+    },
+    {
+      "id": 4,
+      "test": "chat-history",
+      "expect": "Read legacy chats.json, migrate atomically and idempotently, preserve IDs, attachments, projects and unknown fields, test save, delete, concurrent save and Node reopening."
+    },
+    {
+      "id": 5,
+      "test": "workspace-permissions",
+      "expect": "Require task-scoped read/write approval for external paths. Exercise links, path changes during approval, cancellation and expiration of grants."
+    },
+    {
+      "id": 6,
+      "test": "tool-calls",
+      "expect": "Exercise structured and text calls, validated arguments, success, error, repetition and ordering. Assert actual filesystem effects and absence of unapproved writes."
+    },
+    {
+      "id": 7,
+      "test": "subagents",
+      "expect": "Run independent, bounded child tasks as well as cancellation and restart. Preserve parent permissions, ordering and partial outcomes."
+    },
+    {
+      "id": 8,
+      "test": "git-files",
+      "expect": "Exercise read, search, write, patch, checkpoint, diff, approved Git operations and undo against a temporary repository. Verify exact resulting files and Git history."
+    },
+    {
+      "id": 9,
+      "test": "streaming",
+      "expect": "Verify Unicode NDJSON/SSE frame fragmentation and ordering, backpressure, completion, interruption and durable partial replies."
+    },
+    {
+      "id": 10,
+      "test": "cancellation",
+      "expect": "Stop before first token and during generation, approvals and child tasks. Verify prompt provider cancellation, saved partial text and released permits."
+    },
+    {
+      "id": 11,
+      "test": "lan",
+      "expect": "Exercise lab discovery, interface selection and disconnect/reconnect. Verify no admission by discovery or stale heartbeat alone."
+    },
+    {
+      "id": 12,
+      "test": "pairing",
+      "expect": "Exercise approved and refused pairing, credentials, TLS or existing transport requirements, device identity at changing address and rejected unauthorized access."
+    },
+    {
+      "id": 13,
+      "test": "device-management",
+      "expect": "Distinguish discovery, registration, reachability, runtime, model inventory and readiness. Preserve the last confirmed device snapshot through restart and loss."
+    },
+    {
+      "id": 14,
+      "test": "model-inventory",
+      "expect": "Use observed provider inventory, residency, digest, model load and unload. Separate runtime availability from model availability."
+    },
+    {
+      "id": 15,
+      "test": "gguf",
+      "expect": "Inspect actual permitted GGUF fixtures. Verify inventory, size/layout, placement, missing models, invalid files and isolation to permitted paths."
+    },
+    {
+      "id": 16,
+      "test": "ollama",
+      "expect": "Exercise /api/tags, /api/show, /api/ps and an actual local streaming /api/chat, including tools, usage, errors and cancellation."
+    },
+    {
+      "id": 17,
+      "test": "openai-compatible",
+      "expect": "Exercise OpenAI-compatible, LM Studio and vLLM contracts on local endpoints with SSE, compatibility retry, tools, usage, cancellation and failure."
+    },
+    {
+      "id": 18,
+      "test": "llamacpp-rpc",
+      "expect": "Orchestrate one model over multiple RPC endpoints via llama.cpp, check placement, bytes, response, peer loss and teardown. Distinguish proof of orchestration, actual layer execution and physical performance."
+    },
+    {
+      "id": 19,
+      "test": "remote-inference",
+      "expect": "Exercise an authorized remote task and authenticated peer proxy across processes, measure network traffic, cancellation and recovery, preserve identity and budget."
+    },
+    {
+      "id": 20,
+      "test": "hybrid",
+      "expect": "Drive actual local and simulated cloud routes, respect routing permissions and budgets, record execution and local/remote bytes. Distinguish per-task and model-parallel execution."
+    },
+    {
+      "id": 21,
+      "test": "resource-broker",
+      "expect": "Exercise Training/Inference, Evaluation/Offload, Loading/Training, Distributed/Local Inference and Hybrid/Compute. Ensure exclusive resource grants, confirmed quiescence and generation fencing."
+    },
+    {
+      "id": 22,
+      "test": "model-response-timeout",
+      "expect": "Pass the 19 separately enumerated regression cases on short controlled clocks. Use one absolute monotonic deadline per model call, scoped to the invocation."
+    },
+    {
+      "id": 23,
+      "test": "recovery",
+      "expect": "Exercise interruption, lost connection, changed LAN address and restart. Preserve durable records, partial answers, identity and last snapshot without duplicate effects."
+    },
+    {
+      "id": 24,
+      "test": "node-fallback",
+      "expect": "Stop Rust, select Node in an isolated Electron profile, and verify compatible chat, project, settings, grants and historical data."
+    },
+    {
+      "id": 25,
+      "test": "security",
+      "expect": "Verify workspace and IPC boundaries, data redaction, pairing, transport and subprocess confinement with existing authorized fixtures. No expansion of user permissions."
+    },
+    {
+      "id": 26,
+      "test": "historical-integrity",
+      "expect": "Read-only rehash original evidence and accepted artifact sets, verify frozen RUST-06 criteria and baseline archive against their pinned digests."
+    },
+    {
+      "id": 27,
+      "test": "regression-01-06",
+      "expect": "Repeat the independent native and historical RUST-01–06 suites, including both outcomes in all four managed Worker combinations. Keep original historical Training Receipt criterion 16 open."
+    },
+    {
+      "id": 28,
+      "test": "native-matrix",
+      "expect": "Exercise Windows x64, Linux x64 and macOS ARM64, core cross-backend tests and Electron on the same SHA. Verify machine, commit, tree, lock and artifact digests."
+    },
+    {
+      "id": 29,
+      "test": "reproducible-evidence",
+      "expect": "Provide all requested reports, raw machine outcomes and B09 matched synthetic observations. Verify every manifest member, missing or duplicate entries and external SHA-256 for both stages and combined archive."
+    }
+  ],
+  "timeout_cases": [
+    "old-profile-default-10",
+    "persist-30",
+    "reject-invalid",
+    "first-token-after-old-limit",
+    "long-stream-pause",
+    "deadline-expired",
+    "retry-uses-remainder",
+    "cancel-before-first-token",
+    "cancel-during-generation",
+    "concurrent-cancel-and-deadline",
+    "change-setting-in-flight",
+    "ollama",
+    "openai",
+    "remote",
+    "hybrid",
+    "partial-answer-durable",
+    "release-after-cancel",
+    "all-locales",
+    "health-and-pool-unchanged"
+  ],
+  "measurements": {
+    "b09": [
+      "first-token",
+      "prefill",
+      "decode-tokens-per-second",
+      "total-response",
+      "agent-completion",
+      "stream-latency",
+      "cancel-latency",
+      "cpu",
+      "peak-rss",
+      "network-bytes",
+      "model-load",
+      "reconnect"
+    ],
+    "hardware": "NOT RUN unless separately authorized; CPU/mock measurements do not establish physical speedup."
+  }
+}

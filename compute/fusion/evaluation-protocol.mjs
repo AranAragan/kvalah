@@ -132,7 +132,9 @@ export function evaluationAdmission(f,device,{calibration=null,busy=false,availa
   const unified=pooled?.version===1?unifiedBudget({available:pooled.available_bytes,reserve:pooled.reserve_bytes,total:pooled.total_bytes,
     pressure:pooled.pressure,source:pooled.source}):null;
   const requirements=evaluationRequirements(f,calibration);
-  const warm=f.operation==='evaluate'&&m.resident_model===1&&m.evaluation_resident_digest===f.model_sha256;
+  const gpuBound=!!c.cuda_device_uuid&&c.cuda_device_uuid===m.cuda_device_uuid;
+  const warm=f.operation==='evaluate'&&m.resident_model===1&&m.evaluation_resident_digest===f.model_sha256&&
+    (f.backend!=='cuda'||gpuBound&&!!f.runtime_evidence?.fingerprint&&m.resident_runtime_fingerprint===f.runtime_evidence.fingerprint);
   const fit=evaluationMemoryFit(requirements,{backend:f.backend,ram,vram,unified,workerLimit:m.fusion_worker_limit_bytes??null,warm,
     residentBytes:Math.min(f.footprint.model_bytes,m.fusion_resident_bytes??0),
     ramReserve:m.fusion_ram_reserve_bytes,vramReserve:m.fusion_vram_reserve_bytes});
@@ -154,6 +156,7 @@ export function evaluationAdmission(f,device,{calibration=null,busy=false,availa
   else if(m.fusion_opt_in!==1)code='FUSION_DISABLED';
   else if(busy)code='DEVICE_BUSY';
   else if(!fresh(m.ram_sample_age_ms)||(f.backend==='cuda'&&!fresh(m.gpu_sample_age_ms)))code='TELEMETRY_STALE';
+  else if(f.backend==='cuda'&&c.cuda_device_uuid&&!gpuBound)code='TELEMETRY_STALE';
   else if(f.backend==='cuda'&&!real(m.temperature_c))code='TEMPERATURE_UNAVAILABLE';
   else if(real(m.temperature_c)&&m.temperature_c>=(m.fusion_temp_limit??80))code='THERMAL_LIMIT';
   else if(device.status?.eligible!==true||!(m.fusion_duty_pct>0))code='RESOURCE_POLICY_BLOCKED';

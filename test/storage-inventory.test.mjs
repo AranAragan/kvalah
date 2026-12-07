@@ -45,6 +45,19 @@ test('managed storage inventories indexed datasets, replicas and hard links with
   assert.ok(r.volume==null||r.volume.total_bytes===r.volume.used_bytes+r.volume.free_bytes);
 
   const partial=await scanStorage(root,{maxEntries:1});
+  if(process.env.KVALAH_RUST07_TEST_BINARY){
+    const {openNativeDesktop}=await import('../rust/desktop/backend.mjs');
+    await fs.writeFile(path.join(root,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+    const native=await openNativeDesktop(root,{KVALAH_TEST_ROOT:parent,KVALAH_RUST_DESKTOP_BINARY:path.resolve(process.env.KVALAH_RUST07_TEST_BINARY)});
+    try{
+      for(const maxEntries of [18000,1]){
+        const options={maxEntries},ref=await scanStorage(root,options);
+        const actual=await scanStorage(root,{...options,summarize:input=>native.call({op:'inventory',...input})});
+        assert.deepEqual(actual.groups,ref.groups);assert.equal(actual.app_allocated_bytes,ref.app_allocated_bytes);
+        assert.equal(actual.complete,ref.complete);assert.equal(actual.classifications_complete,ref.classifications_complete);
+      }
+    }finally{await native.close();}
+  }
   assert.equal(partial.complete,false);
   assert.equal(partial.app_allocated_bytes,null);
   assert.ok(partial.groups.every(group=>group.logical_bytes===null));

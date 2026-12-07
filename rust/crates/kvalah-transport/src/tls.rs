@@ -1,0 +1,150 @@
+use crate::{Diagnostic, TransportError};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
+use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
+
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(ring::default_provider()))
+        .clone()
+}
+
+#[derive(Debug)]
+struct CoordinatorIdentity {
+    fingerprint: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CoordinatorIdentity {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        // The enrolled SHA-256 of the actual leaf is Kvalah's endpoint identity,
+        // including LAN IP changes. It is never obtained from an unauthenticated request.
+        if Sha256::digest(leaf.as_ref()).as_slice() != self.fingerprint {
+            return Err(Error::General("kvalah:pin_mismatch".into()));
+        }
+        let bad = || Error::InvalidCertificate(CertificateError::BadEncoding);
+        let (rest, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|_| bad())?;
+        if !rest.is_empty() || cert.subject() != cert.issuer() {
+            return Err(bad());
+        }
+        use x509_parser::extensions::ParsedExtension;
+        cert.extensions_map().map_err(|_| bad())?;
+        for extension in cert.extensions() {
+            if matches!(
+                extension.parsed_extension(),
+                ParsedExtension::ParseError { .. }
+            ) {
+                return Err(bad());
+            }
+            if extension.critical
+                && !matches!(
+                    extension.parsed_extension(),
+                    ParsedExtension::BasicConstraints(_)
+                        | ParsedExtension::KeyUsage(_)
+                        | ParsedExtension::ExtendedKeyUsage(_)
+                        | ParsedExtension::SubjectAlternativeName(_)
+                )
+            {
+                return Err(Error::InvalidCertificate(
+                    CertificateError::UnhandledCriticalExtension,
+                ));
+            }
+        }
+        let now = ASN1Time::from_timestamp(now.as_secs().try_into().map_err(|_| bad())?)
+            .map_err(|_| bad())?;
+        if now < cert.validity().not_before {
+            return Err(Error::InvalidCertificate(CertificateError::NotValidYet));
+        }
+        if now > cert.validity().not_after {
+            return Err(Error::InvalidCertificate(CertificateError::Expired));
+        }
+        if cert
+            .extended_key_usage()
+            .map_err(|_| bad())?
+            .is_some_and(|eku| !eku.value.server_auth && !eku.value.any)
+            || cert
+                .key_usage()
+                .map_err(|_| bad())?
+                .is_some_and(|ku| !ku.value.digital_signature())
+        {
+            return Err(Error::General("kvalah:certificate_purpose".into()));
+        }
+        // The dev.8 coordinator generates a self-signed P-256 CA:TRUE leaf.
+        // A public-web end-entity chain verifier rejects that enrolled format.
+        cert.verify_signature(None)
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadSignature))?;
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(
+            msg,
+            cert,
+            sig,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(
+            msg,
+            cert,
+            sig,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub(crate) fn client_config(fingerprint: &str) -> Result<Arc<ClientConfig>, TransportError> {
+    let compact = if fingerprint.len() == 95 && fingerprint.split(':').all(|x| x.len() == 2) {
+        fingerprint.replace(':', "")
+    } else {
+        fingerprint.to_string()
+    };
+    if compact.len() != 64 || !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TransportError::schema());
+    }
+    let mut pin = [0; 32];
+    for (i, b) in pin.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16)
+            .map_err(|_| TransportError::schema())?;
+    }
+    let provider = provider();
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| TransportError::local(Diagnostic::TlsError))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(CoordinatorIdentity {
+            fingerprint: pin,
+            provider,
+        }))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}

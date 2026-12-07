@@ -46,6 +46,10 @@ test('all keys used in code exist, and every dictionary key is used',()=>{
   add(/\bt\('([\w.]+)'/g,read('updater.cjs')); // macOS administrator prompt
   const desktop=read('desktop.cjs');add(/\bL\('([\w.]+)'/g,desktop);add(/L\([^()]*?\?'([\w.]+)':'([\w.]+)'/g,desktop);
   for(const m of (app+server+desktop).matchAll(/\?'([a-z]\w*\.[\w.]+)':'([a-z]\w*\.[\w.]+)'/g)){used.add(m[1]);used.add(m[2]);}
+  // The native HTTP server shares this catalog with Node and the renderer.
+  for(const [,key] of read('rust/apps/kvalah-desktop/src/http/mod.rs').matchAll(/"(srv\.[\w.]+)"/g)){
+    if(Object.hasOwn(en,key))used.add(key);
+  }
   // Keys built from a prefix at runtime.
   const tools=JSON.parse(app.match(/const TOOL_NAMES=(\[[^\]]+\])/)[1].replace(/'/g,'"'));
   for(const name of tools)used.add('tool.'+name);

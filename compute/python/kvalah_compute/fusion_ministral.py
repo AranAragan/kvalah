@@ -174,17 +174,26 @@ def loop_text_layers(model, *, start, end, passes,gate_parameters=None):
         root.layers=original
 
 
-def load_verified_model(model_dir, expected_digest, *, router=None):
+def load_verified_model(model_dir, expected_digest, *, router=None, stage=None, permit_load=None):
     """Reuse the Compute NF4 loader on an existing on-disk model, after verifying its digest."""
     from .backends.torch_backend import TorchBackend
+    from .errors import SidecarError
     from .sidecar import verify_model
+    from contextlib import nullcontext
 
+    stage = stage or (lambda _name: nullcontext())
     if not re.fullmatch(r"[0-9a-f]{64}",expected_digest or ""):
         raise ValueError("pinned model digest is required")
-    if verify_model({"model_dir":str(model_dir)})["files_digest"]!=expected_digest:
-        raise ValueError("local backbone does not match the pinned digest")
+    with stage("loader_model_digest"):
+        if verify_model({"model_dir":str(model_dir)})["files_digest"]!=expected_digest:
+            if permit_load is not None:
+                raise SidecarError("MODEL_UNVERIFIED", "local backbone does not match the pinned digest")
+            raise ValueError("local backbone does not match the pinned digest")
+    if permit_load is not None:
+        permit_load()
     runtime=TorchBackend("cuda")
-    runtime.load(str(model_dir),{"layers":26,"rank":8,"alpha":16,"targets":{"q_proj":[3072,4096],"v_proj":[3072,1024]}})
+    with stage("load_weights_and_device_placement"):
+        runtime.load(str(model_dir),{"layers":26,"rank":8,"alpha":16,"targets":{"q_proj":[3072,4096],"v_proj":[3072,1024]}})
     model=runtime.model
     # Remove the temporary Compute wrappers. Fusion installs private per-layer slots on the same
     # frozen base and leaves all production Compute classes and checkpoint formats untouched.

@@ -1,0 +1,3 @@
+body { font: 15px/1.5 system-ui, sans-serif; color: #202731; margin: 1.6rem; }
+h1 {font-size: 1.5rem;} dl {display:grid;grid-template-columns: auto 1fr; gap: .35rem 1rem;}
+dd {margin:0;font-weight:600;} button {margin: .2rem; padding:.4rem .6rem;} pre {white-space:pre-wrap;overflow-wrap:anywhere;}

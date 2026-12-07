@@ -4,10 +4,24 @@ const fs=require('node:fs');
 const os=require('node:os');
 const net=require('node:net');
 const {spawn}=require('node:child_process');
+const {createInterface}=require('node:readline');
 const {createUpdater}=require('./updater.cjs');
 app.setName('kvalah');
+const nativeStorage=process.argv.includes('--rust-storage');
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
-if(TEST_ROOT){fs.mkdirSync(TEST_ROOT,{recursive:true});app.setPath('userData',TEST_ROOT);}
+const requestedProfile=app.commandLine.getSwitchValue('user-data-dir');
+if(requestedProfile&&!path.isAbsolute(requestedProfile))throw Error('Desktop profile directory must be absolute');
+const explicitProfile=TEST_ROOT||(requestedProfile&&path.resolve(requestedProfile));
+const profileRoot=explicitProfile||app.getPath('userData');
+const shellProfile=nativeStorage?path.join(profileRoot,'rust-storage-shell'):profileRoot;
+if(explicitProfile||nativeStorage){
+  fs.mkdirSync(shellProfile,{recursive:true});
+  app.setPath('userData',shellProfile);
+}
+const relaunchArgs=[
+  ...(nativeStorage?['--rust-storage']:[]),
+  ...(requestedProfile&&!TEST_ROOT?['--user-data-dir="'+profileRoot+'"']:[]),
+].join(' ');
 // Interface language: same dictionaries as the web UI (public/i18n/<lang>.json).
 const LANGS=['ru','en','uk','de','fr','es','pt-BR','zh-CN','tr','ja'];
 const CHROMIUM_LOCALES={ru:'ru',en:'en-US',uk:'uk',de:'de',fr:'fr',es:'es','pt-BR':'pt-BR','zh-CN':'zh-CN',tr:'tr',ja:'ja'};
@@ -36,10 +50,14 @@ function L(key,params={}){
   if(typeof value==='object'){const n=Number(params.n??0);value=value[new Intl.PluralRules(uiLanguage).select(n)]??value.other;}
   return value.replace(/\{(\w+)\}/g,(m,name)=>name in params?String(params[name]):m);
 }
-app.setAppUserModelId('kvalah.Desktop');
 const APP_ID='kvalah.Desktop';
+const appId=nativeStorage?APP_ID+'.RustStorage':APP_ID;
+app.setAppUserModelId(appId);
 const LOCK=app.requestSingleInstanceLock();
 let win=null,backend=null,origin=null,token=null,quitting=false,updates=null;
+const nativeHttp=process.env.KVALAH_DESKTOP_BACKEND==='rust-native-lab';
+const nativeBackend=nativeHttp||nativeStorage;
+const appTitle=nativeStorage?'kvalah · Rust Storage':'kvalah';
 let pendingComputeInvite=null;
 function queueComputeInvite(args){
   for(const value of args){
@@ -65,9 +83,10 @@ const iconPath=path.join(__dirname,'public','favicon.ico');
 function shortcuts(){
   if(process.platform!=='win32'||TEST_ROOT)return {supported:false};
   const exe=process.execPath;
-  const options={target:exe,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:APP_ID};
-  const desktop=path.join(app.getPath('desktop'),'kvalah.lnk');
-  const menu=path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs','kvalah.lnk');
+  const options={target:exe,args:relaunchArgs,cwd:path.dirname(exe),description:L('desktop.shortcutDesc'),icon:exe,iconIndex:0,appUserModelId:appId};
+  const name=nativeStorage?'kvalah Rust Storage.lnk':'kvalah.lnk';
+  const desktop=path.join(app.getPath('desktop'),name);
+  const menu=path.join(app.getPath('appData'),'Microsoft','Windows','Start Menu','Programs',name);
   fs.mkdirSync(path.dirname(menu),{recursive:true});
   const created=[];
   for(const dest of [desktop,menu]){
@@ -85,18 +104,39 @@ async function freePort(){
 }
 async function launchBackend(){
   const userDir=app.getPath('userData');
+  if(nativeStorage){
+    // The ProcessSingleton directory is separate. Keep existing Worker DBs,
+    // authority and the OS-sealed key at their original paths.
+    const profile=path.join(profileRoot,'rust-storage');
+    const logs=path.join(profile,'logs');
+    fs.mkdirSync(logs,{recursive:true,mode:0o700});
+    fs.mkdirSync(path.join(profile,'workspace'),{recursive:true,mode:0o700});
+    const log=fs.createWriteStream(path.join(logs,'desktop.log'),{flags:'a'});
+    try{
+      if(process.platform!=='win32'&&(process.platform!=='darwin'||process.arch!=='arm64'))
+        throw Error('Native Storage is available on Windows and Apple Silicon');
+      const binary=process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop';
+      const executable=app.isPackaged?path.join(process.resourcesPath,'native',binary)
+        :process.env.KVALAH_RUST_DESKTOP_BINARY;
+      if(!executable||!path.isAbsolute(executable)||!fs.statSync(executable).isFile())
+        throw Error('The Native Storage runtime is missing from this build');
+      const identity=await nativeStorageIdentity(profile);
+      return await launchNativeHttp(profile,logs,log,{executable,identity});
+    }catch(error){log.end();throw error;}
+  }
   const dataDir=path.join(userDir,'data');
   fs.mkdirSync(dataDir,{recursive:true});
   // Migrate portable history only on the first native launch; never overwrite.
   const oldData=path.join(path.dirname(process.execPath),'data');
-  if(!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
+  if(!explicitProfile&&!fs.existsSync(path.join(dataDir,'chats.json'))&&fs.existsSync(path.join(oldData,'chats.json'))){
     fs.cpSync(oldData,dataDir,{recursive:true,errorOnExist:false,force:false});
   }
-  const workspace=TEST_ROOT?path.join(TEST_ROOT,'workspace'):path.join(app.getPath('documents'),'kvalah');
+  const workspace=explicitProfile?path.join(explicitProfile,'workspace'):path.join(app.getPath('documents'),'kvalah');
   fs.mkdirSync(workspace,{recursive:true});
-  const port=await freePort();
   const logs=path.join(userDir,'logs');fs.mkdirSync(logs,{recursive:true});
   const log=fs.createWriteStream(path.join(logs,'desktop.log'),{flags:'a'});
+  if(nativeHttp)return launchNativeHttp(dataDir,logs,log);
+  const port=await freePort();
   backend=spawn(process.execPath,[path.join(__dirname,'server.mjs')],{
     cwd:__dirname,windowsHide:true,
     env:{...process.env,ELECTRON_RUN_AS_NODE:'1',KVALAH_LANG:uiLanguage,LOCAL_CODEX_DATA:dataDir,LOCAL_CODEX_PORT:String(port),KVALAH_WORKSPACE:workspace,KVALAH_DESKTOP:app.getPath('desktop'),KVALAH_DOCUMENTS:app.getPath('documents'),KVALAH_DOWNLOADS:app.getPath('downloads')},
@@ -131,6 +171,88 @@ async function launchBackend(){
     backend.once('error',e=>{clearTimeout(timer);reject(e);});
     backend.once('exit',()=>{clearTimeout(timer);reject(Error(L('desktop.backendExited',{path:logs})));});
     backend.on('message',m=>{if(m?.type==='ready'){clearTimeout(timer);token=m.token;sendSensors();resolve(m.origin);}});
+  });
+}
+
+async function nativeStorageIdentity(profile){
+  const dir=path.join(profile,'credentials');
+  const {loadIdentity,createIdentity}=await import('./compute/worker/identity.mjs');
+  const options={requireSealed:true};
+  async function openIdentity(safe){
+    return await loadIdentity(dir,safe,options)??await createIdentity(dir,safe,options);
+  }
+  if(process.platform!=='darwin'){
+    return await openIdentity({
+      available:safeStorage.isEncryptionAvailable(),
+      scheme:'electron-safeStorage',
+      seal:async key=>safeStorage.encryptString(key).toString('base64'),
+      open:async sealed=>safeStorage.decryptString(Buffer.from(sealed,'base64'))
+    });
+  }
+  // A Keychain access dialog can block the synchronous API and stall Electron main.
+  let timer;
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(Error(L('desktop.nativeStorageKeychainTimeout'))),30000);
+  });
+  const identity=(async()=>openIdentity({
+    available:await safeStorage.isAsyncEncryptionAvailable(),
+    scheme:'electron-safeStorage',
+    seal:async key=>(await safeStorage.encryptStringAsync(key)).toString('base64'),
+    open:async sealed=>(await safeStorage.decryptStringAsync(Buffer.from(sealed,'base64'))).result,
+  }))();
+  try{return await Promise.race([identity,timeout]);}
+  finally{clearTimeout(timer);}
+}
+
+function launchNativeHttp(dataDir,logs,log,registration){
+  const executable=registration?.executable??process.env.KVALAH_RUST_DESKTOP_BINARY;
+  if(!registration&&(!TEST_ROOT||!executable||!path.isAbsolute(executable)||
+      fs.readFileSync(path.join(dataDir,'.kvalah-desktop-lab'),'utf8')!=='kvalah-desktop-lab/1')){
+    log.end();
+    throw Error(L('desktop.backendExited',{path:logs}));
+  }
+  backend=spawn(executable,[dataDir,registration?'--storage-http':'--http'],{
+    cwd:__dirname,windowsHide:true,
+    env:{...process.env,KVALAH_LANG:uiLanguage,KVALAH_DESKTOP_PUBLIC:path.join(__dirname,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1'},
+    stdio:['pipe','pipe','pipe']
+  });
+  backend.stderr.pipe(log,{end:false});
+  backend.stdin.on('error',()=>{});
+  if(registration){
+    const {device_id,public_key,private_key}=registration.identity;
+    const material=Buffer.from(JSON.stringify({device:device_id,public_key,pkcs8:private_key}));
+    const size=Buffer.alloc(4);
+    size.writeUInt32BE(material.length);
+    backend.stdin.write(size);
+    backend.stdin.write(material,()=>material.fill(0));
+    registration.identity=null;
+  }
+  backend.once('exit',code=>{
+    log.end();
+    if(!quitting&&origin){dialog.showErrorBox('kvalah',L('desktop.backendStopped',{code}));app.quit();}
+  });
+  return new Promise((resolve,reject)=>{
+    const lines=createInterface({input:backend.stdout});
+    const fail=error=>{clearTimeout(timer);lines.close();backend.kill();reject(error);};
+    const timer=setTimeout(()=>fail(Error(L('desktop.backendTimeout',{path:logs}))),30000);
+    backend.once('error',fail);
+    backend.once('exit',()=>fail(Error(L('desktop.backendExited',{path:logs}))));
+    lines.once('line',line=>{
+      try{
+        const ready=JSON.parse(line);
+        const address=new URL(ready.origin);
+        if(ready.type!=='ready'||ready.backend!=='rust'||ready.pid!==backend.pid||
+          address.protocol!=='http:'||address.hostname!=='127.0.0.1'||!address.port||
+          address.origin!==ready.origin||!(/^[a-f0-9]{48}$/).test(ready.token)){
+          throw Error(L('desktop.backendExited',{path:logs}));
+        }
+        clearTimeout(timer);
+        lines.close();
+        backend.stdout.resume();
+        token=ready.token;
+        resolve(address.origin);
+      }catch(error){fail(error);}
+    });
   });
 }
 function sendAction(action){win?.webContents.send('kvalah:action',action);}
@@ -169,7 +291,7 @@ async function manualUpdateCheck(){
 const managedInstall=()=>process.platform==='win32'&&(fs.existsSync(path.join(path.dirname(process.execPath),'Uninstall kvalah.exe'))||/[\\/]scoop[\\/]apps[\\/]/i.test(process.execPath));
 async function start(){
   // macOS self-update: tells a waiting update helper that this version started (see mac-updater.cjs).
-  if(process.platform==='darwin'&&app.isPackaged&&!TEST_ROOT)require('./mac-updater.cjs').markLaunched(path.join(app.getPath('userData'),'updates'),app.getVersion());
+  if(process.platform==='darwin'&&app.isPackaged&&!explicitProfile&&!nativeStorage)require('./mac-updater.cjs').markLaunched(path.join(app.getPath('userData'),'updates'),app.getVersion());
   // app.getLocale() reflects our own --lang switch, so it only counts as a system hint when no manual choice is active.
   const locale=languagePref?.source==='user'?null:app.getLocale();
   try{systemLanguages=[...app.getPreferredSystemLanguages(),locale];}catch{systemLanguages=[locale];}
@@ -177,10 +299,10 @@ async function start(){
   if(languagePref?.source!=='user')uiLanguage=matchLanguage(systemLanguages);
   origin=await launchBackend();
   win=new BrowserWindow({
-    width:1280,height:880,minWidth:780,minHeight:580,title:'kvalah',icon:iconPath,backgroundColor:'#ffffff',show:false,
+    width:1280,height:880,minWidth:780,minHeight:580,title:appTitle,icon:iconPath,backgroundColor:'#ffffff',show:false,
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}
   });
-  if(process.platform==='win32')win.setAppDetails({appId:APP_ID,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:'"'+process.execPath+'"',relaunchDisplayName:'kvalah'});
+  if(process.platform==='win32')win.setAppDetails({appId,appIconPath:process.execPath,appIconIndex:0,relaunchCommand:['"'+process.execPath+'"',relaunchArgs].filter(Boolean).join(' '),relaunchDisplayName:appTitle});
   win.webContents.setWindowOpenHandler(({url})=>{if(/^https?:\/\//i.test(url))shell.openExternal(url);return {action:'deny'};});
   win.webContents.on('will-navigate',(event,url)=>{if(new URL(url).origin!==origin){event.preventDefault();if(/^https?:\/\//i.test(url))shell.openExternal(url);}});
   ipcMain.handle('kvalah:shortcuts',event=>{checkSender(event);return shortcuts();});
@@ -196,7 +318,7 @@ async function start(){
     try{fs.writeFileSync(languageFile(),JSON.stringify(languagePref));}catch(e){console.error('Language:',e.message);}
     installMenu();return {ok:true};
   });
-  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!TEST_ROOT,t:L});
+  updates=createUpdater({send:state=>win?.webContents.send('kvalah:update',state),log:updateLog,isTest:!!explicitProfile||nativeStorage,t:L});
   ipcMain.handle('kvalah:update-state',event=>{checkSender(event);return updates.getState();});
   ipcMain.handle('kvalah:update-install',event=>{checkSender(event);return updates.install();});
   ipcMain.handle('kvalah:update-open',event=>{checkSender(event);const url=updates.getState().url;if(/^https:\/\/github\.com\//.test(url))shell.openExternal(url);return true;});
@@ -207,16 +329,27 @@ async function start(){
     pendingComputeInvite=null;
     return value;
   });
-  if(app.isPackaged&&!TEST_ROOT&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
+  if(app.isPackaged&&!explicitProfile&&!nativeStorage&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
   installMenu();
   win.once('ready-to-show',()=>{if(process.env.KVALAH_SMOKE_TEST!=='1')win.show();});
-  win.on('page-title-updated',event=>{event.preventDefault();win.setTitle('kvalah');});
+  win.on('page-title-updated',event=>{event.preventDefault();win.setTitle(appTitle);});
   await win.loadURL(origin);
   if(TEST_ROOT&&process.env.KVALAH_SMOKE_TEST==='1'){
     await new Promise(resolve=>setTimeout(resolve,2000));
     if(process.env.KVALAH_SMOKE_UPDATE)win.webContents.send('kvalah:update',{state:'ready',mode:'install',version:process.env.KVALAH_SMOKE_UPDATE});
     const result=await win.webContents.executeJavaScript(`(async()=>{for(let i=0;i<150&&!document.querySelector('.history-item');i++)await new Promise(r=>setTimeout(r,100));if(document.querySelector('.history-item'))await showProject();return {title:document.title,review:!!document.querySelector('.project-review'),composer:!!document.querySelector('#prompt'),projectPanel:!!document.querySelector('.workflow-phase'),htmlLang:document.documentElement.lang,uiLanguage:kvI18n.lang,missing:document.body.innerText.includes('\u27e6'),body:document.body.innerText.slice(0,1000)};})()`);
     result.desktop={language:uiLanguage,source:languagePref?.source||'auto',system:systemLanguages,chromiumLang:app.commandLine.getSwitchValue('lang'),menu:Menu.getApplicationMenu().items.map(i=>i.label)};
+    if(nativeBackend){
+      const observed=await win.webContents.executeJavaScript(`(async()=>{
+        const token=await window.kvalahDesktop.getToken();
+        const response=await fetch('/api/runtime/ownership',{headers:{'X-Local-Token':token}});
+        return {header:response.headers.get('x-kvalah-backend'),owner:await response.json()};
+      })()`);
+      if(observed.header!=='rust'||observed.owner.pid!==backend.pid||observed.owner.backend!=='rust'){
+        throw Error('Native Desktop process did not serve renderer requests');
+      }
+      result.backend={...observed,parentPid:process.pid};
+    }
     if(!result.review||!result.composer)throw Error('Native UI did not initialize');
     fs.writeFileSync(path.join(TEST_ROOT,'smoke-result.json'),JSON.stringify(result));
     const screenshot=await win.webContents.capturePage();fs.writeFileSync(path.join(TEST_ROOT,'native.png'),screenshot.toPNG());
@@ -224,13 +357,22 @@ async function start(){
   }
   const flag=path.join(app.getPath('userData'),'shortcuts-v02.json');
   updates.start();
-  if(process.platform==='win32'&&!TEST_ROOT&&!managedInstall()&&!fs.existsSync(flag)){
+  if(process.platform==='win32'&&!explicitProfile&&!nativeStorage&&!managedInstall()&&!fs.existsSync(flag)){
     try{shortcuts();fs.writeFileSync(flag,JSON.stringify({createdAt:Date.now()}));}catch(e){console.error('Shortcuts:',e.message);}
   }
 }
 function checkSender(event){if(!origin||new URL(event.senderFrame.url).origin!==origin)throw Error(L('srv.badOrigin'));}
 app.on('window-all-closed',()=>app.quit());
-app.on('before-quit',()=>{
+app.on('before-quit',event=>{
+  if(nativeBackend&&backend?.pid&&backend.exitCode===null){
+    if(quitting){event.preventDefault();return;}
+    event.preventDefault();
+    quitting=true;
+    const timer=setTimeout(()=>backend?.kill(),15000);
+    backend.once('exit',()=>{clearTimeout(timer);app.quit();});
+    backend.stdin.end();
+    return;
+  }
   quitting=true;
   if(backend?.pid){
     if(process.platform==='win32'){const stop=spawn('taskkill.exe',['/PID',String(backend.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});stop.on('error',()=>backend?.kill());}

@@ -19,6 +19,7 @@ import {auditSplitGroups,PREPROCESSING_VERSION} from '../datasets/engine.mjs';
 import {researchProvenance,verifiedConversionImport} from '../mlx-conversion.mjs';
 import {runtimeIdentity,unifiedBudget,UNIFIED_MEMORY_VERSION} from '../fusion/unified-memory.mjs';
 import {runtimeCheck} from '../fusion/runtime-evidence.mjs';
+import {normalizeCudaUuid} from '../governor/sensors.mjs';
 
 export const MAX_UPDATE_BYTES=8*1024*1024;
 const MAX_ADAPTER_L2=1024;
@@ -170,12 +171,15 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
     }
     if(Object.hasOwn(m,'resident_model_digest'))o.resident_model_digest=isHex64(m.resident_model_digest)?m.resident_model_digest:null;
     if(Object.hasOwn(m,'evaluation_resident_digest'))o.evaluation_resident_digest=isHex64(m.evaluation_resident_digest)?m.evaluation_resident_digest:null;
+    if(Object.hasOwn(m,'resident_runtime_fingerprint'))o.resident_runtime_fingerprint=isHex64(m.resident_runtime_fingerprint)?m.resident_runtime_fingerprint:null;
+    if(Object.hasOwn(m,'cuda_device_uuid'))o.cuda_device_uuid=normalizeCudaUuid(m.cuda_device_uuid);
     return o;
   }
   function sanitizeCaps(c){
     if(!c||typeof c!=='object')return null;
     const variants=(Array.isArray(c.variants)?c.variants:[]).slice(0,8).map(v=>({profile_id:String(v.profile_id||'').slice(0,60),variant_id:String(v.variant_id||'').slice(0,40),files_digest:isHex64(v.files_digest)?v.files_digest:null}));
-    return {backend:String(c.backend||'').slice(0,20),device_name:String(c.device_name||'').slice(0,60),precision:String(c.precision||'').slice(0,60),
+    const gpu=normalizeCudaUuid(c.cuda_device_uuid);
+    return {backend:String(c.backend||'').slice(0,20),...(gpu?{cuda_device_uuid:gpu}:{}),device_name:String(c.device_name||'').slice(0,60),precision:String(c.precision||'').slice(0,60),
       runtime:runtimeIdentity(c.runtime),runtime_version:typeof c.runtime_version==='string'?c.runtime_version.slice(0,160):null,
       ...(typeof c.app_build==='string'&&/^[a-zA-Z0-9._+-]{1,80}$/.test(c.app_build)?{app_build:c.app_build}:{}),
       memory_total_bytes:Number.isFinite(c.memory_total_bytes)?c.memory_total_bytes:null,memory_free_bytes:Number.isFinite(c.memory_free_bytes)?c.memory_free_bytes:null,

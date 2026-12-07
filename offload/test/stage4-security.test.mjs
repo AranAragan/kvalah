@@ -9,19 +9,24 @@ import {createFileReader} from '../compute/files.mjs';
 import {scanSecrets,redactSecrets,entropy} from '../compute/secrets.mjs';
 import {injectionWarnings,verifyFindings,parseStructured} from '../compute/checks.mjs';
 
-test('file reader: symlinks (file and directory), hardlinks, FIFOs, traversal, deny list',async()=>{
+test('file reader: symlinks (file and directory), hardlinks, FIFOs, traversal, deny list',async t=>{
   const outside=await mkdtemp(path.join(tmpdir(),'kvo-out-'));await writeFile(path.join(outside,'s.txt'),'TOPSECRET');
   const root=await workspace({'ok.txt':'fine','.env':'A=1','src/a.js':'x'});
-  await symlink(path.join(outside,'s.txt'),path.join(root,'file-link.txt'));
-  await symlink(outside,path.join(root,'dir-link'));
-  await link(path.join(outside,'s.txt'),path.join(root,'hard.txt')).catch(()=>{});
-  try{execFileSync('mkfifo',[path.join(root,'pipe')]);}catch{}
+  await symlink(outside,path.join(root,'dir-link'),process.platform==='win32'?'junction':'dir');
+  await link(path.join(outside,'s.txt'),path.join(root,'hard.txt'));
   const r=createFileReader({root});
   assert.equal((await r.read(['ok.txt']))[0].text,'fine');
-  await assert.rejects(r.read(['file-link.txt']),/Symlinked file rejected/);
+  await t.test('file symlink',async t=>{
+    try{await symlink(path.join(outside,'s.txt'),path.join(root,'file-link.txt'),'file');}
+    catch(error){if(process.platform==='win32'&&error.code==='EPERM'){t.skip('Windows token cannot create file symlinks');return;}throw error;}
+    await assert.rejects(r.read(['file-link.txt']),/Symlinked file rejected/);
+  });
   await assert.rejects(r.read(['dir-link/s.txt']),/outside workspace \(resolved\)/);
-  await assert.rejects(r.read(['hard.txt']),/Hard-linked|not found/);
-  await assert.rejects(r.read(['pipe']),/Not a regular file|not found/); // must not hang (O_NONBLOCK)
+  await assert.rejects(r.read(['hard.txt']),/Hard-linked/);
+  await t.test('FIFO',{skip:process.platform==='win32'&&'Unix FIFO'},async()=>{
+    execFileSync('mkfifo',[path.join(root,'pipe')]);
+    await assert.rejects(r.read(['pipe']),/Not a regular file/);
+  });
   await assert.rejects(r.read(['../x']),/outside workspace/);
   await assert.rejects(r.read(['.env']),/denied/);
 });

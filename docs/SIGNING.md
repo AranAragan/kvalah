@@ -4,7 +4,7 @@ Windows-сборка поддерживает подпись через SignPath
 
 | Вариант | Цена | Кому доступен | Статус в CI |
 |---|---|---|---|
-| **1. SignPath Foundation** (рекомендуется) | бесплатно для open source | любой open-source проект, который примут | готово, включается секретами |
+| **1. SignPath с подходящей подпиской и сертификатом** | по условиям провайдера | согласно условиям подписки и проверки издателя | готово, включается секретами |
 | **2. Azure Artifact Signing** (бывш. Trusted Signing) | $9.99/мес | частные лица — **только США и Канада**; организации — США, Канада, ЕС, UK и др. | готово, включается секретами |
 | 3. macOS: Apple Developer ID и нотарификация | $99/год | участники Apple Developer Program | требуется для публикации macOS |
 
@@ -12,41 +12,26 @@ Windows-сборка поддерживает подпись через SignPath
 
 ---
 
-## 1. SignPath Foundation (бесплатно)
+## 1. SignPath
 
-SignPath Foundation выдаёт open-source проектам сертификат на имя «SignPath Foundation» и бесплатную подписку SignPath.io. Издатель в Windows будет **SignPath Foundation**.
+Новые версии Kvalah используют собственную source-available лицензию.
+[Условия SignPath Foundation](https://signpath.org/terms) требуют OSI-approved
+лицензию и отсутствие проприетарных компонентов; бесплатная OSS-программа
+Foundation для этих версий не подходит. Прежняя инструкция подавать заявку
+как MIT-проект больше не применяется.
 
-### 1.1. Требования (проверьте до подачи заявки)
+Для новых версий используйте подписку и сертификат, условия которых допускают
+такое программное обеспечение. Наличие интеграции в CI не означает, что
+подписка оформлена или сертификат выдан. Издатель в Windows и
+`KVALAH_WIN_PUBLISHER` должны соответствовать фактическому сертификату.
+Не подставляйте `SignPath Foundation` как имя издателя без соответствующего
+действующего права.
 
-Полный текст: <https://signpath.org/terms>. Коротко и применительно к kvalah:
+Включите MFA у участников и настройте ручное подтверждение подписей. Сохраняйте
+проверку происхождения артефактов из GitHub Actions и ссылки на политику подписи
+и конфиденциальности в README и release notes.
 
-- [x] **OSI-лицензия** без коммерческого двойного лицензирования — MIT (`LICENSE`).
-- [x] **Публичный репозиторий**, весь код открыт, нет проприетарных компонентов (Electron — MIT, pdf.js — Apache-2.0, electron-updater — MIT).
-- [ ] **Проект уже выпущен** в том виде, который будет подписываться → сначала опубликуйте неподписанный релиз v0.7.0 (см. `docs/PUBLISHING.md`).
-- [x] **Функциональность описана на странице загрузки** — README.
-- [ ] **Активная поддержка и узнаваемость.** SignPath отказывает совсем новым проектам без «проверяемой репутации». Помогают звёзды, скачивания, issues, упоминания (Reddit r/LocalLLaMA, Хабр). Если откажут — подайте снова через пару месяцев.
-- [x] **Сборка только в CI из исходников репозитория** — `release.yml`, подпись идёт через GitHub Action SignPath с проверкой происхождения сборки.
-- [x] **Подписываются только свои файлы.** Подписываются `kvalah.exe` и установщик. DLL Electron/Chromium остаются как есть (так разрешено правилами).
-- [x] **Деинсталляция есть** — установщик NSIS регистрирует удаление в «Приложения и возможности».
-- [x] **Без скрытой передачи данных** — раздел *Privacy policy* в README; проверку обновлений можно отключить.
-- [ ] **MFA (двухфакторная аутентификация)** включена на GitHub и в SignPath у всех участников.
-- [x] **Раздел «Code signing policy» на главной странице проекта** — уже есть в `README.md`: фраза «Free code signing provided by SignPath.io, certificate by SignPath Foundation», роли (Committers/Reviewers/Approvers) и политика конфиденциальности. После одобрения уберите из этого раздела пометку *«applies once the project is accepted…»*. Ссылка «Code signing policy» добавляется в описание каждого релиза автоматически (`scripts/release-notes.mjs`).
-- [ ] **Каждый релиз подтверждается вручную** (роль Approver) — это настраивается в политике подписи SignPath.
-
-### 1.2. Подача заявки
-
-1. Включите 2FA на GitHub (Settings → Password and authentication).
-2. Опубликуйте репозиторий и первый неподписанный релиз (`docs/PUBLISHING.md`).
-3. Заполните форму <https://signpath.org/apply>. Что указать:
-   - Project name: `kvalah`; Repository: `https://github.com/AranAragan/kvalah`; License: MIT.
-   - Homepage / download page: `https://github.com/AranAragan/kvalah` и `…/releases`.
-   - Описание: «Desktop coding agent for local open-weight LLMs (Ollama, LM Studio, llama.cpp, vLLM). Electron app, Windows installer built by GitHub Actions with electron-builder (NSIS).»
-   - Build system: **GitHub Actions**; artifacts: **NSIS installer (.exe) and the application executable**.
-   - Code signing policy: ссылка на раздел README `https://github.com/AranAragan/kvalah#code-signing-policy`.
-   - Team: Enver Abdullaev (@AranAragan) — author, reviewer, approver.
-4. Дождитесь ответа (обычно от нескольких дней до нескольких недель). Отвечайте на вопросы коротко — так просит сама SignPath.
-
-### 1.3. Настройка в SignPath.io (после одобрения)
+### 1.1. Настройка в SignPath.io
 
 В веб-интерфейсе <https://app.signpath.io>:
 
@@ -55,11 +40,11 @@ SignPath Foundation выдаёт open-source проектам сертифика
 3. **Artifact configurations** — две, содержимое уже лежит в репозитории:
    - slug `win-unpacked` ← `packaging/signpath/win-unpacked.xml` (подписывает `kvalah.exe` внутри собранной папки);
    - slug `installer` ← `packaging/signpath/installer.xml` (подписывает `kvalah-<версия>-win-x64-setup.exe`).
-   Оба файла проверяют метаданные (`product-name="kvalah"`, `product-version`), как требует SignPath Foundation. Значения сверены с локальной сборкой: у `kvalah.exe` ProductVersion = `0.7.0.0` (поэтому в XML `${version}.0`), у установщика — `0.7.0`.
-4. **Signing policy** со slug `release-signing`: сертификат от SignPath Foundation, **Approval required** (одобряющий — вы), Submitters — CI-пользователь из следующего пункта.
+   Оба файла проверяют метаданные (`product-name="kvalah"`, `product-version`). Значения сверены с локальной сборкой: у `kvalah.exe` ProductVersion = `0.7.0.0` (поэтому в XML `${version}.0`), у установщика — `0.7.0`.
+4. **Signing policy** со slug `release-signing`: сертификат, разрешённый вашей подпиской для этой лицензии, **Approval required** (одобряющий — вы), Submitters — CI-пользователь из следующего пункта.
 5. **CI user** (Users → Add CI user) с ролью Submitter в политике; создайте ему **API token**.
 
-### 1.4. Секреты и переменные в GitHub
+### 1.2. Секреты и переменные в GitHub
 
 `Settings → Secrets and variables → Actions`:
 
@@ -69,9 +54,10 @@ SignPath Foundation выдаёт open-source проектам сертифика
 | Variable | `SIGNPATH_ORGANIZATION_ID` | ID организации (SignPath → Organization → Settings) |
 | Variable | `SIGNPATH_PROJECT_SLUG` | `kvalah` (необязательно, это значение по умолчанию) |
 | Variable | `SIGNPATH_POLICY_SLUG` | `release-signing` (необязательно, по умолчанию) |
-| Variable | `KVALAH_WIN_PUBLISHER` | `SignPath Foundation` — CN сертификата; electron-updater будет принимать только обновления от этого издателя |
+| Variable | `KVALAH_SIGNPATH_SOURCE_AVAILABLE` | `true` после подтверждения, что подписка и сертификат покрывают source-available выпуск |
+| Variable | `KVALAH_WIN_PUBLISHER` | фактический CN вашего сертификата; electron-updater будет принимать только обновления от этого издателя |
 
-### 1.5. Как проходит подписанный релиз
+### 1.3. Как проходит подписанный релиз
 
 1. Тег `v*` → job `windows` собирает `release/win-unpacked` и отправляет его в SignPath (artifact configuration `win-unpacked`).
 2. Вы получаете письмо/уведомление и **одобряете** запрос в SignPath (job ждёт до 2 часов).
@@ -105,7 +91,7 @@ SignPath Foundation выдаёт open-source проектам сертифика
 
 Если заданы секреты SignPath, используется SignPath; иначе, если заданы секреты Azure, — Azure. electron-builder подписывает `kvalah.exe`, деинсталлятор и установщик сам (модуль PowerShell `TrustedSigning` ставится автоматически).
 
-Ещё один вариант для частного лица вне США/Канады — обычный OV-сертификат (например, Certum «Open Source Code Signing» с облачным ключом). Его можно подключить через стандартные переменные electron-builder `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD`, но сертификаты на облачных токенах обычно требуют отдельной настройки — это не сделано.
+Ещё один вариант — сертификат подписи кода с условиями, допускающими source-available продукт. Доступность зависит от провайдера и проверки издателя; программы только для open source нельзя считать подходящими автоматически. Интеграция через `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` и облачные токены требует отдельной проверки; она здесь не подтверждена.
 
 ---
 
