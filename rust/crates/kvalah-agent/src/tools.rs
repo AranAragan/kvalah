@@ -13,6 +13,7 @@ use futures::{StreamExt, stream};
 use kvalah_core::ErrorCode;
 use kvalah_storage::Directory;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -26,6 +27,71 @@ use std::{
 const MAX_EDIT: u64 = 16 << 20;
 const DENIED: &str =
     "Пользователь не разрешил действие. Не повторяй его и не обходи отказ другими инструментами.";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReportOwner {
+    version: u8,
+    generation: u64,
+    chat: String,
+    workflow: String,
+}
+
+impl ReportOwner {
+    fn load(book: &Directory) -> io::Result<Option<Self>> {
+        let Some(bytes) = book.read("current.json", 4096).map_err(io::Error::other)? else {
+            return Ok(None);
+        };
+        let owner: Self = serde_json::from_slice(&bytes)?;
+        if owner.version != 1 || owner.generation == 0 || !store::valid_id(&owner.chat) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid project report authority",
+            ));
+        }
+        Ok(Some(owner))
+    }
+
+    fn matches(&self, chat: &Value) -> bool {
+        chat["id"] == self.chat
+            && text(&chat["workflow"]["id"]) == self.workflow
+            && chat["workflow"]["reportGeneration"].as_u64() == Some(self.generation)
+    }
+
+    fn claim(book: &Directory, chat: &mut Value, previous: Option<&Self>) -> io::Result<()> {
+        let id = text(&chat["id"]);
+        let workflow_id = text(&chat["workflow"]["id"]);
+        if !store::valid_id(id) || workflow_id.len() > 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid report owner",
+            ));
+        }
+        let generation = previous
+            .map_or(0, |owner| owner.generation)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Project report generation exhausted"))?;
+        let owner = Self {
+            version: 1,
+            generation,
+            chat: id.into(),
+            workflow: workflow_id.into(),
+        };
+        book.replace("current.json", &serde_json::to_vec(&owner)?)
+            .map_err(io::Error::other)?;
+        chat["workflow"]["reportGeneration"] = json!(generation);
+        if let Some(workflow) = chat["workflow"].as_object_mut() {
+            workflow.remove("reportAuthority");
+        }
+        Ok(())
+    }
+}
+
+fn lock_reports(book: &Directory) -> io::Result<fs::File> {
+    let lock = book.lock_file(".writer").map_err(io::Error::other)?;
+    lock.try_lock().map_err(io::Error::other)?;
+    Ok(lock)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
@@ -514,6 +580,7 @@ impl ToolWorkspace {
 
     pub fn prepare(&mut self, chat: &mut Value, goal: &str, id: &str) -> io::Result<()> {
         workflow::task_for(chat, goal, id);
+        self.claim_workflow_reports(chat)?;
         if chat["workflow"]["inspection"].is_null() {
             self.inspect(chat, &self.project, json!({"repository":false}))?;
         }
@@ -521,8 +588,58 @@ impl ToolWorkspace {
     }
 
     pub fn save_workflow(&self, chat: &mut Value) -> io::Result<()> {
+        self.write_workflow_reports(chat, None)
+    }
+
+    pub fn recover_workflow_reports(
+        &self,
+        chat: &mut Value,
+        legacy_unique: bool,
+    ) -> io::Result<()> {
+        self.write_workflow_reports(chat, Some(legacy_unique))
+    }
+
+    pub fn claim_workflow_reports(&self, chat: &mut Value) -> io::Result<()> {
+        let book = self.report_book()?;
+        let _lock = lock_reports(&book)?;
+        let current = ReportOwner::load(&book)?;
+        if let Some(owner) = current.as_ref()
+            && owner.matches(chat)
+        {
+            return Ok(());
+        }
+        ReportOwner::claim(&book, chat, current.as_ref())
+    }
+
+    fn report_book(&self) -> io::Result<Directory> {
+        let owners = self
+            .profile_dir
+            .child("workflow-report-authority", true)
+            .map_err(io::Error::other)?;
+        owners
+            .child(&digest(display(&self.project).as_bytes()), true)
+            .map_err(io::Error::other)
+    }
+
+    fn write_workflow_reports(&self, chat: &mut Value, recovery: Option<bool>) -> io::Result<()> {
         if !chat["workflow"].is_object() {
             return Ok(());
+        }
+        let book = self.report_book()?;
+        let _lock = lock_reports(&book)?;
+        if let Some(owner) = ReportOwner::load(&book)? {
+            if !owner.matches(chat) {
+                let workflow = chat["workflow"].as_object_mut().expect("workflow");
+                workflow.remove("terminalReportPending");
+                workflow.insert("reportAuthority".into(), json!("superseded"));
+                return Ok(());
+            }
+        } else if let Some(unique) = recovery {
+            if !unique || !chat["workflow"]["reportGeneration"].is_null() {
+                chat["workflow"]["reportAuthority"] = json!("legacy_ambiguous");
+                return Ok(());
+            }
+            ReportOwner::claim(&book, chat, None)?;
         }
         let rendered = workflow::render(chat);
         let existing = chat["project"]["existing"] == true;
@@ -569,6 +686,7 @@ impl ToolWorkspace {
         if let Some(workflow) = w.as_object_mut() {
             workflow.remove("managedReportPending");
             workflow.remove("terminalReportPending");
+            workflow.remove("reportAuthority");
         }
         Ok(())
     }

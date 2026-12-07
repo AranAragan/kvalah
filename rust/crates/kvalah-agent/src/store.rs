@@ -83,6 +83,32 @@ impl ChatStore {
             .map_err(Error::other)
     }
 
+    pub fn archived_report_projects(&self) -> Result<Vec<String>> {
+        let trash = match self.profile.child("trash", false) {
+            Ok(dir) => dir,
+            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::other(error)),
+        };
+        let mut projects = Vec::new();
+        for (name, kind) in trash.entries().map_err(Error::other)? {
+            let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if kind == "file"
+                && let Some(bytes) = trash.read(&name, MAX_CHAT_BYTES).map_err(Error::other)?
+            {
+                let chat: Value = serde_json::from_slice(&bytes)?;
+                if chat["id"] == id
+                    && chat["workflow"]["managedFiles"].is_object()
+                    && let Some(project) = chat["project"]["path"].as_str()
+                {
+                    projects.push(project.into());
+                }
+            }
+        }
+        Ok(projects)
+    }
+
     pub fn remove(&self, id: &str) -> Result<()> {
         if !valid_id(id) {
             return Err(invalid());

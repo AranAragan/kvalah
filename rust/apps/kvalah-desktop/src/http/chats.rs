@@ -9,7 +9,7 @@ use kvalah_agent::{
     tools::ToolWorkspace,
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashMap, path::Path};
 
 const CHAT_LIMIT: u64 = 128 << 20;
 
@@ -78,27 +78,55 @@ pub(super) fn recover_workflow_reports(
     {
         return;
     }
-    let mut ordered: Vec<_> = chats.iter_mut().collect();
-    ordered.sort_by_key(|chat| std::cmp::Reverse(chat["updated"].as_u64().unwrap_or(0)));
-    let mut projects = HashSet::new();
-    for chat in ordered {
+    let legacy = chats.iter().any(|chat| {
+        chat["workflow"]["terminalReportPending"] == true
+            && chat["workflow"]["reportGeneration"].is_null()
+    });
+    let archived = legacy
+        .then(|| store.archived_report_projects())
+        .transpose()
+        .ok();
+    let project = |chat: &Value| {
+        chat["project"]["path"]
+            .as_str()
+            .and_then(|path| Path::new(path).canonicalize().ok())
+    };
+    let mut report_profiles = HashMap::new();
+    if let Some(Some(archived)) = archived.as_ref() {
+        for path in archived
+            .iter()
+            .filter_map(|path| Path::new(path).canonicalize().ok())
+            .chain(
+                chats
+                    .iter()
+                    .filter(|chat| chat["workflow"]["managedFiles"].is_object())
+                    .filter_map(project),
+            )
+        {
+            *report_profiles.entry(path).or_insert(0_usize) += 1;
+        }
+    }
+    for chat in chats.iter_mut() {
         if !chat["workflow"]["managedFiles"].is_object() {
             continue;
         }
-        let Some(path) = chat["project"]["path"].as_str() else {
+        let Some(project) = project(chat) else {
             continue;
         };
-        let Ok(project) = Path::new(path).canonicalize() else {
-            continue;
-        };
-        if !projects.insert(project.clone()) || chat["workflow"]["terminalReportPending"] != true {
+        if chat["workflow"]["terminalReportPending"] != true {
             continue;
         }
         let Ok(tools) = ToolWorkspace::new(workspace, profile, &project, Value::Null) else {
             continue;
         };
         let mut recovered = chat.clone();
-        if tools.save_workflow(&mut recovered).is_ok() && store.save(&recovered).is_ok() {
+        let legacy_unique = report_profiles.get(&project) == Some(&1);
+        if tools
+            .recover_workflow_reports(&mut recovered, legacy_unique)
+            .is_ok()
+            && recovered != *chat
+            && store.save(&recovered).is_ok()
+        {
             *chat = recovered;
         }
     }
@@ -401,8 +429,10 @@ mod tests {
         newer["updated"] = json!(3);
         newer["taskStatus"] = json!("error");
         newer["workflow"]["phase"] = json!("blocked");
+        tools.claim_workflow_reports(&mut newer).unwrap();
         tools.save_workflow(&mut newer).unwrap();
         store.save(&newer).unwrap();
+        terminal["updated"] = json!(300);
         store.save(&terminal).unwrap();
         let mut chats = store.list().unwrap();
         recover_workflow_reports(&workspace, &profile, &store, &mut chats);
@@ -415,5 +445,82 @@ mod tests {
             fs::read_to_string(project.join("STATUS.md")).unwrap(),
             "user document"
         );
+    }
+
+    #[test]
+    fn restoring_a_superseded_chat_cannot_reclaim_reports_across_reopens() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let profile = root.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        let store = ChatStore::open(&profile).unwrap();
+        let trash = kvalah_storage::Directory::open(&profile)
+            .unwrap()
+            .child("trash", true)
+            .unwrap();
+        let project = workspace.join("one");
+        let other = workspace.join("two");
+        for path in [&project, &other] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let draft = |id: &str, path: &Path, goal: &str| {
+            json!({
+                "id":id,"updated":10,"project":{"path":path},
+                "workflow":{"id":id,"goal":goal,"phase":"verify","revision":0}
+            })
+        };
+        let first = ToolWorkspace::new(&workspace, &profile, &project, Value::Null).unwrap();
+        let second = ToolWorkspace::new(&workspace, &profile, &other, Value::Null).unwrap();
+        let mut a = draft("older", &project, "Old audit");
+        first.claim_workflow_reports(&mut a).unwrap();
+        first.save_workflow(&mut a).unwrap();
+        kvalah_agent::workflow::finish(&mut a, "Old audit");
+        kvalah_agent::workflow::mark_reports_pending(&mut a);
+        a["deletedAt"] = json!(9);
+        let filename = filename("older").unwrap();
+        store.save(&a).unwrap();
+        trash
+            .replace(&filename, &serde_json::to_vec(&a).unwrap())
+            .unwrap();
+        store.remove("older").unwrap();
+        let mut b = draft("latest", &project, "New audit");
+        first.claim_workflow_reports(&mut b).unwrap();
+        first.save_workflow(&mut b).unwrap();
+        assert!(
+            b["workflow"]["reportGeneration"].as_u64() > a["workflow"]["reportGeneration"].as_u64()
+        );
+        let mut independent = draft("separate", &other, "Separate recovery");
+        second.claim_workflow_reports(&mut independent).unwrap();
+        second.save_workflow(&mut independent).unwrap();
+        kvalah_agent::workflow::finish(&mut independent, "Separate recovery");
+        kvalah_agent::workflow::mark_reports_pending(&mut independent);
+        store.save(&b).unwrap();
+        store.save(&independent).unwrap();
+
+        a.as_object_mut().unwrap().remove("deletedAt");
+        a["title"] = json!("Renamed in trash");
+        a["updated"] = json!(30);
+        store.save(&a).unwrap();
+        trash.remove(&filename).unwrap();
+        let status = project.join(".kvalah/STATUS.md");
+        let status = if status.exists() {
+            status
+        } else {
+            project.join("STATUS.md")
+        };
+        let current = fs::read(&status).unwrap();
+        for order in [true, false] {
+            let reopened = ChatStore::open(&profile).unwrap();
+            let mut chats = reopened.list().unwrap();
+            if order {
+                chats.reverse();
+            }
+            recover_workflow_reports(&workspace, &profile, &reopened, &mut chats);
+            assert_eq!(fs::read(&status).unwrap(), current);
+            let stale = chats.iter().find(|chat| chat["id"] == "older").unwrap();
+            assert_eq!(stale["workflow"]["reportAuthority"], "superseded");
+            let repaired = chats.iter().find(|chat| chat["id"] == "separate").unwrap();
+            assert!(repaired["workflow"]["terminalReportPending"].is_null());
+        }
     }
 }
