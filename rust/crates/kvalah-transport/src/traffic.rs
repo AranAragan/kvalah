@@ -1218,7 +1218,11 @@ mod tests {
         assert_eq!(sample(1)["measurement_age_ms"], 3840);
         assert_eq!(sample(2)["rejection"], "control_rtt");
         assert_eq!(sample(3)["rejection"], "signed_timestamp");
-        assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
+        assert!(
+            events
+                .iter()
+                .all(|event| event["rate_after_bytes_s"] == INITIAL_RATE)
+        );
     }
 
     fn released(pacer: &TrafficController, peer: &str, bytes: u64) {
