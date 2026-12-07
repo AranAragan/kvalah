@@ -14,7 +14,7 @@ const discovery=await freeDiscoveryPort();
 const workerModel='mock:latest';
 const workerModelCalls=[];
 let hold=true,requestsClosed=0;
-const upstream=http.createServer(async(req,res)=>{
+async function modelFixture(req,res){
   if(req.url==='/api/tags')return res.end(JSON.stringify({models:[{name:workerModel}]}));
   if(req.url==='/api/show')return res.end('{"capabilities":["tools"]}');
   if(req.url==='/api/ps')return res.end('{"models":[]}');
@@ -25,7 +25,8 @@ const upstream=http.createServer(async(req,res)=>{
   res.on('close',()=>requestsClosed++);
   res.write(JSON.stringify({message:{content:'Child observation'},done:false})+'\n');
   if(!hold)res.end('{"done":true,"eval_count":2,"prompt_eval_count":16}\n');
-});
+}
+const upstream=http.createServer(modelFixture);
 upstream.listen(0,'127.0.0.1');
 await once(upstream,'listening');
 const local=await mockModel((_route,body)=>{
@@ -47,7 +48,7 @@ async function checked(api,route,payload){
   assert.equal(response.status,200,route+' '+JSON.stringify(response.body));
   return response.body;
 }
-let worker,host;
+let worker,host,readyUpstream;
 try{
   const workerLab=await profile('worker','http://127.0.0.1:'+upstream.address().port);
   const hostLab=await profile('host',local.url);
@@ -77,10 +78,25 @@ try{
   for(let i=0;i<100&&requestsClosed<1;i++)await delay(20);
   assert.equal(requestsClosed,1);
   assert.equal(workerModelCalls.length,1);
+  const ownership=await fs.readFile(path.join(workerLab.data,'resource-ownership.json'),'utf8').then(JSON.parse);
+  assert.equal(ownership.owner,'distributed_inference');
   await host.stop();
   host=await startNative(binary,hostLab);
   const recovered=await checked(host.api,'/api/chats/get?id='+chat.id);
   assert.equal(recovered.taskStatus,'cancelled');
+  // The fixture does not expose authenticated execution quiescence. Keep its
+  // fence and test successful work with a separately enrolled Worker.
+  await worker.stop();worker=undefined;
+  await checked(host.api,'/api/devices/remove',{id:shared.self.id});
+  readyUpstream=http.createServer(modelFixture);
+  readyUpstream.listen(0,'127.0.0.1');
+  await once(readyUpstream,'listening');
+  const readyLab=await profile('ready-worker','http://127.0.0.1:'+readyUpstream.address().port);
+  worker=await startNative(binary,readyLab);
+  const readyPort=await freePort();
+  const ready=await checked(worker.api,'/api/devices/share',{enabled:true,port:readyPort,tasks:true,rpc:false});
+  await checked(host.api,'/api/devices/pair',{address:'127.0.0.1:'+readyPort,code:ready.share.code,id:ready.self.id});
+  await checked(host.api,'/api/devices/node',{id:ready.self.id,maxParallel:1});
   hold=false;
   const second=await host.turn({chatId:chat.id,text:'Повтори по новому запросу',agent:true});
   assert.equal(second.at(-1).type,'done');
@@ -89,8 +105,10 @@ try{
   assert.ok(children.every(child=>child.report==='Child observation'));
   assert.equal(workerModelCalls.length,3);
   assert.ok(workerModelCalls.every(call=>call.bytes>0&&call.hasPrompt));
+  assert.deepEqual(await fs.readFile(path.join(workerLab.data,'resource-ownership.json'),'utf8').then(JSON.parse),ownership);
   await fs.writeFile(output,JSON.stringify({status:'PASS',processes:[host.pid,worker.pid],backend:'Rust',
     active_child_cancelled:true,provider_socket_closed:true,queued_child_dispatched_after_cancel:false,
+    unconfirmed_worker_owner_retained:true,
     restart_status:recovered.taskStatus,successful_subtask_order:children.map(child=>child.title),
     model_calls:workerModelCalls},null,2)+'\n');
   console.log('PASS native peer generation, ordered child tasks, cancellation and restart');
@@ -98,6 +116,8 @@ try{
   await host?.stop();
   await worker?.stop();
   upstream.closeAllConnections();
+  readyUpstream?.closeAllConnections();
+  if(readyUpstream)await new Promise(resolve=>readyUpstream.close(resolve));
   await Promise.all([local.close(),new Promise(resolve=>upstream.close(resolve))]);
   await fs.rm(root,{recursive:true,force:true,maxRetries:4});
 }

@@ -112,8 +112,8 @@ provider.listen(0,'127.0.0.1');
 await once(provider,'listening');
 const upstream='http://127.0.0.1:'+provider.address().port;
 
-async function native(){
-  const child=spawn(binary,[data,'--http'],{
+async function native(profile=data){
+  const child=spawn(binary,[profile,'--http'],{
     env:{...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
       KVALAH_LANG:'ru',OLLAMA_URL:upstream},
     windowsHide:true,stdio:['pipe','pipe','pipe']
@@ -169,6 +169,33 @@ async function native(){
   }};
 }
 
+async function retainedOwner(app){
+  const requests=counts.chat;
+  assert.deepEqual((await app.api('/api/health')).running,[]);
+  const room=await app.api('/api/chats',{});
+  const blocked=await app.frames('/api/chat',{chatId:room.id,text:'unconfirmed owner fixture',agent:false});
+  assert.equal(blocked.at(-1).code,'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  assert.equal(counts.chat,requests);
+  assert.deepEqual((await app.api('/api/state')).active,[]);
+}
+
+async function cancelledInOwnProfile(name,onEvent){
+  const profile=path.join(root,name);
+  await fs.mkdir(profile);
+  await fs.writeFile(path.join(profile,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
+  const runtime=await native(profile);
+  try{
+    await runtime.api('/api/settings',{workspace,context:16384,model:'fixture:latest',ollamaUrl:upstream});
+    const room=await runtime.api('/api/chats',{});
+    const events=await runtime.frames('/api/chat',{chatId:room.id,text:name,agent:false},onEvent);
+    assert.equal(events.at(-1).code,'MODEL_CANCELLED');
+    await retainedOwner(runtime);
+    return events;
+  }finally{
+    await runtime.stop();
+  }
+}
+
 let app,legacyApp;
 const pids=[];
 try{
@@ -218,29 +245,25 @@ try{
   const first=await app.frames('/api/chat',{chatId:chat.id,text:'first',attachments:[attachment.id],agent:false});
   assert.equal(first.at(-1).type,'done',JSON.stringify(first));
   assert.equal(first.filter(e=>e.type==='delta').map(e=>e.text).join(''),fixture);
-  interrupt=true;
-  const partial=await app.frames('/api/chat',{chatId:chat.id,text:'partial',agent:false});
-  assert.equal(partial.at(-1).code,'MODEL_STREAM_INTERRUPTED');
-  assert.equal(partial.filter(e=>e.type==='delta').map(e=>e.text).join(''),fixture.repeat(40));
-  interrupt=false;
   let eventsRun;
-  const events=await app.frames('/api/chat',{chatId:chat.id,text:'cancel fixture',agent:false},async(e,api)=>{
+  await cancelledInOwnProfile('cancel fixture',async(e,api)=>{
     if(e.type==='start')eventsRun=e.runId;
     if(e.type==='delta')await api('/api/cancel',{id:eventsRun});
   });
-  assert.equal(events.at(-1).code,'MODEL_CANCELLED');
+  for(let i=0;i<100&&counts.cancelled<1;i++)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(counts.cancelled,1);
   let waitingRun;
-  const noToken=await app.frames('/api/chat',{chatId:chat.id,text:'cancel before fixture',agent:false},async(e,api)=>{
+  const requestsBeforeCancel=counts.chat;
+  const noToken=await cancelledInOwnProfile('cancel before fixture',async(e,api)=>{
     if(e.type==='start')waitingRun=e.runId;
     if(e.type==='assistant'){
-      for(let i=0;i<100&&counts.chat<4;i++)await new Promise(resolve=>setTimeout(resolve,10));
-      assert.equal(counts.chat,4);
+      for(let i=0;i<100&&counts.chat===requestsBeforeCancel;i++)await new Promise(resolve=>setTimeout(resolve,10));
+      assert.equal(counts.chat,requestsBeforeCancel+1);
       await api('/api/cancel',{id:waitingRun});
     }
   });
-  assert.equal(noToken.at(-1).code,'MODEL_CANCELLED');
   assert.ok(!noToken.some(e=>e.type==='delta'));
+  for(let i=0;i<100&&counts.cancelled<2;i++)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(counts.cancelled,2);
   assert.deepEqual((await app.api('/api/state')).active,[]);
   await app.api('/api/settings',{workspace,context:16384,provider:'openai',model:'fixture-openai',baseUrl:upstream+'/v1'});
@@ -289,17 +312,24 @@ try{
   const removed=await app.api('/api/chats',{});
   await app.api('/api/chats/delete',{id:removed.id});
   assert.equal((await app.api('/api/trash')).chats[0].id,removed.id);
+  interrupt=true;
+  const partial=await app.frames('/api/chat',{chatId:chat.id,text:'partial',agent:false});
+  interrupt=false;
+  assert.equal(partial.at(-1).code,'MODEL_STREAM_INTERRUPTED');
+  assert.equal(partial.filter(e=>e.type==='delta').map(e=>e.text).join(''),fixture.repeat(40));
+  await retainedOwner(app);
   await app.stop();app=await native();pids.push(app.pid);
   assert.equal((await app.api('/api/state')).settings.modelResponseTimeoutMinutes,30);
   await app.api('/api/chats/restore',{id:removed.id});
   const record=await app.api('/api/chats/get?id='+chat.id);
   assert.ok(record.messages.some(m=>m.role==='assistant'&&m.content===fixture.repeat(40)));
+  await retainedOwner(app);
   await app.stop();app=undefined;
   legacyApp=await startApp({data,workspace,modelUrl:upstream,env:{KVALAH_DESKTOP_BACKEND:'node',KVALAH_COMPUTE_LINK:'0'}});
   assert.deepEqual((await legacyApp.api('/api/chats/get?id='+chat.id)).body,record);
   await fs.writeFile(output,JSON.stringify({status:'PASS',direct_binary:true,native_pids:pids,platform:process.platform,
     route_ownership:owners,process_observation:processes,native_storage:true,auth:true,unicode_fragments:40,native_cancellation:true,native_cancel_before_first:true,
-    native_attachments:['txt','docx','pdf'],
+    native_attachments:['txt','docx','pdf'],unconfirmed_owner_retained:true,
     node_fallback:true,configured_provider_rotation:true,locales,upstream_requests:counts,simulated_cloud_charged_microusd:routed.at(-1).chargedMicrousd},null,2)+'\n');
   console.log('PASS direct Rust HTTP, buffered NDJSON, guarded product Hybrid, native inventory and Node reopening');
 }finally{
