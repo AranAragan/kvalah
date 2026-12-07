@@ -501,64 +501,6 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
     Ok(next)
 }
 
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-
-    #[test]
-    fn policy_keeps_shared_default_and_changes_storage_reserve_only_explicitly() {
-        let default = Policy::default();
-        assert_eq!(default.storage_reserve_bytes(), 2 << 30);
-        let patch = |policy: &Policy, value: Value| {
-            next_policy(
-                policy,
-                "policy",
-                &json!({"revision":policy.revision,"policy":value}),
-            )
-        };
-        let isolated = patch(&default, json!({"storage_free_ram_mib":1024})).unwrap();
-        let idle = patch(&isolated, json!({"idle_minutes":7,"daily_traffic_mb":120})).unwrap();
-        assert_eq!(idle.storage_reserve_bytes(), 1024 << 20);
-        assert_eq!(idle.idle_minutes, 7.0);
-        assert_eq!(idle.daily_traffic_mb, 120.0);
-        let kept = patch(
-            &idle,
-            json!({"min_free_ram_gib":2.5,"storage_free_ram_mib":1024}),
-        )
-        .unwrap();
-        assert_eq!(kept.storage_reserve_bytes(), 1024 << 20);
-        let inherited = patch(&kept, json!({"min_free_ram_gib":3.5})).unwrap();
-        assert_eq!(inherited.storage_free_ram_mib, None);
-        assert_eq!(inherited.storage_reserve_bytes(), 3584 << 20);
-        assert_eq!(
-            patch(&kept, json!({"storage_free_ram_mib":null}))
-                .unwrap()
-                .storage_free_ram_mib,
-            None
-        );
-        assert!(patch(&default, json!({"storage_free_ram_mib":262144})).is_ok());
-        for invalid in [
-            json!({"revision":0}),
-            json!({"policy_version":1}),
-            json!({"fusion_training":false}),
-            json!({"storage_free_ram_mib":1023}),
-            json!({"storage_free_ram_mib":262145}),
-            json!({"storage_free_ram_mib":-1}),
-            json!({"storage_free_ram_mib":"1024"}),
-            json!({"min_free_ram_gib":-1}),
-            json!({"idle_minutes":"x"}),
-        ] {
-            assert!(patch(&default, invalid).is_err());
-        }
-        let stale = next_policy(
-            &inherited,
-            "policy",
-            &json!({"revision":0,"policy":{"idle_minutes":6}}),
-        );
-        assert_eq!(stale.unwrap_err().status, StatusCode::CONFLICT);
-    }
-}
-
 impl DesktopCompute {
     pub(super) fn storage_product(&self) -> bool {
         self.transfer_identity.is_some()
@@ -1887,4 +1829,62 @@ fn worker_view(state: &Inner) -> Value {
         "optimizer_steps":observed.optimizer_steps,"python_backend":observed.runtime.as_ref().map(|r|&r["backend"]),
         "accepted":observed.accepted,"committed":observed.committed,"task":observed.active_task
     })
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn policy_keeps_shared_default_and_changes_storage_reserve_only_explicitly() {
+        let default = Policy::default();
+        assert_eq!(default.storage_reserve_bytes(), 2 << 30);
+        let patch = |policy: &Policy, value: Value| {
+            next_policy(
+                policy,
+                "policy",
+                &json!({"revision":policy.revision,"policy":value}),
+            )
+        };
+        let isolated = patch(&default, json!({"storage_free_ram_mib":1024})).unwrap();
+        let idle = patch(&isolated, json!({"idle_minutes":7,"daily_traffic_mb":120})).unwrap();
+        assert_eq!(idle.storage_reserve_bytes(), 1024 << 20);
+        assert_eq!(idle.idle_minutes, 7.0);
+        assert_eq!(idle.daily_traffic_mb, 120.0);
+        let kept = patch(
+            &idle,
+            json!({"min_free_ram_gib":2.5,"storage_free_ram_mib":1024}),
+        )
+        .unwrap();
+        assert_eq!(kept.storage_reserve_bytes(), 1024 << 20);
+        let inherited = patch(&kept, json!({"min_free_ram_gib":3.5})).unwrap();
+        assert_eq!(inherited.storage_free_ram_mib, None);
+        assert_eq!(inherited.storage_reserve_bytes(), 3584 << 20);
+        assert_eq!(
+            patch(&kept, json!({"storage_free_ram_mib":null}))
+                .unwrap()
+                .storage_free_ram_mib,
+            None
+        );
+        assert!(patch(&default, json!({"storage_free_ram_mib":262144})).is_ok());
+        for invalid in [
+            json!({"revision":0}),
+            json!({"policy_version":1}),
+            json!({"fusion_training":false}),
+            json!({"storage_free_ram_mib":1023}),
+            json!({"storage_free_ram_mib":262145}),
+            json!({"storage_free_ram_mib":-1}),
+            json!({"storage_free_ram_mib":"1024"}),
+            json!({"min_free_ram_gib":-1}),
+            json!({"idle_minutes":"x"}),
+        ] {
+            assert!(patch(&default, invalid).is_err());
+        }
+        let stale = next_policy(
+            &inherited,
+            "policy",
+            &json!({"revision":0,"policy":{"idle_minutes":6}}),
+        );
+        assert_eq!(stale.unwrap_err().status, StatusCode::CONFLICT);
+    }
 }

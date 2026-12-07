@@ -104,70 +104,6 @@ pub(super) fn recover_workflow_reports(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn reopening_repairs_pending_terminal_reports_without_replacing_a_newer_workflow() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let profile = root.path().join("profile");
-        let project = workspace.join("project");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir(&profile).unwrap();
-        fs::write(project.join("STATUS.md"), "user document").unwrap();
-        let tools = ToolWorkspace::new(&workspace, &profile, &project, Value::Null).unwrap();
-        let mut terminal = json!({"id":"verified","updated":2,"taskStatus":"completed",
-            "project":{"path":project,"existing":true},"workflow":{"phase":"verify","goal":"Verify fixture","revision":0}});
-        tools.save_workflow(&mut terminal).unwrap();
-        let managed = project.join(".kvalah/STATUS.md");
-        assert!(
-            fs::read_to_string(&managed)
-                .unwrap()
-                .contains("Phase: verify")
-        );
-        kvalah_agent::workflow::finish(&mut terminal, "Verified fixture");
-        kvalah_agent::workflow::mark_reports_pending(&mut terminal);
-        let store = ChatStore::open(&profile).unwrap();
-        store.save(&terminal).unwrap();
-        let mut chats = store.list().unwrap();
-        for _ in 0..2 {
-            recover_workflow_reports(&workspace, &profile, &store, &mut chats);
-            assert!(
-                fs::read_to_string(&managed)
-                    .unwrap()
-                    .contains("Phase: completed")
-            );
-            assert!(
-                store.list().unwrap()[0]["workflow"]
-                    .get("terminalReportPending")
-                    .is_none()
-            );
-        }
-        let mut newer = terminal.clone();
-        newer["id"] = json!("newer-workflow");
-        newer["updated"] = json!(3);
-        newer["taskStatus"] = json!("error");
-        newer["workflow"]["phase"] = json!("blocked");
-        tools.save_workflow(&mut newer).unwrap();
-        store.save(&newer).unwrap();
-        store.save(&terminal).unwrap();
-        let mut chats = store.list().unwrap();
-        recover_workflow_reports(&workspace, &profile, &store, &mut chats);
-        assert!(
-            fs::read_to_string(managed)
-                .unwrap()
-                .contains("Phase: blocked")
-        );
-        assert_eq!(
-            fs::read_to_string(project.join("STATUS.md")).unwrap(),
-            "user document"
-        );
-    }
-}
-
 fn filename(id: &str) -> ApiResult<String> {
     if !valid_id(id) {
         return Err(ApiError::bad("srv.badChatId"));
@@ -416,4 +352,68 @@ pub fn limit(text: &str, units: usize) -> &str {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reopening_repairs_pending_terminal_reports_without_replacing_a_newer_workflow() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let profile = root.path().join("profile");
+        let project = workspace.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::write(project.join("STATUS.md"), "user document").unwrap();
+        let tools = ToolWorkspace::new(&workspace, &profile, &project, Value::Null).unwrap();
+        let mut terminal = json!({"id":"verified","updated":2,"taskStatus":"completed",
+            "project":{"path":project,"existing":true},"workflow":{"phase":"verify","goal":"Verify fixture","revision":0}});
+        tools.save_workflow(&mut terminal).unwrap();
+        let managed = project.join(".kvalah/STATUS.md");
+        assert!(
+            fs::read_to_string(&managed)
+                .unwrap()
+                .contains("Phase: verify")
+        );
+        kvalah_agent::workflow::finish(&mut terminal, "Verified fixture");
+        kvalah_agent::workflow::mark_reports_pending(&mut terminal);
+        let store = ChatStore::open(&profile).unwrap();
+        store.save(&terminal).unwrap();
+        let mut chats = store.list().unwrap();
+        for _ in 0..2 {
+            recover_workflow_reports(&workspace, &profile, &store, &mut chats);
+            assert!(
+                fs::read_to_string(&managed)
+                    .unwrap()
+                    .contains("Phase: completed")
+            );
+            assert!(
+                store.list().unwrap()[0]["workflow"]
+                    .get("terminalReportPending")
+                    .is_none()
+            );
+        }
+        let mut newer = terminal.clone();
+        newer["id"] = json!("newer-workflow");
+        newer["updated"] = json!(3);
+        newer["taskStatus"] = json!("error");
+        newer["workflow"]["phase"] = json!("blocked");
+        tools.save_workflow(&mut newer).unwrap();
+        store.save(&newer).unwrap();
+        store.save(&terminal).unwrap();
+        let mut chats = store.list().unwrap();
+        recover_workflow_reports(&workspace, &profile, &store, &mut chats);
+        assert!(
+            fs::read_to_string(managed)
+                .unwrap()
+                .contains("Phase: blocked")
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("STATUS.md")).unwrap(),
+            "user document"
+        );
+    }
 }
