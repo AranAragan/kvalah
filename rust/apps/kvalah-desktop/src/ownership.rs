@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::TryLockError;
 use std::io::{self, BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Deserialize, Serialize)]
@@ -23,6 +24,18 @@ struct Fence {
     provider_execution: Option<LocalExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_dispatch: Option<DispatchEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_lanes: Option<WorkerLanes>,
+}
+
+/// Both slots are owned by one live Worker under the original profile lock.
+/// A legacy executable cannot enter while this record has a live writer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerLanes {
+    version: u8,
+    compute: Option<(Workload, u64)>,
+    transfer: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +153,7 @@ impl Lease {
         fence.local_transfer_pid = (workload == Workload::ModelTransfer).then(std::process::id);
         fence.provider_execution = None;
         fence.provider_dispatch = provider.then_some(DispatchEvidence::NotDispatched);
+        fence.worker_lanes = None;
         write(&directory, &fence)?;
         Ok(Self {
             directory,
@@ -220,6 +234,161 @@ impl Lease {
 pub fn retained_execution(path: &Path) -> io::Result<Option<RetainedExecution>> {
     let directory = Directory::open(path).map_err(io::Error::other)?;
     Ok(retained(&load(&directory)?))
+}
+
+/// A single enrolled Worker may share the profile fence between Evaluation
+/// and bounded CPU Data. Every other caller uses the same exclusive OS lock.
+pub struct WorkerOwnership {
+    path: PathBuf,
+    active: Mutex<Option<WorkerOwner>>,
+}
+
+struct WorkerOwner {
+    lease: Lease,
+    lanes: WorkerLanes,
+    unconfirmed: bool,
+}
+
+pub struct WorkerPermit {
+    owner: Arc<WorkerOwnership>,
+    workload: Workload,
+    generation: u64,
+    finished: bool,
+}
+
+fn resource_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "RESOURCE_BUSY")
+}
+
+impl WorkerOwnership {
+    pub fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            active: Mutex::new(None),
+        })
+    }
+
+    pub fn take(self: &Arc<Self>, workload: Workload) -> io::Result<WorkerPermit> {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| io::Error::other("Worker ownership lock poisoned"))?;
+        let generation = if let Some(owner) = active.as_mut() {
+            let compatible = matches!(
+                (workload, owner.lanes.compute, owner.lanes.transfer),
+                (Workload::Evaluation, None, Some(_))
+                    | (
+                        Workload::ModelTransfer,
+                        Some((Workload::Evaluation, _)),
+                        None
+                    )
+            );
+
+            if owner.unconfirmed || !compatible {
+                return Err(resource_busy());
+            }
+            let generation = owner
+                .lease
+                .fence
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("ownership generation exhausted"))?;
+            let mut lanes = owner.lanes;
+            lanes.assign(workload, generation);
+            owner.publish(lanes, generation)?;
+            generation
+        } else {
+            let lease = Lease::take(&self.path, workload)?;
+            let generation = lease.fence.generation;
+            let mut owner = WorkerOwner {
+                lease,
+                lanes: WorkerLanes {
+                    version: 1,
+                    ..WorkerLanes::default()
+                },
+                unconfirmed: false,
+            };
+            let mut lanes = owner.lanes;
+            lanes.assign(workload, generation);
+            owner.publish(lanes, generation)?;
+            *active = Some(owner);
+            generation
+        };
+        Ok(WorkerPermit {
+            owner: self.clone(),
+            workload,
+            generation,
+            finished: false,
+        })
+    }
+}
+
+impl WorkerLanes {
+    fn assign(&mut self, workload: Workload, generation: u64) {
+        if workload == Workload::ModelTransfer {
+            self.transfer = Some(generation);
+        } else {
+            self.compute = Some((workload, generation));
+        }
+    }
+}
+
+impl WorkerOwner {
+    fn publish(&mut self, lanes: WorkerLanes, generation: u64) -> io::Result<()> {
+        let owner = lanes
+            .compute
+            .map(|(workload, _)| workload)
+            .or_else(|| lanes.transfer.map(|_| Workload::ModelTransfer));
+        let record = Fence {
+            owner,
+            generation,
+            local_transfer_pid: (owner == Some(Workload::ModelTransfer)).then(std::process::id),
+            worker_lanes: owner.map(|_| lanes),
+            ..self.lease.fence
+        };
+        write(&self.lease.directory, &record)?;
+        self.lease.fence = record;
+        self.lanes = lanes;
+        Ok(())
+    }
+}
+
+impl kvalah_worker::ExecutionPermit for WorkerPermit {
+    fn quiesced(mut self: Box<Self>) -> io::Result<()> {
+        {
+            let mut active = self
+                .owner
+                .active
+                .lock()
+                .map_err(|_| io::Error::other("Worker ownership lock poisoned"))?;
+            let owner = active.as_mut().ok_or_else(resource_busy)?;
+            let mut lanes = owner.lanes;
+            if self.workload == Workload::ModelTransfer && lanes.transfer == Some(self.generation) {
+                lanes.transfer = None;
+            } else if lanes.compute == Some((self.workload, self.generation)) {
+                lanes.compute = None;
+            } else {
+                return Err(io::Error::other("ownership generation changed"));
+            }
+            owner.publish(lanes, owner.lease.fence.generation)?;
+            if lanes.compute.is_none() && lanes.transfer.is_none() {
+                *active = None;
+            }
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Ok(mut active) = self.owner.active.lock()
+            && let Some(owner) = active.as_mut()
+        {
+            owner.unconfirmed = true;
+        }
+    }
 }
 
 fn provider_owner(workload: Workload) -> bool {
@@ -327,6 +496,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     fence.local_transfer_pid = None;
     fence.provider_execution = None;
     fence.provider_dispatch = None;
+    fence.worker_lanes = None;
     write(&dir, &fence)?;
     send(json!({"state":"owned","generation":generation}))?;
     if command(&mut input)? != json!({"op":"quiesced","generation":generation}) {
@@ -340,6 +510,46 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_lanes_publish_and_release_independent_owners_under_the_original_lock() {
+        use kvalah_worker::ExecutionPermit as _;
+
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let authority = WorkerOwnership::new(dir.path().into());
+        let contender = WorkerOwnership::new(dir.path().into());
+        let directory = Directory::open(dir.path()).unwrap();
+
+        for first in [Workload::ModelTransfer, Workload::Evaluation] {
+            let second = if first == Workload::Evaluation {
+                Workload::ModelTransfer
+            } else {
+                Workload::Evaluation
+            };
+            let a = Box::new(authority.take(first).unwrap());
+            let b = Box::new(authority.take(second).unwrap());
+            assert_ne!(a.generation, b.generation);
+            let live = load(&directory).unwrap().worker_lanes.unwrap();
+            assert!(live.compute.is_some() && live.transfer.is_some());
+            assert!(contender.take(Workload::ModelTransfer).is_err());
+            assert!(authority.take(Workload::ModelTransfer).is_err());
+            assert!(authority.take(Workload::ModelLoading).is_err());
+            assert!(Lease::take(dir.path(), Workload::AgentTask).is_err());
+            b.quiesced().unwrap();
+            assert_eq!(load(&directory).unwrap().owner, Some(first));
+            a.quiesced().unwrap();
+            assert!(load(&directory).unwrap().owner.is_none());
+        }
+
+        let compute = authority.take(Workload::Evaluation).unwrap();
+        let transfer = Box::new(authority.take(Workload::ModelTransfer).unwrap());
+        drop(compute);
+        transfer.quiesced().unwrap();
+        assert!(authority.take(Workload::ModelTransfer).is_err());
+        drop(authority);
+        assert!(contender.take(Workload::ModelTransfer).is_err());
+        assert_eq!(load(&directory).unwrap().owner, Some(Workload::Evaluation));
+    }
 
     #[test]
     fn a_retained_execution_can_only_recover_its_own_generation() {
