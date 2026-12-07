@@ -167,6 +167,7 @@ impl NativeLane {
 }
 
 struct Lease {
+    session: SessionId,
     expires: Mutex<(u64, Instant)>,
     progress: Mutex<Value>,
     stop: CancellationToken,
@@ -187,10 +188,11 @@ pub(super) fn evaluation_reservation(
 }
 
 impl Lease {
-    fn new(worker: &Worker, expires: u64) -> Self {
+    fn new(worker: &Worker, session: &SessionId, expires: u64) -> Self {
         let deadline =
             Instant::now() + Duration::from_millis(expires.saturating_sub(worker.remote.now()));
         Self {
+            session: session.clone(),
             expires: Mutex::new((expires, deadline)),
             progress: Mutex::new(json!({"phase":"DOWNLOADING","rows":0})),
             stop: worker.native_evaluation_stop.child_token(),
@@ -199,6 +201,12 @@ impl Lease {
     }
 
     fn remaining(&self, worker: &Worker) -> Result<u64> {
+        if worker.session()? != self.session {
+            return Err(failure(
+                ErrorCode::SessionSuperseded,
+                "Evaluation session no longer owns the workload",
+            ));
+        }
         let (server, local) = *self.expires.lock().unwrap();
         let left = server
             .saturating_sub(worker.remote.now())
@@ -553,7 +561,7 @@ impl Worker {
             )
             .await?;
         let expires = self.evaluation_expiry(&ack, f)?;
-        let lease = Lease::new(self, expires);
+        let lease = Lease::new(self, session, expires);
         let permit = {
             // Stage on the same disk/transport schedule as signed downloads.
             // The original lease bounds waiting for the FIFO slot.
