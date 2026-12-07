@@ -686,7 +686,13 @@ fn directory_budget(dir: &Dir, name: &std::ffi::OsStr) -> Result<u64> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => return Err(io_error(error)),
     };
-    Ok(entry_budget(payload))
+    let journal = match entry.symlink_metadata(evaluation_reservation::SEAL) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => return Err(err(ErrorCode::HashMismatch, "invalid evaluation journal")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(io_error(error)),
+    };
+    Ok(entry_budget(payload.saturating_add(journal)))
 }
 
 fn terminal(s: &str) -> bool {

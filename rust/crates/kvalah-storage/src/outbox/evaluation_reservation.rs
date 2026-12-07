@@ -1,11 +1,16 @@
 use super::*;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 
 const STAGE: &str = "evaluation-reservation";
 const BINDING: &str = "reservation.json";
 const DISK_HOLD: &str = "metadata-space.bin";
 const PAYLOAD: &str = "update.safetensors";
 const MAX_RECEIPT_BYTES: u64 = 1 << 20;
+pub(super) const SEAL: &str = "receipt-journal.bin";
+const WRITING: &[u8; 8] = b"KC2ERUN1";
+const COMPLETE: &[u8; 8] = b"KC2EDON1";
+const HEADER: usize = 48;
+const SEAL_BYTES: u64 = HEADER as u64 + MAX_ENTRY + MAX_RECEIPT_BYTES;
 
 /// One outstanding Native Evaluation per worker profile. The generation is
 /// taken from the signed assignment and stays fixed during lease renewal.
@@ -42,7 +47,7 @@ impl FileOutbox {
                 "evaluation outbox awaits acknowledgement",
             ));
         }
-        self.ensure_publication_capacity(MAX_RECEIPT_BYTES)?;
+        self.ensure_publication_capacity(MAX_RECEIPT_BYTES + SEAL_BYTES)?;
         let stage = files::ensure_dir(&self.root, STAGE)?;
         let result = (|| {
             files::replace(
@@ -52,6 +57,7 @@ impl FileOutbox {
             )?;
             allocate(&stage, PAYLOAD, MAX_RECEIPT_BYTES)?;
             allocate(&stage, DISK_HOLD, 2 * MAX_ENTRY)?;
+            allocate(&stage, SEAL, SEAL_BYTES)?;
             files::sync_directory(&stage)?;
             files::sync_directory(&self.root)
         })();
@@ -68,6 +74,30 @@ impl FileOutbox {
         metadata: &[u8],
         receipt: &[u8],
     ) -> Result<OutboxEntry> {
+        self.put_reserved_evaluation_before_publish(binding, metadata, receipt, || Ok(()))
+    }
+
+    pub fn mark_evaluation_running(&self, binding: &EvaluationReservation) -> Result<()> {
+        let _lock = self.publication_lock()?;
+        let stage = self.checked_evaluation_stage(binding)?;
+        let mut log = files::open_regular(&stage, SEAL, true)?;
+        let mut header = [0; HEADER];
+        log.read_exact(&mut header).map_err(io_error)?;
+        if header != [0; HEADER] {
+            return Err(err(ErrorCode::Stale, "evaluation already started"));
+        }
+        log.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        log.write_all(WRITING).map_err(io_error)?;
+        log.sync_all().map_err(io_error)
+    }
+
+    pub fn put_reserved_evaluation_before_publish(
+        &self,
+        binding: &EvaluationReservation,
+        metadata: &[u8],
+        receipt: &[u8],
+        before_publish: impl FnOnce() -> Result<()>,
+    ) -> Result<OutboxEntry> {
         let _lock = self.publication_lock()?;
         let entry = bound_entry(binding, metadata)?;
         if entry.state != "pending" {
@@ -79,33 +109,46 @@ impl FileOutbox {
         if entry.bytes != receipt.len() as u64 || sha256(receipt) != entry.payload_sha256 {
             return Err(err(ErrorCode::HashMismatch, "evaluation receipt differs"));
         }
-        let stage = self
-            .evaluation_stage()?
-            .ok_or_else(|| err(ErrorCode::Stale, "evaluation reservation no longer exists"))?;
-        if stage_binding(&stage)? != *binding {
-            return Err(err(ErrorCode::Stale, "evaluation reservation differs"));
-        }
-        if let Some(existing) = ready_metadata(&stage)? {
-            if existing != metadata {
+        let stage = self.checked_evaluation_stage(binding)?;
+        if let Some((existing, payload)) = sealed_receipt(&stage)? {
+            if existing != metadata || payload != receipt {
                 return Err(err(
                     ErrorCode::DuplicateDifferent,
                     "evaluation receipt already sealed",
                 ));
             }
         } else {
-            let mut file = files::open_regular(&stage, PAYLOAD, true)?;
-            file.write_all(receipt).map_err(io_error)?;
-            file.set_len(entry.bytes).map_err(io_error)?;
-            file.sync_all().map_err(io_error)?;
-            drop(file);
-            match stage.remove_file(DISK_HOLD) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(io_error(error)),
+            if let Some(existing) = ready_metadata(&stage)?
+                && existing != metadata
+            {
+                return Err(err(
+                    ErrorCode::DuplicateDifferent,
+                    "evaluation metadata differs",
+                ));
             }
-            files::replace(&stage, "previous.json", metadata)?;
+            seal_receipt(&stage, metadata, receipt)?;
         }
+        before_publish()?;
+        prepare_sealed_publication(&stage, metadata, receipt)?;
         self.publish_evaluation_stage(stage, metadata, entry)
+    }
+
+    pub fn has_ready_evaluation(&self, binding: &EvaluationReservation) -> Result<bool> {
+        let _lock = self.publication_lock()?;
+        if let Some(stage) = self.evaluation_stage()?
+            && stage_binding(&stage)? == *binding
+            && has_result(&stage)?
+        {
+            return Ok(true);
+        }
+        // Another role may have published or acknowledged the seal between
+        // a publication error and the caller deciding whether to release.
+        for entry in self.entries(|_| true)? {
+            if bound_entry(binding, &self.record(entry.key)?).is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Repair a sealed receipt before examining the queue or accepting work.
@@ -127,7 +170,7 @@ impl FileOutbox {
         let _lock = self.publication_lock()?;
         if let Some(stage) = self.evaluation_stage()?
             && stage_binding(&stage)? == *binding
-            && ready_metadata(&stage)?.is_none()
+            && !has_result(&stage)?
         {
             drop(stage);
             self.remove_evaluation_stage()?;
@@ -140,19 +183,26 @@ impl FileOutbox {
             return Ok(());
         };
         let metadata = ready_metadata(&stage)?;
+        let sealed = sealed_receipt(&stage)?;
         let binding = match stage_binding(&stage) {
             Ok(binding) => binding,
-            Err(error) if error.code == ErrorCode::NotFound && metadata.is_none() => {
+            Err(error)
+                if error.code == ErrorCode::NotFound && metadata.is_none() && sealed.is_none() =>
+            {
                 // Creation stopped before the reservation was durable.
                 drop(stage);
                 return self.remove_evaluation_stage();
             }
             Err(error) => return Err(error),
         };
-        if let Some(metadata) = metadata {
+        if let Some((metadata, payload)) = sealed {
+            let entry = bound_entry(&binding, &metadata)?;
+            prepare_sealed_publication(&stage, &metadata, &payload)?;
+            self.publish_evaluation_stage(stage, &metadata, entry)?;
+        } else if let Some(metadata) = metadata {
             let entry = bound_entry(&binding, &metadata)?;
             self.publish_evaluation_stage(stage, &metadata, entry)?;
-        } else if binding.expires_at <= now {
+        } else if binding.expires_at <= now && !legacy_unmarked_result(&stage)? {
             drop(stage);
             self.remove_evaluation_stage()?;
         }
@@ -165,6 +215,16 @@ impl FileOutbox {
             Err(error) if error.code == ErrorCode::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    fn checked_evaluation_stage(&self, binding: &EvaluationReservation) -> Result<Dir> {
+        let stage = self
+            .evaluation_stage()?
+            .ok_or_else(|| err(ErrorCode::Stale, "evaluation reservation no longer exists"))?;
+        if stage_binding(&stage)? != *binding {
+            return Err(err(ErrorCode::Stale, "evaluation reservation differs"));
+        }
+        Ok(stage)
     }
 
     fn remove_evaluation_stage(&self) -> Result<()> {
@@ -203,6 +263,7 @@ impl FileOutbox {
         {
             files::replace(&stage, "meta.json", metadata)?;
         }
+        remove_optional(&stage, SEAL)?;
         drop(stage);
         self.root
             .rename(STAGE, &self.root, name)
@@ -210,6 +271,112 @@ impl FileOutbox {
         files::sync_directory(&self.root)?;
         Ok(entry)
     }
+}
+
+fn remove_optional(stage: &Dir, name: &str) -> Result<()> {
+    match stage.remove_file(name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+fn prepare_sealed_publication(stage: &Dir, metadata: &[u8], receipt: &[u8]) -> Result<()> {
+    if let Some(existing) = ready_metadata(stage)?
+        && existing != metadata
+    {
+        return Err(err(
+            ErrorCode::HashMismatch,
+            "evaluation publication differs from its journal",
+        ));
+    }
+    let mut target = files::open_regular(stage, PAYLOAD, true)?;
+    target.write_all(receipt).map_err(io_error)?;
+    target.set_len(receipt.len() as u64).map_err(io_error)?;
+    target.sync_all().map_err(io_error)?;
+    drop(target);
+    // The bounded journal is already durable. Free only workspace for the
+    // metadata replacements. Recovery can still recreate both after a crash.
+    remove_optional(stage, DISK_HOLD)?;
+    files::replace(stage, "previous.json", metadata)
+}
+
+fn seal_receipt(stage: &Dir, metadata: &[u8], receipt: &[u8]) -> Result<()> {
+    let mut journal = files::open_regular(stage, SEAL, true)?;
+    let body = [metadata, receipt].concat();
+    journal
+        .seek(SeekFrom::Start(HEADER as u64))
+        .map_err(io_error)?;
+    journal.write_all(&body).map_err(io_error)?;
+    let mut header = [0; HEADER];
+    header[..8].copy_from_slice(COMPLETE);
+    header[8..12].copy_from_slice(&(metadata.len() as u32).to_be_bytes());
+    header[12..16].copy_from_slice(&(receipt.len() as u32).to_be_bytes());
+    header[16..].copy_from_slice(sha256(&body).as_bytes());
+    journal.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    journal.write_all(&header).map_err(io_error)?;
+    journal.sync_all().map_err(io_error)
+}
+
+fn sealed_receipt(stage: &Dir) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut journal = match files::regular(stage, SEAL) {
+        Ok(file) => file,
+        Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let bad = || {
+        err(
+            ErrorCode::HashMismatch,
+            "invalid evaluation receipt journal",
+        )
+    };
+    let mut header = [0; HEADER];
+    journal.read_exact(&mut header).map_err(io_error)?;
+    if header == [0; HEADER] || (&header[..8] == WRITING && header[8..] == [0; HEADER - 8]) {
+        return Ok(None);
+    }
+    if &header[..8] != COMPLETE {
+        return Err(bad());
+    }
+    let metadata = u32::from_be_bytes(header[8..12].try_into().expect("length field")) as usize;
+    let receipt = u32::from_be_bytes(header[12..16].try_into().expect("length field")) as usize;
+    if metadata == 0
+        || metadata > MAX_ENTRY as usize
+        || receipt == 0
+        || receipt > MAX_RECEIPT_BYTES as usize
+    {
+        return Err(bad());
+    }
+    let mut body = vec![0; metadata + receipt];
+    journal.read_exact(&mut body).map_err(io_error)?;
+    if sha256(&body).as_bytes() != &header[16..] {
+        return Err(bad());
+    }
+    let receipt = body.split_off(metadata);
+    Ok(Some((body, receipt)))
+}
+
+fn legacy_unmarked_result(stage: &Dir) -> Result<bool> {
+    // In old layouts a missing hold can mean a synced receipt with failed
+    // metadata. Keep those bytes for inspection even after signed expiry.
+    for name in [SEAL, DISK_HOLD] {
+        match files::regular(stage, name) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.code == ErrorCode::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    match files::regular(stage, PAYLOAD) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code == ErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_result(stage: &Dir) -> Result<bool> {
+    Ok(sealed_receipt(stage)?.is_some()
+        || ready_metadata(stage)?.is_some()
+        || legacy_unmarked_result(stage)?)
 }
 
 fn allocate(stage: &Dir, name: &str, bytes: u64) -> Result<()> {
@@ -319,6 +486,62 @@ mod tests {
         box2.reserve_evaluation(&other, 300).unwrap();
         box2.recover_evaluation(10_000).unwrap();
         assert!(!temp.path().join(STAGE).exists());
+    }
+
+    #[test]
+    fn publication_failure_before_both_metadata_files_keeps_the_original_result() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let binding = reservation("task-000000000003", 5_000);
+        let stranger = reservation("task-000000000004", 6_000);
+        let bytes = b"the exact original signed envelope";
+        let metadata = serde_json::to_vec(&metadata(&binding, bytes)).unwrap();
+        let outbox = FileOutbox::open(temp.path()).unwrap();
+        outbox.reserve_evaluation(&binding, 100).unwrap();
+        assert!(!outbox.has_ready_evaluation(&binding).unwrap());
+        outbox.mark_evaluation_running(&binding).unwrap();
+        assert!(!outbox.has_ready_evaluation(&binding).unwrap());
+        assert_eq!(
+            outbox.mark_evaluation_running(&binding).unwrap_err().code,
+            ErrorCode::Stale
+        );
+        let folder = temp.path().join(STAGE);
+        let error = outbox
+            .put_reserved_evaluation_before_publish(&binding, &metadata, bytes, || {
+                assert!(!folder.join("meta.json").exists());
+                assert!(!folder.join("previous.json").exists());
+                assert!(folder.join(DISK_HOLD).is_file());
+                Err(err(
+                    ErrorCode::DiskSpace,
+                    "injected first metadata publication failure",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DiskSpace);
+        assert!(outbox.has_ready_evaluation(&binding).unwrap());
+        assert!(!outbox.has_ready_evaluation(&stranger).unwrap());
+        outbox.cancel_evaluation_reservation(&binding).unwrap();
+        assert!(outbox.pending().unwrap().is_empty());
+        drop(outbox);
+
+        let reopened = FileOutbox::open(temp.path()).unwrap();
+        assert!(!reopened.recover_evaluation(5_001).unwrap());
+        let entry = reopened.pending().unwrap().pop().unwrap();
+        assert_eq!(reopened.record(entry.key).unwrap(), metadata);
+        let mut original = Vec::new();
+        reopened
+            .bytes(entry.key)
+            .unwrap()
+            .read_to_end(&mut original)
+            .unwrap();
+        assert_eq!(original, bytes);
+        assert_eq!(entry.payload_sha256, sha256(bytes));
+        assert_eq!(
+            reopened
+                .reserve_evaluation(&stranger, 5_002)
+                .unwrap_err()
+                .code,
+            ErrorCode::RateLimited
+        );
     }
 
     #[test]
