@@ -108,3 +108,17 @@ test('a local command timeout cannot shorten the original assignment window', as
   assert.equal(checkpoints.length,1);
   assert.equal(checkpoints[0].terminal,false);
 });
+
+test('an expired assignment retains its terminal state and yields an error', async () => {
+  const job={id:'expired-job'};
+  const page={epoch:'first',oldest:1,latest:0};
+  const server={command:async ({op})=>({
+    storage_status:{state:'expired'},
+    storage_observation_page:{...page,events:[]},
+    storage_traffic:{decision_page:{...page,decisions:[]}},
+    device:{metrics:{traffic_remaining:0}},
+  })[op]};
+  const proof=await observe(server,'fixture-device',job,null,async()=>{},500);
+  assert.equal(proof.assignment.state,'expired');
+  assert.match(proof.error,/expired/);
+});

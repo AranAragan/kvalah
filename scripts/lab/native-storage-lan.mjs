@@ -176,7 +176,7 @@ async function startServer() {
           process.stdout.write(JSON.stringify(result)+'\n');
           break;
         } else {
-          assert.ok(['approve','device'].includes(input.op));
+          assert.ok(['approve','device','storage_traffic'].includes(input.op));
           const value=await server.command(input);
           process.stdout.write(JSON.stringify({ value })+'\n');
         }
@@ -343,7 +343,8 @@ async function startClient() {
       return state.worker?.transfer_ready&&!state.worker.transfer_blocking_reason;
     }, 'active Native Storage');
     const before=await command({ op:'device',device });
-    record('heartbeat',{ available_ram_bytes:before.metrics.ram_available_bytes, quota_remaining:before.metrics.traffic_remaining });
+    record('heartbeat',{ available_ram_bytes:before.metrics.ram_available_bytes,
+      ram_sample_age_ms:before.metrics.ram_sample_age_ms, quota_remaining:before.metrics.traffic_remaining });
     const baselineUntil=performance.now()+40000;
     while(performance.now()<baselineUntil&&controlBaseline.length<20){
       const page=(await command({op:'storage_traffic',decision_after:0,decision_limit:64})).decision_page;
@@ -366,6 +367,11 @@ async function startClient() {
     assert.ok(!proof.error,proof.error);
     assert.equal(assignment.artifact,digest);
     assert.equal(assignment.bytes,bytes.length);
+    if(!proof.cancel_issued){
+      assert.equal(assignment.state,'completed');
+      assert.ok(Number.isFinite(proof.wall_ms)&&proof.wall_ms<=window.job_ms,
+        'Completion exceeded the original Storage job window');
+    }
     record(assignment.state,{id:job.id,generation:assignment.generation});
   } catch(error) {
     terminalError=error;
