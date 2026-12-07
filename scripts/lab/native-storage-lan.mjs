@@ -217,7 +217,10 @@ async function startClient() {
     'export KVALAH_LAB_PROFILE_PHASES=1',
     'exec /usr/bin/nohup '+node+' scripts/lab/native-storage-lan.mjs server "$PWD" "$PWD/build/release/examples/coordinator_lab" '+bind+' '+mib+' '+ticket+' 2>'+shellQuote(serverLog),
   ].join(' && ');
-  const sshArgs=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8','-T',target];
+  const sshBind=process.env.KVALAH_LAB_SSH_BIND;
+  if(sshBind)assert.match(sshBind,/^192\.168\.\d{1,3}\.\d{1,3}$/);
+  const sshArgs=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
+    ...(sshBind?['-b',sshBind]:[]),'-T',target];
   const control = spawn('ssh', [...sshArgs,run],
     { windowsHide:true, stdio:['pipe','pipe','pipe'] });
   const done = once(control, 'exit');
@@ -236,7 +239,8 @@ async function startClient() {
   const milestones=[];
   const started=performance.now();
   const record=(phase,details={})=>milestones.push({phase,elapsed_ms:Math.round(performance.now()-started),...details});
-  let app, job, proof, assignment, device, terminalError, serverStderr,workerSnapshot;
+  let app, job, proof, assignment, device, terminalError, serverStderr,workerSnapshot, usedPolicy;
+  let controlBaseline=[];
   const workerEvents=new Map();
   let workerEventsTruncated=false;
 
@@ -332,12 +336,25 @@ async function startClient() {
       policy:{ profile:'custom', only_idle:false, pause_on_games:false } });
     assert.equal(allowed.policy.min_free_ram_gib,policy.policy.min_free_ram_gib);
     assert.equal(allowed.policy.daily_traffic_mb,policy.policy.daily_traffic_mb);
+    usedPolicy=policy.policy;
+    await sampleWorker();
     await until(async()=>{
       const state=await request('state');
       return state.worker?.transfer_ready&&!state.worker.transfer_blocking_reason;
     }, 'active Native Storage');
     const before=await command({ op:'device',device });
     record('heartbeat',{ available_ram_bytes:before.metrics.ram_available_bytes, quota_remaining:before.metrics.traffic_remaining });
+    const baselineUntil=performance.now()+40000;
+    while(performance.now()<baselineUntil&&controlBaseline.length<20){
+      const page=(await command({op:'storage_traffic',decision_after:0,decision_limit:64})).decision_page;
+      controlBaseline=(page?.decisions??[]).filter(event=>event.link_sample&&
+        event.link_sample.data_in_flight===false&&event.reason!=='link_out_of_order');
+      await sleep(1500);
+    }
+    record('control_baseline',{samples:controlBaseline.length,last_decision:controlBaseline.at(-1)?.seq});
+    await sampleWorker();
+    const workerBaseline=workerSnapshot?.worker_peak_rss_bytes;
+    record('worker_memory_baseline',{peak_rss_bytes:workerBaseline});
     job=await command({op:'enqueue',device,cancel_after_ms:cancelMs});
     record('queued',{ id:job.id });
     const final=await waitForProof(performance.now());
@@ -371,10 +388,21 @@ async function startClient() {
       const events=diagnostics.journal?.pages.flatMap(page=>page.events)??[];
       const requested=events.filter(event=>event.event==='part_requested').map(event=>event.index);
       const queued=milestones.find(event=>event.phase==='queued');
+      const load=diagnostics.pacing?.pages.flatMap(page=>page.decisions)
+        .filter(event=>event.seq>(controlBaseline.at(-1)?.seq??0)&&
+          event.link_sample?.data_in_flight&&event.reason!=='link_out_of_order')??[];
+      const p95=events=>{
+        const sorted=events.map(event=>event.link_sample.control_rtt_ms).sort((a,b)=>a-b);
+        return sorted.length>=10?sorted[Math.ceil(sorted.length*0.95)-1]:null;
+      };
+      const idleP95=p95(controlBaseline),loadedP95=p95(load);
       await fs.writeFile(report,JSON.stringify({
         status:terminalError?(proof?'FAIL':'BLOCKED'):proof.cancel_issued?'CANCELLED':'PASS',
         source:process.env.KVALAH_CANDIDATE_SHA, bytes:bytes.length, sha256:digest,
-        data_plane:'signed pinned HTTPS',payload_via_ssh:false,chunk_bytes:chunk,window,
+        data_plane:'signed pinned HTTPS',payload_via_ssh:false,chunk_bytes:chunk,window,policy:usedPolicy,
+        control:{endpoint:'/v2/devices/link-sample',idle_probe_interval_ms:1500,active_probe_interval_ms:500,
+          baseline:controlBaseline,under_load_samples:load.length,baseline_p95_ms:idleP95,
+          under_load_p95_ms:loadedP95,additional_p95_ms:idleP95===null||loadedP95===null?null:loadedP95-idleP95},
         wall_ms:proof?.wall_ms??(queued?milestones.at(-1).elapsed_ms-queued.elapsed_ms:null),
         first_lease_crossed:assignment?.first_lease_expires==null?null:
           (assignment.finished_at??Date.now())>assignment.first_lease_expires,

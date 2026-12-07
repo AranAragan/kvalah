@@ -43,6 +43,21 @@ pub struct LinkObservation<'a> {
     pub rtt: Duration,
     pub interval: Duration,
     pub payload: LinkPayload,
+    pub timing: LinkTiming,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct LinkTiming {
+    /// Coordinator wall clock minus signed Worker timestamp, in milliseconds.
+    pub signed_timestamp_delta_ms: i64,
+    /// Worker monotonic age at the start of the current probe.
+    pub worker_control_age_ms: u64,
+    pub worker_clock_sample_age_ms: Option<u64>,
+    pub worker_clock_uncertainty_ms: Option<u64>,
+    /// Coordinator monotonic time waiting for the Store actor.
+    pub coordinator_queue_ms: u64,
+    /// Coordinator monotonic time to reach the authenticated link-sample branch.
+    pub coordinator_dispatch_ms: u64,
 }
 
 pub enum LinkPayload {
@@ -348,7 +363,7 @@ impl TrafficController {
         );
         bucket.control(index, sample.rtt, sample.measurement_age, now);
         let rate = bucket.rate;
-        bucket.record(now, rate, "link_measurement_accepted", Some(index));
+        bucket.record_link(now, rate, "link_measurement_accepted", index, &sample, None);
     }
 
     /// Measurements originate from a successful control request on this path.
@@ -678,11 +693,25 @@ impl Bucket {
     }
 
     fn identify_link(&mut self, index: usize, sample: &LinkObservation<'_>, now: Instant) -> bool {
-        let path = &mut self.references[index];
-        if sample.measurement_age > FRESH || sample.rtt > Duration::from_millis(2500) {
-            self.record(now, self.rate, "link_measurement_stale", Some(index));
+        let rejection = if sample.rtt > Duration::from_millis(2500) {
+            Some("control_rtt")
+        } else if sample.measurement_age > FRESH {
+            Some("measurement_age")
+        } else {
+            None
+        };
+        if rejection.is_some() {
+            self.record_link(
+                now,
+                self.rate,
+                "link_measurement_stale",
+                index,
+                sample,
+                rejection,
+            );
             return false;
         }
+        let path = &self.references[index];
         let new_session = path
             .session
             .as_deref()
@@ -696,10 +725,23 @@ impl Bucket {
                 .is_some_and(|at| sample.signed_at_ms <= at))
             || counter_reversed
         {
-            self.record(now, self.rate, "link_out_of_order", Some(index));
+            let condition = if counter_reversed {
+                "received_counter"
+            } else {
+                "signed_timestamp"
+            };
+            self.record_link(
+                now,
+                self.rate,
+                "link_out_of_order",
+                index,
+                sample,
+                Some(condition),
+            );
             return false;
         }
         if new_session {
+            let path = &mut self.references[index];
             self.reported = self.reported.saturating_add(path.released - path.reported);
             path.reset(now);
             self.record(now, self.rate, "link_session_changed", Some(index));
@@ -1048,6 +1090,36 @@ impl Bucket {
         (None, true)
     }
 
+    fn record_link(
+        &mut self,
+        now: Instant,
+        before: u64,
+        reason: &'static str,
+        index: usize,
+        sample: &LinkObservation<'_>,
+        rejection: Option<&'static str>,
+    ) {
+        self.record(now, before, reason, Some(index));
+        if let Some(event) = self.decisions.back_mut() {
+            let timing = sample.timing;
+            event["link_sample"] = json!({
+                "rejection":rejection,
+                "data_in_flight":self.bodies > 0,
+                "measurement_age_ms":sample.measurement_age.as_millis() as u64,
+                "control_rtt_ms":sample.rtt.as_millis() as u64,
+                "interval_ms":sample.interval.as_millis() as u64,
+                "timing":{
+                    "signed_timestamp_delta_ms":timing.signed_timestamp_delta_ms,
+                    "worker_control_age_ms":timing.worker_control_age_ms,
+                    "worker_clock_sample_age_ms":timing.worker_clock_sample_age_ms,
+                    "worker_clock_uncertainty_ms":timing.worker_clock_uncertainty_ms,
+                    "coordinator_queue_ms":timing.coordinator_queue_ms,
+                    "coordinator_dispatch_ms":timing.coordinator_dispatch_ms,
+                },
+            });
+        }
+    }
+
     fn record(&mut self, now: Instant, before: u64, reason: &'static str, path: Option<usize>) {
         let path = path.map(|index| &self.references[index]);
         let delivery = path.and_then(|path| path.delivery.as_ref());
@@ -1109,6 +1181,46 @@ impl Bucket {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stale_and_replayed_links_report_the_rejected_sample_without_raising_the_rate() {
+        let pacer = TrafficController::new(50_000_000, Pacing::Automatic).unwrap();
+        let observe = |stamp, age, rtt| {
+            pacer.observe_link(LinkObservation {
+                source: "worker",
+                session: "session",
+                signed_at_ms: stamp,
+                measurement_age: Duration::from_millis(age),
+                rtt: Duration::from_millis(rtt),
+                interval: Duration::from_millis(500),
+                payload: LinkPayload::Delta(0),
+                timing: LinkTiming {
+                    signed_timestamp_delta_ms: -3440,
+                    worker_control_age_ms: 400,
+                    worker_clock_uncertainty_ms: Some(3551),
+                    ..LinkTiming::default()
+                },
+            })
+        };
+        observe(20, 410, 20);
+        observe(21, 3840, 105);
+        observe(22, 410, 2501);
+        observe(20, 410, 21);
+        let page = pacer.decision_page(None, 0, 32);
+        let events: Vec<_> = page["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["link_sample"].is_object())
+            .collect();
+        let sample = |index: usize| &events[index]["link_sample"];
+        assert_eq!(sample(1)["rejection"], "measurement_age");
+        assert_eq!(sample(1)["control_rtt_ms"], 105);
+        assert_eq!(sample(1)["measurement_age_ms"], 3840);
+        assert_eq!(sample(2)["rejection"], "control_rtt");
+        assert_eq!(sample(3)["rejection"], "signed_timestamp");
+        assert_eq!(pacer.rate_bytes_s(), INITIAL_RATE);
+    }
+
     fn released(pacer: &TrafficController, peer: &str, bytes: u64) {
         let now = Instant::now();
         let mut bucket = pacer.bucket.lock().unwrap();
@@ -1144,6 +1256,7 @@ mod tests {
                         total,
                         interval_bytes: bytes,
                     },
+                    timing: LinkTiming::default(),
                 });
             }
             tokio::time::advance(FEEDBACK_INTERVAL).await;
@@ -1190,6 +1303,7 @@ mod tests {
                     rtt: Duration::from_millis(420),
                     interval: period,
                     payload: LinkPayload::Delta(if drain_keeps_queuing { 1024 } else { 0 }),
+                    timing: LinkTiming::default(),
                 });
             }
             let minimum = pacer.bucket.lock().unwrap().references[0].minimum;
@@ -1540,6 +1654,7 @@ mod tests {
                 measurement_age: Duration::from_millis(25),
                 rtt: Duration::from_millis(20),
                 interval: Duration::from_millis(500),
+                timing: LinkTiming::default(),
             });
         };
         released(&pacer, "a", 80_000);

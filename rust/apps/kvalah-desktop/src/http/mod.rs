@@ -57,6 +57,12 @@ impl ApiError {
     fn internal() -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "srv.internal")
     }
+    fn store_failed() -> Self {
+        Self {
+            code: Some("DESKTOP_STORE_FAILED"),
+            ..Self::internal()
+        }
+    }
     fn new(status: StatusCode, key: &'static str) -> Self {
         Self {
             status,

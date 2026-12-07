@@ -527,10 +527,15 @@ impl Worker {
         }
         result.ready = result.ready && result.connected && state.runtime_fresh(now);
         let at = self.moment();
-        let transfer = state
-            .governor
-            .transfer_decision(at, storage_delivery::buffer_bytes(256 << 10));
-        result.transfer_blocking_reason = transfer.reason;
+        let transfer = state.governor.transfer_decision(at, 0);
+        let buffer = result
+            .storage_delivery
+            .as_ref()
+            .filter(|report| matches!(report.phase, "downloading" | "interrupted"))
+            .map_or(0, |report| {
+                kvalah_storage::delivery::part_buffer_bytes(report.chunk_bytes.min(report.bytes))
+            });
+        result.transfer_blocking_reason = state.governor.transfer_decision(at, buffer).reason;
         result.compute_blocking_reason = state.governor.observe_admission(at).reason;
         result.storage_ready = self.storage_ready(&result) && transfer.run;
         result.delivery_ready = result.connected
@@ -844,8 +849,7 @@ impl Worker {
             }
             let result = tokio::time::timeout(
                 Duration::from_millis(2500),
-                self.remote
-                    .post("/v2/devices/link-sample", sample, &self.stop),
+                self.remote.link_sample(sample, &self.stop),
             )
             .await;
             previous = matches!(result, Ok(Ok(_)))

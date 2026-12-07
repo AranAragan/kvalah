@@ -207,7 +207,61 @@ async fn storage_renewal_fences_expires_and_preserves_the_assigned_geometry() {
         "the original assignment remains immutable"
     );
     assert_eq!(rebound["grant"]["manifest"]["payload"]["generation"], 2);
-    let current = header(&rebound["grant"]);
+    let fenced = header(&rebound["grant"]);
+    assert!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &fenced)
+            .await
+            .is_ok()
+    );
+    clock.store(510_102, Ordering::Release);
+    assert_eq!(
+        app.storage_status(id.clone()).await.unwrap()["state"],
+        "paused"
+    );
+    assert_eq!(
+        app.read_storage_part(device.clone(), id.clone(), 0, &fenced)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::LeaseExpired
+    );
+    assert!(
+        app.claim_storage(device.clone(), body(&replacement))
+            .await
+            .unwrap()["task"]
+            .is_null()
+    );
+    let insufficient = app
+        .claim_storage(
+            device.clone(),
+            json!({
+                "session_id":replacement,"rearm":true,"payload_buffer_limit_bytes":9 << 20
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(insufficient["task"].is_null());
+    assert_eq!(
+        insufficient["admission"]["reason"],
+        "STORAGE_PAYLOAD_MEMORY"
+    );
+    let rearm = app
+        .claim_storage(
+            device.clone(),
+            json!({
+                "session_id":replacement,"rearm":true,"payload_buffer_limit_bytes":10 << 20
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rearm["task"], first["task"]);
+    assert_eq!(rearm["rearmed"], true);
+    assert_eq!(rearm["grant"]["manifest"]["payload"]["generation"], 3);
+    assert_eq!(app.finish_storage(device.clone(), id.clone(), json!({
+        "session_id":replacement,"generation":2,"layout":fine["layout"],"artifact":fine["artifact"],
+        "bytes":fine["bytes"]
+    })).await.unwrap_err().code, ErrorCode::SessionSuperseded);
+    let current = header(&rearm["grant"]);
     assert!(
         app.read_storage_part(device.clone(), id.clone(), 0, &current)
             .await

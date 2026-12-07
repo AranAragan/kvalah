@@ -7,14 +7,16 @@ import { pairingString } from '../../../compute/worker/client.mjs';
 import { eventually, keys, lab } from '../rust04/lab.mjs';
 import { rustWorker, testIdentity, workerConfig } from '../rust05/worker-lab.mjs';
 
-const [coordinator, executable, output] = process.argv.slice(2).map(value=>path.resolve(value));
+const [coordinator, executable, output] = process.argv.slice(2,5).map(value=>path.resolve(value));
+const longPause=process.argv[5]==='--after-short-lease';
 assert.ok(coordinator&&executable&&output);
 const scope=await fs.mkdtemp(path.join(os.tmpdir(),'kvalah-storage-window-'));
 const profile=path.join(scope,'worker');
 const identity=testIdentity();
 const device=identity.device;
-const window={grant_ms:25_000,lease_ms:40_000,job_ms:270_000};
-const data=Buffer.alloc(1024*1024,0x72);
+const window=longPause?{grant_ms:18_000,lease_ms:30_000,job_ms:180_000}
+  :{grant_ms:25_000,lease_ms:40_000,job_ms:270_000};
+const data=Buffer.alloc((longPause?256:1024)*1024,0x72);
 const file=path.join(scope,'synthetic.bin');
 const digest=createHash('sha256').update(data).digest('hex');
 const report={source:process.env.KVALAH_CANDIDATE_SHA??null,rate_cap_bits_s:64_000,sha256:digest,
@@ -34,20 +36,22 @@ try{
   await server.command({op:'approve',device});
   await eventually(async()=>((await server.command({op:'device',device})).capabilities?.storage_delivery_v1),
     'Storage capability');
-  const legacy=await server.command({op:'storage_publish',file,chunk_bytes:data.length});
-  assert.equal(legacy.artifact,digest);
-  await assert.rejects(server.command({
-    op:'storage_enqueue',device,artifact:digest,layout:legacy.layout,
-    window:{grant_ms:120_000,lease_ms:135_000,job_ms:270_000},
-  }),{code:'CONFLICT'});
-  assert.deepEqual(await server.command({op:'storage_observations'}),[]);
-  assert.equal((await worker.sample()).charged_payload_bytes,0);
-  report.impossible_legacy={layout:legacy.layout,code:'CONFLICT',requests:0,charge:0};
+  if(!longPause){
+    const legacy=await server.command({op:'storage_publish',file,chunk_bytes:data.length});
+    assert.equal(legacy.artifact,digest);
+    await assert.rejects(server.command({
+      op:'storage_enqueue',device,artifact:digest,layout:legacy.layout,
+      window:{grant_ms:120_000,lease_ms:135_000,job_ms:270_000},
+    }),{code:'CONFLICT'});
+    assert.deepEqual(await server.command({op:'storage_observations'}),[]);
+    assert.equal((await worker.sample()).charged_payload_bytes,0);
+    report.impossible_legacy={layout:legacy.layout,code:'CONFLICT',requests:0,charge:0};
+  }
 
   const plan=await server.command({op:'storage_publish_planned',file,window,goodput_bytes_s:5000,overhead_ms:500});
   assert.equal(plan.chunk_bytes,32*1024);
   assert.equal(plan.artifact,digest);
-  assert.notEqual(plan.layout,legacy.layout);
+  if(report.impossible_legacy)assert.notEqual(plan.layout,report.impossible_legacy.layout);
   job=await server.command({op:'storage_enqueue',device,artifact:digest,layout:plan.layout,window});
   const started=performance.now();
   const prefix=await eventually(async()=>{
@@ -57,6 +61,13 @@ try{
   const savedIndexes=[...prefix.durable];
   report.before_restart=prefix;
   await worker.crash();
+  if(longPause){
+    report.paused=await eventually(async()=>{
+      const status=await server.command({op:'storage_status',id:job.id});
+      return status.state==='paused'&&status;
+    },'short lease elapsed while immutable job remains authorized',window.lease_ms+5_000);
+    assert.equal(report.paused.generation,prefix.generation);
+  }
   worker=await rustWorker(executable,profile,{keys:identity,config,fault:'storage_complete_ack_loss'});
   const committed=await eventually(async()=>{
     const status=await server.command({op:'storage_status',id:job.id});
@@ -81,6 +92,11 @@ try{
   },'durable ACK is replayed without a new charge',30_000);
   const events=await server.command({op:'storage_observations'});
   assert.equal(events.filter(event=>event.event==='completed').length,1);
+  if(longPause){
+    assert.ok(events.some(event=>event.event==='rearmed'&&event.generation===committed.status.generation));
+    assert.equal(committed.status.first_lease_expires,report.paused.first_lease_expires);
+    assert.equal(committed.status.deadline,report.paused.deadline);
+  }
   assert.equal(replayed.storage_delivery.durable_bytes,data.length);
   assert.equal(replayed.charged_payload_bytes,committed.sample.charged_payload_bytes);
   report.replayed_charge_bytes=replayed.charged_payload_bytes;

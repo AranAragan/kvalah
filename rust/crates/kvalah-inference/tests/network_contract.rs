@@ -298,10 +298,19 @@ async fn native_pairing_restores_hash_only_roster_and_routes_compatible_tcp() {
 
 struct ObservedPermit(Arc<Semaphore>, Arc<AtomicUsize>);
 impl Permit for ObservedPermit {
-    fn complete(self: Box<Self>, terminal: bool) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn complete(
+        self: Box<Self>,
+        dispatch: kvalah_inference::provider::Dispatch,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            self.1
-                .store(if terminal { 1 } else { 2 }, Ordering::Release);
+            self.1.store(
+                if dispatch == kvalah_inference::provider::Dispatch::Terminal {
+                    1
+                } else {
+                    2
+                },
+                Ordering::Release,
+            );
             self.0.add_permits(1);
         })
     }
@@ -355,7 +364,16 @@ async fn native_peer_enforces_budget_after_first_frame_and_reports_real_completi
     let temp = kvalah_platform::private_tempdir().unwrap();
     let workload = Arc::new(Workloads {
         rpc: None,
-        local: Some(LoopbackProxy::new(&endpoint, "").unwrap()),
+        local: Some(
+            LoopbackProxy::new(kvalah_inference::provider::Endpoint {
+                base: endpoint,
+                kind: kvalah_inference::provider::Kind::Openai,
+                api_key: String::new(),
+                peer_token: String::new(),
+                local_only: false,
+            })
+            .unwrap(),
+        ),
         acquire: Some(acquire),
     });
     let listener = PeerListener::bind(

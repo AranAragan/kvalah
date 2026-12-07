@@ -1,6 +1,6 @@
 //! Host-wide execution exclusion underneath the existing workload admission.
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
-use kvalah_inference::provider::LocalExecution;
+use kvalah_inference::provider::{DispatchEvidence, LocalExecution};
 use kvalah_scheduler::Workload;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
@@ -21,13 +21,60 @@ struct Fence {
     recovered_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_execution: Option<LocalExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_dispatch: Option<DispatchEvidence>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RetainedExecution {
     generation: u64,
     owner: Workload,
-    pub provider: LocalExecution,
+    proof: RetainedProof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedProof {
+    Legacy(LocalExecution),
+    Dispatch(DispatchEvidence),
+}
+
+impl RetainedProof {
+    fn recovery(self) -> Recovery {
+        match self {
+            Self::Dispatch(DispatchEvidence::NotDispatched | DispatchEvidence::Terminal) => {
+                Recovery::Acknowledged
+            }
+            Self::Legacy(instance) => Recovery::Process(instance, true),
+            Self::Dispatch(evidence) => match evidence {
+                DispatchEvidence::Intent(intent) | DispatchEvidence::Accepted(intent) => {
+                    Recovery::from_intent(intent.instance, false)
+                }
+                DispatchEvidence::Observed(intent) => Recovery::from_intent(intent.instance, true),
+                DispatchEvidence::CancellationPending { intent, observed } => {
+                    Recovery::from_intent(intent.instance, observed)
+                }
+                _ => Recovery::Unknown,
+            },
+        }
+    }
+}
+
+pub enum Recovery {
+    Unknown,
+    Acknowledged,
+    Process(LocalExecution, bool),
+}
+
+impl Recovery {
+    fn from_intent(instance: Option<LocalExecution>, observed: bool) -> Self {
+        instance.map_or(Self::Unknown, |instance| Self::Process(instance, observed))
+    }
+}
+
+impl RetainedExecution {
+    pub fn recovery(self) -> Recovery {
+        self.proof.recovery()
+    }
 }
 
 pub struct Lease {
@@ -39,7 +86,14 @@ pub struct Lease {
 impl Lease {
     /// Shares exactly the same lock and durable generation record as CLI callers.
     pub fn take(path: &Path, workload: Workload) -> io::Result<Self> {
-        Self::take_inner(path, workload, None)
+        Self::take_inner(path, workload, None, false)
+    }
+
+    pub fn take_provider(path: &Path, workload: Workload) -> io::Result<Self> {
+        if !provider_owner(workload) {
+            return Err(io::Error::other("invalid provider ownership type"));
+        }
+        Self::take_inner(path, workload, None, true)
     }
 
     pub fn take_reconciled(
@@ -47,13 +101,17 @@ impl Lease {
         workload: Workload,
         previous: RetainedExecution,
     ) -> io::Result<Self> {
-        Self::take_inner(path, workload, Some(previous))
+        if !provider_owner(workload) {
+            return Err(io::Error::other("invalid provider ownership type"));
+        }
+        Self::take_inner(path, workload, Some(previous), true)
     }
 
     fn take_inner(
         path: &Path,
         workload: Workload,
         reconciled: Option<RetainedExecution>,
+        provider: bool,
     ) -> io::Result<Self> {
         let directory = Directory::open(path).map_err(io::Error::other)?;
         let lock = directory
@@ -81,6 +139,7 @@ impl Lease {
         // bridge intentionally never writes a recoverable local process.
         fence.local_transfer_pid = (workload == Workload::ModelTransfer).then(std::process::id);
         fence.provider_execution = None;
+        fence.provider_dispatch = provider.then_some(DispatchEvidence::NotDispatched);
         write(&directory, &fence)?;
         Ok(Self {
             directory,
@@ -93,19 +152,68 @@ impl Lease {
         self.fence.owner = None;
         self.fence.local_transfer_pid = None;
         self.fence.provider_execution = None;
+        self.fence.provider_dispatch = None;
         write(&self.directory, &self.fence)
     }
 
-    pub fn record_execution(&mut self, proof: Option<LocalExecution>) -> io::Result<()> {
-        if self.fence.provider_execution != proof {
-            self.fence.provider_execution = proof;
-            write(&self.directory, &self.fence)?;
+    pub fn record_dispatch(&mut self, proof: DispatchEvidence) -> io::Result<()> {
+        use DispatchEvidence::*;
+        let previous = self.fence.provider_dispatch;
+        if previous == Some(proof) {
+            return Ok(());
         }
+        let valid = match (previous, proof) {
+            (Some(NotDispatched | Terminal), Intent(_))
+            | (Some(Terminal), NotDispatched)
+            | (Some(Intent(_) | Accepted(_) | Observed(_)), Terminal) => true,
+            (Some(Intent(old)), Accepted(new) | Observed(new))
+            | (Some(Accepted(old)), Observed(new))
+            | (
+                Some(Intent(old) | Accepted(old)),
+                CancellationPending {
+                    intent: new,
+                    observed: false,
+                },
+            )
+            | (
+                Some(Observed(old)),
+                CancellationPending {
+                    intent: new,
+                    observed: true,
+                },
+            ) => old == new,
+            _ => false,
+        };
+        if !valid {
+            return Err(io::Error::other("invalid provider execution transition"));
+        }
+        write(
+            &self.directory,
+            &Fence {
+                provider_dispatch: Some(proof),
+                ..self.fence
+            },
+        )?;
+        self.fence.provider_dispatch = Some(proof);
         Ok(())
     }
 
-    pub fn execution(&self) -> Option<LocalExecution> {
-        self.fence.provider_execution
+    pub fn mark_interrupted(&mut self) -> io::Result<Recovery> {
+        match self.fence.provider_dispatch {
+            Some(DispatchEvidence::Intent(intent) | DispatchEvidence::Accepted(intent)) => self
+                .record_dispatch(DispatchEvidence::CancellationPending {
+                    intent,
+                    observed: false,
+                })?,
+            Some(DispatchEvidence::Observed(intent)) => {
+                self.record_dispatch(DispatchEvidence::CancellationPending {
+                    intent,
+                    observed: true,
+                })?
+            }
+            _ => (),
+        }
+        Ok(retained(&self.fence).map_or(Recovery::Unknown, RetainedExecution::recovery))
     }
 }
 
@@ -114,15 +222,29 @@ pub fn retained_execution(path: &Path) -> io::Result<Option<RetainedExecution>> 
     Ok(retained(&load(&directory)?))
 }
 
+fn provider_owner(workload: Workload) -> bool {
+    matches!(
+        workload,
+        Workload::Inference
+            | Workload::AgentTask
+            | Workload::Hybrid
+            | Workload::DistributedInference
+    )
+}
+
 fn retained(fence: &Fence) -> Option<RetainedExecution> {
     let owner = fence.owner?;
-    if !matches!(owner, Workload::Inference | Workload::AgentTask) {
+    if !provider_owner(owner) {
         return None;
     }
     Some(RetainedExecution {
         generation: fence.generation,
         owner,
-        provider: fence.provider_execution?,
+        proof: if let Some(dispatch) = fence.provider_dispatch {
+            RetainedProof::Dispatch(dispatch)
+        } else {
+            RetainedProof::Legacy(fence.provider_execution?)
+        },
     })
 }
 
@@ -204,6 +326,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     fence.owner = Some(workload);
     fence.local_transfer_pid = None;
     fence.provider_execution = None;
+    fence.provider_dispatch = None;
     write(&dir, &fence)?;
     send(json!({"state":"owned","generation":generation}))?;
     if command(&mut input)? != json!({"op":"quiesced","generation":generation}) {
@@ -221,19 +344,36 @@ mod tests {
     #[test]
     fn a_retained_execution_can_only_recover_its_own_generation() {
         let dir = kvalah_platform::private_tempdir().unwrap();
-        let proof = serde_json::from_value(json!({
+        let proof: LocalExecution = serde_json::from_value(json!({
             "address":"127.0.0.1:1234","kind":"openai","pid":42,"created":10
         }))
         .unwrap();
-        let mut first = Lease::take(dir.path(), Workload::Inference).unwrap();
-        first.record_execution(Some(proof)).unwrap();
+        let request = [1_u8; 16];
+        let intent = serde_json::from_value(json!({"request":request,"instance":proof})).unwrap();
+        let mut first = Lease::take_provider(dir.path(), Workload::Inference).unwrap();
+        first
+            .record_dispatch(DispatchEvidence::Intent(intent))
+            .unwrap();
         drop(first);
         let retained = retained_execution(dir.path()).unwrap().unwrap();
         assert!(Lease::take(dir.path(), Workload::AgentTask).is_err());
         let mut second = Lease::take_reconciled(dir.path(), Workload::AgentTask, retained).unwrap();
         assert_eq!(second.fence.recovered_generation, Some(1));
-        assert!(second.execution().is_none());
-        second.record_execution(Some(proof)).unwrap();
+        assert_eq!(
+            second.fence.provider_dispatch,
+            Some(DispatchEvidence::NotDispatched)
+        );
+        assert!(
+            second
+                .record_dispatch(DispatchEvidence::Observed(intent))
+                .is_err()
+        );
+        second
+            .record_dispatch(DispatchEvidence::Intent(intent))
+            .unwrap();
+        second
+            .record_dispatch(DispatchEvidence::Observed(intent))
+            .unwrap();
         drop(second);
         assert!(Lease::take_reconciled(dir.path(), Workload::Inference, retained).is_err());
         let new = retained_execution(dir.path()).unwrap().unwrap();

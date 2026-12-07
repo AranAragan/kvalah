@@ -1,4 +1,5 @@
 {
+  "srv.internal": "An internal error occurred. See diagnostics for details.",
   "devices.runtimeVerified": "Runtime verified",
   "devices.runtimeUnknown": "Runtime unverified",
   "devices.readyTasks": "Ready for tasks",

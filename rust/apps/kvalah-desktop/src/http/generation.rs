@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, App, Body, chats, clock, id, ok, settings};
-use crate::ownership::{self, Lease};
+use crate::ownership::{self, Lease, Recovery};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
 use http_body_util::{BodyExt, StreamBody};
@@ -10,7 +10,7 @@ use hyper::{
 };
 use kvalah_inference::{
     Failure,
-    provider::{Dispatch, LocalExecution, Provider},
+    provider::{Dispatch, DispatchEvidence, Provider},
 };
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
@@ -66,6 +66,10 @@ pub async fn send_live(
             Err(_) => Err(Failure::ModelStreamInterrupted),
         }
     }
+}
+
+pub async fn send_terminal(output: &mpsc::Sender<Value>, event: Value) {
+    let _ = tokio::time::timeout(OUTPUT_WAIT, output.send(event)).await;
 }
 
 pub struct Run {
@@ -334,7 +338,7 @@ pub fn start(
             );
         }
         profile.report();
-        let _ = tokio::time::timeout(OUTPUT_WAIT, send.send(event)).await;
+        send_terminal(&send, event).await;
     });
     Ok(response)
 }
@@ -394,7 +398,7 @@ pub fn history(app: &App, chat: &Value, vision: bool) -> Vec<Value> {
     history
 }
 
-pub async fn local_permit(
+async fn local_permit(
     app: &App,
     endpoint: &str,
     cancel: &CancellationToken,
@@ -424,7 +428,7 @@ pub async fn local_permit(
         if cancel.is_cancelled() {
             return Err(ApiError::model(Failure::ModelCancelled, 10));
         }
-        match Lease::take(&app.profile, workload) {
+        match Lease::take_provider(&app.profile, workload) {
             Ok(lease) => return Ok(Some(lease)),
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
@@ -466,7 +470,7 @@ pub async fn provider_permit(
     let idle = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(ApiError::model(Failure::ModelCancelled, 10)),
-        idle = wait_idle(provider, previous.provider) => idle,
+        idle = confirm_quiescence(provider, previous.recovery()) => idle,
     };
     if idle {
         return Lease::take_reconciled(&app.profile, workload, previous)
@@ -476,10 +480,15 @@ pub async fn provider_permit(
     Err(error)
 }
 
-async fn wait_idle(provider: &Provider, execution: LocalExecution) -> bool {
+async fn confirm_quiescence(provider: &Provider, proof: Recovery) -> bool {
+    let (execution, observed) = match proof {
+        Recovery::Acknowledged => return true,
+        Recovery::Unknown => return false,
+        Recovery::Process(execution, observed) => (execution, observed),
+    };
     tokio::time::timeout(IDLE_PROBE_BUDGET, async {
         loop {
-            if provider.execution_idle(execution).await {
+            if provider.execution_idle(execution, observed).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(125)).await;
@@ -489,28 +498,53 @@ async fn wait_idle(provider: &Provider, execution: LocalExecution) -> bool {
     .is_ok()
 }
 
-pub fn release(lease: Option<Lease>, terminal: bool) -> ApiResult<()> {
-    if let Some(lease) = lease.filter(|_| terminal) {
-        lease.quiesced().map_err(|_| ApiError::internal())?;
-    }
-    Ok(())
-}
-
 pub async fn release_provider(
     lease: Option<Lease>,
     provider: &Provider,
     dispatch: Dispatch,
 ) -> ApiResult<()> {
-    if let Some(lease) = lease
-        && (dispatch != Dispatch::Unconfirmed
-            || match lease.execution() {
-                Some(execution) => wait_idle(provider, execution).await,
-                None => false,
-            })
-    {
+    if let Some(mut lease) = lease {
+        if dispatch == Dispatch::Unconfirmed {
+            let proof = lease.mark_interrupted().map_err(|_| ApiError::internal())?;
+            if !confirm_quiescence(provider, proof).await {
+                return Ok(());
+            }
+        }
         lease.quiesced().map_err(|_| ApiError::internal())?;
     }
     Ok(())
+}
+
+pub async fn generate_owned(
+    provider: &Provider,
+    input: &Value,
+    cancel: &CancellationToken,
+    output: mpsc::Sender<Value>,
+    lease: Option<&mut Lease>,
+) -> ApiResult<(Result<(), Failure>, Dispatch)> {
+    let mut dispatch = Dispatch::Unsent;
+    let result = if let Some(lease) = lease {
+        lease
+            .record_dispatch(DispatchEvidence::NotDispatched)
+            .map_err(|_| ApiError::internal())?;
+        let mut persist = |proof| {
+            lease
+                .record_dispatch(proof)
+                .map_err(|_| Failure::ModelStreamInterrupted)
+        };
+        provider
+            .generate_tracked(
+                input,
+                cancel.clone(),
+                output,
+                &mut dispatch,
+                Some(&mut persist),
+            )
+            .await
+    } else {
+        provider.generate(input, cancel.clone(), output).await
+    };
+    Ok((result, dispatch))
 }
 
 pub struct Context<'a> {

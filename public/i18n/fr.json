@@ -1,4 +1,5 @@
 {
+  "srv.internal": "Une erreur interne s’est produite. Consultez le diagnostic pour plus de détails.",
   "devices.runtimeVerified": "Moteur vérifié",
   "devices.runtimeUnknown": "Moteur non confirmé",
   "devices.readyTasks": "Prêt à recevoir des tâches",

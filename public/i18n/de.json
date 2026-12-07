@@ -1,4 +1,5 @@
 {
+  "srv.internal": "Ein interner Fehler ist aufgetreten. Details findest du in der Diagnose.",
   "devices.runtimeVerified": "Laufzeit geprüft",
   "devices.runtimeUnknown": "Laufzeit unbestätigt",
   "devices.readyTasks": "Bereit für Aufgaben",

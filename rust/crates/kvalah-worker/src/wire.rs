@@ -12,11 +12,15 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::{Host, Url};
+
+mod clock;
+use clock::Clock;
+use tokio::time::Instant;
 
 pub(crate) type WireResult<T> = Result<T, TransportError>;
 pub type Keys = Arc<dyn SecretStore + Send + Sync>;
@@ -129,7 +133,7 @@ pub(crate) struct Remote {
     pub data: Arc<DataTransfer>,
     keys: Keys,
     device: DeviceId,
-    offset_ms: AtomicI64,
+    clock: Clock,
     pub chunked: AtomicBool,
     pub training: AtomicBool,
     paced_fusion_upload: AtomicBool,
@@ -183,7 +187,7 @@ impl Remote {
             data: Arc::new(DataTransfer::default()),
             keys,
             device,
-            offset_ms: AtomicI64::new(0),
+            clock: Clock::default(),
             chunked: AtomicBool::new(false),
             training: AtomicBool::new(false),
             paced_fusion_upload: AtomicBool::new(false),
@@ -198,7 +202,7 @@ impl Remote {
     }
 
     pub fn now(&self) -> u64 {
-        wall_ms().saturating_add_signed(self.offset_ms.load(Ordering::Acquire))
+        self.clock.now(Instant::now()).unwrap_or_else(wall_ms)
     }
 
     pub fn close(&self) {
@@ -208,6 +212,7 @@ impl Remote {
     pub fn reset_path(&self) {
         self.wire.reset_path();
         self.data.reset_path();
+        self.clock.reset();
     }
 
     pub fn receive_progress(&self) -> (bool, u64) {
@@ -254,11 +259,10 @@ impl Remote {
     }
 
     pub async fn synchronize(&self, stop: &CancellationToken) -> WireResult<()> {
-        let t0 = wall_ms();
+        let sent = Instant::now();
         let reply = self
             .json(Method::GET, "/v2/health/live", None, false, stop)
             .await?;
-        let midpoint = t0.saturating_add(wall_ms().saturating_sub(t0) / 2);
         let server = reply["server_time"]
             .as_u64()
             .and_then(|v| Timestamp::try_from(v).ok())
@@ -269,8 +273,7 @@ impl Remote {
                 "UNSUPPORTED_PROTOCOL",
             ));
         }
-        self.offset_ms
-            .store(server.get() as i64 - midpoint as i64, Ordering::Release);
+        self.clock.observe(server.get(), sent, Instant::now());
         self.link_sampling.store(
             reply["features"].as_array().is_some_and(|features| {
                 features
@@ -328,6 +331,26 @@ impl Remote {
             Ordering::Release,
         );
         Ok(())
+    }
+
+    pub async fn link_sample(
+        &self,
+        mut body: Value,
+        stop: &CancellationToken,
+    ) -> WireResult<Value> {
+        if let Some((age, uncertainty)) = self.clock.quality() {
+            body["clock_sample_age_ms"] = json!(age);
+            body["clock_uncertainty_ms"] = json!(uncertainty);
+        }
+        let sent = Instant::now();
+        let reply = self.post("/v2/devices/link-sample", body, stop).await?;
+        if let Some(server) = reply["server_time"]
+            .as_u64()
+            .and_then(|ms| Timestamp::try_from(ms).ok())
+        {
+            self.clock.observe(server.get(), sent, Instant::now());
+        }
+        Ok(reply)
     }
 
     pub async fn post(

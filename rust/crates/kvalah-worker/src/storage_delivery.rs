@@ -12,7 +12,8 @@ use kvalah_security::{EnvelopeKind, verify_envelope};
 use kvalah_storage::{
     Artifact, StreamEvent,
     delivery::{
-        BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, enforce_part_ceiling, part_time_ms,
+        BASE, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, enforce_part_ceiling, part_buffer_bytes,
+        part_time_ms,
     },
 };
 use kvalah_transport::PART_READ_LIMIT;
@@ -34,11 +35,33 @@ pub struct StorageAdmission {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum StorageAdmissionReason {
     StoragePartWindow,
+    StoragePayloadMemory,
+    TrafficCap,
     Stale,
 }
 
-pub(super) fn buffer_bytes(chunk: u64) -> u64 {
-    (8 << 20) + 4 * chunk
+#[derive(Default)]
+struct MemoryReentry {
+    paused: Option<(u64, Option<Instant>)>,
+}
+
+impl MemoryReentry {
+    fn hold(&mut self, required: u64) {
+        self.paused = Some((required, None));
+    }
+
+    fn limit(&mut self, available: u64, now: Instant) -> u64 {
+        if let Some((required, above_since)) = self.paused.as_mut() {
+            if available < *required {
+                *above_since = None;
+            } else if now.duration_since(*above_since.get_or_insert(now)) < Duration::from_secs(2) {
+                return required.saturating_sub(1);
+            } else {
+                self.paused = None;
+            }
+        }
+        available
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,6 +90,21 @@ fn budget(required: u64, remaining: u64, daily: u64, now: u64, deadline: u64) ->
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn a_paused_large_part_needs_stable_memory_and_does_not_block_small_parts() {
+        let mut gate = MemoryReentry::default();
+        let now = Instant::now();
+        let large = part_buffer_bytes(512 << 10);
+        let small = part_buffer_bytes(16 << 10);
+        gate.hold(large);
+        assert_eq!(gate.limit(small, now), small);
+        assert_eq!(gate.limit(large, now), large - 1);
+        assert_eq!(gate.limit(large, now + Duration::from_secs(1)), large - 1);
+        assert_eq!(gate.limit(small, now + Duration::from_millis(1500)), small);
+        assert_eq!(gate.limit(large, now + Duration::from_secs(2)), large - 1);
+        assert_eq!(gate.limit(large, now + Duration::from_secs(4)), large);
+    }
 
     #[test]
     fn a_transfer_can_use_both_daily_budgets_only_inside_its_existing_deadline() {
@@ -98,6 +136,7 @@ pub struct Report {
     pub artifact: Sha256Digest,
     pub layout: Sha256Digest,
     pub bytes: u64,
+    pub chunk_bytes: u64,
     pub first_lease_expires: u64,
     pub started_at: u64,
     #[serde(skip)]
@@ -125,6 +164,7 @@ impl Report {
             artifact: job.binding.artifact,
             layout: job.binding.layout,
             bytes: job.layout.bytes,
+            chunk_bytes: job.layout.chunk_bytes,
             first_lease_expires: job.first_lease_expires,
             started_at: wall_ms(),
             monotonic_start: Instant::now(),
@@ -162,6 +202,7 @@ pub(super) struct Observation {
     last: Arc<Mutex<Option<Report>>>,
     acknowledged: Arc<Mutex<Option<AssignmentId>>>,
     pending: Arc<Mutex<Option<StorageAdmission>>>,
+    memory: Arc<Mutex<MemoryReentry>>,
 }
 
 impl Observation {
@@ -343,6 +384,18 @@ fn matches_receipt(receipt: &Value, job: &Job) -> bool {
 impl Worker {
     fn allow_storage(&self, bytes: u64, buffer_bytes: u64, stage: &'static str) -> Result<()> {
         self.check_transfer(bytes, buffer_bytes, |detail| {
+            if buffer_bytes > 0
+                && matches!(
+                    detail["reason"].as_str(),
+                    Some("low_memory" | "sensor_unavailable_memory")
+                )
+            {
+                self.storage_delivery
+                    .memory
+                    .lock()
+                    .unwrap()
+                    .hold(buffer_bytes);
+            }
             self.storage_delivery.update(|report| {
                 report.event(json!({
                 "event":"governor_denied","role":"model_transfer","stage":stage,"governor":detail,
@@ -389,11 +442,24 @@ impl Worker {
         self.allow_transfer(0)?;
         let session = self.session()?;
         let acknowledged = self.storage_delivery.acknowledged.lock().unwrap().clone();
+        let available = self
+            .state
+            .lock()
+            .unwrap()
+            .governor
+            .transfer_buffer_limit(self.moment());
+        let buffer = self
+            .storage_delivery
+            .memory
+            .lock()
+            .unwrap()
+            .limit(available, Instant::now());
         let reply = self
             .remote
             .post(
                 &format!("{BASE}/claim"),
-                json!({"session_id":session,"acknowledged":acknowledged}),
+                json!({"session_id":session,"acknowledged":acknowledged,"rearm":true,
+                    "payload_buffer_limit_bytes":buffer}),
                 &self.stop,
             )
             .await?;
@@ -444,13 +510,31 @@ impl Worker {
         )?);
         *self.storage_delivery.last.lock().unwrap() = Some(Report::new(&job));
         self.storage_delivery.grant(&grant.grant);
+        if reply["rearmed"] == true {
+            self.storage_delivery.update(|report| {
+                report.event(json!({
+                    "event":"rearmed","generation":grant.grant.generation,
+                    "lease_expires":grant.grant.lease_expires
+                }))
+            });
+        }
+        let buffer = part_buffer_bytes(job.layout.chunk_bytes.min(job.layout.bytes));
+        if let Err(error) = self.allow_storage(0, buffer, "before_permit") {
+            self.persist_storage_pause(&job, &grant, error.code())
+                .await?;
+            self.storage_delivery.update(|report| {
+                report.phase = "interrupted";
+                report.error = Some(error.code().into());
+            });
+            return Err(error);
+        }
         let permit = self.workload_permit(
             TrainingDemand {
                 job: job.binding.id.as_str(),
                 backend: Backend::Mock,
                 model: None,
                 context: 0,
-                ram: buffer_bytes(job.layout.chunk_bytes),
+                ram: buffer,
                 // The staging owner checks fresh volume space after verifying
                 // the durable ledger, while holding its cross-process lock.
                 disk: 0,
@@ -468,6 +552,8 @@ impl Worker {
                     report.event(json!({"event":"admission_refused","role":"model_transfer",
                         "code":error.code(),"permit":"not_acquired"}));
                 });
+                self.persist_storage_pause(&job, &grant, error.code())
+                    .await?;
                 return Err(error);
             }
         };
@@ -512,6 +598,10 @@ impl Worker {
             }
         });
         self.phase("IDLE", None);
+        if let Err(error) = &result {
+            self.persist_storage_pause(&job, &transfer.current(), error.code())
+                .await?;
+        }
         match result {
             Ok(()) => *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id),
             Err(ref error) if error.code() == "STOPPED" => (),
@@ -529,6 +619,40 @@ impl Worker {
             Err(error) => return Err(error),
         }
         Ok(Some(500))
+    }
+
+    async fn persist_storage_pause(
+        &self,
+        job: &Job,
+        grant: &VerifiedGrant,
+        reason: &str,
+    ) -> Result<()> {
+        let governor = self
+            .storage_delivery
+            .last
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|report| {
+                report
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|event| event["event"] == "governor_denied")
+            })
+            .map(|event| event["governor"].clone());
+        let record = json!({"job":job.binding.id,"artifact":job.binding.artifact,
+            "layout":job.binding.layout,"generation":grant.grant.generation,
+            "lease_expires":grant.grant.lease_expires,"deadline":job.deadline,
+            "reason":reason,"governor":governor,"at":wall_ms()});
+        let bytes = serde_json::to_vec(&record).map_err(|_| invalid())?;
+        let directory = self.store.storage_pause_directory()?;
+        tokio::task::spawn_blocking(move || {
+            directory.replace("storage-last-interruption.json", &bytes)
+        })
+        .await
+        .map_err(|_| failure(ErrorCode::Unavailable, "Storage pause writer stopped"))??;
+        Ok(())
     }
 
     async fn receive_storage(
@@ -691,7 +815,8 @@ impl Worker {
                 let now=wall_ms();
                 let at=Timestamp::try_from(now).map_err(|error|wire_error(error.into()))?;
                 let limit=self.traffic_capacity(&self.state.lock().unwrap());
-                let reservation=match self.allow_storage(part.bytes,0,"before_reserve") {
+                let buffer=part_buffer_bytes(transfer.job.layout.chunk_bytes.min(transfer.job.layout.bytes));
+                let reservation=match self.allow_storage(part.bytes,buffer,"before_reserve") {
                     Err(error)=>Err(error),
                     Ok(())=>charge.reserve(at,limit).await.map_err(Into::into),
                 };
@@ -711,7 +836,7 @@ impl Worker {
                     "event":"quota_reserved","index":index,"request_id":request_id,"bytes":part.bytes
                 })));
                 let used=charge.arm().await.map_err(|error|wire_error(error.into()))?;
-                self.allow_storage(0,0,"before_http").map_err(wire_error)?;
+                self.allow_storage(0,buffer,"before_http").map_err(wire_error)?;
                 if !self.storage_opt_in.load(Ordering::Acquire)
                     || self.session().map_err(wire_error)?!=*transfer.session {
                     return Err(TransportError::new(Diagnostic::Cancelled, "STOPPED"));
@@ -786,7 +911,13 @@ impl Worker {
             }
             self.allow_storage(
                 0,
-                buffer_bytes(transfer.job.layout.chunk_bytes),
+                part_buffer_bytes(
+                    transfer
+                        .job
+                        .layout
+                        .chunk_bytes
+                        .min(transfer.job.layout.bytes),
+                ),
                 "renew_buffer",
             )?;
             let at = self.moment();

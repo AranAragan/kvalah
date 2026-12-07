@@ -3,12 +3,16 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddrV4},
     time::Instant,
 };
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+pub(crate) mod dispatch;
+use dispatch::{Attempt, Upstream};
+pub use dispatch::{DispatchEvidence, DispatchIntent};
 
 #[cfg(test)]
 #[path = "provider_deadline_tests.rs"]
@@ -42,6 +46,7 @@ pub struct Provider {
     kind: Kind,
     base: String,
     client: reqwest::Client,
+    headers: HeaderMap,
     peer: bool,
     local_address: Option<SocketAddrV4>,
 }
@@ -55,7 +60,7 @@ pub struct LocalExecution {
     created: u64,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Dispatch {
     #[default]
     Unsent,
@@ -63,10 +68,18 @@ pub enum Dispatch {
     Terminal,
 }
 
-type ObserveExecution<'a> = &'a mut (dyn FnMut(LocalExecution) -> Result<(), Failure> + Send);
+pub type ObserveExecution<'a> = &'a mut (dyn FnMut(DispatchEvidence) -> Result<(), Failure> + Send);
 
 impl Provider {
     pub fn open(config: Endpoint) -> Result<Self, Failure> {
+        Self::open_with(config, false)
+    }
+
+    pub(crate) fn open_peer_upstream(config: Endpoint) -> Result<Self, Failure> {
+        Self::open_with(config, true)
+    }
+
+    fn open_with(config: Endpoint, peer_upstream: bool) -> Result<Self, Failure> {
         let base = config.base.trim_end_matches('/');
         let base = if config.kind == Kind::Openai {
             base.trim_end_matches("/chat/completions")
@@ -109,11 +122,14 @@ impl Provider {
                 headers.insert(key, header);
             }
         }
-        let mut builder = reqwest::Client::builder().default_headers(headers);
-        if peer || config.local_only || local_address.is_some() {
+        let mut builder = reqwest::Client::builder().default_headers(headers.clone());
+        if peer || config.local_only || local_address.is_some() || peer_upstream {
             builder = builder
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
+        }
+        if peer_upstream {
+            builder = builder.resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
         }
         if config.local_only {
             if url.scheme() != "http" || url.query().is_some() || peer {
@@ -139,6 +155,7 @@ impl Provider {
             kind: config.kind,
             base: base.to_owned(),
             client,
+            headers,
             peer,
             local_address,
         })
@@ -157,35 +174,34 @@ impl Provider {
         base: &str,
         suffix: &str,
         payload: Option<Value>,
-        address: Option<SocketAddr>,
+        execution: Option<LocalExecution>,
     ) -> Result<Value, Failure> {
         let url = format!("{base}{suffix}");
         let request = match payload {
             Some(payload) => self.client.post(url).json(&payload),
             None => self.client.get(url),
         };
-        let mut response = request
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|_| Failure::ModelConnectionLost)?;
-        if !response.status().is_success()
-            || address.is_some_and(|expected| response.remote_addr() != Some(expected))
-        {
-            return Err(Failure::ModelProviderError);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Failure::ModelConnectionLost)?
-        {
-            if body.len().saturating_add(chunk.len()) > 8 << 20 {
+        let request = request.build().map_err(|_| Failure::InvalidSettings)?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut response = if let Some(execution) = execution {
+                dispatch::bound(request, &self.headers, execution, || Ok(())).await?
+            } else {
+                self.execute(request).await?
+            };
+            if !response.status().is_success() {
                 return Err(Failure::ModelProviderError);
             }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| Failure::ModelProviderError)
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > 8 << 20 {
+                    return Err(Failure::ModelProviderError);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&body).map_err(|_| Failure::ModelProviderError)
+        })
+        .await
+        .map_err(|_| Failure::ModelTimeout)?
     }
 
     pub async fn models(&self) -> Result<Vec<Value>, Failure> {
@@ -218,7 +234,9 @@ impl Provider {
 
     pub async fn capabilities(&self, model: &str) -> Result<Vec<String>, Failure> {
         if self.kind == Kind::Openai {
-            return Ok(vec!["tools".into(), "vision".into()]);
+            // The wire protocol does not attest this model or its template.
+            // Auto Agent may use its own text tool format on a text model.
+            return Ok(Vec::new());
         }
         let data = self
             .probe("/api/show", Some(json!({"model":model})))
@@ -278,24 +296,26 @@ impl Provider {
 
     /// Evidence here covers execution. Resident weights still consume memory
     /// and continue to be accounted for by resource admission.
-    pub async fn execution_idle(&self, previous: LocalExecution) -> bool {
+    pub async fn execution_idle(&self, previous: LocalExecution, observed: bool) -> bool {
         if kvalah_platform::process_has_exited(previous.pid).is_ok_and(|exited| exited) {
             return true;
         }
-        if self.local_execution() != Some(previous) {
+        if !observed || self.local_execution() != Some(previous) {
             return false;
         }
         let idle = async {
-            let address = Some(SocketAddr::V4(previous.address));
+            let execution = Some(previous);
             if self.kind == Kind::Ollama {
-                let data = self.probe_at(&self.base, "/api/ps", None, address).await?;
+                let data = self
+                    .probe_at(&self.base, "/api/ps", None, execution)
+                    .await?;
                 // Ollama only describes residency. An empty validated list
                 // after observed execution also excludes a running model.
                 return Ok(ollama_models(&data)?.is_empty());
             }
             let root = self.base.strip_suffix("/v1").unwrap_or(&self.base);
-            let properties = self.probe_at(root, "/props", None, address).await?;
-            let slots = self.probe_at(root, "/slots", None, address).await?;
+            let properties = self.probe_at(root, "/props", None, execution).await?;
+            let slots = self.probe_at(root, "/slots", None, execution).await?;
             Ok(llama_slots_idle(&properties, &slots))
         }
         .await;
@@ -338,6 +358,22 @@ impl Provider {
         deadline: Invocation,
         output: Sender<Value>,
         dispatch: &mut Dispatch,
+        observe: Option<ObserveExecution<'_>>,
+    ) -> Result<(), Failure> {
+        let mut attempt = Attempt::default();
+        let result = self
+            .stream(input, deadline, output, &mut attempt, observe)
+            .await;
+        *dispatch = attempt.status;
+        result
+    }
+
+    async fn stream(
+        &self,
+        input: &Value,
+        deadline: Invocation,
+        output: Sender<Value>,
+        attempt: &mut Attempt,
         mut observe: Option<ObserveExecution<'_>>,
     ) -> Result<(), Failure> {
         let mut payload = payload(self.kind, input)?;
@@ -348,7 +384,6 @@ impl Provider {
         };
         let url = format!("{}{suffix}", self.base);
         let start = Instant::now();
-        let mut candidate = observe.as_ref().and_then(|_| self.local_execution());
         let mut retried = false;
         let mut response = loop {
             let mut req = self
@@ -362,41 +397,28 @@ impl Provider {
                     deadline.remaining().as_millis().max(1).to_string(),
                 );
             }
+            let request = req.build().map_err(|_| Failure::InvalidModelRequest)?;
             let mut response = deadline
-                .wait(async {
-                    *dispatch = Dispatch::Unconfirmed;
-                    req.send().await
-                })
-                .await?
-                .map_err(|e| {
-                    if e.is_timeout() {
-                        Failure::ModelTimeout
-                    } else {
-                        Failure::ModelConnectionLost
-                    }
-                })?;
+                .wait(self.send_http(request, attempt, &mut observe))
+                .await??;
             if response.status().is_success() {
                 break response;
             }
-            if response.status().as_u16() != 400 || self.kind != Kind::Openai || retried {
+            if response.status().as_u16() != 400 || self.kind != Kind::Openai {
                 return Err(Failure::ModelProviderError);
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = deadline
-                .wait(response.chunk())
-                .await?
-                .map_err(|_| Failure::ModelConnectionLost)?
-            {
+            while let Some(chunk) = deadline.wait(response.chunk()).await?? {
                 if bytes.len() + chunk.len() > ERROR_BODY_LIMIT {
                     return Err(Failure::ModelProviderError);
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let msg = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-            if !["stream_options", "response_format", "json_schema"]
-                .iter()
-                .any(|s| msg.contains(s))
-            {
+            if !unsupported_parameter(&bytes) {
+                return Err(Failure::ModelProviderError);
+            }
+            attempt.terminal(&mut observe)?;
+            if retried {
                 return Err(Failure::ModelProviderError);
             }
             let obj = payload
@@ -406,28 +428,10 @@ impl Provider {
             obj.remove("response_format");
             retried = true;
         };
-        let connected = response.remote_addr();
-        let mut observed = |state: &StreamState| {
-            if state.executing
-                && let Some(identity) = candidate.take()
-                && connected == Some(SocketAddr::V4(identity.address))
-                && self.local_execution() == Some(identity)
-                && let Some(write) = observe.take()
-            {
-                write(identity)?;
-            }
-            Ok(())
-        };
         let mut state = StreamState::new(self.kind, start);
         let mut line = Vec::new();
         loop {
-            let next = deadline.wait(response.chunk()).await?.map_err(|e| {
-                if e.is_timeout() {
-                    Failure::ModelTimeout
-                } else {
-                    Failure::ModelStreamInterrupted
-                }
-            })?;
+            let next = deadline.wait(response.chunk()).await??;
             let Some(chunk) = next else { break };
             for part in chunk.split_inclusive(|&c| c == b'\n') {
                 if line.len().saturating_add(part.len()) > FRAME_LIMIT {
@@ -437,9 +441,10 @@ impl Provider {
                 if line.ends_with(b"\n") {
                     let events = state.parse(&line)?;
                     if state.terminal {
-                        *dispatch = Dispatch::Terminal;
+                        attempt.terminal(&mut observe)?;
+                    } else if state.executing {
+                        attempt.observed(&mut observe)?;
                     }
-                    observed(&state)?;
                     for event in events {
                         send(&output, &deadline, event).await?;
                     }
@@ -456,22 +461,74 @@ impl Provider {
         if !line.is_empty() {
             let events = state.parse(&line)?;
             if state.terminal {
-                *dispatch = Dispatch::Terminal;
+                attempt.terminal(&mut observe)?;
+            } else if state.executing {
+                attempt.observed(&mut observe)?;
             }
-            observed(&state)?;
             for event in events {
                 send(&output, &deadline, event).await?;
             }
         }
         let events = state.finish()?;
-        *dispatch = Dispatch::Terminal;
+        attempt.terminal(&mut observe)?;
         for event in events {
             send(&output, &deadline, event).await?;
         }
         Ok(())
     }
+
+    pub(crate) async fn send_http(
+        &self,
+        request: reqwest::Request,
+        attempt: &mut Attempt,
+        observe: &mut Option<ObserveExecution<'_>>,
+    ) -> Result<Upstream, Failure> {
+        let response = if let Some(instance) = observe.as_ref().and_then(|_| self.local_execution())
+        {
+            dispatch::bound(request, &self.headers, instance, || {
+                attempt.begin(Some(instance), observe)
+            })
+            .await
+        } else {
+            attempt.begin(None, observe)?;
+            self.execute(request).await
+        }?;
+        attempt.headers(&response, observe)?;
+        Ok(response)
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<Upstream, Failure> {
+        self.client
+            .execute(request)
+            .await
+            .map(Upstream::Generic)
+            .map_err(|error| {
+                if error.is_timeout() {
+                    Failure::ModelTimeout
+                } else {
+                    Failure::ModelConnectionLost
+                }
+            })
+    }
 }
 
+fn unsupported_parameter(body: &[u8]) -> bool {
+    if matches!(
+        body.trim_ascii(),
+        b"unsupported stream_options" | b"response_format unsupported"
+    ) {
+        return true;
+    }
+    serde_json::from_slice::<Value>(body).is_ok_and(|data| {
+        let error = &data["error"];
+        error["type"] == "invalid_request_error"
+            && error["code"] == "unsupported_parameter"
+            && matches!(
+                error["param"].as_str(),
+                Some("stream_options" | "response_format" | "json_schema")
+            )
+    })
+}
 fn local_address(url: &Url, kind: Kind) -> Option<SocketAddrV4> {
     if url.scheme() != "http" || url.query().is_some() {
         return None;
@@ -649,19 +706,19 @@ fn message(kind: Kind, m: &Value) -> Result<Value, Failure> {
     Ok(out)
 }
 
-struct StreamState {
+pub(crate) struct StreamState {
     kind: Kind,
     start: Instant,
     first: Option<Instant>,
-    terminal: bool,
-    executing: bool,
+    pub terminal: bool,
+    pub executing: bool,
     reason: Option<String>,
     calls: Vec<Value>,
     usage: Value,
 }
 
 impl StreamState {
-    fn new(kind: Kind, start: Instant) -> Self {
+    pub fn new(kind: Kind, start: Instant) -> Self {
         Self {
             kind,
             start,
@@ -673,7 +730,7 @@ impl StreamState {
             usage: Value::Null,
         }
     }
-    fn parse(&mut self, line: &[u8]) -> Result<Vec<Value>, Failure> {
+    pub fn parse(&mut self, line: &[u8]) -> Result<Vec<Value>, Failure> {
         let text = std::str::from_utf8(line)
             .map_err(|_| Failure::ModelStreamInterrupted)?
             .trim();

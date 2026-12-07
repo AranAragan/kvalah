@@ -1,4 +1,5 @@
 {
+  "srv.internal": "Bir iç hata oluştu. Ayrıntılar için tanılama bilgilerine bak.",
   "devices.runtimeVerified": "Çalışma ortamı doğrulandı",
   "devices.runtimeUnknown": "Çalışma ortamı doğrulanmadı",
   "devices.readyTasks": "Görev almaya hazır",

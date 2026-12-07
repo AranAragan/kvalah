@@ -148,6 +148,7 @@ fn mlx_sample(at: u64) -> Result<EvaluationSample> {
     Ok(EvaluationSample {
         sensors: Sensors {
             on_battery: a.on_battery,
+            battery_pct: a.battery_pct,
             idle_s: a.idle_seconds,
             memory_pressure: Some(pressure),
             ram_available_bytes: Some(m.available_bytes),

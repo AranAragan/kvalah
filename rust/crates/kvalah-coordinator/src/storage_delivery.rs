@@ -10,7 +10,7 @@ use kvalah_storage::{
     Artifact, StreamLayout,
     delivery::{
         Binding, FORMAT, GRANT_KIND, Grant, JOB_KIND, Job, MAX_BYTES, Window, enforce_part_ceiling,
-        planned_chunk,
+        part_buffer_bytes, planned_chunk,
     },
 };
 use kvalah_transport::{CancellationToken, PART_READ_LIMIT, server::TransferAuthority};
@@ -92,6 +92,7 @@ impl EventJournal {
 struct Active {
     assignment: AssignmentId,
     session: SessionId,
+    generation: u64,
     cancel: CancellationToken,
 }
 
@@ -145,13 +146,18 @@ impl Service {
             .or_insert_with(|| Active {
                 assignment: grant.binding.id.clone(),
                 session: grant.session.clone(),
+                generation: grant.generation,
                 cancel: CancellationToken::new(),
             });
-        if entry.assignment != grant.binding.id || entry.session != grant.session {
+        if entry.assignment != grant.binding.id
+            || entry.session != grant.session
+            || entry.generation != grant.generation
+        {
             entry.cancel.cancel();
             *entry = Active {
                 assignment: grant.binding.id.clone(),
                 session: grant.session.clone(),
+                generation: grant.generation,
                 cancel: CancellationToken::new(),
             };
         }
@@ -275,6 +281,17 @@ impl State {
         Ok(())
     }
 
+    fn execution_live(&self, now: u64) -> Result<()> {
+        self.live(now)?;
+        if self.status != "active" {
+            return Err(err(
+                ErrorCode::LeaseExpired,
+                "Storage assignment requires a new grant",
+            ));
+        }
+        Ok(())
+    }
+
     fn receipt(&self) -> Value {
         json!({"state":"completed","id":self.job.binding.id,
             "artifact":self.job.binding.artifact,"layout":self.job.binding.layout,
@@ -316,8 +333,16 @@ fn session(
 fn expire(tx: &Connection, now: u64) -> Result<()> {
     tx.execute(
         "UPDATE kvalah_storage_jobs_v1 SET state='expired',finished_at=?
-         WHERE (state='pending' AND deadline<=?) OR (state='active' AND lease_expires<=?)",
-        params![now, now, now],
+         WHERE state IN ('pending','active') AND deadline<=?",
+        params![now, now],
+    )
+    .map_err(sql_error)?;
+    // Keep the immutable job, first lease and fencing counters. Clearing the
+    // session makes a new claim allocate a generation even on the same session.
+    tx.execute(
+        "UPDATE kvalah_storage_jobs_v1 SET state='pending',session_id=NULL
+         WHERE state='active' AND lease_expires<=?",
+        [now],
     )
     .map_err(sql_error)?;
     Ok(())
@@ -550,7 +575,12 @@ impl Coordinator {
                     Err(error) => return Err(error),
                 }
             } else { Value::Null };
-            Ok(json!({"id":id,"state":state.status,"artifact":state.job.binding.artifact,
+            let state_name = if state.status == "pending" && state.generation > 0 {
+                "paused"
+            } else {
+                &state.status
+            };
+            Ok(json!({"id":id,"state":state_name,"artifact":state.job.binding.artifact,
                 "layout":state.job.binding.layout,"bytes":state.job.layout.bytes,"deadline":state.job.deadline,
                 "first_lease_expires":state.job.first_lease_expires,"lease_expires":state.lease_expires,
                 "generation":state.generation,"sequence":state.sequence,"finished_at":state.finished_at,
@@ -613,13 +643,17 @@ impl Coordinator {
             let session = session(tx, &id, &device, body["session_id"].as_str(), now)?;
             expire(tx, now)?;
             let acknowledged: Option<AssignmentId> = field(body["acknowledged"].clone())?;
+            let rearm = body["rearm"] == true;
+            let memory_budget: Option<u64> = field(body["payload_buffer_limit_bytes"].clone())?;
             let mut candidates = tx.prepare("SELECT id FROM kvalah_storage_jobs_v1
-                WHERE device_id=? AND (state IN ('pending','active') OR id=(
+                WHERE device_id=? AND (state='active' OR (state='pending' AND (generation=0 OR ?))
+                OR id=(
                     SELECT id FROM kvalah_storage_jobs_v1 WHERE device_id=? AND state='completed'
                     ORDER BY rowid DESC LIMIT 1))
-                ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, rowid DESC")
+                ORDER BY CASE WHEN state='active' THEN 0 WHEN state='pending' AND generation>0 THEN 1
+                    WHEN state='pending' THEN 2 ELSE 3 END, rowid DESC")
                 .map_err(sql_error)?;
-            let mut rows=candidates.query(params![id.as_str(),id.as_str()]).map_err(sql_error)?;
+            let mut rows=candidates.query(params![id.as_str(),rearm,id.as_str()]).map_err(sql_error)?;
             let ceiling=service.part_ceiling();
             let mut blocked=None;
             let mut selected=None;
@@ -631,14 +665,19 @@ impl Coordinator {
                     continue;
                 }
                 let part_valid_ms = state.grant_ms.min(state.lease_ms).min(state.job.deadline.saturating_sub(now));
-                if state.status=="completed" || enforce_part_ceiling(
-                    state.job.layout.chunk_bytes.min(state.job.layout.bytes),
-                    part_window_ms(part_valid_ms),ceiling,
-                ).is_ok(){
+                let part = state.job.layout.chunk_bytes.min(state.job.layout.bytes);
+                let reason = if enforce_part_ceiling(part, part_window_ms(part_valid_ms),ceiling).is_err() {
+                    Some("STORAGE_PART_WINDOW")
+                } else if memory_budget.is_some_and(|available| available < part_buffer_bytes(part)) {
+                    Some("STORAGE_PAYLOAD_MEMORY")
+                } else {
+                    None
+                };
+                if state.status=="completed" || reason.is_none() {
                     selected=Some(state);
                     break;
                 }
-                blocked.get_or_insert(state.job.deadline);
+                blocked.get_or_insert((state.job.deadline,reason));
                 // A live grant can still own an in-flight read. Keep its
                 // exclusive active slot until completion, cancel or expiry.
                 if state.status=="active" {
@@ -649,7 +688,7 @@ impl Coordinator {
             drop(candidates);
             let Some(mut state) = selected else {
                 return Ok((match blocked {
-                    Some(deadline)=>json!({"task":null,"admission":{"reason":"STORAGE_PART_WINDOW",
+                    Some((deadline,reason))=>json!({"task":null,"admission":{"reason":reason,
                         "deadline":deadline,"part_ceiling_bytes_s":ceiling}}),
                     None=>json!({"task":null}),
                 },None));
@@ -657,19 +696,27 @@ impl Coordinator {
             if state.status == "completed" {
                 return Ok((json!({"task":sign(&authority,JOB_KIND,&state.job)?,"receipt":state.receipt()}), None));
             }
-            if signed_budget(tx, &id, &device, now)?.is_none() {
-                return Ok((json!({"task":null,"admission":{"reason":"STALE","deadline":state.job.deadline,
-                    "full_payload_bytes":state.job.layout.bytes,"remaining_bytes":null}}), None));
+            let remaining = signed_budget(tx, &id, &device, now)?;
+            if remaining.is_none() || remaining == Some(0) {
+                return Ok((json!({"task":null,"admission":{"reason":if remaining.is_none(){"STALE"}else{"TRAFFIC_CAP"},
+                    "deadline":state.job.deadline,"full_payload_bytes":state.job.layout.bytes,"remaining_bytes":remaining}}), None));
             }
+            let rearmed = state.status == "pending" && state.generation > 0;
             if state.session.as_ref() != Some(&session) {
                 service.close_device(&id);
             }
             let grant = issue(tx, &mut state, session, now)?;
             state.job.validate()?;
             Ok((json!({"task":sign(&authority, JOB_KIND, &state.job)?,
-                "grant":sign(&authority,GRANT_KIND,&grant)?,"part_ceiling_bytes_s":ceiling}),Some(grant)))
+                "grant":sign(&authority,GRANT_KIND,&grant)?,"part_ceiling_bytes_s":ceiling,
+                "rearmed":rearmed}),Some(grant)))
         }).await?;
         if let Some(grant) = grant {
+            if reply["rearmed"] == true {
+                self.storage_delivery
+                    .record(json!({"event":"rearmed","id":grant.binding.id,
+                    "at":grant.issued,"generation":grant.generation,"sequence":grant.sequence}));
+            }
             grant_event(&self.storage_delivery, &grant);
         }
         Ok(reply)
@@ -692,7 +739,7 @@ impl Coordinator {
                 let session = session(tx, &device_id, &device, body["session_id"].as_str(), now)?;
                 let mut state = load(tx, &id)?;
                 state.owner(&device_id, &device, peer)?;
-                state.live(now)?;
+                state.execution_live(now)?;
                 if state.session.as_ref() != Some(&session)
                     || body["generation"] != state.generation
                 {
@@ -735,9 +782,15 @@ impl Coordinator {
                     ));
                 }
                 if state.status == "completed" {
+                    if body["generation"] != state.generation {
+                        return Err(err(
+                            ErrorCode::SessionSuperseded,
+                            "Storage completion generation changed",
+                        ));
+                    }
                     return Ok((state.receipt(), false));
                 }
-                state.live(now)?;
+                state.execution_live(now)?;
                 if state.session.as_ref() != Some(&session)
                     || body["generation"] != state.generation
                 {
@@ -814,7 +867,7 @@ impl Coordinator {
                 let d = Device::get(tx, &device, false)?;
                 let state = load(tx, &job)?;
                 state.owner(&device, &d, peer)?;
-                state.live(now)?;
+                state.execution_live(now)?;
                 session(tx, &device, &d, Some(grant.session.as_str()), now)?;
                 grant.validate(now, state.job.deadline)?;
                 if state.job.binding != grant.binding

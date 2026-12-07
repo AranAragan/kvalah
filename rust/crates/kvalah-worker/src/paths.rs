@@ -200,6 +200,11 @@ impl Store {
         StreamStore::open_staging(&slot, limit.saturating_mul(4))
     }
 
+    pub fn storage_pause_directory(&self) -> Result<kvalah_storage::Directory> {
+        self.verify()?;
+        kvalah_storage::Directory::open(self.profile.path())
+    }
+
     pub fn training_outbox(&self) -> Result<FileOutbox> {
         self.verify()?;
         FileOutbox::open(&ensure_child(

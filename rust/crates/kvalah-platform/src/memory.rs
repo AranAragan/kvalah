@@ -1,5 +1,19 @@
 use std::io;
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires a physical Apple Silicon Mac with an internal battery"]
+fn apple_battery_reports_the_internal_charge() {
+    let activity = apple_activity();
+    assert!(activity.on_battery.is_some());
+    let percentage = activity.battery_pct.unwrap();
+    assert!((0.0..=100.0).contains(&percentage));
+    println!(
+        "battery_pct={percentage} on_battery={:?}",
+        activity.on_battery
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnifiedPressure {
     Normal,
@@ -18,6 +32,7 @@ pub struct UnifiedMemory {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppleActivity {
     pub on_battery: Option<bool>,
+    pub battery_pct: Option<f64>,
     pub idle_seconds: Option<f64>,
 }
 
@@ -34,10 +49,27 @@ pub fn apple_activity() -> AppleActivity {
     unsafe extern "C" {
         fn IOPSCopyPowerSourcesInfo() -> *const c_void;
         fn IOPSGetProvidingPowerSourceType(info: *const c_void) -> *const c_void;
+        fn IOPSCopyPowerSourcesList(info: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            info: *const c_void,
+            source: *const c_void,
+        ) -> *const c_void;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(object: *const c_void);
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(value: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetValue(value: *const c_void, number_type: isize, output: *mut i32) -> bool;
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            value: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
         fn CFStringGetCString(
             value: *const c_void,
             buffer: *mut c_char,
@@ -50,12 +82,64 @@ pub fn apple_activity() -> AppleActivity {
         fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
     }
 
+    fn battery_percentage(info: *const c_void) -> Option<f64> {
+        const UTF8: u32 = 0x0800_0100;
+        // SAFETY: info is the live IOPS snapshot held by the caller. The list
+        // owns its source handles and the dictionaries borrow the snapshot.
+        unsafe {
+            let sources = IOPSCopyPowerSourcesList(info);
+            if sources.is_null() {
+                return None;
+            }
+            let reading = (0..CFArrayGetCount(sources)).find_map(|index| {
+                let description =
+                    IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(sources, index));
+                if description.is_null() {
+                    return None;
+                }
+                let field = |name: &CStr| {
+                    let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+                    if key.is_null() {
+                        return std::ptr::null();
+                    }
+                    let value = CFDictionaryGetValue(description, key);
+                    CFRelease(key);
+                    value
+                };
+                let kind = field(c"Type");
+                let mut label = [0; 32];
+                if kind.is_null()
+                    || CFGetTypeID(kind) != CFStringGetTypeID()
+                    || CFStringGetCString(kind, label.as_mut_ptr(), 32, UTF8) == 0
+                    || CStr::from_ptr(label.as_ptr()) != c"InternalBattery"
+                {
+                    return None;
+                }
+                let number = |name| {
+                    let field = field(name);
+                    let mut number = 0;
+                    // kCFNumberSInt32Type = 3
+                    (!field.is_null()
+                        && CFGetTypeID(field) == CFNumberGetTypeID()
+                        && CFNumberGetValue(field, 3, &mut number))
+                    .then_some(number)
+                };
+                let current = number(c"Current Capacity")?;
+                let full = number(c"Max Capacity")?;
+                (full > 0 && (0..=full).contains(&current))
+                    .then(|| 100.0 * f64::from(current) / f64::from(full))
+            });
+            CFRelease(sources);
+            reading
+        }
+    }
+
     // SAFETY: IOPS returns a retained snapshot and a borrowed string. Read the
     // string before releasing the snapshot. CoreGraphics reports aggregate idle time.
     unsafe {
         let info = IOPSCopyPowerSourcesInfo();
-        let on_battery = if info.is_null() {
-            None
+        let (on_battery, battery_pct) = if info.is_null() {
+            (None, None)
         } else {
             let kind = IOPSGetProvidingPowerSourceType(info);
             let mut buffer = [0; 32];
@@ -70,13 +154,15 @@ pub fn apple_activity() -> AppleActivity {
             } else {
                 None
             };
+            let battery = battery_percentage(info);
             CFRelease(info);
-            value
+            (value, battery)
         };
         // Combined session state and any input event, as defined by CoreGraphics.
         let idle = CGEventSourceSecondsSinceLastEventType(0, u32::MAX);
         AppleActivity {
             on_battery,
+            battery_pct,
             idle_seconds: (idle.is_finite() && idle >= 0.0).then_some(idle),
         }
     }

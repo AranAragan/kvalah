@@ -13,27 +13,54 @@ pub fn local_listener(_address: SocketAddrV4) -> io::Result<Option<ListenerProce
 
 #[cfg(windows)]
 pub fn local_listener(address: SocketAddrV4) -> io::Result<Option<ListenerProcess>> {
+    local_endpoint(address, None)
+}
+
+/// Identify the server side of an already connected loopback socket before
+/// sending a request. A listener lookup alone cannot bind an accepted socket.
+#[cfg(windows)]
+pub fn local_connection(
+    server: SocketAddrV4,
+    client: SocketAddrV4,
+) -> io::Result<Option<ListenerProcess>> {
+    local_endpoint(server, Some(client))
+}
+
+#[cfg(not(windows))]
+pub fn local_connection(
+    _server: SocketAddrV4,
+    _client: SocketAddrV4,
+) -> io::Result<Option<ListenerProcess>> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn local_endpoint(
+    address: SocketAddrV4,
+    peer: Option<SocketAddrV4>,
+) -> io::Result<Option<ListenerProcess>> {
     use std::{net::Ipv4Addr, ptr};
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
-        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER},
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_CONNECTIONS,
+            TCP_TABLE_OWNER_PID_LISTENER,
+        },
         Networking::WinSock::AF_INET,
     };
 
-    if !address.ip().is_loopback() {
+    if !address.ip().is_loopback() || peer.is_some_and(|socket| !socket.ip().is_loopback()) {
         return Ok(None);
     }
+    let class = if peer.is_some() {
+        TCP_TABLE_OWNER_PID_CONNECTIONS
+    } else {
+        TCP_TABLE_OWNER_PID_LISTENER
+    };
     let mut bytes = 0u32;
     // SAFETY: the documented size query only writes to bytes.
     let status = unsafe {
-        GetExtendedTcpTable(
-            ptr::null_mut(),
-            &mut bytes,
-            0,
-            u32::from(AF_INET),
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
+        GetExtendedTcpTable(ptr::null_mut(), &mut bytes, 0, u32::from(AF_INET), class, 0)
     };
     if status != ERROR_INSUFFICIENT_BUFFER {
         return Err(io::Error::from_raw_os_error(status as i32));
@@ -49,7 +76,7 @@ pub fn local_listener(address: SocketAddrV4) -> io::Result<Option<ListenerProces
             &mut bytes,
             0,
             u32::from(AF_INET),
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         )
     };
@@ -64,12 +91,19 @@ pub fn local_listener(address: SocketAddrV4) -> io::Result<Option<ListenerProces
     }
     let mut owner = None;
     let (rows, _) = table[1..].as_chunks::<6>();
+    let port = |raw: u32| u16::from_be_bytes(raw.to_ne_bytes()[..2].try_into().unwrap());
     for row in rows.iter().take(count) {
         let ip = Ipv4Addr::from(row[1].to_ne_bytes());
-        let [first, second, ..] = row[2].to_ne_bytes();
-        if u16::from_be_bytes([first, second]) == address.port()
-            && (ip == *address.ip() || ip.is_unspecified())
-        {
+        let matching = match peer {
+            Some(peer) => {
+                row[0] == MIB_TCP_STATE_ESTAB as u32
+                    && ip == *address.ip()
+                    && Ipv4Addr::from(row[3].to_ne_bytes()) == *peer.ip()
+                    && port(row[4]) == peer.port()
+            }
+            None => ip == *address.ip() || ip.is_unspecified(),
+        };
+        if port(row[2]) == address.port() && matching {
             if owner.is_some_and(|previous| previous != row[5]) {
                 return Ok(None);
             }
@@ -140,6 +174,16 @@ fn loopback_listener_is_bound_to_the_actual_process() {
     let process = local_listener(address).unwrap().unwrap();
     assert_eq!(process.pid, std::process::id());
     assert_ne!(process.created, 0);
+    let socket = std::net::TcpStream::connect(address).unwrap();
+    let (_accepted, remote) = listener.accept().unwrap();
+    let SocketAddr::V4(client) = remote else {
+        panic!("expected IPv4");
+    };
+    let connected = local_connection(address, client).unwrap().unwrap();
+    assert_eq!(connected.pid, process.pid);
+    assert_eq!(connected.created, process.created);
+    assert!(local_connection(address, address).unwrap().is_none());
+    drop(socket);
     drop(listener);
     assert!(local_listener(address).unwrap().is_none());
 }

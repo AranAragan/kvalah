@@ -8,7 +8,7 @@ use kvalah_security::Kc2Headers;
 use kvalah_transport::{
     CancellationToken,
     server::{Ingress, LocalServer, ServerCapacity, TransferSource},
-    traffic::{LinkObservation, LinkPayload},
+    traffic::{LinkObservation, LinkPayload, LinkTiming},
 };
 use serde_json::json;
 use std::{
@@ -363,6 +363,7 @@ impl Coordinator {
         traffic: Option<&kvalah_transport::traffic::TrafficController>,
     ) -> Result<Response<Bytes>> {
         use Route::*;
+        let started = Instant::now();
         let target = target(request.uri())?;
         let path = path(&target);
         if !path.starts_with("/v2/") {
@@ -468,9 +469,12 @@ impl Coordinator {
                 let input = body()?;
                 let pacer = traffic.cloned();
                 let clock = self.clock.clone();
+                let queued = Instant::now();
+                let dispatch_ms = queued.duration_since(started).as_millis() as u64;
                 // Session rotation and this check run on the same Store actor.
                 // Publish only while the authenticated session is still current.
                 self.read(move |tx| {
+                    let queue_ms = queued.elapsed().as_millis() as u64;
                     let enrolled = Device::get(tx, &device, false)?;
                     let session = enrolled.check_session(input["session_id"].as_str())?;
                     if let Some(pacer) = pacer
@@ -480,7 +484,9 @@ impl Coordinator {
                             input["control_rtt_ms"].as_u64(),
                         )
                     {
-                        let age = clock().abs_diff(stamp);
+                        let age = (i128::from(clock()) - i128::from(stamp))
+                            .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                            as i64;
                         let payload = input["received_payload_total"].as_u64().map_or(
                             LinkPayload::Delta(bytes),
                             |total| LinkPayload::Cumulative {
@@ -491,22 +497,33 @@ impl Coordinator {
                         let measured_age = input["control_age_ms"]
                             .as_u64()
                             .unwrap_or(ms.saturating_sub(rtt));
+                        let uncertainty = input["clock_uncertainty_ms"].as_u64();
                         pacer.observe_link(LinkObservation {
                             source: device.as_str(),
                             session,
                             signed_at_ms: stamp,
                             measurement_age: Duration::from_millis(
-                                age.saturating_add(measured_age),
+                                age.unsigned_abs()
+                                    .saturating_add(measured_age)
+                                    .saturating_add(uncertainty.unwrap_or_default()),
                             ),
                             rtt: Duration::from_millis(rtt),
                             interval: Duration::from_millis(ms),
                             payload,
+                            timing: LinkTiming {
+                                signed_timestamp_delta_ms: age,
+                                worker_control_age_ms: measured_age,
+                                worker_clock_sample_age_ms: input["clock_sample_age_ms"].as_u64(),
+                                worker_clock_uncertainty_ms: uncertainty,
+                                coordinator_queue_ms: queue_ms,
+                                coordinator_dispatch_ms: dispatch_ms,
+                            },
                         });
                     }
                     Ok(())
                 })
                 .await?;
-                json!({"ok":true})
+                json!({"ok":true,"server_time":self.now()})
             }
             Claim => self.claim(device, body()?).await?,
             EvaluationClaim => self.evaluation_claim(device, body()?).await?,

@@ -1,4 +1,5 @@
 {
+  "srv.internal": "内部エラーが発生しました。詳しくは診断情報を確認してください。",
   "devices.runtimeVerified": "ランタイム確認済み",
   "devices.runtimeUnknown": "ランタイム未確認",
   "devices.readyTasks": "タスク実行可能",

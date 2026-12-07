@@ -24,6 +24,77 @@ pub struct Moment {
     pub minute: u16,
 }
 
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn setup() -> (Governor, Moment, Sensors) {
+        let policy = Policy {
+            only_ac: false,
+            gpu_target_pct: 0,
+            ..Policy::default()
+        };
+        let mut governor = Governor::new(policy, Ledger::default()).unwrap();
+        governor.enable_locally(true);
+        let now = Moment {
+            wall_ms: 100_000,
+            monotonic_ms: 50_000,
+            day: 1,
+            minute: 60,
+        };
+        let sensors = Sensors {
+            on_battery: Some(false),
+            ram_observed_at: Some(now.wall_ms),
+            ram_available_bytes: Some(2 * GIB),
+            idle_s: Some(600.0),
+            game: Some(false),
+            ..Sensors::default()
+        };
+        (governor, now, sensors)
+    }
+
+    #[test]
+    fn each_payload_size_obeys_the_exact_available_memory_boundary() {
+        let (mut governor, now, mut sensors) = setup();
+        for chunk in [16_u64, 32, 256, 512] {
+            let buffer = (8 << 20) + 4 * (chunk << 10);
+            for (extra, allowed) in [(-1, false), (0, true), (1, true)] {
+                sensors.ram_available_bytes = Some((2 * GIB + buffer).saturating_add_signed(extra));
+                governor.set_sensors(sensors.clone());
+                assert!(governor.transfer_decision(now, 0).run);
+                assert_eq!(governor.transfer_decision(now, buffer).run, allowed);
+                assert_eq!(governor.transfer_buffer_limit(now) >= buffer, allowed);
+            }
+        }
+        sensors.ram_observed_at = Some(now.wall_ms - 20_001);
+        governor.set_sensors(sensors);
+        assert_eq!(
+            governor.transfer_decision(now, 1 << 20).reason,
+            Some(Reason::SensorUnavailableMemory)
+        );
+        assert_eq!(governor.transfer_buffer_limit(now), 0);
+    }
+
+    #[test]
+    fn a_configured_battery_floor_requires_a_valid_battery_percentage() {
+        let (mut governor, now, mut sensors) = setup();
+        sensors.on_battery = Some(true);
+        for (level, reason) in [
+            (None, Some(Reason::SensorUnavailablePower)),
+            (Some(101.0), Some(Reason::SensorUnavailablePower)),
+            (
+                Some(governor.policy().battery_floor_pct - 1.0),
+                Some(Reason::BatteryFloor),
+            ),
+            (Some(governor.policy().battery_floor_pct), None),
+        ] {
+            sensors.battery_pct = level;
+            governor.set_sensors(sensors.clone());
+            assert_eq!(governor.transfer_decision(now, 0).reason, reason);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -415,16 +486,28 @@ impl Governor {
         if required == 0 {
             return None;
         }
-        let ram = self
-            .sensors
-            .ram_available_bytes
-            .zip(self.sensors.ram_observed_at)
-            .filter(|(_, t)| at.wall_ms.checked_sub(*t).is_some_and(|age| age <= 20_000));
-        match ram {
+        match self.fresh_ram(at) {
             None => Some(Reason::SensorUnavailableMemory),
-            Some((free, _)) if free < required => Some(Reason::LowMemory),
+            Some(free) if free < required => Some(Reason::LowMemory),
             _ => None,
         }
+    }
+
+    fn fresh_ram(&self, at: Moment) -> Option<u64> {
+        self.sensors
+            .ram_available_bytes
+            .zip(self.sensors.ram_observed_at)
+            .filter(|(_, t)| at.wall_ms.checked_sub(*t).is_some_and(|age| age <= 20_000))
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Advisory upper bound for a metadata claim. Admission of each actual
+    /// part and ongoing resource ownership are checked independently.
+    pub fn transfer_buffer_limit(&self, at: Moment) -> u64 {
+        let reserve = (self.policy.min_free_ram_gib * GIB as f64).ceil() as u64;
+        self.fresh_ram(at)
+            .unwrap_or_default()
+            .saturating_sub(reserve)
     }
 
     fn block_reason(
@@ -469,10 +552,12 @@ impl Governor {
                 None => return Some(SensorUnavailablePower),
                 Some(false) => (),
             }
-        } else if s.on_battery == Some(true)
-            && s.battery_pct.is_some_and(|n| n < p.battery_floor_pct)
-        {
-            return Some(BatteryFloor);
+        } else if p.battery_floor_pct > 0.0 && s.on_battery != Some(false) {
+            match s.battery_pct.filter(|n| (0.0..=100.0).contains(n)) {
+                Some(level) if level < p.battery_floor_pct => return Some(BatteryFloor),
+                Some(_) if s.on_battery == Some(true) => (),
+                _ => return Some(SensorUnavailablePower),
+            }
         }
         if s.memory_pressure == Some(kvalah_scheduler::MemoryPressure::Critical) {
             return Some(MemoryPressure);

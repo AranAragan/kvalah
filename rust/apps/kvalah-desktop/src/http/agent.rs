@@ -6,10 +6,7 @@ use kvalah_agent::{
     tools::{Approval, BatchCompletion, ToolHost, ToolWorkspace},
     workspace::Workspace,
 };
-use kvalah_inference::{
-    Failure,
-    provider::{Dispatch, Provider},
-};
+use kvalah_inference::{Failure, provider::Provider};
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
 use std::{
@@ -256,32 +253,15 @@ impl TurnHost for Host<'_> {
         };
         self.events.profile.finished("resource_admission", waiting);
         let generating = self.events.profile.now();
-        let mut dispatch = Dispatch::Unsent;
-        let result = if let Some(lease) = permit.as_mut() {
-            // Each invocation, including reuse of a parked lease, must earn
-            // its own evidence. Never let a new dispatch inherit old proof.
-            lease
-                .record_execution(None)
-                .map_err(|_| to_turn(ApiError::internal(), self.events.app))?;
-            let mut observe = |execution| {
-                lease
-                    .record_execution(Some(execution))
-                    .map_err(|_| Failure::ModelStreamInterrupted)
-            };
-            self.provider
-                .generate_tracked(
-                    &request,
-                    self.events.model_cancel.clone(),
-                    output,
-                    &mut dispatch,
-                    Some(&mut observe),
-                )
-                .await
-        } else {
-            self.provider
-                .generate(&request, self.events.model_cancel.clone(), output)
-                .await
-        };
+        let (result, dispatch) = generation::generate_owned(
+            self.provider,
+            &request,
+            &self.events.model_cancel,
+            output,
+            permit.as_mut(),
+        )
+        .await
+        .map_err(|error| to_turn(error, self.events.app))?;
         self.events
             .profile
             .finished("provider_generation", generating);

@@ -1455,8 +1455,11 @@ impl DesktopCompute {
                 ("CONNECTING", worker["last_error"].as_str())
             } else if let Some(reason) = worker["transfer_blocking_reason"].as_str() {
                 ("PAUSED", Some(reason))
-            } else if worker["storage_admission"]["reason"] == "STORAGE_PART_WINDOW" {
-                ("PAUSED", Some("STORAGE_PART_WINDOW"))
+            } else if let Some(
+                reason @ ("STORAGE_PART_WINDOW" | "STORAGE_PAYLOAD_MEMORY" | "TRAFFIC_CAP"),
+            ) = worker["storage_admission"]["reason"].as_str()
+            {
+                ("PAUSED", Some(reason))
             } else {
                 (
                     worker["state"].as_str().unwrap_or("READY"),

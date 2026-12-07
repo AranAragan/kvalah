@@ -77,10 +77,10 @@ pub async fn complete(
     let endpoint = settings::endpoint(&config);
     let base = endpoint.base.clone();
     let provider = Provider::open(endpoint).map_err(|_| TurnError::message("Invalid provider"))?;
-    let permit = if remote {
+    let mut permit = if remote {
         None
     } else {
-        generation::local_permit(app, &base, cancel, Workload::AgentTask)
+        generation::provider_permit(app, &base, &provider, cancel, Workload::AgentTask)
             .await
             .map_err(|error| TurnError::message(error.message(app)))?
     };
@@ -105,8 +105,13 @@ pub async fn complete(
             reason,
         })
     };
-    let (result, output) = tokio::join!(provider.generate(&request, cancel.clone(), send), output);
-    generation::release(permit, result.is_ok())
+    let (result, output) = tokio::join!(
+        generation::generate_owned(&provider, &request, cancel, send, permit.as_mut()),
+        output
+    );
+    let (result, dispatch) = result.map_err(|error| TurnError::message(error.message(app)))?;
+    generation::release_provider(permit, &provider, dispatch)
+        .await
         .map_err(|error| TurnError::message(error.message(app)))?;
     let minutes = config["modelResponseTimeoutMinutes"].as_u64().unwrap_or(10) as u32;
     result
@@ -336,15 +341,30 @@ async fn execute(
                 let provider = &provider;
                 let base = &base;
                 async move {
-                    let permit = if remote {
+                    let mut permit = if remote {
                         None
                     } else {
-                        generation::local_permit(app, base, cancel, Workload::AgentTask)
-                            .await
-                            .map_err(|e| TurnError::message(e.message(app)))?
+                        generation::provider_permit(
+                            app,
+                            base,
+                            provider,
+                            cancel,
+                            Workload::AgentTask,
+                        )
+                        .await
+                        .map_err(|e| TurnError::message(e.message(app)))?
                     };
-                    let result = provider.generate(&input, cancel.clone(), output).await;
-                    generation::release(permit, result.is_ok())
+                    let (result, dispatch) = generation::generate_owned(
+                        provider,
+                        &input,
+                        cancel,
+                        output,
+                        permit.as_mut(),
+                    )
+                    .await
+                    .map_err(|e| TurnError::message(e.message(app)))?;
+                    generation::release_provider(permit, provider, dispatch)
+                        .await
                         .map_err(|e| TurnError::message(e.message(app)))?;
                     result.map_err(|e| {
                         TurnError::message(super::ApiError::model(e, minutes as u32).message(app))

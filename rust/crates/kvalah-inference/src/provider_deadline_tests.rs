@@ -1,4 +1,6 @@
-use super::{Dispatch, Endpoint, Kind, Provider, llama_slots_idle, ollama_models};
+use super::{
+    Dispatch, DispatchEvidence, Endpoint, Kind, Provider, llama_slots_idle, ollama_models,
+};
 use crate::{Failure, Invocation};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
@@ -267,4 +269,147 @@ async fn cancellation_before_dispatch_and_after_terminal_have_distinct_ownership
     assert_eq!(result, Err(Failure::ModelCancelled));
     assert!(dispatch == Dispatch::Terminal);
     job.abort();
+}
+
+#[tokio::test]
+async fn dispatch_intent_precedes_post_and_a_role_frame_does_not_prove_execution() {
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let (url, server) = fixture({
+        let saved = saved.clone();
+        let accepted = accepted.clone();
+        move |_| {
+            assert!(matches!(
+                saved.lock().unwrap().as_slice(),
+                [DispatchEvidence::Intent(_)]
+            ));
+            accepted.notify_one();
+            async {
+                let frame = Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                )));
+                let stream = futures_util::stream::once(async { frame });
+                let stream =
+                    futures_util::StreamExt::chain(stream, futures_util::stream::pending());
+                Response::new(StreamBody::new(stream).boxed_unsync())
+            }
+        }
+    })
+    .await;
+    let provider = provider(Kind::Openai, url, false);
+    let stop = CancellationToken::new();
+    let (send, mut receive) = mpsc::channel(1);
+    let mut dispatch = Dispatch::Unsent;
+    let mut persist = |phase| {
+        saved.lock().unwrap().push(phase);
+        Ok(())
+    };
+    let input = input();
+    let (result, ()) = tokio::join!(
+        provider.generate_tracked(
+            &input,
+            stop.clone(),
+            send,
+            &mut dispatch,
+            Some(&mut persist)
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            stop.cancel();
+        }
+    );
+    assert_eq!(result, Err(Failure::ModelCancelled));
+    assert_eq!(dispatch, Dispatch::Unconfirmed);
+    assert!(receive.try_recv().is_err());
+    assert!(
+        matches!(saved.lock().unwrap().as_slice(), [DispatchEvidence::Intent(intent),DispatchEvidence::Accepted(accepted)]
+            if intent == accepted && intent.instance.is_none())
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_ambiguous_400_mentioning_stream_options_never_retries_dispatch() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (url, server) = fixture({
+        let attempts = attempts.clone();
+        move |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async {
+                full(
+                    StatusCode::BAD_REQUEST,
+                    "execution failed after receiving stream_options",
+                )
+            }
+        }
+    })
+    .await;
+    let (send, _) = mpsc::channel(1);
+    let mut dispatch = Dispatch::Unsent;
+    let result = provider(Kind::Openai, url, false)
+        .generate_tracked(
+            &input(),
+            CancellationToken::new(),
+            send,
+            &mut dispatch,
+            None,
+        )
+        .await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(result, Err(Failure::ModelProviderError));
+    assert_eq!(dispatch, Dispatch::Unconfirmed);
+    server.abort();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn bound_http_requires_the_connected_process_instance_before_dispatch() {
+    use super::{LocalExecution, dispatch};
+    use std::net::SocketAddrV4;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (url, server) = fixture({
+        let requests = requests.clone();
+        move |_| {
+            requests.fetch_add(1, Ordering::Relaxed);
+            async { full(StatusCode::OK, "fixture") }
+        }
+    })
+    .await;
+    let address: SocketAddrV4 = url.trim_start_matches("http://").parse().unwrap();
+    let owner = kvalah_platform::local_listener(address).unwrap().unwrap();
+    let instance = LocalExecution {
+        address,
+        pid: owner.pid,
+        created: owner.created,
+        kind: Kind::Openai,
+    };
+    let post = || {
+        reqwest::Client::new()
+            .post(&url)
+            .json(&input())
+            .build()
+            .unwrap()
+    };
+    let headers = hyper::HeaderMap::new();
+    let replaced = LocalExecution {
+        created: owner.created + 1,
+        ..instance
+    };
+    assert!(matches!(
+        dispatch::bound(post(), &headers, replaced, || panic!("replaced instance")).await,
+        Err(Failure::ModelConnectionLost)
+    ));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    let mut response = dispatch::bound(post(), &headers, instance, || {
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.chunk().await.unwrap().unwrap(), "fixture");
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    server.abort();
 }

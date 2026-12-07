@@ -97,6 +97,7 @@ fn platform_sensors() -> Sensors {
     Sensors {
         on_battery: activity.on_battery,
         idle_s: activity.idle_seconds,
+        battery_pct: activity.battery_pct,
         memory_pressure: ram.map(|m| match m.pressure {
             UnifiedPressure::Normal => MemoryPressure::Normal,
             UnifiedPressure::Warning => MemoryPressure::Warning,

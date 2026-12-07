@@ -1,5 +1,12 @@
 //! Native authenticated peer requests terminate at a configured loopback model server.
 use crate::peer::{PeerFuture, PeerResponse, WorkloadRequest, error, response};
+use crate::{
+    Failure,
+    provider::{
+        Dispatch, DispatchEvidence, Endpoint, Kind, ObserveExecution, Provider, StreamState,
+        dispatch::{Attempt, Upstream},
+    },
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::{
@@ -11,7 +18,6 @@ use serde_json::json;
 use std::{
     future::Future,
     io,
-    net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -28,10 +34,11 @@ const LINE_LIMIT: usize = 2 << 20;
 /// Dropping a permit prior to a positive terminal observation must preserve
 /// the Desktop owner's fencing semantics for an unconfirmed engine.
 pub trait Permit: Send {
-    fn complete(
-        self: Box<Self>,
-        terminal_observed: bool,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    fn record(&mut self, _evidence: DispatchEvidence) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn complete(self: Box<Self>, dispatch: Dispatch) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 pub type AcquirePermit = Arc<
@@ -43,13 +50,12 @@ pub type AcquirePermit = Arc<
 #[derive(Clone)]
 pub struct LoopbackProxy {
     endpoint: Url,
-    key: Option<header::HeaderValue>,
-    client: reqwest::Client,
+    provider: Provider,
 }
 
 impl LoopbackProxy {
-    pub fn new(endpoint: &str, key: &str) -> io::Result<Self> {
-        let endpoint = Url::parse(endpoint).map_err(io::Error::other)?;
+    pub fn new(config: Endpoint) -> io::Result<Self> {
+        let endpoint = Url::parse(&config.base).map_err(io::Error::other)?;
         let valid_host = match endpoint.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -62,30 +68,19 @@ impl LoopbackProxy {
             || endpoint.password().is_some()
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
+            || !config.peer_token.is_empty()
         {
             return Err(io::Error::other(
                 "peer workloads require a configured loopback provider",
             ));
         }
-        let client = reqwest::Client::builder()
-            .resolve("localhost", SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(io::Error::other)?;
-        let key = if key.is_empty() {
-            None
-        } else {
-            let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
-                .map_err(io::Error::other)?;
-            value.set_sensitive(true);
-            Some(value)
-        };
-        Ok(Self {
-            endpoint,
-            key,
-            client,
-        })
+        let provider = Provider::open_peer_upstream(config)
+            .map_err(|_| io::Error::other("invalid local provider"))?;
+        Ok(Self { endpoint, provider })
+    }
+
+    pub fn provider(&self) -> &Provider {
+        &self.provider
     }
 
     pub fn run(&self, request: WorkloadRequest, acquire: Option<AcquirePermit>) -> PeerFuture {
@@ -140,15 +135,12 @@ impl LoopbackProxy {
             }
             Err(_) => return deadline_error(request.generation),
         };
-        let mut outgoing = self
-            .client
-            .request(request.method, target)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(body);
-        if let Some(key) = self.key.clone() {
-            outgoing = outgoing.header(header::AUTHORIZATION, key);
-        }
-        let permit = if request.generation {
+        let mut outgoing = reqwest::Request::new(request.method, target);
+        outgoing
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+        *outgoing.body_mut() = Some(body.into());
+        let mut permit = if request.generation {
             let Some(acquire) = acquire else {
                 return unavailable();
             };
@@ -160,11 +152,26 @@ impl LoopbackProxy {
         } else {
             None
         };
-        let upstream = match timeout_at(request.deadline, outgoing.send()).await {
+        let mut attempt = Attempt::default();
+        let dispatched = {
+            let mut persist = |evidence| permit.as_mut().expect("tracked request").record(evidence);
+            let mut observer: Option<ObserveExecution<'_>> = if request.generation {
+                Some(&mut persist)
+            } else {
+                None
+            };
+            timeout_at(
+                request.deadline,
+                self.provider
+                    .send_http(outgoing, &mut attempt, &mut observer),
+            )
+            .await
+        };
+        let upstream = match dispatched {
             Ok(Ok(upstream)) => upstream,
             other => {
                 if let Some(permit) = permit {
-                    permit.complete(false).await;
+                    permit.complete(attempt.status).await;
                 }
                 return match other {
                     Err(_) => deadline_error(request.generation),
@@ -184,6 +191,7 @@ impl LoopbackProxy {
             output,
             request.deadline,
             permit,
+            attempt,
             request.path == "chat/completions",
         ));
         Response::builder()
@@ -228,26 +236,19 @@ impl Body for Stream {
 struct Terminal {
     line: Vec<u8>,
     invalid: bool,
-    openai: bool,
-    done: bool,
+    state: StreamState,
 }
 
 impl Terminal {
     fn observe(&mut self, chunk: &[u8]) {
-        if self.done {
+        if self.state.terminal {
             return;
         }
         for byte in chunk {
             if *byte == b'\n' {
                 if !self.invalid {
-                    let line = self.line.trim_ascii();
-                    self.done = if self.openai {
-                        line == b"data: [DONE]"
-                    } else {
-                        serde_json::from_slice::<serde_json::Value>(line)
-                            .is_ok_and(|v| v["done"] == true)
-                    };
-                    if self.done {
+                    let _ = self.state.parse(&self.line);
+                    if self.state.terminal {
                         break;
                     }
                 }
@@ -263,18 +264,22 @@ impl Terminal {
 }
 
 async fn pump(
-    mut upstream: reqwest::Response,
+    mut upstream: Upstream,
     output: mpsc::Sender<io::Result<Bytes>>,
     deadline: Instant,
-    permit: Option<Box<dyn Permit>>,
+    mut permit: Option<Box<dyn Permit>>,
+    mut attempt: Attempt,
     openai: bool,
 ) {
     let mut terminal = Terminal {
         line: Vec::new(),
         invalid: false,
-        openai,
-        done: false,
+        state: StreamState::new(
+            if openai { Kind::Openai } else { Kind::Ollama },
+            std::time::Instant::now(),
+        ),
     };
+    let successful = upstream.status().is_success();
     let mut failure = None;
     loop {
         let next = tokio::select! {
@@ -285,8 +290,23 @@ async fn pump(
         match next {
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => {
-                if permit.is_some() {
+                if successful && let Some(permit) = permit.as_mut() {
                     terminal.observe(&chunk);
+                    let mut persist = |evidence| permit.record(evidence);
+                    let mut observer: Option<ObserveExecution<'_>> = Some(&mut persist);
+                    let recorded = if terminal.state.terminal {
+                        attempt.terminal(&mut observer)
+                    } else if terminal.state.executing {
+                        attempt.observed(&mut observer)
+                    } else {
+                        Ok(())
+                    };
+                    if recorded.is_err() {
+                        failure = Some(io::Error::other(
+                            "peer execution state could not be recorded",
+                        ));
+                        break;
+                    }
                 }
                 if !matches!(
                     timeout_at(deadline, output.send(Ok(chunk))).await,
@@ -314,7 +334,7 @@ async fn pump(
     }
     drop(upstream);
     if let Some(permit) = permit {
-        permit.complete(terminal.done).await;
+        permit.complete(attempt.status).await;
     }
     if let Some(error) = failure {
         // Closing the response on a failed stream is mandatory even for a

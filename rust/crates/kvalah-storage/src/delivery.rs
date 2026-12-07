@@ -15,6 +15,11 @@ pub const MAX_JOB_MS: u64 = 4 * 60 * 60 * 1000;
 const MAX_SIGNED_PARTS: u64 = 4096;
 const PROBE_PART_BYTES: u64 = 64 << 10;
 
+/// Fixed working allowance plus the copies belonging to one in-flight part.
+pub fn part_buffer_bytes(chunk_bytes: u64) -> u64 {
+    (8 << 20) + 4 * chunk_bytes
+}
+
 pub fn part_time_ms(bytes: u64, bytes_per_second: u64, overhead_ms: u64) -> u64 {
     bytes
         .saturating_mul(1000)

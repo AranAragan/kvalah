@@ -2,13 +2,14 @@ use super::{ApiError, ApiResult, App, Body, body, clock, generation, ok, setting
 use crate::ownership::Lease;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use kvalah_inference::{
+    Failure,
     lan::{self, Announcement, Discovery, LinkType, Modes},
     peer::{
         self, OBSERVATION_AUTHORITY_FIELDS, PeerClient, PeerConfig, PeerIdentity, PeerListener,
         PeerProvider, PeerService, PeerWorkloads, RegisteredPeer, WorkloadRequest,
     },
     peer_proxy::{AcquirePermit, LoopbackProxy, Permit},
-    provider::Provider,
+    provider::{Dispatch, DispatchEvidence, Provider},
 };
 use kvalah_scheduler::Workload;
 use serde_json::{Value, json};
@@ -34,12 +35,22 @@ struct Surface {
 
 struct PeerPermit {
     lease: Option<Lease>,
+    provider: Provider,
 }
 
 impl Permit for PeerPermit {
-    fn complete(self: Box<Self>, terminal: bool) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn record(&mut self, evidence: DispatchEvidence) -> Result<(), Failure> {
+        if let Some(lease) = self.lease.as_mut() {
+            lease
+                .record_dispatch(evidence)
+                .map_err(|_| Failure::ModelStreamInterrupted)?;
+        }
+        Ok(())
+    }
+
+    fn complete(self: Box<Self>, dispatch: Dispatch) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            let _ = generation::release(self.lease, terminal);
+            let _ = generation::release_provider(self.lease, &self.provider, dispatch).await;
         })
     }
 }
@@ -62,7 +73,8 @@ impl PeerWorkloads for Surface {
         };
         let config = app.runtime.lock().expect("Desktop state").settings.clone();
         let endpoint = settings::endpoint(&config);
-        let Ok(proxy) = LoopbackProxy::new(&endpoint.base, &endpoint.api_key) else {
+        let base = endpoint.base.clone();
+        let Ok(proxy) = LoopbackProxy::new(endpoint) else {
             return Box::pin(async {
                 peer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -70,23 +82,27 @@ impl PeerWorkloads for Surface {
                 )
             });
         };
-        let base = endpoint.base;
+        let provider = proxy.provider().clone();
         let acquire: AcquirePermit = Arc::new(move |deadline| {
             let app = app.clone();
-            let config = config.clone();
             let base = base.clone();
+            let provider = provider.clone();
             Box::pin(async move {
-                Provider::open(settings::endpoint(&config))
-                    .map_err(|_| io::Error::other("invalid provider"))?;
                 let token = CancellationToken::new();
                 let lease = tokio::time::timeout_at(
                     deadline,
-                    generation::local_permit(&app, &base, &token, Workload::DistributedInference),
+                    generation::provider_permit(
+                        &app,
+                        &base,
+                        &provider,
+                        &token,
+                        Workload::DistributedInference,
+                    ),
                 )
                 .await
                 .map_err(io::Error::other)?
                 .map_err(|_| io::Error::other("resource unavailable"))?;
-                let permit: Box<dyn Permit> = Box::new(PeerPermit { lease });
+                let permit: Box<dyn Permit> = Box::new(PeerPermit { lease, provider });
                 Ok(permit)
             })
         });

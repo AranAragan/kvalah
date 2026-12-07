@@ -1,4 +1,5 @@
 {
+  "srv.internal": "发生内部错误。请查看诊断信息。",
   "devices.runtimeVerified": "运行环境已验证",
   "devices.runtimeUnknown": "运行环境未确认",
   "devices.readyTasks": "可接受任务",

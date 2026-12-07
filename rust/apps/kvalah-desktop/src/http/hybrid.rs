@@ -3,12 +3,44 @@ use hyper::Response;
 use kvalah_agent::workspace::Workspace;
 use kvalah_inference::provider::{Endpoint, Kind, Provider};
 use kvalah_scheduler::Workload;
+use kvalah_storage::Directory;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+const CHECKPOINT: &str = "hybrid-last-run.json";
+const PARTIAL_LIMIT: usize = 1 << 20;
+
+struct Capture {
+    text: String,
+    truncated: bool,
+    stats: Value,
+}
+
+impl Capture {
+    fn content(&mut self, event: &Value) {
+        if self.truncated || event["type"] != "content" {
+            return;
+        }
+        let text = event["text"].as_str().unwrap_or_default();
+        let mut width = text.len().min(PARTIAL_LIMIT - self.text.len());
+        while !text.is_char_boundary(width) {
+            width -= 1;
+        }
+        self.text.push_str(&text[..width]);
+        self.truncated = width < text.len();
+    }
+}
+
+fn persist(directory: &Directory, record: &Value) -> ApiResult<()> {
+    let bytes = serde_json::to_vec(record).map_err(|_| ApiError::store_failed())?;
+    directory
+        .replace(CHECKPOINT, &bytes)
+        .map_err(|_| ApiError::store_failed())
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case", deny_unknown_fields)]
@@ -117,11 +149,21 @@ pub fn start(app: Arc<App>, wire: Value) -> ApiResult<Response<Body>> {
     let provider = Provider::open(endpoint).map_err(|e| ApiError::model(e, minutes as u32))?;
     let cancel = CancellationToken::new();
     let run = id()?;
+    let checkpoint = Directory::open(&app.profile).map_err(|_| ApiError::store_failed())?;
+    let route = if cloud.is_some() {
+        "simulated_cloud"
+    } else {
+        "local"
+    };
     {
         let mut runtime = app.runtime.lock().expect("Desktop state");
         if runtime.active.is_some() {
             return Err(ApiError::bad("busy.stopFirst"));
         }
+        persist(
+            &checkpoint,
+            &json!({"state":"running","runId":run,"route":route}),
+        )?;
         runtime.active = Some(generation::Run {
             id: run.clone(),
             chat: String::new(),
@@ -131,43 +173,64 @@ pub fn start(app: Arc<App>, wire: Value) -> ApiResult<Response<Body>> {
     let (send, recv) = mpsc::channel(16);
     let stop = cancel.clone();
     tokio::spawn(async move {
-        let route = if cloud.is_some() {
-            "simulated_cloud"
-        } else {
-            "local"
+        let mut captured = Capture {
+            text: String::new(),
+            truncated: false,
+            stats: Value::Null,
         };
-        let _ = send
-            .send(json!({"type":"start","runId":run,"route":route}))
-            .await;
-        let result=async{
-            let lease=if cloud.is_none(){generation::local_permit(&app,&base,&stop,Workload::Hybrid).await?}else{None};
-            let input=json!({"model":model,"messages":[{"role":"user","content":prompt}],
+        let result = async {
+            let model_error = |error| ApiError::model(error, minutes as u32);
+            generation::send_live(&send, &stop, json!({"type":"start","runId":run,"route":route}))
+                .await.map_err(model_error)?;
+            let mut lease = generation::provider_permit(&app, &base, &provider, &stop, Workload::Hybrid).await?;
+            let input = json!({"model":model,"messages":[{"role":"user","content":prompt}],
                 "options":{"context":context,"maxTokens":max_tokens,"temperature":0},"responseTimeoutMinutes":minutes});
-            let (emitter,mut frames)=mpsc::channel::<Value>(8);
-            let consume=async {
-                let mut stats=Value::Null;
-                while let Some(event)=frames.recv().await{
-                    if event["type"]=="done"{stats=event["stats"].clone();}
-                    else if send.send(event).await.is_err(){stop.cancel();break;}
+            let (emitter, mut frames) = mpsc::channel::<Value>(8);
+            let consume = async {
+                while let Some(event) = frames.recv().await {
+                    if event["type"] == "done" {
+                        captured.stats = event["stats"].clone();
+                    } else {
+                        captured.content(&event);
+                        if let Err(error) = generation::send_live(&send, &stop, event).await {
+                            stop.cancel();
+                            return Err(error);
+                        }
+                    }
                 }
-                stats
+                Ok(())
             };
-            let (result,stats)=tokio::join!(provider.generate(&input,stop.clone(),emitter),consume);
-            generation::release(lease,result.is_ok())?;
-            result.map_err(|error|ApiError::model(error,minutes as u32))?;
-            let charged=if let Some(cloud)=cloud{
+            let (result, delivered) = tokio::join!(
+                generation::generate_owned(&provider, &input, &stop, emitter, lease.as_mut()), consume
+            );
+            let (result, dispatch) = result?;
+            generation::release_provider(lease, &provider, dispatch).await?;
+            delivered.map_err(model_error)?;
+            result.map_err(model_error)?;
+            let stats = &captured.stats;
+            let charged = if let Some(cloud) = cloud {
                 let input=stats["promptTokens"].as_u64().ok_or_else(||ApiError::blocked("HYBRID_USAGE_UNAVAILABLE"))?;
                 let output=stats["tokens"].as_u64().ok_or_else(||ApiError::blocked("HYBRID_USAGE_UNAVAILABLE"))?;
                 cost(input,output,cloud.input_per_million_microusd,cloud.output_per_million_microusd)
                     .filter(|cost|*cost<=cloud.max_microusd).ok_or_else(||ApiError::blocked("HYBRID_BUDGET_EXCEEDED"))?
-            }else{0};
+            } else { 0 };
             Ok::<_,ApiError>(json!({"type":"done","route":route,"stats":stats,"chargedMicrousd":charged}))
         }.await;
-        app.runtime.lock().expect("Desktop state").active = None;
-        let event = result.unwrap_or_else(
+        let terminal = result.unwrap_or_else(
             |error| json!({"type":"error","message":error.message(&app),"code":error.code}),
         );
-        let _ = send.send(event).await;
+        let record = json!({"state":if terminal["type"] == "done" {"completed"} else {"interrupted"},
+            "runId":run,"route":route,"response":captured.text,
+            "responseTruncated":captured.truncated,"terminal":terminal});
+        let saved = tokio::task::spawn_blocking(move || persist(&checkpoint, &record)).await;
+        app.runtime.lock().expect("Desktop state").active = None;
+        let event = if matches!(saved, Ok(Ok(()))) {
+            terminal
+        } else {
+            let error = ApiError::store_failed();
+            json!({"type":"error","message":error.message(&app),"code":error.code})
+        };
+        generation::send_terminal(&send, event).await;
     });
     Ok(generation::stream_response(recv, cancel))
 }
