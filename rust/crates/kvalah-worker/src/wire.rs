@@ -366,16 +366,8 @@ impl Remote {
         self.json(Method::GET, path, None, true, stop).await
     }
 
-    pub async fn get_part(
-        &self,
-        path: &str,
-        bytes: usize,
-        read: Duration,
-        stop: &CancellationToken,
-    ) -> WireResult<Vec<u8>> {
-        self.read_signed_part(self.signed(Method::GET, path, &[])?, bytes, read, stop)
-            .await
-            .map(|(data, _)| data)
+    pub(super) fn part_request(&self, path: &str) -> WireResult<Request<RequestBody>> {
+        self.signed(Method::GET, path, &[])
     }
 
     pub fn storage_part_request(
@@ -384,7 +376,7 @@ impl Remote {
         grant: &str,
         request_id: Option<Sha256Digest>,
     ) -> WireResult<Request<RequestBody>> {
-        let mut request = self.signed(Method::GET, path, &[])?;
+        let mut request = self.part_request(path)?;
         request
             .headers_mut()
             .insert("x-kc-storage-grant", grant.parse().map_err(|_| invalid())?);

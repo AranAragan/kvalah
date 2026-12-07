@@ -525,7 +525,7 @@ async fn steps(
         if tool_mode != ToolMode::Chat && calls.is_empty() {
             let parsed = toolcalls::parse_text(row["content"].as_str().unwrap_or(""), &names);
             malformed = parsed.malformed;
-            if !parsed.calls.is_empty() && !(tool_mode == ToolMode::Text && malformed) {
+            if !(parsed.calls.is_empty() || tool_mode == ToolMode::Text && malformed) {
                 calls = parsed.calls;
                 row["content"] = json!(parsed.cleaned);
                 host.emit(json!({"type":"content","id":row["id"],"text":row["content"]}))

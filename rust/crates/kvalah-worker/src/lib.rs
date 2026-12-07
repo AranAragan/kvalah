@@ -1087,9 +1087,13 @@ impl Worker {
             .store
             .charge_transfer(bytes, Timestamp::try_from(now)?, limit)
             .await?;
-        self.charged_payload_bytes.store(used, Ordering::Release);
-        self.traffic_day.store(now / 86_400_000, Ordering::Release);
+        self.record_transfer_usage(used, now);
         Ok(())
+    }
+
+    fn record_transfer_usage(&self, used: u64, at: u64) {
+        self.charged_payload_bytes.store(used, Ordering::Release);
+        self.traffic_day.store(at / 86_400_000, Ordering::Release);
     }
 }
 

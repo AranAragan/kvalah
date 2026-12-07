@@ -1,5 +1,5 @@
-use crate::{Result, Worker, WorkerError, failure};
-use kvalah_core::ErrorCode;
+use crate::{Result, Worker, WorkerError, failure, wall_ms};
+use kvalah_core::{ErrorCode, Timestamp};
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::{Artifact, StreamLayout};
 use kvalah_transport::{CancellationToken, Diagnostic, TransportError};
@@ -91,21 +91,56 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let size = part.bytes as usize;
         let path = path.as_str();
-        let read = self
-            .remote
-            .data
-            .read(size, Duration::MAX, stop, |read| async move {
-                authority().map_err(wire_error)?;
-                self.authorize_transfer(part.bytes)
+        let read = self.remote.data.read_with_deadline(
+            size,
+            Duration::MAX,
+            stop,
+            |read, retry_deadline| async move {
+                let started = Instant::now();
+                let remaining = authority().map_err(wire_error)?;
+                let dispatch_before = started
+                    .checked_add(remaining)
+                    .unwrap_or(retry_deadline)
+                    .min(retry_deadline);
+                self.allow_transfer(part.bytes).map_err(wire_error)?;
+                let mut charge = self
+                    .store
+                    .storage_read_charge(part.bytes, dispatch_before.into_std(), stop)
+                    .map_err(|error| wire_error(error.into()))?;
+                let now = wall_ms();
+                let limit = self.traffic_capacity(&self.state.lock().unwrap());
+                let at = Timestamp::try_from(now).map_err(|error| wire_error(error.into()))?;
+                charge
+                    .reserve(at, limit)
                     .await
-                    .map_err(wire_error)?;
+                    .map_err(|error| wire_error(error.into()))?;
+                let used = charge
+                    .arm()
+                    .await
+                    .map_err(|error| wire_error(error.into()))?;
                 authority().map_err(wire_error)?;
-                let chunk = self.remote.get_part(path, size, read, stop).await?;
+                self.allow_transfer(0).map_err(wire_error)?;
+                if wall_ms() / 86_400_000 != now / 86_400_000 {
+                    return Err(TransportError::new(
+                        Diagnostic::ResponseTimeout,
+                        "UNAVAILABLE",
+                    ));
+                }
+                let request = self.remote.part_request(path)?;
+                charge
+                    .begin_http()
+                    .map_err(|error| wire_error(error.into()))?;
+                self.record_transfer_usage(used, now);
+                let (chunk, _) = self
+                    .remote
+                    .read_signed_part(request, size, read, stop)
+                    .await?;
                 if sha256(&chunk) != part.sha256 {
                     return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
                 }
                 Ok(chunk)
-            });
+            },
+        );
         with_live_authority(authority, read).await
     }
 }

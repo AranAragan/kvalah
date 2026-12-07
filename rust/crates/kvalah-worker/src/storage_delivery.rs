@@ -847,8 +847,7 @@ impl Worker {
                 let request=self.remote.storage_part_request(path,&grant.header,Some(request_id))?;
                 charge.begin_http().map_err(|error|wire_error(error.into()))?;
                 trace.handed_to_http=true;
-                self.charged_payload_bytes.store(used,Ordering::Release);
-                self.traffic_day.store(now/DAY_MS,Ordering::Release);
+                self.record_transfer_usage(used,now);
                 self.storage_delivery.update(|report| {
                     report.requests += 1;
                     report.event(json!({"event":"requested","index":index,"sequence":grant.grant.sequence,
