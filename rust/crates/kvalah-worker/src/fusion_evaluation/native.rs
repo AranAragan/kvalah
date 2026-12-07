@@ -1,6 +1,7 @@
 use super::*;
 use crate::{EvaluationSample, Phase};
 use kvalah_python::{NativeEvaluation, Supervisor};
+use kvalah_storage::EvaluationReservation;
 use kvalah_transport::CancellationToken;
 use serde::Deserialize;
 use std::{
@@ -157,6 +158,16 @@ struct Lease {
     reachable: AtomicBool,
 }
 
+fn evaluation_reservation(job: &Assignment, id: &AssignmentId) -> Result<EvaluationReservation> {
+    let f = job.manifest();
+    Ok(EvaluationReservation {
+        assignment_id: id.clone(),
+        assignment_sha256: sha256(&canonical(f)?),
+        generation: field(&f["lease_expires_at"])?,
+        expires_at: field(&f["expiration"])?,
+    })
+}
+
 impl Lease {
     fn new(worker: &Worker, expires: u64) -> Self {
         let deadline =
@@ -231,9 +242,8 @@ impl Worker {
     }
 
     pub(crate) async fn work_native_evaluation(&self, lane: &NativeLane) -> Result<u64> {
-        if let Some(outbox) = &self.evaluation_outbox
-            && !outbox.pending()?.is_empty()
-        {
+        let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
+        if outbox.recover_evaluation(self.remote.now())? || !outbox.pending()?.is_empty() {
             return Ok(500);
         }
         if !self.remote.evaluation.load(Ordering::Acquire) {
@@ -277,7 +287,7 @@ impl Worker {
                     } else {
                         error.code()
                     };
-                    let _ = self
+                    let released = self
                         .remote
                         .post(
                             &format!("{BASE}/{id}/release"),
@@ -285,6 +295,17 @@ impl Worker {
                             &self.stop,
                         )
                         .await;
+                    if let Ok(reply) = released
+                        && matches!(
+                            reply["status"].as_str(),
+                            Some("QUEUED" | "FAILED" | "RESTART_REQUIRED")
+                        )
+                        && self.session().is_ok_and(|active| active == session)
+                        && self.snapshot().python_pid.is_none()
+                    {
+                        outbox
+                            .cancel_evaluation_reservation(&evaluation_reservation(&job, &id)?)?;
+                    }
                 }
                 self.phase("ERROR_RECOVERABLE", None);
                 Err(error)
@@ -299,6 +320,7 @@ impl Worker {
         if !self.remote.evaluation.load(Ordering::Acquire) || !self.snapshot().delivery_ready {
             return Ok(false);
         }
+        outbox.recover_evaluation(self.remote.now())?;
         let Some(entry) = outbox.pending()?.into_iter().next() else {
             return Ok(false);
         };
@@ -325,6 +347,8 @@ impl Worker {
         session: &SessionId,
     ) -> Result<Option<OutboxEntry>> {
         let f = job.manifest();
+        let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
+        let reservation = evaluation_reservation(job, id)?;
         let started = Instant::now();
         let ack = self
             .remote
@@ -345,6 +369,18 @@ impl Worker {
         self.install_sensors(sample.sensors);
         let permit = self.reserve_evaluation(f, id, expires, lane.model.max_context)?;
         let lease = Lease::new(self, expires);
+        let reserved = lease.remaining(self).and_then(|_| {
+            outbox.reserve_evaluation(&reservation, self.remote.now())?;
+            Ok(())
+        });
+        if let Err(error) = reserved {
+            self.state
+                .lock()
+                .unwrap()
+                .governor
+                .release_quiesced(&permit);
+            return Err(error);
+        }
         let (result, ()) = tokio::join!(
             async {
                 let result = self
@@ -370,8 +406,7 @@ impl Worker {
             started.elapsed(),
             self.remote.now(),
         )?;
-        let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
-        self.journal_evaluation(outbox, job, id, record)
+        self.journal_evaluation(outbox, job, id, record, Some(&reservation))
     }
 
     async fn keep_evaluation(

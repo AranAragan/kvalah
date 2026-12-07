@@ -300,7 +300,7 @@
     return '<details class="kc-extra" data-expand="worker-connection"><summary>'+
       esc(fx('Диагностика соединения','Connection diagnostics'))+'</summary>'+kv(values)+'</details>';
   }
-  function advancedPolicy(){
+  function advancedPolicy(storageOnly){
     const p=S.policy;
     if(!p)return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+row(btn('feature-on',ct('feature.enable')))+
       plain(tx('powerNote'),'kc-caption')+'</details>';
@@ -310,18 +310,26 @@
     const select=(key,label,choices)=>'<label class="kc-field"><span>'+esc(label)+'</span><select data-pol="'+key+'">'+
       choices.map(([value,name])=>'<option value="'+esc(value)+'"'+(p[key]===value?' selected':'')+'>'+esc(name)+'</option>').join('')+'</select></label>';
     const quiet='<div class="kc-quiet"><label class="kc-check"><input type="checkbox" data-pol="quiet_hours.enabled"'+(p.quiet_hours.enabled?' checked':'')+'> '+esc(ct('quiet'))+'</label>'+
-      ['from','to'].map(k=>'<label>'+esc(ct('quiet.'+k))+' <input type="time" data-pol="quiet_hours.'+k+'" value="'+esc(p.quiet_hours[k])+'"></label>').join('')+'</div>';
-    return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+
-      slider('gpu_target_pct',ct('gpu'),p.profile==='full'?100:50)+slider('cpu_target_pct',ct('cpu'),100)+slider('daily_hours',ct('hours'),p.extended_hours?24:12,lang()==='ru'?' ч':' h')+
-      '<div class="kc-detail-grid">'+['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered','extended_hours'].map(checkbox).join('')+'</div>'+
-      '<div class="kc-detail-grid">'+input('idle_minutes',1,120)+input('min_free_ram_gib',0,256,.5)+input('temp_limit_c',50,95)+input('daily_traffic_mb',10,1000000,10)+
-      input('lan_traffic_mb',10,1000000,1,tx('lanTraffic'))+input('wan_traffic_mb',10,1000000,1,tx('wanTraffic'))+
+      ['from','to'].map(k=>'<label>'+esc(ct('quiet.'+k))+' <input type="time" data-pol="quiet_hours.'+k+'" value="'+esc(p.quiet_hours[k])+'"'+(!p.quiet_hours.enabled&&S.backend==='rust'?' disabled':'')+'></label>').join('')+'</div>';
+    const storageMemory=S.storage_memory;
+    const reserve=storageMemory?input('storage_free_ram_mib',1024,262144,1,tx('storageReserveInput'))+
+      plain(tx(storageMemory.source==='explicit_role_reserve'?'storageReserveExplicit':'storageReserveShared',
+        {amount:(storageMemory.reserve_bytes/1048576).toLocaleString(lang())}),'kc-caption'):'';
+    const targets=storageOnly?'':slider('gpu_target_pct',ct('gpu'),p.profile==='full'?100:50)+
+      slider('cpu_target_pct',ct('cpu'),p.profile==='full'?100:50)+slider('daily_hours',ct('hours'),p.profile==='full'&&p.extended_hours?24:12,lang()==='ru'?' ч':' h');
+    const residency=!storageOnly&&S.backend!=='rust'?
       select('runtime_mode',tx('residentPolicy'),[['cold',tx('residentCold')],['warm',tx('residentWarm')],['adaptive',tx('residentAdaptive')]])+
       input('runtime_idle_s',5,3600,1,tx('idleTimeout'))+
+      select('update_chunk_bytes',tx('chunkSize'),[256,512,1024,2048,4096].map(k=>[k*1024,k+' KiB'])):'';
+    return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+
+      targets+'<div class="kc-detail-grid">'+['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered',...(!storageOnly?['extended_hours']:[])].map(checkbox).join('')+'</div>'+
+      '<div class="kc-detail-grid">'+input('idle_minutes',1,120)+input('min_free_ram_gib',0,256,.5,tx('commonReserve'))+reserve+
+      (storageOnly?'':input('temp_limit_c',50,95))+input('daily_traffic_mb',10,1000000,1)+
+      input('lan_traffic_mb',10,1000000,1,tx('lanTraffic'))+input('wan_traffic_mb',10,1000000,1,tx('wanTraffic'))+
       select('activity_mode',tx('resourceMode'),[['cooperative',tx('cooperativeMode')],['strict',tx('strictMode')]])+
-      select('update_chunk_bytes',tx('chunkSize'),[256,512,1024,2048,4096].map(k=>[k*1024,k+' KiB']))+'</div>'+quiet+
-      plain(tx('powerNote'),'kc-caption')+(S.platform==='darwin'?plain(ct('pause_on_games')+' · '+tx('unsupported'),'kc-caption'):'')+
-      row(btn('full-profile',ct('profile.full'))+btn('diag',tx('diag'))+btn('expert-open',tx('expert'))+(S.link?btn('link-forget',tx('leave'))+btn('consent-revoke',ct('consent.revoke')):''))+
+      residency+'</div>'+quiet+
+      (storageOnly?'':plain(tx('powerNote'),'kc-caption'))+(S.platform==='darwin'?plain(ct('pause_on_games')+' · '+tx('unsupported'),'kc-caption'):'')+
+      row((storageOnly?'':btn('full-profile',ct('profile.full')))+btn('diag',tx('diag'))+btn('expert-open',tx('expert'))+(S.link?btn('link-forget',tx('leave'))+btn('consent-revoke',ct('consent.revoke')):''))+
       '<details data-expand="sensors"><summary>'+esc(tx('technicalDetails'))+'</summary>'+sensorsBlock()+measuredBlock()+'</details>'+msg('policy')+msg('diag')+'</details>';
   }
   function measuredBlock(){
@@ -356,7 +364,7 @@
     const storageOnly=S.capabilities?.storage_only||S.roles?.storage.consented&&!S.roles?.compute.consented;
     const profiles='<div class="kc-profiles">'+Object.entries(presets).map(([id,percent])=>
       '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(preset===id)+'"><strong>'+esc(tx(id))+'</strong>'+
-      esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small></button>').join('')+'</div>';
+      (storageOnly?'':esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small>')+'</button>').join('')+'</div>';
     const network=l?(S.lab?.info?.project_id===l.project_id?tx('laboratory'):tx('network')):tx('offline');
     const linkState=l?(stale?tx('stale'):l.device_state==='revoked'?tx('revoked'):
       S.roles&&S.manual_pause?tx('paused'):S.connection?.error?connectionReason(S.connection.error):
@@ -364,12 +372,12 @@
       tx(l.device_state==='active'?'authorised':'approval')):tx('offlineInfo');
     const last=S.worker?.transfer_progress;
     const contribution=storageOnly?
-      plain(last?.phase==='committed'?tx('storageLastTransfer',{bytes:fmtB(last.durable_bytes)}):tx('storageNoTransfer')):
+      plain(last?.phase==='committed'?tx('storageLastTransfer',{bytes:fmtB(last.durable_bytes)}):tx(l?'storageHistoryUnavailable':'storageNoTransfer')):
       scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
       plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption');
     return title(tx('contribution'),tx(storageOnly?'storageIntro':'contributionIntro'))+
       '<div class="kc-experience-grid"><div class="kc-stack">'+panel('',participationStatus()+msg('join'),'kc-hero')+
-      panel(tx('resources'),plain(tx('resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy())+'</div><div class="kc-stack">'+
+      panel(tx('resources'),plain(tx(storageOnly?'storageLimits':'resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy(storageOnly))+'</div><div class="kc-stack">'+
       panel(tx('stats'),contribution)+
       panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>'+connectionDetails())+
       '</div></div>'+computeAdministration();
@@ -394,15 +402,55 @@
     else content=labDevices();
     return header+tabs+content+'</details>';
   }
-  function collectPolicy(){
-    const p=JSON.parse(JSON.stringify(S.policy));
-    body().querySelectorAll('[data-pol]').forEach(el=>{
-      const k=el.dataset.pol;let v=el.type==='checkbox'?el.checked:el.type==='range'||el.type==='number'||k==='update_chunk_bytes'?Number(el.value):el.value;
-      if((k==='lan_traffic_mb'||k==='wan_traffic_mb')&&!el.value)v=null;
-      if(k.startsWith('quiet_hours.'))p.quiet_hours[k.slice(12)]=v;else p[k]=v;
-    });
-    if(p.daily_hours>(p.extended_hours?24:12))p.daily_hours=p.extended_hours?24:12;
-    return p;
+  const policyFlags=new Set(['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered','extended_hours']);
+  const policyNumbers=new Set(['gpu_target_pct','cpu_target_pct','daily_hours','idle_minutes','min_free_ram_gib','temp_limit_c',
+    'daily_traffic_mb','lan_traffic_mb','wan_traffic_mb','runtime_idle_s','update_chunk_bytes','storage_free_ram_mib']);
+  const optionalPolicyNumbers=new Set(['lan_traffic_mb','wan_traffic_mb','storage_free_ram_mib']);
+  const nodePolicyFields=new Set(['runtime_mode','runtime_idle_s','update_chunk_bytes']);
+  function policyPatch(input){
+    const {policy,backend}=S;
+    const key=input.dataset.pol;
+    if(!policy||(nodePolicyFields.has(key)&&backend==='rust')||
+      (key==='storage_free_ram_mib'&&backend!=='rust'))return;
+    let patch;
+    if(key==='quiet_hours.enabled'||key==='quiet_hours.from'||key==='quiet_hours.to'){
+      const {enabled,from,to}=policy.quiet_hours;
+      const name=key.slice('quiet_hours.'.length);
+      const quiet={enabled,from,to};
+      const value=name==='enabled'?input.checked:input.value;
+      if(quiet[name]===value)return;
+      quiet[name]=value;
+      patch={quiet_hours:quiet};
+    }else{
+      let value;
+      if(policyFlags.has(key))value=input.checked;
+      else if(policyNumbers.has(key)){
+        if(input.value===''){
+          if(!optionalPolicyNumbers.has(key)||input.validity?.badInput)throw new Error('INVALID_SCHEMA');
+          value=null;
+        }else{
+          value=Number(input.value);
+          if(!Number.isFinite(value))throw new Error('INVALID_SCHEMA');
+        }
+      }else if(key==='activity_mode'||key==='runtime_mode')value=input.value;
+      else return;
+      if((policy[key]??null)===value)return;
+      patch={[key]:value};
+      if(key==='extended_hours'&&!value&&policy.daily_hours>12)patch.daily_hours=12;
+      if(key==='min_free_ram_gib'&&policy.storage_free_ram_mib!=null&&
+        window.confirm(tx('storageReserveKeep',{amount:policy.storage_free_ram_mib}))){
+        patch.storage_free_ram_mib=policy.storage_free_ram_mib;
+      }
+    }
+    return {policy:patch,revision:policy.revision};
+  }
+  function savePolicyField(input){
+    if(busy)return;
+    let request;
+    try{request=policyPatch(input);}catch{
+      note('policy',friendly('INVALID_SCHEMA'),true);render(true);return;
+    }
+    if(request)return run(()=>call('policy',request),'policy');
   }
   // ---------- consent ----------
   function openDialog(kind,heading,markup,actions=''){
@@ -1620,7 +1668,7 @@
         render(true);
       }
       if(['fxLoopStart','fxLoopEnd','fxPasses','fxTrainingMode','fxContext','fxExperts','fxInner','fxTopK'].includes(t.id)){fusionEstimate=null;render(true);}
-      if(t.dataset.pol!==undefined){const p=collectPolicy();run(async()=>{lastResult.policy=null;await call('policy',{policy:p,revision:S.policy.revision});},'policy');}
+      if(t.dataset.pol!==undefined)return savePolicyField(t);
     };
     root().addEventListener('change',change);dialog().addEventListener('change',change);
     root().addEventListener('input',e=>{const t=e.target;if(t.id&&t.dataset.pol===undefined&&t.type!=='checkbox'&&t.id!=='kcPairing')form[t.id]=t.value;

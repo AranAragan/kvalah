@@ -25,8 +25,8 @@ pub use chunks::{ChunkPart, ChunkPlan, ChunkProgress, Chunks};
 pub use directory::Directory;
 pub use fence::{Backend, Profile, Selector, WriterLease};
 pub use outbox::{
-    Cursor, DeliveryState, DurableAck, ExpertCommit, FileOutbox, OutboxEntry, ReceiptState,
-    StepOutbox,
+    Cursor, DeliveryState, DurableAck, EvaluationReservation, ExpertCommit, FileOutbox,
+    OutboxEntry, ReceiptState, StepOutbox,
 };
 pub use replay::{PersistentReplay, ReplayContext};
 pub use schema::{FusionFeature, Migration, Store, catalog, logical_digest};

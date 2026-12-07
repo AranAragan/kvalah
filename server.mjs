@@ -888,7 +888,14 @@ const server=http.createServer(async(req,res)=>{
     }
     if(route==='/api/models'){
       const backend=provider(),published=fusionEnabled()?fusionLab.publishedModels():[];
-      const available=await backend.models().catch(e=>{if(!published.length)throw e;return [];});
+      let available;
+      try{available=await backend.models();}catch(e){
+        if(!published.length){
+          const unavailable=['MODEL_CONNECTION_LOST','ECONNREFUSED','ENETUNREACH'].includes(e.code);
+          return json(res,{error:tr(unavailable?'srv.modelConnect':'srv.modelCatalogue'),code:unavailable?'MODEL_CATALOG_UNREACHABLE':'MODEL_CATALOG_ERROR'},unavailable?503:502);
+        }
+        available=[];
+      }
       return json(res,{provider:backend.kind,label:backend.label,models:[...available,...published]});
     }
     if(route==='/api/health'){const backend=provider();return json(res,{provider:backend.kind,label:backend.label,...await backend.health()});}

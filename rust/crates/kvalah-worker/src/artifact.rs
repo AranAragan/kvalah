@@ -6,6 +6,9 @@ use kvalah_transport::{CancellationToken, Diagnostic, TransportError};
 use std::{fs::File, future::Future, io::Read, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
+#[cfg(test)]
+mod http_tests;
+
 pub(super) fn wire_error(error: WorkerError) -> TransportError {
     match error {
         WorkerError::Transport(error) => error,

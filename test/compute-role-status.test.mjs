@@ -4,14 +4,25 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const read = name => readFileSync(new URL('../public/'+name, import.meta.url), 'utf8');
+const controls=new Map(),requests=[];
+let keepReserve=false;
 const page = vm.createContext({
-  window:{kvI18n:{lang:'ru'}},
+  window:{kvI18n:{lang:'ru'},confirm:()=>keepReserve},
   localStorage:{getItem:()=>null},
-  document:{readyState:'loading', addEventListener(){}},
+  api:async(route,body)=>{requests.push({route,body:JSON.parse(JSON.stringify(body))});},
+  document:{readyState:'loading', addEventListener(){},getElementById(id){
+    if(!controls.has(id)){
+      const handlers={};
+      controls.set(id,{dataset:{},handlers,addEventListener:(name,handler)=>{handlers[name]=handler;},
+        querySelectorAll:()=>[]});
+    }
+    return controls.get(id);
+  }},
 });
 for(const file of ['compute-i18n.js','compute-experience-i18n.js']) vm.runInContext(read(file),page);
 vm.runInContext(read('compute.js').replace(/\}\)\(\);\s*$/u,
-  'window.testState=(value,old=false)=>{S=value;stale=old;return {status:participationStatus(),page:participate()};};})();'),page);
+  'window.testState=(value,old=false)=>{S=value;stale=old;return {status:participationStatus(),page:participate()};};'+
+  'window.testPolicy=value=>{S=value;refresh=async()=>{};render=()=>{};init();};})();'),page);
 const render=(state,stale)=>page.window.testState(state,stale);
 const ready = () => ({
   backend:'rust', link:{device_state:'active'}, consent:{required:false},
@@ -35,11 +46,54 @@ test('Storage-only ignores Compute setup and renders durable transfer progress',
   assert.match(status,/Вычисления · Недоступно в этом режиме/);
   assert.doesNotMatch(status,/data-act="(?:review-consent|setup-retry)"/);
   assert.match(page,/Пользовательский профиль/);
-  assert.match(page,/Подтверждённых передач пока нет/);
+  assert.match(page,/История подтверждённых передач сейчас недоступна/);
+  assert.doesNotMatch(page,/\d+% GPU/);
   assert.doesNotMatch(page,/GPU-ч в месяц/);
   assert.doesNotMatch(page,/aria-pressed="true"/);
   state.worker.transfer_progress.phase='committed';
   assert.match(render(state).page,/Последняя завершённая передача · 512\.0 KB/);
+  state.worker.transfer_progress.phase='downloading';
+  assert.match(render(state).page,/История подтверждённых передач сейчас недоступна/);
+  state.manual_pause=true;
+  state.worker=null;
+  assert.match(render(state).page,/История подтверждённых передач сейчас недоступна/);
+  state.link=null;
+  assert.match(render(state).page,/Подтверждённых передач пока нет/);
+});
+
+test('Advanced policy change posts an allowlisted patch with top-level revision',async()=>{
+  const state=ready();
+  state.policy={...state.policy,revision:7,policy_version:1,fusion_training:false,
+    idle_minutes:5,daily_traffic_mb:1024,min_free_ram_gib:2,storage_free_ram_mib:1408};
+  state.storage_memory={reserve_bytes:1408*1048576,source:'explicit_role_reserve'};
+  assert.match(render(state).page,/отдельный резерв [\d\s]+ МиБ/);
+  page.window.testPolicy(state);
+  const change=(key,value,fields={})=>controls.get('computeView').handlers.change({
+    target:{dataset:{pol:key},type:'number',value,...fields},
+  });
+  await change('idle_minutes','7');
+  await change('daily_traffic_mb','240');
+  await change('min_free_ram_gib','2.5');
+  keepReserve=true;
+  await change('min_free_ram_gib','3');
+  await change('storage_free_ram_mib','');
+  await change('revision','123');
+  await change('runtime_idle_s','120');
+  await change('idle_minutes','5');
+  await change('storage_free_ram_mib','',{validity:{badInput:true}});
+  assert.deepEqual(requests.map(req=>req.body),[
+    {revision:7,policy:{idle_minutes:7}},
+    {revision:7,policy:{daily_traffic_mb:240}},
+    {revision:7,policy:{min_free_ram_gib:2.5}},
+    {revision:7,policy:{min_free_ram_gib:3,storage_free_ram_mib:1408}},
+    {revision:7,policy:{storage_free_ram_mib:null}},
+  ]);
+  assert.ok(requests.every(req=>req.route==='/api/compute/v2/policy'));
+  state.backend='node';
+  await change('runtime_idle_s','120');
+  await change('storage_free_ram_mib','1500');
+  assert.deepEqual(requests.at(-1).body,{revision:7,policy:{runtime_idle_s:120}});
+  assert.equal(requests.length,6);
 });
 
 test('Storage shows the actual hold, manual pause, stale state or connection cause',()=>{

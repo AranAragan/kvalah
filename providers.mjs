@@ -20,7 +20,7 @@ async function generate(url,options,label){
 }
 async function request(url,options,label){
   try{return await fetch(url,options);}
-  catch(e){if(e.name==='AbortError'||e.name==='TimeoutError')throw e;throw Error(tr('prov.unreachable',{name:label,url:url.replace(/\/[^/]*$/,''),error:e.message}));}
+  catch(e){if(e.name==='AbortError'||e.name==='TimeoutError')throw e;throw modelError('MODEL_CONNECTION_LOST',tr('prov.unreachable',{name:label,url:url.replace(/\/[^/]*$/,''),error:e.message}),e);}
 }
 async function* lines(body){
   const reader=body.getReader(),decoder=new TextDecoder();let carry='';

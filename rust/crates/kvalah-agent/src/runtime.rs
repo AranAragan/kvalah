@@ -85,6 +85,9 @@ pub trait TurnHost {
     ) -> impl Future<Output = Result<Value, TurnError>> + Send;
     fn persist(&self, chat: &Value) -> impl Future<Output = Result<(), TurnError>> + Send;
     fn emit(&self, event: Value) -> impl Future<Output = Result<(), TurnError>> + Send;
+    fn publish_workflow(&self, _chat: &mut Value) -> io::Result<()> {
+        Ok(())
+    }
     fn finish(&self) -> impl Future<Output = Result<(), TurnError>> + Send {
         std::future::ready(Ok(()))
     }
@@ -326,6 +329,7 @@ enum TurnEnd {
     Verified {
         result_event: Value,
         prior_workflow: Value,
+        prior_memory: Option<Value>,
         assistant: usize,
     },
 }
@@ -358,6 +362,7 @@ async fn call_tools(
         let name = f["name"].as_str().unwrap_or("unknown");
         let mut skipped = false;
         let mut verified = None;
+        let mut prior_memory = None;
         let result = if stop.is_some() || index >= 6 {
             skipped = true;
             let reason = match stop {
@@ -401,6 +406,9 @@ async fn call_tools(
                     Err(error) => json!({"error":error.message}),
                 }
             };
+            if verified.is_some() {
+                prior_memory = chat.get("taskMemory").cloned();
+            }
             record(chat, &call, &cwd, &identity, &result)?;
             if present(&result["denied"]) {
                 stop = Some("denied");
@@ -423,6 +431,7 @@ async fn call_tools(
             return Ok(Some(TurnEnd::Verified {
                 result_event,
                 prior_workflow,
+                prior_memory,
                 assistant,
             }));
         }
@@ -639,7 +648,12 @@ fn completion_summary(result: &Value, host: &impl TurnHost) -> String {
     text
 }
 
-fn discard_finish(chat: &mut Value, assistant: usize, prior_workflow: Value) {
+fn discard_finish(
+    chat: &mut Value,
+    assistant: usize,
+    prior_workflow: Value,
+    prior_memory: Option<Value>,
+) {
     messages(chat).pop();
     if let Some(calls) = messages(chat)[assistant]["tool_calls"].as_array_mut() {
         calls.pop();
@@ -651,7 +665,24 @@ fn discard_finish(chat: &mut Value, assistant: usize, prior_workflow: Value) {
         }
     }
     chat["workflow"] = prior_workflow;
+    if let Some(memory) = prior_memory {
+        chat["taskMemory"] = memory;
+    } else if let Some(record) = chat.as_object_mut() {
+        record.remove("taskMemory");
+    }
     chat["taskStatus"] = json!("running");
+}
+
+async fn publish_workflow(host: &impl TurnHost, chat: &mut Value) {
+    if chat["workflow"]["terminalReportPending"] == true
+        && host.publish_workflow(chat).is_ok()
+        && chat["workflow"]["terminalReportPending"] != true
+        && persist(host, chat).await.is_err()
+    {
+        // The terminal record is durable. Retry this idempotent projection
+        // when the profile is reopened if the acknowledgement was not saved.
+        chat["workflow"]["terminalReportPending"] = json!(true);
+    }
 }
 
 /// Run from an already-validated user message. Backend ownership includes persistence
@@ -690,21 +721,24 @@ pub async fn run_persisted(
         Ok(TurnEnd::Verified {
             result_event,
             prior_workflow,
+            prior_memory,
             assistant,
         }) => {
             if let Err(error) = released.and_then(|()| check_cancel(host)) {
-                discard_finish(chat, assistant, prior_workflow);
+                discard_finish(chat, assistant, prior_workflow, prior_memory);
                 Err(error)
             } else {
                 let message = json!({"id":host.next_id(),"role":"assistant",
                     "content":completion_summary(&result_event["result"],host),"model":config.model,"time":now()});
                 messages(chat).push(message.clone());
                 chat["taskStatus"] = json!("completed");
+                crate::workflow::mark_reports_pending(chat);
                 if let Err(error) = persist(host, chat).await {
                     messages(chat).pop();
-                    discard_finish(chat, assistant, prior_workflow);
+                    discard_finish(chat, assistant, prior_workflow, prior_memory);
                     Err(error)
                 } else {
+                    publish_workflow(host, chat).await;
                     // Delivery is best-effort once the durable receipt exists.
                     // The same completed record is available after reconnect.
                     let _ = host.emit(result_event).await;
@@ -750,6 +784,7 @@ pub async fn run_persisted(
             if chat["workflow"].is_object() {
                 chat["workflow"]["phase"] = json!("blocked");
                 chat["workflow"]["note"] = json!(error.message);
+                crate::workflow::mark_reports_pending(chat);
             }
             if let Some(row) = messages(chat)
                 .iter_mut()
@@ -765,6 +800,7 @@ pub async fn run_persisted(
             }
             messages(chat).push(activity);
             persist(host, chat).await?;
+            publish_workflow(host, chat).await;
             let _ = host
                 .emit(json!({"type":"error","message":error.message,"code":error.code}))
                 .await;

@@ -215,12 +215,13 @@ impl Provider {
                 None,
             )
             .await?;
-        Ok(data
+        let entries = data
             .get("data")
             .or_else(|| data.get("models"))
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .ok_or(Failure::ModelProviderError)?;
+        Ok(entries
+            .iter()
             .filter_map(|entry| {
                 let name = entry.get("id").or_else(|| entry.get("name"))?.as_str()?;
                 let mut item = json!({"name":name});

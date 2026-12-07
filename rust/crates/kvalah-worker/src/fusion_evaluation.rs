@@ -409,7 +409,7 @@ impl Worker {
             .unwrap()
             .governor
             .release_quiesced(&permit);
-        self.journal_evaluation(&lane.outbox, job, id, result?)
+        self.journal_evaluation(&lane.outbox, job, id, result?, None)
     }
 
     fn journal_evaluation(
@@ -418,6 +418,7 @@ impl Worker {
         job: &Assignment,
         id: &AssignmentId,
         record: Value,
+        reservation: Option<&kvalah_storage::EvaluationReservation>,
     ) -> Result<Option<OutboxEntry>> {
         let f = job.manifest();
         let envelope = self.remote.sign_evaluation(record)?;
@@ -440,7 +441,11 @@ impl Worker {
             "evaluation_id":f["evaluation_id"],"evaluation_authority":evaluation_authority(self.enrollment(),self.store.evaluation_authority()?)?,
             "assignment_binding":{"sha256":sha256(&canonical(f)?),"generation":f["lease_expires_at"]},
             "bytes":bytes.len(),"payload_sha256":payload,"created_at":wall_ms(),"state":"pending"});
-        let entry = outbox.put(&canonical(&metadata)?, bytes.as_slice())?;
+        let metadata = canonical(&metadata)?;
+        let entry = match reservation {
+            Some(reservation) => outbox.put_reserved_evaluation(reservation, &metadata, &bytes)?,
+            None => outbox.put(&metadata, bytes.as_slice())?,
+        };
         if self.inject_fault(FaultPoint::AfterJournal) {
             return Ok(None);
         }

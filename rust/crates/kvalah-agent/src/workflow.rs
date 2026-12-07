@@ -177,3 +177,12 @@ pub fn finish(chat: &mut Value, summary: &str) {
         }
     }
 }
+
+pub fn mark_reports_pending(chat: &mut Value) {
+    if ["PLAN.md", "STATUS.md"]
+        .into_iter()
+        .all(|name| chat["workflow"]["managedFiles"][name].is_string())
+    {
+        chat["workflow"]["terminalReportPending"] = json!(true);
+    }
+}

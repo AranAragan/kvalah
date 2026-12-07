@@ -347,6 +347,12 @@ impl TurnHost for Host<'_> {
     async fn emit(&self, event: Value) -> Result<(), TurnError> {
         self.events.emit(event).await
     }
+    fn publish_workflow(&self, chat: &mut Value) -> std::io::Result<()> {
+        match &self.tools {
+            Some(tools) => tools.save_workflow(chat),
+            None => Ok(()),
+        }
+    }
     async fn finish(&self) -> Result<(), TurnError> {
         self.events.release_model().await
     }

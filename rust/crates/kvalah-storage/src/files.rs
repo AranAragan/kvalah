@@ -48,6 +48,10 @@ fn reject_reparse(file: &File) -> Result<()> {
 }
 
 pub(crate) fn regular(dir: &Dir, name: &str) -> Result<File> {
+    open_regular(dir, name, false)
+}
+
+pub(crate) fn open_regular(dir: &Dir, name: &str, write: bool) -> Result<File> {
     let metadata = dir.symlink_metadata(name).map_err(io_error)?;
     if !metadata.is_file() || metadata.is_symlink() {
         return Err(err(
@@ -56,7 +60,7 @@ pub(crate) fn regular(dir: &Dir, name: &str) -> Result<File> {
         ));
     }
     let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options.read(true).write(write).follow(FollowSymlinks::No);
     let file = dir.open_with(name, &options).map_err(io_error)?.into_std();
     #[cfg(windows)]
     reject_reparse(&file)?;

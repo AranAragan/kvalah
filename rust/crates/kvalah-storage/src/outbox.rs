@@ -20,6 +20,9 @@ use std::{
     path::Path,
 };
 
+mod evaluation_reservation;
+pub use evaluation_reservation::EvaluationReservation;
+
 const MAX_PENDING: usize = 4096;
 const MAX_TOTAL_ENTRIES: usize = 2 * MAX_PENDING;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -207,14 +210,7 @@ impl FileOutbox {
                 "new outbox entry must be pending",
             ));
         }
-        let lock = match files::create_file(&self.root, "publication.lock") {
-            Err(error) if error.code == ErrorCode::Conflict => {
-                files::regular(&self.root, "publication.lock")
-            }
-            result => result,
-        }?;
-        lock.try_lock()
-            .map_err(|_| err(ErrorCode::Conflict, "outbox publication is busy"))?;
+        let _lock = self.publication_lock()?;
         let name = entry.key.to_string();
         match self.raw(entry.key) {
             Ok((_, prior, _)) => {
@@ -261,6 +257,18 @@ impl FileOutbox {
             let _ = self.root.remove_dir(&stage);
         }
         result
+    }
+
+    fn publication_lock(&self) -> Result<File> {
+        let lock = match files::create_file(&self.root, "publication.lock") {
+            Err(error) if error.code == ErrorCode::Conflict => {
+                files::regular(&self.root, "publication.lock")
+            }
+            result => result,
+        }?;
+        lock.try_lock()
+            .map_err(|_| err(ErrorCode::Conflict, "outbox publication is busy"))?;
+        Ok(lock)
     }
 
     fn ensure_publication_capacity(&self, new_payload: u64) -> Result<()> {

@@ -568,6 +568,7 @@ impl ToolWorkspace {
         }
         if let Some(workflow) = w.as_object_mut() {
             workflow.remove("managedReportPending");
+            workflow.remove("terminalReportPending");
         }
         Ok(())
     }
@@ -1208,7 +1209,6 @@ impl ToolWorkspace {
             ));
         }
         workflow::finish(chat, summary);
-        self.save_workflow(chat)?;
         Ok(
             json!({"completed":true,"summary":summary,"checks":evidence.iter().map(|e|e["command"].clone()).collect::<Vec<_>>(),"artifacts":artifacts}),
         )

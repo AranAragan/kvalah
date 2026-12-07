@@ -1109,6 +1109,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-util",
  "url",
@@ -1307,7 +1308,10 @@ name = "kvalah-worker"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek",
  "getrandom 0.4.3",
+ "http",
  "kvalah-core",
  "kvalah-fusion",
  "kvalah-governor",
@@ -1319,6 +1323,7 @@ dependencies = [
  "kvalah-storage",
  "kvalah-transport",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

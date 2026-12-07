@@ -523,6 +523,7 @@ struct FinishTurn {
     events: Mutex<Vec<Value>>,
     effects: Vec<String>,
     fail_commit: bool,
+    fail_report: bool,
     lose_delivery: bool,
     cancel_before_commit: bool,
     released: std::sync::atomic::AtomicBool,
@@ -564,6 +565,16 @@ impl TurnHost for FinishTurn {
         }
         self.store.save(chat).map_err(Into::into)
     }
+    fn publish_workflow(&self, chat: &mut Value) -> std::io::Result<()> {
+        let durable = self.store.list().unwrap().remove(0);
+        assert_eq!(durable["workflow"]["phase"], chat["workflow"]["phase"]);
+        assert_eq!(durable["taskStatus"], chat["taskStatus"]);
+        assert_eq!(durable["workflow"]["terminalReportPending"], true);
+        if self.fail_report {
+            return Err(std::io::Error::other("Fixture cannot publish the reports"));
+        }
+        self.tools.save_workflow(chat)
+    }
     async fn emit(&self, event: Value) -> Result<(), TurnError> {
         if event["result"]["completed"] == true && event["result"]["summary"] != "untrusted result"
         {
@@ -585,11 +596,13 @@ impl TurnHost for FinishTurn {
 
 #[tokio::test]
 async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_following_tools() {
-    for (fail_commit, lose_delivery, cancel_before_commit) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (false, false, true),
+    for (fail_commit, lose_delivery, cancel_before_commit, fail_report) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (true, false, false, true),
     ] {
         let lab = tempfile::tempdir().unwrap();
         let root = lab.path().join("workspace");
@@ -630,6 +643,9 @@ async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_fo
             .await
             .unwrap();
         assert_eq!(check["passed"], true);
+        let status = project.join(".kvalah/STATUS.md");
+        let plan = project.join(".kvalah/PLAN.md");
+        let original_reports = (fs::read(&plan).unwrap(), fs::read(&status).unwrap());
         let finish = call("finish_task", json!({"summary":"Verified fixture."}));
         let mut host = FinishTurn {
             fixture,
@@ -643,6 +659,7 @@ async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_fo
             events: Mutex::default(),
             effects: Vec::new(),
             fail_commit,
+            fail_report,
             lose_delivery,
             cancel_before_commit,
             released: Default::default(),
@@ -662,11 +679,8 @@ async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_fo
         assert_eq!(host.effects, ["get_environment", "finish_task"]);
         assert_eq!(host.requests.lock().unwrap().len(), 1);
         assert_eq!(fs::read(&file).unwrap(), b"unchanged");
-        let reopened = kvalah_agent::store::ChatStore::open(&profile)
-            .unwrap()
-            .list()
-            .unwrap()
-            .remove(0);
+        let store = kvalah_agent::store::ChatStore::open(&profile).unwrap();
+        let mut reopened = store.list().unwrap().remove(0);
         let done = host
             .events
             .lock()
@@ -678,18 +692,77 @@ async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_fo
             assert!(!done);
             assert_ne!(reopened["workflow"]["phase"], "completed");
             assert_ne!(reopened["taskStatus"], "completed");
+            for record in [&chat, &reopened] {
+                assert_eq!(record["workflow"]["phase"], "blocked");
+                assert_eq!(
+                    record["taskStatus"],
+                    if cancel_before_commit {
+                        "cancelled"
+                    } else {
+                        "error"
+                    }
+                );
+                assert!(
+                    record["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row["tool_name"] != "finish_task"
+                            && !row.to_string().contains("Verified fixture."))
+                );
+                let memory = record["taskMemory"].as_array().unwrap();
+                assert_eq!(memory.len(), 1);
+                assert_eq!(memory[0]["name"], "get_environment");
+                assert!(!kvalah_agent::context::task_state(record, 0).contains("finish_task"));
+            }
         } else {
             assert_eq!(result.unwrap(), "completed");
             assert!(done);
             assert_eq!(reopened["workflow"]["id"], "verified-task");
             assert_eq!(reopened["workflow"]["phase"], "completed");
             assert_eq!(reopened["taskStatus"], "completed");
+            assert_eq!(
+                reopened["taskMemory"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry["name"] == "finish_task" && entry["failed"] == false)
+                    .count(),
+                1
+            );
             assert!(
                 reopened["messages"].as_array().unwrap().last().unwrap()["content"]
                     .as_str()
                     .unwrap()
                     .contains("Verified fixture.")
             );
+        }
+        if fail_report {
+            assert_eq!(reopened["workflow"]["terminalReportPending"], true);
+            assert_eq!(
+                (fs::read(&plan).unwrap(), fs::read(&status).unwrap()),
+                original_reports
+            );
+            let recovered = ToolWorkspace::new(&root, &profile, &project, Value::Null).unwrap();
+            recovered.save_workflow(&mut reopened).unwrap();
+            store.save(&reopened).unwrap();
+            let after = (fs::read(&plan).unwrap(), fs::read(&status).unwrap());
+            recovered.save_workflow(&mut reopened).unwrap();
+            assert_eq!(
+                (fs::read(&plan).unwrap(), fs::read(&status).unwrap()),
+                after
+            );
+            assert_eq!(store.list().unwrap()[0]["taskStatus"], chat["taskStatus"]);
+        }
+        assert!(reopened["workflow"].get("terminalReportPending").is_none());
+        let status = fs::read_to_string(status).unwrap();
+        let plan = fs::read_to_string(plan).unwrap();
+        if fail_commit || cancel_before_commit {
+            assert!(status.contains("Phase: blocked"));
+            assert!(!plan.contains("- [x]"));
+        } else {
+            assert!(status.contains("Phase: completed"));
+            assert!(plan.contains("- [x]"));
         }
     }
 }
@@ -717,6 +790,7 @@ async fn cut_off_tools_are_never_executed_and_text_agent_has_one_short_retry() {
         events: Mutex::default(),
         effects: vec![],
         fail_commit: false,
+        fail_report: false,
         lose_delivery: false,
         cancel_before_commit: false,
         released: Default::default(),

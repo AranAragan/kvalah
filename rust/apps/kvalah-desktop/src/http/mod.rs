@@ -92,15 +92,38 @@ impl ApiError {
         let (key, code) = match failure {
             Failure::ModelCancelled => ("srv.replyStopped", "MODEL_CANCELLED"),
             Failure::ModelTimeout => ("srv.timeout", "MODEL_TIMEOUT"),
-            Failure::ModelConnectionLost => ("srv.streamBroken", "MODEL_CONNECTION_LOST"),
-            Failure::ModelProviderError => ("srv.streamBroken", "MODEL_PROVIDER_ERROR"),
+            Failure::ModelConnectionLost => ("srv.modelConnect", "MODEL_CONNECTION_LOST"),
+            Failure::ModelProviderError => ("srv.modelRejected", "MODEL_PROVIDER_ERROR"),
             Failure::ModelStreamInterrupted => ("srv.streamBroken", "MODEL_STREAM_INTERRUPTED"),
             Failure::InvalidSettings => ("srv.badProvider", "INVALID_SETTINGS"),
-            Failure::InvalidModelRequest => ("srv.streamBroken", "INVALID_MODEL_REQUEST"),
+            Failure::InvalidModelRequest => ("srv.modelRejected", "INVALID_MODEL_REQUEST"),
         };
         Self {
             code: Some(code),
             ..Self::bad(key).parameter("minutes", minutes)
+        }
+    }
+    fn catalogue(failure: Failure) -> Self {
+        let (status, key, code) = match failure {
+            Failure::ModelConnectionLost => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "srv.modelConnect",
+                "MODEL_CATALOG_UNREACHABLE",
+            ),
+            Failure::ModelTimeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "srv.modelCatalogue",
+                "MODEL_CATALOG_TIMEOUT",
+            ),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                "srv.modelCatalogue",
+                "MODEL_CATALOG_ERROR",
+            ),
+        };
+        Self {
+            code: Some(code),
+            ..Self::new(status, key)
         }
     }
     fn message(&self, app: &App) -> String {
@@ -414,8 +437,13 @@ async fn route(
         }
         (&Method::GET, "/api/models" | "/api/health") => {
             let config = app.runtime.lock().expect("Desktop state").settings.clone();
-            let provider =
-                Provider::open(settings::endpoint(&config)).map_err(|e| ApiError::model(e, 10))?;
+            let provider = Provider::open(settings::endpoint(&config)).map_err(|error| {
+                if path == "/api/models" {
+                    ApiError::catalogue(error)
+                } else {
+                    ApiError::model(error, 10)
+                }
+            })?;
             let kind = if provider.kind() == Kind::Ollama {
                 "ollama"
             } else {
@@ -430,7 +458,7 @@ async fn route(
                 let mut published = app.compute.published_chat_models(&app).await;
                 let mut models = match provider.models().await {
                     Ok(models) => models,
-                    Err(error) if published.is_empty() => return Err(ApiError::model(error, 10)),
+                    Err(error) if published.is_empty() => return Err(ApiError::catalogue(error)),
                     Err(_) => Vec::new(),
                 };
                 models.append(&mut published);
@@ -546,8 +574,13 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         .filter(|chat| chat["taskStatus"] == "running")
     {
         chat["taskStatus"] = json!("interrupted");
+        if chat["workflow"].is_object() && chat["workflow"]["phase"] != "completed" {
+            chat["workflow"]["phase"] = json!("blocked");
+            kvalah_agent::workflow::mark_reports_pending(chat);
+        }
         store.save(chat)?;
     }
+    chats::recover_workflow_reports(&workspace, profile, &store, &mut chats);
     let mut settings = settings::defaults(&workspace);
     if let Some(original) = data
         .read("settings.json", 4 << 20)

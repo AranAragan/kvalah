@@ -336,6 +336,11 @@ impl Store {
         })?.resolve().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn writer_for_test(&self) -> &Storage {
+        &self.storage
+    }
+
     pub async fn recover_storage_gets(&self) -> Result<()> {
         self.storage
             .transaction(Database::StoragePeer, |tx| recover_storage_gets(tx))?
