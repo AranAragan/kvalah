@@ -321,11 +321,17 @@ impl DesktopCompute {
     ) -> ApiResult<(DeviceId, Keys, WorkerConfig, bool, SensorSource)> {
         let storage_opt_in = !pairing && preferences.participation.storage_allowed();
         if let Some(identity) = &self.transfer_identity {
-            let evaluation = (!pairing
+            let evaluation_scope = !pairing
                 && identity.evaluation_preview
-                && preferences.participation.evaluation_allowed())
-            .then(|| super::preparation::evaluation_setup(app, &preferences.setup))
-            .transpose();
+                && preferences.participation.evaluation_allowed();
+            let evaluation = evaluation_scope
+                .then(|| {
+                    let root = super::preparation::python_root(app)?;
+                    let (runtime, model, _) =
+                        super::preparation::evaluation_setup(app, &preferences.setup)?;
+                    Ok::<_, ApiError>((runtime.python.clone(), root, model))
+                })
+                .transpose();
             let selected = match evaluation {
                 Ok(selected) => selected,
                 Err(error) => {
@@ -336,25 +342,23 @@ impl DesktopCompute {
                     None
                 }
             };
-            let python_paths = selected.as_ref().map(|(runtime, _, _)| {
-                (runtime.python.clone(), super::preparation::python_root(app))
-            });
-            let (python, root) = match python_paths {
-                Some((python, root)) => (python, root?),
-                None => (PathBuf::new(), PathBuf::new()),
+            let (python, root, model) = match selected {
+                Some((python, root, model)) => (python, root, Some(model)),
+                None => (PathBuf::new(), PathBuf::new(), None),
             };
             let mut config = Self::worker_config(
                 app,
                 preferences,
                 (python, root),
                 storage_opt_in,
-                if selected.is_some() {
+                if model.is_some() {
                     kvalah_core::MAX_SAFE_INTEGER
                 } else {
                     32 << 20
                 },
             )?;
-            if let Some((_, model, _)) = selected {
+            config.evaluation_delivery_opt_in = evaluation_scope;
+            if let Some(model) = model {
                 config.capacity.gpu_slots = 1;
                 config.capacity.vram_bytes = kvalah_core::MAX_SAFE_INTEGER;
                 config.evaluation_model = Some(model);
@@ -440,6 +444,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            evaluation_delivery_opt_in: false,
             storage_opt_in,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,

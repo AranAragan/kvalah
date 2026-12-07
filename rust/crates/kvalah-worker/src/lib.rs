@@ -125,6 +125,10 @@ pub struct Config {
     /// Explicit local opt-in to evaluation-only work on a configured physical model.
     #[serde(default)]
     pub evaluation_model: Option<EvaluationModel>,
+    /// An enrolled preview can settle an existing signed receipt after its
+    /// compute runtime becomes unavailable. This scope grants no new claims.
+    #[serde(default)]
+    pub evaluation_delivery_opt_in: bool,
     /// Participate in Coordinator-owned, scoped Storage downloads.
     #[serde(default)]
     pub storage_opt_in: bool,
@@ -294,7 +298,7 @@ pub struct Worker {
     training: Option<fusion_training::Lane>,
     training_outbox: Option<FileOutbox>,
     evaluation: Option<fusion_evaluation::NativeLane>,
-    evaluation_outbox: Option<FileOutbox>,
+    evaluation_outbox: Option<Arc<FileOutbox>>,
     fusion_consent: Mutex<Option<CancellationToken>>,
     storage_opt_in: AtomicBool,
     storage_stop: CancellationToken,
@@ -379,7 +383,7 @@ impl Worker {
         store.recover_storage_gets().await?;
         let now = wall_ms();
         let charged_payload_bytes = store.traffic_used(Timestamp::try_from(now)?).await?;
-        if config.evaluation_model.is_some()
+        if (config.evaluation_model.is_some() || config.evaluation_delivery_opt_in)
             && (config.fusion_model.is_some() || config.fusion_opt_in)
         {
             return Err(failure(
@@ -388,6 +392,7 @@ impl Worker {
             ));
         }
         let consent = config.evaluation_model.is_none()
+            && !config.evaluation_delivery_opt_in
             && store.fusion_consent(config.fusion_opt_in && config.fusion_model.is_some())?;
         let training_outbox = (consent || config.fusion_model.is_some())
             .then(|| store.training_outbox())
@@ -397,10 +402,9 @@ impl Worker {
             .as_ref()
             .map(fusion_training::Lane::open)
             .transpose();
-        let evaluation_outbox = config
-            .evaluation_model
-            .as_ref()
-            .map(|_| store.evaluation_outbox())
+        let evaluation_outbox = (config.evaluation_model.is_some()
+            || config.evaluation_delivery_opt_in)
+            .then(|| store.evaluation_outbox().map(Arc::new))
             .transpose()?;
         let evaluation = config
             .evaluation_model

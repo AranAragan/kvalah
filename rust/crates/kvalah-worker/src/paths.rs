@@ -269,6 +269,15 @@ impl Store {
         )
     }
 
+    pub(super) fn evaluation_volume_available(&self) -> Result<u64> {
+        let dir = self.storage_pause_directory()?;
+        let handle = dir.lock_file(".evaluation-volume")?;
+        let space = kvalah_platform::volume_space(&handle).map_err(disk)?;
+        u64::try_from(space.available).map_err(|_| {
+            KvalahError::new(ErrorCode::DiskSpace, "Evaluation volume is not available")
+        })
+    }
+
     pub fn evaluation_outbox(&self) -> Result<FileOutbox> {
         self.verify()?;
         FileOutbox::open(&ensure_child(

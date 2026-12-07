@@ -857,6 +857,7 @@ impl DesktopCompute {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            evaluation_delivery_opt_in: false,
             storage_opt_in: false,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,
@@ -1591,7 +1592,7 @@ impl DesktopCompute {
                 "approved_preflights":worker["evaluation_approved_preflights"]
             },
             "delivery":{
-                "supported":evaluation_supported,"configured":evaluation_configured,
+                "supported":evaluation_supported,"configured":!link.is_null(),
                 "consented":evaluation_supported && participation.evaluation_allowed(),
                 "ready":evaluation_supported && worker["delivery_ready"]==true,
                 "reason":worker["lanes"]["delivery"]["last_error"],"activity":worker["lanes"]["delivery"],

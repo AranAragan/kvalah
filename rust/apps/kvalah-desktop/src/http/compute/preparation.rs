@@ -150,6 +150,7 @@ pub(super) fn evaluation_setup<'a>(
             ));
         }
     };
+    python_root(app)?;
     let fingerprint = digest(&runtime.verification, "fingerprint")?;
     let model = setup
         .model

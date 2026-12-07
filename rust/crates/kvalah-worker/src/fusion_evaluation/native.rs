@@ -7,7 +7,7 @@ use kvalah_transport::CancellationToken;
 use serde::Deserialize;
 use std::{
     path::PathBuf,
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -318,8 +318,7 @@ impl Worker {
         envelope: &Value,
         bytes: &[u8],
     ) -> Result<()> {
-        if self.local_preflight.get().is_none()
-            || self.evaluation.is_none()
+        if !self.config.evaluation_delivery_opt_in
             || envelope["record"]["method"] != "fusion-evaluation-cold-warm-v1"
         {
             return Ok(());
@@ -358,6 +357,20 @@ impl Worker {
         Ok(())
     }
 
+    async fn read_evaluation_outbox(
+        &self,
+        outbox: &Arc<FileOutbox>,
+    ) -> Result<(bool, Option<OutboxEntry>)> {
+        let outbox = outbox.clone();
+        let now = self.remote.now();
+        tokio::task::spawn_blocking(move || {
+            let reserved = outbox.recover_evaluation(now)?;
+            Ok((reserved, outbox.pending()?.into_iter().next()))
+        })
+        .await
+        .map_err(|_| failure(ErrorCode::Unavailable, "Evaluation outbox reader stopped"))?
+    }
+
     pub(crate) fn evaluation_sample(&self, lane: &NativeLane) -> Result<EvaluationSample> {
         let uuid = self
             .state
@@ -371,7 +384,8 @@ impl Worker {
 
     pub(crate) async fn work_native_evaluation(&self, lane: &NativeLane) -> Result<u64> {
         let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
-        if outbox.recover_evaluation(self.remote.now())? || !outbox.pending()?.is_empty() {
+        let (reserved, pending) = self.read_evaluation_outbox(outbox).await?;
+        if reserved || pending.is_some() {
             self.phase("AWAITING_DELIVERY", None);
             return Ok(500);
         }
@@ -487,8 +501,8 @@ impl Worker {
         if !self.remote.evaluation.load(Ordering::Acquire) || !self.snapshot().delivery_ready {
             return Ok(false);
         }
-        outbox.recover_evaluation(self.remote.now())?;
-        let Some(entry) = outbox.pending()?.into_iter().next() else {
+        let (_, pending) = self.read_evaluation_outbox(outbox).await?;
+        let Some(entry) = pending else {
             return Ok(false);
         };
         let session = self.session()?;
@@ -539,29 +553,57 @@ impl Worker {
             )
             .await?;
         let expires = self.evaluation_expiry(&ack, f)?;
-        let sample = self.evaluation_sample(lane)?;
-        let requirements = &f["memory_requirements"];
-        sample.admit(
-            &self.config.policy,
-            field(&requirements["ram_bytes"])?,
-            field(&requirements["vram_bytes"])?,
-        )?;
-        self.install_sensors(sample.sensors);
-        let permit = self.reserve_evaluation(f, id, expires, lane.model.max_context)?;
         let lease = Lease::new(self, expires);
-        let reserved = lease.remaining(self).and_then(|_| {
-            outbox.reserve_evaluation(&reservation, self.remote.now())?;
-            outbox.mark_evaluation_running(&reservation)?;
-            Ok(())
-        });
-        if let Err(error) = reserved {
-            self.state
-                .lock()
-                .unwrap()
-                .governor
-                .release_quiesced(&permit);
-            return Err(error);
-        }
+        let permit = {
+            // Stage on the same disk/transport schedule as signed downloads.
+            // The original lease bounds waiting for the FIFO slot.
+            let remaining = Duration::from_millis(lease.remaining(self)?);
+            let _slot = tokio::time::timeout(remaining, self.transfer_slot(&lease.stop))
+                .await
+                .map_err(|_| {
+                    failure(
+                        ErrorCode::LeaseExpired,
+                        "Evaluation expired while waiting for disk admission",
+                    )
+                })??;
+            let sample = self.evaluation_sample(lane)?;
+            let requirements = &f["memory_requirements"];
+            sample.admit(
+                &self.config.policy,
+                field(&requirements["ram_bytes"])?,
+                field(&requirements["vram_bytes"])?,
+            )?;
+            self.install_sensors(sample.sensors);
+            lease.remaining(self)?;
+            let disk = self.store.evaluation_volume_available()?;
+            let permit = self.reserve_evaluation(f, id, expires, lane.model.max_context, disk)?;
+            let reserved = tokio::task::spawn_blocking({
+                let outbox = outbox.clone();
+                let binding = reservation.clone();
+                let now = self.remote.now();
+                move || {
+                    outbox.reserve_evaluation(&binding, now)?;
+                    outbox.mark_evaluation_running(&binding)
+                }
+            })
+            .await
+            .map_err(|_| {
+                failure(
+                    ErrorCode::Unavailable,
+                    "Evaluation outbox reservation stopped",
+                )
+            })
+            .and_then(|result| result.map_err(Into::into));
+            if let Err(error) = reserved {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .governor
+                    .release_quiesced(&permit);
+                return Err(error);
+            }
+            permit
+        };
         let (result, ()) = tokio::join!(
             async {
                 let result = self

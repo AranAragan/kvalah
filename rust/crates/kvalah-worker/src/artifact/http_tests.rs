@@ -227,6 +227,7 @@ async fn signed_common_get_preserves_authority_and_exact_charge() {
             fusion_opt_in: false,
             fusion_model: None,
             evaluation_model: None,
+            evaluation_delivery_opt_in: false,
             storage_opt_in: false,
             data_path_bps: None,
             transfer_mode: TransferMode::Auto,

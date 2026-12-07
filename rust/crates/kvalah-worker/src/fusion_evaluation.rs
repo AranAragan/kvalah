@@ -428,7 +428,8 @@ impl Worker {
             )
             .await?;
         let expiry = self.evaluation_expiry(&renewal, f)?;
-        let permit = self.reserve_evaluation(f, id, expiry, 256)?;
+        let permit =
+            self.reserve_evaluation(f, id, expiry, 256, self.config.disk_available_bytes)?;
         let binding = native::evaluation_reservation(job, id)?;
         let result = async {
             lane.outbox
@@ -519,6 +520,7 @@ impl Worker {
         id: &AssignmentId,
         expiry: u64,
         context: u16,
+        disk_available: u64,
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
@@ -587,7 +589,7 @@ impl Worker {
             memory_pressure: s.memory_pressure.unwrap_or(MemoryPressure::Unknown),
             temperature_c: s.temperature_c,
             temperature_limit_c: Some(policy.temp_limit_c),
-            disk_available: Some(self.config.disk_available_bytes),
+            disk_available: Some(disk_available),
             traffic_remaining: Some(
                 self.traffic_capacity(&state)
                     .saturating_sub(self.traffic_used()),

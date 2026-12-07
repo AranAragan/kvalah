@@ -93,15 +93,19 @@ async function run(engine){
     await admin.approve();
     const request={device_id:keys.device,backend:'cuda',dataset_id:dataset.id,evaluation_mode:'bare'};
     async function start(extra){
-      let lastError;
+      let lastError, lastStatus;
       try{
         return await eventually(async()=>{
           const status=await worker.sample();
+          lastStatus={ready:status.ready,connected:status.connected,registration:status.registration,
+            runtime_error:status.runtime_error,phase:status.phase,lanes:status.lanes,python_pid:status.python_pid};
           if(!status.ready)return null;
           try{return await admin.start({...request,...extra});}
           catch(error){lastError=error;return null;}
         },'Coordinator starts admitted evaluation',30000);
-      }catch(error){throw new Error(lastError?.stack??error.message);}
+      }catch(error){
+        throw new Error((lastError?.stack??error.message)+' '+JSON.stringify({lastStatus,diagnostics:worker.diagnostics()}));
+      }
     }
     if(firstMetadataOnly){
       const run=await start({operation:'preflight',split:'validation'});
@@ -115,30 +119,35 @@ async function run(engine){
       assert.ok(!fs.existsSync(path.join(folder,'previous.json')));
       const journal=fs.readFileSync(path.join(folder,'receipt-journal.bin'));
       assert.equal(journal.toString('ascii',0,8),'KC2EDON1');
-      const start=48+journal.readUInt32BE(8);
-      const bytes=journal.subarray(start,start+journal.readUInt32BE(12));
+      const offset=48+journal.readUInt32BE(8);
+      const bytes=journal.subarray(offset,offset+journal.readUInt32BE(12));
       const receipt=JSON.parse(bytes);
       const staged=await admin.snapshot(run.id);
       assert.equal(staged.attempts.length,1);
       assert.equal(staged.attempts[0].status,'LEASED');
       assert.ok(verifyJSON(staged.worker_signing_key,receipt.record,receipt.signature));
       await worker.stop();
-      worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample,fault:'after_commit'});
+      const deliveryOnly={...config,python:'',python_root:'',evaluation_delivery_opt_in:true};
+      worker=await rustWorker(binary,workerDir,{keys,config:deliveryOnly,sample,fault:'after_commit'});
       await eventually(async()=>{
         const state=await worker.sample();
         assert.equal(state.evaluation_invocations,0);
+        assert.equal(state.python_pid,null);
         return state.injected_fault==='after_commit';
       },'recovered receipt reaches the Coordinator, ACK lost',20000);
       const committed=await admin.snapshot(run.id);
       assert.equal(committed.attempts.length,1);
       assert.equal(committed.attempts[0].receipt_sha256,sha256(bytes));
       await worker.stop();
-      worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
+      worker=await rustWorker(binary,workerDir,{keys,config:deliveryOnly,sample});
       await eventually(async()=>{
         const state=await worker.sample();
         assert.equal(state.evaluation_invocations,0);
+        assert.equal(state.python_pid,null);
         return state.committed===1;
       },'second reopen acknowledges the receipt without evaluating',20000);
+      await worker.stop();
+      worker=await rustWorker(binary,workerDir,{keys,config,evaluationFixture,sample});
       await admin.trust(committed.run.result.calibration_id);
       const next=await start({operation:'evaluate',split:'validation'});
       await eventually(async()=>(await admin.snapshot(next.id)).run.status==='COMPLETE','next assignment after ACK replay',30000);
@@ -147,7 +156,7 @@ async function run(engine){
       result.push({status:'PASS',mode:'signed HTTPS, synthetic executor; no hardware claim',
         assignment:staged.attempts[0].assignment,receipt,receipt_sha256:sha256(bytes),
         worker_signing_key:staged.worker_signing_key,coordinator_signing_key:staged.coordinator_signing_key,
-        executor_invocations:[fault.evaluation_invocations,0,0,after.evaluation_invocations],attempts:committed.attempts.length});
+        executor_invocations:[fault.evaluation_invocations,0,0,after.evaluation_invocations],recovered_without_python:true,attempts:committed.attempts.length});
       return;
     }
     const preflight=await start({operation:'preflight',split:'validation'});
