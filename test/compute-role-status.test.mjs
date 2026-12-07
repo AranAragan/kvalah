@@ -51,8 +51,13 @@ test('Storage shows the actual hold, manual pause, stale state or connection cau
   }
   const state=ready();
   state.manual_pause=true;
+  state.link.device_state='pending';
+  state.worker=null;
   assert.match(render(state).status,/data-act="resume"/);
+  assert.doesNotMatch(render(state).status,/Ожидает одобрения/);
   state.manual_pause=false;
+  state.link.device_state='active';
+  state.worker={registration:'active',connection_ready:true};
   state.worker.connection_ready=false;
   assert.match(render(state).status,/Восстанавливаем связь/);
   assert.doesNotMatch(render(state).status,/Готовы принимать файлы/);

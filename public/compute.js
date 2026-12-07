@@ -243,12 +243,18 @@
     if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+
       plain(tx(S.capabilities?.storage_only?'roleNotAllowed':'consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
     if(S.roles){
-      if(S.link.device_state==='pending')return pill(tx('approval'),'warn')+h2(tx('approval'));
       const {storage,compute}=S.roles;
-      if(storage.supported&&storage.consented){
-        if(!S.participation)return pill(tx('storageRole'))+h2(tx('stopped'))+row(btn('start-participation',tx('resume'),{primary:true}));
-        return storageStatus(storage,compute);
+      const transfer=storage.supported&&storage.consented;
+      if(transfer&&!S.participation)return pill(tx('storageRole'))+h2(tx('stopped'))+
+        row(btn('start-participation',tx('resume'),{primary:true}));
+      if(S.manual_pause&&S.participation){
+        if(transfer)return storageStatus(storage,compute);
+        if(compute.supported&&compute.consented)return pill(tx('paused'),'warn')+h2(tx('paused'))+
+          plain(friendly('manual_pause'))+workerControls(true);
       }
+      if(S.link.device_state==='pending'&&S.worker?.registration==='pending')
+        return pill(tx('approval'),'warn')+h2(tx('approval'));
+      if(transfer)return storageStatus(storage,compute);
       if(!compute.supported||!compute.consented)return pill(tx('checking'))+h2(tx('chooseParticipationRole'))+
         row(btn('review-consent',tx('next'),{primary:true}));
     }
