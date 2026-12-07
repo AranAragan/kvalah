@@ -35,7 +35,11 @@ test('Storage-only ignores Compute setup and renders durable transfer progress',
   assert.match(status,/Вычисления · Недоступно в этом режиме/);
   assert.doesNotMatch(status,/data-act="(?:review-consent|setup-retry)"/);
   assert.match(page,/Пользовательский профиль/);
+  assert.match(page,/Подтверждённых передач пока нет/);
+  assert.doesNotMatch(page,/GPU-ч в месяц/);
   assert.doesNotMatch(page,/aria-pressed="true"/);
+  state.worker.transfer_progress.phase='committed';
+  assert.match(render(state).page,/Последняя завершённая передача · 512\.0 KB/);
 });
 
 test('Storage shows the actual hold, manual pause, stale state or connection cause',()=>{
@@ -54,7 +58,7 @@ test('Storage shows the actual hold, manual pause, stale state or connection cau
   state.link.device_state='pending';
   state.worker=null;
   assert.match(render(state).status,/data-act="resume"/);
-  assert.doesNotMatch(render(state).status,/Ожидает одобрения/);
+  assert.doesNotMatch(render(state).page,/Ожидает одобрения/);
   state.manual_pause=false;
   state.link.device_state='active';
   state.worker={registration:'active',connection_ready:true};

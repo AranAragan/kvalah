@@ -228,7 +228,7 @@
     const prepare=compute.supported&&compute.consented&&compute.missing?.length?
       computeLine+setupStatus():computeLine;
     return pill(tx('storageRole'),blocked?'warn':'good')+h2(title)+plain(detail)+
-      (progress?.total_bytes?plain(tx('storageProgress',{done:fmtB(progress.durable_bytes),total:fmtB(progress.total_bytes)}),'kc-caption'):'')+
+      (progress?.total_bytes&&progress.phase!=='committed'?plain(tx('storageProgress',{done:fmtB(progress.durable_bytes),total:fmtB(progress.total_bytes)}),'kc-caption'):'')+
       workerControls(blocked)+prepare;
   }
   function participationStatus(){
@@ -353,18 +353,24 @@
   }
   function participate(){
     const p=S.policy,w=S.worker?.metrics,l=S.link,preset=activeProfile();
+    const storageOnly=S.capabilities?.storage_only||S.roles?.storage.consented&&!S.roles?.compute.consented;
     const profiles='<div class="kc-profiles">'+Object.entries(presets).map(([id,percent])=>
       '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(preset===id)+'"><strong>'+esc(tx(id))+'</strong>'+
       esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small></button>').join('')+'</div>';
     const network=l?(S.lab?.info?.project_id===l.project_id?tx('laboratory'):tx('network')):tx('offline');
-    const linkState=l?(stale?tx('stale'):S.connection?.error?connectionReason(S.connection.error):
-      S.roles&&l.device_state==='active'&&S.worker?.connection_ready!==true?tx('reconnecting'):
-      tx(l.device_state==='active'?'authorised':l.device_state==='revoked'?'revoked':'approval')):tx('offlineInfo');
-    return title(tx('contribution'),tx(S.capabilities?.storage_only?'storageIntro':'contributionIntro'))+
+    const linkState=l?(stale?tx('stale'):l.device_state==='revoked'?tx('revoked'):
+      S.roles&&S.manual_pause?tx('paused'):S.connection?.error?connectionReason(S.connection.error):
+      S.roles&&!S.worker?.connection_ready&&S.worker?.registration!=='pending'?tx(S.participation?'reconnecting':'offline'):
+      tx(l.device_state==='active'?'authorised':'approval')):tx('offlineInfo');
+    const last=S.worker?.transfer_progress;
+    const contribution=storageOnly?
+      plain(last?.phase==='committed'?tx('storageLastTransfer',{bytes:fmtB(last.durable_bytes)}):tx('storageNoTransfer')):
+      scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
+      plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption');
+    return title(tx('contribution'),tx(storageOnly?'storageIntro':'contributionIntro'))+
       '<div class="kc-experience-grid"><div class="kc-stack">'+panel('',participationStatus()+msg('join'),'kc-hero')+
       panel(tx('resources'),plain(tx('resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy())+'</div><div class="kc-stack">'+
-      panel(tx('stats'),scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
-      plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption'))+
+      panel(tx('stats'),contribution)+
       panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>'+connectionDetails())+
       '</div></div>'+computeAdministration();
   }

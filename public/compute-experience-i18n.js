@@ -33,6 +33,8 @@ window.KC_EXPERIENCE={
   storageIntro:['Принимайте подписанные файлы в пределах выбранных ограничений.','Receive signed files within your chosen limits.'],
   storageActive:['Принимаем файлы','Receiving files'],
   storageProgress:['Подтверждено {done} из {total}','Confirmed {done} of {total}'],
+  storageLastTransfer:['Последняя завершённая передача · {bytes}','Last completed transfer · {bytes}'],
+  storageNoTransfer:['Подтверждённых передач пока нет.','No transfers have been recorded yet.'],
   roleUnavailable:['Недоступно в этом режиме','Unavailable in this mode'],
   roleNotAllowed:['Согласие для этой роли не дано','No consent for this role'],
   roleNotReady:['Подготовка не завершена','Setup incomplete'],
