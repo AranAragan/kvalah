@@ -646,6 +646,16 @@ impl Worker {
         Ok(())
     }
 
+    /// The owner joins the Worker first. Drain queued durable operations and
+    /// wait for the SQLite actor to release the profile before replacing it.
+    pub async fn close(&self) -> Result<()> {
+        if !self.stop.is_cancelled() || self.state.lock().unwrap().snapshot.live {
+            return Err(failure(ErrorCode::Conflict, "Worker has not stopped"));
+        }
+        self.store.close().await?;
+        Ok(())
+    }
+
     fn moment(&self) -> Moment {
         let now = wall_ms();
         Moment {

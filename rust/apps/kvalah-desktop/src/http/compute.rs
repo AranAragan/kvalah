@@ -202,7 +202,8 @@ impl LocalWorker {
         self.task
             .await
             .map_err(io::Error::other)?
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        self.runtime.close().await.map_err(io::Error::other)
     }
 }
 

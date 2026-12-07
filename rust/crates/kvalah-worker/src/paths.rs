@@ -134,6 +134,10 @@ impl Store {
         })
     }
 
+    pub async fn close(&self) -> Result<()> {
+        self.storage.close()?.resolve().await
+    }
+
     pub fn enrollment(&self) -> Result<Enrollment> {
         self.verify()?;
         let bytes = bounded(&self.profile.path().join("worker-enrollment.json"), 4096)?;

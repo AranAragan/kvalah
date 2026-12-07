@@ -82,10 +82,14 @@ try{
   const state=await call('state');
   assert.equal(state.worker.transfer_ready,false);
   assert.equal(state.link.device_id,worker.device);
+  await call('consent/accept',{text_revision:text.text_revision,project_id:text.project_id,
+    prepare:false,storage_delivery:true,compute:false});
+  await ready();
+  const afterReaccept=await committed(await enqueue(3));
   await fs.writeFile(output,JSON.stringify({
     status:'PASS',environment:'isolated Native Desktop and signed loopback Coordinator',
-    files:[first,second],opt_in:true,retained_registration:true,reopen_without_bootstrap:true,
-    python_configured:false,optimizer_steps:0,capability_withdrawn:true,
+    files:[first,second,afterReaccept],opt_in:true,retained_registration:true,reopen_without_bootstrap:true,
+    python_configured:false,optimizer_steps:0,capability_withdrawn:true,accepted_again_on_same_profile:true,
   },null,2)+'\n');
 }finally{
   await app?.stop();
