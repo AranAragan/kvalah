@@ -151,8 +151,13 @@ try{
 
   assert.equal(await hash(model),modelSha);
   assert.equal(await hash(engine),engineSha);
+  // Keep the synthetic response finite while exercising real llama.cpp token
+  // sampling, streaming, cancellation and the Native persistence path.
+  const grammar=path.join(scratch,'acceptance.gbnf');
+  await fs.writeFile(grammar,'root ::= [a-zA-Z] [a-zA-Z .!?]{127}\n');
   provider=spawn(engine,['--host','127.0.0.1','--port',String(port),'-ngl','0','-m',model,
-    '--alias',alias,'-c','4096','-t','1','-np','1','--slots','--chat-template','chatml','--seed','1234'],
+    '--alias',alias,'-c','4096','-t','1','-np','1','--slots','--chat-template','chatml','--seed','1234',
+    '--grammar-file',grammar],
   {windowsHide:true,stdio:['ignore','ignore','pipe']});
   providerExit=once(provider,'exit');
   providerExit.catch(()=>{});
@@ -182,7 +187,8 @@ try{
   const next=await turn('second','What is 1 + 1?');
   assert.deepEqual(next.terminal,{type:'done',reason:'completed'});
   evidence.checks.provider={engine:'llama.cpp CPU',model: path.basename(model),model_sha256:modelSha,
-    engine_sha256:engineSha,context:4096,chat_template:'chatml',temperature:0,first,cancelled,next,
+    engine_sha256:engineSha,context:4096,chat_template:'chatml',temperature:0,output_characters:128,
+    first,cancelled,next,
     cancelled_partial_reopened:true};
   assert.deepEqual(await Promise.all(members.map(name=>hash(path.join(source,name)))),original);
   evidence.checks.source_unchanged=true;
