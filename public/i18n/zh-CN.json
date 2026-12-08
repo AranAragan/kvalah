@@ -1,4 +1,11 @@
 {
+  "history.building": "正在准备对话历史记录…",
+  "history.failed": "无法为历史记录创建索引。现有对话已保留。",
+  "history.recordBudget": "此对话超出了该操作的内存限制。",
+  "history.recordUnavailable": "无法读取此对话。原始记录已保留。",
+  "history.busy": "对话历史记录正忙。请稍后重试。",
+  "history.previousPage": "上一页",
+  "history.nextPage": "下一页",
   "srv.internal": "发生内部错误。请查看诊断信息。",
   "devices.runtimeVerified": "运行环境已验证",
   "devices.runtimeUnknown": "运行环境未确认",

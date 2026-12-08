@@ -1,4 +1,11 @@
 {
+  "history.building": "Préparation de l’historique des conversations…",
+  "history.failed": "L’indexation a échoué. Les conversations existantes sont conservées.",
+  "history.recordBudget": "Cette conversation dépasse la limite de mémoire de l’opération.",
+  "history.recordUnavailable": "Impossible de lire la conversation. L’enregistrement d’origine est conservé.",
+  "history.busy": "L’historique est occupé. Réessayez dans quelques secondes.",
+  "history.previousPage": "Précédent",
+  "history.nextPage": "Suivant",
   "srv.internal": "Une erreur interne s’est produite. Consultez le diagnostic pour plus de détails.",
   "devices.runtimeVerified": "Moteur vérifié",
   "devices.runtimeUnknown": "Moteur non confirmé",

@@ -20,6 +20,9 @@ const source=path.join(scratch,'node');
 const dest=path.join(scratch,'native');
 const evidence={revision:process.env.KVALAH_CANDIDATE_SHA??null,platform:process.platform,
   binary_sha256:{},checks:{},status:'FAIL'};
+const largeHistory=process.env.KVALAH_M1B_HISTORY_SCALE==='1';
+const bulkCount=largeHistory?112:0;
+const bulkBodyBytes=768*1024;
 const hash=async filename=>{
   const digest=createHash('sha256');
   for await(const chunk of createReadStream(filename))digest.update(chunk);
@@ -52,6 +55,10 @@ async function open(){
   assert.equal(owner.mode,'rust-native-preview');
   assert.equal(owner.chatStore,'kvalah-agent');
   assert.equal(owner.legacyDelegation,false);
+  if(largeHistory)await until(async()=>{
+    const state=await api('/api/chats/catalog');
+    return state.history.state==='ready';
+  },'bounded catalogue prepared',45000);
   return owner;
 }
 async function close(){
@@ -88,6 +95,69 @@ async function turn(id,text,cancel=false){
   return {deltaCount,terminal};
 }
 
+async function selectInRenderer(id){
+  return app.evaluate(`(async()=>{await selectChat(${JSON.stringify(id)},{navigate:false});
+    return {selected:currentChat()?.id,cache:window.kvHistoryDiagnostics()};})()`);
+}
+
+function workingSet(pid){
+  assert.ok(Number.isInteger(pid)&&pid>0);
+  return JSON.parse(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+    `Get-Process -Id ${pid} | Select-Object WorkingSet64,PeakWorkingSet64 | ConvertTo-Json -Compress`],
+  {encoding:'utf8',timeout:6000,windowsHide:true}));
+}
+
+async function inspectLargeHistory(owner){
+  const first=await api('/api/chats/catalog');
+  assert.equal(first.history.available,bulkCount+2);
+  assert.equal(first.history.state,'ready');
+  assert.ok(first.metrics.body_reads<=2,'ready catalogue read full history at startup');
+  assert.ok(first.chats.length<=100&&first.next!==null);
+  const last=await api('/api/chats/catalog?offset='+first.next+'&revision='+first.history.revision);
+  assert.equal(last.chats.length+first.chats.length,bulkCount+2);
+  const peaks=[workingSet(owner.pid)];
+  let retained=0,bytes=0;
+  for(let index=0;index<20;index++){
+    const selection=await selectInRenderer('bulk-'+index);
+    assert.equal(selection.selected,'bulk-'+index);
+    assert.equal(selection.cache.retained_records,1);
+    retained=Math.max(retained,selection.cache.retained_records);
+    bytes=Math.max(bytes,selection.cache.retained_utf16_bytes);
+    if(index%5===4)peaks.push(workingSet(owner.pid));
+  }
+  const after=await api('/api/chats/catalog');
+  assert.equal(after.metrics.body_reads-first.metrics.body_reads,20);
+  assert.equal(after.metrics.clean_cache_records,0);
+  assert.equal(after.metrics.clean_cache_bytes,0);
+  assert.ok(bytes<4*1024*1024);
+  return {fixture_bytes:bulkCount*bulkBodyBytes,bulk_records:bulkCount,startup:first.metrics,
+    after:after.metrics,visits:20,renderer_peak_retained_records:retained,renderer_peak_serialized_utf16_bytes:bytes,
+    backend_working_set_samples:peaks,desktop_pid:owner.pid};
+}
+
+async function rendererCancel(){
+  const selected=await selectInRenderer('first');
+  assert.equal(selected.selected,'first');
+  await app.evaluate(`(async()=>{await refreshModels();document.getElementById('model').value=${JSON.stringify(alias)};
+    document.getElementById('prompt').value='Write a long story about a cat.';
+    document.getElementById('send').click();})()`);
+  const switched=await until(()=>app.evaluate(`(async()=>{
+    if(!busy||!runId||!streamHistory?.messages.slice(2).some(m=>m.role==='assistant'&&m.content?.length))return false;
+    await selectChat('second',{navigate:false});
+    if(!busy)return false;
+    const current=window.kvHistoryDiagnostics();document.getElementById('send').click();
+    return {selected:currentChat()?.id,cache:current};
+  })()`),'renderer can change chats after the first real delta and cancel the original stream',45000);
+  assert.equal(switched.selected,'second');
+  assert.equal(switched.cache.retained_records,2);
+  const stopped=await until(async()=>{
+    const record=await chat('first');
+    return record.taskStatus==='cancelled'&&record;
+  },'cancelled partial answer persisted in the original conversation',15000);
+  assert.ok(stopped.messages.slice(2).some(message=>message.role==='assistant'&&message.content?.length>0));
+  return {deltaCount:1,terminal:{code:'MODEL_CANCELLED'},rendererSwitched:true,cache:switched.cache};
+}
+
 try{
   for(const name of ['data/trash','data/uploads','data/compute-v2/outbox','data/credentials']){
     await fs.mkdir(path.join(source,name),{recursive:true});
@@ -96,12 +166,24 @@ try{
   const messages=[{id:'one',role:'user',content:unicode,time:11,
     attachments:[{id:'part-a',name:'пример.txt',kind:'text',size:10}]},
   {id:'two',role:'assistant',content:'Partial: 先',time:12,partial:true}];
-  await json('data/chats.json',[
+  const fixture=[
     {id:'first',title:'M1 Archive Fixture',created:10,updated:12,messages,taskStatus:'running',
       project:{path:'fixture-only'},workflow:{phase:'running',terminalReportPending:true}},
     {id:'second',title:'M1 Second Fixture',created:8,updated:10,messages:[],
       uploads:[{id:'part-b',name:'binary.dat',kind:'binary',size:3}]},
-  ]);
+  ];
+  if(largeHistory){
+    const file=await fs.open(path.join(source,'data/chats.json'),'w');
+    try{
+      await file.writeFile('['+fixture.map(item=>JSON.stringify(item)).join(','));
+      const body='a'.repeat(bulkBodyBytes);
+      for(let index=0;index<bulkCount;index++){
+        await file.writeFile(','+JSON.stringify({id:'bulk-'+index,title:'History '+index,
+          created:1,updated:2,messages:[{id:'p',role:'assistant',content:body,time:1}]}));
+      }
+      await file.writeFile(']');
+    }finally{await file.close();}
+  }else await json('data/chats.json',fixture);
   await json('data/trash/old.json',{id:'old',title:'M1 Archived Fixture',created:5,updated:6,deletedAt:9,messages:[]});
   await fs.writeFile(path.join(source,'data/uploads/part-a'),'текст');
   await fs.writeFile(path.join(source,'data/uploads/part-a.txt'),'fixture extracted text');
@@ -115,7 +197,7 @@ try{
   const plan=cli('plan');
   assert.equal(plan.status,'READY');
   await assert.rejects(fs.access(dest),{code:'ENOENT'});
-  assert.equal(plan.plan.chats,2);
+  assert.equal(plan.plan.chats,2+bulkCount);
   assert.equal(plan.plan.archived,1);
   assert.equal(plan.plan.attachments,2);
   assert.ok(plan.plan.compatibility['Provider credential']);
@@ -144,17 +226,31 @@ try{
   assert.equal((await api('/api/state')).settings.apiKeySet,false);
   const compute=await api('/api/compute/v2/state');
   assert.ok(!compute.link?.device_id);
+  if(largeHistory)evidence.checks.history_scale=await inspectLargeHistory(evidence.checks.packaged);
   await close();
   await open();
   assert.deepEqual(await chat('first'),initial);
   evidence.checks.initial_reopen=true;
+  if(largeHistory){
+    await close();
+    const catalogue=path.join(dest,'rust-storage','history-catalog-v1');
+    await fs.rename(catalogue,catalogue+'-before-rebuild');
+    await open();
+    const rebuilt=await api('/api/chats/catalog');
+    assert.equal(rebuilt.history.available,bulkCount+2);
+    assert.ok(rebuilt.metrics.body_reads>=bulkCount+2);
+    assert.equal(rebuilt.metrics.clean_cache_records,0);
+    assert.deepEqual(await chat('first'),initial);
+    evidence.checks.rebuild={catalogue:rebuilt.history,metrics:rebuilt.metrics};
+  }
 
   assert.equal(await hash(model),modelSha);
   assert.equal(await hash(engine),engineSha);
   // Keep the synthetic response finite while exercising real llama.cpp token
   // sampling, streaming, cancellation and the Native persistence path.
   const grammar=path.join(scratch,'acceptance.gbnf');
-  await fs.writeFile(grammar,'root ::= [a-zA-Z] [a-zA-Z .!?]{127}\n');
+  const outputCharacters=largeHistory?384:128;
+  await fs.writeFile(grammar,`root ::= [a-zA-Z] [a-zA-Z .!?]{${outputCharacters-1}}\n`);
   provider=spawn(engine,['--host','127.0.0.1','--port',String(port),'-ngl','0','-m',model,
     '--alias',alias,'-c','4096','-t','1','-np','1','--slots','--chat-template','chatml','--seed','1234',
     '--grammar-file',grammar],
@@ -171,7 +267,7 @@ try{
   assert.deepEqual(first.terminal,{type:'done',reason:'completed'});
   evidence.first_turn=first;
   evidence.current_stage='provider_cancel';
-  const cancelled=await turn('first','Write a long story about a cat in numbered paragraphs.',true);
+  const cancelled=largeHistory?await rendererCancel():await turn('first','Write a long story about a cat in numbered paragraphs.',true);
   assert.equal(cancelled.terminal?.code,'MODEL_CANCELLED',JSON.stringify(cancelled.terminal));
   const cancelledChat=await chat('first');
   assert.equal(cancelledChat.taskStatus,'cancelled');
@@ -187,7 +283,7 @@ try{
   const next=await turn('second','What is 1 + 1?');
   assert.deepEqual(next.terminal,{type:'done',reason:'completed'});
   evidence.checks.provider={engine:'llama.cpp CPU',model: path.basename(model),model_sha256:modelSha,
-    engine_sha256:engineSha,context:4096,chat_template:'chatml',temperature:0,output_characters:128,
+    engine_sha256:engineSha,context:4096,chat_template:'chatml',temperature:0,output_characters:outputCharacters,
     first,cancelled,next,
     cancelled_partial_reopened:true};
   assert.deepEqual(await Promise.all(members.map(name=>hash(path.join(source,name)))),original);

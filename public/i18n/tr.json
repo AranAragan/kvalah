@@ -1,4 +1,11 @@
 {
+  "history.building": "Sohbet geçmişi hazırlanıyor…",
+  "history.failed": "Geçmiş dizine eklenemedi. Mevcut sohbetler korundu.",
+  "history.recordBudget": "Bu sohbet, işlem için bellek sınırını aşıyor.",
+  "history.recordUnavailable": "Sohbet okunamadı. Özgün kayıt korundu.",
+  "history.busy": "Sohbet geçmişi meşgul. Birkaç saniye sonra tekrar deneyin.",
+  "history.previousPage": "Önceki",
+  "history.nextPage": "Sonraki",
   "srv.internal": "Bir iç hata oluştu. Ayrıntılar için tanılama bilgilerine bak.",
   "devices.runtimeVerified": "Çalışma ortamı doğrulandı",
   "devices.runtimeUnknown": "Çalışma ortamı doğrulanmadı",

@@ -1,4 +1,11 @@
 {
+  "history.building": "Preparing conversation history…",
+  "history.failed": "Conversation history could not be indexed. Existing conversations are preserved.",
+  "history.recordBudget": "This conversation exceeds the memory limit for this operation.",
+  "history.recordUnavailable": "This conversation could not be read. Its original record is preserved.",
+  "history.busy": "Conversation history is busy. Try again shortly.",
+  "history.previousPage": "Previous",
+  "history.nextPage": "Next",
   "srv.internal": "An internal error occurred. See diagnostics for details.",
   "devices.runtimeVerified": "Runtime verified",
   "devices.runtimeUnknown": "Runtime unverified",

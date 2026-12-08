@@ -1,4 +1,11 @@
 {
+  "history.building": "Preparando o histórico de conversas…",
+  "history.failed": "Não foi possível indexar o histórico. As conversas existentes foram preservadas.",
+  "history.recordBudget": "Esta conversa excede o limite de memória da operação.",
+  "history.recordUnavailable": "Não foi possível ler a conversa. O registro original foi preservado.",
+  "history.busy": "O histórico está ocupado. Tente novamente em alguns segundos.",
+  "history.previousPage": "Anterior",
+  "history.nextPage": "Próximo",
   "srv.internal": "Ocorreu um erro interno. Consulte o diagnóstico para mais detalhes.",
   "devices.runtimeVerified": "Ambiente verificado",
   "devices.runtimeUnknown": "Ambiente não confirmado",

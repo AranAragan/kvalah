@@ -1,4 +1,11 @@
 {
+  "history.building": "Unterhaltungsverlauf wird vorbereitet…",
+  "history.failed": "Der Verlauf konnte nicht indiziert werden. Vorhandene Unterhaltungen bleiben erhalten.",
+  "history.recordBudget": "Diese Unterhaltung überschreitet das Speicherlimit für diesen Vorgang.",
+  "history.recordUnavailable": "Die Unterhaltung konnte nicht gelesen werden. Der ursprüngliche Eintrag bleibt erhalten.",
+  "history.busy": "Der Unterhaltungsverlauf ist ausgelastet. Versuchen Sie es gleich erneut.",
+  "history.previousPage": "Zurück",
+  "history.nextPage": "Weiter",
   "srv.internal": "Ein interner Fehler ist aufgetreten. Details findest du in der Diagnose.",
   "devices.runtimeVerified": "Laufzeit geprüft",
   "devices.runtimeUnknown": "Laufzeit unbestätigt",

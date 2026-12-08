@@ -1,4 +1,11 @@
 {
+  "history.building": "会話履歴を準備しています…",
+  "history.failed": "履歴のインデックスを作成できませんでした。既存の会話は保持されています。",
+  "history.recordBudget": "この会話は操作のメモリ上限を超えています。",
+  "history.recordUnavailable": "会話を読み込めませんでした。元の記録は保持されています。",
+  "history.busy": "会話履歴を使用中です。しばらくしてから再試行してください。",
+  "history.previousPage": "前へ",
+  "history.nextPage": "次へ",
   "srv.internal": "内部エラーが発生しました。詳しくは診断情報を確認してください。",
   "devices.runtimeVerified": "ランタイム確認済み",
   "devices.runtimeUnknown": "ランタイム未確認",
