@@ -7,6 +7,93 @@ pub struct VolumeSpace {
     pub available: u128,
 }
 
+/// Atomically publish a sibling directory without replacing any destination.
+/// Both names must be single directory entries relative to the open parent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn publish_directory(directory: &File, from: &str, to: &str) -> io::Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let names = [from, to].map(CString::new);
+    let [Ok(from), Ok(to)] = names else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let parent = directory.as_raw_fd();
+    // SAFETY: the descriptor stays open and both C strings stay alive.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            parent,
+            from.as_ptr(),
+            parent,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above. RENAME_EXCL prohibits replacement on Darwin.
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            parent,
+            from.as_ptr(),
+            parent,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub fn publish_directory(directory: &File, from: &str, to: &str) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let mut path = vec![0u16; 32_768];
+    // SAFETY: directory is open and path is writable for the stated size.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            directory.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length >= path.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    path.truncate(length);
+    if path.last() != Some(&u16::from(b'\\')) {
+        path.push(u16::from(b'\\'));
+    }
+    let join = |name: &str| -> Vec<u16> {
+        path.iter()
+            .copied()
+            .chain(name.encode_utf16())
+            .chain([0])
+            .collect()
+    };
+    let (from, to) = (join(from), join(to));
+    // SAFETY: both paths are owned, NUL-terminated strings. Omitting
+    // MOVEFILE_REPLACE_EXISTING makes destination creation exclusive.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn publish_directory(_: &File, _: &str, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "macos")]
 pub fn volume_space(directory: &File) -> io::Result<VolumeSpace> {
     use std::{mem::MaybeUninit, os::fd::AsRawFd};

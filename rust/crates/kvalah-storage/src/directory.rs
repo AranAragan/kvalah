@@ -45,8 +45,18 @@ impl Directory {
     }
 
     pub fn entries(&self) -> Result<Vec<(String, &'static str)>> {
+        self.entries_bounded(usize::MAX)
+    }
+
+    pub fn entries_bounded(&self, limit: usize) -> Result<Vec<(String, &'static str)>> {
         let mut names = Vec::new();
-        for entry in self.0.entries().map_err(io_error)? {
+        for (index, entry) in self.0.entries().map_err(io_error)?.enumerate() {
+            if index >= limit {
+                return Err(err(
+                    ErrorCode::TooLarge,
+                    "directory exceeds the member limit",
+                ));
+            }
             let entry = entry.map_err(io_error)?;
             let ty = entry.file_type().map_err(io_error)?;
             let kind = if ty.is_symlink() {
@@ -61,6 +71,22 @@ impl Directory {
             }
         }
         Ok(names)
+    }
+
+    pub fn available_space(&self) -> Result<u128> {
+        let handle = self.0.try_clone().map_err(io_error)?.into_std_file();
+        kvalah_platform::volume_space(&handle)
+            .map(|space| space.available)
+            .map_err(io_error)
+    }
+
+    pub fn publish_directory(&self, from: &str, to: &str) -> Result<()> {
+        let from = member(from)?;
+        let to = member(to)?;
+        self.child(from, false)?;
+        let handle = self.0.try_clone().map_err(io_error)?.into_std_file();
+        kvalah_platform::publish_directory(&handle, from, to).map_err(io_error)?;
+        files::sync_directory(&self.0)
     }
 
     pub fn read(&self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {

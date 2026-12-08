@@ -11,7 +11,7 @@ pub use endpoint::PrivateListener;
 mod filesystem;
 #[cfg(windows)]
 pub use filesystem::file_allocation;
-pub use filesystem::{VolumeSpace, volume_space};
+pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 mod memory;
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]

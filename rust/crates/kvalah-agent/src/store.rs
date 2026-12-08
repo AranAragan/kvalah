@@ -21,8 +21,7 @@ pub struct ChatStore {
 impl ChatStore {
     pub fn open(path: &Path) -> Result<Self> {
         let profile = Directory::open(path).map_err(Error::other)?;
-        let chats = profile.child("chats", true).map_err(Error::other)?;
-        let store = Self { profile, chats };
+        let store = Self::open_records(profile)?;
         if let Some(bytes) = store
             .profile
             .read("chats.json", MAX_CHAT_BYTES)
@@ -53,6 +52,22 @@ impl ChatStore {
             }
         }
         Ok(store)
+    }
+
+    /// Open the current per-chat format without invoking legacy source migration.
+    pub fn open_records(profile: Directory) -> Result<Self> {
+        let chats = profile.child("chats", true).map_err(Error::other)?;
+        Ok(Self { profile, chats })
+    }
+
+    pub fn create_record(&self, record: &Value) -> Result<()> {
+        let id = record["id"]
+            .as_str()
+            .filter(|id| valid_id(id))
+            .ok_or_else(invalid)?;
+        self.chats
+            .create(&format!("{id}.json"), &serde_json::to_vec(record)?)
+            .map_err(Error::other)
     }
 
     pub fn list(&self) -> Result<Vec<Value>> {
