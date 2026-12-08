@@ -124,6 +124,8 @@ pub trait TurnHost {
 
 const OUTPUT_RECORD_LIMIT: usize = 12 << 20;
 const OUTPUT_METADATA_RESERVE: usize = 512 << 10;
+const ABANDONED_OUTPUT_BYTES: usize = 2 << 20;
+const ABANDONED_OUTPUT_TIME: Duration = Duration::from_secs(3);
 
 struct Bytes(usize);
 impl io::Write for Bytes {
@@ -268,7 +270,34 @@ async fn receive_reply(
     let pump = async move {
         let mut calls = vec![];
         let mut stop = None;
-        while let Some(event) = events.recv().await {
+        let mut drain = None;
+        let mut discarded = 0usize;
+        loop {
+            let event = if let Some(deadline) = drain {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        host.stop_provider_output();
+                        return Err(output_limit());
+                    }
+                }
+            } else {
+                events.recv().await
+            };
+            let Some(event) = event else {
+                break;
+            };
+            if drain.is_some() {
+                if event["type"] == "done" {
+                    break;
+                }
+                discarded = discarded.saturating_add(encoded_bytes(&event));
+                if discarded > ABANDONED_OUTPUT_BYTES {
+                    host.stop_provider_output();
+                    return Err(output_limit());
+                }
+                continue;
+            }
             let current = &mut messages(chat)[assistant];
             match event["type"].as_str() {
                 Some(kind @ ("content" | "thinking")) => {
@@ -278,8 +307,10 @@ async fn receive_reply(
                     let cost = encoded_bytes(&text).saturating_sub(2);
                     if cost > available {
                         current["partial"] = json!(true);
-                        host.stop_provider_output();
-                        return Err(output_limit());
+                        // The reply has stopped growing. A nearby upstream
+                        // terminal frame can still prove execution quiescence.
+                        drain = Some(tokio::time::Instant::now() + ABANDONED_OUTPUT_TIME);
+                        continue;
                     }
                     available -= cost;
                     append_text(&mut current[kind], text)?;
@@ -296,8 +327,8 @@ async fn receive_reply(
                         let cost = encoded_bytes(rows).saturating_add(8192);
                         if cost > available {
                             current["partial"] = json!(true);
-                            host.stop_provider_output();
-                            return Err(output_limit());
+                            drain = Some(tokio::time::Instant::now() + ABANDONED_OUTPUT_TIME);
+                            continue;
                         }
                         available -= cost;
                         calls.extend(
@@ -310,6 +341,9 @@ async fn receive_reply(
                 Some("done") => stop = Some(event),
                 _ => {}
             }
+        }
+        if drain.is_some() {
+            return Err(output_limit());
         }
         Ok::<_, TurnError>(stop.map(|e| (e, calls)))
     };
