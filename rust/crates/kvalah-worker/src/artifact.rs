@@ -98,7 +98,9 @@ impl Worker {
         // Training still uses its existing exclusive execution owner.
         let shared = self.evaluation.is_some();
         let fetch = |read, retry_deadline: Instant| async move {
-            let attempt = async {
+            // Keep the request future out of each enclosing staging/lease
+            // state machine. The same bounded body is still read only once.
+            let attempt = Box::pin(async {
                 let started = Instant::now();
                 let remaining = authority().map_err(wire_error)?;
                 let dispatch_before = started
@@ -144,7 +146,7 @@ impl Worker {
                     return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
                 }
                 Ok(chunk)
-            };
+            });
             if shared {
                 self.data_attempt(stop, retry_deadline, async { Ok(attempt.await?) })
                     .await
@@ -154,18 +156,22 @@ impl Worker {
             }
         };
         if shared {
-            let bytes = self
-                .remote
-                .data
-                .read_owned_attempt(size, Duration::MAX, stop, fetch)
-                .await?;
+            let bytes = Box::pin(self.remote.data.read_owned_attempt(
+                size,
+                Duration::MAX,
+                stop,
+                fetch,
+            ))
+            .await?;
             authority()?;
             Ok(bytes)
         } else {
-            let read = self
-                .remote
-                .data
-                .read_with_deadline(size, Duration::MAX, stop, fetch);
+            let read = Box::pin(self.remote.data.read_with_deadline(
+                size,
+                Duration::MAX,
+                stop,
+                fetch,
+            ));
             with_live_authority(authority, read).await
         }
     }
