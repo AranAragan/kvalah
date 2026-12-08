@@ -592,27 +592,14 @@ impl Worker {
                 let binding = evaluation_reservation(&job, &id)?;
                 // A recoverable local publication error does not relinquish
                 // a completed assignment. Delivery rechecks live authority.
-                if !matches!(error.code(), "LEASE_EXPIRED" | "STALE")
-                    && matches!(outbox.has_ready_evaluation(&binding), Ok(false))
+                if matches!(outbox.has_ready_evaluation(&binding), Ok(false))
+                    && self.session().is_ok_and(|active| active == session)
+                    && self.snapshot().python_pid.is_none()
                 {
-                    let reason = if error.code() == "PAUSED" {
-                        "WORKER_STOPPED"
-                    } else {
-                        error.code()
-                    };
-                    let released = self
-                        .remote
-                        .post(
-                            &format!("{BASE}/{id}/release"),
-                            json!({"session_id":session,"reason":reason}),
-                            &self.stop,
-                        )
-                        .await;
-                    if let Ok(reply) = released
-                        && matches!(
-                            reply["status"].as_str(),
-                            Some("QUEUED" | "FAILED" | "RESTART_REQUIRED")
-                        )
+                    let reason = error.code();
+                    if self
+                        .released_native_reservation(&job, &id, &session, reason)
+                        .await
                         && self.session().is_ok_and(|active| active == session)
                         && self.snapshot().python_pid.is_none()
                     {
@@ -623,6 +610,47 @@ impl Worker {
                 Err(error)
             }
         }
+    }
+
+    async fn released_native_reservation(
+        &self,
+        job: &Assignment,
+        id: &AssignmentId,
+        session: &SessionId,
+        reason: &str,
+    ) -> bool {
+        if !matches!(reason, "LEASE_EXPIRED" | "STALE") {
+            let reason = if reason == "PAUSED" {
+                "WORKER_STOPPED"
+            } else {
+                reason
+            };
+            match self
+                .remote
+                .post(
+                    &format!("{BASE}/{id}/release"),
+                    json!({"session_id":session,"reason":reason}),
+                    &self.stop,
+                )
+                .await
+            {
+                Ok(reply) => {
+                    return matches!(
+                        reply["status"].as_str(),
+                        Some("QUEUED" | "FAILED" | "RESTART_REQUIRED")
+                    );
+                }
+                Err(error) if matches!(error.code.as_str(), "LEASE_EXPIRED" | "STALE") => {}
+                Err(_) => return false,
+            }
+        }
+        // A terminal assignment can no longer accept /release. Ask the
+        // pinned Coordinator for its persisted status before reclaiming the
+        // empty reservation. The outbox rechecks the binding and seal.
+        self.remote
+            .get(&status_path(id, "status", session), &self.stop)
+            .await
+            .is_ok_and(|status| terminal_unsealed(&status, id, &job.manifest()["evaluation_id"]))
     }
 
     pub(crate) async fn drain_native_evaluation(&self) -> Result<bool> {
@@ -1158,6 +1186,14 @@ fn duration_ms(event: &Value) -> Result<u64> {
         .ceil() as u64)
 }
 
+fn terminal_unsealed(status: &Value, id: &AssignmentId, evaluation_id: &Value) -> bool {
+    matches!(status["status"].as_str(), Some("CANCELLED" | "EXPIRED"))
+        && status["assignment_id"].as_str() == Some(id.as_str())
+        && evaluation_id.is_string()
+        && &status["evaluation_id"] == evaluation_id
+        && status.get("receipt_sha256").is_some_and(Value::is_null)
+}
+
 fn native_record(
     job: &Assignment,
     measured: Value,
@@ -1227,6 +1263,34 @@ fn native_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_exact_terminal_assignment_without_receipt_retires_its_reservation() {
+        let id: AssignmentId = "d572ecd1-9979-468a-8a11-3df51af2533d".parse().unwrap();
+        let evaluation = json!("d96da006-34d5-4807-afdc-f63deed4e84e");
+        let status = json!({
+            "assignment_id":id, "evaluation_id":evaluation,
+            "receipt_sha256":null, "status":"CANCELLED"
+        });
+        assert!(terminal_unsealed(&status, &id, &evaluation));
+        for (field, replacement) in [
+            ("assignment_id", json!("unrelated")),
+            ("evaluation_id", json!("unrelated")),
+            ("receipt_sha256", json!("retained")),
+            ("status", json!("LEASED")),
+            ("status", json!("COMPLETE")),
+            ("status", json!("RESTART_REQUIRED")),
+        ] {
+            let mut wrong = status.clone();
+            wrong[field] = replacement;
+            assert!(!terminal_unsealed(&wrong, &id, &evaluation));
+        }
+        let mut status = status;
+        status["status"] = json!("EXPIRED");
+        assert!(terminal_unsealed(&status, &id, &evaluation));
+        status.as_object_mut().unwrap().remove("receipt_sha256");
+        assert!(!terminal_unsealed(&status, &id, &evaluation));
+    }
 
     #[test]
     fn calibration_rows_advance_across_the_cold_warm_reset() {
