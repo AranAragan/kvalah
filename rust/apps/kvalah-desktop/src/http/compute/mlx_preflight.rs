@@ -544,7 +544,7 @@ pub(super) async fn run(
     input: Value,
     stop: CancellationToken,
 ) -> ApiResult<Value> {
-    let mut ctx = preparation::LocalContext::new(&app.compute, app, &prefs)?;
+    let ctx = preparation::LocalContext::new(&app.compute, app, &prefs)?;
     let runtime = prefs.setup.runtime.as_ref().filter(|r| {
         r.backend == "mlx" && r.probe["backend_ok"] == true && r.checked_app_version == ctx.version
     });
@@ -571,9 +571,18 @@ pub(super) async fn run(
     })
     .await
     .map_err(|_| unavailable())??;
-    let initial = Memory::sample()?;
-    initial.budget(clock(), &ctx.policy, recipe.required)?;
-    initial.install(&mut ctx.sensors);
+    let admission_policy = ctx.policy.clone();
+    let required = recipe.required;
+    let ctx = ctx.with_sampler("apple_mlx_training", move || {
+        let mut sensors = Sensors::default();
+        let activity = kvalah_platform::apple_activity();
+        sensors.on_battery = activity.on_battery;
+        sensors.idle_s = activity.idle_seconds;
+        let initial = Memory::sample()?;
+        initial.budget(clock(), &admission_policy, required)?;
+        initial.install(&mut sensors);
+        Ok(sensors)
+    });
     let config = ctx.config(runtime.python.clone())?;
     let package = ctx.root.join("kvalah_compute");
     let policy = ctx.policy.clone();

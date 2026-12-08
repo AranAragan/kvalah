@@ -79,13 +79,7 @@ pub(super) async fn version(
     let uuid = runtime.probe["cuda_device_uuid"]
         .as_str()
         .map(str::to_owned);
-    let mut context = preparation::LocalContext::new(&app.compute, app, prefs)?;
-    let sample =
-        EvaluationSample::read(&backend, uuid.as_deref(), clock()).map_err(bridge_error)?;
-    sample
-        .admit_cold(&context.policy, &requirements)
-        .map_err(bridge_error)?;
-    context.sensors = sample.sensors;
+    let context = preparation::LocalContext::new(&app.compute, app, prefs)?;
     let scratch = kvalah_platform::private_tempdir().map_err(|_| unavailable())?;
     let work = scratch.path().join("holdout");
     fs::create_dir(&work).map_err(|_| unavailable())?;
@@ -126,6 +120,19 @@ pub(super) async fn version(
     let tokens = selection.tokens;
     let rows = selection.rows;
     let eval_plan = plan.clone();
+    let admission_backend = backend.clone();
+    let admission_policy = context.policy.clone();
+    let evaluation_uuid = uuid.clone();
+    let admission_requirements = uncalibrated_requirements(&plan).map_err(bridge_error)?;
+    let context = context.with_sampler("native_evaluation", move || {
+        let sample =
+            EvaluationSample::read(&admission_backend, evaluation_uuid.as_deref(), clock())
+                .map_err(bridge_error)?;
+        sample
+            .admit_cold(&admission_policy, &admission_requirements)
+            .map_err(bridge_error)?;
+        Ok(sample.sensors)
+    });
     let stats = preparation::run_local(
         context,
         config,

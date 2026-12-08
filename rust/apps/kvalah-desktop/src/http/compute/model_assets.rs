@@ -623,8 +623,8 @@ pub(super) async fn obtain(
         .map_err(|_| domain(ErrorCode::Conflict, "Another model transfer is active"))?;
     let mut governor = preparation::local_governor(
         &context.path,
-        context.policy,
-        context.sensors,
+        context.policy.clone(),
+        context.sample()?,
         context.paused,
     )?;
     let network = if plan
@@ -638,6 +638,7 @@ pub(super) async fn obtain(
     };
     let mut done = offer.total_bytes - offer.bytes;
     let mut bytes_left = prefs.setup.approval.as_ref().map_or(0, |a| a.bytes);
+    let mut next_sample = started;
     for asset in &plan.files {
         if signal.is_cancelled() {
             return Err(domain(ErrorCode::Stopped, "Download cancelled"));
@@ -679,6 +680,10 @@ pub(super) async fn obtain(
             return Err(domain(ErrorCode::Conflict, "Staged model changed"));
         }
         while offset < asset.size {
+            if std::time::Instant::now() >= next_sample {
+                governor.set_sensors(context.sample()?);
+                next_sample = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            }
             let time = preparation::moment(started);
             if !governor.decide(time, Phase::Network, true, network).run {
                 return Err(domain(ErrorCode::Paused, "Governor paused the transfer"));

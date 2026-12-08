@@ -39,9 +39,15 @@ fn host(at: u64, ram: Option<Memory>) -> Sensors {
     }
 }
 
-pub(super) fn host_sensors() -> Sensors {
+pub(super) fn host_sensors() -> ApiResult<Sensors> {
     let at = clock();
-    host(at, windows_sensors::memory().ok())
+    let ram = windows_sensors::memory().map_err(|_| {
+        domain(
+            ErrorCode::MemoryTelemetry,
+            "Fresh Windows host memory telemetry is unavailable",
+        )
+    })?;
+    Ok(host(at, Some(ram)))
 }
 
 fn telemetry() -> ApiError {
@@ -226,7 +232,7 @@ impl Observed {
 }
 
 pub(super) async fn prepare(
-    mut context: LocalContext,
+    context: LocalContext,
     runtime: Runtime,
     model: Model,
     input: Input,
@@ -257,7 +263,6 @@ pub(super) async fn prepare(
     })
     .await
     .map_err(|_| unavailable())??;
-    context.sensors = host_sensors();
     let config = context.config(runtime.python.clone())?;
     let package = context.root.join("kvalah_compute");
     let policy = context.policy.clone();

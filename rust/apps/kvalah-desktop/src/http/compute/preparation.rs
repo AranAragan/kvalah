@@ -257,11 +257,11 @@ pub(super) async fn create_runtime(
         let started = Instant::now();
         let mut governor = local_governor(
             &context.path,
-            context.policy,
-            context.sensors,
+            context.policy.clone(),
+            Sensors::default(),
             context.paused,
         )?;
-        verify_policy(&mut governor, moment(started), Phase::Preflight)?;
+        context.admit(&mut governor, started, Phase::Preflight)?;
         let ownership = crate::ownership::Lease::take(&context.path, Workload::ModelLoading)
             .map_err(|_| {
                 domain(
@@ -274,7 +274,7 @@ pub(super) async fn create_runtime(
             if stop.is_cancelled() {
                 return Err(domain(ErrorCode::Stopped, "Runtime setup cancelled"));
             }
-            verify_policy(&mut governor, moment(started), Phase::Preflight)?;
+            context.admit(&mut governor, started, Phase::Preflight)?;
             let mut command = Command::new(program);
             command
                 .args(args)
@@ -453,7 +453,8 @@ pub(super) struct LocalContext {
     pub root: PathBuf,
     pub version: String,
     pub policy: Policy,
-    pub sensors: Sensors,
+    sampler: Arc<dyn Fn() -> ApiResult<Sensors> + Send + Sync>,
+    sensor_source: &'static str,
     pub test: bool,
     pub paused: bool,
 }
@@ -461,42 +462,62 @@ pub(super) struct LocalContext {
 impl LocalContext {
     pub fn new(compute: &DesktopCompute, app: &App, prefs: &Preferences) -> ApiResult<Self> {
         let test = prefs.setup.profile_id == TEST_PROFILE;
-        let sensors = if test {
-            let sensors = compute
+        let (source, sampler): (_, Arc<dyn Fn() -> ApiResult<Sensors> + Send + Sync>) = if test {
+            let fixture = compute
                 .fixture(app)?
                 .worker
                 .and_then(|w| w.sensors)
                 .unwrap_or_default();
-            measured_for_job(sensors)
-        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            let activity = kvalah_platform::apple_activity();
-            let mut sensors = Sensors {
-                on_battery: activity.on_battery,
-                idle_s: activity.idle_seconds,
-                ..Sensors::default()
-            };
-            if let Ok(sample) = super::mlx_preflight::Memory::sample() {
-                sample.install(&mut sensors);
-            }
-            sensors
-        } else if cfg!(windows) {
-            #[cfg(windows)]
-            let sensors = super::windows_preflight::host_sensors();
-            #[cfg(not(windows))]
-            let sensors = Sensors::default();
-            sensors
+            (
+                "fixture",
+                Arc::new(move || Ok(measured_for_job(fixture.clone()))),
+            )
         } else {
-            Sensors::default()
+            (platform_sensor_source(), Arc::new(platform_sensors))
         };
         Ok(Self {
             path: app.profile.clone(),
             root: python_root(app)?,
             version: app.version.clone(),
             policy: prefs.policy.clone(),
-            sensors,
+            sampler,
+            sensor_source: source,
             test,
             paused: prefs.participation.paused,
         })
+    }
+
+    pub fn sample(&self) -> ApiResult<Sensors> {
+        (self.sampler)()
+    }
+
+    pub fn with_sampler(
+        mut self,
+        source: &'static str,
+        sampler: impl Fn() -> ApiResult<Sensors> + Send + Sync + 'static,
+    ) -> Self {
+        self.sensor_source = source;
+        self.sampler = Arc::new(sampler);
+        self
+    }
+
+    fn admit(&self, governor: &mut Governor, started: Instant, phase: Phase) -> ApiResult<()> {
+        let sample = self.sample();
+        let (decision, diagnostics) = apply_admission_sample(
+            governor,
+            moment(started),
+            phase,
+            sample,
+            self.sensor_source,
+            self.policy.ram_reserve_bytes(),
+        );
+        if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
+            eprintln!(
+                "{}",
+                json!({"event":"preparation_admission","memory":diagnostics})
+            );
+        }
+        decision
     }
 
     pub fn config(&self, python: PathBuf) -> ApiResult<PythonConfig> {
@@ -511,6 +532,120 @@ impl LocalContext {
         }
         Ok(config)
     }
+}
+
+fn platform_sensor_source() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "apple_unified_memory"
+    } else if cfg!(windows) {
+        "windows_host_ram"
+    } else {
+        "platform_unavailable"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn admission_uses_the_new_stage_sample_and_retains_failure_reasons() {
+    let policy = Policy {
+        only_idle: false,
+        only_ac: true,
+        pause_on_games: false,
+        pause_on_local_ai: false,
+        ..Policy::default()
+    };
+    let reserve = policy.ram_reserve_bytes();
+    let mut governor = Governor::new(policy, Ledger::default()).unwrap();
+    let now = Moment {
+        wall_ms: 60_000,
+        monotonic_ms: 60_000,
+        day: 1,
+        minute: 60,
+    };
+    let sample = |observed, available, battery| Sensors {
+        ram_available_bytes: Some(available),
+        ram_observed_at: Some(observed),
+        on_battery: Some(battery),
+        ..Sensors::default()
+    };
+    let check = |governor: &mut Governor, input| {
+        apply_admission_sample(governor, now, Phase::Preflight, input, "fixture", reserve)
+    };
+    let (result, stale) = check(&mut governor, Ok(sample(39_999, reserve + 1, false)));
+    assert!(
+        result
+            .unwrap_err()
+            .detail
+            .unwrap()
+            .contains("SensorUnavailableMemory")
+    );
+    assert_eq!(stale["state"], "stale");
+    let (result, fresh) = check(&mut governor, Ok(sample(59_999, reserve + 1, false)));
+    assert!(result.is_ok());
+    assert_eq!(fresh["sample_age_ms"], 1);
+    let (result, _) = check(&mut governor, Ok(sample(60_000, reserve - 1, false)));
+    assert!(result.unwrap_err().detail.unwrap().contains("LowMemory"));
+    let (result, _) = check(&mut governor, Ok(sample(60_000, reserve + 1, true)));
+    assert!(result.unwrap_err().detail.unwrap().contains("OnBattery"));
+    let (result, failed) = check(
+        &mut governor,
+        Err(domain(ErrorCode::MemoryTelemetry, "fixture sensor failed")),
+    );
+    assert_eq!(result.unwrap_err().code, Some("MEMORY_TELEMETRY"));
+    assert_eq!(failed["state"], "failed");
+}
+
+fn platform_sensors() -> ApiResult<Sensors> {
+    #[cfg(windows)]
+    return super::windows_preflight::host_sensors();
+    #[cfg(not(windows))]
+    {
+        let mut sensors = Sensors::default();
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let activity = kvalah_platform::apple_activity();
+            sensors.on_battery = activity.on_battery;
+            sensors.idle_s = activity.idle_seconds;
+            super::mlx_preflight::Memory::sample()?.install(&mut sensors);
+        }
+        Ok(sensors)
+    }
+}
+
+fn apply_admission_sample(
+    governor: &mut Governor,
+    when: Moment,
+    phase: Phase,
+    sample: ApiResult<Sensors>,
+    source: &str,
+    reserve: u64,
+) -> (ApiResult<()>, Value) {
+    let (observed, available, battery) = sample
+        .as_ref()
+        .map(|value| {
+            (
+                value.ram_observed_at,
+                value.ram_available_bytes,
+                value.on_battery,
+            )
+        })
+        .unwrap_or_default();
+    let age = observed.and_then(|at| when.wall_ms.checked_sub(at));
+    let state = match (sample.is_ok(), available, age) {
+        (false, _, _) => "failed",
+        (true, Some(_), Some(age)) if age > 20_000 => "stale",
+        (true, Some(_), Some(_)) => "fresh",
+        _ => "missing",
+    };
+    let diagnostic = json!({"source":source,"state":state,"observed_at":observed,
+        "sample_age_ms":age,"available_bytes":available,"reserve_bytes":reserve,"on_battery":battery});
+    let mut result = sample.and_then(|sensors| {
+        governor.set_sensors(sensors);
+        verify_policy(governor, when, phase)
+    });
+    if let Err(error) = &mut result {
+        error.diagnostics = Some(diagnostic.clone());
+    }
+    (result, diagnostic)
 }
 
 fn measured_for_job(mut sensors: Sensors) -> Sensors {
@@ -564,12 +699,18 @@ pub(super) async fn run_local<T: Send + 'static>(
         let started = Instant::now();
         let mut governor = local_governor(
             &context.path,
-            context.policy,
-            context.sensors,
+            context.policy.clone(),
+            Sensors::default(),
             context.paused,
         )?;
         if governed {
-            verify_policy(&mut governor, moment(started), Phase::Preflight)?;
+            context.admit(&mut governor, started, Phase::Preflight)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(domain(
+                ErrorCode::Stopped,
+                "Preparation cancelled before execution",
+            ));
         }
         let lease = crate::ownership::Lease::take(&context.path, workload).map_err(|_| {
             domain(

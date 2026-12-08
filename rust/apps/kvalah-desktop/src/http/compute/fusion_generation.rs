@@ -179,7 +179,7 @@ fn source(app: &App, lab: &Lab, prefs: &Preferences) -> ApiResult<Source> {
         python: runtime.python.clone(),
         model: model.model_dir.clone(),
         sha: model.files_digest,
-        sensors: context.sensors,
+        sensors: context.sample()?,
         context: prefs.setup.preflight["max_length"]
             .as_u64()
             .ok_or_else(invalid)?,
