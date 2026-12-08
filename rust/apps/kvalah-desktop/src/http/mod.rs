@@ -8,7 +8,7 @@ mod devices;
 mod generation;
 mod hybrid;
 mod i18n;
-mod settings;
+pub(super) mod settings;
 mod turn_profile;
 
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};

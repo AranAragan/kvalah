@@ -46,7 +46,7 @@ pub fn public(settings: &Value) -> Value {
     response
 }
 
-pub fn compatible_workspace(root: &Path, requested: &str) -> ApiResult<std::path::PathBuf> {
+pub(super) fn compatible_workspace(root: &Path, requested: &str) -> ApiResult<std::path::PathBuf> {
     let requested = Path::new(requested);
     if !requested.is_absolute() {
         return Err(ApiError::bad("srv.absWorkspace"));
@@ -88,7 +88,7 @@ fn url(value: Option<&Value>, fallback: &Value) -> ApiResult<String> {
     Ok(u.as_str().trim_end_matches('/').to_owned())
 }
 
-pub fn update(previous: &Value, request: &Value, workspace: &Path) -> ApiResult<Value> {
+pub(super) fn update(previous: &Value, request: &Value, workspace: &Path) -> ApiResult<Value> {
     let timeout = request
         .get("modelResponseTimeoutMinutes")
         .unwrap_or(&previous["modelResponseTimeoutMinutes"]);

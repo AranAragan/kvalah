@@ -1,6 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import {readFileSync} from 'node:fs';
+import {readFileSync,unlinkSync} from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
@@ -34,10 +34,15 @@ const DATA=path.resolve(process.env.LOCAL_CODEX_DATA||path.join(ROOT,'data'));
 const PORT=Number(process.env.LOCAL_CODEX_PORT||4317);
 const TOKEN=randomBytes(24).toString('hex');
 const ORIGIN='http://127.0.0.1:'+PORT;
+await fs.mkdir(DATA,{recursive:true});
+// Offline profile import must be able to see a live Node writer before it
+// reads the settings, chat store or attachments.
+const writerMarker=path.join(DATA,'.kvalah-node-'+process.pid+'-'+randomBytes(8).toString('hex')+'.writer');
+await fs.writeFile(writerMarker,'kvalah-node-writer/1\n',{flag:'wx',mode:0o600});
+process.once('exit',()=>{try{unlinkSync(writerMarker);}catch{}});
 const nativeDesktop=process.env.KVALAH_DESKTOP_BACKEND==='rust-lab'
   ?await (await import('./rust/desktop/backend.mjs')).openNativeDesktop(DATA)
   :null;
-await fs.mkdir(DATA,{recursive:true});
 await fs.mkdir(path.join(DATA,'uploads'),{recursive:true});
 const storageInventory=createStorageInventory(DATA,{summarize:nativeDesktop?input=>nativeDesktop.call({op:'inventory',...input}):undefined});
 const DEFAULT_WORKSPACE=nativeDesktop?.workspace||process.env.KVALAH_WORKSPACE||path.join(ROOT,'workspace');

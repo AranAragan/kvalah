@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 mod http;
 mod ownership;
+mod profile_migration;
 
 const LIMIT: usize = 32 << 20;
 const PROTOCOL: &str = "kvalah-desktop-lab/1";
@@ -145,6 +146,9 @@ async fn main() -> io::Result<()> {
     let first = args
         .next()
         .ok_or_else(|| io::Error::other("missing lab profile"))?;
+    if first == "profile-migration" {
+        return profile_migration::cli(args);
+    }
     #[cfg(unix)]
     if first == "guard-sidecar" {
         let program = args
