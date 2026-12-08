@@ -93,8 +93,9 @@ export async function observe(server, device, job, cancelMs, checkpoint, jobMs=w
         const journal=await events.collect(journalPage,sampleDeadline);
         const pacing=await decisions.collect(decisionPage,sampleDeadline);
         if(!pendingCheckpoint) {
-          pendingCheckpoint=checkpoint({job,assignment,journal,pacing,cancel_issued:cancelIssued,
-            wall_ms:Math.round(performance.now()-started),terminal:false})
+          const snapshot={job,assignment,journal,pacing,cancel_issued:cancelIssued,
+            wall_ms:Math.round(performance.now()-started),terminal:false};
+          pendingCheckpoint=Promise.resolve().then(()=>checkpoint(snapshot))
             .finally(()=>{pendingCheckpoint=undefined;});
           try {
             await bounded('rolling checkpoint',Math.min(1000,Math.max(1,deadline-performance.now())),

@@ -14,6 +14,7 @@ export async function evaluationFaultProxy(coordinator){
   const key=createPrivateKey({key:Buffer.from(identity.key,'base64'),format:'der',type:'pkcs8'}).export({format:'pem',type:'pkcs8'});
   const trace=[];
   let receiptFault=false,dropAck=false,holdStatus=false,blockedPart=null,blockedRenewal=null;
+  let staging=null,statusFault=null,dropRelease=null;
   let activeData=0,maxData=0;
   const response503=reply=>{
     reply.writeHead(503,{'Content-Type':'application/json','Retry-After':'2'});
@@ -24,6 +25,8 @@ export async function evaluationFaultProxy(coordinator){
       const path=incoming.url.split('?')[0];
       const evaluation=path.startsWith('/v2/fusion/evaluation/');
       const receipt=evaluation&&path.endsWith('/receipt');
+      const status=evaluation&&path.endsWith('/status');
+      const release=evaluation&&path.endsWith('/release');
       const storagePart=path.startsWith('/v2/storage/')&&path.includes('/parts/');
       const data=receipt||path.includes('/parts/');
       if(data){
@@ -40,8 +43,19 @@ export async function evaluationFaultProxy(coordinator){
         response503(reply);
         return;
       }
-      if(holdStatus&&evaluation&&path.endsWith('/status')){
+      if((holdStatus&&status)||(status&&statusFault?.count>0&&path.includes('/'+statusFault.id+'/'))){
+        if(statusFault?.count>0&&path.includes('/'+statusFault.id+'/'))statusFault.count--;
+        trace.push({event:'status_503',path,at:Date.now()});
         response503(reply);
+        return;
+      }
+      if(evaluation&&staging&&path.includes('/parts/')){
+        trace.push({event:'staging_'+staging,path,at:Date.now()});
+        if(staging==='blocked')response503(reply);
+        else{
+          reply.writeHead(403,{'Content-Type':'application/json'});
+          reply.end(JSON.stringify({error:{code:'FORBIDDEN_SCOPE',message:'controlled scope failure'}}));
+        }
         return;
       }
       if(blockedPart&&storagePart&&path.includes('/'+blockedPart+'/')){
@@ -68,13 +82,40 @@ export async function evaluationFaultProxy(coordinator){
         }
       }
       const upstream=request(origin,{method:incoming.method,path:incoming.url,headers:incoming.headers,ca:certificate,
-        checkServerIdentity:()=>undefined},response=>{
+        checkServerIdentity:()=>undefined},async response=>{
         if(receipt&&dropAck&&response.statusCode===200){
           dropAck=false;
           holdStatus=true;
           trace.push({event:'receipt_ack_dropped',at:Date.now()});
           response.resume();
           reply.destroy();
+          return;
+        }
+        if(release&&dropRelease&&path.includes('/'+dropRelease+'/')&&response.statusCode===200){
+          dropRelease=null;
+          trace.push({event:'release_ack_dropped',path,at:Date.now()});
+          response.resume();
+          reply.destroy();
+          return;
+        }
+        if(status&&response.statusCode===200){
+          try {
+            const chunks=[];
+            let length=0;
+            for await(const chunk of response){
+              length+=chunk.length;
+              if(length>65536)throw Error('Status exceeds fixture budget');
+              chunks.push(chunk);
+            }
+            const bytes=Buffer.concat(chunks);
+            const body=JSON.parse(bytes);
+            trace.push({event:'status_confirmed',path,at:Date.now(),body});
+            reply.writeHead(response.statusCode,response.headers);
+            reply.end(bytes);
+          }catch{
+            if(!reply.headersSent&&!reply.destroyed)response503(reply);
+            else reply.destroy();
+          }
           return;
         }
         reply.writeHead(response.statusCode,response.headers);
@@ -96,6 +137,9 @@ export async function evaluationFaultProxy(coordinator){
     faultReceipts(enabled){receiptFault=enabled;},
     failStorage(id){blockedPart=id;},
     holdRenewal(id){blockedRenewal=id;},
+    stagingFault(mode){staging=mode;},
+    failTerminalStatus(id,count){statusFault={id,count};},
+    loseReleaseAck(id){dropRelease=id;},
     failAck(){dropAck=true;},
     allowStatus(){holdStatus=false;},
     async stop(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};

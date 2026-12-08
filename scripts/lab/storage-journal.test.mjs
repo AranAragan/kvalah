@@ -122,3 +122,26 @@ test('an expired assignment retains its terminal state and yields an error', asy
   assert.equal(proof.assignment.state,'expired');
   assert.match(proof.error,/expired/);
 });
+
+test('optional checkpoints can return a Promise or complete synchronously', async () => {
+  for (const asynchronous of [false,true]) {
+    let reads=0;
+    const page={epoch:'first',oldest:1,latest:0};
+    const server={command:async ({op})=>({
+      storage_status:()=>({state:reads++===0?'active':'completed',sha256:'fixture-sha'}),
+      storage_observation_page:()=>({...page,events:[]}),
+      storage_traffic:()=>({decision_page:{...page,decisions:[]}}),
+      device:()=>({metrics:{traffic_remaining:0}}),
+    })[op]()};
+    const checkpoints=[];
+    const save=value=>{checkpoints.push(value);};
+    const checkpoint=asynchronous?async value=>save(value):save;
+    const proof=await observe(server,'fixture-device',{id:'completed-job'},null,checkpoint,1000);
+    assert.equal(checkpoints.length,1);
+    assert.equal(checkpoints[0].terminal,false);
+    assert.equal(proof.assignment.state,'completed');
+    assert.equal(proof.assignment.sha256,'fixture-sha');
+    assert.equal(proof.error,null);
+    assert.deepEqual(proof.missing,{});
+  }
+});

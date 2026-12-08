@@ -14,6 +14,7 @@ import {hashJSON} from '../../../compute/protocol/hash.mjs';
 import {FIXTURE} from '../../../test/compute-helpers.mjs';
 import {lab} from '../rust04/lab.mjs';
 import {evaluationFaultProxy} from './evaluation-fault-proxy.mjs';
+import {exerciseTerminalRecovery} from './evaluation-terminal-recovery.mjs';
 
 const [executable,binary,output]=process.argv.slice(2).map(value=>path.resolve(value));
 assert.ok(process.platform==='win32'&&executable&&binary&&output);
@@ -29,6 +30,7 @@ let app,coordinator,proxy,origin,token,stage='open_storage',last,observedPid;
 const deadline={connection:20000,runtime:135000,setup:180000,preflight:720000,evaluation:600000,storage:45000};
 const faultReplay=process.env.KVALAH_NATIVE_FAULT_REPLAY==='1';
 const controlledExecutor=process.env.KVALAH_NATIVE_CONTROLLED_EXECUTOR==='1';
+const terminalRecovery=process.env.KVALAH_NATIVE_TERMINAL_RECOVERY==='1';
 const wiringOnly=process.env.KVALAH_NATIVE_WIRING_ONLY==='1';
 result.observer={...deadline,reason:'Cold placement and forward passes are duty charged at the unchanged user target. Verification and waits have separate traces.'};
 if(wiringOnly)result.evidence_kind='packaged Windows; authenticated Storage and Native preview; Evaluation unconfigured';
@@ -184,7 +186,7 @@ try{
     queue=next.catch(()=>{});
     return next;
   }};
-  if(faultReplay)proxy=await evaluationFaultProxy(coordinator);
+  if(faultReplay||terminalRecovery)proxy=await evaluationFaultProxy(coordinator);
   await coordinator.command({op:'enable_evaluation'});
   await open('--rust-storage');
   await compute('feature',{enabled:true});
@@ -283,6 +285,11 @@ try{
     const trusted=await coordinator.command({op:'trust_evaluation_calibration',id:calibration,trusted:true});
     result.stages.approved_calibration=trusted;
     await until(async()=>(await read()).roles.evaluation.approved_preflights>0,'retained approved local signed calibration',deadline.runtime);
+    if(terminalRecovery){
+      assert.ok(controlledExecutor,'terminal fault replay uses the controlled numerical executor');
+      await exerciseTerminalRecovery({result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,
+        finish:(run)=>finish(run,owner),setStage:value=>{stage=value;}});
+    }else{
     stage='evaluation';
     const evaluation=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
     if(faultReplay){
@@ -351,6 +358,7 @@ try{
     await until(async()=>(await coordinator.command({op:'storage_status',id:independent.id})).state==='completed',
       'signed Storage after Evaluation revoke',deadline.storage);
     result.stages.revoke={storage:independent,roles:(await read()).roles};
+    }
   }
   result.status='PASS';
 }catch(error){
