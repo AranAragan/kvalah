@@ -335,8 +335,8 @@ impl Location {
 fn read_transaction(dir: &Directory) -> Result<Transaction> {
     let bytes = read(dir, TX, 64 * 1024)?.ok_or_else(|| {
         fail(
-            "STAGING_CONFLICT",
-            "staging lacks its migration transaction",
+            "STAGING_OWNERSHIP_UNCONFIRMED",
+            "staging predates a verified transaction and has been retained",
         )
     })?;
     parse(&bytes, "invalid migration transaction")
@@ -638,9 +638,7 @@ fn apply(
         ));
     }
     let root = if let Some(existing) = existing {
-        if existing.entries_bounded(MAX_OBJECTS)?.is_empty() {
-            existing.create(TX, &json_bytes(&transaction)?)?;
-        } else if read_transaction(&existing)? != transaction {
+        if read_transaction(&existing)? != transaction {
             return Err(fail(
                 "STAGING_CONFLICT",
                 "staging belongs to another source or plan",
@@ -651,10 +649,33 @@ fn apply(
         }
         existing
     } else {
-        location.parent.create_directory(&location.staging)?;
-        let fresh = location.parent.child(&location.staging, false)?;
-        fresh.create(TX, &json_bytes(&transaction)?)?;
-        fresh
+        // Only a directory with a complete transaction is published as the
+        // stage. An interrupted, unreferenced bootstrap cannot become a
+        // conflicting or implicitly owned stage on replay.
+        let mut entropy = [0; 16];
+        getrandom::fill(&mut entropy).map_err(io::Error::other)?;
+        let nonce = digest(&entropy);
+        let private = format!(".kvalah-m1-bootstrap-{nonce}");
+        location.parent.create_directory(&private)?;
+        checkpoint("bootstrap_mkdir")?;
+        let fresh = location.parent.child(&private, false)?;
+        let mut interrupted = Ok(());
+        fresh.create_observed(TX, &json_bytes(&transaction)?, |phase| {
+            if interrupted.is_ok() {
+                interrupted = checkpoint(match phase {
+                    "temporary" => "bootstrap_temporary",
+                    "synced" => "bootstrap_synced",
+                    _ => "bootstrap_linked",
+                });
+            }
+        })?;
+        interrupted?;
+        drop(fresh);
+        location
+            .parent
+            .publish_directory(&private, &location.staging)?;
+        checkpoint("bootstrap_published")?;
+        location.parent.child(&location.staging, false)?
     };
     let staged = Staged::open(root, location, expected)?;
     staged.cancelled()?;

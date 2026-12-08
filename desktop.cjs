@@ -368,18 +368,22 @@ async function start(){
 function checkSender(event){if(!origin||new URL(event.senderFrame.url).origin!==origin)throw Error(L('srv.badOrigin'));}
 app.on('window-all-closed',()=>app.quit());
 app.on('before-quit',event=>{
-  if(nativeBackend&&backend?.pid&&backend.exitCode===null){
+  if(backend?.pid&&backend.exitCode===null&&backend.signalCode===null){
     if(quitting){event.preventDefault();return;}
     event.preventDefault();
     quitting=true;
-    const timer=setTimeout(()=>backend?.kill(),15000);
-    backend.once('exit',()=>{clearTimeout(timer);app.quit();});
-    backend.stdin.end();
-    return;
-  }
-  quitting=true;
-  if(backend?.pid){
-    if(process.platform==='win32'){const stop=spawn('taskkill.exe',['/PID',String(backend.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});stop.on('error',()=>backend?.kill());}
-    else backend.kill();
+    const owned=backend;
+    const force=()=>{
+      if(owned.exitCode!==null||owned.signalCode!==null)return;
+      if(!nativeBackend&&process.platform==='win32'){
+        const stop=spawn('taskkill.exe',['/PID',String(owned.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});
+        stop.on('error',()=>owned.kill());
+      }else owned.kill();
+    };
+    const timer=setTimeout(force,15000);
+    owned.once('exit',()=>{clearTimeout(timer);app.quit();});
+    if(nativeBackend)owned.stdin.end();
+    else if(owned.connected)owned.send({type:'desktop-shutdown'},error=>{if(error)force();});
+    else force();
   }
 });

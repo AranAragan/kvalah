@@ -17,6 +17,8 @@ pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, 
 #[cfg(windows)]
 mod job_guard;
 mod listener_identity;
+#[cfg(windows)]
+pub use listener_identity::windows_process_generation;
 pub use listener_identity::{ListenerProcess, local_connection, local_listener};
 mod usage;
 pub use usage::process_has_exited;

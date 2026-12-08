@@ -3,7 +3,10 @@ use super::{Error, Limits, Object, Plan, Result, Snapshot, fail, file_digest, js
 use kvalah_agent::store::valid_id;
 use kvalah_core::{ErrorCode, Sha256Digest};
 use kvalah_storage::Directory;
-use serde::de::{self, SeqAccess, Visitor};
+use serde::{
+    Deserialize,
+    de::{self, SeqAccess, Visitor},
+};
 use serde_json::{Map, Value, json};
 use std::{
     cell::Cell,
@@ -75,10 +78,7 @@ impl Source {
         for directory in [&self.shell, &self.data] {
             for (name, _) in directory.entries_bounded(super::MAX_OBJECTS)? {
                 if name.starts_with(".kvalah-node-") && name.ends_with(".writer") {
-                    return Err(fail(
-                        "SOURCE_REQUIRES_QUIESCENCE",
-                        "Node writer marker is present; select a closed, consistent snapshot",
-                    ));
+                    check_node_writer(directory, &name)?;
                 }
             }
             match directory.open_file(".kvalah-desktop-writer") {
@@ -94,6 +94,75 @@ impl Source {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeWriter {
+    format: String,
+    pid: u32,
+    nonce: String,
+    platform: String,
+    generation: String,
+}
+
+fn check_node_writer(directory: &Directory, name: &str) -> Result<()> {
+    let unknown = || {
+        fail(
+            "SOURCE_REQUIRES_QUIESCENCE",
+            "Node writer identity cannot be verified",
+        )
+    };
+    let (pid, nonce) = name
+        .strip_prefix(".kvalah-node-")
+        .and_then(|name| name.strip_suffix(".writer"))
+        .and_then(|name| name.split_once('-'))
+        .and_then(|(pid, nonce)| Some((pid.parse::<u32>().ok()?, nonce)))
+        .filter(|(pid, nonce)| {
+            *pid > 0 && nonce.len() == 16 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .ok_or_else(unknown)?;
+    let Some(bytes) = directory.read(name, 2048).map_err(|_| unknown())? else {
+        return Ok(());
+    };
+    if bytes == b"kvalah-node-writer/1\n" {
+        // A legacy marker supplies no generation. Only a definitive process
+        // exit is allowed, and a live PID reused by any process stays busy.
+    } else {
+        let proof: NodeWriter = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+        if proof.format != "kvalah-node-writer/2"
+            || proof.pid != pid
+            || proof.nonce != nonce
+            || proof.platform != "win32"
+            || !cfg!(windows)
+        {
+            return Err(unknown());
+        }
+        let generation = proof
+            .generation
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(unknown)?;
+        #[cfg(windows)]
+        if let Ok(actual) = kvalah_platform::windows_process_generation(pid)
+            && actual != generation
+        {
+            return Err(fail(
+                "SOURCE_REQUIRES_QUIESCENCE",
+                "Node writer PID belongs to another process generation",
+            ));
+        }
+        #[cfg(not(windows))]
+        let _ = generation;
+    }
+    if !matches!(kvalah_platform::process_has_exited(pid), Ok(true)) {
+        return Err(fail(
+            "SOURCE_REQUIRES_QUIESCENCE",
+            "Node writer is active or its exit cannot be confirmed",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -312,6 +381,7 @@ fn preferences(
             "toolMode" => in_enum(&["auto", "native", "text"]),
             "replyLanguage" => in_enum(&["ui", "auto"]),
             "language" => in_enum(UI_LANGUAGES),
+            "languageSource" => in_enum(&["auto", "user"]),
             "temperature" => in_number(0.0, 2.0),
             "modelResponseTimeoutMinutes" => val.as_u64().is_some_and(|n| {
                 (1..=u64::from(kvalah_inference::MAX_RESPONSE_MINUTES)).contains(&n)
@@ -363,29 +433,41 @@ fn preferences(
             format!("{unknown} fields remain in the source profile"),
         );
     }
-    let mut local = language
+    let shell = language
         .map(|bytes| super::parse::<Value>(bytes, "invalid interface language preference"))
         .transpose()?;
-    if let Some(pref) = &mut local {
-        let lang = pref["language"]
-            .as_str()
-            .filter(|s| UI_LANGUAGES.contains(s))
-            .ok_or_else(|| {
-                fail(
-                    "UNKNOWN_SCHEMA",
-                    "unsupported interface language preference",
-                )
-            })?;
-        let origin = if pref["source"] == "user" {
-            "user"
-        } else {
-            "auto"
-        };
+    let shell_language = shell
+        .as_ref()
+        .map(|pref| {
+            pref["language"]
+                .as_str()
+                .filter(|s| UI_LANGUAGES.contains(s))
+                .ok_or_else(|| {
+                    fail(
+                        "UNKNOWN_SCHEMA",
+                        "unsupported interface language preference",
+                    )
+                })
+        })
+        .transpose()?;
+    let server = portable.get("language").and_then(Value::as_str);
+    let server_manual = portable.get("languageSource").is_some_and(|s| s == "user");
+    let shell_manual = shell.as_ref().is_some_and(|pref| pref["source"] == "user");
+    let chosen = server
+        .filter(|_| server_manual)
+        .map(|lang| (lang, "user"))
+        .or_else(|| {
+            shell_language
+                .filter(|_| shell_manual)
+                .map(|lang| (lang, "user"))
+        })
+        .or_else(|| server.or(shell_language).map(|lang| (lang, "auto")))
+        .map(|(lang, origin)| (lang.to_owned(), origin));
+    let local = chosen.map(|(lang, origin)| {
         portable.insert("language".to_owned(), json!(lang));
-        *pref = json!({"language":lang,"source":origin});
-    } else if let Some(lang) = portable.get("language") {
-        local = Some(json!({"language":lang,"source":"user"}));
-    }
+        portable.insert("languageSource".to_owned(), json!(origin));
+        json!({"language":lang,"source":origin})
+    });
     Ok((
         json_bytes(&portable)?,
         local.as_ref().map(json_bytes).transpose()?,

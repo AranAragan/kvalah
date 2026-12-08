@@ -163,6 +163,11 @@ fn process_identity(pid: u32) -> io::Result<ListenerProcess> {
     })
 }
 
+#[cfg(windows)]
+pub fn windows_process_generation(pid: u32) -> io::Result<u64> {
+    process_identity(pid).map(|process| process.created)
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn loopback_listener_is_bound_to_the_actual_process() {

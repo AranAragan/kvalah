@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {safePath,validateCall} from './core.mjs';
 import {extractAttachment} from './extract.mjs';
 import {accessPath,contains} from './permissions.mjs';
@@ -37,8 +37,24 @@ const ORIGIN='http://127.0.0.1:'+PORT;
 await fs.mkdir(DATA,{recursive:true});
 // Offline profile import must be able to see a live Node writer before it
 // reads the settings, chat store or attachments.
-const writerMarker=path.join(DATA,'.kvalah-node-'+process.pid+'-'+randomBytes(8).toString('hex')+'.writer');
-await fs.writeFile(writerMarker,'kvalah-node-writer/1\n',{flag:'wx',mode:0o600});
+const writerNonce=randomBytes(8).toString('hex');
+const writerMarker=path.join(DATA,'.kvalah-node-'+process.pid+'-'+writerNonce+'.writer');
+async function windowsWriterGeneration(){
+  if(process.platform!=='win32'||!process.env.SystemRoot)return null;
+  const shell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  const command=`[Diagnostics.Process]::GetProcessById(${process.pid}).StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)`;
+  return new Promise(resolve=>execFile(shell,['-NoLogo','-NoProfile','-NonInteractive','-Command',command],
+    {windowsHide:true,timeout:3000,maxBuffer:16384},(error,stdout)=>{
+      const generation=stdout?.trim();
+      resolve(!error&&/^[1-9][0-9]{0,19}$/.test(generation)?generation:null);
+    }));
+}
+const writerGeneration=await windowsWriterGeneration();
+const writerProof=writerGeneration?JSON.stringify({format:'kvalah-node-writer/2',pid:process.pid,
+  nonce:writerNonce,platform:process.platform,generation:writerGeneration}):'kvalah-node-writer/1';
+const writerStage=writerMarker+'.pending';
+await fs.writeFile(writerStage,writerProof+'\n',{flag:'wx',mode:0o600,flush:true});
+try{await fs.link(writerStage,writerMarker);}finally{await fs.unlink(writerStage).catch(()=>{});}
 process.once('exit',()=>{try{unlinkSync(writerMarker);}catch{}});
 const nativeDesktop=process.env.KVALAH_DESKTOP_BACKEND==='rust-lab'
   ?await (await import('./rust/desktop/backend.mjs')).openNativeDesktop(DATA)
@@ -1036,6 +1052,22 @@ server.listen(PORT,'127.0.0.1',()=>{
   else console.log('\nkvalah — '+BROWSER_URL+'\n'+tr('srv.consoleWorkspace',{path:settings.workspace})+'\n'+tr('srv.consoleKeepOpen')+'\n');
   if(process.argv.includes('--open'))openWindow();
 });
-for(const signal of ['SIGTERM','SIGINT'])process.on(signal,async()=>{devices.shutdown();compute.close();await computeV2.close().catch(()=>{});process.exit(0);});
+let shutdown;
+function shutdownWriter(){
+  return shutdown??=(async()=>{
+    const closed=new Promise(resolve=>server.close(resolve));
+    for(const run of active.values())run.controller.abort();
+    devices.shutdown();
+    compute.close();
+    await computeV2.close().catch(()=>{});
+    await closed;
+    await store.flush();
+    await persistSettings();
+    process.exit(0);
+  })().catch(error=>{console.error('Node writer shutdown:',error.message);process.exit(1);});
+}
+process.on('message',message=>{if(message?.type==='desktop-shutdown')void shutdownWriter();});
+process.on('disconnect',()=>void shutdownWriter());
+for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void shutdownWriter());
 process.on('exit',()=>devices.shutdown());
 server.on('error',e=>{console.error(e.code==='EADDRINUSE'?tr('srv.portBusy',{origin:ORIGIN}):e.message);process.exitCode=1;});

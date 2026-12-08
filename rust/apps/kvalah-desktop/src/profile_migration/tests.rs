@@ -2,6 +2,153 @@ use super::*;
 use std::fs;
 use std::io::Write;
 
+#[test]
+fn bootstrap_fault_process() {
+    let Some(phase) = std::env::var_os("KVALAH_M1_BOOTSTRAP_TEST_PHASE") else {
+        return;
+    };
+    let source = PathBuf::from(std::env::var_os("KVALAH_M1_BOOTSTRAP_SOURCE").unwrap());
+    let destination = PathBuf::from(std::env::var_os("KVALAH_M1_BOOTSTRAP_DEST").unwrap());
+    let location = Location::open(&source, &destination).unwrap();
+    let limits = Limits::default();
+    let (_, snapshot) = inspect(&location, limits).unwrap();
+    let result = apply(
+        &location,
+        limits,
+        snapshot.plan.id().unwrap(),
+        false,
+        |checkpoint| {
+            if phase == checkpoint {
+                std::process::exit(86);
+            }
+            Ok(())
+        },
+    );
+    panic!("bootstrap phase {phase:?} was not interrupted: {result:?}");
+}
+
+#[test]
+fn early_bootstrap_process_interruptions_do_not_create_an_ambiguous_stage() {
+    for phase in [
+        "bootstrap_mkdir",
+        "bootstrap_temporary",
+        "bootstrap_synced",
+        "bootstrap_linked",
+        "bootstrap_published",
+    ] {
+        let f = Fixture::new();
+        let before = fs::read(f.source.join("data/chats/chat-a.json")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profile_migration::tests::bootstrap_fault_process",
+            ])
+            .env("KVALAH_M1_BOOTSTRAP_TEST_PHASE", phase)
+            .env("KVALAH_M1_BOOTSTRAP_SOURCE", &f.source)
+            .env("KVALAH_M1_BOOTSTRAP_DEST", &f.dest)
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(86), "{phase}: {:?}", status);
+        let (location, plan) = f.plan(Limits::default());
+        assert_eq!(
+            location.parent.child(&location.staging, false).is_ok(),
+            phase == "bootstrap_published"
+        );
+        assert!(!f.dest.exists());
+        assert_eq!(
+            apply(&location, Limits::default(), plan, true, |_| Ok(())).unwrap()["status"],
+            "APPLIED"
+        );
+        assert_eq!(
+            fs::read(f.source.join("data/chats/chat-a.json")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn retains_older_staging_without_ownership_proof() {
+    let fixture = Fixture::new();
+    let limits = Limits::default();
+    let (location, plan) = fixture.plan(limits);
+    location.parent.create_directory(&location.staging).unwrap();
+    let stage = location.parent.child(&location.staging, false).unwrap();
+    let temp = "creating-00112233445566778899aabbccddeeff";
+    stage.create(temp, b"unknown bootstrap").unwrap();
+    assert_eq!(
+        apply(&location, limits, plan, true, |_| Ok(()))
+            .unwrap_err()
+            .code,
+        "STAGING_OWNERSHIP_UNCONFIRMED"
+    );
+    assert_eq!(
+        manage(&location, "rollback", plan).unwrap_err().code,
+        "STAGING_OWNERSHIP_UNCONFIRMED"
+    );
+    assert_eq!(stage.read(temp, 64).unwrap().unwrap(), b"unknown bootstrap");
+}
+
+#[test]
+fn language_follows_manual_server_then_manual_shell_then_auto() {
+    let fixture = Fixture::new();
+    let settings = fixture.source.join("data/settings.json");
+    let shell = fixture.source.join("language.json");
+    fs::remove_file(&shell).unwrap();
+    write_json(&settings, &json!({"language":"en","languageSource":"auto"}));
+    let (_, snapshot) = inspect(&fixture.location(), Limits::default()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&snapshot.settings).unwrap()["languageSource"],
+        "auto"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&snapshot.language.unwrap()).unwrap(),
+        json!({"language":"en","source":"auto"})
+    );
+    write_json(&settings, &json!({"language":"ru","languageSource":"user"}));
+    write_json(&shell, &json!({"language":"uk","source":"auto"}));
+    let (_, snapshot) = inspect(&fixture.location(), Limits::default()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&snapshot.language.unwrap()).unwrap(),
+        json!({"language":"ru","source":"user"})
+    );
+    write_json(&settings, &json!({"language":"en","languageSource":"auto"}));
+    write_json(&shell, &json!({"language":"uk","source":"user"}));
+    let (_, snapshot) = inspect(&fixture.location(), Limits::default()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&snapshot.settings).unwrap()["language"],
+        "uk"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn reused_windows_writer_pid_and_unknown_identity_fail_closed() {
+    let fixture = Fixture::new();
+    let pid = std::process::id();
+    let nonce = "0123456789abcdef";
+    let marker = fixture
+        .source
+        .join("data")
+        .join(format!(".kvalah-node-{pid}-{nonce}.writer"));
+    let legacy = fixture.location();
+    write_json(
+        &marker,
+        &json!({"format":"kvalah-node-writer/2","nonce":nonce,"pid":pid,"platform":"win32",
+        "generation":"1"}),
+    );
+    let error = inspect(&legacy, Limits::default()).err().unwrap();
+    assert_eq!(error.code, "SOURCE_REQUIRES_QUIESCENCE");
+    assert!(error.detail.contains("another process generation"));
+    fs::write(&marker, b"unverified").unwrap();
+    assert!(
+        inspect(&legacy, Limits::default())
+            .err()
+            .unwrap()
+            .detail
+            .contains("identity")
+    );
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     source: PathBuf,
@@ -226,8 +373,11 @@ fn rollback_preserves_conflicting_profile_and_does_not_overwrite() {
     let f = Fixture::new();
     let limits = Limits::default();
     let (location, plan) = f.plan(limits);
-    apply(&location, limits, plan, false, |_| {
-        Err(fail("INTERRUPTED", "fixture"))
+    apply(&location, limits, plan, false, |phase| {
+        if phase == "bootstrap_published" {
+            return Err(fail("INTERRUPTED", "fixture"));
+        }
+        Ok(())
     })
     .unwrap_err();
     let receipt = manage(&location, "rollback", plan).unwrap();

@@ -125,17 +125,29 @@ impl Directory {
     }
 
     pub fn create(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.create_observed(name, bytes, |_| {})
+    }
+
+    pub fn create_observed(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        mut observe: impl FnMut(&'static str),
+    ) -> Result<()> {
         use std::io::Write;
         let name = member(name)?;
         let staging = files::random_name("creating")?;
         let mut file = files::create_file(&self.0, &staging)?;
         let result = (|| {
+            observe("temporary");
             file.write_all(bytes).map_err(io_error)?;
             file.sync_all().map_err(io_error)?;
+            observe("synced");
             drop(file);
             self.0
                 .hard_link(&staging, &self.0, name)
                 .map_err(io_error)?;
+            observe("linked");
             files::sync_directory(&self.0)
         })();
         let cleanup = self.0.remove_file(&staging).map_err(io_error);
