@@ -52,6 +52,29 @@ impl Directory {
         self.read_entries(Some(limit))
     }
 
+    /// Bounds the retained matching names. Unrelated or temporary members do
+    /// not consume the logical collection's capacity.
+    pub fn file_names(
+        &self,
+        limit: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let mut names = Vec::new();
+        for entry in self.0.entries().map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str().filter(|name| include(name))
+                && entry.file_type().map_err(io_error)?.is_file()
+            {
+                if names.len() == limit {
+                    return Ok((names, true));
+                }
+                names.push(name.to_owned());
+            }
+        }
+        Ok((names, false))
+    }
+
     fn read_entries(&self, limit: Option<usize>) -> Result<Vec<(String, &'static str)>> {
         let mut names = Vec::new();
         for (index, entry) in self.0.entries().map_err(io_error)?.enumerate() {

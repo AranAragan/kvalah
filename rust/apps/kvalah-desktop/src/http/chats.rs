@@ -21,20 +21,47 @@ pub fn index(runtime: &Runtime, id: &str) -> ApiResult<usize> {
 }
 
 pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
+    let runtime = app.runtime.lock().expect("Desktop state");
+    if let Some(pending) = runtime
+        .dirty_chat
+        .as_ref()
+        .filter(|item| item.record["id"] == id)
+    {
+        if route == "/api/project" {
+            return Err(ApiError::blocked("HISTORY_PENDING_SAVE"));
+        }
+        let mut view = pending.record.clone();
+        view["_history"] = history::persistence(&view, Some(pending));
+        return Ok(chat_reply(route, view));
+    }
+    // Serialize the initial disk read with terminal publication so a
+    // failed writer cannot become pending after the version was selected.
     let mut chat = app
         .store
         .load(id, false, READ_LIMIT)
         .map_err(history::read_error)?;
+    drop(runtime);
     if chat["workflow"]["terminalReportPending"] == true {
         let mut runtime = app.runtime.lock().expect("Desktop state");
+        if let Some(pending) = runtime
+            .dirty_chat
+            .as_ref()
+            .filter(|item| item.record["id"] == id)
+        {
+            if route == "/api/project" {
+                return Err(ApiError::blocked("HISTORY_PENDING_SAVE"));
+            }
+            let mut view = pending.record.clone();
+            view["_history"] = history::persistence(&view, Some(pending));
+            return Ok(chat_reply(route, view));
+        }
         if runtime.history.ready && runtime.active.is_none() {
             // Wait for the mutation gate, then reread the exact record.
             chat = app
                 .store
                 .load(id, false, READ_LIMIT)
                 .map_err(history::read_error)?;
-            let report_profiles =
-                legacy_report_counts(runtime.chats.iter().chain(&runtime.archives));
+            let report_profiles = history::report_counts(&runtime);
             if recover_report(
                 &app.workspace,
                 &app.profile,
@@ -63,6 +90,13 @@ pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
             "allowRules":allow.cloned().unwrap_or_default()}),
         ));
     }
+    if app.local_workspace {
+        chat["_history"] = history::persistence(&chat, None);
+    }
+    Ok(chat_reply(route, chat))
+}
+
+fn chat_reply(route: &str, chat: Value) -> Response<Body> {
     let mut reply = ok(chat);
     if route == "/api/export" {
         reply.headers_mut().insert(
@@ -70,7 +104,7 @@ pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
             HeaderValue::from_static("attachment; filename=\"chat.json\""),
         );
     }
-    Ok(reply)
+    reply
 }
 
 pub(super) fn legacy_report_counts<'a>(
@@ -168,7 +202,9 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
     if route == "/api/chats" {
         let now = clock();
         let chat = json!({"id":id()?,"title":title,"model":runtime.settings["model"],"messages":[],"uploads":[],"created":now,"updated":now});
-        app.store.save(&chat).map_err(|_| ApiError::internal())?;
+        app.store
+            .create_record(&chat)
+            .map_err(history::read_error)?;
         history::update(&mut runtime, &chat);
         return Ok(ok(chat));
     }
@@ -191,13 +227,14 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
             .store
             .load(chat_id, true, READ_LIMIT)
             .map_err(history::read_error)?;
+        history::expect_revision(&chat, &body)?;
         chat.as_object_mut()
             .ok_or_else(ApiError::internal)?
             .remove("deletedAt");
         chat["updated"] = json!(clock());
         app.store
             .create_record(&chat)
-            .map_err(|_| ApiError::internal())?;
+            .map_err(history::read_error)?;
         let result = chat_summary(&chat);
         history::update(&mut runtime, &chat);
         runtime.archives.retain(|old| old.id() != chat_id);
@@ -211,6 +248,7 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
         .store
         .load(chat_id, false, READ_LIMIT)
         .map_err(history::read_error)?;
+    history::expect_revision(&chat, &body)?;
     let result = match route {
         "/api/rename" => {
             chat["title"] = json!(limit(
@@ -225,9 +263,7 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
         "/api/chats/delete" => {
             chat["deletedAt"] = json!(clock());
             // With both copies present, the live record is authoritative.
-            app.store
-                .save_archive(&chat)
-                .map_err(|_| ApiError::internal())?;
+            app.store.save_archive(&chat).map_err(history::read_error)?;
             app.store
                 .remove(chat_id)
                 .map_err(|_| ApiError::internal())?;

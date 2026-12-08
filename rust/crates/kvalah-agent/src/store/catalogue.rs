@@ -157,19 +157,29 @@ impl ChatStore {
     }
 
     pub fn record_ids(&self, archive: bool) -> Result<Vec<String>> {
+        let (ids, overflow) = self.record_index(archive)?;
+        if overflow {
+            return Err(Error::new(
+                ErrorKind::StorageFull,
+                "history has unindexed records",
+            ));
+        }
+        Ok(ids)
+    }
+
+    pub fn record_index(&self, archive: bool) -> Result<(Vec<String>, bool)> {
         let Some(dir) = self.records(archive, false)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
-        Ok(dir
-            .entries_bounded(MAX_MEMBERS)
-            .map_err(Error::other)?
+        let (files, overflow) = record_names(&dir, MAX_MEMBERS)?;
+        let ids = files
             .into_iter()
-            .filter_map(|(file, kind)| {
-                file.strip_suffix(".json")
-                    .filter(|id| kind == "file" && valid_id(id))
-                    .map(str::to_owned)
+            .map(|mut file| {
+                file.truncate(file.len() - ".json".len());
+                file
             })
-            .collect())
+            .collect();
+        Ok((ids, overflow))
     }
 
     fn open_record(&self, id: &str, archive: bool) -> Result<File> {
@@ -309,6 +319,19 @@ impl ChatStore {
             .map_err(|_| Error::other("catalogue publication lock poisoned"))?;
         // Invalidate durably before changing the record. A crash at either
         // boundary leaves a cache miss, never a stale committed catalogue row.
+        let new_record = match dir.open_file(&file) {
+            Ok(_) => false,
+            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => true,
+            Err(error) => return Err(Error::other(error)),
+        };
+        let mut sizes = self
+            .sizes
+            .lock()
+            .map_err(|_| Error::other("history capacity lock"))?;
+        let size = &mut sizes[usize::from(archive)];
+        if new_record {
+            admit_count(&dir, size, MAX_MEMBERS)?;
+        }
         self.invalidate(id, archive)?;
         if create {
             dir.create(&file, &bytes)
@@ -316,6 +339,9 @@ impl ChatStore {
             dir.replace(&file, &bytes)
         }
         .map_err(Error::other)?;
+        if new_record {
+            *size = size.map(|size| size + 1);
+        }
         if let Ok(stamp) = self
             .open_record(id, archive)
             .and_then(|file| FileStamp::read(&file))
@@ -370,12 +396,42 @@ impl ChatStore {
             .publication
             .lock()
             .map_err(|_| Error::other("catalogue publication lock poisoned"))?;
+        self.sizes
+            .lock()
+            .map_err(|_| Error::other("history capacity lock"))?[usize::from(archive)] = None;
         self.invalidate(id, archive)?;
         if let Some(dir) = self.records(archive, false)? {
             dir.remove(&name(id)?).map_err(Error::other)?;
         }
         Ok(())
     }
+}
+
+fn record_names(dir: &Directory, limit: usize) -> Result<(Vec<String>, bool)> {
+    dir.file_names(limit, |file| {
+        file.strip_suffix(".json").is_some_and(valid_id)
+    })
+    .map_err(Error::other)
+}
+
+fn admit_count(dir: &Directory, size: &mut Option<usize>, max: usize) -> Result<()> {
+    if size.is_none() {
+        let (found, overflow) = record_names(dir, max)?;
+        if overflow {
+            return Err(Error::new(
+                ErrorKind::StorageFull,
+                "history record count exceeds the limit",
+            ));
+        }
+        *size = Some(found.len());
+    }
+    if size.is_some_and(|size| size >= max) {
+        return Err(Error::new(
+            ErrorKind::StorageFull,
+            "history record count reached the limit",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -484,4 +540,25 @@ mod tests {
         );
         assert_eq!(store.load("large", false, READ_LIMIT).unwrap(), value);
     }
+}
+#[test]
+fn capacity_ignores_non_records_and_never_admits_an_extra_record() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = Directory::open(fixture.path()).unwrap();
+    dir.create("creating-scratch", b"temporary").unwrap();
+    dir.create_directory("outside.json").unwrap();
+    dir.create("first.json", b"{}").unwrap();
+    let mut size = None;
+    admit_count(&dir, &mut size, 2).unwrap();
+    assert_eq!(size, Some(1));
+    dir.create("second.json", b"{}").unwrap();
+    size = None;
+    assert_eq!(
+        admit_count(&dir, &mut size, 2).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    dir.create("legacy-third.json", b"{}").unwrap();
+    let (retained, overflow) = record_names(&dir, 2).unwrap();
+    assert_eq!(retained.len(), 2);
+    assert!(overflow);
 }

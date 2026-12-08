@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 mod http;
+mod local_workspace;
 mod ownership;
 mod profile_migration;
 
@@ -148,6 +149,16 @@ async fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("missing lab profile"))?;
     if first == "profile-migration" {
         return profile_migration::cli(args);
+    }
+    if first == "--local-workspace" {
+        let path = args
+            .next()
+            .ok_or_else(|| io::Error::other("missing workspace"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected local workspace argument"));
+        }
+        let data = local_workspace::open(Path::new(&path))?;
+        return http::serve_local(&data).await;
     }
     #[cfg(unix)]
     if first == "guard-sidecar" {

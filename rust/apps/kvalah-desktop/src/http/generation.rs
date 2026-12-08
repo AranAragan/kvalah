@@ -78,6 +78,23 @@ pub struct Run {
     pub cancel: CancellationToken,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct TurnStatus {
+    pub request: String,
+    pub run: String,
+    pub chat: String,
+    pub terminal: Option<String>,
+    pub revision: Option<String>,
+    pub persisted_revision: Option<String>,
+}
+
+struct WorkspaceEvents {
+    epoch: String,
+    run: String,
+    chat: String,
+    sequence: u64,
+}
+
 pub struct Approval {
     pub run: String,
     pub decision: oneshot::Sender<(bool, bool)>,
@@ -87,6 +104,7 @@ struct Output {
     events: mpsc::Receiver<Value>,
     cancel: CancellationToken,
     profile: super::turn_profile::TurnProfile,
+    workspace: Option<WorkspaceEvents>,
 }
 
 impl Drop for Output {
@@ -96,21 +114,43 @@ impl Drop for Output {
 }
 
 pub fn stream_response(events: mpsc::Receiver<Value>, cancel: CancellationToken) -> Response<Body> {
-    profile_stream(events, cancel, super::turn_profile::TurnProfile::default())
+    profile_stream(
+        events,
+        cancel,
+        super::turn_profile::TurnProfile::default(),
+        None,
+    )
 }
 
 fn profile_stream(
     events: mpsc::Receiver<Value>,
     cancel: CancellationToken,
     profile: super::turn_profile::TurnProfile,
+    workspace: Option<WorkspaceEvents>,
 ) -> Response<Body> {
     let state = Output {
         events,
         cancel,
         profile,
+        workspace,
     };
     let frames = stream::unfold(state, |mut state| async move {
-        let event = state.events.recv().await?;
+        let mut event = loop {
+            let event = state.events.recv().await?;
+            if state.workspace.is_none()
+                || event["type"] != "done"
+                || event.get("persistence").is_some()
+            {
+                break event;
+            }
+        };
+        if let Some(workspace) = &mut state.workspace {
+            workspace.sequence += 1;
+            event["epoch"] = json!(workspace.epoch);
+            event["runId"] = json!(workspace.run);
+            event["chatId"] = json!(workspace.chat);
+            event["sequence"] = json!(workspace.sequence);
+        }
         let serialization = state.profile.now();
         let mut bytes = serde_json::to_vec(&event).ok()?;
         bytes.push(b'\n');
@@ -133,8 +173,13 @@ fn profile_stream(
 }
 
 pub fn cancel(app: &App, request: &Value) -> ApiResult<Response<Body>> {
-    if let Some(active) = &app.runtime.lock().expect("Desktop state").active
-        && request["id"] == active.id
+    let runtime = app.runtime.lock().expect("Desktop state");
+    if let Some(active) = &runtime.active
+        && (request["id"] == active.id
+            || runtime
+                .turns
+                .iter()
+                .any(|turn| request["requestId"] == turn.request && turn.run == active.id))
     {
         active.cancel.cancel()
     }
@@ -179,10 +224,25 @@ pub fn start(
     let run_id = id()?;
     let cancel = CancellationToken::new();
     let record_slot = history::slot(&app)?;
-    let (mut config, mut chat, user) = {
+    let session_request = request["requestId"]
+        .as_str()
+        .filter(|id| kvalah_agent::store::valid_id(id));
+    if app.local_workspace
+        && (session_request.is_none()
+            || request["epoch"] != app.epoch
+            || request["nodeId"].is_string())
+    {
+        return Err(ApiError::blocked("WORKSPACE_COMMAND_SCOPE"));
+    }
+    let (mut config, mut chat, user, preceding) = {
         let lock = profile.now();
         let mut runtime = app.runtime.lock().expect("Desktop state");
         profile.finished("desktop_state_lock_wait", lock);
+        if let Some(request) = session_request
+            && runtime.turns.iter().any(|turn| turn.request == request)
+        {
+            return Err(ApiError::blocked("WORKSPACE_COMMAND_ALREADY_ACCEPTED"));
+        }
         if runtime.active.is_some() {
             return Err(ApiError::bad("busy.stopFirst"));
         }
@@ -193,6 +253,7 @@ pub fn start(
             .store
             .load(chat_id, false, kvalah_agent::store::ACTIVE_LIMIT)
             .map_err(history::read_error)?;
+        history::expect_revision(&chat, &request)?;
         profile.finished("chat_record_load", loading);
         let loading = profile.now();
         let mut config = runtime.settings.clone();
@@ -253,6 +314,7 @@ pub fn start(
         app.store
             .save(&chat)
             .map_err(|_| ApiError::store_failed())?;
+        let preceding = history::revision(&chat);
         profile.finished("initial_persistence", persistence);
         history::update(&mut runtime, &chat);
         runtime.active = Some(Run {
@@ -260,13 +322,33 @@ pub fn start(
             chat: chat_id.to_owned(),
             cancel: cancel.clone(),
         });
-        (config, chat, user)
+        if let Some(request) = session_request {
+            if runtime.turns.len() == 32 {
+                runtime.turns.pop_front();
+            }
+            runtime.turns.push_back(TurnStatus {
+                request: request.to_owned(),
+                run: run_id.clone(),
+                chat: chat_id.into(),
+                terminal: None,
+                revision: Some(preceding.clone()),
+                persisted_revision: Some(preceding.clone()),
+            });
+        }
+        (config, chat, user, preceding)
     };
     let stream = profile.now();
     let (send, recv) = mpsc::channel(16);
     let stop = cancel.clone();
     let selected_peer = request["nodeId"].as_str().map(str::to_owned);
-    let response = profile_stream(recv, cancel, profile.clone());
+    let workspace = session_request.map(|_| WorkspaceEvents {
+        epoch: app.epoch.clone(),
+        run: run_id.clone(),
+        chat: chat_id.into(),
+        sequence: 0,
+    });
+    let extended = workspace.is_some();
+    let response = profile_stream(recv, cancel, profile.clone(), workspace);
     profile.finished("stream_creation", stream);
     let scheduled = profile.now();
     tokio::spawn(async move {
@@ -274,6 +356,7 @@ pub fn start(
         profile.finished("task_schedule", scheduled);
         let began = Instant::now();
         let terminal_committed = AtomicBool::new(false);
+        let latest = std::sync::Mutex::new(preceding);
         let outcome = async {
             if let Some(peer) = selected_peer {
                 let devices = app.devices.get().ok_or_else(ApiError::internal)?;
@@ -293,6 +376,7 @@ pub fn start(
                 &stop,
                 &profile,
                 &terminal_committed,
+                &latest,
             )
             .await
         }
@@ -317,22 +401,45 @@ pub fn start(
         let persistence = profile.now();
         // The agent publishes its final status before returning. On paths
         // without that acknowledgement this task still owns final publication.
-        let persisted = terminal_committed.load(Ordering::Relaxed) || {
-            chat["updated"] = json!(clock());
-            app.store.save(&chat).is_ok()
-        };
-        profile.finished("terminal_persistence", persistence);
-        {
+        let (persisted, view) = {
             let mut runtime = app.runtime.lock().expect("Desktop state");
+            let persisted = terminal_committed.load(Ordering::Relaxed) || {
+                chat["updated"] = json!(clock());
+                app.store.save(&chat).is_ok()
+            };
+            profile.finished("terminal_persistence", persistence);
+            let version = history::revision(&chat);
+            let durable = if persisted {
+                version.clone()
+            } else {
+                latest.lock().expect("acknowledged chat").clone()
+            };
+            let reason = outcome
+                .as_ref()
+                .map(String::as_str)
+                .unwrap_or_else(|error| error.code.unwrap_or("error"));
+            if let Some(turn) = runtime.turns.iter_mut().find(|turn| turn.run == run_id) {
+                turn.revision = Some(version.clone());
+                turn.persisted_revision = Some(durable.clone());
+                turn.terminal = Some(reason.into());
+            }
             if persisted {
                 history::update(&mut runtime, &chat);
             } else {
-                runtime.dirty_chat = Some(chat);
+                runtime.dirty_chat = Some(history::Pending {
+                    record: chat,
+                    version: version.clone(),
+                    preceding: Some(durable.clone()),
+                });
             }
             runtime.approvals.retain(|_, value| value.run != run_id);
             runtime.active = None;
-        }
-        let event = if persisted {
+            (
+                persisted,
+                json!({"revision":version,"persisted_revision":durable,"pending":!persisted,"terminal_reason":reason}),
+            )
+        };
+        let mut event = if persisted {
             match outcome {
                 Ok(reason) => json!({"type":"done","reason":reason}),
                 Err(e) => json!({"type":"error","message":e.message(&app),"code":e.code}),
@@ -340,6 +447,9 @@ pub fn start(
         } else {
             json!({"type":"error","message":app.text("srv.internal"),"code":"DESKTOP_STORE_FAILED"})
         };
+        if extended {
+            event["persistence"] = view;
+        }
         if std::env::var_os("KVALAH_DESKTOP_TIMINGS").is_some() {
             eprintln!(
                 "{}",
@@ -568,6 +678,7 @@ pub struct Context<'a> {
     pub minutes: u32,
     pub profile: &'a super::turn_profile::TurnProfile,
     pub terminal_committed: &'a AtomicBool,
+    pub latest_persisted: &'a std::sync::Mutex<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,6 +692,7 @@ async fn turn(
     cancel: &CancellationToken,
     profile: &super::turn_profile::TurnProfile,
     terminal_committed: &AtomicBool,
+    latest_persisted: &std::sync::Mutex<String>,
 ) -> ApiResult<String> {
     let minutes = config["modelResponseTimeoutMinutes"].as_u64().unwrap_or(10) as u32;
     let model = config["model"]
@@ -628,6 +740,7 @@ async fn turn(
             minutes,
             profile,
             terminal_committed,
+            latest_persisted,
         },
         chat,
         user,

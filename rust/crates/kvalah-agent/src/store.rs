@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 mod catalogue;
+mod legacy;
 pub use catalogue::{ACTIVE_LIMIT, ChatMetadata, READ_LIMIT, chat_summary};
 
 const MAX_CHAT_BYTES: u64 = 128 << 20;
@@ -25,6 +26,7 @@ pub struct ChatStore {
     chats: Directory,
     catalogue: Option<Directory>,
     publication: Mutex<()>,
+    sizes: Mutex<[Option<usize>; 2]>,
     body_reads: AtomicU64,
     body_bytes: AtomicU64,
     largest_body: AtomicU64,
@@ -34,94 +36,8 @@ impl ChatStore {
     pub fn open(path: &Path) -> Result<Self> {
         let profile = Directory::open(path).map_err(Error::other)?;
         let store = Self::open_records(profile)?;
-        store.migrate_legacy()?;
+        store.migrate_legacy(|| false)?;
         Ok(store)
-    }
-
-    pub fn migrate_legacy(&self) -> Result<()> {
-        use serde::de::{SeqAccess, Visitor};
-        use std::{cell::Cell, io::Read};
-        struct RecordReader<'a, R> {
-            reader: R,
-            remaining: &'a Cell<u64>,
-        }
-        impl<R: Read> Read for RecordReader<'_, R> {
-            fn read(&mut self, bytes: &mut [u8]) -> Result<usize> {
-                let cap = bytes.len().min(self.remaining.get() as usize);
-                if cap == 0 && !bytes.is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::FileTooLarge,
-                        "legacy chat exceeds the body budget; source retained",
-                    ));
-                }
-                let read = self.reader.read(&mut bytes[..cap])?;
-                self.remaining.set(self.remaining.get() - read as u64);
-                Ok(read)
-            }
-        }
-        struct Legacy<'a> {
-            store: &'a ChatStore,
-            remaining: &'a Cell<u64>,
-        }
-        impl<'de> Visitor<'de> for Legacy<'_> {
-            type Value = ();
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a legacy chat array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-                loop {
-                    self.remaining.set(READ_LIMIT + 1);
-                    let Some(chat) = seq.next_element::<Value>()? else {
-                        return Ok(());
-                    };
-                    if let Some(id) = chat["id"].as_str().filter(|id| valid_id(id)) {
-                        match self.store.chats.open_file(&format!("{id}.json")) {
-                            Ok(_) => continue,
-                            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => (),
-                            Err(error) => return Err(serde::de::Error::custom(error)),
-                        }
-                        self.store
-                            .create_record(&chat)
-                            .map_err(serde::de::Error::custom)?;
-                    }
-                }
-            }
-        }
-        let file = match self.profile.open_file("chats.json") {
-            Ok(file) => file,
-            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => return Ok(()),
-            Err(error) => return Err(Error::other(error)),
-        };
-        // Legacy bundles are read only on the background migration path.
-        // Existing limits on legacy bundles still apply.
-        if file.metadata()?.len() > MAX_CHAT_BYTES {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "legacy chat archive exceeds its import limit",
-            ));
-        }
-        use serde::de::Deserializer;
-        let remaining = Cell::new(READ_LIMIT + 1);
-        let mut input = serde_json::Deserializer::from_reader(RecordReader {
-            reader: std::io::BufReader::new(file),
-            remaining: &remaining,
-        });
-        input.deserialize_seq(Legacy {
-            store: self,
-            remaining: &remaining,
-        })?;
-        input.end()?;
-        drop(input);
-        match self.profile.open_file("chats.json.migrated") {
-            Ok(_) => (),
-            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => {
-                self.profile
-                    .rename("chats.json", "chats.json.migrated")
-                    .map_err(Error::other)?;
-            }
-            Err(error) => return Err(Error::other(error)),
-        }
-        Ok(())
     }
 
     /// Open the current per-chat format without invoking legacy source migration.
@@ -133,6 +49,7 @@ impl ChatStore {
             chats,
             catalogue,
             publication: Mutex::new(()),
+            sizes: Mutex::new([None, None]),
             body_reads: AtomicU64::new(0),
             body_bytes: AtomicU64::new(0),
             largest_body: AtomicU64::new(0),

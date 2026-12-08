@@ -119,6 +119,35 @@ pub trait TurnHost {
     fn supports_tool_schema(&self) -> bool {
         false
     }
+    fn stop_provider_output(&self) {}
+}
+
+const OUTPUT_RECORD_LIMIT: usize = 12 << 20;
+const OUTPUT_METADATA_RESERVE: usize = 512 << 10;
+
+struct Bytes(usize);
+impl io::Write for Bytes {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_bytes(value: &impl serde::Serialize) -> usize {
+    let mut counter = Bytes(0);
+    serde_json::to_writer(&mut counter, value).expect("a JSON value is serializable");
+    counter.0
+}
+
+fn output_limit() -> TurnError {
+    TurnError::model(
+        "HISTORY_OUTPUT_LIMIT",
+        "The model reached the readable history limit.",
+    )
 }
 
 pub(crate) fn now() -> u64 {
@@ -223,9 +252,6 @@ fn append_text(target: &mut Value, part: &str) -> io::Result<()> {
     let Value::String(full) = target else {
         unreachable!("string assigned");
     };
-    if full.len().saturating_add(part.len()) > 32 << 20 {
-        return Err(io::Error::other("Assistant reply exceeds storage limit"));
-    }
     full.push_str(part);
     Ok(())
 }
@@ -237,7 +263,9 @@ async fn receive_reply(
     host: &impl TurnHost,
 ) -> Result<(Value, Vec<Value>), TurnError> {
     let (sender, mut events) = mpsc::channel::<Value>(8);
-    let pump = async {
+    let mut available =
+        (OUTPUT_RECORD_LIMIT - OUTPUT_METADATA_RESERVE).saturating_sub(encoded_bytes(chat));
+    let pump = async move {
         let mut calls = vec![];
         let mut stop = None;
         while let Some(event) = events.recv().await {
@@ -247,6 +275,13 @@ async fn receive_reply(
                     let Some(text) = event["text"].as_str() else {
                         continue;
                     };
+                    let cost = encoded_bytes(&text).saturating_sub(2);
+                    if cost > available {
+                        current["partial"] = json!(true);
+                        host.stop_provider_output();
+                        return Err(output_limit());
+                    }
+                    available -= cost;
                     append_text(&mut current[kind], text)?;
                     let event_type = if kind == "content" {
                         "delta"
@@ -258,6 +293,13 @@ async fn receive_reply(
                 }
                 Some("tool_calls") => {
                     if let Some(rows) = event["calls"].as_array() {
+                        let cost = encoded_bytes(rows).saturating_add(8192);
+                        if cost > available {
+                            current["partial"] = json!(true);
+                            host.stop_provider_output();
+                            return Err(output_limit());
+                        }
+                        available -= cost;
                         calls.extend(
                             rows.iter()
                                 .take(256usize.saturating_sub(calls.len()))
@@ -467,6 +509,9 @@ async fn steps(
     let max_steps = config.max_steps.clamp(1, 60);
     for step in 0..max_steps {
         check_cancel(host)?;
+        if encoded_bytes(chat) >= OUTPUT_RECORD_LIMIT - OUTPUT_METADATA_RESERVE {
+            return Err(output_limit());
+        }
         host.emit(json!({"type":"status","step":step+1,"text":host.text(if step==0{"status.preparing"}else{"status.analyzing"})})).await?;
         let context_begin = Instant::now();
         let compact =

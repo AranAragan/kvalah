@@ -155,7 +155,8 @@ struct Runtime {
     chats: Vec<ChatMetadata>,
     archives: Vec<ChatMetadata>,
     history: history::Progress,
-    dirty_chat: Option<Value>,
+    dirty_chat: Option<history::Pending>,
+    turns: std::collections::VecDeque<generation::TurnStatus>,
     settings: Value,
     active: Option<generation::Run>,
     approvals: HashMap<String, generation::Approval>,
@@ -179,6 +180,8 @@ struct App {
     address: std::net::SocketAddr,
     origin: String,
     token: String,
+    epoch: String,
+    local_workspace: bool,
     shutdown: CancellationToken,
 }
 
@@ -354,7 +357,43 @@ async fn route(
 ) -> ApiResult<Response<Body>> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
+    if app.local_workspace
+        && ((path.starts_with("/api/compute/v2/") && path != "/api/compute/v2/state")
+            || (path.starts_with("/api/devices") && method != Method::GET))
+    {
+        return Err(ApiError::blocked("LOCAL_WORKSPACE_CAPABILITY"));
+    }
     match (&method, path.as_str()) {
+        (&Method::GET, "/api/workspace/session") => Ok(ok(json!({
+            "protocol": 1, "epoch": app.epoch,
+            "mode": if app.local_workspace {"local_chat"} else {"native_preview"},
+            "capabilities":{"chat":true,"agent":true,"local_provider":true,"history":true,
+                "enrollment":false,"remote_execution":false,"storage_transfer":false,
+                "evaluation":false,"training":false}
+        }))),
+        (&Method::GET, "/api/workspace/host") => {
+            let activity = kvalah_platform::host_activity();
+            let at = clock();
+            Ok(ok(json!({"source":activity.source,"at_ms":at,
+                "on_battery":activity.on_battery.value(),
+                "power_status":activity.on_battery.status(at, 2_000),
+                "battery_percentage":activity.battery_percent.value(),
+                "idle_seconds":activity.idle_seconds.value(),
+                "game_status":activity.game.status(at, 2_000)})))
+        }
+        (&Method::GET, "/api/workspace/turn") => {
+            let request = query(req.uri(), "requestId").unwrap_or_default();
+            let runtime = app.runtime.lock().expect("Desktop state");
+            Ok(ok(
+                json!({"epoch":app.epoch,"turn":runtime.turns.iter().find(|turn|turn.request == request)}),
+            ))
+        }
+        (&Method::POST, "/api/workspace/save") => {
+            let request = body(req).await?;
+            tokio::task::spawn_blocking(move || history::retry(&app, &request))
+                .await
+                .map_err(|_| ApiError::internal())?
+        }
         (&Method::GET, "/api/state") => {
             let runtime = app.runtime.lock().expect("Desktop state");
             let chats = history::page(&runtime.chats, 0);
@@ -375,7 +414,8 @@ async fn route(
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
             let version = query(req.uri(), "revision").and_then(|value| value.parse().ok());
-            history::listing(&app, offset, version, path == "/api/trash")
+            let filter = query(req.uri(), "q").unwrap_or_default();
+            history::listing(&app, offset, version, path == "/api/trash", &filter)
         }
         (&Method::GET, "/api/chats/get" | "/api/export" | "/api/project") => {
             let key = if path == "/api/project" {
@@ -571,6 +611,18 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
 pub(crate) use compute::TransferIdentity;
 
 pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Result<()> {
+    serve_mode(profile, transfer, false).await
+}
+
+pub async fn serve_local(profile: &Path) -> io::Result<()> {
+    serve_mode(profile, None, true).await
+}
+
+async fn serve_mode(
+    profile: &Path,
+    transfer: Option<TransferIdentity>,
+    local_workspace: bool,
+) -> io::Result<()> {
     let parent = profile
         .parent()
         .ok_or_else(|| io::Error::other("missing profile directory"))?;
@@ -596,8 +648,9 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         .try_lock()
         .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
     let store = ChatStore::open_records(Directory::open(profile).map_err(io::Error::other)?)?;
-    let parent_owned =
-        transfer.is_some() || std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some();
+    let parent_owned = local_workspace
+        || transfer.is_some()
+        || std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some();
     let compute = compute::DesktopCompute::open(&data, transfer)?;
     let mut settings = settings::defaults(&workspace);
     if let Some(original) = data
@@ -641,6 +694,7 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
             archives: Vec::new(),
             history: history::Progress::default(),
             dirty_chat: None,
+            turns: std::collections::VecDeque::new(),
             settings,
             active: None,
             approvals: HashMap::new(),
@@ -663,6 +717,8 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         address,
         origin: format!("http://{address}"),
         token: hex(&random::<24>()?),
+        epoch: hex(&random::<16>()?),
+        local_workspace,
         shutdown: CancellationToken::new(),
     });
     app.compute.restore_storage(&app).await;

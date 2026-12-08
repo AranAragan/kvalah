@@ -3,11 +3,70 @@ use http_body_util::BodyExt;
 use hyper::{Response, StatusCode};
 use kvalah_agent::store::ChatMetadata;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io;
 use tokio::sync::OwnedSemaphorePermit;
 
 const PAGE: usize = 100;
 pub(super) const HISTORY_SLOTS: usize = 2;
+
+pub(super) struct Pending {
+    pub(super) record: Value,
+    pub(super) version: String,
+    pub(super) preceding: Option<String>,
+}
+
+pub(super) fn revision(record: &Value) -> String {
+    struct Hasher(Sha256);
+    impl io::Write for Hasher {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.update(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = Hasher(Sha256::new());
+    serde_json::to_writer(&mut digest, record).expect("a JSON value is serializable");
+    super::hex(&digest.0.finalize())
+}
+
+pub(super) fn expect_revision(record: &Value, request: &Value) -> ApiResult<()> {
+    if let Some(expected) = request["expectedRevision"].as_str()
+        && expected != revision(record)
+    {
+        return Err(ApiError::blocked("HISTORY_CHANGED"));
+    }
+    Ok(())
+}
+
+pub(super) fn persistence(record: &Value, pending: Option<&Pending>) -> Value {
+    match pending {
+        Some(item) => json!({"revision":item.version,"persisted_revision":item.preceding,
+            "pending":true,"durability":"in_memory"}),
+        None => {
+            let version = revision(record);
+            json!({"revision":version,"persisted_revision":version,"pending":false,"durability":"durable"})
+        }
+    }
+}
+
+pub(super) fn retry(app: &App, request: &Value) -> ApiResult<Response<Body>> {
+    let _slot = slot(app)?;
+    let mut runtime = app.runtime.lock().expect("Desktop state");
+    let pending = runtime
+        .dirty_chat
+        .as_ref()
+        .ok_or_else(|| ApiError::blocked("HISTORY_CHANGED"))?;
+    if request["chatId"] != pending.record["id"] || request["expectedRevision"] != pending.version {
+        return Err(ApiError::blocked("HISTORY_CHANGED"));
+    }
+    let acknowledgement =
+        json!({"chatId":pending.record["id"],"persisted_revision":pending.version});
+    settle_dirty(app, &mut runtime)?;
+    Ok(ok(acknowledgement))
+}
 
 #[derive(Default)]
 pub(super) struct Progress {
@@ -15,6 +74,7 @@ pub(super) struct Progress {
     processed: usize,
     total: Option<usize>,
     pub(super) failed: bool,
+    partial: Option<Value>,
     revision: u64,
 }
 
@@ -24,9 +84,10 @@ impl Progress {
     }
 
     pub(super) fn document(&self, count: usize) -> Value {
-        json!({"state":if self.failed {"failed"} else if self.ready {"ready"} else {"building"},
+        json!({"state":if self.failed {"failed"} else if !self.ready {"building"}
+            else if self.partial.is_some() {"partial"} else {"ready"},
             "processed":self.processed,"total":self.total,"available":count,"revision":self.revision,
-            "page_size":PAGE})
+            "page_size":PAGE,"partial":self.partial})
     }
 }
 
@@ -50,10 +111,17 @@ pub(super) fn require_ready(runtime: &Runtime) -> ApiResult<()> {
 pub(super) fn settle_dirty(app: &App, runtime: &mut Runtime) -> ApiResult<()> {
     if let Some(record) = runtime.dirty_chat.as_ref() {
         app.store
-            .save(record)
+            .save(&record.record)
             .map_err(|_| ApiError::store_failed())?;
         let record = runtime.dirty_chat.take().expect("record saved");
-        update(runtime, &record);
+        for turn in runtime
+            .turns
+            .iter_mut()
+            .filter(|turn| turn.revision.as_ref() == Some(&record.version))
+        {
+            turn.persisted_revision = Some(record.version.clone());
+        }
+        update(runtime, &record.record);
     }
     Ok(())
 }
@@ -64,6 +132,11 @@ pub(super) fn read_error(error: io::Error) -> ApiError {
         io::ErrorKind::FileTooLarge => {
             let mut error = ApiError::blocked("HISTORY_RECORD_BUDGET");
             error.key = "history.recordBudget";
+            error
+        }
+        io::ErrorKind::StorageFull => {
+            let mut error = ApiError::blocked("HISTORY_COUNT_BUDGET");
+            error.detail = Some("History reached its record limit. Archive or export a record before adding another.".into());
             error
         }
         io::ErrorKind::InvalidData => {
@@ -112,6 +185,7 @@ pub(super) fn listing(
     offset: usize,
     revision: Option<u64>,
     archive: bool,
+    filter: &str,
 ) -> ApiResult<Response<Body>> {
     let runtime = app.runtime.lock().expect("Desktop state");
     if revision.is_some_and(|revision| revision != runtime.history.revision) {
@@ -122,14 +196,38 @@ pub(super) fn listing(
     } else {
         &runtime.chats
     };
-    let page = page(entries, offset);
+    let filter = filter.chars().take(128).collect::<String>().to_lowercase();
+    let mut matches = entries
+        .iter()
+        .filter(|entry| {
+            filter.is_empty()
+                || entry.summary["title"]
+                    .as_str()
+                    .is_some_and(|title| title.to_lowercase().contains(&filter))
+        })
+        .skip(offset);
+    let page: Vec<_> = matches
+        .by_ref()
+        .take(PAGE)
+        .map(|row| &row.summary)
+        .collect();
     let next = offset.saturating_add(page.len());
+    let more = matches.next().is_some();
     Ok(ok(
-        json!({"chats":page,"next":(next<entries.len()).then_some(next),
+        json!({"epoch":app.epoch,"chats":page,"next":more.then_some(next),
         "history":runtime.history.document(entries.len()),"metrics":app.store.history_metrics(),
         "pinned_records":usize::from(runtime.active.is_some())+usize::from(runtime.dirty_chat.is_some()),
         "io_slots":HISTORY_SLOTS}),
     ))
+}
+
+pub(super) fn report_counts(
+    runtime: &Runtime,
+) -> std::collections::HashMap<std::path::PathBuf, usize> {
+    if runtime.history.partial.is_some() {
+        return std::collections::HashMap::new();
+    }
+    chats::legacy_report_counts(runtime.chats.iter().chain(&runtime.archives))
 }
 
 pub(super) fn order(entries: &mut [ChatMetadata], archive: bool) {
@@ -158,12 +256,17 @@ pub(super) fn update(runtime: &mut Runtime, record: &Value) {
 }
 
 pub(super) fn build(app: &App) -> io::Result<()> {
-    app.store.migrate_legacy()?;
-    let live = app.store.record_ids(false)?;
-    let archived = app.store.record_ids(true)?;
+    let legacy = app.store.migrate_legacy(|| app.shutdown.is_cancelled())?;
+    let (live, live_overflow) = app.store.record_index(false)?;
+    let (archived, archive_overflow) = app.store.record_index(true)?;
     {
         let mut runtime = app.runtime.lock().expect("Desktop state");
         runtime.history.total = Some(live.len() + archived.len());
+        if legacy.needs_recovery() || live_overflow || archive_overflow {
+            runtime.history.partial = Some(json!({
+                "legacy":legacy,"live_overflow":live_overflow,"archive_overflow":archive_overflow
+            }));
+        }
     }
     let live_ids: std::collections::HashSet<_> = live.iter().cloned().collect();
     for (ids, archive) in [(&live, false), (&archived, true)] {
@@ -212,7 +315,7 @@ pub(super) fn build(app: &App) -> io::Result<()> {
     }
     let (reports, pending) = {
         let runtime = app.runtime.lock().expect("Desktop state");
-        let reports = chats::legacy_report_counts(runtime.chats.iter().chain(&runtime.archives));
+        let reports = report_counts(&runtime);
         let pending = runtime
             .chats
             .iter()
@@ -238,6 +341,8 @@ pub(super) fn build(app: &App) -> io::Result<()> {
             update(&mut runtime, &record);
         }
     }
-    app.runtime.lock().expect("Desktop state").history.ready = true;
+    let mut runtime = app.runtime.lock().expect("Desktop state");
+    runtime.history.ready = true;
+    runtime.history.changed();
     Ok(())
 }

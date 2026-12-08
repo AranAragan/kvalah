@@ -204,6 +204,7 @@ struct Host<'a> {
     remote: bool,
     supports_tool_schema: bool,
     terminal_committed: &'a AtomicBool,
+    latest_persisted: &'a std::sync::Mutex<String>,
 }
 
 impl TurnHost for Host<'_> {
@@ -333,8 +334,12 @@ impl TurnHost for Host<'_> {
         let began = Instant::now();
         let persistence = self.events.profile.now();
         let result = self.events.app.store.save(chat);
-        if result.is_ok() && chat["taskStatus"].is_string() && chat["taskStatus"] != "running" {
-            self.terminal_committed.store(true, Ordering::Relaxed);
+        if result.is_ok() {
+            *self.latest_persisted.lock().expect("acknowledged chat") =
+                super::history::revision(chat);
+            if chat["taskStatus"].is_string() && chat["taskStatus"] != "running" {
+                self.terminal_committed.store(true, Ordering::Relaxed);
+            }
         }
         self.events
             .profile
@@ -356,6 +361,9 @@ impl TurnHost for Host<'_> {
     async fn finish(&self) -> Result<(), TurnError> {
         self.events.release_model().await
     }
+    fn stop_provider_output(&self) {
+        self.events.model_cancel.cancel();
+    }
 }
 
 fn to_turn(error: ApiError, app: &App) -> TurnError {
@@ -374,6 +382,7 @@ fn from_turn(error: TurnError) -> ApiError {
         Some("MODEL_CONNECTION_LOST") => Some("MODEL_CONNECTION_LOST"),
         Some("MODEL_PROVIDER_ERROR") => Some("MODEL_PROVIDER_ERROR"),
         Some("MODEL_STREAM_INTERRUPTED") => Some("MODEL_STREAM_INTERRUPTED"),
+        Some("HISTORY_OUTPUT_LIMIT") => Some("HISTORY_OUTPUT_LIMIT"),
         Some("RESOURCE_BUSY") => Some("RESOURCE_BUSY"),
         Some("RESOURCE_QUIESCENCE_UNCONFIRMED") => Some("RESOURCE_QUIESCENCE_UNCONFIRMED"),
         _ => None,
@@ -405,7 +414,7 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let (mut chat, config) = {
+    let (mut chat, config, preceding) = {
         let mut runtime = app.runtime.lock().expect("Desktop state");
         if runtime.active.is_some() {
             return Err(ApiError::bad("srv.stopTaskFirst"));
@@ -416,13 +425,15 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
             .store
             .load(&key, false, kvalah_agent::store::ACTIVE_LIMIT)
             .map_err(super::history::read_error)?;
+        super::history::expect_revision(&chat, &request)?;
         let config = runtime.settings.clone();
         runtime.active = Some(generation::Run {
             id: id()?,
             chat: key.clone(),
             cancel: CancellationToken::new(),
         });
-        (chat, config)
+        let preceding = super::history::revision(&chat);
+        (chat, config, preceding)
     };
     tokio::spawn(async move {
         let _record_slot = record_slot;
@@ -439,7 +450,12 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         runtime.active = None;
         if result.is_ok() {
             if app.store.save(&chat).is_err() {
-                runtime.dirty_chat = Some(chat);
+                let version = super::history::revision(&chat);
+                runtime.dirty_chat = Some(super::history::Pending {
+                    record: chat,
+                    version,
+                    preceding: Some(preceding),
+                });
                 return Err(ApiError::store_failed());
             }
             super::history::update(&mut runtime, &chat);
@@ -478,6 +494,7 @@ pub async fn run(
         minutes,
         profile,
         terminal_committed,
+        latest_persisted,
     } = context;
     let started = Instant::now();
     let name = config["model"].as_str().unwrap_or_default();
@@ -503,6 +520,7 @@ pub async fn run(
         profile.finished("workflow_preparation", preparation);
         let accepted = profile.now();
         app.store.save(chat).map_err(|_| ApiError::internal())?;
+        *latest_persisted.lock().expect("acknowledged chat") = super::history::revision(chat);
         profile.finished("accepted_project_persistence", accepted);
         Some(tools)
     } else {
@@ -543,6 +561,7 @@ pub async fn run(
         profile.finished("workspace_checkpoint", checkpoint);
         let checkpoint_save = profile.now();
         app.store.save(chat).map_err(|_| ApiError::internal())?;
+        *latest_persisted.lock().expect("acknowledged chat") = super::history::revision(chat);
         profile.finished("checkpoint_persistence", checkpoint_save);
     }
     if cancel.is_cancelled() {
@@ -630,6 +649,7 @@ pub async fn run(
             .iter()
             .any(|cap| matches!(cap.as_str(), "structured_outputs" | "json_schema")),
         terminal_committed,
+        latest_persisted,
     };
     let execution = Instant::now();
     let result = runtime::run_persisted(chat, history, &active, &mut host).await;
