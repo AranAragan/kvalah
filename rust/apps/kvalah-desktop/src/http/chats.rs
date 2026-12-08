@@ -448,6 +448,66 @@ mod tests {
     }
 
     #[test]
+    fn legacy_report_migration_retries_publication_and_chat_save_at_the_same_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let profile = root.path().join("profile");
+        let project = workspace.join("project");
+        let managed = project.join(".kvalah");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::write(project.join("STATUS.md"), "user notes").unwrap();
+        let chat = json!({"id":"legacy","project":{"path":project,"existing":true},
+            "workflow":{"id":"legacy-task","phase":"completed","goal":"Finish legacy workflow",
+                "terminalReportPending":true,"managedFiles":{"PLAN.md":".kvalah/PLAN.md","STATUS.md":".kvalah/STATUS.md"}}});
+        let store = ChatStore::open(&profile).unwrap();
+        store.save(&chat).unwrap();
+        let mut chats = store.list().unwrap();
+
+        let plan = managed.join("PLAN.md");
+        let status = managed.join("STATUS.md");
+        fs::create_dir(&plan).unwrap();
+        recover_workflow_reports(&workspace, &profile, &store, &mut chats);
+        assert_eq!(chats, vec![chat.clone()]);
+        assert!(!status.exists());
+        let authority_dir = fs::read_dir(profile.join("workflow-report-authority"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let authority = fs::read(authority_dir.join("current.json")).unwrap();
+        fs::remove_dir(&plan).unwrap();
+
+        let record = profile.join("chats/legacy.json");
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        recover_workflow_reports(&workspace, &profile, &store, &mut chats);
+        assert_eq!(chats, vec![chat.clone()]);
+        let published = fs::read(&status).unwrap();
+        assert!(String::from_utf8_lossy(&published).contains("Phase: completed"));
+        fs::remove_dir(&record).unwrap();
+        store.save(&chat).unwrap();
+
+        for _ in 0..2 {
+            let reopened = ChatStore::open(&profile).unwrap();
+            let mut chats = reopened.list().unwrap();
+            recover_workflow_reports(&workspace, &profile, &reopened, &mut chats);
+            assert_eq!(chats[0]["workflow"]["reportGeneration"], 1);
+            assert!(chats[0]["workflow"]["terminalReportPending"].is_null());
+            assert_eq!(fs::read(&status).unwrap(), published);
+            assert_eq!(
+                fs::read(authority_dir.join("current.json")).unwrap(),
+                authority
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(project.join("STATUS.md")).unwrap(),
+            "user notes"
+        );
+    }
+
+    #[test]
     fn restoring_a_superseded_chat_cannot_reclaim_reports_across_reopens() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");

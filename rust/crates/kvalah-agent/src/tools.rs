@@ -53,9 +53,12 @@ impl ReportOwner {
     }
 
     fn matches(&self, chat: &Value) -> bool {
-        chat["id"] == self.chat
-            && text(&chat["workflow"]["id"]) == self.workflow
+        self.same_workflow(chat)
             && chat["workflow"]["reportGeneration"].as_u64() == Some(self.generation)
+    }
+
+    fn same_workflow(&self, chat: &Value) -> bool {
+        chat["id"] == self.chat && text(&chat["workflow"]["id"]) == self.workflow
     }
 
     fn claim(book: &Directory, chat: &mut Value, previous: Option<&Self>) -> io::Result<()> {
@@ -628,7 +631,16 @@ impl ToolWorkspace {
         let book = self.report_book()?;
         let _lock = lock_reports(&book)?;
         if let Some(owner) = ReportOwner::load(&book)? {
-            if !owner.matches(chat) {
+            if recovery == Some(true)
+                && chat["workflow"]["terminalReportPending"] == true
+                && chat["workflow"]["reportGeneration"].is_null()
+                && !owner.workflow.is_empty()
+                && owner.same_workflow(chat)
+            {
+                // Authority may have survived a failed report write or chat save.
+                // Reattach the exact workflow without allocating a new generation.
+                chat["workflow"]["reportGeneration"] = json!(owner.generation);
+            } else if !owner.matches(chat) {
                 let workflow = chat["workflow"].as_object_mut().expect("workflow");
                 workflow.remove("terminalReportPending");
                 workflow.insert("reportAuthority".into(), json!("superseded"));
