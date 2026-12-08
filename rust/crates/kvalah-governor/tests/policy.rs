@@ -1,6 +1,8 @@
 use kvalah_core::ErrorCode;
 use kvalah_governor::*;
 use kvalah_scheduler::MemoryPressure;
+use kvalah_scheduler::{DeviceSnapshot, Requirement, Workload};
+use serde_json::json;
 
 fn time(delta: u64) -> Moment {
     Moment {
@@ -140,4 +142,94 @@ fn budgets_survive_reopen_and_duty_is_measured() {
     let stale = reopened.after_step(100, 50, time(150)).unwrap_err();
     assert_eq!(stale.code, ErrorCode::InvalidSchema);
     assert_eq!(reopened.state(), State::RestartRequired);
+}
+
+#[test]
+fn policy_caps_the_sum_of_mlx_and_storage_reservations() {
+    const GIB: u64 = 1 << 30;
+    const BUFFER: u64 = 9 << 20;
+    for storage_first in [false, true] {
+        for under in [0, BUFFER, BUFFER + 1] {
+            let at = time(100);
+            let mut g = Governor::new(
+                Policy {
+                    max_worker_mem_gib: Some(6.0),
+                    ..Policy::default()
+                },
+                Ledger::default(),
+            )
+            .unwrap();
+            g.enable_locally(true);
+            g.set_sensors(Sensors {
+                ram_available_bytes: Some(20 * GIB),
+                ..sensors(100)
+            });
+            let cap = Resources {
+                ram_bytes: 18 * GIB,
+                unified_bytes: 18 * GIB,
+                gpu_slots: 1,
+                transfers: 1,
+                ..Resources::default()
+            };
+            let reserve = |g: &mut Governor, storage: bool| {
+                let (job, workload, backend, ram) = if storage {
+                    ("storage", Workload::ModelTransfer, "mock", BUFFER)
+                } else {
+                    ("evaluation", Workload::Evaluation, "mlx", 6 * GIB - under)
+                };
+                let req = Requirement {
+                    workload,
+                    backend: serde_json::from_value(json!(backend)).unwrap(),
+                    runtime: None,
+                    model: None,
+                    context: 256,
+                    ram_bytes: ram,
+                    vram_bytes: 0,
+                    disk_bytes: 0,
+                    traffic_bytes: 0,
+                    calibration: None,
+                };
+                let d: DeviceSnapshot = serde_json::from_value(json!({"approved":true,"drained":false,"consent":true,
+                    "allowed_workloads":[workload],"heartbeat_at":at.wall_ms,"backend":backend,"transport_age_ms":0,
+                    "preflight_ok":true,"preflight_context":256,"ram_sample_age_ms":0,"ram_available":20*GIB,
+                    "ram_reserve":2*GIB,"worker_limit":6*GIB,"memory_pressure":"normal","disk_available":1,
+                    "traffic_remaining":1,"cpu_budget_pct":10,"gpu_duty_pct":10,"governor_allowed":true,"busy":false})).unwrap();
+                let request = PermitRequest {
+                    resource: "shared",
+                    job,
+                    requirement: &req,
+                    device: &d,
+                    deadline_ms: 1_000,
+                };
+                let demand = Demand {
+                    resources: if storage {
+                        Resources {
+                            ram_bytes: ram,
+                            ..Resources::default()
+                        }
+                    } else {
+                        Resources {
+                            unified_bytes: ram,
+                            gpu_slots: 1,
+                            ..Resources::default()
+                        }
+                    },
+                    priority: 0,
+                    preemptible: true,
+                    resident_model: None,
+                };
+                g.reserve_resources(request, demand, cap, at)
+            };
+            let first = reserve(&mut g, storage_first).unwrap();
+            let second = reserve(&mut g, !storage_first);
+            assert_eq!(second.is_ok(), under >= BUFFER);
+            assert!(g.resource_active(&first, at));
+            assert!(g.release_quiesced(&first));
+            if let Ok(second) = second {
+                assert!(g.resource_active(&second, at));
+                assert!(g.release_quiesced(&second));
+            }
+            assert!(reserve(&mut g, !storage_first).is_ok());
+        }
+    }
 }

@@ -181,7 +181,40 @@ impl DataTransfer {
         bytes: usize,
         authority_budget: Duration,
         cancel: &CancellationToken,
+        fetch: F,
+    ) -> Result<T, TransportError>
+    where
+        F: FnMut(Duration, Instant) -> Ahead,
+        Ahead: Future<Output = Result<T, TransportError>>,
+    {
+        self.read_attempts(bytes, authority_budget, cancel, fetch, false)
+            .await
+    }
+
+    /// The provider enforces the deadline and cancellation on I/O itself.
+    /// Join each attempt so durable ownership is released before retry backoff.
+    pub async fn read_owned_attempt<T, F, Ahead>(
+        &self,
+        bytes: usize,
+        authority_budget: Duration,
+        cancel: &CancellationToken,
+        fetch: F,
+    ) -> Result<T, TransportError>
+    where
+        F: FnMut(Duration, Instant) -> Ahead,
+        Ahead: Future<Output = Result<T, TransportError>>,
+    {
+        self.read_attempts(bytes, authority_budget, cancel, fetch, true)
+            .await
+    }
+
+    async fn read_attempts<T, F, Ahead>(
+        &self,
+        bytes: usize,
+        authority_budget: Duration,
+        cancel: &CancellationToken,
         mut fetch: F,
+        joined: bool,
     ) -> Result<T, TransportError>
     where
         F: FnMut(Duration, Instant) -> Ahead,
@@ -205,11 +238,15 @@ impl DataTransfer {
                 state.observation.retried_requests += 1;
             }
             let timeout = self.read_timeout(bytes, attempt);
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(TransportError::local(Diagnostic::Cancelled)),
-                result = timeout_at(deadline, async { fetch(timeout, deadline).await }) =>
-                    result.unwrap_or_else(|_| Err(TransportError::local(Diagnostic::ResponseTimeout))),
+            let result = if joined {
+                fetch(timeout, deadline).await
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(TransportError::local(Diagnostic::Cancelled)),
+                    result = timeout_at(deadline, async { fetch(timeout, deadline).await }) =>
+                        result.unwrap_or_else(|_| Err(TransportError::local(Diagnostic::ResponseTimeout))),
+                }
             };
             match result {
                 Ok(value) => {

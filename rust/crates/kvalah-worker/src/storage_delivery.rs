@@ -1,9 +1,6 @@
 //! Receive Coordinator-owned Storage assignments under the enrolled session.
 use super::*;
-use crate::{
-    artifact::{wire_error, with_live_authority},
-    execution::TrainingDemand,
-};
+use crate::{artifact::wire_error, execution::TrainingDemand};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use kvalah_core::{AssignmentId, Sha256Digest, Timestamp};
 use kvalah_governor::ResourcePermit;
@@ -803,9 +800,10 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let path = transfer.target(&format!("parts/{index}"));
         let remaining = transfer.until.saturating_duration_since(Instant::now());
-        let read = self.remote.data.read_with_deadline(part.bytes as usize, remaining, &transfer.cancel, |read,retry_deadline| {
+        let read = self.remote.data.read_owned_attempt(part.bytes as usize, remaining, &transfer.cancel, |read,retry_deadline| {
             let path = &path;
             async move {
+                self.data_attempt(&transfer.cancel, retry_deadline, async {
                 let admission = Instant::now();
                 let grant = transfer.current();
                 let server_left=Duration::from_millis(grant.grant.expires.saturating_sub(self.remote.now()));
@@ -821,11 +819,11 @@ impl Worker {
                 let overhead=self.remote.data.observation().rtt_p95_ms.unwrap_or(250);
                 let body=estimated_rate.map_or(0,|rate| part_time_ms(part.bytes,rate,0));
                 if body>=PART_READ_LIMIT.as_millis() as u64 {
-                    return Err(TransportError::new(Diagnostic::Unknown,"CONFLICT"));
+                    return Err(TransportError::new(Diagnostic::Unknown,"CONFLICT").into());
                 }
                 let estimate=body.saturating_add(if estimated_rate.is_some(){overhead}else{0});
                 let Some(before)=cutoff.checked_sub(Duration::from_millis(estimate)).filter(|at| *at>admission) else {
-                    return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"));
+                    return Err(TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE").into());
                 };
                 let mut charge=self.store.storage_read_charge(part.bytes,before,&transfer.cancel)
                     .map_err(|error|wire_error(error.into()))?;
@@ -903,12 +901,15 @@ impl Worker {
                 Ok(content)
                 }.await;
                 trace.finish(result.as_ref().err());
-                result.map_err(|error| if error.code=="LEASE_EXPIRED" {
+                Ok(result.map_err(|error| if error.code=="LEASE_EXPIRED" {
                     TransportError::new(Diagnostic::ResponseTimeout,"UNAVAILABLE")
-                } else { error })
+                } else { error })?)
+                }).await.map_err(wire_error)
             }
         });
-        with_live_authority(&|| transfer.current().remaining(), read).await
+        let content = read.await?;
+        transfer.current().remaining()?;
+        Ok(content)
     }
 
     async fn keep_storage_live(

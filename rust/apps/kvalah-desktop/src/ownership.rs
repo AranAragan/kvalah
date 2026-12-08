@@ -276,10 +276,10 @@ impl WorkerOwnership {
         let generation = if let Some(owner) = active.as_mut() {
             let compatible = matches!(
                 (workload, owner.lanes.compute, owner.lanes.transfer),
-                (Workload::Evaluation, None, Some(_))
+                (Workload::Evaluation | Workload::RuntimeProbe, None, Some(_))
                     | (
                         Workload::ModelTransfer,
-                        Some((Workload::Evaluation, _)),
+                        Some((Workload::Evaluation | Workload::RuntimeProbe, _)),
                         None
                     )
             );
@@ -520,12 +520,12 @@ mod tests {
         let contender = WorkerOwnership::new(dir.path().into());
         let directory = Directory::open(dir.path()).unwrap();
 
-        for first in [Workload::ModelTransfer, Workload::Evaluation] {
-            let second = if first == Workload::Evaluation {
-                Workload::ModelTransfer
-            } else {
-                Workload::Evaluation
-            };
+        for (first, second) in [
+            (Workload::ModelTransfer, Workload::Evaluation),
+            (Workload::Evaluation, Workload::ModelTransfer),
+            (Workload::RuntimeProbe, Workload::ModelTransfer),
+            (Workload::ModelTransfer, Workload::RuntimeProbe),
+        ] {
             let a = Box::new(authority.take(first).unwrap());
             let b = Box::new(authority.take(second).unwrap());
             assert_ne!(a.generation, b.generation);
@@ -534,6 +534,7 @@ mod tests {
             assert!(contender.take(Workload::ModelTransfer).is_err());
             assert!(authority.take(Workload::ModelTransfer).is_err());
             assert!(authority.take(Workload::ModelLoading).is_err());
+            assert!(authority.take(Workload::RuntimeProbe).is_err());
             assert!(Lease::take(dir.path(), Workload::AgentTask).is_err());
             b.quiesced().unwrap();
             assert_eq!(load(&directory).unwrap().owner, Some(first));

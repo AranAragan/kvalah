@@ -94,11 +94,11 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let size = part.bytes as usize;
         let path = path.as_str();
-        let read = self.remote.data.read_with_deadline(
-            size,
-            Duration::MAX,
-            stop,
-            |read, retry_deadline| async move {
+        // Native Evaluation shares Data with Storage and receipt delivery.
+        // Training still uses its existing exclusive execution owner.
+        let shared = self.evaluation.is_some();
+        let fetch = |read, retry_deadline: Instant| async move {
+            let attempt = async {
                 let started = Instant::now();
                 let remaining = authority().map_err(wire_error)?;
                 let dispatch_before = started
@@ -134,17 +134,40 @@ impl Worker {
                     .begin_http()
                     .map_err(|error| wire_error(error.into()))?;
                 self.record_transfer_usage(used, now);
-                let (chunk, _) = self
-                    .remote
-                    .read_signed_part(request, size, read, stop)
-                    .await?;
+                let (chunk, _) = tokio::time::timeout_at(
+                    dispatch_before,
+                    self.remote.read_signed_part(request, size, read, stop),
+                )
+                .await
+                .map_err(|_| TransportError::new(Diagnostic::ResponseTimeout, "UNAVAILABLE"))??;
                 if sha256(&chunk) != part.sha256 {
                     return Err(TransportError::new(Diagnostic::Unknown, "HASH_MISMATCH"));
                 }
                 Ok(chunk)
-            },
-        );
-        with_live_authority(authority, read).await
+            };
+            if shared {
+                self.data_attempt(stop, retry_deadline, async { Ok(attempt.await?) })
+                    .await
+                    .map_err(wire_error)
+            } else {
+                attempt.await
+            }
+        };
+        if shared {
+            let bytes = self
+                .remote
+                .data
+                .read_owned_attempt(size, Duration::MAX, stop, fetch)
+                .await?;
+            authority()?;
+            Ok(bytes)
+        } else {
+            let read = self
+                .remote
+                .data
+                .read_with_deadline(size, Duration::MAX, stop, fetch);
+            with_live_authority(authority, read).await
+        }
     }
 }
 

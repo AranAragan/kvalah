@@ -173,7 +173,11 @@ impl Worker {
             && (self.config.evaluation_model.is_none() || self.evaluation.is_some())
         {
             let worker = self.clone();
-            roles.spawn(async move { worker.run_runtime_probe(&python).await });
+            roles.spawn(async move {
+                WORK_LANE
+                    .scope(WorkLane::Compute, worker.run_runtime_probe(&python))
+                    .await;
+            });
         }
         let mut panicked = false;
         while let Some(result) = roles.join_next().await {
@@ -259,7 +263,13 @@ impl Worker {
                         && !state.runtime_fresh(wall_ms())
                 };
                 if refresh
-                    && let Err(error) = self.fenced(Workload::ModelLoading, self.probe()).await
+                    && let Err(error) = if self.evaluation.is_some() {
+                        self.fenced(Workload::RuntimeProbe, self.admitted_probe())
+                            .await
+                    } else {
+                        self.fenced(Workload::ModelLoading, self.probe(&self.stop))
+                            .await
+                    }
                 {
                     self.probe_error(&error);
                     delay = Duration::from_secs(5);
@@ -273,14 +283,15 @@ impl Worker {
     }
 
     async fn admitted_work(&self, storage: bool) -> Result<Option<u64>> {
-        let workload = if storage {
-            Workload::ModelTransfer
-        } else if self.evaluation.is_some() {
+        if storage {
+            return self.work_storage().await;
+        }
+        let workload = if self.evaluation.is_some() {
             Workload::Evaluation
         } else {
             Workload::Training
         };
-        if !storage && self.execution_fence.get().is_some() {
+        if self.execution_fence.get().is_some() {
             let mut state = self.state.lock().unwrap();
             if self
                 .checked_context(state.snapshot.runtime.as_ref())
@@ -300,19 +311,36 @@ impl Worker {
                 return Ok(Some(500));
             }
         }
-        let _slot = if storage {
-            Some(self.transfer_slot(&self.storage_stop).await?)
-        } else {
-            None
-        };
-        let execute = async {
-            if storage {
-                self.work_storage().await
-            } else {
-                self.work_once().await.map(Some)
-            }
-        };
-        Ok(self.fenced(workload, execute).await?.unwrap_or(Some(500)))
+        Ok(Some(
+            self.fenced(workload, self.work_once())
+                .await?
+                .unwrap_or(500),
+        ))
+    }
+
+    pub(super) async fn data_attempt<T>(
+        &self,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let _slot = tokio::time::timeout_at(deadline, self.transfer_slot(cancel))
+            .await
+            .map_err(|_| {
+                kvalah_transport::TransportError::new(
+                    kvalah_transport::Diagnostic::ResponseTimeout,
+                    "UNAVAILABLE",
+                )
+            })??;
+        self.fenced(Workload::ModelTransfer, operation)
+            .await?
+            .ok_or_else(|| {
+                kvalah_transport::TransportError::new(
+                    kvalah_transport::Diagnostic::Unavailable,
+                    "UNAVAILABLE",
+                )
+                .into()
+            })
     }
 
     pub(super) async fn fenced<T>(
@@ -759,14 +787,66 @@ impl Worker {
         })
     }
 
-    async fn probe(&self) -> Result<()> {
+    async fn admitted_probe(&self) -> Result<()> {
+        const VERIFY_RAM: u64 = 1 << 30;
+        const VERIFY_WINDOW_MS: u64 = 120_000;
+        let permit = self.workload_permit(
+            TrainingDemand {
+                job: "native-runtime-probe",
+                backend: Backend::Mock,
+                model: None,
+                context: 0,
+                ram: VERIFY_RAM,
+                disk: 0,
+                traffic: 0,
+                remaining_ms: VERIFY_WINDOW_MS,
+            },
+            Workload::RuntimeProbe,
+        )?;
+        self.phase("VERIFYING_RUNTIME", None);
+        let cancel = self.native_evaluation_stop.child_token();
+        let done = CancellationToken::new();
+        let (result, ()) = tokio::join!(
+            async {
+                let result = self.probe(&cancel).await;
+                done.cancel();
+                result
+            },
+            async {
+                loop {
+                    tokio::select! {
+                        _ = done.cancelled() => break,
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    let at = self.moment();
+                    if !self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .governor
+                        .resource_active(&permit, at)
+                    {
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        );
+        if self.snapshot().python_pid.is_none() {
+            self.state
+                .lock()
+                .unwrap()
+                .governor
+                .release_quiesced(&permit);
+        }
+        self.phase("IDLE", None);
+        result
+    }
+
+    async fn probe(&self, cancel: &CancellationToken) -> Result<()> {
         let epoch = self.state.lock().unwrap().snapshot.connection_epoch;
         let sidecar = self.supervisor().await?;
-        let cancel = if self.evaluation.is_some() {
-            &self.native_evaluation_stop
-        } else {
-            &self.stop
-        };
         let probe = self.checked_probe(&sidecar, cancel).await;
         self.finish_python(sidecar).await?;
         let runtime = probe?;
@@ -820,11 +900,15 @@ impl Worker {
         req: TrainingDemand<'_>,
         workload: Workload,
     ) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, workload, false)
+        self.workload_permit_scoped(req, workload, false, workload == Workload::ModelTransfer)
     }
 
     pub(super) fn signed_storage_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, Workload::ModelTransfer, true)
+        self.workload_permit_scoped(req, Workload::ModelTransfer, true, false)
+    }
+
+    pub(super) fn staging_memory_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
+        self.workload_permit_scoped(req, Workload::ModelTransfer, false, false)
     }
 
     fn workload_permit_scoped(
@@ -832,11 +916,13 @@ impl Worker {
         req: TrainingDemand<'_>,
         workload: Workload,
         signed_storage: bool,
+        data_owner: bool,
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
         let storage = workload == Workload::ModelTransfer;
-        let (fingerprint, checked_context) = if storage {
+        let probe = workload == Workload::RuntimeProbe;
+        let (fingerprint, checked_context) = if storage || probe {
             (None, None)
         } else {
             let fingerprint = state
@@ -877,7 +963,7 @@ impl Worker {
             calibration: None,
         };
         let device = DeviceSnapshot {
-            approved: if storage {
+            approved: if storage || probe {
                 state.snapshot.connected
                     && state.snapshot.registration == Some(crate::Registration::Active)
             } else {
@@ -893,7 +979,9 @@ impl Worker {
             runtime_observed_at: state.snapshot.runtime_checked_at_ms,
             model: req.model,
             calibration_key: None,
-            preflight_ok: if storage {
+            preflight_ok: if probe {
+                true
+            } else if storage {
                 self.config.capacity.transfers > 0
             } else {
                 checked_context.is_some()
@@ -934,6 +1022,10 @@ impl Worker {
         let shared_evaluation = self.evaluation.is_some();
         let cpu = if storage && shared_evaluation {
             self.transfer_cpu_budget()
+        } else if probe {
+            self.shared_cpu_budget()
+                .saturating_sub(self.transfer_cpu_budget())
+                .max(1)
         } else {
             capacity.cpu_millicores
         };
@@ -947,7 +1039,9 @@ impl Worker {
             resources: Resources {
                 cpu_millicores: cpu,
                 ram_bytes,
-                transfers: u64::from(workload == Workload::ModelTransfer),
+                // Signed Storage holds its RAM allowance through durable part
+                // publication. Network slots are acquired per HTTP attempt.
+                transfers: u64::from(data_owner),
                 ..Resources::default()
             },
             priority: 0,

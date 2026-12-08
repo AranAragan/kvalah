@@ -773,8 +773,7 @@ impl Governor {
         capacity: Resources,
         at: Moment,
     ) -> Result<ResourcePermit> {
-        if request.requirement.workload != Workload::ModelTransfer
-            || demand.resources.transfers != 1
+        if request.requirement.workload != Workload::ModelTransfer || demand.resources.transfers > 1
         {
             return Err(KvalahError::new(
                 ErrorCode::InvalidSchema,
@@ -788,7 +787,7 @@ impl Governor {
         &mut self,
         request: PermitRequest<'_>,
         demand: Demand,
-        capacity: Resources,
+        mut capacity: Resources,
         at: Moment,
         scope: ResourceScope,
     ) -> Result<ResourcePermit> {
@@ -834,6 +833,11 @@ impl Governor {
         admit(request.requirement, request.device, at.wall_ms).map_err(|_| {
             KvalahError::new(ErrorCode::ForbiddenScope, "workload admission refused")
         })?;
+        if let Some(cap) = self.policy.max_worker_mem_gib {
+            // The broker sums ordinary and unified reservations into this
+            // host-memory capacity. Discrete VRAM has its own dimension.
+            capacity.ram_bytes = capacity.ram_bytes.min((cap * GIB as f64) as u64);
+        }
         self.broker.reserve_resources(
             request.job,
             scope,
@@ -870,6 +874,8 @@ impl Governor {
                 .resources
                 .ram_bytes;
             self.transfer_decision(at, buffer).run
+        } else if permit.workload == Workload::RuntimeProbe {
+            self.decide(at, Phase::Admission, false, None).run
         } else {
             self.decide(at, Phase::Compute, false, None).run
         }

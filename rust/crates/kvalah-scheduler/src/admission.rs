@@ -19,6 +19,8 @@ pub enum Workload {
     AgentTask,
     Offload,
     ModelLoading,
+    /// CPU-side verification and runtime interrogation without model placement.
+    RuntimeProbe,
     ModelTransfer,
 }
 
