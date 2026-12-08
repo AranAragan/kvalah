@@ -11,9 +11,9 @@ export async function evaluationFaultProxy(coordinator){
   assert.equal(origin.hostname,'127.0.0.1');
   const {identity}=coordinator;
   const certificate=new X509Certificate(Buffer.from(identity.cert,'base64')).toString();
-  const key=createPrivateKey({key:Buffer.from(identity.key,'base64'),format:'der',type:'pkcs8'});
+  const key=createPrivateKey({key:Buffer.from(identity.key,'base64'),format:'der',type:'pkcs8'}).export({format:'pem',type:'pkcs8'});
   const trace=[];
-  let receiptFault=false,dropAck=false,holdStatus=false,blockedPart=null;
+  let receiptFault=false,dropAck=false,holdStatus=false,blockedPart=null,blockedRenewal=null;
   let activeData=0,maxData=0;
   const response503=reply=>{
     reply.writeHead(503,{'Content-Type':'application/json','Retry-After':'2'});
@@ -35,6 +35,11 @@ export async function evaluationFaultProxy(coordinator){
         reply.once('close',released);
       }
       if(path==='/v2/devices/heartbeat'||evaluation&&path.endsWith('/renew'))trace.push({event:'control',path,at:Date.now()});
+      if(blockedRenewal&&evaluation&&path.endsWith('/'+blockedRenewal+'/renew')){
+        trace.push({event:'renew_503',path,at:Date.now()});
+        response503(reply);
+        return;
+      }
       if(holdStatus&&evaluation&&path.endsWith('/status')){
         response503(reply);
         return;
@@ -90,6 +95,7 @@ export async function evaluationFaultProxy(coordinator){
     maxData:()=>maxData,
     faultReceipts(enabled){receiptFault=enabled;},
     failStorage(id){blockedPart=id;},
+    holdRenewal(id){blockedRenewal=id;},
     failAck(){dropAck=true;},
     allowStatus(){holdStatus=false;},
     async stop(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};

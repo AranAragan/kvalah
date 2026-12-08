@@ -28,6 +28,7 @@ const feature='/api/compute/v2/';
 let app,coordinator,proxy,origin,token,stage='open_storage',last,observedPid;
 const deadline={connection:20000,runtime:135000,setup:180000,preflight:720000,evaluation:600000,storage:45000};
 const faultReplay=process.env.KVALAH_NATIVE_FAULT_REPLAY==='1';
+const controlledExecutor=process.env.KVALAH_NATIVE_CONTROLLED_EXECUTOR==='1';
 const wiringOnly=process.env.KVALAH_NATIVE_WIRING_ONLY==='1';
 result.observer={...deadline,reason:'Cold placement and forward passes are duty charged at the unchanged user target. Verification and waits have separate traces.'};
 if(wiringOnly)result.evidence_kind='packaged Windows; authenticated Storage and Native preview; Evaluation unconfigured';
@@ -116,6 +117,8 @@ async function finish(run,owner,{concurrent=false,preflight=false,coordinatorOnl
   let overlapped=false;
   let previousSample;
   let nextSample=0;
+  let renewalBarrier=null;
+  const waitForRenewal=concurrent&&!preflight&&proxy&&!controlledExecutor;
   const proof=await until(async()=>{
     const status=await read();
     const current=status.worker;
@@ -134,11 +137,25 @@ async function finish(run,owner,{concurrent=false,preflight=false,coordinatorOnl
         result.events.push({at:Date.now(),stage:'actual_sidecar',pid:observedPid,
           evaluations:current.evaluation_invocations,processes:processTree(owner.pid)});
       }
-      if(concurrent&&!signedStorage)signedStorage=await storage(status.link.device_id,preflight?'cold-storage':'scored-storage');
+      if(waitForRenewal&&!renewalBarrier){
+        const assignment=current.lanes.compute.assignment;
+        renewalBarrier={assignment,started_at:Date.now()};
+        proxy.holdRenewal(assignment);
+      }
+      const canScheduleStorage=!waitForRenewal||progress?.wait_reason==='RENEW_UNCONFIRMED';
+      if(concurrent&&!signedStorage&&canScheduleStorage)signedStorage=await storage(status.link.device_id,preflight?'cold-storage':'scored-storage');
     }
+    if(renewalBarrier&&!overlapped&&Date.now()-renewalBarrier.started_at>35000)
+      throw Error('Storage did not commit within the controlled renewal pause');
     if(signedStorage&&!overlapped&&current?.lanes.compute.phase==='EVALUATING'){
       const progress=await coordinator.command({op:'storage_status',id:signedStorage.id});
       if(progress.state==='completed'){
+        if(renewalBarrier){
+          assert.equal(current.lanes.compute.progress.wait_reason,'RENEW_UNCONFIRMED');
+          renewalBarrier.held_until_storage_commit=true;
+          renewalBarrier.storage_commit_observed_at=Date.now();
+          proxy.holdRenewal(null);
+        }
         overlapped=true;
         result.roles.push({at:Date.now(),storage:signedStorage,compute:current.lanes.compute});
       }
@@ -154,7 +171,8 @@ async function finish(run,owner,{concurrent=false,preflight=false,coordinatorOnl
   assert.ok(verifyJSON(proof.coordinator_signing_key,assignment.manifest,assignment.signature));
   assert.ok(verifyJSON(proof.worker_signing_key,receipt.record,receipt.signature));
   assert.equal(hashJSON(receipt),receipt_sha256);
-  return {run:proof.run,assignment,receipt,receipt_sha256,overlapped,storage:signedStorage,
+  if(waitForRenewal)assert.ok(renewalBarrier?.held_until_storage_commit);
+  return {run:proof.run,assignment,receipt,receipt_sha256,overlapped,storage:signedStorage,renewalBarrier,
     worker_signing_key:proof.worker_signing_key,coordinator_signing_key:proof.coordinator_signing_key};
 }
 
