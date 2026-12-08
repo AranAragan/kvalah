@@ -139,7 +139,7 @@ fn pressure_name(pressure: Option<MemoryPressure>) -> &'static str {
 
 fn mlx_sample(at: u64) -> Result<EvaluationSample> {
     let m = kvalah_platform::unified_memory().map_err(|_| unavailable())?;
-    let a = kvalah_platform::apple_activity();
+    let a = kvalah_platform::host_activity();
     let pressure = match m.pressure {
         UnifiedPressure::Normal => MemoryPressure::Normal,
         UnifiedPressure::Warning => MemoryPressure::Warning,
@@ -147,9 +147,9 @@ fn mlx_sample(at: u64) -> Result<EvaluationSample> {
     };
     Ok(EvaluationSample {
         sensors: Sensors {
-            on_battery: a.on_battery,
-            battery_pct: a.battery_pct,
-            idle_s: a.idle_seconds,
+            on_battery: a.on_battery.value(),
+            battery_pct: a.battery_percent.value(),
+            idle_s: a.idle_seconds.value(),
             memory_pressure: Some(pressure),
             ram_available_bytes: Some(m.available_bytes),
             ram_observed_at: Some(at),
@@ -179,13 +179,13 @@ pub(super) fn transfer_sensors(at: u64) -> Result<Sensors> {
 fn cpu_sensors(at: u64) -> Result<Sensors> {
     use kvalah_platform::windows_sensors;
     let ram = windows_sensors::memory().map_err(|_| unavailable())?;
-    let a = windows_sensors::activity();
+    let a = kvalah_platform::host_activity();
     Ok(Sensors {
-        on_battery: a.on_battery,
-        battery_pct: a.battery_pct,
-        idle_s: a.idle_s,
-        game: a.game,
-        fullscreen: a.fullscreen,
+        on_battery: a.on_battery.value(),
+        battery_pct: a.battery_percent.value(),
+        idle_s: a.idle_seconds.value(),
+        game: a.game.value(),
+        fullscreen: a.fullscreen.value().unwrap_or_default(),
         memory_pressure: Some(if ram.low {
             MemoryPressure::Critical
         } else {

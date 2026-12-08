@@ -176,6 +176,7 @@ async fn prepare(
     stop: &CancellationToken,
 ) -> ApiResult<Outcome> {
     let context = LocalContext::new(&app.compute, app, &prefs)?;
+    context.check_activity_support()?;
     {
         let mut inner = app.compute.inner.lock().await;
         app.compute.connect_worker(app, &mut inner).await?;

@@ -69,14 +69,8 @@ impl SensorSource {
 fn platform_sensors() -> Sensors {
     use kvalah_platform::windows_sensors;
     use kvalah_scheduler::MemoryPressure;
-    let activity = windows_sensors::activity();
     let ram = windows_sensors::memory().ok();
     Sensors {
-        on_battery: activity.on_battery,
-        battery_pct: activity.battery_pct,
-        idle_s: activity.idle_s,
-        game: activity.game,
-        fullscreen: activity.fullscreen,
         memory_pressure: ram.map(|m| {
             if m.low {
                 MemoryPressure::Critical
@@ -86,20 +80,16 @@ fn platform_sensors() -> Sensors {
         }),
         ram_available_bytes: ram.map(|m| m.available_bytes),
         ram_observed_at: ram.map(|_| clock()),
-        ..Default::default()
+        ..super::host::activity()
     }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn platform_sensors() -> Sensors {
-    use kvalah_platform::{UnifiedPressure, apple_activity, unified_memory};
+    use kvalah_platform::{UnifiedPressure, unified_memory};
     use kvalah_scheduler::MemoryPressure;
-    let activity = apple_activity();
     let ram = unified_memory().ok();
     Sensors {
-        on_battery: activity.on_battery,
-        idle_s: activity.idle_seconds,
-        battery_pct: activity.battery_pct,
         memory_pressure: ram.map(|m| match m.pressure {
             UnifiedPressure::Normal => MemoryPressure::Normal,
             UnifiedPressure::Warning => MemoryPressure::Warning,
@@ -107,7 +97,7 @@ fn platform_sensors() -> Sensors {
         }),
         ram_available_bytes: ram.map(|m| m.available_bytes),
         ram_observed_at: ram.map(|_| clock()),
-        ..Default::default()
+        ..super::host::activity()
     }
 }
 

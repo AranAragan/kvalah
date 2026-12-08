@@ -246,12 +246,7 @@ impl Observe {
 fn current(governor: &mut Governor, started: Instant, reserve: u64) -> ApiResult<Memory> {
     let sample = Memory::sample()?;
     sample.require_normal(clock(), reserve)?;
-    let activity = kvalah_platform::apple_activity();
-    let mut sensors = Sensors {
-        on_battery: activity.on_battery,
-        idle_s: activity.idle_seconds,
-        ..Sensors::default()
-    };
+    let mut sensors = super::host::activity();
     sample.install(&mut sensors);
     governor.set_sensors(sensors);
     preparation::verify_policy(governor, preparation::moment(started), Phase::Preflight)?;
@@ -574,10 +569,7 @@ pub(super) async fn run(
     let admission_policy = ctx.policy.clone();
     let required = recipe.required;
     let ctx = ctx.with_sampler("apple_mlx_training", move || {
-        let mut sensors = Sensors::default();
-        let activity = kvalah_platform::apple_activity();
-        sensors.on_battery = activity.on_battery;
-        sensors.idle_s = activity.idle_seconds;
+        let mut sensors = super::host::activity();
         let initial = Memory::sample()?;
         initial.budget(clock(), &admission_policy, required)?;
         initial.install(&mut sensors);

@@ -19,13 +19,7 @@ const RECORD: &str = "compute-local-cuda-preflight.json";
 const GIB: f64 = (1u64 << 30) as f64;
 
 fn host(at: u64, ram: Option<Memory>) -> Sensors {
-    let activity = windows_sensors::activity();
     Sensors {
-        on_battery: activity.on_battery,
-        battery_pct: activity.battery_pct,
-        idle_s: activity.idle_s,
-        game: activity.game,
-        fullscreen: activity.fullscreen,
         ram_available_bytes: ram.map(|v| v.available_bytes),
         ram_observed_at: ram.map(|_| at),
         memory_pressure: ram.map(|v| {
@@ -35,7 +29,7 @@ fn host(at: u64, ram: Option<Memory>) -> Sensors {
                 MemoryPressure::Normal
             }
         }),
-        ..Sensors::default()
+        ..super::host::activity()
     }
 }
 

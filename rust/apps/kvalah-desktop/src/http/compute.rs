@@ -6,6 +6,7 @@ mod expert_admin;
 mod fusion_admin;
 mod fusion_builder;
 mod fusion_generation;
+mod host;
 mod mlx_conversion;
 mod mlx_preflight;
 mod model_assets;

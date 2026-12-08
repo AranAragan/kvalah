@@ -491,6 +491,13 @@ impl LocalContext {
         (self.sampler)()
     }
 
+    pub fn check_activity_support(&self) -> ApiResult<()> {
+        if self.test {
+            return Ok(());
+        }
+        super::host::require_game(&self.policy)
+    }
+
     pub fn with_sampler(
         mut self,
         source: &'static str,
@@ -600,11 +607,8 @@ fn platform_sensors() -> ApiResult<Sensors> {
     return super::windows_preflight::host_sensors();
     #[cfg(not(windows))]
     {
-        let mut sensors = Sensors::default();
+        let mut sensors = super::host::activity();
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            let activity = kvalah_platform::apple_activity();
-            sensors.on_battery = activity.on_battery;
-            sensors.idle_s = activity.idle_seconds;
             super::mlx_preflight::Memory::sample()?.install(&mut sensors);
         }
         Ok(sensors)
@@ -1121,6 +1125,7 @@ impl DesktopCompute {
                 setup.runtime = Some(observed);
             }
             "model" => {
+                ctx.check_activity_support()?;
                 state.stop_worker().await.map_err(|_| unavailable())?;
                 let path: PathBuf = decode(input["model_dir"].clone())?;
                 let model =
@@ -1154,6 +1159,7 @@ impl DesktopCompute {
                 }
             }
             "model/local-conversion" => {
+                ctx.check_activity_support()?;
                 state.stop_worker().await.map_err(|_| unavailable())?;
                 let (output, hash, proof) =
                     super::mlx_conversion::verify_import(app, &setup.profile_id, input).await?;
