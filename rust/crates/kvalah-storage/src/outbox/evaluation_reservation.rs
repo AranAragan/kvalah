@@ -3,6 +3,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 const STAGE: &str = "evaluation-reservation";
 const BINDING: &str = "reservation.json";
+const RECOVERY: &str = "reconciliation.json";
 const DISK_HOLD: &str = "metadata-space.bin";
 const PAYLOAD: &str = "update.safetensors";
 const MAX_RECEIPT_BYTES: u64 = 1 << 20;
@@ -23,8 +24,44 @@ pub struct EvaluationReservation {
     pub expires_at: u64,
 }
 
+/// Authorization to ask about one retained assignment. The Worker validates
+/// the envelope and the current enrollment before using this context.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationRecovery {
+    pub version: u8,
+    pub assignment: Value,
+    pub authority: Sha256Digest,
+    pub original_session: kvalah_core::SessionId,
+}
+
 impl FileOutbox {
     pub fn reserve_evaluation(&self, binding: &EvaluationReservation, now: u64) -> Result<()> {
+        self.reserve_with_context(binding, None, now)
+    }
+
+    pub fn reserve_recoverable_evaluation(
+        &self,
+        binding: &EvaluationReservation,
+        context: &EvaluationRecovery,
+        now: u64,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(context).map_err(delivery_serialization)?;
+        if context.version != 1 || bytes.len() as u64 > MAX_ENTRY {
+            return Err(err(
+                ErrorCode::InvalidSchema,
+                "invalid evaluation recovery context",
+            ));
+        }
+        self.reserve_with_context(binding, Some(&bytes), now)
+    }
+
+    fn reserve_with_context(
+        &self,
+        binding: &EvaluationReservation,
+        context: Option<&[u8]>,
+        now: u64,
+    ) -> Result<()> {
         if binding.generation == 0
             || binding.generation > binding.expires_at
             || binding.expires_at <= now
@@ -32,7 +69,7 @@ impl FileOutbox {
             return Err(err(ErrorCode::LeaseExpired, "evaluation authority expired"));
         }
         let _lock = self.publication_lock()?;
-        self.recover_evaluation_locked(now)?;
+        self.recover_evaluation_locked(context.is_none().then_some(now))?;
         if let Some(stage) = self.evaluation_stage()? {
             let prior = stage_binding(&stage)?;
             return Err(if prior == *binding {
@@ -47,17 +84,22 @@ impl FileOutbox {
                 "evaluation outbox awaits acknowledgement",
             ));
         }
-        self.ensure_publication_capacity(MAX_RECEIPT_BYTES + SEAL_BYTES)?;
+        self.ensure_publication_capacity(
+            MAX_RECEIPT_BYTES + SEAL_BYTES + context.map_or(0, |bytes| bytes.len() as u64),
+        )?;
         let stage = files::ensure_dir(&self.root, STAGE)?;
         let result = (|| {
+            if let Some(context) = context {
+                files::replace(&stage, RECOVERY, context)?;
+            }
+            allocate(&stage, PAYLOAD, MAX_RECEIPT_BYTES)?;
+            allocate(&stage, DISK_HOLD, 2 * MAX_ENTRY)?;
+            allocate(&stage, SEAL, SEAL_BYTES)?;
             files::replace(
                 &stage,
                 BINDING,
                 &serde_json::to_vec(binding).map_err(delivery_serialization)?,
             )?;
-            allocate(&stage, PAYLOAD, MAX_RECEIPT_BYTES)?;
-            allocate(&stage, DISK_HOLD, 2 * MAX_ENTRY)?;
-            allocate(&stage, SEAL, SEAL_BYTES)?;
             files::sync_directory(&stage)?;
             files::sync_directory(&self.root)
         })();
@@ -155,12 +197,44 @@ impl FileOutbox {
     /// If computation was interrupted without a sealed result, its reservation
     /// still fences that generation until the signed authority expires.
     pub fn recover_evaluation(&self, now: u64) -> Result<bool> {
+        self.recover_evaluation_stage(Some(now))
+    }
+
+    /// Replay fully sealed receipts while retaining an interrupted Native
+    /// reservation until its owner verifies a terminal disposition.
+    pub fn recover_native_evaluation(&self) -> Result<bool> {
+        self.recover_evaluation_stage(None)
+    }
+
+    fn recover_evaluation_stage(&self, legacy_expiry: Option<u64>) -> Result<bool> {
         if self.evaluation_stage()?.is_none() {
             return Ok(false);
         }
         let _lock = self.publication_lock()?;
-        self.recover_evaluation_locked(now)?;
+        self.recover_evaluation_locked(legacy_expiry)?;
         Ok(self.evaluation_stage()?.is_some())
+    }
+
+    pub fn unsealed_evaluation(
+        &self,
+    ) -> Result<Option<(EvaluationReservation, Option<EvaluationRecovery>)>> {
+        if self.evaluation_stage()?.is_none() {
+            return Ok(None);
+        }
+        let _lock = self.publication_lock()?;
+        let Some(stage) = self.evaluation_stage()? else {
+            return Ok(None);
+        };
+        if has_result(&stage)? {
+            return Ok(None);
+        }
+        let binding = stage_binding(&stage)?;
+        let recovery = match files::read_bounded(&stage, RECOVERY, MAX_ENTRY) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(delivery_serialization)?),
+            Err(error) if error.code == ErrorCode::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Some((binding, recovery)))
     }
 
     pub fn cancel_evaluation_reservation(&self, binding: &EvaluationReservation) -> Result<()> {
@@ -178,7 +252,7 @@ impl FileOutbox {
         Ok(())
     }
 
-    fn recover_evaluation_locked(&self, now: u64) -> Result<()> {
+    fn recover_evaluation_locked(&self, legacy_expiry: Option<u64>) -> Result<()> {
         let Some(stage) = self.evaluation_stage()? else {
             return Ok(());
         };
@@ -202,7 +276,10 @@ impl FileOutbox {
         } else if let Some(metadata) = metadata {
             let entry = bound_entry(&binding, &metadata)?;
             self.publish_evaluation_stage(stage, &metadata, entry)?;
-        } else if binding.expires_at <= now && !legacy_unmarked_result(&stage)? {
+        } else if legacy_expiry.is_some_and(|now| binding.expires_at <= now)
+            && matches!(files::regular(&stage, RECOVERY), Err(error) if error.code == ErrorCode::NotFound)
+            && !legacy_unmarked_result(&stage)?
+        {
             drop(stage);
             self.remove_evaluation_stage()?;
         }
@@ -263,6 +340,7 @@ impl FileOutbox {
         {
             files::replace(&stage, "meta.json", metadata)?;
         }
+        remove_optional(&stage, RECOVERY)?;
         remove_optional(&stage, SEAL)?;
         drop(stage);
         self.root
@@ -427,6 +505,65 @@ fn bound_entry(binding: &EvaluationReservation, metadata: &[u8]) -> Result<Outbo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_recovery_survives_expiry_and_cannot_remove_a_late_seal() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let binding = reservation("da00b6df-3bac-4358-ab9b-e39b9118c894", 100);
+        let context = EvaluationRecovery {
+            version: 1,
+            assignment: serde_json::json!({"one":"verified by the Worker"}),
+            authority: sha256(b"authority"),
+            original_session: "ses-recovery".parse().unwrap(),
+        };
+        let outbox = FileOutbox::open(temp.path()).unwrap();
+        outbox
+            .reserve_recoverable_evaluation(&binding, &context, 5)
+            .unwrap();
+        outbox.mark_evaluation_running(&binding).unwrap();
+        drop(outbox);
+        let reopened = FileOutbox::open(temp.path()).unwrap();
+        assert!(reopened.recover_evaluation(binding.expires_at + 1).unwrap());
+        let (retained, proof) = reopened.unsealed_evaluation().unwrap().unwrap();
+        assert_eq!(retained, binding);
+        assert_eq!(proof.unwrap().original_session, context.original_session);
+        let wrong = EvaluationReservation {
+            generation: 101,
+            ..binding.clone()
+        };
+        reopened.cancel_evaluation_reservation(&wrong).unwrap();
+        assert!(reopened.unsealed_evaluation().unwrap().is_some());
+        let result = b"original receipt";
+        let metadata = serde_json::to_vec(&metadata(&binding, result)).unwrap();
+        assert!(
+            reopened
+                .put_reserved_evaluation_before_publish(&binding, &metadata, result, || Err(err(
+                    ErrorCode::Unavailable,
+                    "fixture metadata failure"
+                )))
+                .is_err()
+        );
+        reopened.cancel_evaluation_reservation(&binding).unwrap();
+        assert!(reopened.has_ready_evaluation(&binding).unwrap());
+        reopened.recover_evaluation(binding.expires_at + 1).unwrap();
+        let entry = reopened.pending().unwrap().pop().unwrap();
+        assert_eq!(entry.payload_sha256, sha256(result));
+    }
+
+    #[test]
+    fn native_replay_retains_legacy_binding_without_proof() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let binding = reservation("da00b6df-3bac-4358-ab9b-e39b9118c894", 100);
+        let outbox = FileOutbox::open(temp.path()).unwrap();
+        outbox.reserve_evaluation(&binding, 5).unwrap();
+        outbox.mark_evaluation_running(&binding).unwrap();
+        drop(outbox);
+        let reopened = FileOutbox::open(temp.path()).unwrap();
+        assert!(reopened.recover_native_evaluation().unwrap());
+        let (retained, proof) = reopened.unsealed_evaluation().unwrap().unwrap();
+        assert_eq!(retained, binding);
+        assert!(proof.is_none());
+    }
     use serde_json::json;
 
     fn reservation(id: &str, generation: u64) -> EvaluationReservation {

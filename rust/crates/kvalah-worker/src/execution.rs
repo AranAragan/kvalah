@@ -205,12 +205,16 @@ impl Worker {
                     .map(|next| next.unwrap_or(1_000)),
                 WorkLane::Delivery => self.drain_results().await,
                 WorkLane::Compute => {
-                    if let Ok(_python) = python.try_lock()
-                        && self.snapshot().ready
-                    {
-                        self.admitted_work(false)
-                            .await
-                            .map(|next| next.unwrap_or(1_000))
+                    if let Ok(_python) = python.try_lock() {
+                        match Box::pin(self.reconcile_native_evaluation()).await {
+                            Ok(Some(delay)) => Ok(delay),
+                            Ok(None) if self.snapshot().ready => self
+                                .admitted_work(false)
+                                .await
+                                .map(|next| next.unwrap_or(1_000)),
+                            Ok(None) => Ok(500),
+                            Err(error) => Err(error),
+                        }
                     } else {
                         Ok(500)
                     }

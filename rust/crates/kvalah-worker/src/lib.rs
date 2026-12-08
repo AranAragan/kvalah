@@ -402,10 +402,15 @@ impl Worker {
             .as_ref()
             .map(fusion_training::Lane::open)
             .transpose();
-        let evaluation_outbox = (config.evaluation_model.is_some()
-            || config.evaluation_delivery_opt_in)
-            .then(|| store.evaluation_outbox().map(Arc::new))
-            .transpose()?;
+        let evaluation_outbox =
+            if config.evaluation_model.is_some() || config.evaluation_delivery_opt_in {
+                Some(store.evaluation_outbox()?)
+            } else if !consent && config.fusion_model.is_none() {
+                store.existing_evaluation_outbox()?
+            } else {
+                None
+            }
+            .map(Arc::new);
         let evaluation = config
             .evaluation_model
             .as_ref()
@@ -642,6 +647,7 @@ impl Worker {
             && (self.remote.training.load(Ordering::Acquire) && self.has_fusion_consent()
                 || self.remote.evaluation.load(Ordering::Acquire)
                     && self.evaluation_outbox.is_some()
+                    && (self.evaluation.is_some() || self.config.evaluation_delivery_opt_in)
                     && !self.native_evaluation_stop.is_cancelled());
         result.bytes_in = self.remote.bytes_in.load(Ordering::Relaxed);
         result.bytes_out = self.remote.bytes_out.load(Ordering::Relaxed);

@@ -286,6 +286,15 @@ impl Store {
         )?)
     }
 
+    pub fn existing_evaluation_outbox(&self) -> Result<Option<FileOutbox>> {
+        let root = kvalah_storage::Directory::open(self.profile.path())?;
+        match root.child("fusion-evaluation-outbox", false) {
+            Ok(_) => self.evaluation_outbox().map(Some),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn pin_evaluation_authority(&self, key: &str) -> Result<()> {
         self.verify()?;
         publish(

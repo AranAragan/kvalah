@@ -21,7 +21,7 @@ use std::{
 };
 
 mod evaluation_reservation;
-pub use evaluation_reservation::EvaluationReservation;
+pub use evaluation_reservation::{EvaluationRecovery, EvaluationReservation};
 
 const MAX_PENDING: usize = 4096;
 const MAX_TOTAL_ENTRIES: usize = 2 * MAX_PENDING;

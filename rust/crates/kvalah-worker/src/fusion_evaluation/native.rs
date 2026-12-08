@@ -2,7 +2,7 @@ use super::*;
 use crate::{EvaluationSample, Phase};
 use kvalah_fusion::evaluation::verify_calibration;
 use kvalah_python::{NativeEvaluation, Supervisor};
-use kvalah_storage::EvaluationReservation;
+use kvalah_storage::{EvaluationRecovery, EvaluationReservation};
 use kvalah_transport::CancellationToken;
 use serde::Deserialize;
 use std::{
@@ -493,9 +493,8 @@ impl Worker {
         outbox: &Arc<FileOutbox>,
     ) -> Result<(bool, Option<OutboxEntry>)> {
         let outbox = outbox.clone();
-        let now = self.remote.now();
         tokio::task::spawn_blocking(move || {
-            let reserved = outbox.recover_evaluation(now)?;
+            let reserved = outbox.recover_native_evaluation()?;
             Ok((reserved, outbox.pending()?.into_iter().next()))
         })
         .await
@@ -580,9 +579,17 @@ impl Worker {
         }
         let job = lane.verify(self, &reply)?;
         let id: AssignmentId = field(&job.manifest()["assignment_id"])?;
+        let recovery = EvaluationRecovery {
+            version: 1,
+            assignment: reply["task"].clone(),
+            authority: evaluation_authority(self.enrollment(), self.store.evaluation_authority()?)?,
+            original_session: session.clone(),
+        };
         self.phase("PREPARING", Some(id.to_string()));
         self.lane_update(|role| role.generation = job.manifest()["lease_expires_at"].as_u64());
-        let result = self.native_evaluation(lane, &job, &id, &session).await;
+        let result = self
+            .native_evaluation(lane, &job, &id, &session, recovery)
+            .await;
         match result {
             Ok(_) => {
                 self.phase("IDLE", None);
@@ -590,21 +597,25 @@ impl Worker {
             }
             Err(error) => {
                 let binding = evaluation_reservation(&job, &id)?;
-                // A recoverable local publication error does not relinquish
-                // a completed assignment. Delivery rechecks live authority.
-                if matches!(outbox.has_ready_evaluation(&binding), Ok(false))
+                if !matches!(error.code(), "LEASE_EXPIRED" | "STALE")
                     && self.session().is_ok_and(|active| active == session)
                     && self.snapshot().python_pid.is_none()
+                    && matches!(outbox.unsealed_evaluation(), Ok(None))
+                    && matches!(outbox.has_ready_evaluation(&binding), Ok(false))
                 {
-                    let reason = error.code();
-                    if self
-                        .released_native_reservation(&job, &id, &session, reason)
-                        .await
-                        && self.session().is_ok_and(|active| active == session)
-                        && self.snapshot().python_pid.is_none()
-                    {
-                        outbox.cancel_evaluation_reservation(&binding)?;
-                    }
+                    // Admission can stop before an outbox reservation exists.
+                    // Retain the current operation's authorized release in that case.
+                    let reason = if error.code() == "PAUSED" {
+                        "WORKER_STOPPED"
+                    } else {
+                        error.code()
+                    };
+                    let _ = Box::pin(self.remote.post(
+                        &format!("{BASE}/{id}/release"),
+                        json!({"session_id":session,"reason":reason}),
+                        &self.stop,
+                    ))
+                    .await;
                 }
                 self.phase("ERROR_RECOVERABLE", None);
                 Err(error)
@@ -612,45 +623,121 @@ impl Worker {
         }
     }
 
-    async fn released_native_reservation(
-        &self,
-        job: &Assignment,
-        id: &AssignmentId,
-        session: &SessionId,
-        reason: &str,
-    ) -> bool {
-        if !matches!(reason, "LEASE_EXPIRED" | "STALE") {
-            let reason = if reason == "PAUSED" {
-                "WORKER_STOPPED"
-            } else {
-                reason
-            };
-            match self
-                .remote
-                .post(
-                    &format!("{BASE}/{id}/release"),
-                    json!({"session_id":session,"reason":reason}),
-                    &self.stop,
-                )
-                .await
-            {
-                Ok(reply) => {
-                    return matches!(
-                        reply["status"].as_str(),
-                        Some("QUEUED" | "FAILED" | "RESTART_REQUIRED")
-                    );
-                }
-                Err(error) if matches!(error.code.as_str(), "LEASE_EXPIRED" | "STALE") => {}
-                Err(_) => return false,
-            }
-        }
-        // A terminal assignment can no longer accept /release. Ask the
-        // pinned Coordinator for its persisted status before reclaiming the
-        // empty reservation. The outbox rechecks the binding and seal.
-        self.remote
-            .get(&status_path(id, "status", session), &self.stop)
+    /// The compute role calls this before admission with its local execution
+    /// mutex held. Administrative Control uses neither a GPU nor a Data slot.
+    pub(crate) async fn reconcile_native_evaluation(&self) -> Result<Option<u64>> {
+        let Some(outbox) = self.evaluation_outbox.as_ref() else {
+            return Ok(None);
+        };
+        let read = outbox.clone();
+        let retained = tokio::task::spawn_blocking(move || read.unsealed_evaluation())
             .await
-            .is_ok_and(|status| terminal_unsealed(&status, id, &job.manifest()["evaluation_id"]))
+            .map_err(|_| failure(ErrorCode::Unavailable, "Evaluation recovery reader stopped"))??;
+        let Some((binding, recovery)) = retained else {
+            return Ok(None);
+        };
+        let id = &binding.assignment_id;
+        self.phase("RECONCILING_EVALUATION", Some(id.to_string()));
+        self.lane_update(|state| state.generation = Some(binding.generation));
+        let Some(recovery) = recovery else {
+            self.lane_update(|state| {
+                state.progress = Some(json!({"reason":"LEGACY_RECOVERY_CONTEXT_REQUIRED"}))
+            });
+            return Ok(Some(4_000));
+        };
+        if self.execution_fence.get().is_none() {
+            return Err(failure(
+                ErrorCode::Conflict,
+                "Evaluation recovery requires an execution owner",
+            ));
+        }
+        let signer = self.store.evaluation_signer()?;
+        let authority = evaluation_authority(self.enrollment(), signer.digest())?;
+        if signer.digest() != PublicIdentity::from_spki_b64(&self.link.coordinator_key)?.digest()
+            || recovery.authority != authority
+        {
+            return Err(failure(
+                ErrorCode::ForbiddenScope,
+                "Evaluation recovery enrollment differs",
+            ));
+        }
+        let manifest = recovery_manifest(
+            &recovery,
+            &binding,
+            &signer,
+            self.device().as_str(),
+            self.remote.public_key().digest(),
+        )?;
+        let session = self.session()?;
+        // /status authenticates the current session and binds it to the
+        // assignment's registered device, including after a session change.
+        let status = self
+            .remote
+            .get(&status_path(id, "status", &session), &self.stop)
+            .await?;
+        check_recovery_reply(&status, id, &manifest["evaluation_id"])?;
+        let phase = status["status"].as_str();
+        if phase == Some("LEASED") && session != recovery.original_session {
+            return Ok(Some(2_000));
+        }
+        let release = phase == Some("LEASED");
+        if !release {
+            prove_terminal_unsealed(&status, &binding, &manifest, &signer, &session)?;
+        }
+        let settled = self
+            .fenced(Workload::Evaluation, async {
+                if self.session()? != session || self.snapshot().python_pid.is_some() {
+                    return Err(failure(
+                        ErrorCode::SessionSuperseded,
+                        "Evaluation recovery owner changed",
+                    ));
+                }
+                let outbox = outbox.clone();
+                if release {
+                    let read = outbox.clone();
+                    let exact = binding.clone();
+                    let unsealed = tokio::task::spawn_blocking(move || {
+                        Ok::<_, kvalah_core::KvalahError>(
+                            read.unsealed_evaluation()?
+                                .is_some_and(|(retained, _)| retained == exact),
+                        )
+                    })
+                    .await
+                    .map_err(|_| {
+                        failure(ErrorCode::Unavailable, "Evaluation journal reader stopped")
+                    })??;
+                    if unsealed && self.session()? == session {
+                        // This is retirement of incomplete local work. Even an
+                        // unmanaged Coordinator must not requeue this operation.
+                        self.remote
+                            .post(
+                                &format!("{BASE}/{id}/release"),
+                                json!({"session_id":session,"reason":"RECOVERY_UNSEALED"}),
+                                &self.stop,
+                            )
+                            .await?;
+                    }
+                } else {
+                    // Check the same binding and the absence of a seal again
+                    // under the outbox lock before committing local retirement.
+                    let exact = binding.clone();
+                    tokio::task::spawn_blocking(move || {
+                        outbox.cancel_evaluation_reservation(&exact)
+                    })
+                    .await
+                    .map_err(|_| {
+                        failure(ErrorCode::Unavailable, "Evaluation recovery writer stopped")
+                    })??;
+                }
+                Ok(())
+            })
+            .await?;
+        if settled.is_none() {
+            self.lane_update(|state| {
+                state.progress = Some(json!({"reason":"RESOURCE_QUIESCENCE_UNCONFIRMED"}))
+            });
+        }
+        Ok(Some(1_000))
     }
 
     pub(crate) async fn drain_native_evaluation(&self) -> Result<bool> {
@@ -698,6 +785,7 @@ impl Worker {
         job: &Assignment,
         id: &AssignmentId,
         session: &SessionId,
+        recovery: EvaluationRecovery,
     ) -> Result<Option<OutboxEntry>> {
         let f = job.manifest();
         let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?;
@@ -717,7 +805,7 @@ impl Worker {
             async {
                 let result = async {
                     let disk = self
-                        .reserve_native_receipt(job, &lease, reservation.clone())
+                        .reserve_native_receipt(job, &lease, reservation.clone(), recovery)
                         .await?;
                     self.native_evaluation_work(lane, job, id, session, &lease, disk)
                         .await
@@ -754,6 +842,7 @@ impl Worker {
         job: &Assignment,
         lease: &Lease,
         binding: EvaluationReservation,
+        recovery: EvaluationRecovery,
     ) -> Result<u64> {
         self.phase("WAITING_DATA", Some(binding.assignment_id.to_string()));
         let _slot = self.transfer_slot(&lease.stop).await?;
@@ -769,7 +858,7 @@ impl Worker {
         }
         let now = self.remote.now();
         tokio::task::spawn_blocking(move || {
-            outbox.reserve_evaluation(&binding, now)?;
+            outbox.reserve_recoverable_evaluation(&binding, &recovery, now)?;
             outbox.mark_evaluation_running(&binding)
         })
         .await
@@ -1187,11 +1276,84 @@ fn duration_ms(event: &Value) -> Result<u64> {
 }
 
 fn terminal_unsealed(status: &Value, id: &AssignmentId, evaluation_id: &Value) -> bool {
-    matches!(status["status"].as_str(), Some("CANCELLED" | "EXPIRED"))
-        && status["assignment_id"].as_str() == Some(id.as_str())
-        && evaluation_id.is_string()
-        && &status["evaluation_id"] == evaluation_id
-        && status.get("receipt_sha256").is_some_and(Value::is_null)
+    matches!(
+        status["status"].as_str(),
+        Some("CANCELLED" | "EXPIRED" | "RELEASED")
+    ) && check_recovery_reply(status, id, evaluation_id).is_ok()
+}
+
+fn check_recovery_reply(status: &Value, id: &AssignmentId, evaluation_id: &Value) -> Result<()> {
+    if status["assignment_id"].as_str() != Some(id.as_str())
+        || !evaluation_id.is_string()
+        || &status["evaluation_id"] != evaluation_id
+        || !status.get("receipt_sha256").is_some_and(Value::is_null)
+    {
+        return Err(failure(
+            ErrorCode::ForbiddenScope,
+            "Evaluation recovery status differs",
+        ));
+    }
+    Ok(())
+}
+
+fn recovery_manifest(
+    recovery: &EvaluationRecovery,
+    binding: &EvaluationReservation,
+    signer: &PublicIdentity,
+    device: &str,
+    worker_key: Sha256Digest,
+) -> Result<Value> {
+    let proof = verify_envelope(&canonical(&recovery.assignment)?, signer)?;
+    let payload = proof.canonical_payload();
+    let manifest: Value = serde_json::from_slice(payload).map_err(|_| invalid())?;
+    if recovery.version != 1
+        || proof.kind() != &EnvelopeKind::Manifest
+        || manifest["kind"] != "evaluation-only"
+        || manifest["device_id"] != device
+        || PublicIdentity::from_spki_b64(
+            manifest["worker_signing_key"]
+                .as_str()
+                .ok_or_else(invalid)?,
+        )?
+        .digest()
+            != worker_key
+        || manifest["assignment_id"] != binding.assignment_id.as_str()
+        || manifest["lease_expires_at"].as_u64() != Some(binding.generation)
+        || manifest["expiration"].as_u64() != Some(binding.expires_at)
+        || sha256(payload) != binding.assignment_sha256
+    {
+        return Err(failure(
+            ErrorCode::ForbiddenScope,
+            "Evaluation recovery assignment differs",
+        ));
+    }
+    Ok(manifest)
+}
+
+fn prove_terminal_unsealed(
+    status: &Value,
+    binding: &EvaluationReservation,
+    manifest: &Value,
+    signer: &PublicIdentity,
+    session: &SessionId,
+) -> Result<()> {
+    let id = &binding.assignment_id;
+    let evaluation = &manifest["evaluation_id"];
+    check_recovery_reply(status, id, evaluation)?;
+    match status["status"].as_str() {
+        Some("RESTART_REQUIRED") => verify_restart(
+            status,
+            &json!({"assignment_binding":{"sha256":binding.assignment_sha256,"generation":binding.generation}}),
+            manifest,
+            signer,
+            session,
+        ),
+        _ if terminal_unsealed(status, id, evaluation) => Ok(()),
+        _ => Err(failure(
+            ErrorCode::Conflict,
+            "Evaluation recovery outcome is unconfirmed",
+        )),
+    }
 }
 
 fn native_record(
@@ -1263,6 +1425,110 @@ fn native_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_requires_signed_exact_generation_and_current_session_for_restart() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
+        let key = SigningKey::from_bytes(&[17; 32]);
+        let public = STANDARD.encode(key.verifying_key().to_public_key_der().unwrap().as_bytes());
+        let signer = PublicIdentity::from_spki_b64(&public).unwrap();
+        let id = "b72fcc38-f514-4236-bc09-319acb45c91b"
+            .parse::<AssignmentId>()
+            .unwrap();
+        let original_session = "ses-original".parse::<SessionId>().unwrap();
+        let current = "ses-resumed".parse::<SessionId>().unwrap();
+        let job = json!({
+            "format":"kvalah-expert-fusion/v1","kind":"evaluation-only",
+            "assignment_id":id,"evaluation_id":"cfa08ae8-b80b-436f-a928-4fd279f77706",
+            "device_id":"dev-evidence","lease_expires_at":10,"expiration":1000,
+            "worker_signing_key":public
+        });
+        let sign = |manifest: &Value| {
+            json!({"manifest":manifest,"signature":STANDARD.encode(
+                key.sign(&canonical(manifest).unwrap()).to_bytes())})
+        };
+        let binding = EvaluationReservation {
+            assignment_id: id,
+            assignment_sha256: sha256(&canonical(&job).unwrap()),
+            generation: 10,
+            expires_at: 1000,
+        };
+        let mut recovery = EvaluationRecovery {
+            version: 1,
+            assignment: sign(&job),
+            authority: signer.digest(),
+            original_session,
+        };
+        let manifest = recovery_manifest(
+            &recovery,
+            &binding,
+            &signer,
+            "dev-evidence",
+            signer.digest(),
+        )
+        .unwrap();
+        let mut retirement = json!({
+            "format":"kvalah-expert-fusion/v1","kind":"evaluation-retirement/v1",
+            "status":"RESTART_REQUIRED","device_id":job["device_id"],"assignment_id":job["assignment_id"],
+            "evaluation_id":job["evaluation_id"],"session_id":current,"control_revision":2,
+            "assignment_sha256":binding.assignment_sha256,"assignment_generation":binding.generation,
+        });
+        let status = |signed: Value| {
+            json!({
+                "status":"RESTART_REQUIRED","assignment_id":binding.assignment_id,
+                "evaluation_id":job["evaluation_id"],"receipt_sha256":null,"retirement":signed
+            })
+        };
+        assert!(
+            prove_terminal_unsealed(
+                &status(sign(&retirement)),
+                &binding,
+                &manifest,
+                &signer,
+                &current
+            )
+            .is_ok()
+        );
+        assert!(
+            prove_terminal_unsealed(
+                &status(sign(&retirement)),
+                &binding,
+                &manifest,
+                &signer,
+                &recovery.original_session
+            )
+            .is_err()
+        );
+        let mut forged = sign(&retirement);
+        forged["signature"] = json!(STANDARD.encode([7u8; 64]));
+        assert!(
+            prove_terminal_unsealed(&status(forged), &binding, &manifest, &signer, &current)
+                .is_err()
+        );
+        retirement["assignment_generation"] = json!(11);
+        assert!(
+            prove_terminal_unsealed(
+                &status(sign(&retirement)),
+                &binding,
+                &manifest,
+                &signer,
+                &current
+            )
+            .is_err()
+        );
+        recovery.assignment["manifest"]["device_id"] = json!("dev-different");
+        assert!(
+            recovery_manifest(
+                &recovery,
+                &binding,
+                &signer,
+                "dev-evidence",
+                signer.digest()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn only_an_exact_terminal_assignment_without_receipt_retires_its_reservation() {
