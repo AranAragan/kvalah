@@ -164,4 +164,9 @@ test('Native preview renders three activities without inheriting training consen
   state.roles.evaluation={supported:true,consented:false,ready:false};
   assert.match(render(state).status,/Оценка модели/);
   assert.match(render(state).status,/Подтверждено 4\.0 KB из 8\.0 KB/);
+  state.roles.evaluation={supported:true,consented:true,ready:false,reason:'EVALUATION_PREFLIGHT_REQUIRED',
+    activity:{phase:'EVALUATING',progress:{phase:'EVALUATING',residency:'warm',rows:2,wait_reason:'GPU_DUTY_CYCLE'}}};
+  assert.match(render(state).status,/Ожидаем по лимиту GPU/);
+  assert.match(render(state).status,/Проверено записей 2/);
+  assert.match(render(state).status,/Подтверждено 4\.0 KB из 8\.0 KB/);
 });

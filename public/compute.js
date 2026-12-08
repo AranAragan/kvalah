@@ -216,7 +216,7 @@
   function previewRole(label,role){
     const activity=role?.activity;
     const phase=activity?.phase;
-    const running=['STORAGE_DOWNLOADING','PREPARING','EVALUATING','UPLOADING'].includes(phase);
+    const running=['STORAGE_DOWNLOADING','PREPARING','WAITING_DATA','STAGING','VERIFYING_RUNTIME','EVALUATING','SAVING_RECEIPT','UPLOADING'].includes(phase);
     const reasons={
       EVALUATION_PREFLIGHT_REQUIRED:fx('Нужен одобренный Evaluation Preflight для этого профиля.','An approved Evaluation preflight is required for this profile.'),
       MODEL_UNVERIFIED:fx('Подтвердите происхождение установленной модели.','Verify the installed model provenance.'),
@@ -227,7 +227,19 @@
     const blocked=activity?.last_error||role?.reason;
     const status=!role?.consented?tx('roleNotAllowed'):running?tx('inProgress'):role.ready?tx('ready'):tx('checking');
     const progress=activity?.progress;
-    const detail=role?.consented&&blocked?(reasons[blocked]||friendly(blocked)):null;
+    const stages={
+      VERIFYING_RUNTIME:fx('Проверяем вычислительную среду','Checking the compute runtime'),
+      VERIFYING_MODEL:fx('Проверяем файлы модели','Verifying model files'),
+      PLACING_MODEL:fx('Размещаем модель в памяти','Loading model into memory'),
+      WAITING_DATA:fx('Ожидаем очередь передачи','Waiting for the transfer queue'),
+      STAGING:fx('Получаем данные оценки','Receiving evaluation data'),
+      SAVING_RECEIPT:fx('Сохраняем результат','Saving the result'),
+      PENDING_ACK:fx('Ожидаем подтверждение','Waiting for acknowledgement'),
+      GPU_DUTY_CYCLE:fx('Ожидаем по лимиту GPU','Waiting for the GPU duty limit'),
+      RENEW_UNCONFIRMED:fx('Ожидаем продление задания','Waiting for assignment renewal')
+    };
+    const stage=stages[progress?.wait_reason]||stages[progress?.phase]||stages[progress?.status]||stages[phase];
+    const detail=role?.consented?(activity?.last_error?(reasons[blocked]||friendly(blocked)):stage||(blocked?(reasons[blocked]||friendly(blocked)):null)):null;
     return '<li><span><strong>'+esc(label)+'</strong>'+
       (detail?'<small>'+esc(detail)+'</small>':'')+
       (Number.isFinite(progress?.bytes)&&Number.isFinite(progress?.total)?

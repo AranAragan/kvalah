@@ -13,6 +13,7 @@ import {verifyJSON} from '../../../compute/protocol/sign.mjs';
 import {hashJSON} from '../../../compute/protocol/hash.mjs';
 import {FIXTURE} from '../../../test/compute-helpers.mjs';
 import {lab} from '../rust04/lab.mjs';
+import {evaluationFaultProxy} from './evaluation-fault-proxy.mjs';
 
 const [executable,binary,output]=process.argv.slice(2).map(value=>path.resolve(value));
 assert.ok(process.platform==='win32'&&executable&&binary&&output);
@@ -24,9 +25,11 @@ const result={revision:process.env.KVALAH_CANDIDATE_SHA??null,host:os.hostname()
   evidence_kind:'packaged Windows, actual CUDA; synthetic licensed rows',profile,stages:{},events:[],roles:[]};
 const digest=input=>createHash('sha256').update(input).digest('hex');
 const feature='/api/compute/v2/';
-let app,coordinator,origin,token,stage='open_storage',last,observedPid;
-const deadline={connection:20000,setup:180000,evaluation:240000,storage:45000};
+let app,coordinator,proxy,origin,token,stage='open_storage',last,observedPid;
+const deadline={connection:20000,runtime:135000,setup:180000,preflight:720000,evaluation:600000,storage:45000};
+const faultReplay=process.env.KVALAH_NATIVE_FAULT_REPLAY==='1';
 const wiringOnly=process.env.KVALAH_NATIVE_WIRING_ONLY==='1';
+result.observer={...deadline,reason:'Cold placement and forward passes are duty charged at the unchanged user target. Verification and waits have separate traces.'};
 if(wiringOnly)result.evidence_kind='packaged Windows; authenticated Storage and Native preview; Evaluation unconfigured';
 
 
@@ -108,20 +111,30 @@ function processTree(pid){
   return JSON.parse(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],
     {encoding:'utf8',windowsHide:true,timeout:10000}));
 }
-async function finish(run,owner,{concurrent=false}={}){
+async function finish(run,owner,{concurrent=false,preflight=false,coordinatorOnly=false}={}){
   let signedStorage;
   let overlapped=false;
+  let previousSample;
+  let nextSample=0;
   const proof=await until(async()=>{
     const status=await read();
     const current=status.worker;
     const observation=await coordinator.command({op:'evaluation_evidence',id:run.id});
+    const progress=current?.lanes.compute.progress;
+    const phase=progress?.phase??current?.lanes.compute.phase;
+    if(phase!==previousSample||Date.now()>=nextSample){
+      previousSample=phase;
+      nextSample=Date.now()+5000;
+      result.roles.push({at:Date.now(),run:run.id,phase,progress,delivery:current?.lanes.delivery,
+        coordinator:observation.run.status,lease:observation.attempts.at(-1)?.status,heartbeat:current?.last_heartbeat_at_ms});
+    }
     if(current?.python_pid&&current.lanes.compute.phase==='EVALUATING'){
       if(observedPid!==current.python_pid){
         observedPid=current.python_pid;
         result.events.push({at:Date.now(),stage:'actual_sidecar',pid:observedPid,
           evaluations:current.evaluation_invocations,processes:processTree(owner.pid)});
       }
-      if(concurrent&&!signedStorage)signedStorage=await storage(status.link.device_id,'concurrent-storage');
+      if(concurrent&&!signedStorage)signedStorage=await storage(status.link.device_id,preflight?'cold-storage':'scored-storage');
     }
     if(signedStorage&&!overlapped&&current?.lanes.compute.phase==='EVALUATING'){
       const progress=await coordinator.command({op:'storage_status',id:signedStorage.id});
@@ -134,8 +147,8 @@ async function finish(run,owner,{concurrent=false}={}){
       throw Error(JSON.stringify({run:observation.run.status,reason:observation.run.reason,worker:current,
         attempts:observation.attempts.map(attempt=>attempt.status)}));
     }
-    return observation.run.status==='COMPLETE'&&current?.committed>0&&observation;
-  },'native Evaluation receives durable Coordinator ACK',deadline.evaluation);
+    return observation.run.status==='COMPLETE'&&(coordinatorOnly||current?.committed>0)&&observation;
+  },'native Evaluation receives durable Coordinator result',preflight?deadline.preflight:deadline.evaluation);
   const {assignment,receipt,receipt_sha256}=proof.attempts[0];
   assert.equal(proof.attempts.length,1);
   assert.ok(verifyJSON(proof.coordinator_signing_key,assignment.manifest,assignment.signature));
@@ -146,12 +159,19 @@ async function finish(run,owner,{concurrent=false}={}){
 }
 
 try{
-  coordinator=await lab(binary,path.join(profile,'coordinator'));
+  const server=await lab(binary,path.join(profile,'coordinator'));
+  let queue=Promise.resolve();
+  coordinator={...server,command(value){
+    const next=queue.then(()=>server.command(value));
+    queue=next.catch(()=>{});
+    return next;
+  }};
+  if(faultReplay)proxy=await evaluationFaultProxy(coordinator);
   await coordinator.command({op:'enable_evaluation'});
   await open('--rust-storage');
   await compute('feature',{enabled:true});
   const {code}=await coordinator.command({op:'pair',alias:'ROG Native preview evidence'});
-  const pair=await compute('link/pair',{pairing:pairingString({...coordinator,code})});
+  const pair=await compute('link/pair',{pairing:pairingString({...coordinator,endpoint:proxy?.endpoint??coordinator.endpoint,code})});
   const device=pair.link.device_id;
   await coordinator.command({op:'approve',device});
   await compute('consent/accept',scopes(pair,true,false));
@@ -232,30 +252,81 @@ try{
       const state=await read();
       const record=await coordinator.command({op:'device',device});
       return state.roles.evaluation.consented&&record.capabilities?.fusion_evaluation_v1&&{state,record};
-    },'physical CUDA runtime and live sensor heartbeat',deadline.connection);
+    },'physical CUDA runtime and live sensor heartbeat',deadline.runtime);
     result.stages.evaluation_consent={reason:active.state.roles.evaluation.reason,device:active.record};
     const params={device_id:device,backend:'cuda',evaluation_mode:'bare',dataset_id:datasetRow.id,split:'validation'};
     stage='signed_cold_warm_preflight';
     const preflight=await coordinator.command({op:'start_evaluation',request:{...params,operation:'preflight'}});
-    result.stages.preflight=await finish(preflight,owner);
+    result.stages.preflight=await finish(preflight,owner,{preflight:true,concurrent:true});
+    assert.equal(result.stages.preflight.assignment.manifest.evaluation_hardware.version,1);
+    assert.deepEqual(result.stages.preflight.assignment.manifest.evaluation_hardware,
+      result.stages.preflight.receipt.record.profile.hardware);
     const calibration=result.stages.preflight.run.result.calibration_id;
     const trusted=await coordinator.command({op:'trust_evaluation_calibration',id:calibration,trusted:true});
     result.stages.approved_calibration=trusted;
-    await until(async()=>(await read()).roles.evaluation.preflights>0,'retained local signed calibration',15000);
+    await until(async()=>(await read()).roles.evaluation.approved_preflights>0,'retained approved local signed calibration',deadline.runtime);
     stage='evaluation';
     const evaluation=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
-    result.stages.evaluation=await finish(evaluation,owner,{concurrent:true});
+    if(faultReplay){
+      proxy.faultReceipts(true);
+      const observed=finish(evaluation,owner,{concurrent:true,coordinatorOnly:true});
+      observed.catch(()=>{});
+      const receipt503=await until(()=>proxy.trace.find(entry=>entry.event==='receipt_503'),'successful compute followed by HTTP 503',deadline.evaluation);
+      const before=await read();
+      const another=await storage(device,'delivery-retrying');
+      await until(async()=>(await coordinator.command({op:'storage_status',id:another.id})).state==='completed',
+        'signed Storage commits during receipt retry',deadline.storage);
+      const during=await until(async()=>{
+        const state=await read();
+        return state.worker?.last_heartbeat_at_ms>before.worker.last_heartbeat_at_ms&&state;
+      },'Control heartbeat while receipt is blocked',deadline.connection);
+      assert.equal(during.worker.evaluation_invocations,2);
+      assert.equal(during.worker.committed,1);
+      const competing=await storage(device,'storage-backoff');
+      proxy.failStorage(competing.id);
+      const enterBackoff=await until(()=>proxy.trace.find(entry=>entry.event==='storage_503'&&entry.path.includes(competing.id)),
+        'Storage entered a controlled Retry-After interval',deadline.storage);
+      proxy.failAck();
+      proxy.faultReceipts(false);
+      result.stages.evaluation=await observed;
+      await until(()=>proxy.trace.some(entry=>entry.event==='receipt_ack_dropped'),'first successful reply discarded',deadline.connection);
+      assert.notEqual((await coordinator.command({op:'storage_status',id:competing.id})).state,'completed');
+      proxy.failStorage(null);
+      await until(async()=>(await coordinator.command({op:'storage_status',id:competing.id})).state==='completed',
+        'Storage completes after controlled backoff',deadline.storage);
+      const retries=proxy.trace.filter(event=>event.event.startsWith('receipt_')&&event.at>=receipt503.at&&event.digest);
+      assert.ok(retries.length>=2&&retries.length<30);
+      assert.ok(retries.every(event=>event.digest===result.stages.evaluation.receipt_sha256));
+      result.stages.receipt_recovery={storage:another,original_sha256:receipt503.digest,retries,
+        attempted_payload_bytes:retries.reduce((total,event)=>total+event.payload_bytes,0),
+        heartbeat_before:before.worker.last_heartbeat_at_ms,heartbeat_after:during.worker.last_heartbeat_at_ms,
+        invocations_before_reopen:during.worker.evaluation_invocations,
+        storage_backoff:{assignment:competing,started_at:enterBackoff.at,receipt_committed_before_release:true}};
+      await close();
+      await open('--rust-native-preview');
+      proxy.allowStatus();
+      const recovered=await until(async()=>{
+        const state=await read();
+        return state.worker?.committed===1&&state;
+      },'saved receipt is acknowledged after reopening',deadline.runtime);
+      assert.equal(recovered.worker.evaluation_invocations,0);
+      result.stages.receipt_recovery.invocations_after_reopen=recovered.worker.evaluation_invocations;
+      result.stages.receipt_recovery.max_active_data=proxy.maxData();
+      assert.equal(proxy.maxData(),1);
+    }else{
+      result.stages.evaluation=await finish(evaluation,owner,{concurrent:true});
+      await until(async()=>(await read()).worker?.committed===2,'second ACK retained',15000);
+    }
     assert.equal(result.stages.evaluation.assignment.manifest.memory_requirements.calibration_id,calibration);
     assert.equal(result.stages.evaluation.receipt.record.passes[0].supervised_tokens,
       built.manifest.tokens_by_split.validation.supervised);
-    await until(async()=>(await read()).worker?.committed===2,'second ACK retained',15000);
     stage='reopen';
     await close();
     await open('--rust-native-preview');
     await until(async()=>{
       const state=await read();
       return state.link.device_id===device&&state.roles.evaluation.preflights>0;
-    },'local signed calibration restores with installed runtime',deadline.connection);
+    },'local signed calibration restores with installed runtime',deadline.runtime);
     result.stages.reopen={same_identity:true,preflights:last.roles.evaluation.preflights,worker:last.worker};
     await compute('consent/accept',scopes(last,true,false));
     const independent=await storage(device,'after-revoke');
@@ -271,8 +342,10 @@ try{
   if(last?.roles)result.last={roles:last.roles,worker:last.worker};
   throw error;
 }finally{
+  if(proxy){result.transport=proxy.trace;result.max_active_data=proxy.maxData();}
   result.finished_utc=new Date().toISOString();
   await fs.writeFile(output,JSON.stringify(result,null,2)+'\n');
   try{await close();}catch{app?.quit();}
+  await proxy?.stop();
   await coordinator?.stop();
 }
