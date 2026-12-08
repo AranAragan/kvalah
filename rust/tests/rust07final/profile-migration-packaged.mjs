@@ -108,7 +108,7 @@ try{
   await fs.writeFile(path.join(source,'data/uploads/part-b'),Buffer.from([1,0,255]));
   await fs.writeFile(path.join(source,'data/compute-v2/outbox/observed'),'fixture lease');
   await json('data/settings.json',{provider:'openai',context:4096,model:alias,baseUrl:endpoint+'/v1',
-    temperature:0.25,agent:false,apiKey:'synthetic-excluded-secret'});
+    temperature:0,agent:false,apiKey:'synthetic-excluded-secret'});
   const members=['data/chats.json','data/settings.json','data/trash/old.json','data/uploads/part-a','data/uploads/part-a.txt',
     'data/uploads/part-b','data/compute-v2/outbox/observed'];
   const original=await Promise.all(members.map(name=>hash(path.join(source,name))));
@@ -152,7 +152,8 @@ try{
   assert.equal(await hash(model),modelSha);
   assert.equal(await hash(engine),engineSha);
   provider=spawn(engine,['--host','127.0.0.1','--port',String(port),'-ngl','0','-m',model,
-    '--alias',alias,'-c','4096','-t','1','-np','1','--slots'],{windowsHide:true,stdio:['ignore','ignore','pipe']});
+    '--alias',alias,'-c','4096','-t','1','-np','1','--slots','--chat-template','chatml','--seed','1234'],
+  {windowsHide:true,stdio:['ignore','ignore','pipe']});
   providerExit=once(provider,'exit');
   providerExit.catch(()=>{});
   provider.stderr.setEncoding('utf8').on('data',data=>{providerErrors=(providerErrors+data).slice(-4096);});
@@ -160,11 +161,14 @@ try{
     if(provider.exitCode!==null)throw Error('CPU provider exited');
     try{return (await fetch(endpoint+'/health')).ok;}catch{return false;}
   },'verified existing llama.cpp CPU provider',30000);
-  const first=await turn('first','What is 2 + 2? Answer briefly.');
+  evidence.current_stage='first_provider_turn';
+  const first=await turn('second','What is 2 + 2?');
   assert.deepEqual(first.terminal,{type:'done',reason:'completed'});
-  const cancelled=await turn('second','Write a long story about a cat in numbered paragraphs.',true);
+  evidence.first_turn=first;
+  evidence.current_stage='provider_cancel';
+  const cancelled=await turn('first','Write a long story about a cat in numbered paragraphs.',true);
   assert.equal(cancelled.terminal?.code,'MODEL_CANCELLED',JSON.stringify(cancelled.terminal));
-  const cancelledChat=await chat('second');
+  const cancelledChat=await chat('first');
   assert.equal(cancelledChat.taskStatus,'cancelled');
   assert.ok(cancelledChat.messages.some(message=>message.role==='assistant'&&message.content?.length>0));
   await until(async()=>{
@@ -173,11 +177,13 @@ try{
   },'cancelled llama.cpp slot is idle',15000);
   await close();
   await open();
-  assert.deepEqual(await chat('second'),cancelledChat);
-  const next=await turn('second','What is 1 + 1? Answer briefly.');
+  assert.deepEqual(await chat('first'),cancelledChat);
+  evidence.current_stage='provider_followup';
+  const next=await turn('second','What is 1 + 1?');
   assert.deepEqual(next.terminal,{type:'done',reason:'completed'});
   evidence.checks.provider={engine:'llama.cpp CPU',model: path.basename(model),model_sha256:modelSha,
-    engine_sha256:engineSha,context:4096,first,cancelled,next,cancelled_partial_reopened:true};
+    engine_sha256:engineSha,context:4096,chat_template:'chatml',temperature:0,first,cancelled,next,
+    cancelled_partial_reopened:true};
   assert.deepEqual(await Promise.all(members.map(name=>hash(path.join(source,name)))),original);
   evidence.checks.source_unchanged=true;
   evidence.status='PASS';

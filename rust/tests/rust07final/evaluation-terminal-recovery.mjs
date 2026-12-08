@@ -10,10 +10,11 @@ export async function exerciseTerminalRecovery(context) {
     finish,setStage}=context;
   result.evidence_kind='Packaged Windows signed HTTPS and durable outbox with controlled numerical executor';
   result.terminal_recovery=[];
-  const {link}=await read();
-  if(link.worker_scope!==undefined)assert.match(link.worker_scope,/^[0-9a-f]{64}$/);
-  const workerStore=link.worker_scope?'compute-rust-worker-'+link.worker_scope:'compute-rust-worker';
-  const reservation=path.join(profile,'rust-storage',workerStore,'fusion-evaluation-outbox','evaluation-reservation');
+  const storageRoot=path.join(profile,'rust-storage');
+  const stores=(await fs.readdir(storageRoot,{withFileTypes:true})).filter(entry=>
+    entry.isDirectory()&&/^compute-rust-worker(?:-[0-9a-f]{64})?$/.test(entry.name));
+  assert.equal(stores.length,1,'the isolated profile must contain exactly one Worker store');
+  const reservation=path.join(storageRoot,stores[0].name,'fusion-evaluation-outbox','evaluation-reservation');
   const executorCount=async()=> (await fs.readFile(executorLog,'utf8')).trim().split('\n').length;
   const initialInvocations=await executorCount();
   const exists=async file=>fs.access(file).then(()=>true,error=>{
@@ -112,6 +113,7 @@ export async function exerciseTerminalRecovery(context) {
   proxy.holdRenewal(null);
 
   const revoked=await place('consent_revoked');
+  proxy.failTerminalStatus(revoked.id,40);
   const before=await read();
   await compute('consent/accept',scopes(before,true,false));
   const after=await until(async()=>{
@@ -120,6 +122,7 @@ export async function exerciseTerminalRecovery(context) {
   },'revoke keeps the registered Worker online',25000);
   assert.equal(after.link.device_id,device);
   await coordinator.command({op:'control_evaluation',id:revoked.id,device,action:'cancel'});
+  proxy.failTerminalStatus(revoked.id,0);
   await until(async()=>!await exists(reservation),'administrative reconciliation after revoke',25000);
   assert.equal((await read()).roles.evaluation.consented,false);
   const afterRevoke=await storage(device,'after-revoked-cleanup');
