@@ -6,6 +6,7 @@ mod chats;
 mod compute;
 mod devices;
 mod generation;
+mod history;
 mod hybrid;
 mod i18n;
 pub(super) mod settings;
@@ -17,7 +18,7 @@ use hyper::{
     body::{Bytes, Incoming},
 };
 use hyper_util::rt::TokioIo;
-use kvalah_agent::store::ChatStore;
+use kvalah_agent::store::{ChatMetadata, ChatStore};
 use kvalah_inference::{
     Failure, MAX_RESPONSE_MINUTES,
     provider::{Endpoint, Kind, Provider},
@@ -151,7 +152,10 @@ impl ApiError {
 }
 
 struct Runtime {
-    chats: Vec<Value>,
+    chats: Vec<ChatMetadata>,
+    archives: Vec<ChatMetadata>,
+    history: history::Progress,
+    dirty_chat: Option<Value>,
     settings: Value,
     active: Option<generation::Run>,
     approvals: HashMap<String, generation::Approval>,
@@ -165,6 +169,7 @@ struct App {
     devices: OnceLock<devices::Devices>,
     compute: compute::DesktopCompute,
     upload_jobs: Arc<tokio::sync::Semaphore>,
+    history_slots: Arc<tokio::sync::Semaphore>,
     data: Directory,
     profile: PathBuf,
     workspace: PathBuf,
@@ -352,7 +357,7 @@ async fn route(
     match (&method, path.as_str()) {
         (&Method::GET, "/api/state") => {
             let runtime = app.runtime.lock().expect("Desktop state");
-            let chats: Vec<_> = runtime.chats.iter().map(chats::summary).collect();
+            let chats = history::page(&runtime.chats, 0);
             let active: Vec<_> = runtime
                 .active
                 .iter()
@@ -360,9 +365,17 @@ async fn route(
                 .collect();
             Ok(ok(
                 json!({"app":"kvalah","version":app.version,"chats":chats,"settings":settings::public(&runtime.settings),
+                "history":runtime.history.document(runtime.chats.len()),
                 "platform": if cfg!(target_os="macos") {"darwin"} else if cfg!(windows) {"win32"} else {std::env::consts::OS},
                 "active":active}),
             ))
+        }
+        (&Method::GET, "/api/chats/catalog" | "/api/trash") => {
+            let offset = query(req.uri(), "offset")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let version = query(req.uri(), "revision").and_then(|value| value.parse().ok());
+            history::listing(&app, offset, version, path == "/api/trash")
         }
         (&Method::GET, "/api/chats/get" | "/api/export" | "/api/project") => {
             let key = if path == "/api/project" {
@@ -370,9 +383,14 @@ async fn route(
             } else {
                 "id"
             };
-            chats::read(&app, &path, &query(req.uri(), key).unwrap_or_default())
+            let id = query(req.uri(), key).unwrap_or_default();
+            let permit = history::slot(&app)?;
+            tokio::task::spawn_blocking(move || {
+                chats::read(&app, &path, &id).map(|response| history::retain_slot(response, permit))
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
         }
-        (&Method::GET, "/api/trash") => chats::trash_list(&app),
         (_, "/api/devices") => devices::handle(app, method, "", req).await,
         _ if path.starts_with("/api/devices/") => {
             devices::handle(app, method, &path["/api/devices".len()..], req).await
@@ -397,19 +415,30 @@ async fn route(
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| ApiError::blocked("UPLOAD_BUSY"))?;
-            let upload = tokio::task::spawn_blocking(move || {
+            let history_permit = history::slot(&app)?;
+            tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                attachments::prepare(&input)
+                let _history_permit = history_permit;
+                let upload = attachments::prepare(&input)?;
+                chats::upload(&app, &key, upload)
             })
             .await
-            .map_err(|_| ApiError::internal())??;
-            chats::upload(&app, &key, upload)
+            .map_err(|_| ApiError::internal())?
         }
         (
             &Method::POST,
             "/api/chats" | "/api/rename" | "/api/chats/delete" | "/api/chats/restore"
             | "/api/project/open" | "/api/project/rules" | "/api/project/undo",
-        ) => chats::mutate(&app, &path, body(req).await?),
+        ) => {
+            let input = body(req).await?;
+            let permit = history::slot(&app)?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                chats::mutate(&app, &path, input)
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+        }
         (&Method::POST, "/api/settings" | "/api/language") => {
             let request = body(req).await?;
             let mut runtime = app.runtime.lock().expect("Desktop state");
@@ -476,7 +505,9 @@ async fn route(
             let parsing = profile.now();
             let request = body(req).await?;
             profile.finished("request_body_and_json", parsing);
-            generation::start(app, request, profile)
+            tokio::task::spawn_blocking(move || generation::start(app, request, profile))
+                .await
+                .map_err(|_| ApiError::internal())?
         }
         (&Method::POST, "/api/project/rewind") => agent::rewind(app, body(req).await?).await,
         (&Method::POST, "/api/hybrid") => hybrid::start(app, body(req).await?),
@@ -564,23 +595,10 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
     writer
         .try_lock()
         .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
-    let store = ChatStore::open(profile)?;
+    let store = ChatStore::open_records(Directory::open(profile).map_err(io::Error::other)?)?;
     let parent_owned =
         transfer.is_some() || std::env::var_os("KVALAH_DESKTOP_PARENT_PIPE").is_some();
     let compute = compute::DesktopCompute::open(&data, transfer)?;
-    let mut chats = store.list()?;
-    for chat in chats
-        .iter_mut()
-        .filter(|chat| chat["taskStatus"] == "running")
-    {
-        chat["taskStatus"] = json!("interrupted");
-        if chat["workflow"].is_object() && chat["workflow"]["phase"] != "completed" {
-            chat["workflow"]["phase"] = json!("blocked");
-            kvalah_agent::workflow::mark_reports_pending(chat);
-        }
-        store.save(chat)?;
-    }
-    chats::recover_workflow_reports(&workspace, profile, &store, &mut chats);
     let mut settings = settings::defaults(&workspace);
     if let Some(original) = data
         .read("settings.json", 4 << 20)
@@ -619,7 +637,10 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
     let address = server.local_addr()?;
     let app = Arc::new(App {
         runtime: Mutex::new(Runtime {
-            chats,
+            chats: Vec::new(),
+            archives: Vec::new(),
+            history: history::Progress::default(),
+            dirty_chat: None,
             settings,
             active: None,
             approvals: HashMap::new(),
@@ -632,6 +653,7 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         devices: OnceLock::new(),
         compute,
         upload_jobs: Arc::new(tokio::sync::Semaphore::new(2)),
+        history_slots: Arc::new(tokio::sync::Semaphore::new(history::HISTORY_SLOTS)),
         data,
         profile: profile.to_path_buf(),
         workspace,
@@ -644,6 +666,20 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         shutdown: CancellationToken::new(),
     });
     app.compute.restore_storage(&app).await;
+    let catalogue = app.clone();
+    let catalogue_task = tokio::task::spawn_blocking(move || {
+        if let Err(error) = history::build(&catalogue) {
+            catalogue
+                .runtime
+                .lock()
+                .expect("Desktop state")
+                .history
+                .failed = true;
+            eprintln!("Native history catalogue: {error}");
+        }
+    });
+    // The catalogue can be scanned independently of the loopback listener.
+    // Keep the task alive through shutdown so it cannot outlive the profile lock.
     app.devices
         .set(devices::Devices::open(&app)?)
         .map_err(|_| io::Error::other("repeated device initialization"))?;
@@ -704,6 +740,11 @@ pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Re
         }
     }
     jobs.shutdown().await;
+    let _ = catalogue_task.await;
+    if let Err(error) = history::settle_dirty(&app, &mut app.runtime.lock().expect("Desktop state"))
+    {
+        eprintln!("Unpublished Native chat at shutdown: {error:?}");
+    }
     if let Some(devices) = app.devices.get() {
         devices.shutdown(&app).await?;
     }

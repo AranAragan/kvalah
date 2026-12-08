@@ -3,6 +3,13 @@ use kvalah_storage::Directory;
 use serde_json::Value;
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+mod catalogue;
+pub use catalogue::{ACTIVE_LIMIT, ChatMetadata, READ_LIMIT, chat_summary};
 
 const MAX_CHAT_BYTES: u64 = 128 << 20;
 fn invalid() -> Error {
@@ -16,58 +23,124 @@ pub fn valid_id(id: &str) -> bool {
 pub struct ChatStore {
     profile: Directory,
     chats: Directory,
+    catalogue: Option<Directory>,
+    publication: Mutex<()>,
+    body_reads: AtomicU64,
+    body_bytes: AtomicU64,
+    largest_body: AtomicU64,
 }
 
 impl ChatStore {
     pub fn open(path: &Path) -> Result<Self> {
         let profile = Directory::open(path).map_err(Error::other)?;
         let store = Self::open_records(profile)?;
-        if let Some(bytes) = store
-            .profile
-            .read("chats.json", MAX_CHAT_BYTES)
-            .map_err(Error::other)?
-        {
-            let legacy: Vec<Value> = serde_json::from_slice(&bytes).map_err(Error::other)?;
-            for chat in legacy {
-                if let Some(id) = chat["id"].as_str().filter(|id| valid_id(id))
-                    && store
-                        .chats
-                        .read(&format!("{id}.json"), MAX_CHAT_BYTES)
-                        .map_err(Error::other)?
-                        .is_none()
-                {
-                    store.save(&chat)?;
+        store.migrate_legacy()?;
+        Ok(store)
+    }
+
+    pub fn migrate_legacy(&self) -> Result<()> {
+        use serde::de::{SeqAccess, Visitor};
+        use std::{cell::Cell, io::Read};
+        struct RecordReader<'a, R> {
+            reader: R,
+            remaining: &'a Cell<u64>,
+        }
+        impl<R: Read> Read for RecordReader<'_, R> {
+            fn read(&mut self, bytes: &mut [u8]) -> Result<usize> {
+                let cap = bytes.len().min(self.remaining.get() as usize);
+                if cap == 0 && !bytes.is_empty() {
+                    return Err(Error::new(
+                        ErrorKind::FileTooLarge,
+                        "legacy chat exceeds the body budget; source retained",
+                    ));
+                }
+                let read = self.reader.read(&mut bytes[..cap])?;
+                self.remaining.set(self.remaining.get() - read as u64);
+                Ok(read)
+            }
+        }
+        struct Legacy<'a> {
+            store: &'a ChatStore,
+            remaining: &'a Cell<u64>,
+        }
+        impl<'de> Visitor<'de> for Legacy<'_> {
+            type Value = ();
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a legacy chat array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                loop {
+                    self.remaining.set(READ_LIMIT + 1);
+                    let Some(chat) = seq.next_element::<Value>()? else {
+                        return Ok(());
+                    };
+                    if let Some(id) = chat["id"].as_str().filter(|id| valid_id(id)) {
+                        match self.store.chats.open_file(&format!("{id}.json")) {
+                            Ok(_) => continue,
+                            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => (),
+                            Err(error) => return Err(serde::de::Error::custom(error)),
+                        }
+                        self.store
+                            .create_record(&chat)
+                            .map_err(serde::de::Error::custom)?;
+                    }
                 }
             }
-            if store
-                .profile
-                .read("chats.json.migrated", MAX_CHAT_BYTES)
-                .map_err(Error::other)?
-                .is_none()
-            {
-                store
-                    .profile
+        }
+        let file = match self.profile.open_file("chats.json") {
+            Ok(file) => file,
+            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => return Ok(()),
+            Err(error) => return Err(Error::other(error)),
+        };
+        // Legacy bundles are read only on the background migration path.
+        // Existing limits on legacy bundles still apply.
+        if file.metadata()?.len() > MAX_CHAT_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "legacy chat archive exceeds its import limit",
+            ));
+        }
+        use serde::de::Deserializer;
+        let remaining = Cell::new(READ_LIMIT + 1);
+        let mut input = serde_json::Deserializer::from_reader(RecordReader {
+            reader: std::io::BufReader::new(file),
+            remaining: &remaining,
+        });
+        input.deserialize_seq(Legacy {
+            store: self,
+            remaining: &remaining,
+        })?;
+        input.end()?;
+        drop(input);
+        match self.profile.open_file("chats.json.migrated") {
+            Ok(_) => (),
+            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => {
+                self.profile
                     .rename("chats.json", "chats.json.migrated")
                     .map_err(Error::other)?;
             }
+            Err(error) => return Err(Error::other(error)),
         }
-        Ok(store)
+        Ok(())
     }
 
     /// Open the current per-chat format without invoking legacy source migration.
     pub fn open_records(profile: Directory) -> Result<Self> {
         let chats = profile.child("chats", true).map_err(Error::other)?;
-        Ok(Self { profile, chats })
+        let catalogue = profile.child("history-catalog-v1", true).ok();
+        Ok(Self {
+            profile,
+            chats,
+            catalogue,
+            publication: Mutex::new(()),
+            body_reads: AtomicU64::new(0),
+            body_bytes: AtomicU64::new(0),
+            largest_body: AtomicU64::new(0),
+        })
     }
 
     pub fn create_record(&self, record: &Value) -> Result<()> {
-        let id = record["id"]
-            .as_str()
-            .filter(|id| valid_id(id))
-            .ok_or_else(invalid)?;
-        self.chats
-            .create(&format!("{id}.json"), &serde_json::to_vec(record)?)
-            .map_err(Error::other)
+        self.publish(record, false, true)
     }
 
     pub fn list(&self) -> Result<Vec<Value>> {
@@ -89,36 +162,18 @@ impl ChatStore {
     }
 
     pub fn save(&self, record: &Value) -> Result<()> {
-        let id = record["id"]
-            .as_str()
-            .filter(|id| valid_id(id))
-            .ok_or_else(invalid)?;
-        self.chats
-            .replace(&format!("{id}.json"), &serde_json::to_vec(record)?)
-            .map_err(Error::other)
+        self.publish(record, false, false)
     }
 
     pub fn archived_report_projects(&self) -> Result<Vec<String>> {
-        let trash = match self.profile.child("trash", false) {
-            Ok(dir) => dir,
-            Err(error) if error.code == kvalah_core::ErrorCode::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(Error::other(error)),
-        };
         let mut projects = Vec::new();
-        for (name, kind) in trash.entries().map_err(Error::other)? {
-            let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
-                continue;
-            };
-            if kind == "file"
-                && let Some(bytes) = trash.read(&name, MAX_CHAT_BYTES).map_err(Error::other)?
-            {
-                let chat: Value = serde_json::from_slice(&bytes)?;
-                if chat["id"] == id
-                    && chat["workflow"]["managedFiles"].is_object()
-                    && let Some(project) = chat["project"]["path"].as_str()
-                {
-                    projects.push(project.into());
-                }
+        for id in self.record_ids(true)? {
+            let meta = self.metadata(&id, true)?;
+            if meta.unavailable {
+                return Err(invalid());
+            }
+            if let Some(project) = meta.report_project {
+                projects.push(project);
             }
         }
         Ok(projects)
@@ -128,9 +183,7 @@ impl ChatStore {
         if !valid_id(id) {
             return Err(invalid());
         }
-        self.chats
-            .remove(&format!("{id}.json"))
-            .map_err(Error::other)
+        self.remove_record(id, false)
     }
 
     pub fn save_settings(&self, settings: &Value) -> Result<()> {

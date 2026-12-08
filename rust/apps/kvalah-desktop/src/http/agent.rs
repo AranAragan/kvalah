@@ -399,6 +399,7 @@ pub fn workspace(app: &App, chat: &Value, config: &Value) -> ApiResult<ToolWorks
 }
 
 pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<super::Body>> {
+    let record_slot = super::history::slot(&app)?;
     let key = request["chatId"].as_str().unwrap_or_default().to_owned();
     let point = request["checkpointId"]
         .as_str()
@@ -409,7 +410,12 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         if runtime.active.is_some() {
             return Err(ApiError::bad("srv.stopTaskFirst"));
         }
-        let chat = runtime.chats[super::chats::index(&runtime, &key)?].clone();
+        super::chats::index(&runtime, &key)?;
+        super::history::settle_dirty(&app, &mut runtime)?;
+        let chat = app
+            .store
+            .load(&key, false, kvalah_agent::store::ACTIVE_LIMIT)
+            .map_err(super::history::read_error)?;
         let config = runtime.settings.clone();
         runtime.active = Some(generation::Run {
             id: id()?,
@@ -419,21 +425,24 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         (chat, config)
     };
     tokio::spawn(async move {
+        let _record_slot = record_slot;
         let result = async {
             let mut workspace = workspace(&app, &chat, &config)?;
             let result = workspace
                 .rewind(&mut chat, &point)
                 .await
                 .map_err(|error| from_turn(error.into()))?;
-            app.store.save(&chat).map_err(|_| ApiError::internal())?;
             Ok::<_, ApiError>(result)
         }
         .await;
         let mut runtime = app.runtime.lock().expect("Desktop state");
         runtime.active = None;
         if result.is_ok() {
-            let idx = super::chats::index(&runtime, &key)?;
-            runtime.chats[idx] = chat;
+            if app.store.save(&chat).is_err() {
+                runtime.dirty_chat = Some(chat);
+                return Err(ApiError::store_failed());
+            }
+            super::history::update(&mut runtime, &chat);
         }
         result.map(super::ok)
     })

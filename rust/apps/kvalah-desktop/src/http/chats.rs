@@ -1,46 +1,53 @@
-use super::{ApiError, ApiResult, App, Body, Runtime, clock, id, ok, settings};
+use super::{ApiError, ApiResult, App, Body, Runtime, clock, history, id, ok, settings};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::{
     Response, StatusCode,
     header::{CONTENT_DISPOSITION, HeaderValue},
 };
 use kvalah_agent::{
-    store::{ChatStore, valid_id},
+    store::{ChatMetadata, ChatStore, READ_LIMIT, chat_summary},
     tools::ToolWorkspace,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
 
-const CHAT_LIMIT: u64 = 128 << 20;
-
-pub fn summary(chat: &Value) -> Value {
-    let mut summary =
-        json!({"project":chat["project"],"count":chat["messages"].as_array().map_or(0,Vec::len)});
-    for key in ["id", "title", "model", "created", "updated", "taskStatus"] {
-        if let Some(value) = chat.get(key) {
-            summary[key] = value.clone()
-        }
-    }
-    summary
-}
-
 pub fn index(runtime: &Runtime, id: &str) -> ApiResult<usize> {
+    history::require_ready(runtime)?;
     runtime
         .chats
         .iter()
-        .position(|chat| chat["id"] == id)
+        .position(|chat| chat.id() == id)
         .ok_or_else(|| ApiError::bad("srv.chatNotFound"))
 }
 
 pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
-    let mut runtime = app.runtime.lock().expect("Desktop state");
-    let index = index(&runtime, id)?;
-    if runtime.active.is_none() && runtime.chats[index]["workflow"]["terminalReportPending"] == true
-    {
-        recover_workflow_reports(&app.workspace, &app.profile, &app.store, &mut runtime.chats);
+    let mut chat = app
+        .store
+        .load(id, false, READ_LIMIT)
+        .map_err(history::read_error)?;
+    if chat["workflow"]["terminalReportPending"] == true {
+        let mut runtime = app.runtime.lock().expect("Desktop state");
+        if runtime.history.ready && runtime.active.is_none() {
+            // Wait for the mutation gate, then reread the exact record.
+            chat = app
+                .store
+                .load(id, false, READ_LIMIT)
+                .map_err(history::read_error)?;
+            let report_profiles =
+                legacy_report_counts(runtime.chats.iter().chain(&runtime.archives));
+            if recover_report(
+                &app.workspace,
+                &app.profile,
+                &app.store,
+                &mut chat,
+                &report_profiles,
+            ) {
+                history::update(&mut runtime, &chat);
+            }
+        }
     }
-    let chat = &runtime.chats[index];
     if route == "/api/project" {
+        let runtime = app.runtime.lock().expect("Desktop state");
         let checkpoints: Vec<_> = chat["checkpoints"]
             .as_array()
             .into_iter()
@@ -56,7 +63,7 @@ pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
             "allowRules":allow.cloned().unwrap_or_default()}),
         ));
     }
-    let mut reply = ok(chat.clone());
+    let mut reply = ok(chat);
     if route == "/api/export" {
         reply.headers_mut().insert(
             CONTENT_DISPOSITION,
@@ -66,107 +73,92 @@ pub fn read(app: &App, route: &str, id: &str) -> ApiResult<Response<Body>> {
     Ok(reply)
 }
 
-pub(super) fn recover_workflow_reports(
+pub(super) fn legacy_report_counts<'a>(
+    profiles: impl Iterator<Item = &'a ChatMetadata>,
+) -> HashMap<std::path::PathBuf, usize> {
+    let mut paths = HashMap::new();
+    for row in profiles {
+        if row.unavailable {
+            return HashMap::new();
+        }
+        if let Some(path) = row
+            .report_project
+            .as_deref()
+            .and_then(|path| Path::new(path).canonicalize().ok())
+        {
+            *paths.entry(path).or_insert(0) += 1;
+        }
+    }
+    paths
+}
+
+pub(super) fn recover_report(
+    workspace: &Path,
+    profile: &Path,
+    store: &ChatStore,
+    chat: &mut Value,
+    report_profiles: &HashMap<std::path::PathBuf, usize>,
+) -> bool {
+    if chat["workflow"]["terminalReportPending"] != true
+        || !chat["workflow"]["managedFiles"].is_object()
+    {
+        return false;
+    }
+    let Some(project) = chat["project"]["path"]
+        .as_str()
+        .and_then(|path| Path::new(path).canonicalize().ok())
+    else {
+        return false;
+    };
+    let Ok(tools) = ToolWorkspace::new(workspace, profile, &project, Value::Null) else {
+        return false;
+    };
+    let mut recovered = chat.clone();
+    let legacy_unique = report_profiles.get(&project) == Some(&1);
+    if tools
+        .recover_workflow_reports(&mut recovered, legacy_unique)
+        .is_ok()
+        && recovered != *chat
+        && store.save(&recovered).is_ok()
+    {
+        *chat = recovered;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+fn recover_workflow_reports(
     workspace: &Path,
     profile: &Path,
     store: &ChatStore,
     chats: &mut [Value],
 ) {
-    if !chats
+    let metadata = chats
         .iter()
-        .any(|chat| chat["workflow"]["terminalReportPending"] == true)
-    {
-        return;
-    }
-    let legacy = chats.iter().any(|chat| {
-        chat["workflow"]["terminalReportPending"] == true
-            && chat["workflow"]["reportGeneration"].is_null()
-    });
-    let archived = legacy
-        .then(|| store.archived_report_projects())
-        .transpose()
-        .ok();
-    let project = |chat: &Value| {
-        chat["project"]["path"]
-            .as_str()
-            .and_then(|path| Path::new(path).canonicalize().ok())
-    };
-    let mut report_profiles = HashMap::new();
-    if let Some(Some(archived)) = archived.as_ref() {
-        for path in archived
+        .map(ChatMetadata::from_record)
+        .collect::<Vec<_>>();
+    let mut reports = legacy_report_counts(metadata.iter());
+    if let Ok(archives) = store.archived_report_projects() {
+        for path in archives
             .iter()
             .filter_map(|path| Path::new(path).canonicalize().ok())
-            .chain(
-                chats
-                    .iter()
-                    .filter(|chat| chat["workflow"]["managedFiles"].is_object())
-                    .filter_map(project),
-            )
         {
-            *report_profiles.entry(path).or_insert(0_usize) += 1;
+            *reports.entry(path).or_insert(0) += 1;
         }
+    } else {
+        reports.clear();
     }
     for chat in chats.iter_mut() {
-        if !chat["workflow"]["managedFiles"].is_object() {
-            continue;
-        }
-        let Some(project) = project(chat) else {
-            continue;
-        };
-        if chat["workflow"]["terminalReportPending"] != true {
-            continue;
-        }
-        let Ok(tools) = ToolWorkspace::new(workspace, profile, &project, Value::Null) else {
-            continue;
-        };
-        let mut recovered = chat.clone();
-        let legacy_unique = report_profiles.get(&project) == Some(&1);
-        if tools
-            .recover_workflow_reports(&mut recovered, legacy_unique)
-            .is_ok()
-            && recovered != *chat
-            && store.save(&recovered).is_ok()
-        {
-            *chat = recovered;
-        }
+        recover_report(workspace, profile, store, chat, &reports);
     }
-}
-
-fn filename(id: &str) -> ApiResult<String> {
-    if !valid_id(id) {
-        return Err(ApiError::bad("srv.badChatId"));
-    }
-    Ok(format!("{id}.json"))
-}
-
-pub fn trash_list(app: &App) -> ApiResult<Response<Body>> {
-    let runtime = app.runtime.lock().expect("Desktop state");
-    let trash = app
-        .data
-        .child("trash", true)
-        .map_err(|_| ApiError::internal())?;
-    let mut records = Vec::new();
-    for (name, kind) in trash.entries().map_err(|_| ApiError::internal())? {
-        let Some(id) = name.strip_suffix(".json").filter(|id| valid_id(id)) else {
-            continue;
-        };
-        if kind != "file" || runtime.chats.iter().any(|chat| chat["id"] == id) {
-            continue;
-        }
-        if let Ok(Some(bytes)) = trash.read(&name, CHAT_LIMIT)
-            && let Ok(chat) = serde_json::from_slice::<Value>(&bytes)
-            && chat["id"] == id
-        {
-            records.push(json!({"id":id,"title":chat["title"],"deletedAt":chat["deletedAt"],"messages":chat["messages"].as_array().map_or(0,Vec::len)}));
-        }
-    }
-    records.sort_by_key(|r| std::cmp::Reverse(r["deletedAt"].as_u64()));
-    Ok(ok(json!({"chats":records})))
 }
 
 pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> {
     let title = app.text("chat.new");
     let mut runtime = app.runtime.lock().expect("Desktop state");
+    history::require_ready(&runtime)?;
+    history::settle_dirty(app, &mut runtime)?;
     let supplied = if route == "/api/upload" || route.starts_with("/api/project/") {
         &body["chatId"]
     } else {
@@ -177,7 +169,7 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
         let now = clock();
         let chat = json!({"id":id()?,"title":title,"model":runtime.settings["model"],"messages":[],"uploads":[],"created":now,"updated":now});
         app.store.save(&chat).map_err(|_| ApiError::internal())?;
-        runtime.chats.insert(0, chat.clone());
+        history::update(&mut runtime, &chat);
         return Ok(ok(chat));
     }
     let busy = runtime
@@ -192,34 +184,33 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
         }));
     }
     if route == "/api/chats/restore" {
-        let name = filename(chat_id)?;
         if index(&runtime, chat_id).is_ok() {
             return Err(ApiError::bad("srv.alreadyRestored"));
         }
-        let trash = app
-            .data
-            .child("trash", true)
-            .map_err(|_| ApiError::internal())?;
-        let bytes = trash
-            .read(&name, CHAT_LIMIT)
-            .map_err(|_| ApiError::internal())?
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "srv.chatNotFound"))?;
-        let mut chat: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
-        if chat["id"] != chat_id {
-            return Err(ApiError::bad("srv.badChatId"));
-        }
+        let mut chat = app
+            .store
+            .load(chat_id, true, READ_LIMIT)
+            .map_err(history::read_error)?;
         chat.as_object_mut()
             .ok_or_else(ApiError::internal)?
             .remove("deletedAt");
         chat["updated"] = json!(clock());
-        app.store.save(&chat).map_err(|_| ApiError::internal())?;
-        let result = summary(&chat);
-        runtime.chats.insert(0, chat);
-        trash.remove(&name).map_err(|_| ApiError::internal())?;
+        app.store
+            .create_record(&chat)
+            .map_err(|_| ApiError::internal())?;
+        let result = chat_summary(&chat);
+        history::update(&mut runtime, &chat);
+        runtime.archives.retain(|old| old.id() != chat_id);
+        app.store
+            .remove_record(chat_id, true)
+            .map_err(|_| ApiError::internal())?;
         return Ok(ok(result));
     }
     let idx = index(&runtime, chat_id)?;
-    let mut chat = runtime.chats[idx].clone();
+    let mut chat = app
+        .store
+        .load(chat_id, false, READ_LIMIT)
+        .map_err(history::read_error)?;
     let result = match route {
         "/api/rename" => {
             chat["title"] = json!(limit(
@@ -232,20 +223,18 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
             json!({"ok":true})
         }
         "/api/chats/delete" => {
-            let name = filename(chat_id)?;
-            let trash = app
-                .data
-                .child("trash", true)
-                .map_err(|_| ApiError::internal())?;
             chat["deletedAt"] = json!(clock());
-            // A crash with both copies leaves the live chat authoritative until the move completes.
-            trash
-                .replace(&name, chat.to_string().as_bytes())
+            // With both copies present, the live record is authoritative.
+            app.store
+                .save_archive(&chat)
                 .map_err(|_| ApiError::internal())?;
             app.store
                 .remove(chat_id)
                 .map_err(|_| ApiError::internal())?;
             runtime.chats.remove(idx);
+            runtime.archives.retain(|old| old.id() != chat_id);
+            runtime.archives.insert(0, ChatMetadata::from_record(&chat));
+            runtime.history.changed();
             return Ok(ok(json!({"ok":true,"id":chat_id})));
         }
         "/api/project/open" => {
@@ -309,7 +298,7 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
         _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "srv.notFound")),
     };
     app.store.save(&chat).map_err(|_| ApiError::internal())?;
-    runtime.chats[idx] = chat;
+    history::update(&mut runtime, &chat);
     Ok(ok(result))
 }
 
@@ -326,8 +315,12 @@ pub fn upload(
     {
         return Err(ApiError::bad("srv.stopTaskFirst"));
     }
-    let idx = index(&runtime, chat_id)?;
-    let mut chat = runtime.chats[idx].clone();
+    index(&runtime, chat_id)?;
+    history::settle_dirty(app, &mut runtime)?;
+    let mut chat = app
+        .store
+        .load(chat_id, false, READ_LIMIT)
+        .map_err(history::read_error)?;
     if chat["uploads"]
         .as_array()
         .is_some_and(|items| items.len() > 100)
@@ -367,7 +360,7 @@ pub fn upload(
         .expect("uploads array")
         .push(info.clone());
     app.store.save(&chat).map_err(|_| ApiError::internal())?;
-    runtime.chats[idx] = chat;
+    history::update(&mut runtime, &chat);
     Ok(ok(info))
 }
 
@@ -537,7 +530,7 @@ mod tests {
         kvalah_agent::workflow::finish(&mut a, "Old audit");
         kvalah_agent::workflow::mark_reports_pending(&mut a);
         a["deletedAt"] = json!(9);
-        let filename = filename("older").unwrap();
+        let filename = "older.json".to_owned();
         store.save(&a).unwrap();
         trash
             .replace(&filename, &serde_json::to_vec(&a).unwrap())

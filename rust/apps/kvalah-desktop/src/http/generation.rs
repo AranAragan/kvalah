@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, App, Body, chats, clock, id, ok, settings};
+use super::{ApiError, ApiResult, App, Body, chats, clock, history, id, ok, settings};
 use crate::ownership::{self, Lease, Recovery};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
@@ -178,6 +178,7 @@ pub fn start(
     let chat_id = request["chatId"].as_str().unwrap_or_default();
     let run_id = id()?;
     let cancel = CancellationToken::new();
+    let record_slot = history::slot(&app)?;
     let (mut config, mut chat, user) = {
         let lock = profile.now();
         let mut runtime = app.runtime.lock().expect("Desktop state");
@@ -186,8 +187,13 @@ pub fn start(
             return Err(ApiError::bad("busy.stopFirst"));
         }
         let loading = profile.now();
-        let idx = chats::index(&runtime, chat_id)?;
-        profile.finished("chat_memory_lookup", loading);
+        chats::index(&runtime, chat_id)?;
+        history::settle_dirty(&app, &mut runtime)?;
+        let mut chat = app
+            .store
+            .load(chat_id, false, kvalah_agent::store::ACTIVE_LIMIT)
+            .map_err(history::read_error)?;
+        profile.finished("chat_record_load", loading);
         let loading = profile.now();
         let mut config = runtime.settings.clone();
         profile.finished("settings_memory_load", loading);
@@ -207,7 +213,6 @@ pub fn start(
         if config["agent"] == true && config["context"].as_u64().unwrap_or(0) < 8192 {
             return Err(ApiError::bad("srv.contextTooSmall"));
         }
-        let chat = &mut runtime.chats[idx];
         let attachments: Vec<_> = request["attachments"]
             .as_array()
             .into_iter()
@@ -227,7 +232,6 @@ pub fn start(
         }
         profile.finished("request_validation_and_setup", request_validation);
         let user = json!({"id":id()?,"role":"user","content":text,"attachments":attachments,"time":clock()});
-        let mut working = chat.clone();
         let title = chat["title"].as_str().unwrap_or_default();
         if app.i18n.default_title(title) {
             let value = if text.is_empty() {
@@ -238,23 +242,25 @@ pub fn start(
             } else {
                 text
             };
-            working["title"] = json!(chats::limit(value, 60));
+            chat["title"] = json!(chats::limit(value, 60));
         }
-        working["previousTaskStatus"] = chat["taskStatus"].clone();
-        working["taskStatus"] = json!("running");
-        working["model"] = config["model"].clone();
-        working["updated"] = json!(clock());
-        messages(&mut working).push(user.clone());
+        chat["previousTaskStatus"] = chat["taskStatus"].clone();
+        chat["taskStatus"] = json!("running");
+        chat["model"] = config["model"].clone();
+        chat["updated"] = json!(clock());
+        messages(&mut chat).push(user.clone());
         let persistence = profile.now();
-        app.store.save(&working).map_err(|_| ApiError::internal())?;
+        app.store
+            .save(&chat)
+            .map_err(|_| ApiError::store_failed())?;
         profile.finished("initial_persistence", persistence);
-        *chat = working.clone();
+        history::update(&mut runtime, &chat);
         runtime.active = Some(Run {
             id: run_id.clone(),
             chat: chat_id.to_owned(),
             cancel: cancel.clone(),
         });
-        (config, working, user)
+        (config, chat, user)
     };
     let stream = profile.now();
     let (send, recv) = mpsc::channel(16);
@@ -264,6 +270,7 @@ pub fn start(
     profile.finished("stream_creation", stream);
     let scheduled = profile.now();
     tokio::spawn(async move {
+        let _record_slot = record_slot;
         profile.finished("task_schedule", scheduled);
         let began = Instant::now();
         let terminal_committed = AtomicBool::new(false);
@@ -317,8 +324,10 @@ pub fn start(
         profile.finished("terminal_persistence", persistence);
         {
             let mut runtime = app.runtime.lock().expect("Desktop state");
-            if let Ok(index) = chats::index(&runtime, chat["id"].as_str().unwrap_or_default()) {
-                runtime.chats[index] = chat;
+            if persisted {
+                history::update(&mut runtime, &chat);
+            } else {
+                runtime.dirty_chat = Some(chat);
             }
             runtime.approvals.retain(|_, value| value.run != run_id);
             runtime.active = None;

@@ -402,6 +402,7 @@ struct Staged<'a> {
     chats: Directory,
     trash: Directory,
     uploads: Directory,
+    catalogue: Directory,
     store: ChatStore,
     control: &'a Directory,
     cancel_name: String,
@@ -414,6 +415,7 @@ impl<'a> Staged<'a> {
         let chats = profile.child("chats", true)?;
         let trash = profile.child("trash", true)?;
         let uploads = profile.child("uploads", true)?;
+        let catalogue = profile.child("history-catalog-v1", true)?;
         let store = ChatStore::open_records(root.child("rust-storage", false)?)?;
         Ok(Self {
             root,
@@ -422,6 +424,7 @@ impl<'a> Staged<'a> {
             chats,
             trash,
             uploads,
+            catalogue,
             store,
             control: &location.parent,
             cancel_name: location.cancel_name(expected),
@@ -446,6 +449,7 @@ impl<'a> Staged<'a> {
             (&self.chats, "chats"),
             (&self.trash, "trash"),
             (&self.uploads, "uploads"),
+            (&self.catalogue, "catalogue"),
         ] {
             for (name, kind) in dir.entries_bounded(MAX_OBJECTS)? {
                 let owned_temporary = ["creating-", "verified-", "writing-"].iter().any(|prefix| {
@@ -512,9 +516,7 @@ impl<'a> Staged<'a> {
 
     fn write_chat(&self, object: &Object, record: &Value) -> Result<()> {
         let bytes = json_bytes(record)?;
-        if object.category == "trash" {
-            return self.write(object, &bytes);
-        }
+        let archive = object.category == "trash";
         self.cancelled()?;
         if bytes.len() as u64 != object.bytes || digest(&bytes) != object.destination_sha256 {
             return Err(fail(
@@ -522,7 +524,11 @@ impl<'a> Staged<'a> {
                 "chat data changed after the plan was checked",
             ));
         }
-        if !self.matched(object)? {
+        if self.matched(object)? {
+            self.store.index_verified(record, archive)?;
+        } else if archive {
+            self.store.create_archive(record)?;
+        } else {
             self.store.create_record(record)?;
         }
         Ok(())
@@ -544,6 +550,7 @@ impl<'a> Staged<'a> {
                 ("chats", "directory"),
                 ("trash", "directory"),
                 ("uploads", "directory"),
+                ("history-catalog-v1", "directory"),
                 ("settings.json", "file"),
             ],
         )?;
@@ -562,6 +569,21 @@ impl<'a> Staged<'a> {
                 return Err(fail(
                     "STAGED_CONFLICT",
                     "a verified record is missing in the staged Native profile",
+                ));
+            }
+        }
+        for (name, kind) in self.catalogue.entries_bounded(MAX_OBJECTS)? {
+            let planned = name
+                .strip_prefix("live-")
+                .map(|id| format!("chats/{id}"))
+                .or_else(|| {
+                    name.strip_prefix("archive-")
+                        .map(|id| format!("trash/{id}"))
+                });
+            if kind != "file" || !planned.is_some_and(|name| plan.objects.contains_key(&name)) {
+                return Err(fail(
+                    "STAGED_CONFLICT",
+                    "unrecognized catalogue entry in the staged profile",
                 ));
             }
         }
