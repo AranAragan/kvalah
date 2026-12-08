@@ -45,13 +45,17 @@ impl Directory {
     }
 
     pub fn entries(&self) -> Result<Vec<(String, &'static str)>> {
-        self.entries_bounded(usize::MAX)
+        self.read_entries(None)
     }
 
     pub fn entries_bounded(&self, limit: usize) -> Result<Vec<(String, &'static str)>> {
+        self.read_entries(Some(limit))
+    }
+
+    fn read_entries(&self, limit: Option<usize>) -> Result<Vec<(String, &'static str)>> {
         let mut names = Vec::new();
         for (index, entry) in self.0.entries().map_err(io_error)?.enumerate() {
-            if index >= limit {
+            if limit.is_some_and(|limit| index >= limit) {
                 return Err(err(
                     ErrorCode::TooLarge,
                     "directory exceeds the member limit",
@@ -68,6 +72,11 @@ impl Directory {
             };
             if let Some(name) = entry.file_name().to_str() {
                 names.push((name.to_owned(), kind));
+            } else if limit.is_some() {
+                return Err(err(
+                    ErrorCode::InvalidSchema,
+                    "non-Unicode directory member",
+                ));
             }
         }
         Ok(names)

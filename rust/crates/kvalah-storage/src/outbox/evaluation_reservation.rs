@@ -222,6 +222,9 @@ impl FileOutbox {
             return Ok(None);
         }
         let _lock = self.publication_lock()?;
+        // A restart can find the directory before its binding was published.
+        // The same replay also preserves a seal written before publication.
+        self.recover_evaluation_locked(None)?;
         let Some(stage) = self.evaluation_stage()? else {
             return Ok(None);
         };
@@ -563,6 +566,17 @@ mod tests {
         let (retained, proof) = reopened.unsealed_evaluation().unwrap().unwrap();
         assert_eq!(retained, binding);
         assert!(proof.is_none());
+    }
+
+    #[test]
+    fn reconciliation_discards_only_creation_stopped_before_binding() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let outbox = FileOutbox::open(temp.path()).unwrap();
+        let incomplete = files::ensure_dir(&outbox.root, STAGE).unwrap();
+        files::replace(&incomplete, RECOVERY, b"creation interrupted").unwrap();
+        drop(incomplete);
+        assert!(outbox.unsealed_evaluation().unwrap().is_none());
+        assert!(outbox.evaluation_stage().unwrap().is_none());
     }
     use serde_json::json;
 
