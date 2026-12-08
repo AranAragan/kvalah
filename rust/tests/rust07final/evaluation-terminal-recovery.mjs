@@ -5,9 +5,18 @@ import {until} from '../../../scripts/compute-desktop-review.mjs';
 import {hashJSON} from '../../../compute/protocol/hash.mjs';
 import {verifyJSON} from '../../../compute/protocol/sign.mjs';
 
+export function assertAuthoritativeExpiry({deadline,lastRenew,coordinatorAt,observedAt,reason,acceptedReleases}){
+  assert.ok(Number.isSafeInteger(deadline)&&deadline>0);
+  assert.equal(lastRenew?.body?.expires,deadline,'deadline must match the final acknowledged renewal');
+  assert.equal(acceptedReleases,0,'administrative release reached the Coordinator');
+  assert.equal(reason,'LEASE_EXPIRED');
+  assert.ok(Number.isSafeInteger(coordinatorAt)&&coordinatorAt>=deadline,'Coordinator retired before the renewable deadline');
+  assert.ok(observedAt>=coordinatorAt,'status observation predates Coordinator retirement');
+}
+
 export async function exerciseTerminalRecovery(context) {
   const {result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,executorLog,
-    finish,setStage}=context;
+    finish,setStage,expiryOnly=false}=context;
   result.evidence_kind='Packaged Windows signed HTTPS and durable outbox with controlled numerical executor';
   result.terminal_recovery=[];
   const storageRoot=path.join(profile,'rust-storage');
@@ -29,9 +38,9 @@ export async function exerciseTerminalRecovery(context) {
     const state=await read();
     return state.worker?.connection_ready&&state.roles.evaluation.approved_preflights>0&&state;
   },'evaluation consent, runtime and approved calibration restored',135000);
-  const place=async(label)=>{
+  const place=async(label,retrySeconds=2)=>{
     setStage(label);
-    proxy.stagingFault('blocked');
+    proxy.stagingFault('blocked',retrySeconds);
     const when=Date.now();
     const run=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
     const state=await until(async()=>{
@@ -94,10 +103,12 @@ export async function exerciseTerminalRecovery(context) {
     const state=await read();
     assert.equal(state.worker.python_pid,null);
     assert.equal(state.worker.evaluation_invocations,current.started);
-    result.terminal_recovery.push({label,id,run,receipt:null,assignment,retirement,
-      coordinator_public_key:evidence.coordinator_signing_key});
+    const proof={label,id,run,receipt:null,assignment,retirement,coordinator_public_key:evidence.coordinator_signing_key};
+    result.terminal_recovery.push(proof);
+    return {proof,terminal,evidence};
   };
 
+  if(!expiryOnly){
   await cancelled('cancel_retry');
   await cancelled('cancel_reopen',{reopen:true});
   const release=await place('release_ack_lost');
@@ -105,13 +116,31 @@ export async function exerciseTerminalRecovery(context) {
   proxy.stagingFault('terminal');
   await until(()=>event(release.id,'release_ack_dropped',release.when),'accepted release response discarded',30000);
   await signedRestart('release_ack_lost',release,30000);
+  }
 
-  const expired=await place('renewable_expiry');
+  proxy.expiryObservation('*');
+  const expired=await place('renewable_expiry',30);
+  await until(()=>event(expired.id,'renew_confirmed',expired.when),'a normal renewal succeeded before fencing new renewals',50000);
   proxy.holdRenewal(expired.id);
-  await signedRestart('renewable_expiry',expired,115000);
-  assert.ok(event(expired.id,'renew_503',expired.when));
+  const active=await coordinator.command({op:'evaluation_evidence',id:expired.run});
+  const deadline=active.attempts[0].renewable_expires_at;
+  assert.equal(active.attempts[0].status,'LEASED');
+  const independent=await storage(device,'during-renewable-expiry');
+  await until(async()=>(await coordinator.command({op:'storage_status',id:independent.id})).state==='completed',
+    'Storage commits while Evaluation renew and release are fenced by the fixture',30000);
+  const {proof,terminal,evidence}=await signedRestart('renewable_expiry',expired,120000);
+  const lastRenew=proxy.trace.filter(entry=>entry.event==='renew_confirmed'&&entry.path.includes('/'+expired.id+'/')).at(-1);
+  const expiry={deadline,lastRenew,coordinatorAt:evidence.run.updated_at,observedAt:terminal.at,
+    reason:evidence.run.reason,acceptedReleases:proxy.trace.filter(entry=>entry.event==='release_accepted'
+      &&entry.path.includes('/'+expired.id+'/')).length};
+  assert.equal(evidence.attempts[0].renewable_expires_at,deadline);
+  assertAuthoritativeExpiry(expiry);
+  assert.ok(event(expired.id,'renew_503',expired.when)||event(expired.id,'expiry_release_blocked',expired.when));
+  Object.assign(proof,{expiry,storage:independent});
   proxy.holdRenewal(null);
+  proxy.expiryObservation(null);
 
+  if(!expiryOnly){
   const revoked=await place('consent_revoked');
   proxy.failTerminalStatus(revoked.id,40);
   const before=await read();
@@ -133,10 +162,11 @@ export async function exerciseTerminalRecovery(context) {
   assert.equal(ended.attempts[0].receipt,null);
   result.terminal_recovery.push({label:'consent_revoked',id:revoked.id,run:revoked.run,receipt:null,
     consent:false,storage:afterRevoke});
+  }
 
   setStage('next_authorized_assignment');
   proxy.stagingFault(null);
-  await compute('consent/accept',scopes(await read(),true,true));
+  if(!expiryOnly)await compute('consent/accept',scopes(await read(),true,true));
   await waitReady();
   const next=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
   assert.equal(await executorCount(),initialInvocations);

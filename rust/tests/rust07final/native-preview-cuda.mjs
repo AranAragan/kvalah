@@ -30,7 +30,8 @@ let app,coordinator,proxy,origin,token,stage='open_storage',last,observedPid;
 const deadline={connection:20000,runtime:135000,setup:180000,preflight:720000,evaluation:600000,storage:45000};
 const faultReplay=process.env.KVALAH_NATIVE_FAULT_REPLAY==='1';
 const controlledExecutor=process.env.KVALAH_NATIVE_CONTROLLED_EXECUTOR==='1';
-const terminalRecovery=process.env.KVALAH_NATIVE_TERMINAL_RECOVERY==='1';
+const expiryOnly=process.env.KVALAH_NATIVE_EXPIRY_ONLY==='1';
+const terminalRecovery=process.env.KVALAH_NATIVE_TERMINAL_RECOVERY==='1'||expiryOnly;
 const wiringOnly=process.env.KVALAH_NATIVE_WIRING_ONLY==='1';
 result.observer={...deadline,reason:'Cold placement and forward passes are duty charged at the unchanged user target. Verification and waits have separate traces.'};
 if(wiringOnly)result.evidence_kind='packaged Windows; authenticated Storage and Native preview; Evaluation unconfigured';
@@ -287,7 +288,7 @@ try{
     await until(async()=>(await read()).roles.evaluation.approved_preflights>0,'retained approved local signed calibration',deadline.runtime);
     if(terminalRecovery){
       assert.ok(controlledExecutor,'terminal fault replay uses the controlled numerical executor');
-      await exerciseTerminalRecovery({result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,
+      await exerciseTerminalRecovery({result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,expiryOnly,
         executorLog:path.join(path.dirname(executable),'resources/app/compute/python/.native-composition-control/invocations.jsonl'),
         finish:(run)=>finish(run,owner),setStage:value=>{stage=value;}});
     }else{

@@ -456,12 +456,12 @@ impl Coordinator {
                     r.get::<_,u64>(4)?,r.get::<_,u64>(5)?,r.get::<_,Option<String>>(6)?)))
                 .optional().map_err(sql_error)?.ok_or_else(||err(ErrorCode::NotFound,"evaluation run not found"))?;
             let mut run:Value=decode(&raw.0)?;
-            let mut statement=db.prepare("SELECT status,envelope,receipt_sha256,receipt FROM fusion_evaluation_leases_v1 WHERE run=? ORDER BY rowid").map_err(sql_error)?;
-            let rows=statement.query_map([&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).map_err(sql_error)?;
+            let mut statement=db.prepare("SELECT status,envelope,receipt_sha256,receipt,expiry FROM fusion_evaluation_leases_v1 WHERE run=? ORDER BY rowid").map_err(sql_error)?;
+            let rows=statement.query_map([&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,u64>(4)?))).map_err(sql_error)?;
             let mut attempts=Vec::new();
             for row in rows{
-                let (status,envelope,digest,receipt)=row.map_err(sql_error)?;
-                attempts.push(json!({"assignment":decode::<Value>(&envelope)?,"status":status,"receipt_sha256":digest,
+                let (status,envelope,digest,receipt,expiry)=row.map_err(sql_error)?;
+                attempts.push(json!({"assignment":decode::<Value>(&envelope)?,"status":status,"renewable_expires_at":expiry,"receipt_sha256":digest,
                     "receipt":receipt.map(|v|decode::<Value>(&v)).transpose()?}));
             }
             let result=if run["split"]=="test"&&run["operation"]=="evaluate"{

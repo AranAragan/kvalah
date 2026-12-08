@@ -15,9 +15,10 @@ export async function evaluationFaultProxy(coordinator){
   const trace=[];
   let receiptFault=false,dropAck=false,holdStatus=false,blockedPart=null,blockedRenewal=null;
   let staging=null,statusFault=null,dropRelease=null;
+  let blockedRelease=null,stageRetrySeconds=2,trackRenew=false;
   let activeData=0,maxData=0;
-  const response503=reply=>{
-    reply.writeHead(503,{'Content-Type':'application/json','Retry-After':'2'});
+  const response503=(reply,seconds=2)=>{
+    reply.writeHead(503,{'Content-Type':'application/json','Retry-After':String(seconds)});
     reply.end(JSON.stringify({error:{code:'UNAVAILABLE',message:'controlled test pause'}}));
   };
   const server=createServer({cert:certificate,key},async (incoming,reply)=>{
@@ -26,6 +27,7 @@ export async function evaluationFaultProxy(coordinator){
       const evaluation=path.startsWith('/v2/fusion/evaluation/');
       const receipt=evaluation&&path.endsWith('/receipt');
       const status=evaluation&&path.endsWith('/status');
+      const renew=evaluation&&path.endsWith('/renew');
       const release=evaluation&&path.endsWith('/release');
       const storagePart=path.startsWith('/v2/storage/')&&path.includes('/parts/');
       const data=receipt||path.includes('/parts/');
@@ -43,6 +45,11 @@ export async function evaluationFaultProxy(coordinator){
         response503(reply);
         return;
       }
+      if(release&&blockedRelease&&(blockedRelease==='*'||path.includes('/'+blockedRelease+'/'))){
+        trace.push({event:'expiry_release_blocked',path,at:Date.now()});
+        response503(reply);
+        return;
+      }
       if((holdStatus&&status)||(status&&statusFault?.count>0&&path.includes('/'+statusFault.id+'/'))){
         if(statusFault?.count>0&&path.includes('/'+statusFault.id+'/'))statusFault.count--;
         trace.push({event:'status_503',path,at:Date.now()});
@@ -51,7 +58,7 @@ export async function evaluationFaultProxy(coordinator){
       }
       if(evaluation&&staging&&path.includes('/parts/')){
         trace.push({event:'staging_'+staging,path,at:Date.now()});
-        if(staging==='blocked')response503(reply);
+        if(staging==='blocked')response503(reply,stageRetrySeconds);
         else{
           reply.writeHead(403,{'Content-Type':'application/json'});
           reply.end(JSON.stringify({error:{code:'FORBIDDEN_SCOPE',message:'controlled scope failure'}}));
@@ -83,6 +90,7 @@ export async function evaluationFaultProxy(coordinator){
       }
       const upstream=request(origin,{method:incoming.method,path:incoming.url,headers:incoming.headers,ca:certificate,
         checkServerIdentity:()=>undefined},async response=>{
+        if(release&&response.statusCode===200)trace.push({event:'release_accepted',path,at:Date.now()});
         if(receipt&&dropAck&&response.statusCode===200){
           dropAck=false;
           holdStatus=true;
@@ -98,7 +106,7 @@ export async function evaluationFaultProxy(coordinator){
           reply.destroy();
           return;
         }
-        if(status&&response.statusCode===200){
+        if((status||renew&&trackRenew)&&response.statusCode===200){
           try {
             const chunks=[];
             let length=0;
@@ -109,7 +117,8 @@ export async function evaluationFaultProxy(coordinator){
             }
             const bytes=Buffer.concat(chunks);
             const body=JSON.parse(bytes);
-            trace.push({event:'status_confirmed',path,at:Date.now(),body});
+            trace.push({event:status?'status_confirmed':'renew_confirmed',path,at:Date.now(),
+              body:status?body:{expires:body.expires}});
             reply.writeHead(response.statusCode,response.headers);
             reply.end(bytes);
           }catch{
@@ -137,7 +146,8 @@ export async function evaluationFaultProxy(coordinator){
     faultReceipts(enabled){receiptFault=enabled;},
     failStorage(id){blockedPart=id;},
     holdRenewal(id){blockedRenewal=id;},
-    stagingFault(mode){staging=mode;},
+    stagingFault(mode,seconds=2){staging=mode;stageRetrySeconds=seconds;},
+    expiryObservation(id){blockedRelease=id;trackRenew=Boolean(id);},
     failTerminalStatus(id,count){statusFault={id,count};},
     loseReleaseAck(id){dropRelease=id;},
     failAck(){dropAck=true;},
