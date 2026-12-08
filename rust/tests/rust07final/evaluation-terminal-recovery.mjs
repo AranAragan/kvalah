@@ -6,11 +6,16 @@ import {hashJSON} from '../../../compute/protocol/hash.mjs';
 import {verifyJSON} from '../../../compute/protocol/sign.mjs';
 
 export async function exerciseTerminalRecovery(context) {
-  const {result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,
+  const {result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,executorLog,
     finish,setStage}=context;
   result.evidence_kind='Packaged Windows signed HTTPS and durable outbox with controlled numerical executor';
   result.terminal_recovery=[];
-  const reservation=path.join(profile,'rust-storage','fusion-evaluation-outbox','evaluation-reservation');
+  const {link}=await read();
+  if(link.worker_scope!==undefined)assert.match(link.worker_scope,/^[0-9a-f]{64}$/);
+  const workerStore=link.worker_scope?'compute-rust-worker-'+link.worker_scope:'compute-rust-worker';
+  const reservation=path.join(profile,'rust-storage',workerStore,'fusion-evaluation-outbox','evaluation-reservation');
+  const executorCount=async()=> (await fs.readFile(executorLog,'utf8')).trim().split('\n').length;
+  const initialInvocations=await executorCount();
   const exists=async file=>fs.access(file).then(()=>true,error=>{
     if(error.code==='ENOENT')return false;
     throw error;
@@ -131,8 +136,11 @@ export async function exerciseTerminalRecovery(context) {
   await compute('consent/accept',scopes(await read(),true,true));
   await waitReady();
   const next=await coordinator.command({op:'start_evaluation',request:{...params,operation:'evaluate'}});
+  assert.equal(await executorCount(),initialInvocations);
   const delivered=await finish(next);
+  assert.equal(await executorCount(),initialInvocations+1);
   assert.ok(delivered.receipt_sha256);
   result.terminal_recovery.push({label:'next_authorized_assignment',receipt_sha256:delivered.receipt_sha256,
+    interrupted_executor_invocations:0,successful_executor_invocations:1,
     heartbeat_requests:proxy.trace.filter(event=>event.event==='control'&&event.path==='/v2/devices/heartbeat').length});
 }

@@ -288,6 +288,7 @@ try{
     if(terminalRecovery){
       assert.ok(controlledExecutor,'terminal fault replay uses the controlled numerical executor');
       await exerciseTerminalRecovery({result,profile,params,device,proxy,coordinator,open,close,read,compute,storage,scopes,
+        executorLog:path.join(path.dirname(executable),'resources/app/compute/python/.native-composition-control/invocations.jsonl'),
         finish:(run)=>finish(run,owner),setStage:value=>{stage=value;}});
     }else{
     stage='evaluation';
