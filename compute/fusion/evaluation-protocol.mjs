@@ -1,5 +1,5 @@
 import {fail} from '../protocol/errors.mjs';
-import {hashJSON,isHex64} from '../protocol/hash.mjs';
+import {hashJSON,isHex64,sha256} from '../protocol/hash.mjs';
 import {verifyJSON} from '../protocol/sign.mjs';
 import {availableVram,validSampleAge} from './admission.mjs';
 import {assessUnifiedMemory,runtimeIdentity,unifiedBudget} from './unified-memory.mjs';
@@ -21,14 +21,24 @@ const totalTokens=f=>f.expected_supervised_tokens*modes(f.evaluation_mode).lengt
 export const evaluationSplit=f=>f.split??'validation';
 export const evaluationRowsHash=f=>f.rows_sha256??f.validation_sha256;
 
+export function cudaEvaluationHardware(value){
+  const normalized=typeof value==='string'?value.replace(/^GPU-/,'').toLowerCase():null;
+  return uuid(normalized)?{version:1,cuda_uuid_sha256:sha256(normalized)}:null;
+}
+
+export const validCudaEvaluationHardware=v=>v!=null&&Object.keys(v).length===2&&v.version===1&&isHex64(v.cuda_uuid_sha256);
+
 export function evaluationProfile(f,deviceRuntime){
   const runtime=runtimeIdentity(deviceRuntime);
   if(!runtime||(f.backend==='mlx'?(runtime.os!=='darwin'||!runtime.mlx):(f.backend!=='cuda'||!runtime.torch)))
     fail('PREFLIGHT_FAILED','evaluation requires a recognized native runtime');
+  if(Object.hasOwn(f,'evaluation_hardware')&&(f.backend!=='cuda'||!validCudaEvaluationHardware(f.evaluation_hardware)))
+    fail('INVALID_SCHEMA','invalid signed evaluation hardware');
   return {purpose:'fusion-evaluation',version:EVALUATION_VERSION,device_id:f.device_id,model_sha256:f.model_sha256,
     source_revision:f.source_revision,backend:f.backend,quantization:f.quantization,runtime,context:f.context,
     adapter_schema:f.adapter_schema?.sha256??null,evaluation:{mode:f.evaluation_mode,batch_size:1,loss:'masked-token-nll-fp32'},
-    residency:['cold','warm'],...(f.runtime_evidence?{runtime_fingerprint:f.runtime_evidence.fingerprint}:{})};
+    residency:['cold','warm'],...(f.runtime_evidence?{runtime_fingerprint:f.runtime_evidence.fingerprint}:{}),
+    ...(f.evaluation_hardware?{hardware:f.evaluation_hardware}:{})};
 }
 
 export function checkEvaluationAssignment(f,{device,backend,model,runtime,at}){
@@ -72,6 +82,7 @@ export function verifyEvaluationCalibration(envelope,{device,publicKey,at}){
   if(!p||r.version!==EVALUATION_VERSION||r.method!=='fusion-evaluation-cold-warm-v1'||p.device_id!==device||
     !verifyJSON(publicKey,r,envelope.signature))fail('BAD_SIGNATURE','invalid evaluation memory calibration signature');
   if(p.purpose!=='fusion-evaluation'||p.version!==EVALUATION_VERSION||!isHex64(p.model_sha256)||!modes(p.evaluation?.mode)||
+    Object.hasOwn(p,'hardware')&&(p.backend!=='cuda'||!validCudaEvaluationHardware(p.hardware))||
     !['cuda','mlx'].includes(p.backend)||!runtimeIdentity(p.runtime)||!integer(r.recorded_at,1)||
     r.recorded_at>at+2000||!integer(r.expires_at,1)||r.expires_at<=at||r.expires_at<=r.recorded_at||r.expires_at-r.recorded_at>7*day||
     !Array.isArray(r.samples)||r.samples.length!==2)fail('INVALID_SCHEMA','invalid evaluation memory calibration');
@@ -153,6 +164,8 @@ export function evaluationAdmission(f,device,{calibration=null,busy=false,availa
   else if((c.preflight_max_length??0)<f.context)code='CONTEXT_UNSUPPORTED';
   else if(!same(c.runtime,f.memory_profile.runtime))code='RUNTIME_MISMATCH';
   else if(f.runtime_evidence&&(!c.fusion_reliable_v1||!same(c.runtime_check?.evidence,f.runtime_evidence)))code='RUNTIME_MISMATCH';
+  else if(!same(f.evaluation_hardware,c.evaluation_hardware))code='RUNTIME_MISMATCH';
+  else if(f.operation==='evaluate'&&f.evaluation_hardware&&!calibration)code='EVALUATION_PREFLIGHT_REQUIRED';
   else if(m.fusion_opt_in!==1)code='FUSION_DISABLED';
   else if(busy)code='DEVICE_BUSY';
   else if(!fresh(m.ram_sample_age_ms)||(f.backend==='cuda'&&!fresh(m.gpu_sample_age_ms)))code='TELEMETRY_STALE';

@@ -146,20 +146,46 @@ pub fn memory_profile(manifest: &Value, observed: &Value) -> Result<Value> {
     if !manifest["runtime_evidence"].is_null() {
         profile["runtime_fingerprint"] = manifest["runtime_evidence"]["fingerprint"].clone();
     }
+    if let Some(binding) = manifest.get("evaluation_hardware") {
+        if backend != "cuda" || !valid_cuda_hardware(binding) {
+            return Err(error(
+                ErrorCode::InvalidSchema,
+                "invalid signed evaluation hardware",
+            ));
+        }
+        profile["hardware"] = binding.clone();
+    }
     Ok(profile)
 }
 
+pub fn cuda_hardware(uuid: &str) -> Option<Value> {
+    let normalized = uuid
+        .strip_prefix("GPU-")
+        .unwrap_or(uuid)
+        .to_ascii_lowercase();
+    uuid_shape(&normalized)
+        .then(|| json!({"version":1,"cuda_uuid_sha256":sha256(normalized.as_bytes())}))
+}
+
+pub fn valid_cuda_hardware(binding: &Value) -> bool {
+    binding.as_object().is_some_and(|o| o.len() == 2)
+        && binding["version"] == 1
+        && digest(&binding["cuda_uuid_sha256"]).is_some()
+}
+
 fn uuid(value: &Value) -> bool {
-    value.as_str().is_some_and(|id| {
-        id.len() == 36
-            && id.bytes().enumerate().all(|(i, c)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    c == b'-'
-                } else {
-                    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
-                }
-            })
-    })
+    value.as_str().is_some_and(uuid_shape)
+}
+
+fn uuid_shape(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        })
 }
 
 pub fn verify_assignment(
@@ -646,6 +672,8 @@ pub fn verify_calibration(
         || digest(&p["model_sha256"]).is_none()
         || Mode::parse(&p["evaluation"]["mode"]).is_none()
         || !matches!(p["backend"].as_str(), Some("cuda" | "mlx"))
+        || p.get("hardware")
+            .is_some_and(|binding| p["backend"] != "cuda" || !valid_cuda_hardware(binding))
         || normal_runtime(&p["runtime"]).is_none()
         || at > now.get().saturating_add(2000)
         || until <= now.get()

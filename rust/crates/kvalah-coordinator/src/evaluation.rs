@@ -495,6 +495,7 @@ impl Coordinator {
                     if let Some(encoded) = row
                         && let Ok(proof) = contract::verify_calibration(encoded.as_bytes(), &key, device.as_str(), at.try_into()?)
                         && proof.id() == *id
+                        && proof.record()["profile"]["hardware"] == d.caps["evaluation_hardware"]
                     {
                         matched.push(id);
                     }
@@ -619,6 +620,12 @@ impl Coordinator {
             }
             let l = own(tx, &id, &device, session, at, false)?;
             let a = verify(&l, &id, &device, &identity)?;
+            if a.manifest()["evaluation_hardware"] != d.caps["evaluation_hardware"] {
+                return Err(err(
+                    ErrorCode::RuntimeMismatch,
+                    "evaluation hardware changed during lease",
+                ));
+            }
             let progress = a.progress(&body)?;
             let rows = progress["rows"].as_u64().unwrap_or_default();
             let saved = l.progress["rows"].as_u64().unwrap_or_default();

@@ -509,6 +509,11 @@ fn make_config(
     f["dataset_id"] = json!(input.dataset_id);
     f["split"] = json!(input.split);
     f["runtime_evidence"] = runtime.clone();
+    if input.backend == Backend::Cuda
+        && let Some(binding) = registered.device.caps.get("evaluation_hardware")
+    {
+        f["evaluation_hardware"] = binding.clone();
+    }
     if input.split == Split::Validation {
         f["validation_sha256"] = f["rows_sha256"].clone();
     }

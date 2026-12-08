@@ -125,6 +125,7 @@ export function createEvaluationService({coord,registry,queue,readDatasetSplit,l
       ...(split==='validation'?{validation_sha256:rows_sha256}:{}),...(runtime?{split,rows_sha256,runtime_evidence:runtime}:{}),
       expected_rows:rows.length,expected_supervised_tokens:tokens,context:manifest.max_length,adapter_schema:expert?candidateSpec(expert):null,
       footprint:{model_bytes,width,intermediate,vocab,adapter_bytes:expert?.bytes??0},artifacts};
+    if(f.backend==='cuda'&&device.capabilities.evaluation_hardware)f.evaluation_hardware=device.capabilities.evaluation_hardware;
     return {...f,memory_profile:evaluationProfile(f,device.capabilities.runtime)};
   }
 

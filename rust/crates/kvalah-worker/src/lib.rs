@@ -1100,6 +1100,14 @@ impl Worker {
                     lane.heartbeat(&mut report, runtime, sample, state.governor.policy());
                 } else {
                     report["capabilities"] = json!({"backend":model.backend,"preflight_ok":false,"fusion_evaluation_v1":false});
+                    if let Some(binding) = state
+                        .runtime
+                        .as_ref()
+                        .and_then(|runtime| runtime.cuda_uuid.as_deref())
+                        .and_then(kvalah_fusion::evaluation::cuda_hardware)
+                    {
+                        report["capabilities"]["evaluation_hardware"] = binding;
+                    }
                     report["status"]["eligible"] = json!(false);
                 }
             }

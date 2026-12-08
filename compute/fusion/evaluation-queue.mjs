@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {canonicalJSON,hashJSON} from '../protocol/hash.mjs';
+import {canonicalJSON,hashJSON,isHex64} from '../protocol/hash.mjs';
 import {fail} from '../protocol/errors.mjs';
 import {verifyJSON} from '../protocol/sign.mjs';
 import {readStoredPart} from './stream.mjs';
@@ -162,20 +162,40 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       if(input.protocol_version!==EVALUATION_VERSION||input.consent!==true)return {task:null};
       const snapshot=findDevice(device);
       if(snapshot?.capabilities?.fusion_evaluation_v1!==true)return {task:null};
+      const ids=input.calibration_ids;
+      if(ids!==undefined&&(!Array.isArray(ids)||ids.length>16||!ids.every(isHex64)))
+        fail('INVALID_SCHEMA','invalid Evaluation preflight identities');
       return transaction(()=>{
+        const response=value=>{
+          if(!ids)return value;
+          const query=db.prepare('SELECT envelope FROM fusion_evaluation_calibrations_v1 WHERE id=? AND device=? AND trusted_at>0 AND trusted_at<=?');
+          const approved=ids.filter(id=>{
+            const row=query.get(id,device,now());
+            if(!row)return false;
+            const proof=parse(row.envelope);
+            if(proof.record.expires_at<=now())return false;
+            const checked=verifyEvaluationCalibration(proof,{device,publicKey:d.public_key,at:now()});
+            return checked.id===id&&hashJSON(checked.record.profile.hardware??null)===hashJSON(snapshot.capabilities.evaluation_hardware??null);
+          });
+          return {...value,approved_calibration_ids:approved};
+        };
         expire();
         const old=db.prepare(`SELECT * FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED'`).get(device);
         if(old){
-          if(old.session===d.session_id)return {task:null};
+          if(old.session===d.session_id)return response({task:null});
           if(controls.restart(old.id,'SESSION_SUPERSEDED'))releaseLease(old,'RESTART_REQUIRED','SESSION_SUPERSEDED',false);
           else releaseLease(old,'EXPIRED','SESSION_SUPERSEDED',true);
         }
-        const row=db.prepare(`SELECT * FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED' ORDER BY created,rowid LIMIT 1`).get(device);
-        if(!row)return {task:null};
+        const row=db.prepare(`SELECT * FROM fusion_evaluation_runs_v1 WHERE device=? AND status='QUEUED'
+          ORDER BY CASE WHEN ? AND json_extract(config,'$.operation')='preflight' THEN 0 ELSE 1 END,created,rowid LIMIT 1`).get(device,ids?1:0);
+        if(!row)return response({task:null});
         const config=parse(row.config);
-        if(config.backend!==input.backend||config.model_sha256!==input.model_sha256)return {task:null,decision:{code:'MODEL_DIGEST_MISMATCH'}};
+        if(config.backend!==input.backend||config.model_sha256!==input.model_sha256)return response({task:null,decision:{code:'MODEL_DIGEST_MISMATCH'}});
+        if(input.evaluation_context!==undefined&&config.context!==input.evaluation_context)return response({task:null,decision:{code:'CONTEXT_UNSUPPORTED'}});
         const decision=assess(config,input.available_bytes);
-        if(decision.code)return {task:null,decision};
+        if(decision.code)return response({task:null,decision});
+        if(ids&&config.operation==='evaluate'&&!ids.includes(decision.required.calibration_id))
+          return response({task:null,decision:{code:'EVALUATION_PREFLIGHT_REQUIRED'}});
         const id=randomUUID(),at=now(),expiry=at+LEASE_MS,expiration=at+DEADLINE_MS;
         const f={...config,kind:'evaluation-only',protocol_version:EVALUATION_VERSION,assignment_id:id,evaluation_id:row.id,
           lease_expires_at:expiry,expiration,memory_requirements:decision.required};
@@ -186,7 +206,7 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
           canonicalJSON({phase:'DOWNLOADING',rows:0,pass:null}));
         if(f.runtime_evidence)controls.create(id,device,'evaluation');
         db.prepare(`UPDATE fusion_evaluation_runs_v1 SET status='RUNNING',assignment=?,reason=NULL,updated=? WHERE id=?`).run(id,at,row.id);
-        return {task:envelope,public_key:registry.publicKey};
+        return response({task:envelope,public_key:registry.publicKey});
       });
     },
     status(device,id,session){
@@ -219,6 +239,8 @@ export function createEvaluationQueue(registry,{now=Date.now,devices,authDevice,
       if(terminalControl(control?.state)){activeDevice(device,input.session_id);return {expires:saved.expiry,control};}
       const {lease}=own(device,id,input.session_id);
       const f=parse(lease.envelope).manifest,progress=evaluationProgress(f,input);
+      if(hashJSON(f.evaluation_hardware??null)!==hashJSON(findDevice(device)?.capabilities?.evaluation_hardware??null))
+        fail('RUNTIME_MISMATCH','evaluation hardware changed during lease');
       const old=parse(lease.progress);
       const expires=Math.min(now()+LEASE_MS,lease.deadline);
       db.prepare('UPDATE fusion_evaluation_leases_v1 SET expiry=?,progress=? WHERE id=?')

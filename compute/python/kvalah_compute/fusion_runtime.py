@@ -237,6 +237,7 @@ def acquire(msg,permit,emit,*,stage=None,cuda_memory_probe=False):
     model=checked_path(paths["model_dir"])
     signature=(mode,str(model.resolve()),msg["model_files_digest"])
     warm=_resident is not None and _resident[0]==signature
+    observed_evaluation = msg.get("evaluation_phase_telemetry") == 1
     # In a cold CUDA memory probe the loader always checks the full digest.
     # Charge the GPU permit from placement onward. CPU hashing has already
     # acquired Desktop ownership, and sampling/cancellation stay active.
@@ -256,13 +257,16 @@ def acquire(msg,permit,emit,*,stage=None,cuda_memory_probe=False):
             if q.get("bits")!=4 or q.get("group_size")!=64 or q.get("mode","affine")!="affine":
                 raise SidecarError("MODEL_UNVERIFIED","evaluation requires affine MLX 4-bit g64")
     if not warm:
-        if msg.get("evaluation_mode"):
+        if msg.get("evaluation_mode") and not observed_evaluation:
             permit(cid,0)
         if mode=="mlx":
             from .fusion_mlx import MLXFusion
-            backend=MLXFusion(model)
+            if observed_evaluation:
+                permit(cid,0)
+            with stage("load_weights_and_device_placement"):
+                backend=MLXFusion(model)
         else:
-            before_load = (lambda: permit(cid,0)) if defer_permit else None
+            before_load = (lambda: permit(cid,0)) if defer_permit or observed_evaluation else None
             backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu",
                                 stage=stage,permit_load=before_load)
         _resident=(signature,backend)

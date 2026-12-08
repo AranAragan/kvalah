@@ -212,8 +212,16 @@ pub fn assess(
         < f["context"].as_u64().expect("validated context")
     {
         Some("CONTEXT_UNSUPPORTED")
-    } else if c["runtime"] != f["memory_profile"]["runtime"] || !exact_runtime {
+    } else if c["runtime"] != f["memory_profile"]["runtime"]
+        || !exact_runtime
+        || f["evaluation_hardware"] != c["evaluation_hardware"]
+    {
         Some("RUNTIME_MISMATCH")
+    } else if f["operation"] == "evaluate"
+        && !f["evaluation_hardware"].is_null()
+        && calibration_id.is_none()
+    {
+        Some("EVALUATION_PREFLIGHT_REQUIRED")
     } else if m["fusion_opt_in"] != 1 {
         Some("FUSION_DISABLED")
     } else if busy {

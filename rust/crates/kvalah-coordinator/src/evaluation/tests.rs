@@ -747,6 +747,97 @@ fn calibration(f: &Value, at: u64) -> Value {
         "recorded_at":at,"expires_at":at+120_000})
 }
 
+#[tokio::test]
+async fn cuda_calibration_cannot_admit_a_different_uuid_or_use_legacy_measurements() {
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = Profile::create(
+        &temp.path().join("cuda-binding"),
+        kvalah_storage::Backend::Rust,
+    )
+    .unwrap();
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let now = clock.clone();
+    let app = Coordinator::open(
+        profile,
+        signer(32),
+        Arc::new(move || now.load(Ordering::Acquire)),
+    )
+    .await
+    .unwrap();
+    let model = sha256(b"synthetic official model digest");
+    catalog(&app, model).await;
+    app.enable_fusion_evaluation().await.unwrap();
+    let mut w = worker(&app, 43, clock, model).await;
+    let first = contract::cuda_hardware("00000000-0000-0000-0000-00000000000a").unwrap();
+    let second = contract::cuda_hardware("00000000-0000-0000-0000-00000000000b").unwrap();
+
+    for hardware in [None, Some(first.clone())] {
+        if let Some(binding) = hardware {
+            w.caps["evaluation_hardware"] = binding;
+        }
+        w.heartbeat(&app).await;
+        if !w.caps["evaluation_hardware"].is_null() {
+            let denied = app
+                .start_evaluation(config(&w, "evaluate", "validation"))
+                .await
+                .unwrap_err();
+            assert!(
+                denied.message.contains("EVALUATION_PREFLIGHT_REQUIRED"),
+                "{denied}"
+            );
+        }
+        app.start_evaluation(config(&w, "preflight", "validation"))
+            .await
+            .unwrap();
+        let a = w.claim(&app).await["task"]["manifest"].clone();
+        assert_eq!(
+            a["memory_profile"]["hardware"],
+            w.caps["evaluation_hardware"]
+        );
+        let record = calibration(&a, app.now());
+        let hash = sha256(&canonical(&record).unwrap());
+        let id = a["assignment_id"].as_str().unwrap();
+        let ack = w
+            .call(
+                &app,
+                "POST",
+                &format!("{ROOT}/{id}/receipt"),
+                json!({"session_id":w.session,"envelope":w.signed(record)}),
+            )
+            .await;
+        assert_eq!(ack["status"], "COMPLETE");
+        app.trust_evaluation_calibration(hash, true).await.unwrap();
+    }
+    app.start_evaluation(config(&w, "evaluate", "validation"))
+        .await
+        .unwrap();
+    let a = w.claim(&app).await["task"]["manifest"].clone();
+    assert_eq!(a["evaluation_hardware"], first);
+    assert!(a["memory_requirements"]["calibration_id"].is_string());
+    let id = a["assignment_id"].as_str().unwrap();
+    w.caps["evaluation_hardware"] = second;
+    w.heartbeat(&app).await;
+    w.fail(
+        &app,
+        "POST",
+        &format!("{ROOT}/{id}/renew"),
+        json!({"session_id":w.session,"phase":"DOWNLOADING","rows":0}),
+        ErrorCode::RuntimeMismatch,
+    )
+    .await;
+    app.control_evaluation(id.into(), w.id.clone(), "cancel".into())
+        .await
+        .unwrap();
+    let denied = app
+        .start_evaluation(config(&w, "evaluate", "validation"))
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("EVALUATION_PREFLIGHT_REQUIRED"),
+        "{denied}"
+    );
+}
+
 fn receipt(f: &Value) -> Value {
     let keys = [
         "assignment_id",

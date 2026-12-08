@@ -5,7 +5,7 @@ import {hashJSON} from '../protocol/hash.mjs';
 import {signJSON} from '../protocol/sign.mjs';
 import {PINNED} from '../registry.mjs';
 import {availableVram,validSampleAge} from '../fusion/admission.mjs';
-import {checkEvaluationAssignment,evaluationMemoryFit,evaluationRowsHash,evaluationSplit,EVALUATION_FEATURE,EVALUATION_VERSION} from '../fusion/evaluation-protocol.mjs';
+import {checkEvaluationAssignment,cudaEvaluationHardware,evaluationMemoryFit,evaluationRowsHash,evaluationSplit,EVALUATION_FEATURE,EVALUATION_VERSION} from '../fusion/evaluation-protocol.mjs';
 import {terminalControl} from '../fusion/assignment-control.mjs';
 import {runtimeIdentity} from '../fusion/unified-memory.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
@@ -83,6 +83,8 @@ export function createRemoteEvaluationWorker({stateDir,scope,client,outbox,ident
     if(!reply.task)return false;
     const f=checkEvaluationAssignment(verifyEnvelope(reply.task,reply.public_key),
       {device:identity.device_id,backend:runtime.backend,model:runtime.files_digest,runtime:capabilities().runtime,at:serverNow()});
+    if(f.evaluation_hardware&&hashJSON(f.evaluation_hardware)!==hashJSON(cudaEvaluationHardware(capabilities().cuda_device_uuid)))
+      throw new ComputeError('RUNTIME_MISMATCH','evaluation calibration belongs to a different CUDA device');
     const pinned=PINNED[runtime.profile_id]?.['cuda-nf4'];
     if(!pinned||f.source_repo!==pinned.source_repo||f.model_provenance.source_repo!==pinned.source_repo||
       f.source_revision!==pinned.source_revision||f.model_variant!==runtime.variant_id)

@@ -89,6 +89,13 @@ impl NativeLane {
             "unified_memory":self.model.backend==Backend::Mlx,"runtime":evidence["runtime"],
             "runtime_check":{"evidence":evidence,"app_version":evidence["runtime"]["kvalah"],"checked_at":runtime.checked_ms},
             "variants":[{"profile_id":"ministral3b-ffa-r8-v1","variant_id":self.model.variant(),"files_digest":self.model.files_digest}]});
+        if let Some(binding) = runtime
+            .cuda_uuid
+            .as_deref()
+            .and_then(kvalah_fusion::evaluation::cuda_hardware)
+        {
+            report["capabilities"]["evaluation_hardware"] = binding;
+        }
         let metrics = sample.metrics(policy, wall_ms());
         if let (Some(target), Some(items)) =
             (report["metrics"].as_object_mut(), metrics.as_object())
@@ -126,7 +133,13 @@ impl NativeLane {
             .as_ref()
             .filter(|_| state.runtime_fresh(wall_ms()))
             .ok_or_else(invalid)?;
+        let hardware = runtime
+            .cuda_uuid
+            .as_deref()
+            .and_then(kvalah_fusion::evaluation::cuda_hardware);
         if claims["runtime_evidence"] != runtime.evidence
+            || (self.model.backend == Backend::Cuda && hardware.is_none())
+            || claims["evaluation_hardware"] != hardware.unwrap_or(Value::Null)
             || claims["model_variant"] != self.model.variant()
             || claims["source_repo"] != MODEL_REPO
             || claims["source_revision"] != MODEL_REVISION
@@ -170,6 +183,7 @@ struct Lease {
     session: SessionId,
     expires: Mutex<(u64, Instant)>,
     progress: Mutex<Value>,
+    compute: Mutex<Option<ResourcePermit>>,
     stop: CancellationToken,
     reachable: AtomicBool,
 }
@@ -195,6 +209,7 @@ impl Lease {
             session: session.clone(),
             expires: Mutex::new((expires, deadline)),
             progress: Mutex::new(json!({"phase":"DOWNLOADING","rows":0})),
+            compute: Mutex::new(None),
             stop: worker.native_evaluation_stop.child_token(),
             reachable: AtomicBool::new(true),
         }
@@ -229,6 +244,11 @@ struct Observations {
     initial: Vec<u64>,
     minimum: Vec<u64>,
     governor_events: Vec<Value>,
+    verification_ms: u64,
+    placement_ms: u64,
+    gpu_operation_ms: u64,
+    duty_wait_ms: u64,
+    rows: u64,
 }
 
 impl Observations {
@@ -237,6 +257,11 @@ impl Observations {
             initial: Vec::new(),
             minimum: Vec::new(),
             governor_events: Vec::new(),
+            verification_ms: 0,
+            placement_ms: 0,
+            gpu_operation_ms: 0,
+            duty_wait_ms: 0,
+            rows: 0,
         }
     }
 
@@ -252,6 +277,92 @@ impl Observations {
         self.initial.push(available);
         self.minimum.push(available);
         Ok(())
+    }
+
+    fn row(&mut self, event: &Value, plan: &Value) -> Result<u64> {
+        let preflight = plan["operation"] == "preflight";
+        let passes: &[&str] = match plan["evaluation_mode"].as_str() {
+            Some("bare") => &["bare"],
+            Some("candidate") => &["candidate"],
+            Some("paired") => &["candidate", "bare"],
+            _ => return Err(invalid()),
+        };
+        let rows_per_pass = if preflight {
+            1
+        } else {
+            field::<u64>(&plan["expected_rows"])?
+        };
+        let rows_in_group = rows_per_pass * passes.len() as u64;
+        let row = field::<u64>(&event["rows"])?;
+        if row == 0 || row > rows_in_group {
+            return Err(invalid());
+        }
+        let residency = if preflight {
+            self.initial.len().checked_sub(1).ok_or_else(invalid)? as u64
+        } else {
+            0
+        };
+        let pass = row
+            .checked_sub(1)
+            .and_then(|row| passes.get((row / rows_per_pass) as usize));
+        let global = row + residency * rows_in_group;
+        if global != self.rows + 1 || pass.is_none_or(|pass| event["pass"] != *pass) {
+            return Err(invalid());
+        }
+        self.rows = global;
+        Ok(global)
+    }
+
+    fn timing(&self) -> Value {
+        json!({"verification_wall_ms":self.verification_ms,"placement_wall_ms":self.placement_ms,
+            "charged_gpu_operation_ms":self.gpu_operation_ms,"duty_wait_ms":self.duty_wait_ms})
+    }
+}
+
+struct Timeline {
+    stage: &'static str,
+    since: Instant,
+    progress: Instant,
+    residency: &'static str,
+    pass: Value,
+}
+
+impl Timeline {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            stage: "VERIFYING_RUNTIME",
+            since: now,
+            progress: now,
+            residency: "cold",
+            pass: Value::Null,
+        }
+    }
+
+    fn enter(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        if self.stage != stage {
+            self.stage = stage;
+            self.since = now;
+        }
+        self.progress = now;
+    }
+
+    fn snapshot(
+        &self,
+        lease: &Lease,
+        rows: u64,
+        remaining: u64,
+        wait: u64,
+        pending: Option<u64>,
+    ) -> Value {
+        let phase = self.stage;
+        let online = lease.reachable.load(Ordering::Acquire);
+        json!({"phase":phase,"residency":self.residency,"pass":self.pass,"rows":rows,
+            "stage_elapsed_ms":self.since.elapsed().as_millis() as u64,
+            "last_progress_age_ms":self.progress.elapsed().as_millis() as u64,
+            "remaining_lease_ms":remaining,"remaining_duty_wait_ms":wait,"pending_permit":pending,
+            "wait_reason":if !online {Some("RENEW_UNCONFIRMED")} else if wait>0 && pending.is_some() {Some("GPU_DUTY_CYCLE")} else {None}})
     }
 }
 
@@ -287,11 +398,22 @@ impl Worker {
                 .runtime
                 .as_ref()
                 .filter(|_| state.runtime_fresh(wall_ms()))
-                .map(|runtime| runtime.evidence["fingerprint"].clone())
+                .map(|runtime| {
+                    (
+                        runtime.evidence["fingerprint"].clone(),
+                        runtime
+                            .cuda_uuid
+                            .as_deref()
+                            .and_then(kvalah_fusion::evaluation::cuda_hardware),
+                    )
+                })
         };
-        let Some(fingerprint) = present else {
+        let Some((fingerprint, hardware)) = present else {
             return Ok(Vec::new());
         };
+        if lane.model.backend == Backend::Cuda && hardware.is_none() {
+            return Ok(Vec::new());
+        }
         let history = self.calibration_history()?;
         Ok(history
             .into_iter()
@@ -306,6 +428,7 @@ impl Worker {
                 let record = proof.record();
                 let profile = &record["profile"];
                 (record["runtime_evidence"]["fingerprint"] == fingerprint
+                    && profile.get("hardware") == hardware.as_ref()
                     && profile["backend"] == lane.model.backend_name()
                     && profile["model_sha256"]
                         .as_str()?
@@ -562,67 +685,24 @@ impl Worker {
             .await?;
         let expires = self.evaluation_expiry(&ack, f)?;
         let lease = Lease::new(self, session, expires);
-        let permit = {
-            // Stage on the same disk/transport schedule as signed downloads.
-            // The original lease bounds waiting for the FIFO slot.
-            let remaining = Duration::from_millis(lease.remaining(self)?);
-            let _slot = tokio::time::timeout(remaining, self.transfer_slot(&lease.stop))
-                .await
-                .map_err(|_| {
-                    failure(
-                        ErrorCode::LeaseExpired,
-                        "Evaluation expired while waiting for disk admission",
-                    )
-                })??;
-            let sample = self.evaluation_sample(lane)?;
-            let requirements = &f["memory_requirements"];
-            sample.admit(
-                &self.config.policy,
-                field(&requirements["ram_bytes"])?,
-                field(&requirements["vram_bytes"])?,
-            )?;
-            self.install_sensors(sample.sensors);
-            lease.remaining(self)?;
-            let disk = self.store.evaluation_volume_available()?;
-            let permit = self.reserve_evaluation(f, id, expires, lane.model.max_context, disk)?;
-            let reserved = tokio::task::spawn_blocking({
-                let outbox = outbox.clone();
-                let binding = reservation.clone();
-                let now = self.remote.now();
-                move || {
-                    outbox.reserve_evaluation(&binding, now)?;
-                    outbox.mark_evaluation_running(&binding)
-                }
-            })
-            .await
-            .map_err(|_| {
-                failure(
-                    ErrorCode::Unavailable,
-                    "Evaluation outbox reservation stopped",
-                )
-            })
-            .and_then(|result| result.map_err(Into::into));
-            if let Err(error) = reserved {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .governor
-                    .release_quiesced(&permit);
-                return Err(error);
-            }
-            permit
-        };
         let (result, ()) = tokio::join!(
             async {
-                let result = self
-                    .native_evaluation_work(lane, job, id, session, &lease, &permit)
-                    .await;
+                let result = async {
+                    let disk = self
+                        .reserve_native_receipt(job, &lease, reservation.clone())
+                        .await?;
+                    self.native_evaluation_work(lane, job, id, session, &lease, disk)
+                        .await
+                }
+                .await;
                 lease.stop.cancel();
                 result
             },
             self.keep_evaluation(job, id, session, &lease),
         );
-        if self.snapshot().python_pid.is_none() {
+        if self.snapshot().python_pid.is_none()
+            && let Some(permit) = lease.compute.lock().unwrap().take()
+        {
             self.state
                 .lock()
                 .unwrap()
@@ -630,6 +710,7 @@ impl Worker {
                 .release_quiesced(&permit);
         }
         let (measured, observations) = result?;
+        self.phase("SAVING_RECEIPT", Some(id.to_string()));
         let record = native_record(
             job,
             measured,
@@ -638,6 +719,39 @@ impl Worker {
             self.remote.now(),
         )?;
         self.journal_evaluation(outbox, job, id, record, &reservation)
+    }
+
+    async fn reserve_native_receipt(
+        &self,
+        job: &Assignment,
+        lease: &Lease,
+        binding: EvaluationReservation,
+    ) -> Result<u64> {
+        self.phase("WAITING_DATA", Some(binding.assignment_id.to_string()));
+        let _slot = self.transfer_slot(&lease.stop).await?;
+        lease.remaining(self)?;
+        let outbox = self.evaluation_outbox.as_ref().ok_or_else(invalid)?.clone();
+        let required = field::<u64>(&job.manifest()["memory_requirements"]["disk_bytes"])?;
+        let disk = self.store.evaluation_volume_available()?;
+        if disk < required {
+            return Err(failure(
+                ErrorCode::DiskSpace,
+                "Evaluation staging volume lacks signed headroom",
+            ));
+        }
+        let now = self.remote.now();
+        tokio::task::spawn_blocking(move || {
+            outbox.reserve_evaluation(&binding, now)?;
+            outbox.mark_evaluation_running(&binding)
+        })
+        .await
+        .map_err(|_| {
+            failure(
+                ErrorCode::Unavailable,
+                "Evaluation outbox reservation stopped",
+            )
+        })??;
+        Ok(disk)
     }
 
     async fn keep_evaluation(
@@ -653,21 +767,39 @@ impl Worker {
                 _ = tokio::time::sleep(Duration::from_millis((remaining / 3).clamp(100, 8_000))) => {}
             }
             let mut progress = lease.progress.lock().unwrap().clone();
-            self.lane_update(|role| role.progress = Some(progress.clone()));
             progress["session_id"] = json!(session);
-            let renewed = self
-                .remote
-                .post(&format!("{BASE}/{id}/renew"), progress, &lease.stop)
-                .await;
+            let Ok(left) = lease.remaining(self) else {
+                break;
+            };
+            let target = format!("{BASE}/{id}/renew");
+            let Ok(renewed) = tokio::time::timeout(
+                Duration::from_millis(left),
+                self.remote.post(&target, progress, &lease.stop),
+            )
+            .await
+            else {
+                break;
+            };
             match renewed {
                 Ok(reply) => match self.evaluation_expiry(&reply, job.manifest()) {
-                    Ok(expires) => {
+                    Ok(expires) if lease.remaining(self).is_ok() => {
                         let duration =
                             Duration::from_millis(expires.saturating_sub(self.remote.now()));
+                        let local = lease.compute.lock().unwrap();
+                        if let Some(permit) = local.as_ref() {
+                            let at = self.moment();
+                            if !self.state.lock().unwrap().governor.renew_resources(
+                                permit,
+                                at,
+                                at.monotonic_ms + duration.as_millis().min(120_000) as u64,
+                            ) {
+                                break;
+                            }
+                        }
                         *lease.expires.lock().unwrap() = (expires, Instant::now() + duration);
                         lease.reachable.store(true, Ordering::Release);
                     }
-                    Err(_) => break,
+                    _ => break,
                 },
                 Err(error)
                     if matches!(
@@ -690,7 +822,7 @@ impl Worker {
         id: &AssignmentId,
         session: &SessionId,
         lease: &Lease,
-        permit: &ResourcePermit,
+        disk: u64,
     ) -> Result<(Value, Observations)> {
         let scratch = kvalah_platform::private_tempdir()
             .map_err(|_| failure(ErrorCode::DiskSpace, "Cannot stage native evaluation"))?;
@@ -698,17 +830,43 @@ impl Worker {
         tokio::fs::create_dir(&directory)
             .await
             .map_err(|_| failure(ErrorCode::DiskSpace, "Cannot create evaluation directory"))?;
+        self.phase("STAGING", Some(id.to_string()));
         self.stage_evaluation(job, id, session, lease, &directory)
             .await?;
-        lease.remaining(self)?;
+        let requirements = &job.manifest()["memory_requirements"];
+        let sample = self.evaluation_sample(lane)?;
+        sample.admit(
+            &self.config.policy,
+            field(&requirements["ram_bytes"])?,
+            field(&requirements["vram_bytes"])?,
+        )?;
+        self.install_sensors(sample.sensors);
+        let permit = {
+            let mut current = lease.compute.lock().unwrap();
+            lease.remaining(self)?;
+            if !lease.reachable.load(Ordering::Acquire) {
+                return Err(failure(
+                    ErrorCode::Paused,
+                    "Evaluation authority has not confirmed renewal",
+                ));
+            }
+            let expires = lease.expires.lock().unwrap().0;
+            let permit =
+                self.reserve_evaluation(job.manifest(), id, expires, lane.model.max_context, disk)?;
+            *current = Some(permit.clone());
+            permit
+        };
         self.phase("EVALUATING", Some(id.to_string()));
         lease.phase("LOADING_MODEL");
+        self.lane_update(|role| {
+            role.progress = Some(json!({"phase":"VERIFYING_RUNTIME","rows":0}))
+        });
         let python = self
             .native_evaluation_supervisor(lane, scratch.path().to_path_buf())
             .await?;
         self.state.lock().unwrap().snapshot.evaluation_invocations += 1;
         let result = self
-            .evaluate_with(&python, lane, job, lease, permit, &directory)
+            .evaluate_with(&python, lane, job, lease, &permit, &directory)
             .await;
         self.finish_python(python).await?;
         result
@@ -724,15 +882,29 @@ impl Worker {
     ) -> Result<()> {
         let f = job.manifest();
         for artifact in f["artifacts"].as_array().ok_or_else(invalid)? {
-            let _slot = self.transfer_slot(&lease.stop).await?;
-            lease.remaining(self)?;
-
             let (slot, name) = evaluation_artifact(&artifact["kind"])?;
             let layout: StreamLayout = field(
                 &json!({"sha256":artifact["sha256"],"bytes":artifact["bytes"],
                 "chunk_bytes":artifact["chunk_bytes"],"parts":artifact["parts"]}),
             )?;
             let bytes = layout.bytes;
+            let buffer = kvalah_storage::delivery::part_buffer_bytes(layout.chunk_bytes.min(bytes));
+            let permit = {
+                let mut local = lease.compute.lock().unwrap();
+                let permit = self.staging_memory_permit(crate::execution::TrainingDemand {
+                    job: id.as_str(),
+                    backend: Backend::Mock,
+                    model: None,
+                    context: 0,
+                    ram: buffer,
+                    disk: 0,
+                    traffic: 0,
+                    remaining_ms: lease.remaining(self)?,
+                })?;
+                *local = Some(permit.clone());
+                permit
+            };
+            let staged = async {
             let file = self
                 .receive_artifact(
                     layout.clone(),
@@ -767,6 +939,18 @@ impl Worker {
             out.flush().await.map_err(disk)?;
             out.sync_all().await.map_err(disk)?;
             self.retire_artifact(&layout, slot, 32 << 30).await;
+            Ok::<(), crate::WorkerError>(())
+            }.await;
+            {
+                let mut local = lease.compute.lock().unwrap();
+                self.state
+                    .lock()
+                    .unwrap()
+                    .governor
+                    .release_quiesced(&permit);
+                *local = None;
+            }
+            staged?;
         }
         Ok(())
     }
@@ -780,7 +964,9 @@ impl Worker {
         permit: &ResourcePermit,
         directory: &std::path::Path,
     ) -> Result<(Value, Observations)> {
+        let verification_started = Instant::now();
         let checked = self.checked_probe(python, &lease.stop).await?;
+        let initial_verification = verification_started.elapsed().as_millis() as u64;
         let assigned = job.manifest();
         if checked.evidence != assigned["runtime_evidence"]
             || self
@@ -808,10 +994,15 @@ impl Worker {
         let mut refresh_sample = Instant::now();
         let mut request = python.begin_native_evaluation(directory, assigned)?;
         let mut output = Observations::new();
+        output.verification_ms = initial_verification;
+        self.account_evaluation_verification(initial_verification)?;
         let mut waiting = None;
         let mut next_permit = Instant::now();
         let mut sent_at = self.moment().monotonic_ms;
         let started = Instant::now();
+        let mut timeline = Timeline::new();
+        let mut publish = Instant::now();
+        let mut waiting_since = None::<Instant>;
         loop {
             let remaining = lease.remaining(self)?;
             if Instant::now() >= refresh_sample {
@@ -830,24 +1021,55 @@ impl Worker {
                 .filter(|e| e["id"] == request.id)
             {
                 match event["type"].as_str() {
-                    Some("permit_request") => waiting = Some(field(&event["step"])?),
-                    Some("evaluation_sample") => {
-                        output.start_sample(available, &event["residency"])?
+                    Some("permit_request") => {
+                        waiting = Some(field(&event["step"])?);
+                        waiting_since = Some(Instant::now());
                     }
+                    Some("evaluation_sample") => {
+                        output.start_sample(available, &event["residency"])?;
+                        timeline.residency = if output.initial.len() == 1 {
+                            "cold"
+                        } else {
+                            "warm"
+                        };
+                        timeline.pass = Value::Null;
+                        timeline.enter("VERIFYING_MODEL");
+                        lease.phase("LOADING_MODEL");
+                    }
+                    Some("evaluation_stage") => timeline.enter(match event["stage"].as_str() {
+                        Some("verification_ms") => "VERIFYING_MODEL",
+                        Some("placement_ms") if timeline.residency == "cold" => "PLACING_MODEL",
+                        _ => return Err(invalid()),
+                    }),
                     Some(kind @ ("evaluation_progress" | "loaded")) => {
-                        if kind == "evaluation_progress" && assigned["operation"] == "evaluate" {
-                            *lease.progress.lock().unwrap() = json!({"phase":"EVALUATING","rows":event["rows"],"pass":event["pass"]});
-                        }
                         let at = self.moment();
                         let elapsed = at.monotonic_ms.saturating_sub(sent_at);
                         let ms = if kind == "evaluation_progress" {
+                            let rows = output.row(&event, assigned)?;
+                            timeline.pass = event["pass"].clone();
+                            timeline.enter("EVALUATING");
+                            *lease.progress.lock().unwrap() =
+                                json!({"phase":"EVALUATING","rows":rows,"pass":event["pass"]});
                             bounded_compute(&event["compute_ms"], elapsed)?
                         } else {
-                            elapsed
+                            timeline.enter("EVALUATING");
+                            let verification = duration_ms(&event["verification_ms"])?;
+                            output.verification_ms += verification;
+                            self.account_evaluation_verification(verification)?;
+                            let placement = bounded_compute(&event["placement_ms"], elapsed)?;
+                            if timeline.residency == "warm" && placement != 0 {
+                                return Err(invalid());
+                            }
+                            output.placement_ms += placement;
+                            placement
                         };
+                        if ms == 0 {
+                            continue;
+                        }
+                        output.gpu_operation_ms += ms;
                         let ledger = {
                             let mut state = self.state.lock().unwrap();
-                            state.governor.account(at, elapsed, ms, 0, 0, None);
+                            state.governor.account(at, ms, ms, 0, 0, None);
                             let rest = state.governor.after_step(ms, sent_at, at)?;
                             if !rest.is_finite() {
                                 return Err(failure(
@@ -876,11 +1098,7 @@ impl Worker {
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();
-                if !state
-                    .governor
-                    .renew_resources(permit, at, at.monotonic_ms + remaining)
-                    || !state.governor.resource_active(permit, at)
-                {
+                if !state.governor.resource_active(permit, at) {
                     return Err(failure(
                         ErrorCode::Paused,
                         "Local Governor withdrew Evaluation permit",
@@ -891,8 +1109,23 @@ impl Worker {
                 Instant::now() >= next_permit && lease.reachable.load(Ordering::Acquire)
             }) {
                 lease.remaining(self)?;
+                if let Some(waiting_since) = waiting_since.take() {
+                    output.duty_wait_ms += next_permit
+                        .saturating_duration_since(waiting_since)
+                        .as_millis() as u64;
+                }
                 request.permit_step(step)?;
                 sent_at = at.monotonic_ms;
+            }
+            if Instant::now() >= publish {
+                let wait = next_permit
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                self.lane_update(|role| {
+                    role.progress =
+                        Some(timeline.snapshot(lease, output.rows, remaining, wait, waiting))
+                });
+                publish = Instant::now() + Duration::from_millis(250);
             }
             tokio::select! {
                 _ = lease.stop.cancelled() => {},
@@ -900,15 +1133,29 @@ impl Worker {
             }
         }
     }
+
+    fn account_evaluation_verification(&self, ms: u64) -> Result<()> {
+        let at = self.moment();
+        let ledger = {
+            let mut state = self.state.lock().unwrap();
+            state.governor.account(at, ms, 0, ms, 0, None);
+            state.governor.ledger().clone()
+        };
+        self.store.save_ledger(&ledger)?;
+        Ok(())
+    }
 }
 
 fn bounded_compute(event: &Value, elapsed: u64) -> Result<u64> {
-    Ok((event
+    Ok(duration_ms(event)?.min(elapsed))
+}
+
+fn duration_ms(event: &Value) -> Result<u64> {
+    Ok(event
         .as_f64()
-        .filter(|n| n.is_finite() && *n >= 0.)
+        .filter(|n| n.is_finite() && (0.0..=7_200_000.0).contains(n))
         .ok_or_else(invalid)?
         .ceil() as u64)
-        .min(elapsed))
 }
 
 fn native_record(
@@ -940,6 +1187,7 @@ fn native_record(
             .collect(),
     );
     record["split"] = json!(job.split());
+    record["phase_timing"] = samples.timing();
     if f["operation"] == "preflight" {
         let rows = measured["samples"]
             .as_array()
@@ -974,4 +1222,38 @@ fn native_record(
         record["governor_events"] = json!(samples.governor_events);
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_rows_advance_across_the_cold_warm_reset() {
+        let plan = json!({"operation":"preflight","evaluation_mode":"paired","expected_rows":372});
+        let mut trace = Observations::new();
+        for (index, residency) in ["cold", "warm"].into_iter().enumerate() {
+            trace.start_sample(10, &json!(residency)).unwrap();
+            assert!(trace.row(&json!({"pass":"bare","rows":1}), &plan).is_err());
+            assert_eq!(
+                trace
+                    .row(&json!({"pass":"candidate","rows":1}), &plan)
+                    .unwrap(),
+                (2 * index + 1) as u64
+            );
+            assert!(
+                trace
+                    .row(&json!({"pass":"candidate","rows":1}), &plan)
+                    .is_err()
+            );
+            assert_eq!(
+                trace.row(&json!({"pass":"bare","rows":2}), &plan).unwrap(),
+                (2 * index + 2) as u64
+            );
+        }
+        assert!(trace.start_sample(10, &json!("warm")).is_err());
+        assert_eq!(duration_ms(&json!(1000.5)).unwrap(), 1001);
+        assert_eq!(bounded_compute(&json!(0), 15_000).unwrap(), 0);
+        assert_eq!(bounded_compute(&json!(75.2), 30).unwrap(), 30);
+    }
 }

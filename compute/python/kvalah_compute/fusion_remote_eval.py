@@ -154,6 +154,7 @@ def _passes(backend, rows, msg, permit, emit, trace, source):
 
 
 def _pass_group(msg, permit, emit, *, residency=None):
+    from contextlib import contextmanager
     from .fusion_runtime import reset_allocator_peak
 
     preflight = residency is not None
@@ -162,16 +163,31 @@ def _pass_group(msg, permit, emit, *, residency=None):
     reset_allocator_peak(msg["backend"])
     backend = None
     model_load_ms = 0.0
+    report_phases = msg.get("evaluation_phase_telemetry") == 1
+    phases = {"verification_ms": 0.0, "placement_ms": 0.0}
+
+    @contextmanager
+    def stage(name):
+        field = "placement_ms" if name == "load_weights_and_device_placement" else "verification_ms"
+        if report_phases:
+            emit({"type": "evaluation_stage", "id": msg["id"], "stage": field})
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            phases[field] += (time.perf_counter() - start) * 1000
 
     def observe(event):
         nonlocal model_load_ms
         if event["type"] == "loaded":
             model_load_ms = event["model_load_s"] * 1000
+            if report_phases:
+                event.update(phases)
         emit(event)
 
     with _trace(required=preflight) as trace:
         try:
-            backend, warm = acquire(msg, permit, observe)
+            backend, warm = acquire(msg, permit, observe, stage=stage)
             if preflight and warm != (residency == "warm"):
                 raise SidecarError("PREFLIGHT_FAILED", "unexpected model residency during evaluation preflight")
             _mark(trace)

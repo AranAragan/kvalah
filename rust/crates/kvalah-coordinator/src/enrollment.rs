@@ -567,6 +567,16 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
     if let Some(uuid) = cuda_uuid(&value["cuda_device_uuid"]) {
         out["cuda_device_uuid"] = json!(uuid);
     }
+    if value["backend"] == "cuda" {
+        let binding = &value["evaluation_hardware"];
+        if kvalah_fusion::evaluation::valid_cuda_hardware(binding) {
+            out["evaluation_hardware"] = binding.clone();
+        } else if let Some(binding) =
+            cuda_uuid(&value["cuda_device_uuid"]).and_then(kvalah_fusion::evaluation::cuda_hardware)
+        {
+            out["evaluation_hardware"] = binding;
+        }
+    }
     if let Some(build) = value["app_build"].as_str().filter(|s| {
         !s.is_empty()
             && s.len() <= 80

@@ -784,7 +784,7 @@ impl Supervisor {
                 "model_files_digest":plan["model_sha256"],"adapter_schema":plan["adapter_schema"],
                 "checkpoint_sha256":plan["checkpoint_sha256"],"dataset_manifest_sha256":plan["dataset_manifest_sha256"],
                 "rows_sha256":plan["rows_sha256"],"expected_rows":rows,"expected_supervised_tokens":tokens,
-                "max_length":context,"split":split,"retain_model":false,"paths":paths}),
+                "max_length":context,"split":split,"retain_model":false,"evaluation_phase_telemetry":1,"paths":paths}),
             PermitMode::Sequence { steps: permits, waiting: false },
         )
     }
