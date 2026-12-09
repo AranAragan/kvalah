@@ -1,5 +1,5 @@
 // Link to the Kvalah Compute Offload service (optional companion, lives in offload/ of this repo).
-// When the service runs (an MCP client such as Codex / Claude Code / Cursor started it, or `kvalah-offload-service`),
+// When the service runs (a compatible MCP client started it, or `kvalah-offload-service`),
 // kvalah joins it as a 'device'-scoped client and LEASES a model slot for every local generation, so chats in
 // kvalah and delegations from cloud agents share one fair queue and one GPU budget instead of competing.
 // No service → nothing changes: lease() returns at once and kvalah runs exactly as before.

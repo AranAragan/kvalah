@@ -5,3 +5,5 @@
 /LICENSE-MIT text eol=lf
 /offload/LICENSE-MIT text eol=lf
 /offload/skill/LICENSE-MIT text eol=lf
+/scripts/package-native-workspace-mac.sh text eol=lf
+/packaging/third-party/workspace-notices/** -text

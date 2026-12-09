@@ -1,6 +1,13 @@
 use super::*;
 use kvalah_governor::Sensors;
 
+pub(super) fn platform_default_policy() -> Policy {
+    Policy {
+        pause_on_games: kvalah_platform::game_supported(),
+        ..Policy::default()
+    }
+}
+
 pub(super) fn activity() -> Sensors {
     let observed = kvalah_platform::host_activity();
     Sensors {
@@ -27,4 +34,30 @@ pub(super) fn require_game(policy: &Policy) -> ApiResult<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_default_matches_host_but_explicit_saved_game_policy_is_preserved() {
+        let default = platform_default_policy();
+        assert_eq!(default.pause_on_games, kvalah_platform::game_supported());
+        assert!(require_game(&default).is_ok());
+        if !kvalah_platform::game_supported() {
+            assert!(activity().game.is_none());
+        }
+        let saved = serde_json::to_vec(&Policy {
+            pause_on_games: true,
+            ..default
+        })
+        .unwrap();
+        let saved: Policy = serde_json::from_slice(&saved).unwrap();
+        assert!(saved.pause_on_games);
+        assert_eq!(
+            require_game(&saved).is_ok(),
+            kvalah_platform::game_supported()
+        );
+    }
 }

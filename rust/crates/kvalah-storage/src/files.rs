@@ -134,8 +134,10 @@ pub(crate) fn replace_retrying(
     bytes: &[u8],
     mut before_retry: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let mut trace =
-        (std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1")).then(std::time::Instant::now);
+    let b09 = std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1");
+    let diagnostics = b09 || std::env::var("KVALAH_STORAGE_DIAGNOSTICS").as_deref() == Ok("1");
+    let started = std::time::Instant::now();
+    let mut trace = b09.then_some(started);
     let mut phases = [0; 4];
     let mut mark = |index: usize| {
         if let Some(previous) = trace.as_mut() {
@@ -145,43 +147,112 @@ pub(crate) fn replace_retrying(
         }
     };
     let temporary = random_name("writing")?;
+    let mut phase = "stage";
+    let mut attempts = 0;
+    let mut last_rename_code = None;
+    let mut rename_class = None;
     let result = (|| {
         let mut file = create_file(dir, &temporary)?;
         file.write_all(bytes).map_err(io_error)?;
         mark(0);
         // The ordered APFS flush is followed by a full sync of the directory
         // on successful publication. Acknowledgement stays after that barrier.
+        phase = "file_sync";
         kvalah_platform::sync_before_atomic_replace(&file).map_err(io_error)?;
         mark(1);
         drop(file);
         // Windows can report access denied while another reader has the target
         // open without sharing delete access. Keep the staged bytes and retry
         // the same confined atomic rename, with a bounded delay.
+        phase = "rename";
         if cfg!(windows) {
             for delay in [4, 8, 16, 32, 64] {
+                attempts += 1;
                 match dir.rename(&temporary, dir, name) {
                     Ok(()) => {
                         mark(2);
+                        phase = "directory_sync";
                         let synced = sync_directory(dir);
                         mark(3);
                         return synced;
                     }
                     Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
-                        if std::env::var("KVALAH_B09_PROFILE").as_deref() == Ok("1") {
+                        last_rename_code = error.raw_os_error();
+                        let class = replacement_conflict(dir, name, &error);
+                        rename_class = Some(class);
+                        #[cfg(windows)]
+                        if diagnostics {
+                            diagnose_rename(
+                                dir,
+                                &temporary,
+                                name,
+                                &error,
+                                attempts,
+                                started.elapsed(),
+                            );
+                        }
+                        if matches!(class, "invalid_target" | "read_only_target") {
+                            return Err(io_error(error));
+                        }
+                        #[cfg(windows)]
+                        if error.raw_os_error() == Some(5) {
+                            let replacement =
+                                match shared_reader_stage(dir, &temporary, name, bytes) {
+                                    Ok((_target, staged)) => {
+                                        before_retry()?;
+                                        kvalah_platform::replace_with_shared_readers(&staged, name)
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                            match replacement {
+                                Ok(()) => {
+                                    rename_class = Some("shared_readers_preserved");
+                                    mark(2);
+                                    phase = "directory_sync";
+                                    let synced = sync_directory(dir);
+                                    mark(3);
+                                    return synced;
+                                }
+                                Err(failure) if diagnostics => {
+                                    report_shared_reader_failure(
+                                        dir,
+                                        name,
+                                        &failure,
+                                        attempts,
+                                        started.elapsed(),
+                                    );
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if b09 {
                             eprintln!(
                                 "{}",
                                 serde_json::json!({"event":"b09_rename_retry","error":error.raw_os_error(),"delay_ms":delay})
                             );
                         }
                     }
-                    Err(error) => return Err(io_error(error)),
+                    Err(error) => {
+                        last_rename_code = error.raw_os_error();
+                        return Err(io_error(error));
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(delay));
                 before_retry()?;
             }
         }
-        dir.rename(&temporary, dir, name).map_err(io_error)?;
+        attempts += 1;
+        dir.rename(&temporary, dir, name).map_err(|error| {
+            last_rename_code = error.raw_os_error();
+            rename_class = Some(replacement_conflict(dir, name, &error));
+            #[cfg(windows)]
+            if diagnostics {
+                diagnose_rename(dir, &temporary, name, &error, attempts, started.elapsed());
+            }
+            io_error(error)
+        })?;
         mark(2);
+        phase = "directory_sync";
         let synced = sync_directory(dir);
         mark(3);
         synced
@@ -202,7 +273,163 @@ pub(crate) fn replace_retrying(
     if result.is_err() {
         let _ = dir.remove_file(&temporary);
     }
+    if (diagnostics || result.is_err()) && (result.is_err() || last_rename_code.is_some()) {
+        let name_hash = Sha256Digest::from_bytes(Sha256::digest(name).into()).to_string();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event":"storage_publication", "operation":"atomic_replace",
+                "record":&name_hash[..16], "phase":phase, "attempts":attempts,
+                "elapsed_us":started.elapsed().as_micros(),
+                "last_rename_os_code":last_rename_code, "rename_class":rename_class,
+                "outcome":if result.is_ok() {"committed"} else {"failed"}
+            })
+        );
+    }
     result
+}
+
+#[cfg(windows)]
+fn shared_reader_stage(
+    dir: &Dir,
+    staged: &str,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<(File, File)> {
+    use cap_std::fs::OpenOptionsExt;
+    use std::os::windows::fs::MetadataExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const SHARE_READ_DELETE: u32 = 0x1 | 0x4;
+    const SHARE_WRITE: u32 = 0x2;
+
+    let open = |entry, access, share| {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .access_mode(access)
+            .share_mode(share)
+            .follow(FollowSymlinks::No);
+        let file = dir.open_with(entry, &options)?.into_std();
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & 0x400 != 0
+            || metadata.permissions().readonly()
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(file)
+    };
+    // A compatible reader shares DELETE. Keep this guard through publication
+    // so a reader that denies DELETE cannot open between the check and rename.
+    let existing = open(
+        name,
+        DELETE | FILE_READ_ATTRIBUTES,
+        SHARE_READ_DELETE | SHARE_WRITE,
+    )?;
+    // Prove the confined stage still contains the bytes flushed earlier. The
+    // share mask denies simultaneous writes to this handle during publication.
+    let mut source = open(staged, DELETE | GENERIC_READ, SHARE_READ_DELETE)?;
+    let mut buffer = [0; 64 * 1024];
+    for expected in bytes.chunks(buffer.len()) {
+        let part = &mut buffer[..expected.len()];
+        source.read_exact(part)?;
+        if part != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    if source.read(&mut buffer[..1])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((existing, source))
+}
+
+#[cfg(windows)]
+fn report_shared_reader_failure(
+    dir: &Dir,
+    name: &str,
+    failure: &io::Error,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) {
+    let hash = Sha256Digest::from_bytes(Sha256::digest(name).into()).to_string();
+    let volume = dir.try_clone().ok().map_or("unknown", |dir| {
+        kvalah_platform::volume_kind(&dir.into_std_file())
+    });
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event":"storage_rename_observation","operation":"shared_reader_replace",
+            "phase":"rename","record":&hash[..16],"raw_os_error":failure.raw_os_error(),
+            "kind":format!("{:?}", failure.kind()),"attempt":attempt,
+            "elapsed_us":elapsed.as_micros(),"volume":volume
+        })
+    );
+}
+
+#[cfg(windows)]
+fn diagnose_rename(
+    dir: &Dir,
+    staged: &str,
+    name: &str,
+    error: &io::Error,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) {
+    use cap_std::fs::OpenOptionsExt;
+    // Open with DELETE access to distinguish a sharing violation from a
+    // denied ACL. The probe never renames or removes either file.
+    let probe = |entry| {
+        let mut options = OpenOptions::new();
+        const DELETE: u32 = 0x0001_0000;
+        options
+            .read(true)
+            .access_mode(DELETE)
+            .follow(FollowSymlinks::No);
+        match dir.open_with(entry, &options) {
+            Ok(_) => serde_json::json!({"state":"opened"}),
+            Err(error) => serde_json::json!({"state":"failed","os_code":error.raw_os_error()}),
+        }
+    };
+    let hash = Sha256Digest::from_bytes(Sha256::digest(name).into()).to_string();
+    let volume = dir.try_clone().ok().map_or("unknown", |dir| {
+        kvalah_platform::volume_kind(&dir.into_std_file())
+    });
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event":"storage_rename_observation","operation":"atomic_replace","phase":"rename",
+            "record":&hash[..16],"raw_os_error":error.raw_os_error(),"attempt":attempt,
+            "elapsed_us":elapsed.as_micros(),"volume":volume,
+            "target_delete_access":probe(name),"staged_delete_access":probe(staged),
+            "classification":replacement_conflict(dir,name,error)
+        })
+    );
+}
+
+fn replacement_conflict(dir: &Dir, name: &str, error: &io::Error) -> &'static str {
+    let metadata = dir.symlink_metadata(name).ok();
+    if let Some(metadata) = metadata {
+        if !metadata.is_file() || metadata.is_symlink() {
+            return "invalid_target";
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return "invalid_target";
+            }
+        }
+        if metadata.permissions().readonly() {
+            return "read_only_target";
+        }
+    }
+    match error.raw_os_error() {
+        Some(32 | 33) if cfg!(windows) => "sharing_or_lock_violation",
+        Some(5) if cfg!(windows) => "access_denied_unclassified",
+        _ => "rename_failed",
+    }
 }
 
 pub(crate) fn stream(
@@ -242,4 +469,45 @@ pub(crate) fn stream_profiled(
         writer.write_all(&buffer[..n]).map_err(io_error)?;
     }
     Ok((Sha256Digest::from_bytes(hash.finalize().into()), bytes))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn guarded_rename_accepts_only_delete_shared_readers() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let dir = root(temp.path()).unwrap();
+    let target = temp.path().join("record.json");
+    std::fs::write(&target, b"acknowledged").unwrap();
+    let mut staged = create_file(&dir, "staged.json").unwrap();
+    staged.write_all(b"next").unwrap();
+    staged.sync_all().unwrap();
+    drop(staged);
+
+    let reader = |share| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(&target)
+            .unwrap()
+    };
+    let exclusive = reader(1 | 2);
+    assert_eq!(
+        shared_reader_stage(&dir, "staged.json", "record.json", b"next")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(32),
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"acknowledged");
+    drop(exclusive);
+
+    let mut compatible = reader(1 | 2 | 4);
+    let (_guard, staged) =
+        shared_reader_stage(&dir, "staged.json", "record.json", b"next").unwrap();
+    kvalah_platform::replace_with_shared_readers(&staged, "record.json").unwrap();
+    let mut read = Vec::new();
+    compatible.read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"acknowledged");
+    assert_eq!(std::fs::read(&target).unwrap(), b"next");
+    assert!(!temp.path().join("staged.json").exists());
 }

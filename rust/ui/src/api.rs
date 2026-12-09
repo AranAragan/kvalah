@@ -5,13 +5,18 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
-use crate::wire::{Envelope, Record};
+use crate::wire::{Attachment, Envelope, Record};
 
 pub const RECORD_BYTES: usize = (16 << 20) + (4 << 10);
+pub const ATTACHMENT_BYTES: usize = 20 << 20;
 const ORDINARY_BYTES: usize = 2 << 20;
 const EVENT_BYTES: usize = 512 << 10;
 
@@ -41,8 +46,21 @@ struct Inner {
     client: Client,
     origin: Url,
     child: Mutex<Child>,
+    bulk: Arc<tokio::sync::Semaphore>,
+    reserved: AtomicUsize,
+    peak_reserved: AtomicUsize,
 }
 
+pub struct BulkReservation {
+    inner: Arc<Inner>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for BulkReservation {
+    fn drop(&mut self) {
+        self.inner.reserved.store(0, Ordering::Relaxed);
+    }
+}
 #[derive(serde::Deserialize)]
 struct Ready {
     origin: String,
@@ -144,6 +162,9 @@ pub fn start(profile: &Path) -> Result<Api, Error> {
             client,
             origin,
             child: Mutex::new(child),
+            bulk: Arc::new(tokio::sync::Semaphore::new(1)),
+            reserved: AtomicUsize::new(0),
+            peak_reserved: AtomicUsize::new(0),
         }))),
         Err(error) => {
             let _ = child.kill();
@@ -154,6 +175,25 @@ pub fn start(profile: &Path) -> Result<Api, Error> {
 }
 
 impl Api {
+    pub fn reserve_bulk(&self, bytes: usize) -> Result<BulkReservation, Error> {
+        let permit = self.0.bulk.clone().try_acquire_owned().map_err(|_| {
+            Error::new("Дождитесь окончания чтения, экспорта или прикрепления файла.")
+        })?;
+        self.0.reserved.store(bytes, Ordering::Relaxed);
+        self.0.peak_reserved.fetch_max(bytes, Ordering::Relaxed);
+        Ok(BulkReservation {
+            inner: self.0.clone(),
+            _permit: permit,
+        })
+    }
+
+    pub fn bulk_metrics(&self) -> (usize, usize) {
+        (
+            self.0.reserved.load(Ordering::Relaxed),
+            self.0.peak_reserved.load(Ordering::Relaxed),
+        )
+    }
+
     fn request(&self, verb: Method, route: &str) -> RequestBuilder {
         // Routes are application literals. User IDs and search terms enter
         // through URL query serialization and never choose the origin.
@@ -179,6 +219,7 @@ impl Api {
     }
 
     pub async fn record(&self, id: &str) -> Result<(Record, usize), Error> {
+        let _reservation = self.reserve_bulk(2 * RECORD_BYTES)?;
         let response = send(
             self.request(Method::GET, "/api/chats/get")
                 .query(&[("id", id)])
@@ -202,6 +243,26 @@ impl Api {
         } else {
             Err(problem(&body))
         }
+    }
+
+    pub async fn upload(
+        &self,
+        chat: &str,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Attachment, Error> {
+        let response = send(
+            self.request(Method::POST, "/api/workspace/upload")
+                .query(&[("chatId", chat), ("name", name), ("mime", mime)])
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(bytes)
+                .timeout(Duration::from_secs(30)),
+        )
+        .await?;
+        decode(response, ORDINARY_BYTES)
+            .await
+            .map(|(value, _)| value)
     }
 
     pub async fn post<T: DeserializeOwned>(

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Collect the exact candidate's dependency and license inventory."""
+
+import hashlib
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+
+def main():
+    source, registry, output, *graphs = [Path(arg).resolve() for arg in sys.argv[1:]]
+    output.mkdir()
+    supplementary = source / "packaging/third-party/workspace-notices"
+    provenance = json.loads((supplementary / "NOTICE-SOURCES.json").read_text(encoding="utf-8"))
+    active = set()
+    for graph in graphs:
+        for line in graph.read_text(encoding="utf-8-sig").splitlines():
+            match = re.match(r"^([a-zA-Z_][a-zA-Z0-9_-]*) v([a-zA-Z0-9.+-]+)", line)
+            if match:
+                active.add(match.groups())
+    inventory = {}
+    components = []
+    for name, version in sorted(active):
+        package_id = f"{name}-{version}"
+        crate = registry / package_id
+        if package_id == "dioxus-desktop-0.7.10":
+            crate = source / "rust/ui/vendor/dioxus-desktop"
+        manifest = crate / "Cargo.toml"
+        if not manifest.is_file():
+            if name.startswith("kvalah-"):
+                continue
+            raise FileNotFoundError(f"locked dependency is absent from registry: {package_id}")
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+        notices = {}
+
+        def add(relative, raw, origin, git_blob=None):
+            location = output / package_id / relative
+            location.parent.mkdir(parents=True, exist_ok=True)
+            location.write_bytes(raw)
+            notice = {"sha256": hashlib.sha256(raw).hexdigest(), "origin": origin}
+            if git_blob:
+                notice["git_blob_sha1"] = git_blob
+            notices[relative] = notice
+
+        for folder in (crate, crate / "aws-lc", crate / "LICENSES"):
+            if not folder.is_dir():
+                continue
+            for notice in sorted(folder.iterdir()):
+                if notice.is_file() and (folder.name == "LICENSES" or notice.name.upper().startswith(
+                    ("LICENSE", "NOTICE", "COPYING", "COPYRIGHT")
+                )):
+                    add(notice.relative_to(crate).as_posix(), notice.read_bytes(), "locked-source")
+        declared = package.get("license-file")
+        if declared and (crate / declared).is_file() and declared not in notices:
+            add(Path(declared).name, (crate / declared).read_bytes(), "locked-source")
+        for relative, proof in provenance.get(package_id, {}).items():
+            data = (supplementary / package_id / relative).read_bytes()
+            git_blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+            if git_blob != proof["git_blob_sha1"]:
+                raise ValueError(f"upstream notice bytes differ: {package_id}/{relative}")
+            add(relative, data, proof["origin"], git_blob)
+        license_id = package.get("license", "").replace("MIT/Apache-2.0", "MIT OR Apache-2.0")
+        inventory[package_id] = {"license": license_id or declared, "notices": notices}
+        component = {"type": "library", "name": name, "version": version,
+            "purl": f"pkg:cargo/{name}@{version}", "bom-ref": f"pkg:cargo/{name}@{version}"}
+        if license_id:
+            component["licenses"] = [{"expression": license_id}]
+        elif declared:
+            component["licenses"] = [{"license": {"name": declared}}]
+        components.append(component)
+
+    unresolved = [key for key, entry in inventory.items() if not entry["notices"]]
+    report = {"packages": inventory, "missing_notice_text": unresolved,
+              "native_components": ["Microsoft WebView2 Loader (Windows)", "WKWebView (macOS system)"]}
+    (output / "dependencies.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (output / "SBOM.cdx.json").write_text(json.dumps({
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"component": {"type": "application", "name": "Kvalah Workspace", "version": "0.10.0"}},
+        "components": components,
+    }, indent=2) + "\n", encoding="utf-8")
+    text = ["# Kvalah Workspace · third-party notices", "",
+        "Dependency declarations and supplied notices for this locked build.", "",
+        "| Package | License declaration | Notice files |", "| --- | --- | --- |"]
+    for key, entry in inventory.items():
+        filenames = ", ".join(sorted(entry["notices"])) or "upstream text pending"
+        text.append(f"| {key} | {entry['license'] or 'unresolved'} | {filenames} |")
+    text.extend(["", "Windows includes the statically linked WebView2 loader code.",
+        "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors.",
+        "The linked SDK's redistribution conditions require separate verification.", ""])
+    (output / "THIRD_PARTY_NOTICES.md").write_text("\n".join(text), encoding="utf-8")
+    print(json.dumps({"packages": len(inventory), "notice_texts_missing": unresolved}))
+
+
+if __name__ == "__main__":
+    main()

@@ -177,6 +177,7 @@ struct Change {
 }
 
 pub struct ToolWorkspace {
+    granted_root: bool,
     root: PathBuf,
     project: PathBuf,
     profile: PathBuf,
@@ -244,9 +245,36 @@ impl ToolWorkspace {
     ) -> io::Result<Self> {
         let root = workspace.canonicalize()?;
         let project = project.canonicalize()?;
+        let cap = Workspace::open(&root)?;
+        Self::with_root(root, profile, project, settings, cap)
+    }
+
+    pub fn from_granted_root(
+        root: PathBuf,
+        profile: &Path,
+        settings: Value,
+        directory: Directory,
+    ) -> io::Result<Self> {
+        let mut workspace = Self::with_root(
+            root.clone(),
+            profile,
+            root,
+            settings,
+            Workspace::from_directory(directory),
+        )?;
+        workspace.granted_root = true;
+        Ok(workspace)
+    }
+
+    fn with_root(
+        root: PathBuf,
+        profile: &Path,
+        project: PathBuf,
+        settings: Value,
+        cap: Workspace,
+    ) -> io::Result<Self> {
         let profile = profile.canonicalize()?;
         relative(&project, &root)?;
-        let cap = Workspace::open(&root)?;
         let profile_dir = Directory::open(&profile).map_err(io::Error::other)?;
         let checkpoints = match profile_dir.child("checkpoints", false) {
             Ok(directory) => OnceLock::from(directory),
@@ -254,6 +282,7 @@ impl ToolWorkspace {
             Err(error) => return Err(io::Error::other(error)),
         };
         Ok(Self {
+            granted_root: false,
             root,
             project,
             profile,
@@ -1536,6 +1565,33 @@ impl ToolWorkspace {
         let function = &call["function"];
         let name = text(&function["name"]);
         let args = &function["arguments"];
+        if self.granted_root {
+            let current = Directory::open(&self.root).map_err(io::Error::other)?;
+            if current.identity().map_err(io::Error::other)?
+                != self.cap.root().identity().map_err(io::Error::other)?
+            {
+                return Err(TurnError::model(
+                    "PROJECT_FOLDER_AUTHORITY",
+                    "The selected project folder changed.",
+                ));
+            }
+            if matches!(
+                name,
+                "run_shell"
+                    | "verify_project"
+                    | "git_status"
+                    | "git_diff"
+                    | "git_commit"
+                    | "create_project"
+                    | "parallel_tasks"
+                    | "batch_files"
+            ) {
+                return Err(TurnError::model(
+                    "PROJECT_FOLDER_TOOL_SCOPE",
+                    "This tool requires a managed workspace. The selected folder permits file operations.",
+                ));
+            }
+        }
         let fallback = format!("Доступ необходим для операции {name}");
         let reason = args["reason"].as_str().unwrap_or(&fallback);
         cancelled(host)?;
@@ -1546,13 +1602,17 @@ impl ToolWorkspace {
             "parallel_tasks" | "batch_files" => host.distributed(call, &self.project).await,
             "inspect_project" => {
                 let start = self.resolve(text(&args["path"]))?;
-                let info = git::execute(
-                    &self.root,
-                    &relative(&self.project, &self.root)?,
-                    git::Operation::Status,
-                )
-                .await
-                .unwrap_or(json!({"repository":false}));
+                let info = if self.granted_root {
+                    json!({"repository":false})
+                } else {
+                    git::execute(
+                        &self.root,
+                        &relative(&self.project, &self.root)?,
+                        git::Operation::Status,
+                    )
+                    .await
+                    .unwrap_or(json!({"repository":false}))
+                };
                 Ok(self.inspect(chat, &start, info)?)
             }
             "update_plan" => {

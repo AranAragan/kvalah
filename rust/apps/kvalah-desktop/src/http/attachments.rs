@@ -1,5 +1,6 @@
 use super::{ApiError, ApiResult, chats};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hyper::body::Bytes;
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
 use std::{
@@ -7,13 +8,13 @@ use std::{
     path::Path,
 };
 
-const INPUT_LIMIT: usize = 20 << 20;
+pub(super) const INPUT_LIMIT: usize = 20 << 20;
 const EXTRACT_LIMIT: usize = 100000;
 
 pub struct Attachment {
     pub name: String,
     pub mime: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     pub image: bool,
     pub text: Option<String>,
 }
@@ -23,16 +24,23 @@ pub fn prepare(request: &Value) -> ApiResult<Attachment> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| ApiError::bad("srv.badJson"))?;
-    if bytes.len() > INPUT_LIMIT {
+    prepare_raw(
+        request["name"].as_str().unwrap_or("file"),
+        request["mime"]
+            .as_str()
+            .unwrap_or("application/octet-stream"),
+        bytes.into(),
+    )
+}
+
+pub(super) fn prepare_raw(name: &str, mime: &str, bytes: Bytes) -> ApiResult<Attachment> {
+    if bytes.len() > INPUT_LIMIT || mime.len() > 128 {
         return Err(ApiError::bad("srv.fileTooBig"));
     }
-    let name = request["name"]
-        .as_str()
-        .and_then(|name| Path::new(name).file_name()?.to_str())
+    let name = Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
         .unwrap_or("file");
-    let mime = request["mime"]
-        .as_str()
-        .unwrap_or("application/octet-stream");
     let image = matches!(mime, "image/png" | "image/jpeg" | "image/webp");
     let extension = Path::new(name)
         .extension()
@@ -46,7 +54,8 @@ pub fn prepare(request: &Value) -> ApiResult<Attachment> {
     } else if extension == "docx" {
         Some(docx(&bytes)?)
     } else if plain(&extension, mime) {
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        let visible = bytes.len().min(EXTRACT_LIMIT);
+        Some(String::from_utf8_lossy(&bytes[..visible]).into_owned())
     } else {
         None
     };

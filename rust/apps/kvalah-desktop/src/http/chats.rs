@@ -191,6 +191,9 @@ fn recover_workflow_reports(
 pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> {
     let title = app.text("chat.new");
     let mut runtime = app.runtime.lock().expect("Desktop state");
+    if runtime.closing {
+        return Err(ApiError::blocked("WORKSPACE_EXIT_PREPARED"));
+    }
     history::require_ready(&runtime)?;
     history::settle_dirty(app, &mut runtime)?;
     let supplied = if route == "/api/upload" || route.starts_with("/api/project/") {
@@ -284,13 +287,23 @@ pub fn mutate(app: &App, route: &str, body: Value) -> ApiResult<Response<Body>> 
                 }
                 json!({"project":null})
             } else {
-                let path = settings::compatible_workspace(
+                let (path, grant) = match settings::compatible_workspace(
                     &app.workspace,
                     body["path"].as_str().unwrap_or_default(),
-                )?;
-                let project = json!({"name":path.file_name().and_then(|n|n.to_str()).unwrap_or("project"),
+                ) {
+                    Ok(path) => (path, None),
+                    Err(_) if app.local_workspace => {
+                        let (path, grant) = super::project_scope::select(app, &chat, &body)?;
+                        (path, Some(grant))
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut project = json!({"name":path.file_name().and_then(|n|n.to_str()).unwrap_or("project"),
                     "path":settings::display_path(&path),"existing":true,"created":clock(),
                     "rulesRoot":settings::display_path(&path),"git":path.join(".git").exists()});
+                if let Some(grant) = grant {
+                    project["folderGrant"] = json!(grant);
+                }
                 chat["project"] = project.clone();
                 json!({"project":project})
             }

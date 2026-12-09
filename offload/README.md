@@ -1,6 +1,6 @@
 # Kvalah Compute Offload v0.4
 
-An MCP server that lets cloud coding agents (Claude Code, Codex, Cursor and others) push bulky, read-only work onto **the user's own machine**. It uses an algorithm where one is enough and the local model only where text has to be read.
+An MCP server that lets cloud coding agents push bulky, read-only work onto **the user's own machine**. It uses an algorithm where one is enough and the local model only where text has to be read.
 
 | Level | What runs | Examples | Cloud cost |
 |---|---|---|---|

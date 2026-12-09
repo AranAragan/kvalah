@@ -22,6 +22,10 @@ fn invalid() -> Error {
 }
 
 impl Workspace {
+    pub(crate) fn from_directory(directory: Directory) -> Self {
+        Self { root: directory }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self {
             root: Directory::open(path).map_err(Error::other)?,

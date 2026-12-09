@@ -363,6 +363,16 @@ impl Worker {
                     ));
                 }
                 outbox.retire_evaluation(entry.key, &status, Timestamp::try_from(wall_ms())?)?;
+                let terminal = if status["status"] == "CANCELLED" {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                Self::research_terminal(
+                    &mut self.state.lock().unwrap().snapshot,
+                    id.as_str(),
+                    terminal,
+                );
                 return Ok(());
             }
             Some("LEASED") => {
@@ -405,7 +415,11 @@ impl Worker {
             self.remember_evaluation_preflight(&envelope, &bytes)?;
         }
         outbox.acknowledge_evaluation(entry.key, &observed, Timestamp::try_from(wall_ms())?)?;
-        self.state.lock().unwrap().snapshot.committed += 1;
+        let mut state = self.state.lock().unwrap();
+        state.snapshot.committed += 1;
+        if record["status"] == "COMPLETE" && record["passes"].is_array() {
+            Self::research_terminal(&mut state.snapshot, id.as_str(), "succeeded");
+        }
         Ok(())
     }
 

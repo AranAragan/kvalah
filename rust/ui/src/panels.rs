@@ -223,6 +223,7 @@ fn Settings() -> Element {
                     option {value:"dark","Тёмное"}
                 }
             }
+            InterfaceLanguage {}
             label {"Провайдер"
                 select {class:"select",value:mode,onchange:move|event|update(state.settings,"provider",json!(event.value())),
                     option {value:"ollama","Ollama"}
@@ -262,6 +263,16 @@ fn Settings() -> Element {
                 input {r#type:"checkbox", checked:configuration["thinking"]==true,
                     onchange:move|event|update(state.settings,"thinking",json!(event.checked()))}
             }
+            ProfilePlan {}
+            details { summary {"Память истории"}
+                p { "Открытая запись · {state.selected.read().bytes} Б сериализованных данных" }
+                if let Some(api)=state.local() {
+                    {let (reserved,peak)=api.bulk_metrics();rsx! {
+                        p {"Резерв временной операции · {reserved} Б, максимум {peak} Б"}
+                    }}
+                }
+                p {"Фоновые копии Rust и WebView измеряются отдельно."}
+            }
             div {class:"row-actions",
                 button {class:"primary", onclick:move |_|{
                     let Some(api)=state.local() else { return; };
@@ -275,18 +286,127 @@ fn Settings() -> Element {
                     });
                 },"Сохранить настройки"}
                 span {class:"label-local","Протокол {backend_version}"}
-                button {class:"secondary",disabled:state.live.read().is_some() || state.pending.read().is_some(),
-                    onclick:move |_|{
-                        let Some(api)=state.local() else { return; };
-                        let window=window.clone();
-                        spawn(async move {
-                            match tokio::task::spawn_blocking(move||api.stop()).await {
-                                Ok(Ok(()))=>window.close(),
-                                Ok(Err(error))=>state.error(error),
-                                Err(_)=>state.inform("Служба не подтвердила завершение."),
+                button {class:"secondary",disabled:*state.closing.read(),
+                    onclick:move |_|state.request_exit(window.clone()),"Выйти"}
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileAssessment {
+    kind: String,
+    writer: String,
+    credential: String,
+    registration: String,
+    storage_consent: Option<bool>,
+    evaluation_consent: Option<bool>,
+    paused: Option<bool>,
+}
+
+#[component]
+fn ProfilePlan() -> Element {
+    let state = use_context::<State>();
+    let mut report = use_signal(|| None::<ProfileAssessment>);
+    let mut pending = use_signal(|| false);
+    let mut error = use_signal(|| None::<&'static str>);
+    rsx! {
+        details {
+            summary {"Проверка существующего профиля"}
+            button {class:"secondary",disabled:*pending.read(),
+                onclick: move |_| {
+                    let Some(api) = state.local() else { return };
+                    pending.set(true);
+                    spawn(async move {
+                        if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
+                            error.set(None);
+                            report.set(None);
+                            match api.post("/api/workspace/profile-plan", &json!({"path":folder.path()})).await {
+                                Ok(value) => report.set(Some(value)),
+                                Err(problem) => error.set(Some(if problem.is("PROFILE_LAYOUT_AMBIGUOUS") {
+                                    "Найдено несколько профилей. Выберите папку нужного профиля."
+                                } else {
+                                    "Не удалось прочитать профиль Kvalah. Проверьте папку и доступ к ней."
+                                })),
                             }
+                        }
+                        pending.set(false);
+                    });
+                },
+                if *pending.read() {"Проверяем профиль…"} else {"Выбрать папку профиля"}
+            }
+            if let Some(message) = *error.read() {
+                p {role:"alert","{message}"}
+            }
+            if let Some(plan) = report.read().as_ref() {
+                div {role:"status",
+                    p { if plan.kind == "native_storage" {"Профиль Native Storage"} else {"Профиль действующей оболочки"} }
+                    p { match plan.credential.as_str() {
+                        "os_sealed" => "Сохранён защищённый ключ Worker.",
+                        "unsealed" => "Ключ Worker сохранён без системной защиты.",
+                        _ => "Ключ Worker отсутствует.",
+                    } }
+                    p { match plan.registration.as_str() {
+                        "stored_identity_matches" => "Сохранённая регистрация соответствует ключу и pin координатора.",
+                        "stored_identity_mismatch" => "Данные регистрации, ключа или pin различаются.",
+                        "enrollment_missing" => "Запись регистрации отсутствует.",
+                        _ => "Регистрация ждёт проверки через действующую оболочку.",
+                    } }
+                    if plan.writer == "busy_or_inaccessible" {
+                        p {"Профиль занят или недоступен для проверки."}
+                    }
+                    if plan.storage_consent == Some(true) { p {"Согласие на Storage сохранено."} }
+                    if plan.evaluation_consent == Some(true) { p {"Согласие на Evaluation сохранено."} }
+                    if plan.paused == Some(true) { p {"Участие приостановлено."} }
+                    p {"Для подключения в Rust требуется перенос системного ключа и подписанное подтверждение координатора."}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn InterfaceLanguage() -> Element {
+    let mut state = use_context::<State>();
+    let mut changing = use_signal(|| false);
+    let setting = state.settings.read();
+    let current = if setting["languageSource"] == "user" {
+        setting["language"].as_str().unwrap_or("ru")
+    } else {
+        "auto"
+    };
+    rsx! {
+        label {"Язык интерфейса"
+            select {class:"select",value:current,disabled:*changing.read(),onchange:move |event| {
+                let Some(api)=state.local() else { return };
+                let selected=event.value();
+                let fallback=state.settings.peek()["language"].as_str().unwrap_or("ru").to_owned();
+                changing.set(true);
+                spawn(async move {
+                    let (language,source)=if selected=="auto" {
+                        let candidates=dioxus_document::eval("return navigator.languages;")
+                            .join::<Vec<String>>().await.unwrap_or_default();
+                        let found=candidates.iter().find_map(|value| {
+                            let normal=value.to_ascii_lowercase();
+                            let base=normal.split('-').next()?;
+                            if base=="pt" {return Some("pt-BR".to_owned());}
+                            if base=="zh" {return Some("zh-CN".to_owned());}
+                            ["ru","en","uk","de","fr","es","tr","ja"].contains(&base).then(||base.to_owned())
                         });
-                    },"Выйти"}
+                        (found.unwrap_or(fallback),"auto")
+                    } else {(selected,"user")};
+                    match api.post("/api/language",&json!({"language":language,"source":source})).await {
+                        Ok(settings)=>state.settings.set(settings),
+                        Err(error)=>state.error(error),
+                    }
+                    changing.set(false);
+                });
+            },
+                option {value:"auto","Системный"}
+                for (id,name) in [("ru","Русский"),("en","English"),("uk","Українська"),("de","Deutsch"),("fr","Français"),
+                    ("es","Español"),("pt-BR","Português"),("zh-CN","简体中文"),("tr","Türkçe"),("ja","日本語")] {
+                    option {value:id,"{name}"}
+                }
             }
         }
     }
@@ -322,12 +442,51 @@ enum Edit {
     Undo,
 }
 
+#[derive(Clone, PartialEq)]
+struct EditTarget {
+    epoch: String,
+    chat: String,
+    revision: Option<String>,
+    name: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct Intent {
+    target: EditTarget,
+    action: Edit,
+    key: String,
+}
+
+impl Intent {
+    fn body(&self, title: &str) -> (&'static str, Value) {
+        let target = &self.target;
+        match self.action {
+            Edit::Rename => (
+                "/api/rename",
+                json!({"id":target.chat,"title":title,"expectedRevision":target.revision}),
+            ),
+            Edit::Archive => (
+                "/api/chats/delete",
+                json!({"id":target.chat,"expectedRevision":target.revision}),
+            ),
+            Edit::Rewind => (
+                "/api/project/rewind",
+                json!({"chatId":target.chat,"checkpointId":self.key,"expectedRevision":target.revision}),
+            ),
+            Edit::Undo => (
+                "/api/project/undo",
+                json!({"chatId":target.chat,"changeId":self.key,"expectedRevision":target.revision}),
+            ),
+        }
+    }
+}
+
 #[component]
 pub fn ContextDrawer() -> Element {
     let state = use_context::<State>();
     let selected = state.selected.read().body.clone();
     let mut title = use_signal(String::new);
-    let mut edit = use_signal(|| None::<(Edit, String)>);
+    let mut edit = use_signal(|| None::<Intent>);
     let id = selected
         .as_ref()
         .map(|record| record.id.clone())
@@ -336,18 +495,40 @@ pub fn ContextDrawer() -> Element {
         .as_ref()
         .and_then(|record| record.persistence.as_ref())
         .map(|state| state.revision.clone());
+    let target = EditTarget {
+        epoch: state.session.read().epoch.clone(),
+        chat: id.clone(),
+        revision: revision.clone(),
+        name: selected
+            .as_ref()
+            .and_then(|record| record.title.clone())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| id.clone()),
+    };
     let detail = use_resource(move || {
-        let current = state.selected.read().body.clone();
+        let current = state.selected.read().body.as_ref().map(|record| {
+            (
+                record.id.clone(),
+                record
+                    .persistence
+                    .as_ref()
+                    .map(|item| item.revision.clone()),
+            )
+        });
         async move {
-            let record = current?;
+            let (id, revision) = current?;
             let api = state.local()?;
-            api.get::<Value>("/api/project", &[("chatId", &record.id)])
+            api.get::<Value>("/api/project", &[("chatId", &id)])
                 .await
                 .ok()
+                .map(|value| (id, revision, value))
         }
     });
     let seen = detail.read();
-    let seen = seen.as_ref().and_then(Option::as_ref);
+    let seen = seen
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|(owner, version, data)| (owner == &id && version == &revision).then_some(data));
     let rules = seen.and_then(|value| value["allowRules"].as_array());
     let points = seen.and_then(|value| value["checkpoints"].as_array());
     let changes = seen.and_then(|value| value["workflow"]["changes"].as_array());
@@ -360,9 +541,13 @@ pub fn ContextDrawer() -> Element {
                     button {class:"secondary", disabled:active,onclick:{
                         let current=record.title.as_deref().filter(|name|name.chars().count()<=80)
                             .unwrap_or_default().to_owned();
-                        move |_|{title.set(current.clone());edit.set(Some((Edit::Rename,String::new())));}
+                        let target=target.clone();
+                        move |_|{title.set(current.clone());edit.set(Some(Intent{target:target.clone(),action:Edit::Rename,key:String::new()}));}
                     },"Переименовать"}
-                    button {class:"secondary",disabled:active,onclick:move |_|edit.set(Some((Edit::Archive,String::new()))),"В архив"}
+                    button {class:"secondary",disabled:active,onclick:{
+                        let target=target.clone();
+                        move |_|edit.set(Some(Intent{target:target.clone(),action:Edit::Archive,key:String::new()}))
+                    },"В архив"}
                     button {class:"secondary",onclick:{let id=id.clone();move |_|export(state,id.clone())},"Экспорт"}
                 }
                 h3 {"Проект"}
@@ -371,12 +556,15 @@ pub fn ContextDrawer() -> Element {
                 button {class:"secondary", disabled:active,onclick:{
                     let id=id.clone();
                     let revision=revision.clone();
+                    let epoch=target.epoch.clone();
                     move |_| {
                         let id=id.clone();
                         let revision=revision.clone();
+                        let epoch=epoch.clone();
                         spawn(async move {
                             if let Some(folder)=rfd::AsyncFileDialog::new().pick_folder().await {
-                                change(state, "/api/project/open", json!({"chatId":id,"path":folder.path(),"expectedRevision":revision}), id, false);
+                                change(state, "/api/project/open", json!({"chatId":id,"path":folder.path(),
+                                    "expectedRevision":revision,"epoch":epoch,"selectedFolder":true}), id, false);
                             }
                         });
                     }
@@ -387,8 +575,9 @@ pub fn ContextDrawer() -> Element {
                         div {class:"row-actions",
                             span { {row["path"].as_str().unwrap_or_default()} }
                             button {class:"quiet",disabled:active || row["undone"]==true,onclick:{
-                                let id=row["id"].as_str().unwrap_or_default().to_owned();
-                                move |_|edit.set(Some((Edit::Undo,id.clone())))
+                                let key=row["id"].as_str().unwrap_or_default().to_owned();
+                                let target=target.clone();
+                                move |_|edit.set(Some(Intent{target:target.clone(),action:Edit::Undo,key:key.clone()}))
                             },"Отменить"}
                         }
                     }
@@ -399,8 +588,9 @@ pub fn ContextDrawer() -> Element {
                         div {class:"row-actions",
                             span { {row["label"].as_str().unwrap_or_default()} }
                             button {class:"quiet",disabled:active,onclick:{
-                                let id=row["id"].as_str().unwrap_or_default().to_owned();
-                                move |_|edit.set(Some((Edit::Rewind,id.clone())))
+                                let key=row["id"].as_str().unwrap_or_default().to_owned();
+                                let target=target.clone();
+                                move |_|edit.set(Some(Intent{target:target.clone(),action:Edit::Rewind,key:key.clone()}))
                             },"Восстановить"}
                         }
                     }
@@ -411,29 +601,42 @@ pub fn ContextDrawer() -> Element {
                 }
             } else { p {"Откройте диалог, чтобы посмотреть его данные."} }
         }
-        if let Some((action,key))=edit.read().clone() {
-            div {class:"overlay",
-                section {class:"dialog",role:"dialog",aria_modal:"true",aria_label:"Изменение диалога",
-                    h2 {match action {Edit::Rename=>"Новое название",Edit::Archive=>"Перенести диалог в архив?",
+        if let Some(intent)=edit.read().clone() {
+            dialog {id:"workspace-confirm",class:"dialog",aria_label:"Изменение диалога",
+                onmounted:move |_| {
+                    dioxus_document::eval("document.getElementById('workspace-confirm')?.showModal()");
+                },
+                onkeydown:move |event| {
+                    event.stop_propagation();
+                    if event.key()==Key::Escape {
+                        event.prevent_default();
+                        dioxus_document::eval("document.getElementById('workspace-confirm')?.close()");
+                        edit.set(None);
+                    }
+                },
+                    h2 {match intent.action {Edit::Rename=>"Новое название",Edit::Archive=>"Перенести диалог в архив?",
                         Edit::Rewind=>"Восстановить файлы из контрольной точки?", Edit::Undo=>"Отменить изменение файла?"}}
-                    if action==Edit::Rename {
+                    p { "{intent.target.name}" }
+                    if intent.action==Edit::Rename {
                         input {class:"field",aria_label:"Название",autofocus:true,value:"{title}",
                             oninput:move|event|title.set(event.value())}
                     }
                     div {class:"row-actions",
-                        button {class:"primary",disabled:action==Edit::Rename && title.read().trim().is_empty(),onclick:move |_|{
-                            let (route,body)=match action {
-                                Edit::Rename=>("/api/rename",json!({"id":id,"title":title.peek().as_str(),"expectedRevision":revision})),
-                                Edit::Archive=>("/api/chats/delete",json!({"id":id,"expectedRevision":revision})),
-                                Edit::Rewind=>("/api/project/rewind",json!({"chatId":id,"checkpointId":key,"expectedRevision":revision})),
-                                Edit::Undo=>("/api/project/undo",json!({"chatId":id,"changeId":key,"expectedRevision":revision})),
-                            };
+                        button {class:"primary",disabled:intent.action==Edit::Rename && title.read().trim().is_empty(),onclick:move |_|{
+                            dioxus_document::eval("document.getElementById('workspace-confirm')?.close()");
                             edit.set(None);
-                            change(state,route,body,id.clone(),action==Edit::Archive);
+                            if state.session.peek().epoch == intent.target.epoch {
+                                let (route, body) = intent.body(&title.peek());
+                                change(state,route,body,intent.target.chat.clone(),intent.action==Edit::Archive);
+                            } else {
+                                state.inform("Сервис перезапустился. Откройте диалог повторно.");
+                            }
                         },"Подтвердить"}
-                        button {class:"secondary",onclick:move |_|edit.set(None),"Отмена"}
+                        button {class:"secondary",onclick:move |_|{
+                            dioxus_document::eval("document.getElementById('workspace-confirm')?.close()");
+                            edit.set(None);
+                        },"Отмена"}
                     }
-                }
             }
         }
     }
@@ -455,13 +658,22 @@ fn change(mut state: State, route: &'static str, body: Value, id: String, archiv
                 }
                 Err(error) => state.error(error),
             }
+            state.reconcile_pending();
         });
     }
 }
 
 fn export(state: State, id: String) {
     if let Some(api) = state.local() {
+        let reservation = match api.reserve_bulk(crate::api::RECORD_BYTES) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                state.error(error);
+                return;
+            }
+        };
         spawn(async move {
+            let _reservation = reservation;
             let Some(file) = rfd::AsyncFileDialog::new()
                 .set_file_name("kvalah-chat.json")
                 .save_file()

@@ -281,6 +281,7 @@ pub struct Client {
     authority: String,
     port: u16,
     connector: TlsConnector,
+    key_exchange: crate::tls::KeyExchange,
     limits: Limits,
     control: Pool,
     data: Pool,
@@ -349,13 +350,15 @@ impl Client {
             .ok_or_else(TransportError::schema)?
             .trim_matches(['[', ']'])
             .to_string();
+        let key_exchange = crate::tls::KeyExchange::configured()?;
         Ok(Arc::new(Self {
             host,
             authority,
             port: url
                 .port_or_known_default()
                 .ok_or_else(TransportError::schema)?,
-            connector: TlsConnector::from(client_config(pin)?),
+            connector: TlsConnector::from(client_config(pin, key_exchange)?),
+            key_exchange,
             limits,
             control: Pool::new(4, 2),
             data: Pool::new(1, 1),
@@ -481,6 +484,8 @@ impl Client {
                 TransportError::local(if pin {Diagnostic::PinMismatch} else {Diagnostic::TlsError}).during(Phase::Tls)
             })?;
         timings.tls = Some(start.elapsed());
+        self.key_exchange
+            .check(stream.get_ref().1, "client", start.elapsed())?;
         let mut options = http1::Builder::new();
         options
             .max_headers(self.limits.max_headers)
@@ -1016,7 +1021,7 @@ async fn released_upload_stall_is_bounded_by_the_combined_window() {
 /// Node accepts UUIDs on renew and otherwise assigns a new server-side log ID.
 fn correlation_id() -> Result<String, TransportError> {
     let mut bytes = [0; 16];
-    crate::tls::provider()
+    crate::tls::provider(crate::tls::KeyExchange::Preferred)
         .secure_random
         .fill(&mut bytes)
         .map_err(|_| TransportError::local(Diagnostic::Unknown))?;

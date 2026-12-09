@@ -92,10 +92,23 @@ async function showProject(){
     const note=document.createElement('p');note.className='field-note';note.textContent=t('project.note');container.append(note);
   }catch(e){container.textContent=e.message;}
 }
-let preferredTheme=localStorage.getItem('local-codex-theme')||'light';
-function setTheme(value){preferredTheme=value;localStorage.setItem('local-codex-theme',value);document.documentElement.dataset.theme=value==='system'?(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'):value;}
+const previousWorkspacePrefs={theme:'local-codex-theme',side:'local-codex-side',chat:'local-codex-chat'};
+function workspacePref(key){
+  const name='kvalah-workspace-'+key, current=localStorage.getItem(name);
+  if(current!==null)return current;
+  const previous=localStorage.getItem(previousWorkspacePrefs[key]);
+  if(previous!==null)localStorage.setItem(name,previous);
+  return previous;
+}
+function setWorkspacePref(key,value){localStorage.setItem('kvalah-workspace-'+key,value);}
+function removeWorkspacePref(key){
+  localStorage.removeItem('kvalah-workspace-'+key);
+  localStorage.removeItem(previousWorkspacePrefs[key]);
+}
+let preferredTheme=workspacePref('theme')||'light';
+function setTheme(value){preferredTheme=value;setWorkspacePref('theme',value);document.documentElement.dataset.theme=value==='system'?(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'):value;}
 setTheme(preferredTheme);
-if(innerWidth<760||localStorage.getItem('local-codex-side')==='closed')document.body.classList.add('side-closed');
+if(innerWidth<760||workspacePref('side')==='closed')document.body.classList.add('side-closed');
 function toast(text){$('#toast').textContent=text;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),5000);}
 async function api(route,data,{signal}={}){
   const response=await fetch(route,data===undefined?{signal,headers:{'X-Local-Token':token}}:{signal,method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(data)});
@@ -106,7 +119,7 @@ function statusT(key,params,isBusy=false){if(typeof params==='boolean'){isBusy=p
 function status(text,isBusy=false){lastStatus=null;$('#statusLine').textContent=text;$('#statusLine').classList.toggle('busy',isBusy);}
 function side(){
   const closed=document.body.classList.toggle('side-closed');
-  localStorage.setItem('local-codex-side',closed?'closed':'open');
+  setWorkspacePref('side',closed?'closed':'open');
   $('#toggleSide').setAttribute('aria-expanded',String(!closed));
 }
 $('#toggleSide').onclick=side;$('#closeSide').onclick=side;$('#scrim').onclick=side;
@@ -219,7 +232,7 @@ $('#confirmDelete').onclick=async()=>{
   const button=$('#confirmDelete');button.disabled=true;
   try{
     await api('/api/chats/delete',{id:deleteId});chats=chats.filter(c=>c.id!==deleteId);$('#deleteDialog').close();
-    if(current===deleteId){selectionRequest?.abort();current=null;selectedHistory=null;pending=[];localStorage.removeItem('local-codex-chat');if(chats.length)selectChat(chats[0].id);else{render();renderAttachments();history();}}
+    if(current===deleteId){selectionRequest?.abort();current=null;selectedHistory=null;pending=[];removeWorkspacePref('chat');if(chats.length)selectChat(chats[0].id);else{render();renderAttachments();history();}}
     else history();
     toast(t('chat.deleted'));deleteId=null;
   }catch(e){toast(e.message);}finally{button.disabled=false;}
@@ -258,7 +271,7 @@ async function selectChat(id,{navigate=true}={}){
     if(catalogueInfo&&estimatedHistoryBytes(next)>HISTORY_BODY_BYTES)throw Object.assign(Error(),{code:'HISTORY_RECORD_BUDGET'});
     selectedHistory=next;
     rememberSummary(next);
-    localStorage.setItem('local-codex-chat',id);
+    setWorkspacePref('chat',id);
   }catch(error){
     if(!request.signal.aborted)toast(historyError(error));
     return;
@@ -310,7 +323,9 @@ function toolNode(m){
   let state=t(m.content?'toolState.done':'toolState.running');
   try{const result=JSON.parse(m.content);if(result.error||result.exitCode>0||result.passed===false)state=t('toolState.error');else if(result.denied)state=t('toolState.denied');else if(result.skipped)state=t('toolState.skipped');}catch{}
   const summary=document.createElement('summary');summary.innerHTML='<span class="tool-icon">⌘</span><strong>'+esc(label)+'</strong><span class="tool-state">'+esc(state)+'</span>';
-  const pre=document.createElement('pre');pre.textContent=JSON.stringify(m.args,null,2)+(m.content?'\n\n'+m.content:'');
+  const args=m.args??currentChat()?.messages?.flatMap(row=>row.tool_calls||[])
+    .find(call=>call.id===m.tool_call_id)?.function?.arguments;
+  const pre=document.createElement('pre');pre.textContent=[args==null?'':JSON.stringify(args,null,2),m.content||''].filter(Boolean).join('\n\n');
   details.append(summary,pre);return details;
 }
 function messageNode(m){
@@ -671,7 +686,7 @@ async function init(){
     applyLanguage(lang);
     if(settings.language!==lang||settings.languageSource!==source||(desktopPref&&(desktopPref.language!==lang||desktopPref.source!==source)))await changeLanguage(lang,source);
     $('#contextLabel').textContent=(settings.context/1024)+'K';renderMode();
-    const saved=localStorage.getItem('local-codex-chat');current=chats.some(c=>c.id===saved)||catalogueInfo&&saved?saved:chats[0]?.id;
+    const saved=workspacePref('chat');current=chats.some(c=>c.id===saved)||catalogueInfo&&saved?saved:chats[0]?.id;
     if(current)selectChat(current,{navigate:false});else history();
     if(catalogueInfo)void refreshCatalogue();
     void refreshModels();

@@ -1,7 +1,7 @@
 {
   "name": "kvalah-offload",
   "version": "0.4.0",
-  "description": "Kvalah Compute Offload: MCP server that lets cloud coding agents (Claude Code, Codex, Cursor) offload bulky read-only work to deterministic algorithms and local LLMs",
+  "description": "Kvalah Compute Offload: MCP server that lets cloud coding agents offload bulky read-only work to deterministic algorithms and local LLMs",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
     "name": "Enver Abdullaev",
@@ -48,7 +48,6 @@
     "local-llm",
     "offload",
     "claude-code",
-    "codex",
     "cursor"
   ],
   "dependencies": {

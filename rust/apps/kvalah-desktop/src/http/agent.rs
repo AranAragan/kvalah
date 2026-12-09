@@ -112,6 +112,34 @@ impl ToolHost for Events<'_> {
                 self.app.text("srv.replyStopped"),
             ));
         }
+        let (shown, details) = if self.app.local_workspace {
+            let original = serde_json::to_string(&args)
+                .map_err(|error| TurnError::message(error.to_string()))?;
+            if original.len() > 4 << 20 {
+                return Err(TurnError::model(
+                    "APPROVAL_PAYLOAD_TOO_LARGE",
+                    self.app.text("history.recordBudget"),
+                ));
+            }
+            if original.len() > 128 << 10 {
+                let preview = [
+                    "path", "cwd", "command", "message", "kind", "mode", "reason",
+                ]
+                .into_iter()
+                .filter_map(|field| {
+                    args[field]
+                        .as_str()
+                        .map(|value| (field.to_owned(), json!(super::chats::limit(value, 4096))))
+                })
+                .collect::<serde_json::Map<String, Value>>();
+                (Value::Object(preview), Some(original))
+            } else {
+                (args, None)
+            }
+        } else {
+            (args, None)
+        };
+        let details_available = details.is_some();
         let key = self.next_id();
         let (decision, receipt) = oneshot::channel();
         {
@@ -121,11 +149,15 @@ impl ToolHost for Events<'_> {
                 generation::Approval {
                     run: self.run.to_owned(),
                     decision,
+                    details,
                 },
             );
         }
         let event = self
-            .emit(json!({"type":"approval","id":key,"runId":self.run,"name":name,"args":args}))
+            .emit(
+                json!({"type":"approval","id":key,"runId":self.run,"name":name,"args":shown,
+                "detailsAvailable":details_available}),
+            )
             .await;
         let result = if let Err(error) = event {
             Err(error)
@@ -395,6 +427,14 @@ fn from_turn(error: TurnError) -> ApiError {
 }
 
 pub fn workspace(app: &App, chat: &Value, config: &Value) -> ApiResult<ToolWorkspace> {
+    if chat["project"]["folderGrant"].is_string() {
+        let (root, directory) = super::project_scope::open(app, chat)?;
+        return ToolWorkspace::from_granted_root(root, &app.profile, config.clone(), directory)
+            .map_err(|err| ApiError {
+                detail: Some(err.to_string()),
+                ..ApiError::bad("srv.workspaceMissing")
+            });
+    }
     let path = chat["project"]["path"].as_str().unwrap_or_default();
     let project = settings::compatible_workspace(&app.workspace, path)?;
     let root = settings::compatible_workspace(
@@ -416,6 +456,9 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         .to_owned();
     let (mut chat, config, preceding) = {
         let mut runtime = app.runtime.lock().expect("Desktop state");
+        if runtime.closing {
+            return Err(ApiError::blocked("WORKSPACE_EXIT_PREPARED"));
+        }
         if runtime.active.is_some() {
             return Err(ApiError::bad("srv.stopTaskFirst"));
         }
@@ -451,11 +494,14 @@ pub async fn rewind(app: Arc<App>, request: Value) -> ApiResult<hyper::Response<
         if result.is_ok() {
             if app.store.save(&chat).is_err() {
                 let version = super::history::revision(&chat);
-                runtime.dirty_chat = Some(super::history::Pending {
+                let mut pending = super::history::Pending {
                     record: chat,
                     version,
                     preceding: Some(preceding),
-                });
+                    journaled: false,
+                };
+                super::history::stash(&app, &mut pending);
+                runtime.dirty_chat = Some(pending);
                 return Err(ApiError::store_failed());
             }
             super::history::update(&mut runtime, &chat);
@@ -543,7 +589,9 @@ pub async fn run(
     if cancel.is_cancelled() {
         return Err(ApiError::model(Failure::ModelCancelled, minutes));
     }
-    if let (Some(tools), Some(user_id)) = (&tools, user["id"].as_str()) {
+    if let (Some(tools), Some(user_id)) = (&tools, user["id"].as_str())
+        && chat["project"]["folderGrant"].is_null()
+    {
         let checkpoint = profile.now();
         if let Err(error) = tools
             .turn_checkpoint(chat, user_id, user["content"].as_str().unwrap_or_default())

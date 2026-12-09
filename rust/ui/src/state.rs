@@ -2,6 +2,7 @@ use crate::{
     api::{Api, Error},
     wire::*,
 };
+use dioxus::dioxus_core::Task;
 use dioxus::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +12,7 @@ use std::{
 };
 
 const STREAM_VIEW_BYTES: usize = 192 << 10;
-const HISTORY_LIMIT: usize = crate::api::RECORD_BYTES + STREAM_VIEW_BYTES * 2;
+const HISTORY_LIMIT: usize = 17 << 20;
 static COMMAND: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,12 +46,15 @@ pub struct Selected {
     pub error: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Approval {
+    pub epoch: String,
+    pub chat: String,
     pub id: String,
     pub run: String,
     pub action: String,
-    pub detail: String,
+    pub args: Rc<Value>,
+    pub details_available: bool,
 }
 
 pub struct Live {
@@ -134,13 +138,20 @@ impl Live {
                 }
             }
             "approval" => {
-                if let Some(id) = event.id {
+                if let Some((id, (action, args))) = event.id.zip(event.name.zip(event.args))
+                    && args.is_object()
+                {
                     self.approval = Some(Approval {
+                        epoch: event.epoch,
+                        chat: event.chat_id,
                         id,
                         run: event.run_id,
-                        action: event.name.unwrap_or_default(),
-                        detail: event.text.unwrap_or_default().chars().take(2400).collect(),
+                        action,
+                        args: Rc::new(args),
+                        details_available: event.details_available,
                     });
+                } else {
+                    return Flow::Recover;
                 }
             }
             "done" | "error" => {
@@ -158,6 +169,17 @@ impl Live {
             _ => {}
         }
         Flow::Continue
+    }
+
+    fn acknowledge_approval(&mut self, approval: &Approval) {
+        if self.approval.as_ref().is_some_and(|active| {
+            active.epoch == approval.epoch
+                && active.chat == approval.chat
+                && active.run == approval.run
+                && active.id == approval.id
+        }) {
+            self.approval = None;
+        }
     }
 }
 
@@ -186,6 +208,7 @@ pub struct State {
     pub offset: Signal<usize>,
     pub catalogue_ticket: Signal<u64>,
     pub selected: Signal<Selected>,
+    selection_task: Signal<Option<Task>>,
     pub draft: Signal<String>,
     pub model: Signal<String>,
     pub models: Signal<Vec<String>>,
@@ -193,7 +216,7 @@ pub struct State {
     pub agent: Signal<bool>,
     pub settings: Signal<Value>,
     pub live: Signal<Option<Live>>,
-    pub pending: Signal<Option<(String, Persistence)>>,
+    pub pending: Signal<Option<PendingRevision>>,
     pub uploads: Signal<Vec<Attachment>>,
     pub note: Signal<Option<String>>,
     pub side: Signal<bool>,
@@ -201,6 +224,7 @@ pub struct State {
     pub notifications: Signal<bool>,
     pub theme: Signal<String>,
     pub follow: Signal<bool>,
+    pub closing: Signal<bool>,
 }
 
 impl State {
@@ -215,6 +239,7 @@ impl State {
             offset: use_signal(|| 0),
             catalogue_ticket: use_signal(|| 0),
             selected: use_signal(Selected::default),
+            selection_task: use_signal(|| None),
             draft: use_signal(String::new),
             model: use_signal(String::new),
             models: use_signal(Vec::new),
@@ -230,6 +255,7 @@ impl State {
             notifications: use_signal(|| false),
             theme: use_signal(crate::theme::read),
             follow: use_signal(|| true),
+            closing: use_signal(|| false),
         }
     }
 
@@ -253,6 +279,9 @@ impl State {
             Some("LOCAL_WORKSPACE_CAPABILITY") => {
                 "Действие недоступно в режиме локального рабочего пространства.".into()
             }
+            Some("WORKSPACE_EXIT_CANCELLING") => {
+                "Останавливаю текущий ответ. После остановки повторите выход.".into()
+            }
             _ => error.detail,
         };
         self.inform(detail);
@@ -260,6 +289,43 @@ impl State {
 
     pub fn local(self) -> Option<Api> {
         self.api.peek().clone()
+    }
+
+    pub fn request_exit(mut self, window: dioxus_desktop::DesktopContext) {
+        if *self.closing.peek() {
+            return;
+        }
+        let Some(api) = self.local() else {
+            window.set_close_behavior(dioxus_desktop::WindowCloseBehaviour::WindowCloses);
+            window.close();
+            return;
+        };
+        let epoch = self.session.peek().epoch.clone();
+        self.closing.set(true);
+        spawn(async move {
+            match api.post::<Value>("/api/workspace/exit", &json!({})).await {
+                Ok(ack) if ack["epoch"] == epoch && ack["ready"] == true => {
+                    if matches!(
+                        tokio::task::spawn_blocking(move || api.stop()).await,
+                        Ok(Ok(()))
+                    ) {
+                        window
+                            .set_close_behavior(dioxus_desktop::WindowCloseBehaviour::WindowCloses);
+                        window.close();
+                        return;
+                    }
+                    self.inform("Служба не подтвердила завершение.");
+                }
+                Ok(_) => self.inform("Сохранение при выходе не подтверждено."),
+                Err(error) => {
+                    self.restore_pending().await;
+                    self.error(error);
+                }
+            }
+            self.closing.set(false);
+            window.set_visible(true);
+            window.set_focus();
+        });
     }
 
     pub fn reset_page(mut self) {
@@ -319,6 +385,9 @@ impl State {
         };
         let ticket = self.selected.peek().ticket.wrapping_add(1);
         let epoch = self.session.peek().epoch.clone();
+        if let Some(task) = *self.selection_task.peek() {
+            task.cancel();
+        }
         if clear_uploads {
             self.uploads.set(Vec::new());
             self.follow.set(true);
@@ -329,12 +398,7 @@ impl State {
             loading: true,
             ..Default::default()
         });
-        spawn(async move {
-            // Only the most recent selection is materialized by this lane.
-            static DETAIL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-            let Ok(_permit) = DETAIL.acquire().await else {
-                return;
-            };
+        let task = spawn(async move {
             if self.selected.peek().ticket != ticket {
                 return;
             }
@@ -346,7 +410,8 @@ impl State {
             selection.loading = false;
             match received {
                 Ok((record, bytes))
-                    if record.id == id && bytes + STREAM_VIEW_BYTES * 2 <= HISTORY_LIMIT =>
+                    if record.id == id
+                        && bytes + STREAM_VIEW_BYTES * 2 + (256 << 10) <= HISTORY_LIMIT =>
                 {
                     selection.body = Some(Rc::new(record));
                     selection.bytes = bytes;
@@ -357,6 +422,7 @@ impl State {
                 Err(error) => selection.error = Some(error.detail),
             }
         });
+        self.selection_task.set(Some(task));
     }
 
     pub fn refresh_models(mut self) {
@@ -393,6 +459,9 @@ impl State {
     }
 
     pub fn create(self) {
+        if *self.closing.peek() {
+            return;
+        }
         let Some(api) = self.local() else {
             return;
         };
@@ -409,33 +478,93 @@ impl State {
                 }
                 Err(error) => self.error(error),
             }
+            self.reconcile_pending();
         });
     }
 
-    pub fn save_pending(mut self) {
-        let Some(api) = self.local() else {
+    pub async fn restore_pending(mut self) {
+        let Some(api) = self.local() else { return };
+        let epoch = self.session.peek().epoch.clone();
+        if let Ok(snapshot) = api
+            .get::<PendingSnapshot>("/api/workspace/pending", &[])
+            .await
+            && snapshot.epoch == epoch
+            && self.session.peek().epoch == epoch
+        {
+            if snapshot.journal_blocked {
+                self.inform("Журнал восстановления требует проверки. Исходные данные сохранены.");
+            }
+            if let Some(pending) = snapshot.pending
+                && self.pending.peek().is_none()
+            {
+                self.pending.set(Some(pending));
+            }
+        }
+    }
+
+    fn applied_save(mut self, intent: &PendingRevision, receipt: SaveReceipt) -> bool {
+        if receipt.epoch != self.session.peek().epoch
+            || receipt.chat_id != intent.chat_id
+            || receipt.persisted_revision != intent.persistence.revision
+            || !self.pending.peek().as_ref().is_some_and(|actual| {
+                actual.chat_id == intent.chat_id
+                    && actual.persistence.revision == intent.persistence.revision
+            })
+        {
+            return false;
+        }
+        self.pending.set(None);
+        self.refresh_catalogue();
+        if self.selected.peek().id == intent.chat_id {
+            self.load(intent.chat_id.clone(), false);
+        }
+        true
+    }
+
+    pub fn reconcile_pending(self) {
+        let Some((api, intent)) = self.local().zip(self.pending.peek().clone()) else {
             return;
         };
-        let Some((id, persistence)) = self.pending.peek().clone() else {
-            return;
-        };
+        let epoch = self.session.peek().epoch.clone();
         spawn(async move {
-            match api
-                .post::<Value>(
+            if let Ok(receipt) = api
+                .get::<SaveReceipt>(
                     "/api/workspace/save",
-                    &json!({"chatId":id,"expectedRevision":persistence.revision}),
+                    &[
+                        ("epoch", &epoch),
+                        ("chatId", &intent.chat_id),
+                        ("expectedRevision", &intent.persistence.revision),
+                    ],
                 )
                 .await
             {
-                Ok(receipt) if receipt["persisted_revision"] == persistence.revision => {
-                    self.pending.set(None);
-                    self.refresh_catalogue();
-                    if self.selected.peek().id == id {
-                        self.load(id, false);
+                self.applied_save(&intent, receipt);
+            }
+        });
+    }
+
+    pub fn save_pending(self) {
+        let Some(api) = self.local() else {
+            return;
+        };
+        let Some(intent) = self.pending.peek().clone() else {
+            return;
+        };
+        let epoch = self.session.peek().epoch.clone();
+        spawn(async move {
+            match api
+                .post::<SaveReceipt>(
+                    "/api/workspace/save",
+                    &json!({"epoch":epoch,"chatId":intent.chat_id,"expectedRevision":intent.persistence.revision}),
+                )
+                .await
+            {
+                Ok(receipt) => {
+                    if self.applied_save(&intent, receipt) {
+                        self.inform("Ответ сохранён.");
                     }
-                    self.inform("Ответ сохранён.");
                 }
-                Ok(_) => self.inform("Подтверждение записи не соответствует ожидаемой версии."),
+                Err(error) if error.is("HISTORY_CHANGED") => self.reconcile_pending(),
                 Err(error) => self.error(error),
             }
         });
@@ -462,40 +591,46 @@ impl State {
         });
     }
 
-    pub fn approve(mut self, allowed: bool) {
+    pub fn approve(mut self, approval: Approval, allowed: bool) {
         let Some(api) = self.local() else {
             return;
         };
-        let Some(approval) = self
-            .live
-            .peek()
-            .as_ref()
-            .and_then(|live| live.approval.clone())
-        else {
+        if self.session.peek().epoch != approval.epoch
+            || self
+                .live
+                .peek()
+                .as_ref()
+                .and_then(|live| live.approval.as_ref())
+                != Some(&approval)
+        {
             return;
-        };
+        }
         spawn(async move {
             match api
                 .post::<Value>(
                     "/api/approve",
-                    &json!({"id":approval.id,"runId":approval.run,"allowed":allowed}),
+                    &json!({"epoch":approval.epoch,"chatId":approval.chat,"id":approval.id,
+                        "runId":approval.run,"allowed":allowed}),
                 )
                 .await
             {
-                Ok(_) => self.live.with_mut(|run| {
-                    if let Some(run) = run
-                        .as_mut()
-                        .filter(|run| run.run.as_ref() == Some(&approval.run))
-                    {
-                        run.approval = None;
-                    }
-                }),
+                Ok(_) if self.session.peek().epoch == approval.epoch => {
+                    self.live.with_mut(|run| {
+                        if let Some(run) = run.as_mut() {
+                            run.acknowledge_approval(&approval);
+                        }
+                    });
+                }
+                Ok(_) => {}
                 Err(error) => self.error(error),
             }
         });
     }
 
     pub fn send(mut self) {
+        if *self.closing.peek() {
+            return;
+        }
         if self.live.peek().is_some() {
             self.cancel();
             return;
@@ -511,7 +646,7 @@ impl State {
         let model = self.model.peek().clone();
         let agent = *self.agent.peek();
         let epoch = self.session.peek().epoch.clone();
-        let selected = self.selected.peek().clone();
+        let selected = self.selected.peek();
         let attachments = self
             .uploads
             .peek()
@@ -528,14 +663,21 @@ impl State {
         if selected.loading || (!selected.id.is_empty() && selected.body.is_none()) {
             return;
         }
+        let selected_id = selected.id.clone();
+        let expected = selected
+            .body
+            .as_ref()
+            .and_then(|body| body.persistence.as_ref())
+            .map(|state| state.revision.clone());
+        drop(selected);
         let request = format!("{}-{}", epoch, COMMAND.fetch_add(1, Ordering::Relaxed));
         self.live.set(Some(Live::new(
             request.clone(),
-            selected.id.clone(),
+            selected_id.clone(),
             typed.clone(),
         )));
         spawn(async move {
-            let chat = if selected.id.is_empty() {
+            let chat = if selected_id.is_empty() {
                 match api.post::<Value>("/api/chats", &json!({})).await {
                     Ok(value) => value["id"].as_str().unwrap_or_default().to_owned(),
                     Err(error) => {
@@ -545,7 +687,7 @@ impl State {
                     }
                 }
             } else {
-                selected.id.clone()
+                selected_id
             };
             let cancelled = self.live.with_mut(|item| {
                 let Some(live) = item.as_mut() else {
@@ -564,13 +706,6 @@ impl State {
                     ..Default::default()
                 });
             }
-            let expected = selected
-                .body
-                .as_ref()
-                .and_then(|body| body.persistence.as_ref())
-                .map(|state| state.revision.clone());
-            // Do not retain a second full record through the stream.
-            drop(selected);
             let payload = Command {
                 epoch: &epoch,
                 request_id: &request,
@@ -627,7 +762,10 @@ impl State {
                 .await;
             if let Some((save, code, message)) = terminal {
                 if save.pending {
-                    self.pending.set(Some((chat.clone(), save)));
+                    self.pending.set(Some(PendingRevision {
+                        chat_id: chat.clone(),
+                        persistence: save,
+                    }));
                 } else if code.as_deref() == Some("HISTORY_OUTPUT_LIMIT") {
                     self.inform(
                         "Достигнут лимит истории. Частичный ответ доступен для чтения и экспорта.",
@@ -684,14 +822,15 @@ impl State {
                 if turn.revision != turn.persisted_revision
                     && let Some(revision) = turn.revision
                 {
-                    self.pending.set(Some((
-                        chat.into(),
-                        Persistence {
+                    self.pending.set(Some(PendingRevision {
+                        chat_id: chat.into(),
+                        persistence: Persistence {
                             revision,
                             persisted_revision: turn.persisted_revision,
                             pending: true,
+                            durability: String::new(),
                         },
-                    )));
+                    }));
                 }
                 return;
             }
@@ -710,11 +849,21 @@ impl State {
             return;
         };
         let chat = self.selected.peek().id.clone();
-        if chat.is_empty() || self.live.peek().is_some() || self.uploads.peek().len() >= 8 {
+        if chat.is_empty()
+            || self.live.peek().is_some()
+            || self.uploads.peek().len() >= 8
+            || *self.closing.peek()
+        {
             return;
         }
+        let reservation = match api.reserve_bulk(crate::api::ATTACHMENT_BYTES + 1) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.error(error);
+                return;
+            }
+        };
         spawn(async move {
-            use base64::Engine;
             use std::io::Read;
             let mut state = self;
             let Some(name) = path
@@ -725,7 +874,8 @@ impl State {
                 return;
             };
             let binary = tokio::task::spawn_blocking(move || {
-                let mut file = std::fs::File::open(&path)?.take((20 << 20) + 1);
+                let mut file =
+                    std::fs::File::open(&path)?.take(crate::api::ATTACHMENT_BYTES as u64 + 1);
                 let mut binary = Vec::new();
                 file.read_to_end(&mut binary)?;
                 Ok::<_, std::io::Error>(binary)
@@ -735,7 +885,7 @@ impl State {
                 state.inform("Файл не удалось прочитать.");
                 return;
             };
-            if binary.len() > 20 << 20 {
+            if binary.len() > crate::api::ATTACHMENT_BYTES {
                 state.inform("Размер вложения превышает 20 МиБ.");
                 return;
             }
@@ -746,14 +896,12 @@ impl State {
                 Some("txt" | "md") => "text/plain",
                 _ => "application/octet-stream",
             };
-            let encoded = base64::engine::general_purpose::STANDARD.encode(binary);
-            match api
-                .post::<Attachment>(
-                    "/api/upload",
-                    &json!({"chatId":chat,"name":name,"mime":mime,"base64":encoded}),
-                )
-                .await
-            {
+            if state.selected.peek().id != chat || *state.closing.peek() {
+                return;
+            }
+            let response = api.upload(&chat, &name, mime, binary).await;
+            drop(reservation);
+            match response {
                 Ok(file) if state.selected.peek().id == chat => {
                     state.uploads.write().push(file);
                     state.load(chat, false);
@@ -806,5 +954,32 @@ mod tests {
             Flow::Recover
         ));
         assert_eq!(live.text, "δ");
+    }
+
+    #[test]
+    fn late_approval_ack_cannot_clear_the_next_action() {
+        let mut live = Live::new("request".into(), "chat".into(), String::new());
+        let frame = |sequence, id, path| {
+            serde_json::from_value(json!({
+                "epoch":"epoch","chatId":"chat","runId":"run","sequence":sequence,
+                "type":"approval","id":id,"name":"write_file","args":{"path":path,"content":"abc"}
+            }))
+            .unwrap()
+        };
+        assert!(matches!(
+            live.apply("epoch", frame(1, "A", "first.txt")),
+            Flow::Continue
+        ));
+        let first = live.approval.clone().unwrap();
+        assert_eq!(first.args["path"], "first.txt");
+        assert!(matches!(
+            live.apply("epoch", frame(2, "B", "second.txt")),
+            Flow::Continue
+        ));
+        live.acknowledge_approval(&first);
+        assert_eq!(live.approval.as_ref().unwrap().args["path"], "second.txt");
+        let second = live.approval.clone().unwrap();
+        live.acknowledge_approval(&second);
+        assert!(live.approval.is_none());
     }
 }

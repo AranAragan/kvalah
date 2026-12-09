@@ -545,7 +545,7 @@ fn frame_bytes(rate: u64) -> u64 {
 
 fn journal_epoch() -> String {
     let mut bytes = [0; 16];
-    let random = rustls::crypto::ring::default_provider().secure_random;
+    let random = crate::tls::provider(crate::tls::KeyExchange::Preferred).secure_random;
     if random.fill(&mut bytes).is_ok() {
         return format!("{:032x}", u128::from_be_bytes(bytes));
     }

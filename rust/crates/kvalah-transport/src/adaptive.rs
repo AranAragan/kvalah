@@ -74,7 +74,9 @@ fn interrupted(error: &TransportError) -> bool {
 
 fn jitter() -> u16 {
     let mut bytes = [0x80, 0];
-    let _ = crate::tls::provider().secure_random.fill(&mut bytes);
+    let _ = crate::tls::provider(crate::tls::KeyExchange::Preferred)
+        .secure_random
+        .fill(&mut bytes);
     u16::from_be_bytes(bytes)
 }
 

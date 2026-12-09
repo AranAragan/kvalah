@@ -9,9 +9,9 @@ use std::{
 mod endpoint;
 pub use endpoint::PrivateListener;
 mod filesystem;
-#[cfg(windows)]
-pub use filesystem::file_allocation;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};
+#[cfg(windows)]
+pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
 mod activity;
 mod memory;
 pub use activity::{HostActivity, Observation, game_supported, host_activity};

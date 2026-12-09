@@ -4,11 +4,12 @@ mod api;
 mod panels;
 mod state;
 mod theme;
+mod ustar;
 mod view;
 mod wire;
 
 use dioxus::prelude::*;
-use dioxus_desktop::{Config, LogicalSize, WindowBuilder, launch::launch};
+use dioxus_desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, launch::launch};
 use serde_json::Value;
 use state::State;
 use std::{io, path::PathBuf, sync::OnceLock, time::Duration};
@@ -102,10 +103,15 @@ fn main() {
     let webview = config.base.join("webview");
     let _ = OPTIONS.set(config);
     let mut window = Config::new()
+        .with_close_behaviour(WindowCloseBehaviour::WindowHides)
+        .with_disable_context_menu(!cfg!(debug_assertions))
         .with_window(WindowBuilder::new().with_title("Kvalah")
             .with_inner_size(LogicalSize::new(1220,820)).with_min_inner_size(LogicalSize::new(515,475)))
         .with_custom_head(format!("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{}</style>", include_str!("workspace.css")))
         .with_data_directory(webview);
+    if let Some(menu) = workspace_menu() {
+        window = window.with_menu(menu);
+    }
     if let Some(port) = test_port {
         window = window.with_windows_browser_args(format!(
             "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port}"
@@ -114,9 +120,59 @@ fn main() {
     launch(app, Vec::new(), vec![Box::new(window)]);
 }
 
+fn workspace_menu() -> Option<dioxus_desktop::muda::Menu> {
+    use dioxus_desktop::muda::{
+        Menu, MenuItem, PredefinedMenuItem, Submenu,
+        accelerator::{Accelerator, Code, Modifiers},
+    };
+    let menu = Menu::new();
+    let application = Submenu::new("Kvalah", true);
+    let modifier = if cfg!(target_os = "macos") {
+        Modifiers::SUPER
+    } else {
+        Modifiers::CONTROL
+    };
+    let quit = MenuItem::with_id(
+        "workspace-quit",
+        "Выйти из Kvalah",
+        true,
+        Some(Accelerator::new(Some(modifier), Code::KeyQ)),
+    );
+    application.append(&quit).ok()?;
+    menu.append(&application).ok()?;
+    let edit = Submenu::new("Правка", true);
+    edit.append_items(&[
+        &PredefinedMenuItem::copy(None),
+        &PredefinedMenuItem::paste(None),
+        &PredefinedMenuItem::select_all(None),
+    ])
+    .ok()?;
+    menu.append(&edit).ok()?;
+    Some(menu)
+}
+
 fn app() -> Element {
     let mut state = State::use_state();
     use_context_provider(|| state);
+    let window = dioxus_desktop::use_window();
+    let closing_window = window.clone();
+    dioxus_desktop::use_wry_event_handler(move |event, _| {
+        use dioxus_desktop::tao::event::{Event, WindowEvent};
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            window_id,
+            ..
+        } = event
+            && *window_id == closing_window.id()
+        {
+            state.request_exit(closing_window.clone());
+        }
+    });
+    dioxus_desktop::use_muda_event_handler(move |event| {
+        if event.id().as_ref() == "workspace-quit" {
+            state.request_exit(window.clone());
+        }
+    });
     use_future(move || async move {
         let profile = options().base.join("profile");
         let launched = tokio::task::spawn_blocking(move || api::start(&profile)).await;
@@ -166,6 +222,7 @@ fn app() -> Element {
             }
             state.refresh_catalogue();
         }
+        state.restore_pending().await;
     });
     rsx! { view::Workspace {} }
 }

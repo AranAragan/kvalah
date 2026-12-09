@@ -1,19 +1,96 @@
-use crate::{Diagnostic, TransportError};
+use crate::{Diagnostic, Phase, TransportError};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+    CertificateError, ClientConfig, CommonState, DigitallySignedStruct, Error, NamedGroup,
+    SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, ring, verify_tls12_signature, verify_tls13_signature},
+    crypto::{CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(ring::default_provider()))
-        .clone()
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyExchange {
+    Preferred,
+    Required,
+    ClassicalCompatibility,
+}
+
+impl KeyExchange {
+    pub(crate) fn configured() -> Result<Self, TransportError> {
+        match std::env::var("KVALAH_PEER_TLS").as_deref() {
+            Ok("hybrid-preferred") | Err(std::env::VarError::NotPresent) => Ok(Self::Preferred),
+            Ok("hybrid-required") => Ok(Self::Required),
+            Ok("classical-compat") => Ok(Self::ClassicalCompatibility),
+            _ => Err(
+                TransportError::new(Diagnostic::TlsError, "PEER_TLS_POLICY_INVALID")
+                    .during(Phase::Tls),
+            ),
+        }
+    }
+
+    pub(crate) fn versions(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        if self == Self::Required {
+            TLS13_ONLY
+        } else {
+            rustls::DEFAULT_VERSIONS
+        }
+    }
+
+    pub(crate) fn check(
+        self,
+        tls: &CommonState,
+        side: &'static str,
+        elapsed: std::time::Duration,
+    ) -> Result<(), TransportError> {
+        let group = tls
+            .negotiated_key_exchange_group()
+            .map(|group| group.name());
+        let hybrid = group == Some(NamedGroup::X25519MLKEM768);
+        if std::env::var_os("KVALAH_PEER_TLS_TRACE").is_some() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"peer_tls","side":side,"policy":format!("{self:?}"),
+                "group":group.map(|group|format!("{group:?}")),
+                "kind":tls.handshake_kind().map(|kind|format!("{kind:?}")), "hybrid":hybrid,
+                "handshake_us":elapsed.as_micros(), "compatibility_fallback":self==Self::Preferred&&!hybrid})
+            );
+        }
+        if self == Self::Required && !hybrid {
+            return Err(
+                TransportError::new(Diagnostic::TlsError, "PEER_TLS_HYBRID_REQUIRED")
+                    .during(Phase::Tls),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn provider(mode: KeyExchange) -> Arc<CryptoProvider> {
+    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    static PREFERRED: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    static REQUIRED: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    static CLASSICAL: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    match mode {
+        KeyExchange::Preferred => PREFERRED.get_or_init(|| {
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1];
+            Arc::new(provider)
+        }),
+        KeyExchange::Required => REQUIRED.get_or_init(|| {
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![X25519MLKEM768];
+            Arc::new(provider)
+        }),
+        KeyExchange::ClassicalCompatibility => CLASSICAL.get_or_init(|| {
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+            Arc::new(provider)
+        }),
+    }
+    .clone()
 }
 
 #[derive(Debug)]
@@ -122,7 +199,10 @@ impl ServerCertVerifier for CoordinatorIdentity {
     }
 }
 
-pub(crate) fn client_config(fingerprint: &str) -> Result<Arc<ClientConfig>, TransportError> {
+pub(crate) fn client_config(
+    fingerprint: &str,
+    mode: KeyExchange,
+) -> Result<Arc<ClientConfig>, TransportError> {
     let compact = if fingerprint.len() == 95 && fingerprint.split(':').all(|x| x.len() == 2) {
         fingerprint.replace(':', "")
     } else {
@@ -136,9 +216,9 @@ pub(crate) fn client_config(fingerprint: &str) -> Result<Arc<ClientConfig>, Tran
         *b = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16)
             .map_err(|_| TransportError::schema())?;
     }
-    let provider = provider();
+    let provider = provider(mode);
     let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(mode.versions())
         .map_err(|_| TransportError::local(Diagnostic::TlsError))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(CoordinatorIdentity {

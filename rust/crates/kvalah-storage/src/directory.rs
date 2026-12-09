@@ -32,6 +32,19 @@ impl Directory {
         files::root(path).map(Self)
     }
 
+    pub fn identity(&self) -> Result<(u64, u64)> {
+        use cap_fs_ext::MetadataExt;
+        let metadata = self.0.dir_metadata().map_err(io_error)?;
+        let identity = (metadata.dev(), metadata.ino());
+        if identity.1 == 0 {
+            return Err(err(
+                ErrorCode::Unavailable,
+                "directory identity unavailable",
+            ));
+        }
+        Ok(identity)
+    }
+
     pub fn child(&self, name: &str, create: bool) -> Result<Self> {
         let name = member(name)?;
         if create {
@@ -264,6 +277,71 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_atomic_replace_retries_only_the_staged_bytes_and_preserves_a_blocked_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let directory = Directory::open(temp.path()).unwrap();
+        std::fs::write(temp.path().join("record.json"), b"first").unwrap();
+        let lock = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(temp.path().join("record.json"))
+                .unwrap()
+        };
+        let mut held = Some(lock());
+        let mut retries = 0;
+        files::replace_retrying(&directory.0, "record.json", b"second", || {
+            retries += 1;
+            assert_eq!(
+                directory.read("record.json", 32)?.as_deref(),
+                Some(b"first".as_slice())
+            );
+            held.take();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(
+            directory.read("record.json", 32).unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        let _held = lock();
+        assert!(directory.replace("record.json", b"third").is_err());
+        assert_eq!(
+            directory.read("record.json", 32).unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(directory.entries().unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_atomic_replace_with_delete_shared_keeps_both_revisions_readable() {
+        use std::{io::Read, os::windows::fs::OpenOptionsExt};
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let directory = Directory::open(temp.path()).unwrap();
+        directory.create("record.json", b"first").unwrap();
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2 | 4)
+            .open(temp.path().join("record.json"))
+            .unwrap();
+        directory
+            .replace_checked("record.json", b"first", b"second")
+            .unwrap();
+        let mut original = Vec::new();
+        reader.read_to_end(&mut original).unwrap();
+        assert_eq!(original, b"first");
+        assert_eq!(
+            directory.read("record.json", 32).unwrap().unwrap(),
+            b"second"
+        );
+        assert_eq!(directory.entries().unwrap().len(), 1);
+    }
 
     #[test]
     fn pair_publication_preserves_an_existing_destination() {

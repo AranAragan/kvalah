@@ -1,37 +1,17 @@
 use crate::{
     panels,
-    state::{Page, State, prefix},
-    wire::{Message, Record},
+    state::{Approval, Page, State, prefix},
+    wire::{ApprovalPage, Record},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dioxus::prelude::*;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 use serde_json::{Value, json};
-use std::{rc::Rc, sync::LazyLock, time::Duration};
+use std::{rc::Rc, sync::LazyLock};
 
 static LOGO: LazyLock<String> =
     LazyLock::new(|| uri("image/svg+xml", include_bytes!("../assets/app-icon.svg")));
-static USTAR: LazyLock<Vec<String>> = LazyLock::new(|| {
-    [
-        &include_bytes!("../assets/ustar-00.png")[..],
-        include_bytes!("../assets/ustar-01.png"),
-        include_bytes!("../assets/ustar-02.png"),
-        include_bytes!("../assets/ustar-03.png"),
-        include_bytes!("../assets/ustar-04.png"),
-        include_bytes!("../assets/ustar-05.png"),
-        include_bytes!("../assets/ustar-06.png"),
-        include_bytes!("../assets/ustar-07.png"),
-        include_bytes!("../assets/ustar-08.png"),
-        include_bytes!("../assets/ustar-09.png"),
-        include_bytes!("../assets/ustar-10.png"),
-        include_bytes!("../assets/ustar-11.png"),
-    ]
-    .iter()
-    .map(|png| uri("image/png", png))
-    .collect()
-});
-
-fn uri(mime: &str, data: &[u8]) -> String {
+pub(crate) fn uri(mime: &str, data: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(data))
 }
 
@@ -85,72 +65,6 @@ fn RailButton(page: Page, glyph: &'static str) -> Element {
         class: "icon", title: page.label(), aria_label: page.label(), aria_current: current,
         onclick: move |_| state.page.set(page), Glyph { name: glyph }
     } }
-}
-
-#[component]
-fn Mascot() -> Element {
-    let state = use_context::<State>();
-    let mut animate = use_signal(|| false);
-    let mut night = use_signal(|| false);
-    let mut frame = use_signal(|| 0usize);
-    use_future(move || async move {
-        let mut powered = false;
-        let mut sample = None::<std::time::Instant>;
-        loop {
-            tokio::time::sleep(Duration::from_millis(if *animate.peek() {
-                250
-            } else {
-                1500
-            }))
-            .await;
-            if !*animate.peek() {
-                continue;
-            }
-            if sample.is_none_or(|at| at.elapsed() > Duration::from_secs(8)) {
-                powered = if let Some(api) = state.local() {
-                    api.get::<Value>("/api/workspace/host", &[])
-                        .await
-                        .is_ok_and(|data| {
-                            data["on_battery"] == false && data["power_status"] == "measured"
-                        })
-                } else {
-                    false
-                };
-                sample = Some(std::time::Instant::now());
-            }
-            // The bridge reads compositor state only. The animation lifecycle is owned by Rust.
-            let allowed = dioxus_document::eval(
-                "return document.visibilityState === 'visible' && !matchMedia('(prefers-reduced-motion: reduce)').matches;",
-            ).join::<bool>().await.unwrap_or(false);
-            if allowed && powered {
-                let next = (*frame.peek() + 1) % USTAR.len();
-                frame.set(next);
-            }
-        }
-    });
-    let status = if state.live.read().is_some() {
-        "Диалог в работе"
-    } else {
-        "Отдыхает"
-    };
-    let animation_icon = if *animate.read() { "pause" } else { "play" };
-    rsx! {
-        section { class: "mascot", aria_label: "Устар",
-            div { class: "mascot-head",
-                strong { "Устар" } span { "{status}" }
-                button { class: "icon", aria_label: "Анимация Устара", aria_pressed: "{animate}",
-                    onclick: move |_| animate.toggle(),
-                    Glyph { name: animation_icon }
-                }
-                button { class: "icon", aria_label: "День или ночь", aria_pressed: "{night}",
-                    onclick: move |_| night.toggle(), Glyph { name: "theme" }
-                }
-            }
-            div { class: if *night.read() { "scene night" } else { "scene" },
-                img { alt: "", draggable: "false", src: USTAR[*frame.read()].as_str() }
-            }
-        }
-    }
 }
 
 #[component]
@@ -258,7 +172,7 @@ fn Sidebar() -> Element {
                     }
                 }
             }
-            Mascot {}
+            crate::ustar::Mascot {}
         }
     }
 }
@@ -281,9 +195,41 @@ fn restore(mut state: State, id: String) {
     }
 }
 
+fn long_text(text: &str, limit: usize, mut offsets: Signal<Vec<usize>>) -> Element {
+    let page = offsets.read().len();
+    let start = offsets.read().last().copied().unwrap_or_default();
+    let text = text.get(start..).unwrap_or_default();
+    let first = prefix(text, limit);
+    let visible = if first.len() < text.len() {
+        first
+            .rfind('\n')
+            .filter(|end| *end > limit / 2)
+            .map_or(first, |end| &first[..=end])
+    } else {
+        first
+    };
+    let next = start + visible.len();
+    let has_more = visible.len() < text.len();
+    rsx! {
+        pre {class:"readable-text", "{visible}"}
+        if page>1 || has_more {
+            div {class:"row-actions", aria_label:"Страницы длинного текста",
+                span {class:"history-message", "Страница {page}"}
+                button {class:"quiet",disabled:page<=1,
+                    onclick:move |_| { offsets.write().pop(); }, "Предыдущая часть"}
+                button {class:"quiet",disabled:!has_more,
+                    onclick:move |_| offsets.write().push(next), "Следующая часть"}
+            }
+        }
+    }
+}
+
 #[component]
-fn MessageCard(message: Message, complete: bool) -> Element {
+fn MessageCard(record: Rc<Record>, index: usize) -> Element {
     let state = use_context::<State>();
+    let content_pages = use_signal(|| vec![0]);
+    let thinking_pages = use_signal(|| vec![0]);
+    let message = &record.messages[index];
     let assistant = message.role == "assistant";
     let message_class = match message.role.as_str() {
         "assistant" => "message assistant",
@@ -291,11 +237,11 @@ fn MessageCard(message: Message, complete: bool) -> Element {
         _ => "message activity",
     };
     let source = message.content.as_deref().unwrap_or_default();
-    let visible = prefix(source, 32 << 10);
-    let truncated = visible.len() < source.len();
+    let large = source.len() > (32 << 10);
     let expected = message.id.clone();
-    let visible_html = if assistant && complete {
-        markdown(visible)
+    let owner = record.id.clone();
+    let visible_html = if assistant && !large {
+        markdown(source)
     } else {
         String::new()
     };
@@ -305,8 +251,9 @@ fn MessageCard(message: Message, complete: bool) -> Element {
                 div { class:"message-label", strong { "Kvalah" }
                     button { class:"quiet", onclick:move |_| {
                         let selected=state.selected.peek();
-                        if let Some(text)=selected.body.as_ref().and_then(|body|body.messages.iter()
-                            .find(|message|message.id == expected)).and_then(|message|message.content.as_ref()) {
+                        if let Some(text)=selected.body.as_ref().filter(|body|body.id==owner)
+                            .and_then(|body|body.messages.get(index))
+                            .filter(|message|message.id==expected).and_then(|message|message.content.as_ref()) {
                             match arboard::Clipboard::new().and_then(|mut clipboard|clipboard.set_text(text.as_str())) {
                                 Ok(()) => state.inform("Скопировано."),
                                 Err(_) => state.inform("Буфер обмена недоступен."),
@@ -314,16 +261,16 @@ fn MessageCard(message: Message, complete: bool) -> Element {
                         }
                     }, "Копировать" }
                 }
-                if complete { div { class:"markdown", dangerous_inner_html: visible_html } }
-                else { pre { class:"live-output", "{visible}" } }
-            } else { "{visible}" }
-            if truncated { p { class:"history-message", "Длинное сообщение доступно целиком при экспорте." } }
+            }
+            if large { {long_text(source,32<<10,content_pages)} }
+            else if assistant { div { class:"markdown", dangerous_inner_html: visible_html } }
+            else { "{source}" }
             if let Some(thought)=message.thinking.as_deref().filter(|text| !text.is_empty()) {
                 details { summary { "Вычисления модели" }
-                    pre { class:"thought", "{prefix(thought, 16 << 10)}" }
+                    {long_text(thought,16<<10,thinking_pages)}
                 }
             }
-            for file in &message.attachments {
+            for file in message.attachments.iter().take(8) {
                 span { key: "{file.id}", class:"chip", "{file.name}" }
             }
         }
@@ -344,13 +291,8 @@ fn SavedThread(record: Rc<Record>) -> Element {
                     onclick:move |_|pages.with_mut(|value|*value=value.saturating_sub(1)), "Позже" }
             }
         }
-        for (index,message) in record.messages[start..end].iter().enumerate() {
-            MessageCard { key:"{index}", message: Message{
-                id:message.id.clone(),role:message.role.clone(),
-                content:message.content.as_deref().map(|value|prefix(value,(32<<10)+4).into()),
-                thinking:message.thinking.as_deref().map(|value|prefix(value,16<<10).into()),
-                attachments:message.attachments.iter().take(8).cloned().collect(),
-            },complete:true }
+        for index in start..end {
+            MessageCard { key:"{index}", record:record.clone(), index }
         }
     }
 }
@@ -379,7 +321,7 @@ fn Thread() -> Element {
                 if let Some(error)=&selection.error { p { class:"banner", role:"alert", "{error}" } }
                 if selection.loading { p { role:"status", class:"history-message", "Открываю диалог…" } }
                 if let Some(body)=&selection.body {
-                    SavedThread { key:"{selection.id}",record:body.clone() }
+                    SavedThread { key:"{selection.id}-{selection.ticket}",record:body.clone() }
                 } else if stream.is_none() && !selection.loading && selection.error.is_none() {
                     div { class:"empty",
                         img { src: LOGO.as_str(), alt:"" }
@@ -417,11 +359,14 @@ fn Composer() -> Element {
             || state.pending.read().is_some());
     rsx! {
         div { class:"composer-wrap",
-            if let Some((id,_))=state.pending.read().as_ref() {
+            if let Some(pending)=state.pending.read().as_ref() {
                 div { class:"root-warning",
                     div { class:"banner", role:"alert", "Ответ получен, сохранить пока не удалось."
+                        if pending.persistence.durability=="recovery_journal" {
+                            p {"Ответ доступен в журнале восстановления."}
+                        }
                         div { class:"row-actions",
-                            button { class:"secondary", onclick: { let id=id.clone(); move |_| state.select(id.clone()) }, "Открыть ответ" }
+                            button { class:"secondary", onclick: { let id=pending.chat_id.clone(); move |_| state.select(id.clone()) }, "Открыть ответ" }
                             button { class:"secondary", onclick:move |_|state.save_pending(), "Повторить сохранение" }
                         }
                     }
@@ -471,6 +416,113 @@ fn Composer() -> Element {
 }
 
 #[component]
+fn ApprovalCard(approval: Approval) -> Element {
+    let state = use_context::<State>();
+    let mut page = use_signal(|| None::<ApprovalPage>);
+    let mut offsets = use_signal(|| vec![0usize]);
+    let mut loading = use_signal(|| false);
+    let local_pages = use_signal(|| vec![0usize]);
+    let mut requested = use_signal(|| false);
+    let load_page = use_callback({
+        let approval = approval.clone();
+        move |(offset, backwards): (usize, bool)| {
+            let Some(api) = state.local() else { return };
+            if *loading.peek() {
+                return;
+            }
+            loading.set(true);
+            let approval = approval.clone();
+            spawn(async move {
+                let offset_value = offset.to_string();
+                let result = api
+                    .get::<ApprovalPage>(
+                        "/api/workspace/approval",
+                        &[
+                            ("epoch", &approval.epoch),
+                            ("chatId", &approval.chat),
+                            ("runId", &approval.run),
+                            ("id", &approval.id),
+                            ("offset", &offset_value),
+                        ],
+                    )
+                    .await;
+                loading.set(false);
+                match result {
+                    Ok(value) => {
+                        if backwards {
+                            offsets.write().pop();
+                        } else if offsets.peek().last().copied() != Some(offset) {
+                            offsets.write().push(offset);
+                        }
+                        page.set(Some(value));
+                    }
+                    Err(error) => state.error(error),
+                }
+            });
+        }
+    });
+    let args = approval.args.as_ref();
+    let title = match approval.action.as_str() {
+        "write_file" | "edit_file" | "append_file" | "apply_patch" => "Изменение файлов",
+        "run_shell" => "Запуск команды",
+        "filesystem_access" => "Доступ к файлам",
+        "git_commit" => "Создание коммита",
+        _ => approval.action.as_str(),
+    };
+    let target: Vec<&str> = ["path", "cwd", "command", "message", "reason"]
+        .into_iter()
+        .filter_map(|field| args[field].as_str().filter(|value| !value.is_empty()))
+        .collect();
+    let owned_title = state
+        .catalogue
+        .read()
+        .chats
+        .iter()
+        .find(|row| row.id == approval.chat)
+        .and_then(|row| row.title.clone())
+        .unwrap_or_else(|| approval.chat.clone());
+    let allowed = approval.clone();
+    let shown = requested.read();
+    rsx! {
+        section {class:"banner approval",role:"alert",aria_label:"Запрос разрешения агента",
+            strong {"{title} · {owned_title}"}
+            for value in target { pre {class:"approval-target","{value}"} }
+            if !*shown {
+                button {class:"quiet", onclick:move |_|{
+                    requested.set(true);
+                    if approval.details_available {load_page.call((0,false));}
+                },"Показать аргументы"}
+            }
+            if *shown {
+                if approval.details_available {
+                    if let Some(detail)=page.read().as_ref() {
+                        pre {class:"readable-text","{detail.text}"}
+                        div {class:"row-actions",
+                            button {class:"quiet",disabled:*loading.read() || offsets.read().len()<2,
+                                onclick:move |_|{
+                                    let previous=offsets.peek().iter().rev().nth(1).copied();
+                                    if let Some(offset)=previous {load_page.call((offset,true));}
+                                },"Предыдущая часть"}
+                            button {class:"quiet",disabled:*loading.read() || detail.next.is_none(),
+                                onclick:{let next=detail.next;move |_|{
+                                    if let Some(offset)=next {load_page.call((offset,false));}
+                                }},"Следующая часть"}
+                        }
+                    } else if *loading.read() { p {role:"status","Открываю аргументы…"} }
+                    else { button {class:"quiet",onclick:move |_|load_page.call((0,false)),"Повторить чтение"} }
+                } else {
+                    {long_text(&serde_json::to_string_pretty(args).unwrap_or_default(),16<<10,local_pages)}
+                }
+            }
+            div {class:"row-actions",
+                button {class:"primary", onclick:move |_|state.approve(allowed.clone(),true),"Разрешить один раз"}
+                button {class:"secondary", onclick:move |_|state.approve(approval.clone(),false),"Отклонить"}
+            }
+        }
+    }
+}
+
+#[component]
 pub fn Workspace() -> Element {
     let mut state = use_context::<State>();
     let described_page = *state.page.read();
@@ -510,7 +562,7 @@ pub fn Workspace() -> Element {
                 RailButton { page:Page::Chat,glyph:"chat" }
                 RailButton { page:Page::Models,glyph:"models" }
                 RailButton { page:Page::Devices,glyph:"devices" }
-                RailButton { page:Page::Research,glyph:"research" }
+                div { class:"research-shortcut", RailButton { page:Page::Research,glyph:"research" } }
                 div { class:"bottom",
                     button { class:"icon", title:"Переключить тему",aria_label:"Переключить тему",
                         onclick:move |_| panels::set_theme(state, if state.theme.peek().as_str()=="dark"{"light"}else{"dark"}),
@@ -535,14 +587,7 @@ pub fn Workspace() -> Element {
                     }
                 }
                 if let Some(approval)=approval {
-                    div { class:"banner", role:"alert",
-                        strong { "Агент запрашивает разрешение · {approval.action}" }
-                        p { "{approval.detail}" }
-                        div { class:"row-actions",
-                            button {class:"primary", onclick:move |_|state.approve(true),"Разрешить один раз"}
-                            button {class:"secondary", onclick:move |_|state.approve(false),"Отклонить"}
-                        }
-                    }
+                    ApprovalCard {key:"{approval.id}",approval}
                 }
                 div { class:"workarea",
                     if described_page==Page::Chat {

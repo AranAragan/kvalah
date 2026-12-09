@@ -98,6 +98,7 @@ struct WorkspaceEvents {
 pub struct Approval {
     pub run: String,
     pub decision: oneshot::Sender<(bool, bool)>,
+    pub details: Option<String>,
 }
 
 struct Output {
@@ -198,6 +199,16 @@ pub fn approve(app: &App, request: &Value) -> ApiResult<Response<Body>> {
         .approvals
         .get(key)
         .ok_or_else(|| ApiError::bad("srv.approvalInactive"))?;
+    if app.local_workspace
+        && (request["epoch"] != app.epoch
+            || request["runId"] != pending.run
+            || !runtime
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == pending.run && request["chatId"] == active.chat))
+    {
+        return Err(ApiError::bad("srv.approvalOtherTask"));
+    }
     if request
         .get("runId")
         .is_some_and(|value| value != &pending.run)
@@ -212,6 +223,41 @@ pub fn approve(app: &App, request: &Value) -> ApiResult<Response<Body>> {
         .decision
         .send((request["allowed"] == true, request["always"] == true));
     Ok(ok(json!({"ok":true})))
+}
+
+pub fn approval_details(
+    app: &App,
+    epoch: &str,
+    chat: &str,
+    run: &str,
+    approval: &str,
+    offset: usize,
+) -> ApiResult<Response<Body>> {
+    let runtime = app.runtime.lock().expect("Desktop state");
+    if app.epoch != epoch
+        || !runtime
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == run && active.chat == chat)
+    {
+        return Err(ApiError::bad("srv.approvalOtherTask"));
+    }
+    let details = runtime
+        .approvals
+        .get(approval)
+        .filter(|pending| pending.run == run)
+        .and_then(|pending| pending.details.as_deref())
+        .ok_or_else(|| ApiError::bad("srv.approvalInactive"))?;
+    if offset > details.len() || !details.is_char_boundary(offset) {
+        return Err(ApiError::bad("srv.badJson"));
+    }
+    let mut end = offset.saturating_add(16 << 10).min(details.len());
+    while !details.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(ok(
+        json!({"text": &details[offset..end],"next":(end < details.len()).then_some(end)}),
+    ))
 }
 
 pub fn start(
@@ -238,6 +284,9 @@ pub fn start(
         let lock = profile.now();
         let mut runtime = app.runtime.lock().expect("Desktop state");
         profile.finished("desktop_state_lock_wait", lock);
+        if runtime.closing {
+            return Err(ApiError::blocked("WORKSPACE_EXIT_PREPARED"));
+        }
         if let Some(request) = session_request
             && runtime.turns.iter().any(|turn| turn.request == request)
         {
@@ -401,44 +450,54 @@ pub fn start(
         let persistence = profile.now();
         // The agent publishes its final status before returning. On paths
         // without that acknowledgement this task still owns final publication.
-        let (persisted, view) = {
+        let reason = outcome
+            .as_ref()
+            .map(String::as_str)
+            .unwrap_or_else(|error| error.code.unwrap_or("error"))
+            .to_owned();
+        let writer = Arc::clone(&app);
+        let write_profile = profile.clone();
+        let (persisted, view) = tokio::task::spawn_blocking(move || {
+            let app = writer;
             let mut runtime = app.runtime.lock().expect("Desktop state");
             let persisted = terminal_committed.load(Ordering::Relaxed) || {
                 chat["updated"] = json!(clock());
                 app.store.save(&chat).is_ok()
             };
-            profile.finished("terminal_persistence", persistence);
+            write_profile.finished("terminal_persistence", persistence);
             let version = history::revision(&chat);
             let durable = if persisted {
                 version.clone()
             } else {
                 latest.lock().expect("acknowledged chat").clone()
             };
-            let reason = outcome
-                .as_ref()
-                .map(String::as_str)
-                .unwrap_or_else(|error| error.code.unwrap_or("error"));
             if let Some(turn) = runtime.turns.iter_mut().find(|turn| turn.run == run_id) {
                 turn.revision = Some(version.clone());
                 turn.persisted_revision = Some(durable.clone());
-                turn.terminal = Some(reason.into());
+                turn.terminal = Some(reason.clone());
             }
             if persisted {
                 history::update(&mut runtime, &chat);
             } else {
-                runtime.dirty_chat = Some(history::Pending {
+                let mut pending = history::Pending {
                     record: chat,
                     version: version.clone(),
                     preceding: Some(durable.clone()),
-                });
+                    journaled: false,
+                };
+                history::stash(&app, &mut pending);
+                runtime.dirty_chat = Some(pending);
             }
             runtime.approvals.retain(|_, value| value.run != run_id);
             runtime.active = None;
             (
                 persisted,
-                json!({"revision":version,"persisted_revision":durable,"pending":!persisted,"terminal_reason":reason}),
+                json!({"revision":version,"persisted_revision":durable,"pending":!persisted,"terminal_reason":reason,
+                    "durability":if persisted {"durable"} else if runtime.dirty_chat.as_ref().is_some_and(|pending| pending.journaled) {
+                        "recovery_journal"
+                    } else {"in_memory"}}),
             )
-        };
+        }).await.expect("terminal history publication");
         let mut event = if persisted {
             match outcome {
                 Ok(reason) => json!({"type":"done","reason":reason}),

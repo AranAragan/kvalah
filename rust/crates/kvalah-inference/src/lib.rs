@@ -29,6 +29,7 @@ pub enum Failure {
     ModelConnectionLost,
     ModelProviderError,
     ModelStreamInterrupted,
+    ModelOutputLimit,
     InvalidModelRequest,
 }
 

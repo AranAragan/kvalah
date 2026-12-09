@@ -241,7 +241,7 @@ fn hunk_line(line: &str) -> (char, String) {
     }
 }
 
-fn parse_codex(text: &str) -> Vec<Operation> {
+fn parse_sectioned(text: &str) -> Vec<Operation> {
     let mut operations = vec![];
     for line in text.split('\n') {
         if line.starts_with("*** Begin Patch") {
@@ -409,7 +409,7 @@ pub fn parse(input: &str) -> io::Result<Vec<Operation>> {
         .iter()
         .any(|p| l.starts_with(p))
     }) {
-        parse_codex(text)
+        parse_sectioned(text)
     } else if text.lines().any(|l| l.starts_with("--- "))
         && text.lines().any(|l| l.starts_with("+++ "))
     {

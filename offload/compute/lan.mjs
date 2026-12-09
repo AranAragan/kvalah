@@ -87,7 +87,7 @@ export async function createLan({dataDir,createRegistry,ollamaProvider:_o,openai
     capacity:(model)=>registry.list().filter(n=>registry.available(n,model)).reduce((c,n)=>c+n.maxParallel,0),
     stop(){clearInterval(timer);}};
 }
-// Default kvalah desktop data dir (Electron userData/data) per platform; KVALAH_DATA_DIR / LOCAL_CODEX_DATA override.
+// Default kvalah desktop data dir (Electron userData/data) per platform; KVALAH_DATA_DIR with the historical environment alias.
 // v0.4: never relative — with HOME unset the old '' home put the data dir (service token!) under the current directory.
 export function defaultDataDir(env=process.env,platform=process.platform,home=env.HOME||env.USERPROFILE||os.homedir()||os.tmpdir()){
   if(env.KVALAH_DATA_DIR)return env.KVALAH_DATA_DIR;if(env.LOCAL_CODEX_DATA)return env.LOCAL_CODEX_DATA;

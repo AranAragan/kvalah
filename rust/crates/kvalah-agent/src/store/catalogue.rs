@@ -182,7 +182,7 @@ impl ChatStore {
         Ok((ids, overflow))
     }
 
-    fn open_record(&self, id: &str, archive: bool) -> Result<File> {
+    pub(super) fn open_record(&self, id: &str, archive: bool) -> Result<File> {
         let missing = || Error::new(ErrorKind::NotFound, "chat record not found");
         self.records(archive, false)?
             .ok_or_else(missing)?
@@ -306,13 +306,7 @@ impl ChatStore {
             .ok_or_else(invalid)?;
         let dir = self.records(archive, true)?.ok_or_else(invalid)?;
         let file = name(id)?;
-        let bytes = serde_json::to_vec(record)?;
-        if bytes.len() as u64 > MAX_CHAT_BYTES {
-            return Err(Error::new(
-                ErrorKind::FileTooLarge,
-                "chat exceeds its storage limit",
-            ));
-        }
+        let bytes = serialize_record(record)?;
         let _guard = self
             .publication
             .lock()
@@ -405,6 +399,34 @@ impl ChatStore {
         }
         Ok(())
     }
+}
+
+fn serialize_record(record: &Value) -> Result<Vec<u8>> {
+    struct Bounded(Vec<u8>);
+    impl std::io::Write for Bounded {
+        fn write(&mut self, data: &[u8]) -> Result<usize> {
+            if self.0.len().saturating_add(data.len()) > READ_LIMIT as usize {
+                return Err(Error::new(
+                    ErrorKind::FileTooLarge,
+                    "chat exceeds the readable envelope",
+                ));
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Bounded(Vec::new());
+    serde_json::to_writer(&mut buffer, record).map_err(|error| {
+        Error::new(
+            error.io_error_kind().unwrap_or(ErrorKind::InvalidData),
+            error,
+        )
+    })?;
+    Ok(buffer.0)
 }
 
 fn record_names(dir: &Directory, limit: usize) -> Result<(Vec<String>, bool)> {

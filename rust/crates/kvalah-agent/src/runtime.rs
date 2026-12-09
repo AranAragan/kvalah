@@ -124,6 +124,7 @@ pub trait TurnHost {
 
 const OUTPUT_RECORD_LIMIT: usize = 12 << 20;
 const OUTPUT_METADATA_RESERVE: usize = 512 << 10;
+const TOOL_RECORD_RESERVE: usize = 1 << 20;
 const ABANDONED_OUTPUT_BYTES: usize = 2 << 20;
 const ABANDONED_OUTPUT_TIME: Duration = Duration::from_secs(3);
 
@@ -241,6 +242,9 @@ fn check_cancel(host: &impl TurnHost) -> Result<(), TurnError> {
 }
 
 async fn persist(host: &impl TurnHost, chat: &Value) -> Result<(), TurnError> {
+    if encoded_bytes(chat) > crate::store::READ_LIMIT as usize {
+        return Err(output_limit());
+    }
     let begin = Instant::now();
     let result = host.persist(chat).await;
     host.timing("persistence", begin.elapsed());
@@ -300,6 +304,10 @@ async fn receive_reply(
             }
             let current = &mut messages(chat)[assistant];
             match event["type"].as_str() {
+                Some("output_limit") => {
+                    current["partial"] = json!(true);
+                    drain = Some(tokio::time::Instant::now() + ABANDONED_OUTPUT_TIME);
+                }
                 Some(kind @ ("content" | "thinking")) => {
                     let Some(text) = event["text"].as_str() else {
                         continue;
@@ -436,6 +444,17 @@ async fn call_tools(
         let id = host.next_id();
         let f = &call["function"];
         let name = f["name"].as_str().unwrap_or("unknown");
+        if encoded_bytes(chat)
+            .saturating_add(encoded_bytes(&call).saturating_mul(2))
+            .saturating_add(TOOL_RECORD_RESERVE)
+            > OUTPUT_RECORD_LIMIT - OUTPUT_METADATA_RESERVE
+        {
+            messages(chat)[assistant]["partial"] = json!(true);
+            if let Some(offered) = messages(chat)[assistant]["tool_calls"].as_array_mut() {
+                offered.truncate(index);
+            }
+            return Err(output_limit());
+        }
         let mut skipped = false;
         let mut verified = None;
         let mut prior_memory = None;
@@ -491,7 +510,7 @@ async fn call_tools(
             }
             result
         };
-        let mut row = json!({"id":id,"role":"tool","tool_name":name,"tool_call_id":call["id"],"args":f["arguments"],"content":result.to_string(),"time":now()});
+        let mut row = json!({"id":id,"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string(),"time":now()});
         if skipped {
             row["skipped"] = json!(true);
         }
@@ -669,8 +688,7 @@ async fn steps(
             }
             previous_text_action = Some(current);
         }
-        let row = &mut messages(chat)[i];
-        row["tool_calls"] = json!(
+        let offered_calls = json!(
             calls
                 .iter()
                 .map(|call| {
@@ -683,6 +701,16 @@ async fn steps(
                 })
                 .collect::<Vec<_>>()
         );
+        if encoded_bytes(chat)
+            .saturating_add(encoded_bytes(&offered_calls))
+            .saturating_add(TOOL_RECORD_RESERVE + 128)
+            > OUTPUT_RECORD_LIMIT - OUTPUT_METADATA_RESERVE
+        {
+            messages(chat)[i]["partial"] = json!(true);
+            return Err(output_limit());
+        }
+        let row = &mut messages(chat)[i];
+        row["tool_calls"] = offered_calls;
         history.push(provider_message(row));
         if let Some(end) = call_tools(chat, &mut history, calls, i, host).await? {
             if let TurnEnd::Ordinary(reason) = end {

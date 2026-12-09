@@ -110,6 +110,7 @@ async fn server(dir: &Path) {
                             sleep(Duration::from_millis(350)).await;
                             Response::new(Bytes::new())
                         }
+                        "/v2/peer-bulk" => Response::new(Bytes::from(vec![0x5a; 256 << 10])),
                         "/v2/429" => problem(429, "RATE_LIMITED"),
                         "/v2/503" => problem(503, "UNAVAILABLE"),
                         "/v2/redirect" => problem(302, "UNUSED"),
@@ -228,7 +229,7 @@ async fn matrix(dir: &Path, origin: &str, pin: &str) -> Value {
     .unwrap();
     let ts = time();
     let mut nonce = [0u8; 16];
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut nonce)
         .unwrap();
@@ -518,7 +519,12 @@ async fn main() {
         "tls-fault" => {
             let c = Client::new(&a[2], &a[3], Limits::default()).unwrap();
             let e = get(&c, "/v2/health/live").await.unwrap_err();
-            assert_eq!(e.category, Diagnostic::TlsError);
+            let expected = if a.get(4).is_some_and(|value| value == "pin") {
+                Diagnostic::PinMismatch
+            } else {
+                Diagnostic::TlsError
+            };
+            assert_eq!(e.category, expected);
             println!("{}", json!({"rejected":true,"wire":e.code}));
         }
         "matrix" => println!("{}", matrix(Path::new(&a[2]), &a[3], &a[4]).await),
@@ -541,6 +547,41 @@ async fn main() {
             println!(
                 "{}",
                 json!({"cold_first_https_ms":cold.as_secs_f64()*1e3,"warm_https_ms":warm.elapsed().as_secs_f64()*1e3})
+            );
+        }
+        "peer-key-exchange" => {
+            let client = Client::new(&a[2], &a[3], Limits::default()).unwrap();
+            let start = Instant::now();
+            assert_eq!(
+                get(&client, "/v2/health/live").await.unwrap().0,
+                json!({"ok":true})
+            );
+            let cold = start.elapsed().as_micros();
+            let start = Instant::now();
+            assert!(get(&client, "/v2/health/live").await.unwrap().1);
+            let warm = start.elapsed().as_micros();
+            let start = Instant::now();
+            let mut reused = Vec::new();
+            for _ in 0..4 {
+                let mut part = Vec::new();
+                let response = client
+                    .request(
+                        Channel::Data,
+                        req("/v2/peer-bulk"),
+                        &mut part,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(part, vec![0x5a; 256 << 10]);
+                reused.push(response.reused);
+            }
+            assert_eq!(reused, [false, true, true, true]);
+            let bulk = start.elapsed().as_micros();
+            client.close();
+            println!(
+                "{}",
+                json!({"cold_us":cold,"warm_us":warm,"bulk_us":bulk,"bulk_bytes":4 * (256 << 10),"data_reuse":reused})
             );
         }
         "bench" => println!("{}", bench(&a[2], &a[3], a[4].parse().unwrap()).await),

@@ -162,21 +162,7 @@ pub(super) fn evaluation_setup<'a>(
                 && model.model_dir.is_dir()
                 && model.files > 0
                 && model.files == model.file_list.len()
-                && model.pinned["source_repo"] == super::model_assets::SOURCE
-                && model.pinned["source_revision"] == super::model_assets::REVISION
-                && match backend {
-                    Backend::Cuda => {
-                        model.provenance == "verified" && model.provenance_check["verified"] == true
-                    }
-                    Backend::Mlx => {
-                        model.provenance == "locally_attested"
-                            && model.provenance_check["source"]["status"]
-                                == "official_revision_verified"
-                            && model.provenance_check["conversion"]["status"] == "local_attestation"
-                            && model.provenance_check["files_digest"] == json!(model.files_digest)
-                    }
-                    _ => false,
-                }
+                && evaluation_model_provenance(model, &backend)
         })
         .ok_or_else(|| {
             domain(
@@ -194,6 +180,75 @@ pub(super) fn evaluation_setup<'a>(
         },
         fingerprint,
     ))
+}
+
+fn evaluation_model_provenance(model: &Model, backend: &kvalah_protocol::dto::Backend) -> bool {
+    use super::model_assets::{REVISION, SOURCE, pin};
+    use kvalah_protocol::dto::Backend;
+
+    match backend {
+        Backend::Cuda => {
+            model.pinned == pin(OFFICIAL_PROFILE, "cuda-nf4")
+                && model.provenance == "verified"
+                && model.provenance_check["verified"] == true
+        }
+        Backend::Mlx => {
+            // The policy pin describes the MLX distribution. A verified local
+            // conversion proves the source BF16 revision inside its own proof.
+            let proof = &model.provenance_check;
+            model.pinned == pin(OFFICIAL_PROFILE, "mlx-4bit")
+                && model.provenance == "locally_attested"
+                && proof["source"]["status"] == "official_revision_verified"
+                && proof["source"]["repo"] == SOURCE
+                && proof["source"]["revision"] == REVISION
+                && proof["conversion"]["status"] == "local_attestation"
+                && proof["conversion"]["admin_reviewed"] == true
+                && proof["files_digest"] == json!(model.files_digest)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mlx_evaluation_binds_conversion_to_the_official_bf16_revision() {
+    use super::model_assets::{REVISION, SOURCE, pin};
+    use kvalah_protocol::dto::Backend;
+
+    let digest = Sha256Digest::from_bytes([42; 32]);
+    let mut model = Model {
+        model_dir: PathBuf::new(),
+        variant_id: "mlx-4bit".into(),
+        files_digest: digest,
+        file_list: vec![],
+        files: 0,
+        total_bytes: 0,
+        architecture: Value::Null,
+        architecture_ok: true,
+        quantization: Value::Null,
+        pinned: pin(OFFICIAL_PROFILE, "mlx-4bit"),
+        provenance: "locally_attested".into(),
+        provenance_check: json!({
+            "source":{"status":"official_revision_verified","repo":SOURCE,"revision":REVISION},
+            "conversion":{"status":"local_attestation","admin_reviewed":true},
+            "files_digest":digest
+        }),
+        verified_at: 0,
+    };
+    assert!(evaluation_model_provenance(&model, &Backend::Mlx));
+    assert!(!evaluation_model_provenance(&model, &Backend::Cuda));
+    for (pointer, replacement) in [
+        ("/source/repo", json!("other/model")),
+        ("/source/revision", json!("another-revision")),
+        ("/conversion/admin_reviewed", json!(false)),
+        ("/files_digest", json!(Sha256Digest::from_bytes([7; 32]))),
+    ] {
+        let mut bad = model.clone();
+        *bad.provenance_check.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!evaluation_model_provenance(&bad, &Backend::Mlx));
+    }
+    model.pinned = pin(OFFICIAL_PROFILE, "cuda-nf4");
+    assert!(!evaluation_model_provenance(&model, &Backend::Mlx));
 }
 
 pub(super) fn python_root(app: &App) -> ApiResult<PathBuf> {

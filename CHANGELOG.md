@@ -10,6 +10,14 @@ All notable changes to this project are documented here. The format follows
 - License new first-party Kvalah application, Rust, Offload and skill distributions under the Kvalah Source Available License 1.0. Personal and internal commercial use remain free; redistribution, white-label, embedding and hosted access for third parties require a separate written license. Prior MIT grants and third-party licenses remain in effect. See [the transition policy](docs/LICENSING.md).
 - Align npm and Cargo metadata, source contribution terms, dependency inventory and future package-manager manifests with the new license. Preserve historical release licenses and remove obsolete SignPath Foundation eligibility instructions.
 
+## [0.10.0 candidate V8] - 2026-12-09
+
+- Recover Windows history publication when the destination reader shares DELETE. Existing readers keep their prior revision. Incompatible handles keep their original refusal semantics.
+- Move the final chat write and recovery journal work onto the blocking pool.
+- Inspect the selected legacy or Native Storage profile before cutover. The assessment shows stored credential protection and compares the Native Storage registration, key digest and pin.
+- Include the locked dependency inventory, supplementary upstream notices and the candidate installation guide.
+
+
 ## [0.10.0-fusion.1.dev.8-hotfix.1] - 2026-12-01
 
 - Bind named Workers to explicit numbered slots and require confirmation of the current round preview.

@@ -19,6 +19,7 @@ pub use dispatch::{DispatchEvidence, DispatchIntent};
 mod deadline_tests;
 
 const FRAME_LIMIT: usize = 2 << 20;
+const TOOL_FRAME_BYTES: usize = 4 << 20;
 const ERROR_BODY_LIMIT: usize = 64 << 10;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -715,6 +716,8 @@ pub(crate) struct StreamState {
     pub executing: bool,
     reason: Option<String>,
     calls: Vec<Value>,
+    tool_frame_bytes: usize,
+    output_limited: bool,
     usage: Value,
 }
 
@@ -728,6 +731,8 @@ impl StreamState {
             executing: false,
             reason: None,
             calls: vec![],
+            tool_frame_bytes: 0,
+            output_limited: false,
             usage: Value::Null,
         }
     }
@@ -786,7 +791,15 @@ impl StreamState {
         }
         if let Some(calls) = msg["tool_calls"].as_array().filter(|c| !c.is_empty()) {
             self.executing = true;
-            if self.kind == Kind::Ollama {
+            self.tool_frame_bytes = self.tool_frame_bytes.saturating_add(line.len());
+            if self.tool_frame_bytes > TOOL_FRAME_BYTES && !self.output_limited {
+                self.output_limited = true;
+                self.calls.clear();
+                events.push(json!({"type":"output_limit"}));
+            }
+            if self.output_limited {
+                // Continue reading terminal proof without accumulating more calls.
+            } else if self.kind == Kind::Ollama {
                 events.push(json!({"type":"tool_calls","calls":calls}));
             } else {
                 for call in calls {
@@ -809,7 +822,9 @@ impl StreamState {
             if let Some(n) = d.get("prompt_eval_count") {
                 stats["promptTokens"] = n.clone();
             }
-            events.push(json!({"type":"done","reason":if d["done_reason"]=="length"{"length"}else{"stop"},"stats":stats}));
+            if !self.output_limited {
+                events.push(json!({"type":"done","reason":if d["done_reason"]=="length"{"length"}else{"stop"},"stats":stats}));
+            }
         }
         Ok(events)
     }
@@ -824,21 +839,25 @@ impl StreamState {
         if slot.is_null() {
             *slot = json!({"function":{"name":"","arguments":""}});
         }
-        if let Some(id) = c.get("id") {
-            slot["id"] = id.clone();
+        if let Some(id) = c["id"].as_str() {
+            if id.len() > 512 {
+                return Err(Failure::ModelStreamInterrupted);
+            }
+            slot["id"] = json!(id);
         }
         for key in ["name", "arguments"] {
             if let Some(v) = c["function"].get(key) {
-                let mut old = slot["function"][key].as_str().unwrap_or("").to_owned();
-                if let Some(s) = v.as_str() {
-                    old.push_str(s);
-                } else {
-                    old.push_str(&v.to_string());
-                }
-                if old.len() > FRAME_LIMIT {
+                let part = v.as_str().map_or_else(
+                    || std::borrow::Cow::Owned(v.to_string()),
+                    std::borrow::Cow::Borrowed,
+                );
+                let Some(Value::String(existing)) = slot["function"].get_mut(key) else {
+                    return Err(Failure::ModelStreamInterrupted);
+                };
+                if existing.len().saturating_add(part.len()) > FRAME_LIMIT {
                     return Err(Failure::ModelStreamInterrupted);
                 }
-                slot["function"][key] = Value::String(old);
+                existing.push_str(&part);
             }
         }
         Ok(())
@@ -846,6 +865,9 @@ impl StreamState {
     fn finish(self) -> Result<Vec<Value>, Failure> {
         if !self.terminal && self.reason.is_none() {
             return Err(Failure::ModelStreamInterrupted);
+        }
+        if self.output_limited {
+            return Err(Failure::ModelOutputLimit);
         }
         if self.kind == Kind::Ollama {
             return Ok(vec![]);

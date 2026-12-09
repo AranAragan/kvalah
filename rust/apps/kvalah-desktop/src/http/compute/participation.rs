@@ -12,7 +12,7 @@ pub(super) struct Link {
     pub fingerprint: String,
     pub device_id: DeviceId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    worker_scope: Option<Sha256Digest>,
+    pub(super) worker_scope: Option<Sha256Digest>,
 }
 
 impl From<&Enrollment> for Link {
@@ -28,7 +28,7 @@ impl From<&Enrollment> for Link {
 }
 
 impl Link {
-    fn scoped(enrollment: &Enrollment, worker_scope: Option<Sha256Digest>) -> Self {
+    pub(super) fn scoped(enrollment: &Enrollment, worker_scope: Option<Sha256Digest>) -> Self {
         Self {
             worker_scope,
             ..Self::from(enrollment)
@@ -225,7 +225,7 @@ fn worker_error(error: kvalah_worker::WorkerError) -> ApiError {
     ))
 }
 
-fn worker_store(scope: Option<Sha256Digest>) -> String {
+pub(super) fn worker_store(scope: Option<Sha256Digest>) -> String {
     scope.map_or_else(
         || WORKER_STORE.to_owned(),
         |digest| format!("{WORKER_STORE}-{digest}"),

@@ -14,6 +14,7 @@ mod native_holdout;
 mod onboarding;
 mod participation;
 mod preparation;
+pub(super) mod profile_plan;
 mod reports;
 mod smoke;
 mod transfer;
@@ -77,7 +78,7 @@ impl Default for Preferences {
             format_version: 1,
             enabled: false,
             fusion: false,
-            policy: Policy::default(),
+            policy: host::platform_default_policy(),
             participation: participation::Participation::default(),
             setup: preparation::Setup::default(),
         }
@@ -463,7 +464,7 @@ fn active_preset(policy: &Policy) -> Option<&'static str> {
     ["gentle", "balanced", "productive"].into_iter().find(|id| {
         let mut canonical = Policy {
             revision: policy.revision,
-            ..Policy::default()
+            ..host::platform_default_policy()
         };
         apply_preset(&mut canonical, id).expect("known preset");
         canonical == *policy
@@ -522,6 +523,60 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 }
 
 impl DesktopCompute {
+    pub(super) async fn research_view(&self, app: &App) -> Value {
+        let state = self.inner.lock().await;
+        let observed = state
+            .worker
+            .as_ref()
+            .map(|worker| worker.runtime.research_observation());
+        let participation = &state.preferences.participation;
+        let active = observed.as_ref().and_then(|sample| {
+            let id = sample.compute.assignment.as_deref()?;
+            (sample.compute.phase != "IDLE").then(|| {
+                json!({
+                    "id":id,"progress":null,
+                    "paused":participation.paused || !participation.has_consent()
+                        || sample.compute.phase == "PAUSED",
+                })
+            })
+        });
+        let language = app.language();
+        let labels = [
+            "widget",
+            "stage",
+            "progress",
+            "time",
+            "pause",
+            "resume",
+            "paused",
+            "celebrate",
+            "busy",
+            "idle",
+            "count",
+            "houses",
+            "complete",
+            "error",
+            "unknown",
+            "disconnected",
+            "failed",
+            "cancelled",
+        ]
+        .into_iter()
+        .map(|key| {
+            let name = format!("ustar.{key}");
+            (key.to_owned(), json!(app.i18n.get(&language, &name)))
+        })
+        .collect::<serde_json::Map<String, Value>>();
+        let host = kvalah_platform::host_activity();
+        let at = clock();
+        json!({"epoch":app.epoch,"observed_at":at,"available":observed.is_some(),
+            "connected":observed.as_ref().is_some_and(|sample|sample.connected),
+            "on_ac":host.on_battery.status(at, 2000)=="measured" && host.on_battery.value()==Some(false),
+            "tasks":active.into_iter().collect::<Vec<_>>(),
+            "terminals":observed.map(|sample|sample.terminals).unwrap_or_default(),
+            "language":language,"labels":labels})
+    }
+
     pub(super) fn evaluation_preview(&self) -> bool {
         self.transfer_identity
             .as_ref()

@@ -71,6 +71,7 @@ impl Timer for HeaderTimer {
 pub struct LocalServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    key_exchange: crate::tls::KeyExchange,
     certificate_digest: [u8; 32],
     limits: Limits,
     header_timeout: Duration,
@@ -219,8 +220,9 @@ impl LocalServer {
     ) -> Result<Self, TransportError> {
         limits.validate()?;
         let certificate_digest = Sha256::digest(cert.as_ref()).into();
-        let config = ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
+        let key_exchange = crate::tls::KeyExchange::configured()?;
+        let config = ServerConfig::builder_with_provider(provider(key_exchange))
+            .with_protocol_versions(key_exchange.versions())
             .map_err(|_| TransportError::local(Diagnostic::TlsError))?
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
@@ -228,6 +230,7 @@ impl LocalServer {
         Ok(Self {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
+            key_exchange,
             certificate_digest,
             header_timeout: limits.response,
             limits,
@@ -311,6 +314,7 @@ impl LocalServer {
         }
         let limits = self.limits;
         let header_timeout = self.header_timeout;
+        let key_exchange = self.key_exchange;
         let profile = std::env::var_os("KVALAH_LAB_PROFILE_PHASES").is_some();
         let handler = Arc::new(handler);
         let ingress = Arc::new(ingress);
@@ -348,7 +352,9 @@ impl LocalServer {
                     let slots=slots.clone();let ingress=ingress.clone();let stop=stop.clone();
                     jobs.spawn(async move {
                         let _permit=permit;
+                        let start = Instant::now();
                         let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
+                        if key_exchange.check(stream.get_ref().1,"server",start.elapsed()).is_err() { return; }
                         let last_request = profile.then(|| Arc::new(Mutex::new(None)));
                         let trace = last_request.clone();
                         let mut options=http1::Builder::new();

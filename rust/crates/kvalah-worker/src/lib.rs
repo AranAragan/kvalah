@@ -170,6 +170,19 @@ pub struct Lanes {
     pub compute: LaneSnapshot,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct ResearchTerminal {
+    pub assignment: String,
+    pub status: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResearchObservation {
+    pub connected: bool,
+    pub compute: LaneSnapshot,
+    pub terminals: VecDeque<ResearchTerminal>,
+}
+
 #[derive(Clone, Copy)]
 enum WorkLane {
     Storage,
@@ -204,6 +217,8 @@ pub struct Snapshot {
     pub phase: String,
     pub active_task: Option<String>,
     pub lanes: Lanes,
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    pub research_terminals: VecDeque<ResearchTerminal>,
     pub last_error: Option<String>,
     pub retry_at_ms: Option<u64>,
     pub connection_failures: u64,
@@ -660,6 +675,19 @@ impl Worker {
         result
     }
 
+    pub fn research_observation(&self) -> ResearchObservation {
+        let state = self.state.lock().unwrap();
+        let snapshot = &state.snapshot;
+        ResearchObservation {
+            connected: snapshot.connected
+                && snapshot
+                    .last_heartbeat_at_ms
+                    .is_some_and(|seen| wall_ms().saturating_sub(seen) < 30_000),
+            compute: snapshot.lanes.compute.clone(),
+            terminals: snapshot.research_terminals.clone(),
+        }
+    }
+
     fn storage_ready(&self, snapshot: &Snapshot) -> bool {
         self.storage_opt_in.load(Ordering::Acquire)
             && self.remote.storage_delivery.load(Ordering::Acquire)
@@ -815,6 +843,20 @@ impl Worker {
             }
             lane.phase = phase.into();
             lane.assignment = task;
+        });
+    }
+
+    fn research_terminal(snapshot: &mut Snapshot, assignment: &str, status: &'static str) {
+        let terminal = &mut snapshot.research_terminals;
+        if terminal.iter().any(|entry| entry.assignment == assignment) {
+            return;
+        }
+        if terminal.len() >= 32 {
+            terminal.pop_front();
+        }
+        terminal.push_back(ResearchTerminal {
+            assignment: assignment.to_owned(),
+            status,
         });
     }
 

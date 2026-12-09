@@ -30,8 +30,8 @@ import {createFusionLab} from './compute/fusion/lab.mjs';
 
 const ROOT=path.dirname(fileURLToPath(import.meta.url));
 const VERSION=(()=>{try{return JSON.parse(readFileSync(path.join(ROOT,'package.json'),'utf8')).version;}catch{return '0.0.0';}})();
-const DATA=path.resolve(process.env.LOCAL_CODEX_DATA||path.join(ROOT,'data'));
-const PORT=Number(process.env.LOCAL_CODEX_PORT||4317);
+const DATA=path.resolve(process.env.KVALAH_DATA_DIR||process.env.LOCAL_CODEX_DATA||path.join(ROOT,'data'));
+const PORT=Number(process.env.KVALAH_PORT||process.env.LOCAL_CODEX_PORT||4317);
 const TOKEN=randomBytes(24).toString('hex');
 const ORIGIN='http://127.0.0.1:'+PORT;
 await fs.mkdir(DATA,{recursive:true});

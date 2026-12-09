@@ -342,6 +342,16 @@ impl Worker {
             Some("expired" | "stale" | "cancelled" | "rejected")
         ) {
             outbox.note_delivery(entry.key, DeliveryState::Expired, None, now_timestamp()?)?;
+            let terminal = if status["status"] == "cancelled" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            Self::research_terminal(
+                &mut self.state.lock().unwrap().snapshot,
+                id.as_str(),
+                terminal,
+            );
             return Ok(());
         }
         let ack = outbox.acknowledge_training(entry.key, &status, now_timestamp()?)?;
@@ -351,6 +361,7 @@ impl Worker {
         }
         if ack == ReceiptState::Committed && entry.state != "committed" {
             s.snapshot.committed += 1;
+            Self::research_terminal(&mut s.snapshot, id.as_str(), "succeeded");
         }
         Ok(())
     }

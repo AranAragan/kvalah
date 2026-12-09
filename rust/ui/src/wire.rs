@@ -80,6 +80,37 @@ pub struct Persistence {
     pub revision: String,
     pub persisted_revision: Option<String>,
     pub pending: bool,
+    #[serde(default)]
+    pub durability: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSnapshot {
+    pub epoch: String,
+    pub pending: Option<PendingRevision>,
+    pub journal_blocked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRevision {
+    pub chat_id: String,
+    pub persistence: Persistence,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveReceipt {
+    pub epoch: String,
+    #[serde(rename = "chatId")]
+    pub chat_id: String,
+    pub persisted_revision: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApprovalPage {
+    pub text: String,
+    pub next: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +128,9 @@ pub struct Envelope {
     pub id: Option<String>,
     pub code: Option<String>,
     pub name: Option<String>,
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub details_available: bool,
     pub persistence: Option<Persistence>,
 }
 

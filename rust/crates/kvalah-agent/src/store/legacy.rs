@@ -6,11 +6,32 @@ pub struct LegacyOutcome {
     pub oversized: usize,
     pub invalid: usize,
     pub incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<LegacyFailure>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LegacyFailure {
+    operation: &'static str,
+    record_id: Option<String>,
+    error_kind: String,
+    os_code: Option<i32>,
+}
+
+impl LegacyFailure {
+    fn new(operation: &'static str, record_id: Option<&str>, error: &Error) -> Self {
+        Self {
+            operation,
+            record_id: record_id.map(str::to_owned),
+            error_kind: format!("{:?}", error.kind()),
+            os_code: error.raw_os_error(),
+        }
+    }
 }
 
 impl LegacyOutcome {
     pub fn needs_recovery(&self) -> bool {
-        self.oversized > 0 || self.invalid > 0 || self.incomplete
+        self.oversized > 0 || self.invalid > 0 || self.incomplete || self.failure.is_some()
     }
 }
 
@@ -65,8 +86,8 @@ fn scan(
     source: impl Read,
     limit: usize,
     cancel: impl Fn() -> bool,
-    mut accept: impl FnMut(Value) -> Result<bool>,
-) -> Result<LegacyOutcome> {
+    mut accept: impl FnMut(Value) -> std::result::Result<bool, LegacyFailure>,
+) -> LegacyOutcome {
     let mut source = BufReader::with_capacity(64 << 10, source.take(MAX_CHAT_BYTES + 1));
     let mut chunk = [0; 32 << 10];
     let mut frame = Frame::default();
@@ -79,7 +100,15 @@ fn scan(
             outcome.incomplete = true;
             break;
         }
-        let n = source.read(&mut chunk)?;
+        let n = match source.read(&mut chunk) {
+            Ok(n) => n,
+            Err(error) => {
+                outcome
+                    .failure
+                    .get_or_insert_with(|| LegacyFailure::new("source_read", None, &error));
+                break;
+            }
+        };
         if n == 0 {
             break;
         }
@@ -109,11 +138,13 @@ fn scan(
             if frame.oversized {
                 outcome.oversized += 1;
             } else if !frame.bytes.is_empty() {
-                let accepted = match serde_json::from_slice::<Value>(&frame.bytes) {
-                    Ok(record) => accept(record)?,
-                    Err(_) => false,
-                };
-                outcome.invalid += usize::from(!accepted);
+                match serde_json::from_slice::<Value>(&frame.bytes).map(&mut accept) {
+                    Ok(Ok(true)) => {}
+                    Ok(Err(failure)) => {
+                        outcome.failure.get_or_insert(failure);
+                    }
+                    Ok(Ok(false)) | Err(_) => outcome.invalid += 1,
+                }
             } else if byte != b']' || after_comma {
                 outcome.invalid += 1;
             }
@@ -123,55 +154,92 @@ fn scan(
         }
     }
     outcome.incomplete |= !closed;
-    Ok(outcome)
+    outcome
 }
 
 impl ChatStore {
     pub fn migrate_legacy(&self, cancel: impl Fn() -> bool) -> Result<LegacyOutcome> {
+        let outcome = self.migrate_legacy_partial(cancel);
+        if let Some(failure) = &outcome.failure {
+            return Err(Error::other(format!(
+                "legacy migration: {} ({})",
+                failure.operation, failure.error_kind
+            )));
+        }
+        Ok(outcome)
+    }
+
+    pub fn migrate_legacy_partial(&self, cancel: impl Fn() -> bool) -> LegacyOutcome {
+        let failed_open = |failure| LegacyOutcome {
+            incomplete: true,
+            failure: Some(failure),
+            ..LegacyOutcome::default()
+        };
         let file = match self.profile.open_file("chats.json") {
             Ok(file) => file,
             Err(error) if error.code == kvalah_core::ErrorCode::NotFound => {
-                return Ok(LegacyOutcome::default());
+                return LegacyOutcome::default();
             }
-            Err(error) => return Err(Error::other(error)),
+            Err(error) => {
+                return failed_open(LegacyFailure::new(
+                    "source_open",
+                    None,
+                    &Error::other(error),
+                ));
+            }
         };
-        if file.metadata()?.len() > MAX_CHAT_BYTES {
-            return Ok(LegacyOutcome {
-                incomplete: true,
-                ..LegacyOutcome::default()
-            });
+        match file.metadata() {
+            Ok(metadata) if metadata.len() > MAX_CHAT_BYTES => {
+                return LegacyOutcome {
+                    incomplete: true,
+                    ..LegacyOutcome::default()
+                };
+            }
+            Err(error) => return failed_open(LegacyFailure::new("source_metadata", None, &error)),
+            Ok(_) => {}
         }
-        let out = scan(file, READ_LIMIT as usize, cancel, |record| {
+        let mut out = scan(file, READ_LIMIT as usize, cancel, |record| {
             let Some(id) = record["id"].as_str().filter(|id| valid_id(id)) else {
                 return Ok(false);
             };
             if !record["messages"].is_array() {
                 return Ok(false);
             }
-            match self.chats.open_file(&format!("{id}.json")) {
-                Ok(_) => Ok(true),
-                Err(error) if error.code == kvalah_core::ErrorCode::NotFound => {
-                    match self.create_record(&record) {
-                        Ok(()) => Ok(true),
-                        Err(error) if error.kind() == ErrorKind::StorageFull => Ok(false),
-                        Err(error) => Err(error),
+            for archive in [false, true] {
+                match self.open_record(id, archive) {
+                    Ok(_) => return Ok(true),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(LegacyFailure::new("destination_open", Some(id), &error));
                     }
                 }
-                Err(error) => Err(Error::other(error)),
             }
-        })?;
+            self.create_record(&record)
+                .map(|()| true)
+                .map_err(|error| LegacyFailure::new("destination_publish", Some(id), &error))
+        });
         if !out.needs_recovery() {
             match self.profile.open_file("chats.json.migrated") {
                 Ok(_) => {}
                 Err(error) if error.code == kvalah_core::ErrorCode::NotFound => {
-                    self.profile
-                        .rename("chats.json", "chats.json.migrated")
-                        .map_err(Error::other)?;
+                    if let Err(error) = self.profile.rename("chats.json", "chats.json.migrated") {
+                        out.failure = Some(LegacyFailure::new(
+                            "source_finalize",
+                            None,
+                            &Error::other(error),
+                        ));
+                    }
                 }
-                Err(error) => return Err(Error::other(error)),
+                Err(error) => {
+                    out.failure = Some(LegacyFailure::new(
+                        "source_finalize",
+                        None,
+                        &Error::other(error),
+                    ))
+                }
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -194,17 +262,12 @@ mod tests {
                 found.push(record["id"].as_str().unwrap().to_owned());
                 Ok(true)
             },
-        )
-        .unwrap();
+        );
         assert_eq!(found, ["first", "last"]);
         assert_eq!(
             (result.oversized, result.invalid, result.incomplete),
             (1, 1, false)
         );
-        assert!(
-            scan(data.as_bytes(), 64, || true, |_| unreachable!())
-                .unwrap()
-                .incomplete
-        );
+        assert!(scan(data.as_bytes(), 64, || true, |_| unreachable!()).incomplete);
     }
 }

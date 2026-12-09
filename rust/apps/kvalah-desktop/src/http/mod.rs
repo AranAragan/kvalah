@@ -9,6 +9,7 @@ mod generation;
 mod history;
 mod hybrid;
 mod i18n;
+mod project_scope;
 pub(super) mod settings;
 mod turn_profile;
 
@@ -96,6 +97,7 @@ impl ApiError {
             Failure::ModelConnectionLost => ("srv.modelConnect", "MODEL_CONNECTION_LOST"),
             Failure::ModelProviderError => ("srv.modelRejected", "MODEL_PROVIDER_ERROR"),
             Failure::ModelStreamInterrupted => ("srv.streamBroken", "MODEL_STREAM_INTERRUPTED"),
+            Failure::ModelOutputLimit => ("history.recordBudget", "HISTORY_OUTPUT_LIMIT"),
             Failure::InvalidSettings => ("srv.badProvider", "INVALID_SETTINGS"),
             Failure::InvalidModelRequest => ("srv.modelRejected", "INVALID_MODEL_REQUEST"),
         };
@@ -160,6 +162,7 @@ struct Runtime {
     settings: Value,
     active: Option<generation::Run>,
     approvals: HashMap<String, generation::Approval>,
+    closing: bool,
 }
 
 struct App {
@@ -371,6 +374,15 @@ async fn route(
                 "enrollment":false,"remote_execution":false,"storage_transfer":false,
                 "evaluation":false,"training":false}
         }))),
+        (&Method::POST, "/api/workspace/profile-plan") if app.local_workspace => {
+            let selection = serde_json::from_value(body(req).await?)
+                .map_err(|_| ApiError::bad("srv.badJson"))?;
+            tokio::task::spawn_blocking(move || {
+                compute::profile_plan::inspect(selection).map(|report| ok(json!(report)))
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+        }
         (&Method::GET, "/api/workspace/host") => {
             let activity = kvalah_platform::host_activity();
             let at = clock();
@@ -388,11 +400,49 @@ async fn route(
                 json!({"epoch":app.epoch,"turn":runtime.turns.iter().find(|turn|turn.request == request)}),
             ))
         }
-        (&Method::POST, "/api/workspace/save") => {
-            let request = body(req).await?;
-            tokio::task::spawn_blocking(move || history::retry(&app, &request))
+        (&Method::GET, "/api/workspace/pending") => Ok(history::pending(&app)),
+        (&Method::GET, "/api/workspace/research") => Ok(ok(app.compute.research_view(&app).await)),
+        (&Method::GET, "/api/workspace/approval") if app.local_workspace => {
+            let uri = req.uri();
+            generation::approval_details(
+                &app,
+                &query(uri, "epoch").unwrap_or_default(),
+                &query(uri, "chatId").unwrap_or_default(),
+                &query(uri, "runId").unwrap_or_default(),
+                &query(uri, "id").unwrap_or_default(),
+                query(uri, "offset")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_default(),
+            )
+        }
+        (&Method::POST, "/api/workspace/exit") if app.local_workspace => {
+            tokio::task::spawn_blocking(move || history::prepare_exit(&app))
                 .await
                 .map_err(|_| ApiError::internal())?
+        }
+        (&Method::GET, "/api/workspace/save") => {
+            let chat = query(req.uri(), "chatId").unwrap_or_default();
+            let revision = query(req.uri(), "expectedRevision").unwrap_or_default();
+            let epoch = query(req.uri(), "epoch");
+            tokio::task::spawn_blocking(move || {
+                history::saved(&app, epoch.as_deref(), &chat, &revision, false)
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+        }
+        (&Method::POST, "/api/workspace/save") => {
+            let request = body(req).await?;
+            tokio::task::spawn_blocking(move || {
+                history::saved(
+                    &app,
+                    request["epoch"].as_str(),
+                    request["chatId"].as_str().unwrap_or_default(),
+                    request["expectedRevision"].as_str().unwrap_or_default(),
+                    true,
+                )
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
         }
         (&Method::GET, "/api/state") => {
             let runtime = app.runtime.lock().expect("Desktop state");
@@ -443,19 +493,46 @@ async fn route(
                 .map_err(|_| ApiError::internal())?;
             Ok(ok(observed))
         }
-        (&Method::POST, "/api/upload") => {
-            let input = body(req).await?;
-            let key = input["chatId"].as_str().unwrap_or_default().to_owned();
-            {
-                let runtime = app.runtime.lock().expect("Desktop state");
-                chats::index(&runtime, &key)?;
-            }
+        (&Method::POST, "/api/upload" | "/api/workspace/upload") => {
             let permit = app
                 .upload_jobs
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| ApiError::blocked("UPLOAD_BUSY"))?;
             let history_permit = history::slot(&app)?;
+            if path == "/api/workspace/upload" {
+                if !app.local_workspace {
+                    return Err(ApiError::blocked("LOCAL_WORKSPACE_CAPABILITY"));
+                }
+                let key = query(req.uri(), "chatId").unwrap_or_default();
+                let name = query(req.uri(), "name").unwrap_or_default();
+                let mime = query(req.uri(), "mime").unwrap_or_default();
+                {
+                    let runtime = app.runtime.lock().expect("Desktop state");
+                    if runtime.closing {
+                        return Err(ApiError::blocked("WORKSPACE_EXIT_PREPARED"));
+                    }
+                    chats::index(&runtime, &key)?;
+                }
+                let bytes = Limited::new(req.into_body(), attachments::INPUT_LIMIT)
+                    .collect()
+                    .await
+                    .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "srv.fileTooBig"))?
+                    .to_bytes();
+                return tokio::task::spawn_blocking(move || {
+                    let _ownership = (permit, history_permit);
+                    let upload = attachments::prepare_raw(&name, &mime, bytes)?;
+                    chats::upload(&app, &key, upload)
+                })
+                .await
+                .map_err(|_| ApiError::internal())?;
+            }
+            let input = body(req).await?;
+            let key = input["chatId"].as_str().unwrap_or_default().to_owned();
+            {
+                let runtime = app.runtime.lock().expect("Desktop state");
+                chats::index(&runtime, &key)?;
+            }
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _history_permit = history_permit;
@@ -698,6 +775,7 @@ async fn serve_mode(
             settings,
             active: None,
             approvals: HashMap::new(),
+            closing: false,
         }),
         store,
         configured_provider: Mutex::new(configured_provider),
@@ -706,7 +784,7 @@ async fn serve_mode(
         )),
         devices: OnceLock::new(),
         compute,
-        upload_jobs: Arc::new(tokio::sync::Semaphore::new(2)),
+        upload_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         history_slots: Arc::new(tokio::sync::Semaphore::new(history::HISTORY_SLOTS)),
         data,
         profile: profile.to_path_buf(),
@@ -797,14 +875,42 @@ async fn serve_mode(
     }
     jobs.shutdown().await;
     let _ = catalogue_task.await;
-    if let Err(error) = history::settle_dirty(&app, &mut app.runtime.lock().expect("Desktop state"))
-    {
-        eprintln!("Unpublished Native chat at shutdown: {error:?}");
-    }
+    let recoverable = {
+        let mut runtime = app.runtime.lock().expect("Desktop state");
+        let result = history::settle_dirty(&app, &mut runtime);
+        if let Err(error) = result {
+            eprintln!("Unpublished Native chat at shutdown: {error:?}");
+            if let Some(record) = runtime.dirty_chat.as_mut() {
+                history::stash(&app, record);
+            }
+        }
+        let recoverable = runtime.active.is_none()
+            && runtime
+                .dirty_chat
+                .as_ref()
+                .is_none_or(|record| record.journaled);
+        if app.local_workspace {
+            eprintln!(
+                "{}",
+                json!({"event":"workspace_exit","result":if !recoverable {
+                "unconfirmed"
+            } else if runtime.dirty_chat.is_some() {
+                "pending_recovery_journal"
+            } else {"settled"}})
+            );
+        }
+        recoverable
+    };
     if let Some(devices) = app.devices.get() {
         devices.shutdown(&app).await?;
     }
     app.compute.shutdown().await?;
     drop(writer);
-    Ok(())
+    if recoverable {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Native workspace closed without a durable terminal checkpoint",
+        ))
+    }
 }

@@ -86,7 +86,7 @@ try{
   const port=bind.address().port;
   await new Promise(resolve=>bind.close(resolve));
   const server=path.join(path.dirname(exe),'resources/app/server.mjs');
-  child=fork(server,[],{env:{...process.env,LOCAL_CODEX_DATA:forced,LOCAL_CODEX_PORT:String(port),
+  child=fork(server,[],{env:{...process.env,KVALAH_DATA_DIR:forced,KVALAH_PORT:String(port),
     KVALAH_WORKSPACE:path.join(root,'forced-workspace')},silent:true,windowsHide:true});
   childExit=once(child,'exit');
   child.stdout.resume();

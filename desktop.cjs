@@ -143,7 +143,7 @@ async function launchBackend(){
   const port=await freePort();
   backend=spawn(process.execPath,[path.join(__dirname,'server.mjs')],{
     cwd:__dirname,windowsHide:true,
-    env:{...process.env,ELECTRON_RUN_AS_NODE:'1',KVALAH_LANG:uiLanguage,LOCAL_CODEX_DATA:dataDir,LOCAL_CODEX_PORT:String(port),KVALAH_WORKSPACE:workspace,KVALAH_DESKTOP:app.getPath('desktop'),KVALAH_DOCUMENTS:app.getPath('documents'),KVALAH_DOWNLOADS:app.getPath('downloads')},
+    env:{...process.env,ELECTRON_RUN_AS_NODE:'1',KVALAH_LANG:uiLanguage,KVALAH_DATA_DIR:dataDir,KVALAH_PORT:String(port),KVALAH_WORKSPACE:workspace,KVALAH_DESKTOP:app.getPath('desktop'),KVALAH_DOCUMENTS:app.getPath('documents'),KVALAH_DOWNLOADS:app.getPath('downloads')},
     stdio:['ignore','pipe','pipe','ipc']
   });
   backend.stdout.pipe(log,{end:false});backend.stderr.pipe(log,{end:false});

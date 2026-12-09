@@ -1,6 +1,6 @@
 [package]
 name = "kvalah-workspace"
-version = "0.1.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.89"
 license-file = "../../LICENSE"
@@ -26,6 +26,8 @@ tokio = { version = "1", features = ["process", "io-util", "sync", "time"] }
 [lints.rust]
 unsafe_code = "forbid"
 
+[patch.crates-io]
+dioxus-desktop = { path = "vendor/dioxus-desktop" }
+
 [profile.dev]
 debug = 0
-

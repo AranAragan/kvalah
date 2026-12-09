@@ -15,12 +15,12 @@ test('v04 UI-02: state has agents, queue, device load/speed, errors and cancelle
   const root=await workspace({'a.txt':'x\n'});const dir=await mkdtemp(path.join(tmpdir(),'kv4u-'));
   const app=await createKvalahOffload({env:{KVALAH_MODEL:'mock',KVALAH_WORKSPACE:root,KVALAH_CACHE:'off'},provider:smartMock({delay:30})});
   const svc=await startService({app,socketPath:testSocket(dir),tokenFile:path.join(dir,'t')});
-  const c=await connectService({socketPath:testSocket(dir),tokenFile:path.join(dir,'t'),client:'codex',workspace:root});
+  const c=await connectService({socketPath:testSocket(dir),tokenFile:path.join(dir,'t'),client:'synthetic-ui',workspace:root});
   try{
     await c.call('delegate',{kind:'summarize',instruction:'sum',context:'some text here'});
     const ac=new AbortController();const p=c.call('delegate',{kind:'summarize',instruction:'sum2',context:'other text'},{signal:ac.signal});p.catch(()=>{});ac.abort();await p.catch(()=>{});
     const s=await app.state();
-    assert.ok(Array.isArray(s.agents)&&s.agents.some(a=>a.client==='codex'),'active agents missing: '+JSON.stringify(s.agents));
+    assert.ok(Array.isArray(s.agents)&&s.agents.some(a=>a.client==='synthetic-ui'),'active agents missing: '+JSON.stringify(s.agents));
     assert.ok(s.errors&&['failed','cancelled','queueTimeouts','execTimeouts','rejected'].every(k=>k in s.errors),'errors block missing: '+JSON.stringify(s.errors));
     assert.ok('service' in s.errors);
     const local=s.nodes.find(n=>n.name==='local');assert.ok('genTokensPerSec' in local&&'load' in local,'device speed/load missing: '+JSON.stringify(local));

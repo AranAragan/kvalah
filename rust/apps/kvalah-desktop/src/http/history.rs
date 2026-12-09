@@ -2,6 +2,7 @@ use super::{ApiError, ApiResult, App, Body, Runtime, chats, ok};
 use http_body_util::BodyExt;
 use hyper::{Response, StatusCode};
 use kvalah_agent::store::ChatMetadata;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -9,11 +10,16 @@ use tokio::sync::OwnedSemaphorePermit;
 
 const PAGE: usize = 100;
 pub(super) const HISTORY_SLOTS: usize = 2;
+const PENDING_FILE: &str = "pending-history-v1.json";
+const PENDING_BYTES: u64 = kvalah_agent::store::READ_LIMIT + 4096;
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Pending {
     pub(super) record: Value,
     pub(super) version: String,
     pub(super) preceding: Option<String>,
+    #[serde(skip)]
+    pub(super) journaled: bool,
 }
 
 pub(super) fn revision(record: &Value) -> String {
@@ -44,7 +50,7 @@ pub(super) fn expect_revision(record: &Value, request: &Value) -> ApiResult<()> 
 pub(super) fn persistence(record: &Value, pending: Option<&Pending>) -> Value {
     match pending {
         Some(item) => json!({"revision":item.version,"persisted_revision":item.preceding,
-            "pending":true,"durability":"in_memory"}),
+            "pending":true,"durability":if item.journaled {"recovery_journal"} else {"in_memory"}}),
         None => {
             let version = revision(record);
             json!({"revision":version,"persisted_revision":version,"pending":false,"durability":"durable"})
@@ -52,20 +58,136 @@ pub(super) fn persistence(record: &Value, pending: Option<&Pending>) -> Value {
     }
 }
 
-pub(super) fn retry(app: &App, request: &Value) -> ApiResult<Response<Body>> {
-    let _slot = slot(app)?;
-    let mut runtime = app.runtime.lock().expect("Desktop state");
-    let pending = runtime
-        .dirty_chat
-        .as_ref()
-        .ok_or_else(|| ApiError::blocked("HISTORY_CHANGED"))?;
-    if request["chatId"] != pending.record["id"] || request["expectedRevision"] != pending.version {
+fn valid_revision(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn receipt(app: &App, chat: &str, version: &str) -> Response<Body> {
+    ok(json!({"epoch":app.epoch,"chatId":chat,"persisted_revision":version}))
+}
+
+pub(super) fn saved(
+    app: &App,
+    epoch: Option<&str>,
+    chat: &str,
+    version: &str,
+    retry: bool,
+) -> ApiResult<Response<Body>> {
+    if epoch.is_some_and(|epoch| app.epoch != epoch) || chat.is_empty() || !valid_revision(version)
+    {
         return Err(ApiError::blocked("HISTORY_CHANGED"));
     }
-    let acknowledgement =
-        json!({"chatId":pending.record["id"],"persisted_revision":pending.version});
-    settle_dirty(app, &mut runtime)?;
-    Ok(ok(acknowledgement))
+    let _slot = slot(app)?;
+    let mut runtime = app.runtime.lock().expect("Desktop state");
+    if runtime
+        .dirty_chat
+        .as_ref()
+        .is_some_and(|pending| pending.record["id"] == chat && pending.version == version)
+    {
+        if retry {
+            settle_dirty(app, &mut runtime)?;
+            return Ok(receipt(app, chat, version));
+        }
+        return Err(ApiError::blocked("HISTORY_PENDING_SAVE"));
+    }
+    let known = runtime
+        .turns
+        .iter()
+        .any(|turn| turn.chat == chat && turn.persisted_revision.as_deref() == Some(version));
+    let on_disk = !known
+        && [false, true].into_iter().any(|archive| {
+            app.store
+                .load(chat, archive, kvalah_agent::store::READ_LIMIT)
+                .is_ok_and(|record| revision(&record) == version)
+        });
+    if !known && !on_disk {
+        return Err(ApiError::blocked("HISTORY_CHANGED"));
+    }
+    Ok(receipt(app, chat, version))
+}
+
+pub(super) fn stash(app: &App, record: &mut Pending) {
+    if record.journaled {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(record)
+        && (bytes.len() as u64) <= PENDING_BYTES
+        && app.data.create(PENDING_FILE, &bytes).is_ok()
+    {
+        record.journaled = true;
+    }
+}
+
+pub(super) fn recover_pending(app: &App) -> io::Result<Option<Pending>> {
+    let Some(bytes) = app
+        .data
+        .read(PENDING_FILE, PENDING_BYTES)
+        .map_err(io::Error::other)?
+    else {
+        return Ok(None);
+    };
+    let mut pending: Pending = serde_json::from_slice(&bytes)?;
+    let id = pending.record["id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("invalid pending history id"))?;
+    if !kvalah_agent::store::valid_id(id)
+        || !pending.record["messages"].is_array()
+        || !pending.preceding.as_deref().is_some_and(valid_revision)
+        || !valid_revision(&pending.version)
+        || revision(&pending.record) != pending.version
+    {
+        return Err(io::Error::other("invalid pending history journal"));
+    }
+    match app.store.load(id, false, kvalah_agent::store::READ_LIMIT) {
+        Ok(record) => {
+            let current = revision(&record);
+            if current == pending.version {
+                let _ = app.data.remove(PENDING_FILE);
+                return Ok(None);
+            }
+            if Some(current) != pending.preceding {
+                return Err(io::Error::other("pending history parent changed"));
+            }
+        }
+        Err(_) => {
+            if app
+                .store
+                .load(id, true, kvalah_agent::store::READ_LIMIT)
+                .is_ok()
+            {
+                return Err(io::Error::other("pending history parent archived"));
+            }
+            // The committed version must be readable before publication.
+            // Retain the journal for recovery if the destination is blocked.
+        }
+    }
+    pending.journaled = true;
+    Ok(Some(pending))
+}
+
+pub(super) fn pending(app: &App) -> Response<Body> {
+    let runtime = app.runtime.lock().expect("Desktop state");
+    let pending = runtime.dirty_chat.as_ref().map(|item| {
+        json!({
+            "chatId":item.record["id"],"persistence":persistence(&item.record, Some(item)),
+        })
+    });
+    ok(
+        json!({"epoch":app.epoch,"pending":pending,"journalBlocked":runtime.history.journal_blocked}),
+    )
+}
+
+pub(super) fn prepare_exit(app: &App) -> ApiResult<Response<Body>> {
+    let mut runtime = app.runtime.lock().expect("Desktop state");
+    if let Some(active) = &runtime.active {
+        active.cancel.cancel();
+        return Err(ApiError::blocked("WORKSPACE_EXIT_CANCELLING"));
+    }
+    if settle_dirty(app, &mut runtime).is_err() {
+        return Err(ApiError::blocked("HISTORY_PENDING_SAVE"));
+    }
+    runtime.closing = true;
+    Ok(ok(json!({"epoch":app.epoch,"ready":true})))
 }
 
 #[derive(Default)]
@@ -74,6 +196,7 @@ pub(super) struct Progress {
     processed: usize,
     total: Option<usize>,
     pub(super) failed: bool,
+    journal_blocked: bool,
     partial: Option<Value>,
     revision: u64,
 }
@@ -110,16 +233,26 @@ pub(super) fn require_ready(runtime: &Runtime) -> ApiResult<()> {
 
 pub(super) fn settle_dirty(app: &App, runtime: &mut Runtime) -> ApiResult<()> {
     if let Some(record) = runtime.dirty_chat.as_ref() {
-        app.store
-            .save(&record.record)
-            .map_err(|_| ApiError::store_failed())?;
+        let id = record.record["id"].as_str().expect("pending chat id");
+        let committed = app
+            .store
+            .load(id, false, kvalah_agent::store::READ_LIMIT)
+            .map_err(read_error)?;
+        let revision = revision(&committed);
+        if revision != record.version {
+            if record.preceding.as_deref() != Some(&revision) {
+                return Err(ApiError::blocked("HISTORY_CHANGED"));
+            }
+            app.store.save(&record.record).map_err(read_error)?;
+        }
         let record = runtime.dirty_chat.take().expect("record saved");
-        for turn in runtime
-            .turns
-            .iter_mut()
-            .filter(|turn| turn.revision.as_ref() == Some(&record.version))
-        {
+        for turn in runtime.turns.iter_mut().filter(|turn| {
+            turn.chat == record.record["id"] && turn.revision.as_ref() == Some(&record.version)
+        }) {
             turn.persisted_revision = Some(record.version.clone());
+        }
+        if record.journaled {
+            let _ = app.data.remove(PENDING_FILE);
         }
         update(runtime, &record.record);
     }
@@ -256,15 +389,30 @@ pub(super) fn update(runtime: &mut Runtime, record: &Value) {
 }
 
 pub(super) fn build(app: &App) -> io::Result<()> {
-    let legacy = app.store.migrate_legacy(|| app.shutdown.is_cancelled())?;
+    let legacy = app
+        .store
+        .migrate_legacy_partial(|| app.shutdown.is_cancelled());
+    let recovered = recover_pending(app);
     let (live, live_overflow) = app.store.record_index(false)?;
     let (archived, archive_overflow) = app.store.record_index(true)?;
     {
         let mut runtime = app.runtime.lock().expect("Desktop state");
+        match recovered {
+            Ok(pending) => runtime.dirty_chat = pending,
+            Err(error) => {
+                eprintln!("Native history journal: {error}");
+                runtime.history.journal_blocked = true;
+            }
+        }
         runtime.history.total = Some(live.len() + archived.len());
-        if legacy.needs_recovery() || live_overflow || archive_overflow {
+        if legacy.needs_recovery()
+            || live_overflow
+            || archive_overflow
+            || runtime.history.journal_blocked
+        {
             runtime.history.partial = Some(json!({
-                "legacy":legacy,"live_overflow":live_overflow,"archive_overflow":archive_overflow
+                "legacy":legacy,"live_overflow":live_overflow,"archive_overflow":archive_overflow,
+                "pending_journal_blocked":runtime.history.journal_blocked
             }));
         }
     }
@@ -283,7 +431,14 @@ pub(super) fn build(app: &App) -> io::Result<()> {
                     .store
                     .metadata(id, archive)
                     .unwrap_or_else(|_| ChatMetadata::unavailable(id));
-                if !archive && row.summary["taskStatus"] == "running" {
+                let owns_pending = app
+                    .runtime
+                    .lock()
+                    .expect("Desktop state")
+                    .dirty_chat
+                    .as_ref()
+                    .is_some_and(|pending| pending.record["id"] == id.as_str());
+                if !archive && !owns_pending && row.summary["taskStatus"] == "running" {
                     let recovered = (|| -> io::Result<ChatMetadata> {
                         let mut record =
                             app.store.load(id, false, kvalah_agent::store::READ_LIMIT)?;
@@ -319,7 +474,13 @@ pub(super) fn build(app: &App) -> io::Result<()> {
         let pending = runtime
             .chats
             .iter()
-            .filter(|item| item.report_pending)
+            .filter(|item| {
+                item.report_pending
+                    && !runtime
+                        .dirty_chat
+                        .as_ref()
+                        .is_some_and(|pending| pending.record["id"] == item.id())
+            })
             .map(|item| item.id().to_owned())
             .collect::<Vec<_>>();
         (reports, pending)
@@ -342,6 +503,19 @@ pub(super) fn build(app: &App) -> io::Result<()> {
         }
     }
     let mut runtime = app.runtime.lock().expect("Desktop state");
+    if let Some(pending) = &runtime.dirty_chat {
+        let summary = ChatMetadata::from_record(&pending.record);
+        if let Some(position) = runtime
+            .chats
+            .iter()
+            .position(|row| row.id() == summary.id())
+        {
+            runtime.chats[position] = summary;
+        } else {
+            runtime.chats.push(summary);
+        }
+        order(&mut runtime.chats, false);
+    }
     runtime.history.ready = true;
     runtime.history.changed();
     Ok(())

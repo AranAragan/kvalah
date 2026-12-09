@@ -29,7 +29,7 @@ test('QA-02: paired plan — repetitions, randomized arm order, cold and warm ca
   assert.deepEqual(plan(list,{reps:3,seed:7}),p);assert.ok(p.requirements.join(' ').match(/same agent.*model/i));
 });
 
-const rec=(scenario,arm,rep,input,output,extra={})=>({scenario,arm,rep,cacheMode:rep?'warm':'cold',usage:{input,output},usageSource:'agent-usage',durationMs:1000+rep*10,assertionsPassed:1,rubric:1,critical:false,agent:'codex',agentVersion:'x',model:'gpt',config:'c1',snapshot:'s1',...extra});   // v0.4 BENCH-02: config+snapshot are now required comparison conditions
+const rec=(scenario,arm,rep,input,output,extra={})=>({scenario,arm,rep,cacheMode:rep?'warm':'cold',usage:{input,output},usageSource:'agent-usage',durationMs:1000+rep*10,assertionsPassed:1,rubric:1,critical:false,agent:'synthetic-agent',agentVersion:'x',model:'gpt',config:'c1',snapshot:'s1',...extra});   // v0.4 BENCH-02: config+snapshot are now required comparison conditions
 
 test('QA-02: analysis — medians/p95, savings on target and whole set, quality/delegation/small-task gates', async()=>{
   const {analyze}=await import('../bench/paired.mjs');

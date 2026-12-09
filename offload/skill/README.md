@@ -1,6 +1,6 @@
 # kvalah-offload skill
 
-Instructions for coding agents (Codex, Claude Code, Cursor) on when and how to use the Kvalah MCP tools.
+Instructions for coding agents on when and how to use the Kvalah MCP tools.
 The skill is text only (no scripts). It **requires the kvalah-offload MCP server** — Node.js `^22.18.0 || >=24.11.0`
 (same as `engines` in the server's package.json) and a local model (Ollama or llama.cpp) — which this skill does not contain.
 
