@@ -354,6 +354,8 @@ fn Composer() -> Element {
     let send_icon = if busy { "stop" } else { "send" };
     let draft = state.draft.read();
     let selected_model = state.model.read();
+    let models = state.models.read();
+    let selected_model_missing = !selected_model.is_empty() && !models.contains(&selected_model);
     let disabled = !busy
         && (draft.trim().is_empty() && state.uploads.read().is_empty()
             || state.model.read().is_empty()
@@ -398,8 +400,11 @@ fn Composer() -> Element {
                     select { class:"select", aria_label:"Модель", value:"{selected_model}", disabled:busy,
                         onchange:move|event|state.model.set(event.value()),
                         option { value:"", selected:selected_model.is_empty(), "Выберите модель" }
-                        for name in state.models.read().iter() {
-                            option { key:"{name}", value:"{name}", selected:*selected_model==*name, "{name}" }
+                        if selected_model_missing {
+                            option { value:"{selected_model}", selected:true, "{selected_model} · вне списка" }
+                        }
+                        for name in models.iter() {
+                            option { value:"{name}", selected:*selected_model==*name, "{name}" }
                         }
                     }
                     select { class:"select", aria_label:"Режим", value:if *state.agent.read(){"agent"}else{"chat"},disabled:busy,
@@ -528,6 +533,7 @@ fn ApprovalCard(approval: Approval) -> Element {
 #[component]
 pub fn Workspace() -> Element {
     let mut state = use_context::<State>();
+    let window = dioxus_desktop::use_window();
     let described_page = *state.page.read();
     let title = state
         .selected
@@ -562,6 +568,10 @@ pub fn Workspace() -> Element {
                     match key.to_ascii_lowercase().as_str() {
                         "n"=>{event.prevent_default();state.create();}
                         "k"=>{event.prevent_default();state.search.set(Some(String::new()));state.side.set(true);state.reset_page();}
+                        "q" if !modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT) => {
+                            event.prevent_default();
+                            state.request_exit(window.clone());
+                        }
                         _=>{}
                     }
                 }
