@@ -83,6 +83,11 @@ with zipfile.ZipFile(destination) as archive:
     for name, data in files.items():
         assert sha(archive.read(name)) == sha(data), name
     assert b"--lab-webview-port" not in archive.read("Kvalah.exe")
+subprocess.run(
+    [sys.executable, str(Path(__file__).with_name("audit-native-workspace-package.py")),
+     str(destination), "--target", "win-x64", "--report", str(out / "BUILD-MANIFEST.win-x64.json")],
+    check=True,
+)
 print(json.dumps({
     "archive": destination.name, "archive_sha256": sha(destination.read_bytes()),
     "tree": source["candidate_tree"], "profile": "release", "files_checked": len(files),

@@ -78,6 +78,7 @@ Identify third-party material and preserve its separate terms.
 - Carry the license transition into the branch used to create future release
   tags and the branch that supplies the release workflow. Record the transition
   commit, parent and branch in the release evidence.
+- Verify third-party notice bytes inside each final archive. The locked review records the Apache-2.0 distribution choice for warnings and warnings-macro. Unresolved upstream MIT attribution keeps public distribution blocked. See the notice provenance registry and package audit.
 - New release notes must announce the transition before distribution.
 - SignPath Foundation's free OSS program requires an OSI-approved license.
   These source-available versions must use a signing arrangement that permits

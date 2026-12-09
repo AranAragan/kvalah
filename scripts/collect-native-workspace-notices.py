@@ -38,6 +38,13 @@ def main():
     output.mkdir()
     supplementary = source / "packaging/third-party/workspace-notices"
     provenance = json.loads((supplementary / "NOTICE-SOURCES.json").read_text(encoding="utf-8"))
+    reviews = provenance.get("_locked_crate_reviews", {})
+    locked = {}
+    for lock_path in (source / "rust/Cargo.lock", source / "rust/ui/Cargo.lock"):
+        for package in tomllib.loads(lock_path.read_text(encoding="utf-8"))["package"]:
+            checksum = package.get("checksum")
+            if checksum:
+                locked.setdefault(f"{package['name']}-{package['version']}", set()).add(checksum)
     active = set()
     for graph in graphs:
         for line in graph.read_text(encoding="utf-8-sig").splitlines():
@@ -100,13 +107,37 @@ def main():
                 for notice in sorted((source / "rust/ui/vendor/dioxus-desktop").glob("LICENSE-*")):
                     add(notice.name, notice.read_bytes(), "dioxus-0.7.10-upstream-root")
         license_id = package.get("license", "").replace("MIT/Apache-2.0", "MIT OR Apache-2.0")
+        review = reviews.get(package_id)
+        if review:
+            if locked.get(package_id) != {review["crate_sha256"]} or (
+                package.get("repository"), license_id
+            ) != (review["repository"], review["declared_license"]):
+                raise ValueError(f"reviewed crate identity changed: {package_id}")
+            if review["revision_evidence"] == "crate_cargo_vcs_info":
+                vcs = json.loads((crate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+                if vcs["git"]["sha1"] != review["revision"]:
+                    raise ValueError(f"reviewed crate revision changed: {package_id}")
+            if review["status"] == "apache_2_redistribution":
+                if license_id != "MIT OR Apache-2.0" or review["upstream_notice_paths"]:
+                    raise ValueError(f"Apache distribution review no longer applies: {package_id}")
+                proof = review["notice"]
+                data = (supplementary / "license-terms" / proof["reference"]).read_bytes()
+                blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+                if blob != proof["git_blob_sha1"]:
+                    raise ValueError(f"reviewed license text changed: {package_id}")
+                add("LICENSE-APACHE-2.0.txt", data, proof["origin"], blob)
+                notices["LICENSE-APACHE-2.0.txt"]["scope"] = "declared_apache_2_distribution_license"
         inventory[package_id] = {"license": license_id or declared, "notices": notices}
+        if review:
+            inventory[package_id]["locked_crate_review"] = review
         component = {"type": "library", "name": name, "version": version,
             "purl": f"pkg:cargo/{name}@{version}", "bom-ref": f"pkg:cargo/{name}@{version}"}
         if license_id:
             component["licenses"] = [{"expression": license_id}]
         elif declared:
             component["licenses"] = [{"license": {"name": declared}}]
+        if review and review["status"] == "apache_2_redistribution":
+            component["properties"] = [{"name": "kvalah:distribution-license", "value": "Apache-2.0"}]
         components.append(component)
 
     unresolved = [key for key, entry in inventory.items() if not entry["notices"]]

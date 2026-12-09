@@ -6,6 +6,7 @@ on:
     branches:
       - codex/rust-workspace-v11-ci
       - codex/rust-workspace-v12-ci
+      - codex/rust-workspace-v13-ci
 
 permissions:
   contents: read
@@ -47,7 +48,11 @@ jobs:
       - name: Desktop, Worker, Coordinator and UI tests
         run: |
           cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-worker -p kvalah-coordinator -p kvalah-transport
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-agent --test native_agent
           cargo +1.100.1 test --locked --manifest-path rust/ui/Cargo.toml
+          python -m unittest discover -s scripts/tests -p test_native_workspace_package.py
+          bash -n scripts/package-native-workspace-mac.sh
+          bash -n scripts/sign-native-workspace-mac.sh
           node --test scripts/lab/registered-storage-evidence.test.mjs
       - name: Existing Node registrations and protected history
         if: runner.os == 'Windows'

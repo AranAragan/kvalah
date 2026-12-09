@@ -14,17 +14,9 @@ provenance=$4
 notices=$5
 output=$6
 mode=${KVALAH_DISTRIBUTION_MODE:-candidate}
-identity=-
 bundle_id=org.kvalah.workspace.preview
-if [[ "$mode" == stable ]]; then
-  : "${KVALAH_MAC_STABLE_BUNDLE_ID:?Approved production bundle identifier is required}"
-  bundle_id=$KVALAH_MAC_STABLE_BUNDLE_ID
-  [[ "$bundle_id" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+$ && "$bundle_id" != *.preview ]]
-  : "${KVALAH_DEVELOPER_ID:?Developer ID Application identity is required}"
-  : "${KVALAH_NOTARY_PROFILE:?A configured notarytool keychain profile is required}"
-  [[ "$KVALAH_DEVELOPER_ID" == "Developer ID Application:"* ]]
-  identity=$KVALAH_DEVELOPER_ID
-elif [[ "$mode" != candidate ]]; then
+if [[ "$mode" != candidate ]]; then
+  echo "Use sign-native-workspace-mac.sh to stage a Developer ID signing trial from a verified candidate ZIP." >&2
   exit 2
 fi
 
@@ -68,23 +60,9 @@ cat >"$bundle/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-sign() {
-  if [[ "$mode" == stable ]]; then
-    /usr/bin/codesign --options runtime --timestamp --sign "$identity" "$1"
-  else
-    /usr/bin/codesign --options runtime --sign - "$1"
-  fi
-}
-sign "$executable/kvalah-desktop"
-sign "$bundle"
+/usr/bin/codesign --options runtime --sign - "$executable/kvalah-desktop"
+/usr/bin/codesign --options runtime --sign - "$bundle"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle"
-
-if [[ "$mode" == stable ]]; then
-  /usr/bin/ditto -c -k --keepParent "$bundle" "$output/notarization-input.zip"
-  /usr/bin/xcrun notarytool submit "$output/notarization-input.zip" --keychain-profile "$KVALAH_NOTARY_PROFILE" --wait --output-format json >"$output/notarization.json"
-  [[ "$(/usr/bin/plutil -extract status raw -o - "$output/notarization.json")" == Accepted ]]
-  /usr/bin/xcrun stapler staple "$bundle"
-fi
 
 archive="$output/kvalah-0.10.0-$mode-mac-arm64.zip"
 /usr/bin/ditto -c -k --keepParent "$bundle" "$archive"
@@ -105,10 +83,7 @@ done
 /usr/bin/cmp "$source_root/LICENSE" "$verified/Contents/Resources/LICENSE"
 /usr/bin/cmp "$source_root/LICENSE-MIT" "$verified/Contents/Resources/historical-licenses/kvalah/LICENSE-MIT"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$verified"
-if [[ "$mode" == stable ]]; then
-  /usr/bin/xcrun stapler validate "$verified"
-  /usr/sbin/spctl --assess --type execute --verbose=2 "$verified"
-elif /usr/sbin/spctl --assess --type execute --verbose=2 "$verified"; then
+if /usr/sbin/spctl --assess --type execute --verbose=2 "$verified"; then
   echo "gatekeeper=accepted_in_local_candidate_policy"
 else
   echo "gatekeeper=rejected_ad_hoc_candidate"
@@ -117,3 +92,4 @@ fi
   --stage signed-archive --archive "$archive" --report "$output/macos-binary-hygiene.json" \
   "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
 /usr/bin/shasum -a 256 "$archive" "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
+"$python" "$source_root/scripts/audit-native-workspace-package.py" "$archive" --target mac-arm64 --report "$output/BUILD-MANIFEST.mac-arm64.json"

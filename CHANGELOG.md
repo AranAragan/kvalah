@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows
 - License new first-party Kvalah application, Rust, Offload and skill distributions under the Kvalah Source Available License 1.0. Personal and internal commercial use remain free; redistribution, white-label, embedding and hosted access for third parties require a separate written license. Prior MIT grants and third-party licenses remain in effect. See [the transition policy](docs/LICENSING.md).
 - Align npm and Cargo metadata, source contribution terms, dependency inventory and future package-manager manifests with the new license. Preserve historical release licenses and remove obsolete SignPath Foundation eligibility instructions.
 
+## [0.10.0 candidate V13] - 2026-12-09
+
+- Repair the Agent integration fixtures for scoped report ownership and test rejected owner changes.
+- Add native signed-candidate staging for Windows and Apple Silicon, pin the approved publishers, and verify archive and notice bytes.
+- Record the Apache-2.0 distribution choice for the two locked warnings dependencies. Keep undocumented MIT attribution as a release gate.
+
 ## [0.10.0 candidate V8] - 2026-12-09
 
 - Recover Windows history publication when the destination reader shares DELETE. Existing readers keep their prior revision. Incompatible handles keep their original refusal semantics.

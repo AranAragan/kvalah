@@ -45,11 +45,11 @@ Changing the profile directory identity, device identity, enrollment or Coordina
 
 ## Signing and distribution
 
-- Windows public distribution requires signed x64 binaries and installer. Verify the publisher, timestamp, installed launch and the update manifest on a clean Windows profile. WinGet and Scoop remain linked to the established published release until the candidate's installer and update path pass.
-- macOS distribution uses Developer ID Application with Hardened Runtime and notarization. Before packaging stable, supply the approved production identifier in KVALAH_MAC_STABLE_BUNDLE_ID. Validate its Keychain access and LaunchServices behavior with the signed app. The candidate retains org.kvalah.workspace.preview. The report inside the signed bundle describes the pre-sign inputs. macos-binary-hygiene.json next to the ZIP scans the extracted signed executables and records the ZIP SHA-256. Verify the stapled ticket, architecture, Unix permissions, deep signature and Gatekeeper with the final ZIP.
-- A stable package uses an immutable reviewed `v0.10.0` tag and source commit, both locked Cargo graphs, a signed file manifest and passing platform CI. Active profile migration, model lifecycle, role readiness and rollback are separate release gates.
+- Windows uses an unsigned portable ZIP for candidate testing. The protected signing stage verifies the approved input ZIP, dependencies and owner-approved Windows identity before staging Authenticode and an NSIS installer. Acceptance includes the installed files, uninstaller, timestamp, update and rollback.
+- Apple Silicon candidate ZIP uses the preview identifier and ad-hoc signature. The protected signing stage uses the Apple Team and bundle ID approved by the owner. It validates the notarization and the extracted ZIP on Apple Silicon. Keychain migration and Gatekeeper are separate checks on the signed distribution.
+- Verify the source archive, exact Git commit and tree, and final binary and ZIP checksums. Stable requires completed third-party notices, exact platform CI, installer acceptance and an approved scope across supported roles. Release feed and package-manager changes wait for the owner’s approval.
 
-See [license and distribution](LICENSING.md) and [code-signing setup](SIGNING.md). The signing setup for existing Electron packages belongs to their compatibility release.
+See [code signing](SIGNING.md), [license and distribution](LICENSING.md) and [function parity](FUNCTION_PARITY_AND_RELEASE_GATES.md). Compatibility Electron distributions keep their established workflow and channel.
 
 ## Toolchain
 

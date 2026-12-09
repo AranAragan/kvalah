@@ -1,4 +1,95 @@
 {
+  "_locked_crate_reviews": {
+    "block-0.1.6": {
+      "crate_sha256": "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a",
+      "crate_url": "https://static.crates.io/crates/block/block-0.1.6.crate",
+      "declared_license": "MIT",
+      "repository": "http://github.com/SSheldon/rust-block",
+      "revision": "47178790cfc9d4a8b092051d8b413b78bd31254a",
+      "revision_evidence": "upstream_release_source",
+      "status": "blocked_attribution",
+      "upstream_archive_sha256": "066103089d68721a845195ffe303173dab0e2494d05fcc00b67eaed90a864c9d",
+      "upstream_notice_paths": []
+    },
+    "malloc_buf-0.0.6": {
+      "crate_sha256": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
+      "crate_url": "https://static.crates.io/crates/malloc_buf/malloc_buf-0.0.6.crate",
+      "declared_license": "MIT",
+      "repository": "https://github.com/SSheldon/malloc_buf",
+      "revision": "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9",
+      "revision_evidence": "upstream_release_source",
+      "status": "blocked_attribution",
+      "upstream_archive_sha256": "8330230be0e979256e4c2f04252068a1d4d8b4462241d0dac47650361882cc0f",
+      "upstream_notice_paths": []
+    },
+    "sledgehammer_bindgen-0.6.0": {
+      "crate_sha256": "49e83e178d176459c92bc129cfd0958afac3ced925471b889b3a75546cfc4133",
+      "crate_url": "https://static.crates.io/crates/sledgehammer_bindgen/sledgehammer_bindgen-0.6.0.crate",
+      "declared_license": "MIT",
+      "repository": "https://github.com/demonthos/sledgehammer_bindgen/",
+      "revision": "28482ad209bcc6f203655cfe901a12ea7559a057",
+      "revision_evidence": "crate_cargo_vcs_info",
+      "status": "blocked_attribution",
+      "upstream_archive_sha256": "87d5953d1d85d9a302adb15afc23b9dfb1c53e149c32cbe5718feee3b5af7664",
+      "upstream_notice_paths": []
+    },
+    "sledgehammer_bindgen_macro-0.6.5": {
+      "crate_sha256": "bb251b407f50028476a600541542b605bb864d35d9ee1de4f6cab45d88475e6d",
+      "crate_url": "https://static.crates.io/crates/sledgehammer_bindgen_macro/sledgehammer_bindgen_macro-0.6.5.crate",
+      "declared_license": "MIT",
+      "repository": "https://github.com/demonthos/sledgehammer_bindgen/",
+      "revision": "24919e24cb23980bdd4cdc7c4278a4ba285ec1c9",
+      "revision_evidence": "crate_cargo_vcs_info",
+      "status": "blocked_attribution",
+      "upstream_archive_sha256": "0429f7d8d2fb585c0b25067d77aa79661a81857778ebfed10640a2277d02a3c5",
+      "upstream_notice_paths": []
+    },
+    "sledgehammer_utils-0.3.1": {
+      "crate_sha256": "debdd4b83524961983cea3c55383b3910fd2f24fd13a188f5b091d2d504a61ae",
+      "crate_url": "https://static.crates.io/crates/sledgehammer_utils/sledgehammer_utils-0.3.1.crate",
+      "declared_license": "MIT",
+      "repository": "https://github.com/demonthos/sledgehammer_utils/",
+      "revision": "0697185d71299f0558063807e1647330f7052e03",
+      "revision_evidence": "crate_cargo_vcs_info",
+      "status": "blocked_attribution",
+      "upstream_archive_sha256": "5851a9b32413ca5cd2d20e16ff26b6b2f6adbf1b6b0fbbe13c0b0e68aeefb9a4",
+      "upstream_notice_paths": []
+    },
+    "warnings-0.2.1": {
+      "crate_sha256": "64f68998838dab65727c9b30465595c6f7c953313559371ca8bf31759b3680ad",
+      "crate_url": "https://static.crates.io/crates/warnings/warnings-0.2.1.crate",
+      "declared_license": "MIT OR Apache-2.0",
+      "distribution_license": "Apache-2.0",
+      "notice": {
+        "git_blob_sha1": "137069b823873b8bcf42979bcf8e9371052d26a2",
+        "origin": "https://github.com/spdx/license-list-data/blob/d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5/text/Apache-2.0.txt",
+        "reference": "Apache-2.0.txt"
+      },
+      "repository": "https://github.com/dioxuslabs/warnings",
+      "revision": "1d6e17f37f1965d4f6cfd48ce6c30c64b6c60946",
+      "revision_evidence": "crate_cargo_vcs_info",
+      "status": "apache_2_redistribution",
+      "upstream_archive_sha256": "603dcd462a4aa80cb73aa13d749e9b954b5132422914abe66b3d7d6193472628",
+      "upstream_notice_paths": []
+    },
+    "warnings-macro-0.2.0": {
+      "crate_sha256": "59195a1db0e95b920366d949ba5e0d3fc0e70b67c09be15ce5abb790106b0571",
+      "crate_url": "https://static.crates.io/crates/warnings-macro/warnings-macro-0.2.0.crate",
+      "declared_license": "MIT OR Apache-2.0",
+      "distribution_license": "Apache-2.0",
+      "notice": {
+        "git_blob_sha1": "137069b823873b8bcf42979bcf8e9371052d26a2",
+        "origin": "https://github.com/spdx/license-list-data/blob/d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5/text/Apache-2.0.txt",
+        "reference": "Apache-2.0.txt"
+      },
+      "repository": "https://github.com/dioxuslabs/warnings",
+      "revision": "abd3da02764631f1179a3a0a5d79189e62cb64e5",
+      "revision_evidence": "crate_cargo_vcs_info",
+      "status": "apache_2_redistribution",
+      "upstream_archive_sha256": "5a69ee7a3503023f575d4a0fa1fc5b558b97560d470707f86ceb7101dfb413a4",
+      "upstream_notice_paths": []
+    }
+  },
   "alloc-stdlib-0.2.4": {
     "LICENSE": {
       "git_blob_sha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15",

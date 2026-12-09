@@ -147,6 +147,13 @@ async fn main() -> io::Result<()> {
     let first = args
         .next()
         .ok_or_else(|| io::Error::other("missing lab profile"))?;
+    if first == "--version" {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected version argument"));
+        }
+        println!("Kvalah Workspace service 0.10.0");
+        return Ok(());
+    }
     if first == "profile-migration" {
         return profile_migration::cli(args);
     }

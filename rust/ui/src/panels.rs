@@ -610,6 +610,7 @@ fn Settings() -> Element {
     let mode = configuration["provider"].as_str().unwrap_or("ollama");
     let current_theme = state.theme.read().clone();
     let backend_version = state.session.read().protocol;
+    let product_version = env!("CARGO_PKG_VERSION");
     rsx! {
         div {class:"form card",
             label {"Оформление"
@@ -682,7 +683,7 @@ fn Settings() -> Element {
                         }
                     });
                 },"Сохранить настройки"}
-                span {class:"label-local","Протокол {backend_version}"}
+                span {class:"label-local","Kvalah Workspace {product_version} · протокол {backend_version}"}
                 button {class:"secondary",disabled:*state.closing.read(),
                     onclick:move |_|state.request_exit(window.clone()),"Выйти"}
             }

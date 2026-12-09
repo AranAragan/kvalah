@@ -6,7 +6,7 @@ name: Release
 # (auto-update feeds) and SHA256SUMS.txt, then updates the Scoop bucket and submits to winget.
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '!v0.10.0']
   workflow_dispatch:
     inputs:
       tag:
@@ -47,6 +47,10 @@ jobs:
       - id: version
         name: Tag matches package.json
         run: |
+          if [ "$TAG" = "v0.10.0" ]; then
+            echo "::error::Native 0.10.0 requires its own signed-distribution and owner-approval gates"
+            exit 1
+          fi
           version="$(node -p "require('./package.json').version")"
           if [ "v$version" != "$TAG" ]; then echo "::error::Tag $TAG does not match package.json version $version"; exit 1; fi
           release_sha="$(git rev-parse HEAD)"
