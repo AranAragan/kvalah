@@ -29,6 +29,8 @@ def assert_amd64(data):
     assert data[:2] == b"MZ"
     header = struct.unpack_from("<I", data, 0x3C)[0]
     assert struct.unpack_from("<4sH", data, header) == (b"PE\0\0", 0x8664)
+    assert "ProductVersion\0".encode("utf-16-le") in data
+    assert "0.10.0\0".encode("utf-16-le") in data
 
 
 files = {"Kvalah.exe": ui.read_bytes(), "kvalah-desktop.exe": service.read_bytes()}

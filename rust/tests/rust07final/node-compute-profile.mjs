@@ -136,7 +136,18 @@ async function handoff(fixture, negative){
   const old=sha(await fs.readFile(fixture.file));
   const planned=await command(['--node-compute-profile-plan',fixture.host]);
   assert.equal(planned.code,0,planned.error);
-  const plan=JSON.parse(planned.output).plan;
+  const preview=JSON.parse(planned.output);
+  const plan=preview.plan;
+  assert.equal(preview.phase,'ready_for_bridge');
+  assert.equal(preview.device,fixture.identity.device_id);
+  assert.equal(preview.endpoint,fixture.link.endpoint);
+  assert.equal(preview.project,fixture.link.project_id);
+  assert.equal(preview.pin,fixture.link.fingerprint.replaceAll(':','').toLowerCase());
+  assert.equal(preview.policy.daily_traffic_mb,64);
+  assert.equal(preview.recorded_usage.usage.bytes,333333);
+  assert.equal(preview.paused,true);
+  assert.equal(preview.native_storage_requires_consent,true);
+  assert.equal(preview.target_path,null);
   const args=['--import-node-compute-profile',fixture.host,plan];
   if(negative){
     const unknown=await command(args,{...fixture.identity,private_key:newKeyPair().privateKey});
@@ -146,7 +157,22 @@ async function handoff(fixture, negative){
     const live=await command(args,fixture.identity);
     assert.notEqual(live.code,0);
     assert.match(live.error,/SOURCE_REQUIRES_QUIESCENCE/);
+    const blockedPlan=await command(['--node-compute-profile-plan',fixture.host]);
+    assert.notEqual(blockedPlan.code,0);
+    assert.match(blockedPlan.error,/SOURCE_REQUIRES_QUIESCENCE/);
     await fs.unlink(marker);
+    const original=await fs.readFile(fixture.file);
+    try {
+      const wrongPin=JSON.parse(original);
+      wrongPin.link.fingerprint='0'.repeat(64);
+      await fs.writeFile(fixture.file,JSON.stringify(wrongPin));
+      const proposed=await command(['--node-compute-profile-plan',fixture.host]);
+      assert.equal(proposed.code,0,proposed.error);
+      const refused=await command(['--import-node-compute-profile',fixture.host,
+        JSON.parse(proposed.output).plan],fixture.identity);
+      assert.notEqual(refused.code,0);
+      await assert.rejects(fs.stat(path.join(fixture.compute,'.kvalah-node-workspace-fence.json')),{code:'ENOENT'});
+    } finally { await fs.writeFile(fixture.file,original); }
     const entries=path.join(fixture.compute,'worker','outbox','a'.repeat(64));
     await fs.mkdir(entries,{recursive:true});
     const rec={key:'a'.repeat(64),payload_sha256:'b'.repeat(64),state:'awaiting_ack'};
@@ -158,11 +184,17 @@ async function handoff(fixture, negative){
     const stale=await command(['--import-node-compute-profile',fixture.host,'0'.repeat(64)],fixture.identity);
     assert.notEqual(stale.code,0);
     await assert.rejects(fs.stat(path.join(fixture.compute,'.kvalah-node-workspace-fence.json')),{code:'ENOENT'});
-    tally.checks.negative={wrong_key:true,live_writer:true,pending_outbox:true,stale_plan:true};
+    tally.checks.negative={wrong_key:true,live_writer:true,pending_outbox:true,stale_plan:true,wrong_pin:true};
   }
   const done=await command(args,fixture.identity);
   assert.equal(done.code,0,done.error);
   assert.equal(done.output,'');
+  const imported=await command(['--node-compute-profile-plan',fixture.host]);
+  assert.equal(imported.code,0,imported.error);
+  const assembled=JSON.parse(imported.output);
+  assert.equal(assembled.plan,plan);
+  assert.equal(assembled.phase,'published');
+  assert.equal(path.resolve(assembled.target_path),path.join(fixture.host,'rust-storage'));
   const second=await command(args,fixture.identity);
   assert.equal(second.code,0,second.error);
   assert.equal(sha(await fs.readFile(fixture.file)),old);

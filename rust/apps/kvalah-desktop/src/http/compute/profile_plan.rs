@@ -37,6 +37,7 @@ pub(in crate::http) struct ProfilePlan {
     storage_consent: Option<bool>,
     evaluation_consent: Option<bool>,
     paused: Option<bool>,
+    node_cutover: Option<serde_json::Value>,
 }
 
 fn child(dir: &Directory, name: &str) -> ApiResult<Option<Directory>> {
@@ -76,6 +77,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
             storage_consent: None,
             evaluation_consent: None,
             paused: None,
+            node_cutover: None,
         });
     }
     let native_path = if selection.source == Some(Kind::Node) {
@@ -111,6 +113,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         storage_consent: None,
         evaluation_consent: None,
         paused: None,
+            node_cutover: None,
     };
     let key_dir = if kind == Kind::NativeStorage {
         "credentials"
@@ -140,6 +143,9 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         })
         .transpose()?;
     if kind == Kind::Node {
+        // A selected Compute directory remains inspectable. Only the explicit
+        // shell root can be used to authorize a handoff of its registration.
+        plan.node_cutover = Some(super::node_profile::assessment(path));
         return Ok(plan);
     }
     let mut writer_guard = None;

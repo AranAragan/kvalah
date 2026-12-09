@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - codex/rust-workspace-v11-ci
+      - codex/rust-workspace-v12-ci
 
 permissions:
   contents: read

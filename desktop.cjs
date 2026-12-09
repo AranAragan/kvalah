@@ -275,6 +275,12 @@ async function handoffNodeCompute(){
     ||!(/^[a-f0-9]{64}$/).test(plan.pin)){
     throw Error('The saved Node Compute profile could not be verified');
   }
+  const approvedPlan=app.commandLine.getSwitchValue('node-compute-plan');
+  if(app.commandLine.hasSwitch('node-compute-plan') && approvedPlan!==plan.plan){
+    throw Error(uiLanguage==='ru'
+      ?'Профиль изменился после просмотра. Откройте актуальный план в Rust Workspace.'
+      :'The profile changed after review. Open the current plan in Rust Workspace.');
+  }
   const russian=uiLanguage==='ru';
   const answer=await dialog.showMessageBox({
     type:'question',title:'Kvalah',defaultId:1,cancelId:1,

@@ -770,13 +770,23 @@ impl DesktopCompute {
         self.snapshot(app, &state).await
     }
 
-    pub(super) async fn refresh_worker(&self, app: &App) -> ApiResult<Value> {
+    pub(super) async fn refresh_worker(&self, app: &App, input: &Value) -> ApiResult<Value> {
+        {
+            let state = self.inner.lock().await;
+            verify_action_binding(app, &state, input)?;
+        }
         let runtime = {
             let mut state = if self.transfer_identity.is_some() {
                 self.reconcile_storage(app).await?
             } else {
                 self.inner.lock().await
             };
+            if let Some(expected) = input.get("expected_control") {
+                let actual = action_binding(app, &state)?;
+                if expected["epoch"] != actual["epoch"] || expected["revision"] != actual["revision"] {
+                    return Err(ApiError::blocked("PROFILE_CONTROL_CHANGED"));
+                }
+            }
             if !state.preferences.enabled {
                 return Err(disabled());
             }

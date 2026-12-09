@@ -579,7 +579,9 @@ pub fn Workspace() -> Element {
                     h1 { "{described_page.label()}" }
                     if described_page==Page::Chat { span { class:"crumb","/ {title}" } }
                     div { class:"topbar-actions",
-                        span { class:"mode", "Локальное пространство" }
+                        span { class:"mode",
+                            if state.session.read().mode=="registered_storage" {"Зарегистрированный Worker"}else{"Локальное пространство"}
+                        }
                         if described_page==Page::Chat {
                             button { class:"icon", title:"Контекст диалога",aria_label:"Контекст диалога",
                                 aria_expanded:"{state.context.read()}",onclick:move |_|state.context.toggle(),Glyph {name:"context"} }

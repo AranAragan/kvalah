@@ -25,7 +25,7 @@ Open a project folder to work with its files. Review each proposed write or comm
 
 ## Models, devices and research
 
-The Models screen lists the configured provider's models. GGUF lifecycle, enrolled devices, distributed inference and Research features depend on the active runtime and supported product role. The Workspace candidate preserves its own local chat profile. The existing Electron release remains available for enrolled Worker, Network Storage, Coordinator, Training, Fusion and Offload workflows. Consult [Compute](docs/compute/README.md) and [Offload](offload/README.md) for that release.
+The Models screen lists the configured provider's models and discovers GGUF files from the configured Ollama store. For an existing Windows Compute v2 profile, the matching migration companion provides one-time access to the saved key from Rust Workspace Settings. Devices shows the registered Coordinator, role consent and the last confirmed transfer. Training, Fusion, device administration and Offload retain their existing compatibility workflows. See the [Workspace release and profile guide](docs/WORKSPACE-RELEASE.md).
 
 Role admission uses measured host activity, quotas and resource limits. A device can be available for allowed Storage while memory or accelerator preflight blocks Evaluation or Training. Paused participation and consent revocation apply to the assigned roles. The Ustar panel uses the current Rust task state and confirmed result events.
 

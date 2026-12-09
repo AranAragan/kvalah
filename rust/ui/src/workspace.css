@@ -161,3 +161,22 @@ button, input, select, textarea { color: inherit }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .001ms !important }
 }
+
+.device-overview { max-width: 880px; margin: auto; display: grid; gap: 12px; align-items: start; grid-template-columns: repeat(auto-fit,minmax(min(100%,315px),1fr)) }
+.device-group { display: contents }
+.device-local, .transfer-card { min-block-size: 115px }
+.transfer-confirmation { color: var(--accent); font-size: 1.2rem }
+.transfer-progress { inline-size: 100%; accent-color: var(--coral) }
+.device-details { grid-column: 1 / -1 }
+.device-details summary, .node-cutover summary { cursor: pointer; font-weight: 620 }
+.role-list, .diagnostics-list { margin: 8px 0; display: grid; gap: 5px; font-size: .9rem }
+.role-list div { display: grid; gap: 4px 10px; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: baseline }
+.role-list dd, .diagnostics-list dd { margin: 0; color: var(--muted); overflow-wrap: anywhere }
+.diagnostics-list { grid-template-columns: minmax(9rem,1fr) minmax(0,3fr) }
+.node-cutover p { margin-block: 8px }
+@media (max-width: 590px) {
+  .device-overview { grid-template-columns: minmax(0,1fr) }
+  .device-local, .transfer-card { min-block-size: auto }
+  .diagnostics-list { grid-template-columns: minmax(0,1fr) }
+  .diagnostics-list dd { margin-block-end: 6px }
+}

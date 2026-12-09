@@ -147,6 +147,8 @@ pub struct Report {
     pub chunk_bytes: u64,
     pub first_lease_expires: u64,
     pub started_at: u64,
+    pub confirmed_at: Option<u64>,
+    pub measured_wall_ms: Option<u64>,
     #[serde(skip)]
     monotonic_start: Instant,
     pub phase: &'static str,
@@ -175,6 +177,8 @@ impl Report {
             chunk_bytes: job.layout.chunk_bytes,
             first_lease_expires: job.first_lease_expires,
             started_at: wall_ms(),
+            confirmed_at: None,
+            measured_wall_ms: None,
             monotonic_start: Instant::now(),
             phase: "downloading",
             error: None,
@@ -523,6 +527,9 @@ impl Worker {
                 })??;
             let mut report = Report::new(&job);
             report.phase = "committed";
+            report.confirmed_at = reply["receipt"]["finished_at"].as_u64();
+            report.generation = reply["receipt"]["generation"].as_u64().unwrap_or_default();
+            report.grant_sequence = reply["receipt"]["sequence"].as_u64().unwrap_or_default();
             report.durable_bytes = job.layout.bytes;
             report.durable.extend(0..job.layout.parts.len());
             report.event(json!({"event":"completion_replayed"}));
@@ -596,8 +603,10 @@ impl Worker {
             .governor
             .release_quiesced(&permit);
         self.storage_delivery.update(|report| match &result {
-            Ok(()) => {
+            Ok(confirmed_at) => {
                 report.phase = "committed";
+                report.confirmed_at = *confirmed_at;
+                report.measured_wall_ms = Some(report.monotonic_start.elapsed().as_millis() as u64);
                 report.event(json!({"event":"committed"}));
             }
             Err(error) => {
@@ -625,7 +634,7 @@ impl Worker {
                 .await?;
         }
         match result {
-            Ok(()) => *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id),
+            Ok(_) => *self.storage_delivery.acknowledged.lock().unwrap() = Some(job.binding.id),
             Err(ref error) if error.code() == "STOPPED" => (),
             Err(ref error) if error.code() == "TRAFFIC_CAP" => {
                 // Release the local permit while waiting. The next claim
@@ -682,7 +691,7 @@ impl Worker {
         transfer: &Transfer<'_>,
         permit: &ResourcePermit,
         initial: Arc<VerifiedGrant>,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         let done = CancellationToken::new();
         let data = async {
             let received = async {
@@ -711,7 +720,7 @@ impl Worker {
         completed
     }
 
-    async fn complete_storage(&self, transfer: &Transfer<'_>) -> Result<()> {
+    async fn complete_storage(&self, transfer: &Transfer<'_>) -> Result<Option<u64>> {
         let grant = transfer.current();
         grant.remaining()?;
         self.allow_storage(0, 0, "complete")?;
@@ -732,7 +741,7 @@ impl Worker {
                 "Storage completion response dropped",
             ));
         }
-        Ok(())
+        Ok(finished["finished_at"].as_u64())
     }
 
     async fn stage_storage(&self, transfer: &Transfer<'_>, _initial: &VerifiedGrant) -> Result<()> {

@@ -55,6 +55,31 @@ use tokio_util::sync::CancellationToken;
 
 const FIXTURE: &str = "compute-rust-fixture.json";
 const CONFIG: &str = "compute-rust-desktop.json";
+
+fn action_binding(app: &App, state: &Inner) -> ApiResult<Value> {
+    let preferences = &state.preferences;
+    let bytes = serde_json::to_vec(&(
+        preferences.enabled,
+        &preferences.participation,
+        preferences.policy.revision,
+    ))
+    .map_err(|_| ApiError::internal())?;
+    Ok(json!({
+        "epoch":app.epoch,
+        "connection_epoch":state.worker.as_ref().map(|worker| worker.runtime.snapshot().connection_epoch),
+        "revision":kvalah_protocol::hash::sha256(&bytes),
+    }))
+}
+
+fn verify_action_binding(app: &App, state: &Inner, input: &Value) -> ApiResult<()> {
+    if app.registered_workspace
+        && let Some(expected) = input.get("expected_control")
+        && action_binding(app, state)? != *expected
+    {
+        return Err(ApiError::blocked("PROFILE_CONTROL_CHANGED"));
+    }
+    Ok(())
+}
 const STORE: &str = "compute-rust-lab";
 const WORKER_STORE: &str = "compute-rust-worker";
 
@@ -1033,11 +1058,14 @@ impl DesktopCompute {
                 "link/pair" | "onboarding/join" => {
                     return self.pair_worker(app, route, input).await.map(ok);
                 }
-                "link/refresh" => return self.refresh_worker(app).await.map(ok),
+                "link/refresh" => return self.refresh_worker(app, &input).await.map(ok),
                 _ => (),
             }
         }
         let mut state = self.inner.lock().await;
+        if method == Method::POST {
+            verify_action_binding(app, &state, &input)?;
+        }
         if app.registered_workspace
             && method == Method::POST
             && let Some(expected) = input.get("expected_link")
@@ -1567,7 +1595,7 @@ impl DesktopCompute {
     async fn snapshot(&self, app: &App, state: &Inner) -> ApiResult<Value> {
         if !state.preferences.enabled {
             return Ok(
-                json!({"feature_enabled":false,"backend":"rust","capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())}),
+                json!({"feature_enabled":false,"backend":"rust","control_binding":action_binding(app,state)?,"capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())}),
             );
         }
         let lab = match state.lab.as_ref().filter(|lab| lab.active()) {
@@ -1728,7 +1756,7 @@ impl DesktopCompute {
                 worker["last_error"].as_str(),
             )
         };
-        Ok(json!({
+        let mut result = json!({
             "backend":"rust","feature_enabled":true,"expert_fusion_enabled":state.preferences.fusion,
             "version":"0.3.0","app_version":app.version,"revision":clock(),"test_mode":self.fixture_mode,
             "platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},
@@ -1748,7 +1776,12 @@ impl DesktopCompute {
             "connection":null,"last_error":null,"lab":lab,"lab_addresses":["127.0.0.1","auto"],
             "legacy":app.data.read("compute-native-legacy.json",4<<20).map_err(bridge_error)?.map(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(|_|ApiError::internal())).transpose()?,"events":[],
             "capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())
-        }))
+        });
+        result["control_binding"] = action_binding(app, state)?;
+        result["migration_boundary"] = json!(
+            node_profile::migration_boundary(&app.data).map_err(|_| unavailable())?
+        );
+        Ok(result)
     }
 
     async fn coordinator(
@@ -2031,7 +2064,9 @@ fn worker_view(state: &Inner) -> Value {
         "transfer_progress":observed.storage_delivery.as_ref().map(|report| json!({
             "phase":report.phase,"durable_bytes":report.durable_bytes,"total_bytes":report.bytes,
             "assignment":report.id,"generation":report.generation,
-            "artifact_sha256":report.artifact,"grant_sequence":report.grant_sequence
+            "artifact_sha256":report.artifact,"grant_sequence":report.grant_sequence,
+            "confirmed_at_ms":report.confirmed_at,"measured_wall_ms":report.measured_wall_ms,
+            "confirmation":if report.phase=="committed" {Some("authenticated_coordinator")}else{None}
         })),
         "admission_sensors":{
             "source":"worker_governor","ram_available_bytes":sample.ram_available_bytes,

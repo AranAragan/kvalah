@@ -295,7 +295,8 @@ impl State {
     fn receipt(&self) -> Value {
         json!({"state":"completed","id":self.job.binding.id,
             "artifact":self.job.binding.artifact,"layout":self.job.binding.layout,
-            "bytes":self.job.layout.bytes,"finished_at":self.finished_at})
+            "bytes":self.job.layout.bytes,"finished_at":self.finished_at,
+            "generation":self.generation,"sequence":self.sequence})
     }
 }
 

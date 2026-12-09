@@ -234,8 +234,14 @@ try {
   }
 
   stage='revoke_and_reopen_legacy';
-  await compute(workspace,'consent/revoke',{});
+  const oldControl=(await compute(workspace,'state')).control_binding;
+  await compute(workspace,'consent/revoke',{expected_control:oldControl});
   assert.equal((await compute(workspace,'state')).consent.current,null);
+  const staleControl=await workspace.request('/api/compute/v2/participation',{
+    enabled:true,expected_control:oldControl
+  },409);
+  assert.equal(staleControl.error,'PROFILE_CONTROL_CHANGED');
+  evidence.checks.stale_control_cannot_mutate_revoked_profile=true;
   const staleConsent=await compute(workspace,'consent/accept',{
     project_id:paired.link.project_id,text_revision:paired.consent.text.text_revision,
     compute:false,storage_delivery:true,prepare:false,
