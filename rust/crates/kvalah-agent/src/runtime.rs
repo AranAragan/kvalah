@@ -25,6 +25,7 @@ pub enum ToolMode {
 
 pub struct TurnConfig {
     pub model: String,
+    pub local_gguf: bool,
     pub context: usize,
     pub max_steps: usize,
     pub tool_mode: ToolMode,
@@ -548,6 +549,11 @@ async fn steps(
         Regex::new(r"(?i)нет доступа к файловой|не могу (?:напрямую )?(?:создавать|создать|выполнять команды)|cannot (?:create files|execute commands)").unwrap()
     });
     let tool_mode = config.tool_mode;
+    let budget = if config.local_gguf && tool_mode == ToolMode::Chat {
+        context::TokenBudget::managed_chat(config.context)
+    } else {
+        context::TokenBudget::standard(config.context)
+    };
     let offered = if tool_mode == ToolMode::Native {
         config.tools.as_slice()
     } else {
@@ -567,8 +573,14 @@ async fn steps(
         }
         host.emit(json!({"type":"status","step":step+1,"text":host.text(if step==0{"status.preparing"}else{"status.analyzing"})})).await?;
         let context_begin = Instant::now();
-        let compact =
-            context::compact_messages(&history, config.context, offered, chat, config.ratio)?;
+        let compact = context::compact_with_budget(
+            &history,
+            config.context,
+            offered,
+            chat,
+            config.ratio,
+            budget,
+        )?;
         for path in compact.truncated_reads {
             host.forget_read(path.as_deref());
         }
@@ -578,7 +590,7 @@ async fn steps(
             compact.messages
         };
         host.timing("context_preparation", context_begin.elapsed());
-        let max_tokens = context::predict_tokens(config.context);
+        let max_tokens = budget.predicted;
         let mut request = json!({"model":config.model,"messages":messages_for_model,"tools":offered,
             "responseTimeoutMinutes":config.response_minutes,
             "options":{"context":config.context,"maxTokens":if short_reply {max_tokens.min(512)} else {max_tokens},"temperature":config.temperature}});
@@ -612,7 +624,8 @@ async fn steps(
                 history.push(provider_message(row));
             }
             let retries = if tool_mode == ToolMode::Text { 1 } else { 2 };
-            if length_retries < retries && step + 1 < max_steps {
+            let retry = !config.local_gguf || config.context >= 2048;
+            if retry && length_retries < retries && step + 1 < max_steps {
                 length_retries += 1;
                 short_reply = tool_mode == ToolMode::Text;
                 notice(host, "srv.lengthRetry").await?;

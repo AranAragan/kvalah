@@ -24,6 +24,7 @@ const EVENT_BYTES: usize = 512 << 10;
 pub struct Error {
     pub code: Option<String>,
     pub detail: String,
+    pub diagnostics: serde_json::Value,
 }
 
 impl Error {
@@ -31,6 +32,7 @@ impl Error {
         Self {
             code: None,
             detail: detail.into(),
+            diagnostics: serde_json::Value::Null,
         }
     }
 
@@ -97,7 +99,11 @@ pub fn start(profile: &Path, registered: bool) -> Result<Api, Error> {
     };
     let mut command = Command::new(service);
     command
-        .arg(if registered {"--registered-workspace"} else {"--local-workspace"})
+        .arg(if registered {
+            "--registered-workspace"
+        } else {
+            "--local-workspace"
+        })
         .arg(profile)
         .env("KVALAH_DESKTOP_PUBLIC", public)
         .env_remove("KVALAH_NATIVE_COMPUTE_FIXTURE")
@@ -280,10 +286,20 @@ impl Api {
         route: &str,
         data: &impl Serialize,
     ) -> Result<T, Error> {
+        self.post_with_timeout(route, data, Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn post_with_timeout<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        data: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<T, Error> {
         let response = send(
             self.request(Method::POST, route)
                 .json(data)
-                .timeout(Duration::from_secs(35)),
+                .timeout(timeout),
         )
         .await?;
         decode(response, ORDINARY_BYTES)
@@ -382,6 +398,7 @@ fn problem(input: &[u8]) -> Error {
     let response: serde_json::Value = serde_json::from_slice(input).unwrap_or_default();
     Error {
         code: response["code"].as_str().map(str::to_owned),
+        diagnostics: response["diagnostics"].clone(),
         detail: response["error"]
             .as_str()
             .unwrap_or("The local service rejected the request.")

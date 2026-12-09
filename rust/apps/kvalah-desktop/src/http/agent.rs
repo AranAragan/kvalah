@@ -623,6 +623,7 @@ pub async fn run(
         .is_some_and(|(tasks, _)| tasks["enabled"] == true);
     let active = TurnConfig {
         model: name.into(),
+        local_gguf: config["_managedGguf"] == true,
         context: config["context"].as_u64().unwrap_or(16384) as usize,
         max_steps: config["maxSteps"]
             .as_u64()

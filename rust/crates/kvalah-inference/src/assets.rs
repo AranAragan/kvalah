@@ -115,6 +115,13 @@ impl AssetPlan {
         Some(Self { backend, packages })
     }
 
+    pub fn matches_installation(&self, value: &serde_json::Value) -> bool {
+        value["build"] == BUILD
+            && value["backend"] == self.backend
+            && serde_json::to_value(self.packages)
+                .is_ok_and(|packages| packages == value["packages"])
+    }
+
     pub fn directory(&self, root: &Path) -> PathBuf {
         root.join(format!("{BUILD}-{}", self.backend))
     }

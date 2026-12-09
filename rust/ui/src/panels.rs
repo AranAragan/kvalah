@@ -1,3 +1,6 @@
+mod managed_gguf;
+mod peer_connections;
+
 use crate::state::{Page, State};
 use dioxus::prelude::*;
 use serde_json::{Value, json};
@@ -22,7 +25,7 @@ pub fn Screen(page: Page) -> Element {
                 div { h2 { "{page.label()}" }
                     p { class:"page-intro",
                         match page {
-                            Page::Models => "Модели подключённого провайдера.",
+                            Page::Models => "Модели для локального чата и подключённые провайдеры.",
                             Page::Devices => "Подключения и возможности рабочего пространства.",
                             Page::Research => "Доступность вычислений, передачи и доставки результатов.",
                             Page::Settings => "Провайдер, ответы и внешний вид.",
@@ -50,17 +53,6 @@ fn Models() -> Element {
     let mut state = use_context::<State>();
     let names = state.models.read();
     let error = state.model_error.read();
-    let gguf = use_resource(move || async move {
-        let api = state.api.read().clone();
-        if let Some(api) = api {
-            api.get::<Value>("/api/devices/gguf", &[]).await
-                .map(|report| report["models"].as_array().cloned().unwrap_or_default())
-                .map_err(|error| error.detail)
-        } else {
-            Ok(Vec::new())
-        }
-    });
-    let local_models = gguf.read();
     rsx! {
         div { class:"cards",
             if let Some(error)=error.as_ref() {
@@ -70,7 +62,7 @@ fn Models() -> Element {
             } else if names.is_empty() {
                 article {class:"card", h3 {"Каталог моделей"} p {"Провайдер ещё не вернул доступные модели."} }
             }
-            for name in names.iter() {
+            for name in names.iter().filter(|name| !name.starts_with("gguf:")) {
                 article {key:"{name}",class:"card",
                     h3 {"{name}"}
                     p {"В каталоге текущего провайдера"}
@@ -79,23 +71,8 @@ fn Models() -> Element {
                         "Использовать в чате"}
                 }
             }
-            article {class:"card",
-                h3 {"Файлы GGUF в хранилище профиля"}
-                match local_models.as_ref() {
-                    Some(Ok(models)) if models.is_empty() => rsx! {p {"В хранилище нет обнаруженных моделей."}},
-                    Some(Ok(models)) => rsx! {
-                        ul {
-                            for (index, model) in models.iter().take(64).enumerate() {
-                                li {key:"{index}",
-                                    "{model[\"name\"].as_str().unwrap_or_default()} · {gib(model[\"size\"].as_u64().unwrap_or_default())} ГиБ"
-                                }
-                            }
-                        }
-                    },
-                    Some(Err(_)) => rsx! {p {role:"alert","Хранилище моделей временно недоступно."}},
-                    None => rsx! {p {"Ищем модели…"}},
-                }
-            }
+            managed_gguf::ManagedGguf {}
+
         }
     }
 }
@@ -107,16 +84,16 @@ fn Devices() -> Element {
     use_future(move || async move {
         if let Some(api) = state.local() {
             let epoch = state.session.peek().epoch.clone();
-            let response = api.get("/api/devices", &[]).await.map_err(|error| error.detail);
+            let response = api
+                .get("/api/devices", &[])
+                .await
+                .map_err(|error| error.detail);
             if state.session.peek().epoch == epoch {
                 observed.set(Some(response));
             }
         }
     });
     let observed = observed.read();
-    let devices = observed.as_ref().and_then(|result| result.as_ref().ok()).and_then(|rows| {
-        rows["peers"].as_array().or_else(|| rows["devices"].as_array())
-    });
     let registered = state.session.read().capabilities.enrollment;
     rsx! {
         div {class:"device-overview",
@@ -134,20 +111,7 @@ fn Devices() -> Element {
                     button {class:"secondary",onclick:move |_|state.page.set(Page::Settings),"Открыть существующий профиль"}
                 }
             }
-            details {class:"card device-details",
-                summary {"Удалённые Worker"}
-                if let Some(Err(error))=observed.as_ref() {
-                    p {role:"alert","{error}"}
-                } else if let Some(devices)=devices && !devices.is_empty() {
-                    ul {
-                        for device in devices.iter().take(64) {
-                            li { "{device_name(device)} · {device_status(device)}" }
-                        }
-                    }
-                } else {
-                    p {"Рабочее пространство пока не получило список удалённых Worker."}
-                }
-            }
+            peer_connections::PeerConnections {}
         }
     }
 }
@@ -172,13 +136,18 @@ fn RegisteredWorker(show_controls: bool) -> Element {
     let caps = state.session.read().capabilities.clone();
     use_future(move || async move {
         loop {
-            if let Some(api) = state.local() && !*action_pending.peek() {
+            if let Some(api) = state.local()
+                && !*action_pending.peek()
+            {
                 let epoch = state.session.peek().epoch.clone();
                 let generation = *command_generation.peek();
                 let result = api.get::<Value>("/api/compute/v2/state", &[]).await;
                 if generation == *command_generation.peek() && state.session.peek().epoch == epoch {
                     match result {
-                        Ok(value) => { status.set(Some(value)); stale.set(false); }
+                        Ok(value) => {
+                            status.set(Some(value));
+                            stale.set(false);
+                        }
                         Err(_) => stale.set(true),
                     }
                 }
@@ -188,13 +157,19 @@ fn RegisteredWorker(show_controls: bool) -> Element {
     });
     let mut update = move |route: &'static str, mut data: Value, expected: Option<Value>| {
         let Some(api) = state.local() else { return };
-        if *action_pending.peek() || *stale.peek() { return; }
+        if *action_pending.peek() || *stale.peek() {
+            return;
+        }
         let snapshot = status.peek();
-        let Some(current) = snapshot.as_ref() else { return };
+        let Some(current) = snapshot.as_ref() else {
+            return;
+        };
         let epoch = state.session.peek().epoch.clone();
         let binding = current["control_binding"].clone();
         if binding["epoch"] != epoch || expected.is_some_and(|prior| prior != binding) {
-            action_error.set(Some("Состояние Worker обновилось. Проверьте настройки и повторите действие."));
+            action_error.set(Some(
+                "Состояние Worker обновилось. Проверьте настройки и повторите действие.",
+            ));
             return;
         }
         data["expected_control"] = binding;
@@ -207,19 +182,26 @@ fn RegisteredWorker(show_controls: bool) -> Element {
         let generation = command_generation.peek().saturating_add(1);
         command_generation.set(generation);
         spawn(async move {
-            let change = api.post::<Value>(&format!("/api/compute/v2/{route}"), &data).await;
-            let polled = api.get::<Value>("/api/compute/v2/state",&[]).await;
+            let change = api
+                .post::<Value>(&format!("/api/compute/v2/{route}"), &data)
+                .await;
+            let polled = api.get::<Value>("/api/compute/v2/state", &[]).await;
             if generation == *command_generation.peek() {
                 if state.session.peek().epoch == epoch {
                     action_error.set(change.err().map(|error| {
-                        if error.is("PROFILE_CONTROL_CHANGED") || error.is("PROFILE_CONSENT_CHANGED") {
+                        if error.is("PROFILE_CONTROL_CHANGED")
+                            || error.is("PROFILE_CONSENT_CHANGED")
+                        {
                             "Состояние Worker обновилось. Проверьте настройки и повторите действие."
                         } else {
                             "Действие не подтверждено. Проверьте состояние Worker."
                         }
                     }));
                     match polled {
-                        Ok(value) => { status.set(Some(value)); stale.set(false); }
+                        Ok(value) => {
+                            status.set(Some(value));
+                            stale.set(false);
+                        }
                         Err(_) => stale.set(true),
                     }
                 }
@@ -349,7 +331,11 @@ fn connection_status(value: &Value) -> &'static str {
     } else if value["manual_pause"] == true {
         "Участие приостановлено"
     } else if value["consent"]["current"].is_null() {
-        if consent_revoked(value) { "Согласие отозвано" } else { "Требуется согласие" }
+        if consent_revoked(value) {
+            "Согласие отозвано"
+        } else {
+            "Требуется согласие"
+        }
     } else if value["worker"]["connection_ready"] == true {
         "Координатор на связи"
     } else if value["worker"]["last_error"].is_null() {
@@ -360,13 +346,21 @@ fn connection_status(value: &Value) -> &'static str {
 }
 
 fn verified_transfer(progress: &Value) -> Option<u64> {
-    let total = progress["total_bytes"].as_u64().filter(|bytes| *bytes > 0)?;
+    let total = progress["total_bytes"]
+        .as_u64()
+        .filter(|bytes| *bytes > 0)?;
     (progress["phase"] == "committed"
         && progress["confirmation"] == "authenticated_coordinator"
-        && progress["generation"].as_u64().is_some_and(|generation| generation > 0)
+        && progress["generation"]
+            .as_u64()
+            .is_some_and(|generation| generation > 0)
         && progress["durable_bytes"].as_u64() == Some(total)
-        && progress["assignment"].as_str().is_some_and(|id| !id.is_empty())
-        && progress["artifact_sha256"].as_str().is_some_and(valid_digest))
+        && progress["assignment"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && progress["artifact_sha256"]
+            .as_str()
+            .is_some_and(valid_digest))
     .then_some(total)
 }
 
@@ -379,7 +373,11 @@ fn human_bytes(bytes: u64) -> String {
         n if n >= 1 << 30 => format!("{:.2} ГиБ", n as f64 / (1u64 << 30) as f64),
         n if n >= 1 << 20 => {
             let mib = n as f64 / (1u64 << 20) as f64;
-            if n % (1 << 20) == 0 { format!("{mib:.0} МиБ") } else { format!("{mib:.2} МиБ") }
+            if n % (1 << 20) == 0 {
+                format!("{mib:.0} МиБ")
+            } else {
+                format!("{mib:.2} МиБ")
+            }
         }
         n if n >= 1 << 10 => format!("{:.1} КиБ", n as f64 / 1024.0),
         n => format!("{n} Б"),
@@ -389,7 +387,10 @@ fn human_bytes(bytes: u64) -> String {
 #[component]
 fn LastTransfer(progress: Value) -> Element {
     let total = progress["total_bytes"].as_u64().unwrap_or_default();
-    let durable = progress["durable_bytes"].as_u64().unwrap_or_default().min(total);
+    let durable = progress["durable_bytes"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(total);
     let completed = verified_transfer(&progress);
     rsx! {
         article {class:"card transfer-card",
@@ -458,7 +459,7 @@ fn copy_diagnostics(state: State, text: &str) {
 }
 
 fn expected_link(value: &Value) -> Option<Value> {
-    let link=&value["link"];
+    let link = &value["link"];
     Some(json!({
         "device_id":link["device_id"].as_str()?,
         "project_id":link["project_id"].as_str()?,
@@ -468,28 +469,39 @@ fn expected_link(value: &Value) -> Option<Value> {
 }
 
 fn storage_consent_details(link: &Value) -> String {
-    format!("Координатор сможет поручать получение и проверку файлов. Действующие ограничения ресурсов сохраняются.\n\nПроект {}\n{}\n\nОтпечаток соединения доступен в разделе «Диагностика».",
+    format!(
+        "Координатор сможет поручать получение и проверку файлов. Действующие ограничения ресурсов сохраняются.\n\nПроект {}\n{}\n\nОтпечаток соединения доступен в разделе «Диагностика».",
         link["project_id"].as_str().unwrap_or_default(),
-        link["endpoint"].as_str().unwrap_or_default())
+        link["endpoint"].as_str().unwrap_or_default()
+    )
 }
 
 fn consent_revoked(value: &Value) -> bool {
-    value["consent"]["history"].as_array().is_some_and(|history| {
-        history.iter().rev().find(|row| row["device_id"]==value["link"]["device_id"]
-            && row["project_id"]==value["link"]["project_id"]
-            && row["fingerprint"]==value["link"]["fingerprint"])
-            .is_some_and(|row| row["revoked_at"].is_u64())
-    })
+    value["consent"]["history"]
+        .as_array()
+        .is_some_and(|history| {
+            history
+                .iter()
+                .rev()
+                .find(|row| {
+                    row["device_id"] == value["link"]["device_id"]
+                        && row["project_id"] == value["link"]["project_id"]
+                        && row["fingerprint"] == value["link"]["fingerprint"]
+                })
+                .is_some_and(|row| row["revoked_at"].is_u64())
+        })
 }
 
 fn age_seconds(at: u64) -> u64 {
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_secs();
-    now.saturating_sub(at/1000)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    now.saturating_sub(at / 1000)
 }
 
 fn gib(bytes: u64) -> String {
-    format!("{:.2}",bytes as f64 / (1u64<<30) as f64)
+    format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
 }
 
 fn role_status(role: &Value, supported: bool) -> &'static str {
@@ -506,8 +518,15 @@ fn role_status(role: &Value, supported: bool) -> &'static str {
             Some("user_active") => "ожидает простоя устройства",
             Some("coordinator_offline") => "ожидает связи с координатором",
             Some("manual_pause") => "приостановлено вручную",
-            Some("low_memory" | "memory_pressure" | "memory_warning" | "STORAGE_PAYLOAD_MEMORY") => "мало свободной памяти",
-            Some("sensor_unavailable_memory" | "sensor_unavailable_idle" | "sensor_unavailable_game" | "sensor_unavailable_power") => "недоступен системный датчик",
+            Some(
+                "low_memory" | "memory_pressure" | "memory_warning" | "STORAGE_PAYLOAD_MEMORY",
+            ) => "мало свободной памяти",
+            Some(
+                "sensor_unavailable_memory"
+                | "sensor_unavailable_idle"
+                | "sensor_unavailable_game"
+                | "sensor_unavailable_power",
+            ) => "недоступен системный датчик",
             Some("TRAFFIC_CAP" | "traffic_cap") => "достигнут лимит трафика",
             _ => "допуск пока не подтверждён",
         }
@@ -519,10 +538,6 @@ fn device_name(value: &Value) -> &str {
         .as_str()
         .or_else(|| value["label"].as_str())
         .unwrap_or("Устройство")
-}
-
-fn device_status(value: &Value) -> &str {
-    value["status"].as_str().unwrap_or("Статус недоступен")
 }
 
 #[component]
@@ -877,13 +892,17 @@ fn NodeCutover(plan: Value, on_imported: EventHandler<ProfileAssessment>) -> Ele
     let state = use_context::<State>();
     let code = plan["blocker"].as_str();
     let ready = plan["plan"].as_str().filter(|value| valid_digest(value));
-    let policy=&plan["policy"];
-    let recorded=&plan["recorded_usage"];
+    let policy = &plan["policy"];
+    let recorded = &plan["recorded_usage"];
     let args = json!([
-        format!("--user-data-dir={}",plan["source_path"].as_str().unwrap_or_default()),
+        format!(
+            "--user-data-dir={}",
+            plan["source_path"].as_str().unwrap_or_default()
+        ),
         "--import-node-compute-workspace",
-        format!("--node-compute-plan={}",ready.unwrap_or_default())
-    ]).to_string();
+        format!("--node-compute-plan={}", ready.unwrap_or_default())
+    ])
+    .to_string();
     rsx! {
         article {class:"card node-cutover",
             h3 {"Перенос регистрации Compute v2"}
@@ -1368,9 +1387,12 @@ mod device_panel_tests {
         });
         assert_eq!(verified_transfer(&receipt), Some(8388608));
         for (field, invalid) in [
-            ("confirmation", json!(null)), ("phase", json!("accepted")),
-            ("generation", json!(0)), ("artifact_sha256", json!("not a hash")),
-            ("assignment", json!("")), ("durable_bytes", json!(8388607)),
+            ("confirmation", json!(null)),
+            ("phase", json!("accepted")),
+            ("generation", json!(0)),
+            ("artifact_sha256", json!("not a hash")),
+            ("assignment", json!("")),
+            ("durable_bytes", json!(8388607)),
         ] {
             let mut changed = receipt.clone();
             changed[field] = invalid;

@@ -481,6 +481,7 @@ async fn normal_turn_runs_tools_and_partial_turn_is_persisted_before_terminal_er
         let mut chat =
             json!({"messages":[user],"taskStatus":"running","previousTaskStatus":"completed"});
         let cfg = TurnConfig {
+            local_gguf: false,
             model: "fixture".into(),
             context: 8192,
             max_steps: 3,
@@ -665,6 +666,7 @@ async fn verified_finish_commits_once_after_release_and_cuts_off_provider_and_fo
             released: Default::default(),
         };
         let config = TurnConfig {
+            local_gguf: false,
             model: "fixture".into(),
             context: 8192,
             max_steps: 1,
@@ -796,6 +798,7 @@ async fn cut_off_tools_are_never_executed_and_text_agent_has_one_short_retry() {
         released: Default::default(),
     };
     let config = TurnConfig {
+        local_gguf: false,
         model: "fixture".into(),
         context: 8192,
         max_steps: 8,

@@ -125,7 +125,10 @@ fn resolve_manifest(root: &Path, file: &Path, name: &str) -> io::Result<LocalMod
 }
 
 pub fn inspect_file(path: &Path) -> io::Result<u64> {
-    let mut file = File::open(path)?;
+    inspect_open_file(&mut File::open(path)?)
+}
+
+pub fn inspect_open_file(file: &mut File) -> io::Result<u64> {
     let meta = file.metadata()?;
     let mut header = [0; 24];
     if !meta.is_file() {

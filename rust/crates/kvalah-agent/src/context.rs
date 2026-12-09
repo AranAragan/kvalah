@@ -493,12 +493,59 @@ pub struct Compacted {
     pub truncated_reads: Vec<Option<String>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TokenBudget {
+    pub(crate) predicted: usize,
+    prompt_margin: usize,
+    minimum_prompt: usize,
+}
+
+impl TokenBudget {
+    pub(crate) fn standard(context: usize) -> Self {
+        Self {
+            predicted: predict_tokens(context),
+            prompt_margin: 512,
+            minimum_prompt: 400,
+        }
+    }
+
+    pub(crate) fn managed_chat(context: usize) -> Self {
+        if context >= 2048 {
+            return Self::standard(context);
+        }
+        // The owned GGUF server receives chat messages without a tool schema.
+        Self {
+            predicted: context / 4,
+            prompt_margin: 96,
+            minimum_prompt: 0,
+        }
+    }
+}
+
 pub fn compact_messages(
     messages: &[Value],
     context: usize,
     tools: &[Value],
     chat: &Value,
     calibration: f64,
+) -> io::Result<Compacted> {
+    compact_with_budget(
+        messages,
+        context,
+        tools,
+        chat,
+        calibration,
+        TokenBudget::standard(context),
+    )
+}
+
+pub(crate) fn compact_with_budget(
+    messages: &[Value],
+    context: usize,
+    tools: &[Value],
+    chat: &Value,
+    calibration: f64,
+    limits: TokenBudget,
 ) -> io::Result<Compacted> {
     let calibration = ratio(calibration);
     let mut system = messages
@@ -524,8 +571,10 @@ pub fn compact_messages(
     system["content"] = json!(system_text);
     let system_cost = estimate(&json!([system]), calibration);
     let tool_cost = estimate(&json!(tools), calibration);
-    let predicted = predict_tokens(context);
-    let budget = context.saturating_sub(predicted + tool_cost + 512).max(400);
+    let output_reserve = limits.predicted + limits.prompt_margin;
+    let budget = context
+        .saturating_sub(output_reserve + tool_cost)
+        .max(limits.minimum_prompt);
     let state = |level| task_state(chat, level);
     let mut state_text = state(0);
     if system_cost + estimate(&json!(state_text), calibration) > budget / 2 {
@@ -651,7 +700,7 @@ pub fn compact_messages(
     } else {
         output.push(json!({"role":"user","content":state_text}));
     }
-    if (estimate(&json!(output), calibration) + tool_cost + predicted + 512) as f64
+    if (estimate(&json!(output), calibration) + tool_cost + output_reserve) as f64
         > context as f64 * 1.02
     {
         return Err(io::Error::other(

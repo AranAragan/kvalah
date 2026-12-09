@@ -224,6 +224,28 @@ impl Directory {
         created.and(cleanup)
     }
 
+    /// Stream a new file into a private staging directory. The caller may
+    /// publish that directory after validating the synchronized contents.
+    pub fn stage_file(
+        &self,
+        name: &str,
+        mut source: impl std::io::Read,
+        limit: u64,
+    ) -> Result<(kvalah_core::Sha256Digest, u64)> {
+        let name = member(name)?;
+        let mut dest = files::create_file(&self.0, name)?;
+        let result = files::stream(&mut source, &mut dest, limit).and_then(|identity| {
+            dest.sync_all().map_err(io_error)?;
+            files::sync_directory(&self.0)?;
+            Ok(identity)
+        });
+        drop(dest);
+        if result.is_err() {
+            self.remove(name)?;
+        }
+        result
+    }
+
     pub fn create_verified(
         &self,
         name: &str,

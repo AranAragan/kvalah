@@ -25,7 +25,13 @@ use std::{
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+mod gguf_library;
+mod gguf_routes;
 mod runtime;
+mod workspace_peers;
+
+pub(super) use gguf_routes::handle as managed_gguf;
+pub(super) use workspace_peers::handle as workspace_peers;
 
 struct Surface {
     app: Weak<App>,
@@ -121,6 +127,8 @@ pub struct Devices {
     statuses: Mutex<HashMap<String, DeviceStatus>>,
     observation: Arc<Mutex<Value>>,
     engine: Arc<runtime::Runner>,
+    model_changes: tokio::sync::Mutex<()>,
+    peer_changes: tokio::sync::Mutex<()>,
 }
 
 struct DeviceStatus {
@@ -164,6 +172,14 @@ fn config(app: &App, tasks: bool, rpc: bool) -> PeerConfig {
 }
 
 impl Devices {
+    pub(super) fn managed_model(&self) -> Option<String> {
+        self.engine.managed_model().map(|id| format!("gguf:{id}"))
+    }
+
+    pub(super) fn managed_provider(&self, id: &str, config: &mut Value) -> bool {
+        self.engine.managed_provider(id, config)
+    }
+
     pub fn open(app: &Arc<App>) -> io::Result<Self> {
         runtime::restore_settings(app, None)?;
         let observation = Arc::new(Mutex::new(
@@ -208,6 +224,8 @@ impl Devices {
             statuses: Mutex::new(HashMap::new()),
             observation,
             engine,
+            model_changes: tokio::sync::Mutex::new(()),
+            peer_changes: tokio::sync::Mutex::new(()),
         })
     }
 

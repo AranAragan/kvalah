@@ -85,6 +85,8 @@ def main():
             if git_blob != proof["git_blob_sha1"]:
                 raise ValueError(f"upstream notice bytes differ: {package_id}/{relative}")
             add(relative, data, proof["origin"], git_blob)
+            if "scope" in proof:
+                notices[relative]["scope"] = proof["scope"]
         if not notices and version == "0.7.10":
             vcs = crate / ".cargo_vcs_info.json"
             origin = package.get("repository", "").lower().rstrip("/")
@@ -110,6 +112,19 @@ def main():
     unresolved = [key for key, entry in inventory.items() if not entry["notices"]]
     report = {"packages": inventory, "missing_notice_text": unresolved,
               "native_components": ["Microsoft WebView2 Loader (Windows)", "WKWebView (macOS system)"]}
+    terms = supplementary / "license-terms"
+    references = json.loads((terms / "LICENSE-TERMS.json").read_text(encoding="utf-8"))
+    report["license_text_references"] = {}
+    (output / "license-terms").mkdir()
+    for name, proof in sorted(references.items()):
+        raw = (terms / name).read_bytes()
+        blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        if blob != proof["git_blob_sha1"]:
+            raise ValueError(f"reference license bytes differ: {name}")
+        (output / "license-terms" / name).write_bytes(raw)
+        report["license_text_references"][name] = {
+            **proof, "sha256": hashlib.sha256(raw).hexdigest()
+        }
     if "webview2-com-sys-0.38.2" in inventory:
         sdk = collect_webview2(registry, supplementary, output)
         report["native_sdk_evidence"] = {"Microsoft.Web.WebView2": sdk}
@@ -132,7 +147,11 @@ def main():
     for key, entry in inventory.items():
         filenames = ", ".join(sorted(entry["notices"])) or "upstream text pending"
         text.append(f"| {key} | {entry['license'] or 'unresolved'} | {filenames} |")
-    text.extend(["", "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors."])
+    text.extend([
+        "", "The license-terms directory contains reference text from SPDX.",
+        "Reference texts do not replace missing package-specific notices or attribution.",
+        "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors.",
+    ])
     if "native_sdk_evidence" in report:
         text.extend(["Windows includes the statically linked WebView2 1.0.3650.58 x64 loader.",
             "The Microsoft.Web.WebView2-1.0.3650.58 directory contains the matching SDK license and notices."])

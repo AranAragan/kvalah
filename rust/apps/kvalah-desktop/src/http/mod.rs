@@ -363,7 +363,8 @@ async fn route(
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     if app.local_workspace
-        && ((!app.registered_workspace && path.starts_with("/api/compute/v2/")
+        && ((!app.registered_workspace
+            && path.starts_with("/api/compute/v2/")
             && path != "/api/compute/v2/state")
             || (path.starts_with("/api/devices") && method != Method::GET))
     {
@@ -501,6 +502,11 @@ async fn route(
             .await
             .map_err(|_| ApiError::internal())?
         }
+        (_, "/api/workspace/gguf") => devices::managed_gguf(app, method, "", req).await,
+        _ if path.starts_with("/api/workspace/gguf/") => {
+            devices::managed_gguf(app, method, &path["/api/workspace/gguf/".len()..], req).await
+        }
+        (_, "/api/workspace/peers") => devices::workspace_peers(app, method, req).await,
         (_, "/api/devices") => devices::handle(app, method, "", req).await,
         _ if path.starts_with("/api/devices/") => {
             devices::handle(app, method, &path["/api/devices".len()..], req).await
@@ -622,6 +628,9 @@ async fn route(
             };
             if path == "/api/models" {
                 let mut published = app.compute.published_chat_models(&app).await;
+                if let Some(model) = app.devices.get().and_then(devices::Devices::managed_model) {
+                    published.push(json!({"name":model}));
+                }
                 let mut models = match provider.models().await {
                     Ok(models) => models,
                     Err(error) if published.is_empty() => return Err(ApiError::catalogue(error)),
@@ -725,13 +734,15 @@ pub(crate) fn plan_node_profile(profile: &Path) -> io::Result<()> {
 }
 
 pub(crate) async fn import_node_profile(
-    profile: &Path, plan: kvalah_core::Sha256Digest,
+    profile: &Path,
+    plan: kvalah_core::Sha256Digest,
 ) -> io::Result<()> {
     compute::node_profile::import(profile, plan).await
 }
 
 pub(crate) async fn rollback_node_profile(
-    profile: &Path, plan: kvalah_core::Sha256Digest,
+    profile: &Path,
+    plan: kvalah_core::Sha256Digest,
 ) -> io::Result<()> {
     compute::node_profile::rollback(profile, plan).await
 }
@@ -741,7 +752,10 @@ pub(crate) fn plan_registered(profile: &Path, preview: bool) -> io::Result<()> {
 }
 
 pub(crate) fn prepare_registered(
-    profile: &Path, plan: kvalah_core::Sha256Digest, preview: bool, discard: bool,
+    profile: &Path,
+    plan: kvalah_core::Sha256Digest,
+    preview: bool,
+    discard: bool,
 ) -> io::Result<()> {
     compute::registered::prepare(profile, plan, preview, discard)
 }
@@ -755,7 +769,11 @@ async fn serve_mode(
     let parent = profile
         .parent()
         .ok_or_else(|| io::Error::other("missing profile directory"))?;
-    let workspace_root = if registered_workspace || transfer.is_some() { profile } else { parent };
+    let workspace_root = if registered_workspace || transfer.is_some() {
+        profile
+    } else {
+        parent
+    };
     let workspace = workspace_root.join("workspace");
     let workspace = workspace.canonicalize()?;
     if !workspace.is_dir() || workspace.parent() != Some(workspace_root) {

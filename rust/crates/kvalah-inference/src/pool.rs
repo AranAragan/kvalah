@@ -17,16 +17,32 @@ pub struct PoolPlan {
     devices: Option<Vec<String>>,
     alias: String,
     api_key: String,
+    #[serde(skip)]
+    cpu_only: bool,
 }
 
 impl PoolPlan {
+    pub fn local_cpu(model: PathBuf, port: u16, ctx: u32, api_key: String) -> Self {
+        Self {
+            model,
+            port,
+            ctx,
+            local_gpu: false,
+            rpc: Vec::new(),
+            devices: None,
+            alias: "kvalah-gguf".into(),
+            api_key,
+            cpu_only: true,
+        }
+    }
+
     pub fn args(self) -> Result<Vec<String>, Failure> {
         let invalid = Failure::InvalidModelRequest;
         if !self.model.is_absolute()
             || self.port == 0
             || !(512..=1_048_576).contains(&self.ctx)
             || self.rpc.len() > 64
-            || (!self.local_gpu && self.rpc.is_empty())
+            || (!self.cpu_only && !self.local_gpu && self.rpc.is_empty())
             || self
                 .rpc
                 .iter()
@@ -49,7 +65,7 @@ impl PoolPlan {
             "-c".into(),
             self.ctx.to_string(),
             "-ngl".into(),
-            "999".into(),
+            if self.cpu_only { "0" } else { "999" }.into(),
             "-np".into(),
             "1".into(),
             "--alias".into(),
@@ -79,6 +95,8 @@ impl PoolPlan {
                 return Err(invalid);
             }
             args.extend(["--device".into(), devices.join(",")]);
+        } else if self.cpu_only {
+            args.extend(["--device".into(), "none".into()]);
         } else if !self.local_gpu {
             args.extend([
                 "--device".into(),

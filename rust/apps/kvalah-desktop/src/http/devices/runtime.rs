@@ -1,4 +1,5 @@
-use super::{App, Devices, Lease, Workload, settings};
+use super::{App, Devices, Lease, Workload, gguf_library::Model, settings};
+use kvalah_core::Sha256Digest;
 use kvalah_inference::{
     assets::{self, AssetPlan},
     engine::{EngineLiveness, EngineTuning, ManagedEngine},
@@ -6,6 +7,7 @@ use kvalah_inference::{
     peer::TunnelClient,
     pool::PoolPlan,
 };
+use kvalah_storage::Directory;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -145,6 +147,69 @@ fn installation(app: &App, configured: &str) -> Option<Installation> {
     locate(&fixture_dir(CPU_DIRECTORY_ENV)?, Some(BUILD), true)
 }
 
+fn managed_installation(app: &App) -> Option<Installation> {
+    let plan = AssetPlan::select("cpu")?;
+    let root = app.profile.join("llama.cpp");
+    let directory = plan.directory(&root);
+    let inst = locate(&directory, Some(BUILD), true)?;
+    if inst.directory != directory || inst.llama.is_none() {
+        return None;
+    }
+    let metadata = Directory::open(&inst.directory)
+        .ok()?
+        .read("native-install.json", 8192)
+        .ok()??;
+    let metadata: Value = serde_json::from_slice(&metadata).ok()?;
+    plan.matches_installation(&metadata).then_some(inst)
+}
+
+fn require_memory(needed: u64) -> io::Result<()> {
+    let available =
+        available_model_memory().ok_or_else(|| io::Error::other("GGUF_MEMORY_UNAVAILABLE"))?;
+    if available < needed {
+        return Err(io::Error::other(format!(
+            "GGUF_MEMORY_LIMIT {available} {needed}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn available_model_memory() -> Option<u64> {
+    let memory = kvalah_platform::windows_sensors::memory().ok()?;
+    (!memory.low).then_some(memory.available_bytes)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn available_model_memory() -> Option<u64> {
+    let memory = kvalah_platform::unified_memory().ok()?;
+    matches!(memory.pressure, kvalah_platform::UnifiedPressure::Normal)
+        .then_some(memory.available_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn available_model_memory() -> Option<u64> {
+    let data = fs::read_to_string("/proc/meminfo").ok()?;
+    let available = data
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    available
+        .split_ascii_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    target_os = "linux"
+)))]
+fn available_model_memory() -> Option<u64> {
+    None
+}
+
 fn model_store(app: &App) -> PathBuf {
     // Compatibility with the existing Ollama layout is exercised on a
     // lab-only copy. A model selected explicitly can be in the workspace.
@@ -207,6 +272,7 @@ struct PeerTunnel {
 }
 
 struct ActivePool {
+    managed: Option<Sha256Digest>,
     engine: Engine,
     tunnels: Vec<PeerTunnel>,
     key: String,
@@ -256,10 +322,161 @@ pub(super) struct Runner {
     // exact running pool without blocking on asynchronous device operations.
     owned_base: std::sync::Mutex<Option<(String, EngineLiveness)>>,
     peer_rpc: std::sync::Mutex<Option<RunningRpc>>,
+    managed: std::sync::Mutex<Option<ManagedModel>>,
     install: Mutex<InstallState>,
 }
 
+struct ManagedModel {
+    id: Sha256Digest,
+    base: String,
+    key: String,
+    context: u32,
+    live: EngineLiveness,
+}
+
 impl Runner {
+    pub(super) fn managed_model(&self) -> Option<Sha256Digest> {
+        self.managed
+            .lock()
+            .expect("managed model state")
+            .as_ref()
+            .filter(|entry| entry.live.active())
+            .map(|entry| entry.id)
+    }
+
+    pub(super) fn managed_ready(&self, app: &App) -> bool {
+        managed_installation(app).is_some()
+    }
+
+    pub(super) fn managed_provider(&self, id: &str, config: &mut Value) -> bool {
+        let registered = self.managed.lock().expect("managed model state");
+        let Some(entry) = registered.as_ref().filter(|entry| {
+            entry.live.active() && id.parse::<Sha256Digest>().ok() == Some(entry.id)
+        }) else {
+            return false;
+        };
+        config["baseUrl"] = json!(entry.base);
+        config["apiKey"] = json!(entry.key);
+        config["provider"] = json!("openai");
+        config["context"] = json!(entry.context);
+        true
+    }
+
+    pub(super) async fn load_managed(
+        &self,
+        app: &App,
+        model: &Model,
+        file: PathBuf,
+        ctx: u32,
+    ) -> io::Result<()> {
+        if self.managed_model() == Some(model.id) {
+            return Ok(());
+        }
+        let cancel = app.shutdown.child_token();
+        {
+            let mut state = self.pool.lock().await;
+            if state.active.is_some() || state.pending.is_some() || cancel.is_cancelled() {
+                return Err(io::Error::other(
+                    "an inference engine already owns resources",
+                ));
+            }
+            state.pending = Some(cancel.clone());
+            state.error.clear();
+        }
+        let result = self
+            .launch_managed(app, model, file, ctx, cancel.clone())
+            .await;
+        self.finish_start(result, cancel).await
+    }
+
+    async fn launch_managed(
+        &self,
+        app: &App,
+        model: &Model,
+        file: PathBuf,
+        ctx: u32,
+        cancel: CancellationToken,
+    ) -> io::Result<ActivePool> {
+        let inst =
+            managed_installation(app).ok_or_else(|| io::Error::other("GGUF_RUNTIME_MISSING"))?;
+        let binary = inst
+            .llama
+            .ok_or_else(|| io::Error::other("GGUF_RUNTIME_MISSING"))?;
+        let reserve = app.compute.memory_reserve().await;
+        // Reserve two copies of the weights, a bounded CPU context budget and
+        // allocator headroom. The same host check is repeated under ownership.
+        let needed = reserve
+            .saturating_add(model.bytes.saturating_mul(2))
+            .saturating_add(u64::from(ctx) << 20)
+            .saturating_add(512 << 20);
+        require_memory(needed)?;
+        let address = free_endpoint()?;
+        let key = super::super::hex(&super::super::random::<24>()?);
+        let plan = PoolPlan::local_cpu(file, address.port(), ctx, key.clone());
+        let lease = Lease::take(&app.profile, Workload::DistributedInference)?;
+        let process = (|| {
+            require_memory(needed)?;
+            ManagedEngine::start_pool(
+                &binary,
+                plan,
+                EngineTuning {
+                    threads: Some(std::thread::available_parallelism()?.get().min(4) as u16),
+                    ..EngineTuning::default()
+                },
+                cancel.clone(),
+            )
+        })();
+        let process = match process {
+            Ok(process) => process,
+            Err(error) => {
+                lease.quiesced()?;
+                return Err(error);
+            }
+        };
+        let engine = Engine {
+            process,
+            address,
+            lease,
+            build: Some(BUILD),
+        };
+        let ready = match engine.process.wait_health(address.port(), &key, || 0).await {
+            Ok(ready) => ready,
+            Err(error) => {
+                engine.stop().await?;
+                return Err(error);
+            }
+        };
+        Ok(ActivePool {
+            managed: Some(model.id),
+            engine,
+            tunnels: Vec::new(),
+            key,
+            context: ready.context.unwrap_or(ctx),
+            warnings: Vec::new(),
+            observed_devices: Vec::new(),
+        })
+    }
+
+    pub(super) async fn unload_managed(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        id: Sha256Digest,
+    ) -> io::Result<()> {
+        {
+            let runtime = app.runtime.lock().expect("Desktop state");
+            if runtime.active.is_some() {
+                return Err(io::Error::other("GGUF_MODEL_IN_USE"));
+            }
+            let mut managed = self.managed.lock().expect("managed model state");
+            if managed.as_ref().is_none_or(|entry| entry.id != id) {
+                return Ok(());
+            }
+            // A new turn can no longer choose this endpoint once we drop the
+            // Desktop state lock. The process still holds its resource lease.
+            *managed = None;
+        }
+        self.stop_pool(app).await
+    }
     pub(super) async fn install(self: &Arc<Self>, app: Arc<App>, backend: &str) -> io::Result<()> {
         let plan = AssetPlan::select(backend)
             .ok_or_else(|| io::Error::other("no pinned runtime for the selected backend"))?;
@@ -287,7 +504,7 @@ impl Runner {
         let runner = self.clone();
         let cached = std::env::var_os("KVALAH_RUST07_CPU_ENGINE_ARCHIVE")
             .map(PathBuf::from)
-            .filter(|path| plan.backend == "cpu" && path.is_absolute());
+            .filter(|path| backend == "cpu" && path.is_absolute());
         tokio::spawn(async move {
             let existing = plan.directory(&root);
             let result = if locate(&existing, Some(BUILD), plan.backend == "cpu").is_some() {
@@ -462,6 +679,15 @@ impl Runner {
                     .lock()
                     .map_err(|_| io::Error::other("pool state unavailable"))? =
                     Some((pool.base(), pool.engine.process.liveness()));
+                if let Some(id) = pool.managed {
+                    *self.managed.lock().expect("managed model state") = Some(ManagedModel {
+                        id,
+                        base: pool.base(),
+                        key: pool.key.clone(),
+                        context: pool.context,
+                        live: pool.engine.process.liveness(),
+                    });
+                }
                 control.active = Some(pool);
                 Ok(())
             }
@@ -712,6 +938,7 @@ impl Runner {
             return Err(error);
         }
         Ok(ActivePool {
+            managed: None,
             engine,
             tunnels,
             key,
@@ -738,6 +965,7 @@ impl Runner {
             pending.cancel();
         }
         let active = control.active.take();
+        *self.managed.lock().expect("managed model state") = None;
         control.error.clear();
         *self
             .owned_base
@@ -809,6 +1037,7 @@ impl Runner {
                 .owned_base
                 .lock()
                 .map_err(|_| io::Error::other("pool state unavailable"))? = None;
+            *self.managed.lock().expect("managed model state") = None;
             let exited = pool.active.take().expect("observed existing pool");
             let base = exited.base();
             pool.error = "Distributed inference engine stopped".into();

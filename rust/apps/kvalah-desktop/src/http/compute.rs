@@ -704,6 +704,11 @@ impl DesktopCompute {
         })
     }
 
+    pub(super) async fn memory_reserve(&self) -> u64 {
+        let policy = &self.inner.lock().await.preferences.policy;
+        (policy.min_free_ram_gib.max(2.0) * (1u64 << 30) as f64).ceil() as u64
+    }
+
     pub(super) async fn workspace_capabilities(&self, registered: bool) -> Value {
         let mut capabilities = json!({
             "chat":true,"agent":true,"local_provider":true,"history":true,
@@ -1051,7 +1056,9 @@ impl DesktopCompute {
             && method == Method::POST
             && matches!(route, "link/pair" | "onboarding/join" | "link/forget")
         {
-            return Err(ApiError::blocked("PROFILE_AUTHORITY_CHANGE_REQUIRES_LEGACY"));
+            return Err(ApiError::blocked(
+                "PROFILE_AUTHORITY_CHANGE_REQUIRES_LEGACY",
+            ));
         }
         if method == Method::POST {
             match route {
@@ -1078,7 +1085,8 @@ impl DesktopCompute {
                 return Err(ApiError::blocked("PROFILE_AUTHORITY_CHANGED"));
             }
         }
-        if app.registered_workspace && method == Method::POST
+        if app.registered_workspace
+            && method == Method::POST
             && let Some(expected) = input.get("expected_consent")
             && state.preferences.participation.consent_view()["current"] != *expected
         {
@@ -1778,9 +1786,8 @@ impl DesktopCompute {
             "capabilities":capabilities(self.transfer_identity.is_some(), self.evaluation_preview())
         });
         result["control_binding"] = action_binding(app, state)?;
-        result["migration_boundary"] = json!(
-            node_profile::migration_boundary(&app.data).map_err(|_| unavailable())?
-        );
+        result["migration_boundary"] =
+            json!(node_profile::migration_boundary(&app.data).map_err(|_| unavailable())?);
         Ok(result)
     }
 

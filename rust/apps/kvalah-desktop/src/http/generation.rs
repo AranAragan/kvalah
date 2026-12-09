@@ -310,7 +310,24 @@ pub fn start(
         if let Some(model) = request["model"].as_str().filter(|s| !s.is_empty()) {
             config["model"] = json!(model)
         }
-        config["agent"] = json!(request["agent"] != false);
+        let managed = config["model"]
+            .as_str()
+            .and_then(|model| model.strip_prefix("gguf:"))
+            .map(str::to_owned);
+        if let Some(selected) = &managed {
+            if request["nodeId"].is_string() {
+                return Err(ApiError::blocked("FORBIDDEN_SCOPE"));
+            }
+            if !app.local_workspace
+                || !app
+                    .devices
+                    .get()
+                    .is_some_and(|devices| devices.managed_provider(selected, &mut config))
+            {
+                return Err(ApiError::blocked("GGUF_MODEL_NOT_LOADED"));
+            }
+        }
+        config["agent"] = json!(managed.is_none() && request["agent"] != false);
         if config["model"]
             .as_str()
             .is_some_and(|model| model.starts_with("fusion:"))
@@ -407,6 +424,13 @@ pub fn start(
         let terminal_committed = AtomicBool::new(false);
         let latest = std::sync::Mutex::new(preceding);
         let outcome = async {
+            if config["model"]
+                .as_str()
+                .is_some_and(|model| model.starts_with("gguf:"))
+            {
+                config["_managedGguf"] = json!(true);
+                config["model"] = json!("kvalah-gguf");
+            }
             if let Some(peer) = selected_peer {
                 let devices = app.devices.get().ok_or_else(ApiError::internal)?;
                 config["_runtimePeer"] = devices
@@ -482,12 +506,16 @@ pub fn start(
         });
         let writer = Arc::clone(&app);
         let fallback_revision = acknowledged.clone();
-        let (version, persisted, journaled) = terminal_result(
-            publication, Arc::clone(&chat), move |record, revision| {
+        let (version, persisted, journaled) =
+            terminal_result(publication, Arc::clone(&chat), move |record, revision| {
                 history::stash_terminal(&writer, record, revision, Some(&fallback_revision))
-            },
-        ).await;
-        let durable = if persisted { version.clone() } else { acknowledged };
+            })
+            .await;
+        let durable = if persisted {
+            version.clone()
+        } else {
+            acknowledged
+        };
         let view = {
             let mut runtime = app.runtime.lock().expect("Desktop state");
             if let Some(turn) = runtime.turns.iter_mut().find(|turn| turn.run == run_id) {
@@ -541,11 +569,14 @@ async fn terminal_result(
     match publication.await {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("Desktop terminal publication task ended: {}", if error.is_cancelled() {
-                "cancelled"
-            } else {
-                "panicked"
-            });
+            eprintln!(
+                "Desktop terminal publication task ended: {}",
+                if error.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "panicked"
+                }
+            );
             let version = history::revision(&record);
             let pending = version.clone();
             // The first task may already have published. Only retry the
@@ -562,27 +593,37 @@ async fn terminal_result(
 async fn terminal_publication_panic_defers_ack_and_preserves_a_recoverable_record() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = super::Directory::open(scratch.path()).unwrap();
-    let record = Arc::new(json!({"id":"fixture","messages":[{"role":"assistant","content":"Ответ"}]}));
+    let record =
+        Arc::new(json!({"id":"fixture","messages":[{"role":"assistant","content":"Ответ"}]}));
     let bytes = serde_json::to_vec(&*record).unwrap();
     let expected = history::revision(&record);
     let primary = tokio::task::spawn_blocking(|| panic!("publication fault"));
-    let (version, persisted, journaled) = terminal_result(
-        primary, Arc::clone(&record), move |record, version| {
+    let (version, persisted, journaled) =
+        terminal_result(primary, Arc::clone(&record), move |record, version| {
             assert_eq!(version, history::revision(record));
-            dir.create("pending.json", &serde_json::to_vec(record).unwrap()).is_ok()
-        },
-    ).await;
+            dir.create("pending.json", &serde_json::to_vec(record).unwrap())
+                .is_ok()
+        })
+        .await;
     assert_eq!(version, expected);
     assert!(!persisted && journaled);
-    assert_eq!(std::fs::read(scratch.path().join("pending.json")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read(scratch.path().join("pending.json")).unwrap(),
+        bytes
+    );
 
     let dir = super::Directory::open(scratch.path()).unwrap();
     let publication = tokio::task::spawn_blocking(|| panic!("publication fault"));
-    let (_, persisted, journaled) = terminal_result(
-        publication, Arc::clone(&record), move |_, _| dir.create("pending.json", b"different").is_ok(),
-    ).await;
+    let (_, persisted, journaled) =
+        terminal_result(publication, Arc::clone(&record), move |_, _| {
+            dir.create("pending.json", b"different").is_ok()
+        })
+        .await;
     assert!(!persisted && !journaled);
-    assert_eq!(std::fs::read(scratch.path().join("pending.json")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read(scratch.path().join("pending.json")).unwrap(),
+        bytes
+    );
     assert_eq!(record["messages"][0]["content"], "Ответ");
 }
 
@@ -828,7 +869,10 @@ async fn turn(
     let endpoint = settings::endpoint(config);
     let base = endpoint.base.clone();
     let setup = profile.now();
-    let provider = if config.get("_runtimePeer").is_some() || config["poolPrevious"].is_object() {
+    let provider = if config.get("_runtimePeer").is_some()
+        || config["_managedGguf"] == true
+        || config["poolPrevious"].is_object()
+    {
         Provider::open(endpoint)
     } else {
         app.configured_provider(endpoint)
