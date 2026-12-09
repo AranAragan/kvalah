@@ -530,6 +530,22 @@ fn ApprovalCard(approval: Approval) -> Element {
     }
 }
 
+fn workspace_shortcut(code: Code, key: Key) -> Code {
+    if code != Code::Unidentified {
+        return code;
+    }
+    // Some desktop input providers report characters without a physical code.
+    if let Key::Character(text) = key {
+        return match text.as_str() {
+            "n" | "N" | "т" | "Т" => Code::KeyN,
+            "k" | "K" | "л" | "Л" => Code::KeyK,
+            "q" | "Q" | "й" | "Й" => Code::KeyQ,
+            _ => Code::Unidentified,
+        };
+    }
+    Code::Unidentified
+}
+
 #[component]
 pub fn Workspace() -> Element {
     let mut state = use_context::<State>();
@@ -562,13 +578,11 @@ pub fn Workspace() -> Element {
         div { class:"app", "data-theme":theme,
             onkeydown:move|event| {
                 let modifiers=event.modifiers();
-                if !event.is_composing() && (modifiers.contains(Modifiers::CONTROL)||modifiers.contains(Modifiers::META))
-                    && let Key::Character(key)=event.key()
-                {
-                    match key.to_ascii_lowercase().as_str() {
-                        "n"=>{event.prevent_default();state.create();}
-                        "k"=>{event.prevent_default();state.search.set(Some(String::new()));state.side.set(true);state.reset_page();}
-                        "q" if !modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT) => {
+                if !event.is_composing() && (modifiers.contains(Modifiers::CONTROL)||modifiers.contains(Modifiers::META)) {
+                    match workspace_shortcut(event.code(), event.key()) {
+                        Code::KeyN=>{event.prevent_default();state.create();}
+                        Code::KeyK=>{event.prevent_default();state.search.set(Some(String::new()));state.side.set(true);state.reset_page();}
+                        Code::KeyQ if !modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT) => {
                             event.prevent_default();
                             state.request_exit(window.clone());
                         }
@@ -636,6 +650,32 @@ pub fn Workspace() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_shortcuts_support_missing_codes_in_english_and_russian() {
+        for (text, expected) in [
+            ("n", Code::KeyN),
+            ("Т", Code::KeyN),
+            ("K", Code::KeyK),
+            ("л", Code::KeyK),
+            ("q", Code::KeyQ),
+            ("й", Code::KeyQ),
+            ("а", Code::Unidentified),
+        ] {
+            assert_eq!(
+                workspace_shortcut(Code::Unidentified, Key::Character(text.into())),
+                expected
+            );
+        }
+        assert_eq!(
+            workspace_shortcut(Code::KeyK, Key::Character("x".into())),
+            Code::KeyK
+        );
+        assert_eq!(
+            workspace_shortcut(Code::Unidentified, Key::Escape),
+            Code::Unidentified
+        );
+    }
 
     #[test]
     fn save_notice_applies_only_to_the_confirmed_chat_without_pending_work() {
