@@ -197,6 +197,23 @@ pub fn prefix(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+pub enum Notice {
+    Message(String),
+    Saved { chat_id: String },
+}
+
+impl Notice {
+    pub fn visible(&self, selected: &str, has_pending: bool) -> Option<&str> {
+        match self {
+            Self::Message(text) => Some(text),
+            Self::Saved { chat_id } if chat_id == selected && !has_pending => {
+                Some("Ответ сохранён.")
+            }
+            Self::Saved { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct State {
     pub api: Signal<Option<Api>>,
@@ -218,7 +235,8 @@ pub struct State {
     pub live: Signal<Option<Live>>,
     pub pending: Signal<Option<PendingRevision>>,
     pub uploads: Signal<Vec<Attachment>>,
-    pub note: Signal<Option<String>>,
+    pub note: Signal<Option<Notice>>,
+    pub saving: Signal<bool>,
     pub side: Signal<bool>,
     pub context: Signal<bool>,
     pub notifications: Signal<bool>,
@@ -250,6 +268,7 @@ impl State {
             pending: use_signal(|| None),
             uploads: use_signal(Vec::new),
             note: use_signal(|| None),
+            saving: use_signal(|| false),
             side: use_signal(|| false),
             context: use_signal(|| false),
             notifications: use_signal(|| false),
@@ -260,7 +279,7 @@ impl State {
     }
 
     pub fn inform(mut self, note: impl Into<String>) {
-        self.note.set(Some(note.into()));
+        self.note.set(Some(Notice::Message(note.into())));
     }
 
     pub fn error(self, error: Error) {
@@ -543,7 +562,10 @@ impl State {
         });
     }
 
-    pub fn save_pending(self) {
+    pub fn save_pending(mut self) {
+        if *self.saving.peek() {
+            return;
+        }
         let Some(api) = self.local() else {
             return;
         };
@@ -551,6 +573,7 @@ impl State {
             return;
         };
         let epoch = self.session.peek().epoch.clone();
+        self.saving.set(true);
         spawn(async move {
             match api
                 .post::<SaveReceipt>(
@@ -561,12 +584,13 @@ impl State {
             {
                 Ok(receipt) => {
                     if self.applied_save(&intent, receipt) {
-                        self.inform("Ответ сохранён.");
+                        self.note.set(Some(Notice::Saved { chat_id: intent.chat_id }));
                     }
                 }
                 Err(error) if error.is("HISTORY_CHANGED") => self.reconcile_pending(),
                 Err(error) => self.error(error),
             }
+            self.saving.set(false);
         });
     }
 

@@ -292,7 +292,13 @@ impl App {
     ///
     /// Let's rebuild it and then start polling it
     pub fn handle_initialize_msg(&mut self, id: WindowId) {
-        let view = self.webviews.get_mut(&id).unwrap();
+        let Some(view) = self.webviews.get_mut(&id) else {
+            return;
+        };
+        if view.initialized {
+            return;
+        }
+        view.initialized = true;
 
         view.edits
             .wry_queue
@@ -420,6 +426,12 @@ impl App {
     /// The waker we give it is connected to the event loop, so it will wake up the event loop when it's ready to be polled again
     ///
     /// All IO is done on the tokio runtime we started earlier
+    pub fn detach_webview(&mut self, id: WindowId) {
+        if let Some(view) = self.webviews.get_mut(&id) {
+            view.detach();
+        }
+    }
+
     pub fn poll_vdom(&mut self, id: WindowId) {
         let Some(view) = self.webviews.get_mut(&id) else {
             return;

@@ -39,9 +39,7 @@ preflight() {
   local identifier
   identity_probe
   identifier=$(printenv KVALAH_MAC_STABLE_BUNDLE_ID || true)
-  [[ "$identifier" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+$ ]] \
-    && [[ "$identifier" != org.kvalah.workspace.preview && "$identifier" != *.preview ]] \
-    || block "Owner-approved production bundle identifier required"
+  [[ "$identifier" == org.kvalah.workspace ]] || block "Expected production bundle org.kvalah.workspace"
   [[ -n "${KVALAH_NOTARY_PROFILE:-}" ]] || block "Configured notarytool keychain profile required"
   printf '%s\n' 'local_signing_configuration=PASS'
 }
@@ -97,6 +95,28 @@ sign_bundle() {
   [[ "$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$bundle/Contents/Info.plist")" == "$build" ]]
 }
 
+notarize() {
+  local asset=$1 log_prefix=$2 submission
+  /usr/bin/shasum -a 256 "$asset" >"$log_prefix-input.sha256"
+  /usr/bin/xcrun notarytool submit "$asset" --keychain-profile "$KVALAH_NOTARY_PROFILE" \
+    --wait --timeout 20m --output-format json >"$log_prefix.json"
+  submission=$(/usr/bin/plutil -extract id raw -o - "$log_prefix.json")
+  /usr/bin/xcrun notarytool log "$submission" --keychain-profile "$KVALAH_NOTARY_PROFILE" "$log_prefix-log.json"
+  [[ "$(/usr/bin/plutil -extract status raw -o - "$log_prefix.json")" == Accepted ]]
+  "$python" -c 'import json,sys; p=json.load(open(sys.argv[1])); raise SystemExit(p.get("status")!="Accepted" or bool(p.get("issues")))' \
+    "$log_prefix-log.json"
+}
+
+verify_image_app() (
+  local image=$1 mount_point=$2 attached=false
+  trap 'if [[ "$attached" == true ]]; then /usr/bin/hdiutil detach "$mount_point" >/dev/null; fi' EXIT
+  mkdir "$mount_point"
+  /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "$image"
+  attached=true
+  sign_bundle "$mount_point/Kvalah Workspace.app" verify
+  /usr/bin/xcrun stapler validate "$mount_point/Kvalah Workspace.app"
+)
+
 if [[ "$#" == 1 ]]; then
   case "$1" in
     identity) identity_probe; exit ;;
@@ -114,7 +134,9 @@ output=$4
 mkdir "$output"
 install -m 600 "$candidate" "$output/approved-candidate.zip"
 "$python" "$scripts/audit-native-workspace-package.py" "$output/approved-candidate.zip" \
-  --target mac-arm64 --expected-sha256 "$3" --require-complete --report "$output/unsigned-input.json"
+  --target mac-arm64 --expected-sha256 "$3" --require-complete \
+  --expected-commit "${KVALAH_MAC_CANDIDATE_COMMIT:-}" --expected-tree "${KVALAH_MAC_CANDIDATE_TREE:-}" \
+  --report "$output/unsigned-input.json"
 build=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["build"])' "$output/unsigned-input.json")
 notary_access
 
@@ -126,14 +148,7 @@ sign_bundle "$bundle" sign >"$output/codesign-staged.log" 2>&1
 
 notary_input="$output/notarization-input.zip"
 /usr/bin/ditto -c -k --keepParent "$bundle" "$notary_input"
-/usr/bin/shasum -a 256 "$notary_input" >"$output/notarization-input.sha256"
-/usr/bin/xcrun notarytool submit "$notary_input" --keychain-profile "$KVALAH_NOTARY_PROFILE" \
-  --wait --timeout 20m --output-format json >"$output/notarization.json"
-submission=$(/usr/bin/plutil -extract id raw -o - "$output/notarization.json")
-/usr/bin/xcrun notarytool log "$submission" --keychain-profile "$KVALAH_NOTARY_PROFILE" "$output/notarization-log.json"
-[[ "$(/usr/bin/plutil -extract status raw -o - "$output/notarization.json")" == Accepted ]]
-"$python" -c 'import json,sys; report=json.load(open(sys.argv[1])); assert report["status"]=="Accepted"; assert not report.get("issues")' \
-  "$output/notarization-log.json"
+notarize "$notary_input" "$output/notarization"
 /usr/bin/xcrun stapler staple "$bundle"
 final="$output/kvalah-0.10.0-signed-candidate-mac-arm64.zip"
 /usr/bin/ditto -c -k --keepParent "$bundle" "$final"
@@ -150,4 +165,18 @@ grep -Fxq 'source=Notarized Developer ID' "$output/gatekeeper.log"
   "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
 "$python" "$scripts/audit-native-workspace-package.py" "$final" --target mac-arm64 \
   --require-complete --report "$output/BUILD-MANIFEST.mac-arm64.json"
+image="$output/kvalah-0.10.0-signed-candidate-mac-arm64.dmg"
+/usr/bin/hdiutil create -format UDZO -volname 'Kvalah Workspace' -srcfolder "$output/verified" "$image" \
+  >"$output/dmg-create.log" 2>&1
+/usr/bin/codesign --timestamp --sign "$identity" "$image"
+notarize "$image" "$output/dmg-notarization"
+/usr/bin/xcrun stapler staple "$image"
+/usr/bin/xcrun stapler validate "$image" >"$output/dmg-stapler.log" 2>&1
+/usr/bin/hdiutil verify "$image" >"$output/dmg-verify.log" 2>&1
+/usr/bin/codesign --verify --strict -R="anchor apple generic and certificate leaf = H\"$identity\"" "$image"
+/usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=4 "$image" \
+  >"$output/dmg-gatekeeper.log" 2>&1
+grep -Fxq 'source=Notarized Developer ID' "$output/dmg-gatekeeper.log"
+verify_image_app "$image" "$output/dmg-mount" >"$output/dmg-bundle.log" 2>&1
+/usr/bin/shasum -a 256 "$final" "$image" >"$output/final-archives.sha256"
 printf '%s\n' 'signed_candidate_packaged=PASS'

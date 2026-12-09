@@ -17,6 +17,9 @@ pub enum UserWindowEvent {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     TrayMenuEvent(tray_icon::menu::MenuEvent),
 
+    /// The local document's renderer or browser exited, or requested a reload.
+    RecoverWebview(WindowId),
+
     /// Poll the virtualdom
     Poll(WindowId),
 

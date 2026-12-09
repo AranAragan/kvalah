@@ -2,6 +2,7 @@
 
 mod api;
 mod panels;
+mod recovery;
 mod state;
 mod theme;
 mod ustar;
@@ -65,11 +66,17 @@ fn arguments() -> io::Result<Option<Options>> {
                 ));
             }
             Some("--registered-profile") => {
-                let profile = args.next().map(PathBuf::from)
+                let profile = args
+                    .next()
+                    .map(PathBuf::from)
                     .filter(|path| path.is_absolute())
-                    .ok_or_else(|| io::Error::other("Выберите абсолютный путь к профилю Native Storage."))?;
+                    .ok_or_else(|| {
+                        io::Error::other("Выберите абсолютный путь к профилю Native Storage.")
+                    })?;
                 if registered.replace(profile).is_some() {
-                    return Err(io::Error::other("Можно открыть один зарегистрированный профиль."));
+                    return Err(io::Error::other(
+                        "Можно открыть один зарегистрированный профиль.",
+                    ));
                 }
             }
             Some("--lab-webview-port") if cfg!(debug_assertions) => {
@@ -94,7 +101,11 @@ fn arguments() -> io::Result<Option<Options>> {
         return Err(io::Error::other("An absolute profile base is required"));
     }
     std::fs::create_dir_all(&base)?;
-    Ok(Some(Options { base, registered, test_port }))
+    Ok(Some(Options {
+        base,
+        registered,
+        test_port,
+    }))
 }
 
 fn main() {
@@ -109,14 +120,19 @@ fn main() {
             return;
         }
     };
-    let test_port = config.test_port;
+    let _ = OPTIONS.set(config);
+    launch(app, Vec::new(), vec![Box::new(window_config())]);
+}
+
+fn window_config() -> Config {
+    let config = options();
     let webview = config.base.join(if config.registered.is_some() {
         "webview-registered"
     } else {
         "webview"
     });
-    let _ = OPTIONS.set(config);
     let mut window = Config::new()
+        .with_webview_recovery()
         .with_close_behaviour(WindowCloseBehaviour::WindowHides)
         .with_disable_context_menu(!cfg!(debug_assertions))
         .with_window(WindowBuilder::new().with_title("Kvalah")
@@ -126,12 +142,12 @@ fn main() {
     if let Some(menu) = workspace_menu() {
         window = window.with_menu(menu);
     }
-    if let Some(port) = test_port {
+    if let Some(port) = config.test_port {
         window = window.with_windows_browser_args(format!(
             "--remote-debugging-address=127.0.0.1 --remote-debugging-port={port}"
         ));
     }
-    launch(app, Vec::new(), vec![Box::new(window)]);
+    window
 }
 
 fn workspace_menu() -> Option<dioxus_desktop::muda::Menu> {
@@ -152,7 +168,16 @@ fn workspace_menu() -> Option<dioxus_desktop::muda::Menu> {
         true,
         Some(Accelerator::new(Some(modifier), Code::KeyQ)),
     );
-    application.append(&quit).ok()?;
+    let recover = MenuItem::with_id(
+        "workspace-recover",
+        "Восстановить окно",
+        true,
+        Some(Accelerator::new(
+            Some(modifier | Modifiers::SHIFT),
+            Code::KeyR,
+        )),
+    );
+    application.append_items(&[&recover, &quit]).ok()?;
     menu.append(&application).ok()?;
     let edit = Submenu::new("Правка", true);
     edit.append_items(&[
@@ -182,66 +207,84 @@ fn app() -> Element {
             state.request_exit(closing_window.clone());
         }
     });
-    dioxus_desktop::use_muda_event_handler(move |event| {
-        if event.id().as_ref() == "workspace-quit" {
-            state.request_exit(window.clone());
-        }
-    });
-    use_future(move || async move {
-        let registered = options().registered.is_some();
-        let profile = options().registered.clone().unwrap_or_else(|| options().base.join("profile"));
-        let launched = tokio::task::spawn_blocking(move || api::start(&profile, registered)).await;
-        let connection = match launched {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => {
-                state.error(error);
+    let resume = recovery::use_recovery(state, window);
+    use_future(move || {
+        let resume = resume.clone();
+        async move {
+            let Some(connection) = (match &resume {
+                Some(resume) => Some(resume.restore(state).await),
+                None => launch_service(state).await,
+            }) else {
                 return;
-            }
-            Err(_) => {
-                state.inform("Не удалось запустить локальный Rust-сервис.");
-                return;
-            }
-        };
-        let snapshot = connection
-            .get::<wire::Session>("/api/workspace/session", &[])
-            .await;
-        match snapshot {
-            Ok(session) if session.protocol == 1 && session.mode == if registered {
-                "registered_storage"
-            } else {
-                "local_chat"
-            } => {
-                state.session.set(session)
-            }
-            Ok(_) => {
-                state.inform("Версия локального сервиса несовместима с приложением.");
-                return;
-            }
-            Err(error) => {
-                state.error(error);
-                return;
-            }
-        }
-        state.api.set(Some(connection.clone()));
-        state.refresh_catalogue();
-        if let Ok(document) = connection.get::<Value>("/api/state", &[]).await {
-            if let Some(model) = document["settings"]["model"].as_str() {
-                state.model.set(model.into());
-            }
-            state.settings.set(document["settings"].clone());
-        }
-        state.refresh_models();
-        for _ in 0..180 {
-            tokio::time::sleep(Duration::from_millis(330)).await;
-            if matches!(
-                state.catalogue.peek().history.state.as_str(),
-                "ready" | "partial" | "failed"
-            ) {
-                break;
-            }
+            };
             state.refresh_catalogue();
+            if let Ok(document) = connection.get::<Value>("/api/state", &[]).await {
+                if resume.is_none()
+                    && let Some(model) = document["settings"]["model"].as_str()
+                {
+                    state.model.set(model.into());
+                }
+                state.settings.set(document["settings"].clone());
+            }
+            state.refresh_models();
+            for _ in 0..180 {
+                tokio::time::sleep(Duration::from_millis(330)).await;
+                if matches!(
+                    state.catalogue.peek().history.state.as_str(),
+                    "ready" | "partial" | "failed"
+                ) {
+                    break;
+                }
+                state.refresh_catalogue();
+            }
         }
-        state.restore_pending().await;
     });
     rsx! { view::Workspace {} }
+}
+
+async fn launch_service(mut state: State) -> Option<api::Api> {
+    let registered = options().registered.is_some();
+    let profile = options()
+        .registered
+        .clone()
+        .unwrap_or_else(|| options().base.join("profile"));
+    let launched = tokio::task::spawn_blocking(move || api::start(&profile, registered)).await;
+    let connection = match launched {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            state.error(error);
+            return None;
+        }
+        Err(_) => {
+            state.inform("Не удалось запустить локальный Rust-сервис.");
+            return None;
+        }
+    };
+    let snapshot = connection
+        .get::<wire::Session>("/api/workspace/session", &[])
+        .await;
+    match snapshot {
+        Ok(session)
+            if session.protocol == 1
+                && session.mode
+                    == if registered {
+                        "registered_storage"
+                    } else {
+                        "local_chat"
+                    } =>
+        {
+            state.session.set(session)
+        }
+        Ok(_) => {
+            state.inform("Версия локального сервиса несовместима с приложением.");
+            return None;
+        }
+        Err(error) => {
+            state.error(error);
+            return None;
+        }
+    }
+    state.api.set(Some(connection.clone()));
+    state.restore_pending().await;
+    Some(connection)
 }

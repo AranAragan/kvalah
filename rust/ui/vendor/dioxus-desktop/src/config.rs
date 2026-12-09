@@ -75,6 +75,7 @@ pub struct Config {
     pub(crate) additional_windows_args: Option<String>,
     pub(crate) tray_icon_show_window_on_click: bool,
     pub(crate) navigation_handler: Option<NavigationHandler>,
+    pub(crate) recover_webview: bool,
 
     #[allow(clippy::type_complexity)]
     pub(crate) on_window: Option<Box<dyn FnMut(Arc<Window>, &mut VirtualDom) + 'static>>,
@@ -130,6 +131,7 @@ impl Config {
             additional_windows_args: None,
             tray_icon_show_window_on_click: true,
             navigation_handler: None,
+            recover_webview: false,
         }
     }
 
@@ -361,6 +363,14 @@ impl Config {
     /// Return true to allow navigation inside the webview, false to block.
     pub fn with_navigation_handler(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
         self.navigation_handler = Some(Box::new(f));
+        self
+    }
+
+    /// Notify the host after a primary Windows WebView process exits or the local
+    /// start document requests a reload. The host can replace the desktop window
+    /// without restarting the application's service or running a second writer.
+    pub fn with_webview_recovery(mut self) -> Self {
+        self.recover_webview = true;
         self
     }
 }

@@ -35,6 +35,19 @@ pub fn use_wry_event_handler(
     )
 }
 
+/// Request a replacement for the current desktop window after a renderer
+/// failure or an explicit reload of the local start document.
+pub fn use_webview_recovery_handler(mut handler: impl FnMut() + 'static) -> WryEventHandler {
+    let window_id = window().id();
+    use_wry_event_handler(move |event, _| {
+        if let Event::UserEvent(UserWindowEvent::RecoverWebview(id)) = event {
+            if *id == window_id {
+                handler();
+            }
+        }
+    })
+}
+
 /// Register an event handler that runs when a muda event is processed.
 #[cfg_attr(
     docsrs,

@@ -18,6 +18,9 @@ pub fn launch_virtual_dom_blocking(virtual_dom: VirtualDom, mut desktop_config: 
 
     event_loop.run(move |window_event, event_loop, control_flow| {
         // Set the control flow and check if any events need to be handled in the app itself
+        if let Event::UserEvent(UserWindowEvent::RecoverWebview(id)) = &window_event {
+            app.detach_webview(*id);
+        }
         app.tick(&window_event);
 
         if let Some(ref mut f) = custom_event_handler {
@@ -37,7 +40,7 @@ pub fn launch_virtual_dom_blocking(virtual_dom: VirtualDom, mut desktop_config: 
             },
 
             Event::UserEvent(event) => match event {
-                UserWindowEvent::Poll(id) => app.poll_vdom(id),
+                UserWindowEvent::Poll(id) | UserWindowEvent::RecoverWebview(id) => app.poll_vdom(id),
                 UserWindowEvent::NewWindow => app.handle_new_window(),
                 UserWindowEvent::CloseWindow(id) => app.handle_close_requested(id),
                 UserWindowEvent::Shutdown => app.control_flow = tao::event_loop::ControlFlow::Exit,

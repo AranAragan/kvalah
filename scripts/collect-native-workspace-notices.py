@@ -117,6 +117,8 @@ def main():
                 vcs = json.loads((crate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
                 if vcs["git"]["sha1"] != review["revision"]:
                     raise ValueError(f"reviewed crate revision changed: {package_id}")
+            if review["status"] == "blocked_attribution" and notices:
+                raise ValueError(f"Review the new notice provenance explicitly: {package_id}")
             if review["status"] == "apache_2_redistribution":
                 if license_id != "MIT OR Apache-2.0" or review["upstream_notice_paths"]:
                     raise ValueError(f"Apache distribution review no longer applies: {package_id}")

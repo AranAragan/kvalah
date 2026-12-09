@@ -353,6 +353,7 @@ fn Composer() -> Element {
     let busy = state.live.read().is_some();
     let send_icon = if busy { "stop" } else { "send" };
     let draft = state.draft.read();
+    let selected_model = state.model.read();
     let disabled = !busy
         && (draft.trim().is_empty() && state.uploads.read().is_empty()
             || state.model.read().is_empty()
@@ -367,7 +368,7 @@ fn Composer() -> Element {
                         }
                         div { class:"row-actions",
                             button { class:"secondary", onclick: { let id=pending.chat_id.clone(); move |_| state.select(id.clone()) }, "Открыть ответ" }
-                            button { class:"secondary", onclick:move |_|state.save_pending(), "Повторить сохранение" }
+                            button { class:"secondary", disabled:*state.saving.read(), onclick:move |_|state.save_pending(), "Повторить сохранение" }
                         }
                     }
                 }
@@ -394,10 +395,12 @@ fn Composer() -> Element {
                             if let Some(file)=rfd::AsyncFileDialog::new().pick_file().await { state.attach(file.path().to_path_buf()); }
                         }); }, Glyph { name:"clip" }
                     }
-                    select { class:"select", aria_label:"Модель", value:"{state.model.read()}", disabled:busy,
+                    select { class:"select", aria_label:"Модель", value:"{selected_model}", disabled:busy,
                         onchange:move|event|state.model.set(event.value()),
-                        option { value:"", "Выберите модель" }
-                        for name in state.models.read().iter() { option { value:"{name}", "{name}" } }
+                        option { value:"", selected:selected_model.is_empty(), "Выберите модель" }
+                        for name in state.models.read().iter() {
+                            option { key:"{name}", value:"{name}", selected:*selected_model==*name, "{name}" }
+                        }
                     }
                     select { class:"select", aria_label:"Режим", value:if *state.agent.read(){"agent"}else{"chat"},disabled:busy,
                         onchange:move|event|state.agent.set(event.value()=="agent"),
@@ -542,7 +545,12 @@ pub fn Workspace() -> Element {
         .read()
         .as_ref()
         .and_then(|run| run.approval.clone());
-    let note = state.note.read().clone();
+    let note = state
+        .note
+        .read()
+        .as_ref()
+        .and_then(|note| note.visible(&state.selected.read().id, state.pending.read().is_some()))
+        .map(str::to_owned);
     let theme = state.theme.read().clone();
     rsx! {
         div { class:"app", "data-theme":theme,
@@ -607,7 +615,7 @@ pub fn Workspace() -> Element {
                     }
                     if let Some(note)=note { p { "{note}" } } else { p { "Новых уведомлений нет." } }
                     if state.pending.read().is_some() {
-                        button {class:"secondary",onclick:move |_|state.save_pending(),"Повторить сохранение"}
+                        button {class:"secondary",disabled:*state.saving.read(),onclick:move |_|state.save_pending(),"Повторить сохранение"}
                     }
                 }
             }
@@ -618,6 +626,17 @@ pub fn Workspace() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_notice_applies_only_to_the_confirmed_chat_without_pending_work() {
+        let notice = crate::state::Notice::Saved {
+            chat_id: "saved".into(),
+        };
+        assert_eq!(notice.visible("saved", false), Some("Ответ сохранён."));
+        assert_eq!(notice.visible("different", false), None);
+        assert_eq!(notice.visible("different", true), None);
+        assert_eq!(notice.visible("saved", true), None);
+    }
 
     #[test]
     fn markdown_does_not_create_privileged_navigation_or_html() {

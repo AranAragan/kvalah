@@ -799,6 +799,7 @@ dependencies = [
  "tray-icon",
  "tungstenite",
  "webbrowser",
+ "webview2-com",
  "wry",
 ]
 

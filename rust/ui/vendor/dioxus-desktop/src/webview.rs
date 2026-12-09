@@ -9,24 +9,60 @@ use crate::{
 use crate::{document::DesktopDocument, WeakDesktopContext};
 use crate::{element::DesktopElement, file_upload::DesktopFormData};
 use base64::prelude::BASE64_STANDARD;
-use dioxus_core::{consume_context, provide_context, Runtime, ScopeId, VirtualDom};
+use dioxus_core::{consume_context, provide_context, NoOpMutations, Runtime, ScopeId, VirtualDom};
 use dioxus_document::Document;
 use dioxus_history::{History, MemoryHistory};
 use dioxus_hooks::to_owned;
 use dioxus_html::{FileData, FormValue, HtmlEvent, PlatformEventData, SerializedFileData};
 use futures_util::{pin_mut, FutureExt};
 use std::sync::{atomic::AtomicBool, Arc};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 #[cfg(all(feature = "devtools", debug_assertions))]
 use std::time::Duration;
 use std::{rc::Rc, task::Waker};
 use wry::{DragDropEvent, RequestAsyncResponder, WebContext, WebViewBuilder, WebViewId};
+
+#[cfg(target_os = "windows")]
+fn observe_process_exit(
+    webview: &wry::WebView,
+    proxy: tao::event_loop::EventLoopProxy<UserWindowEvent>,
+    window: tao::window::WindowId,
+) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
+    use wry::WebViewExtWindows;
+
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            // The callback supplies a live event-args interface on the WebView's STA.
+            unsafe { args.ProcessFailedKind(&mut kind)? };
+            if matches!(kind, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                _ = proxy.send_event(UserWindowEvent::RecoverWebview(window));
+            }
+        }
+        Ok(())
+    }));
+
+    // Wry built the controller on this thread. WebView2 retains the handler
+    // until the controller is dropped. It captures no controller reference.
+    let result = unsafe {
+        webview.controller().CoreWebView2().and_then(|core| {
+            let mut token = 0;
+            core.add_ProcessFailed(&handler, &mut token)
+        })
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "Cannot observe the WebView2 process exit");
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct WebviewEdits {
     runtime: Rc<Runtime>,
     pub wry_queue: WryQueue,
     desktop_context: Rc<OnceCell<WeakDesktopContext>>,
+    detached: Rc<Cell<bool>>,
 }
 
 impl WebviewEdits {
@@ -35,6 +71,7 @@ impl WebviewEdits {
             runtime,
             wry_queue,
             desktop_context: Default::default(),
+            detached: Default::default(),
         }
     }
 
@@ -47,6 +84,10 @@ impl WebviewEdits {
         request: wry::http::Request<Vec<u8>>,
         responder: wry::RequestAsyncResponder,
     ) {
+        if self.detached.get() {
+            responder.respond(wry::http::Response::new(br#"{"preventDefault":true}"#.to_vec()));
+            return;
+        }
         let body = self
             .try_handle_event(request)
             .expect("Writing bodies to succeed");
@@ -202,6 +243,7 @@ pub(crate) struct WebviewInstance {
     pub edits: WebviewEdits,
     pub desktop_context: DesktopContext,
     pub waker: Waker,
+    pub initialized: bool,
 
     // Wry assumes the webcontext is alive for the lifetime of the webview.
     // We need to keep the webcontext alive, otherwise the webview will crash
@@ -357,6 +399,9 @@ impl WebviewInstance {
 
         let navigation_handler = cfg.navigation_handler.take();
         let page_loaded = AtomicBool::new(false);
+        let recover = cfg.recover_webview;
+        let window_id = window.id();
+        let proxy = shared.proxy.clone();
 
         let mut webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_bounds(wry::Rect {
@@ -375,9 +420,13 @@ impl WebviewInstance {
                     || var.starts_with("http://dioxus.")
                     || var.starts_with("https://dioxus.")
                 {
-                    // After the page has loaded once, don't allow any more navigation
-                    let page_loaded = page_loaded.swap(true, std::sync::atomic::Ordering::SeqCst);
-                    return !page_loaded;
+                    // An existing edit channel cannot be used with a reloaded document.
+                    let loaded = page_loaded.swap(true, std::sync::atomic::Ordering::SeqCst);
+                    if loaded && recover && matches!(var.as_str(),
+                        "dioxus://index.html/" | "http://dioxus.index.html/" | "https://dioxus.index.html/") {
+                        _ = proxy.send_event(UserWindowEvent::RecoverWebview(window_id));
+                    }
+                    return !loaded;
                 }
 
                 // External links always open somewhere else. Prevents the webview from navigating
@@ -503,6 +552,10 @@ impl WebviewInstance {
             webview.build_gtk(vbox)
         };
         let webview = webview.unwrap();
+        #[cfg(target_os = "windows")]
+        if recover {
+            observe_process_exit(&webview, shared.proxy.clone(), window_id);
+        }
 
         let desktop_context = Rc::from(DesktopService::new(
             webview,
@@ -529,6 +582,7 @@ impl WebviewInstance {
         WebviewInstance {
             dom,
             edits,
+            initialized: false,
             waker: tao_waker(shared.proxy.clone(), desktop_context.window.id()),
             desktop_context,
             _menu: menu,
@@ -536,8 +590,31 @@ impl WebviewInstance {
         }
     }
 
+    pub fn detach(&mut self) {
+        self.edits.detached.set(true);
+        if !self.initialized {
+            self.initialized = true;
+            self.dom.rebuild(&mut NoOpMutations);
+        }
+    }
+
     pub fn poll_vdom(&mut self) {
         let mut cx = std::task::Context::from_waker(&self.waker);
+        if self.edits.detached.get() {
+            // Finish existing async work even though there is no renderer to
+            // acknowledge edits. Updates from the detached document are ignored.
+            loop {
+                let ready = {
+                    let work = self.dom.wait_for_work();
+                    pin_mut!(work);
+                    work.poll_unpin(&mut cx).is_ready()
+                };
+                if !ready {
+                    return;
+                }
+                self.dom.render_immediate(&mut NoOpMutations);
+            }
+        }
 
         // Continuously poll the virtualdom until it's pending
         // Wait for work will return Ready when it has edits to be sent to the webview

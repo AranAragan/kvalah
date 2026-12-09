@@ -6,13 +6,12 @@ import hashlib
 import json
 import re
 import stat
+import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+NOTICE_SOURCES = Path(__file__).resolve().parents[1] / "packaging/third-party/workspace-notices/NOTICE-SOURCES.json"
+MAC_APP = "Kvalah Workspace.app"
 
 
 def member_name(name):
@@ -29,19 +28,31 @@ def read_json(archive, name):
     return json.loads(archive.read(name))
 
 
-def verify_notices(archive, prefix, hashes):
+def verify_notices(archive, prefix, hashes, windows):
     inventory = read_json(archive, prefix + "dependencies.json")
     sbom = read_json(archive, prefix + "SBOM.cdx.json")
-    components = {component["purl"] for component in sbom["components"]}
+    if sbom["bomFormat"] != "CycloneDX" or prefix + "THIRD_PARTY_NOTICES.md" not in hashes:
+        raise ValueError("missing CycloneDX SBOM or distribution notices")
+    components = {component["purl"]: component for component in sbom["components"]}
+    if len(components) != len(sbom["components"]):
+        raise ValueError("duplicate SBOM component")
     cargo_packages = {
         f"{component['name']}-{component['version']}"
-        for component in sbom["components"]
-        if component["purl"] == f"pkg:cargo/{component['name']}@{component['version']}"
+        for purl, component in components.items()
+        if purl == f"pkg:cargo/{component['name']}@{component['version']}"
     }
+    cargo_components = len(components) - int(windows)
+    if not cargo_packages or cargo_packages != set(inventory["packages"]) or len(cargo_packages) != cargo_components:
+        raise ValueError("Cargo inventory and SBOM contain different components")
+    locked_reviews = json.loads(NOTICE_SOURCES.read_text(encoding="utf-8")).get("_locked_crate_reviews", {})
+    blocked = []
     expected = set()
     for package, record in inventory["packages"].items():
-        if package not in cargo_packages:
-            raise ValueError(f"cargo component missing from SBOM: {package}")
+        review = locked_reviews.get(package)
+        if record.get("locked_crate_review") != review:
+            raise ValueError(f"locked notice review differs from release tooling: {package}")
+        if review and review["status"] == "blocked_attribution":
+            blocked.append(package)
         for relative, proof in record["notices"].items():
             member = prefix + member_name(f"{package}/{relative}")
             expected.add(member)
@@ -53,73 +64,52 @@ def verify_notices(archive, prefix, hashes):
         if hashes.get(member) != proof["sha256"]:
             raise ValueError(f"SPDX reference missing or changed: {member}")
     sdk = inventory.get("native_sdk_evidence", {}).get("Microsoft.Web.WebView2")
+    if bool(sdk) != windows:
+        raise ValueError("unexpected WebView2 SDK inventory for package target")
     if sdk:
-        sdk_prefix = prefix + f"Microsoft.Web.WebView2-{sdk['version']}/"
+        if set(sdk["notices"]) != {"LICENSE.txt", "NOTICE.txt"}:
+            raise ValueError("missing required WebView2 notices")
+        sdk_prefix = prefix + f"Microsoft.Web.WebView2-{member_name(sdk['version'])}/"
         for relative, sha in sdk["notices"].items():
             member = sdk_prefix + member_name(relative)
             expected.add(member)
             if hashes.get(member) != sha:
                 raise ValueError(f"WebView2 notice missing or changed: {member}")
         proof = read_json(archive, sdk_prefix + "SDK-PROVENANCE.json")
-        if proof["local_static_lib_sha256"] != sdk["local_library_sha256"]:
+        source_proof = NOTICE_SOURCES.parent / f"Microsoft.Web.WebView2-{sdk['version']}" / "SDK-PROVENANCE.json"
+        if proof != json.loads(source_proof.read_text(encoding="utf-8")) or (
+            proof["local_static_lib_sha256"], proof["version"], proof["notices"]
+        ) != (sdk["local_library_sha256"], sdk["version"], sdk["notices"]):
             raise ValueError("WebView2 static library provenance mismatch")
-        if f"pkg:nuget/Microsoft.Web.WebView2@{sdk['version']}" not in components:
-            raise ValueError("WebView2 package absent from SBOM")
+        component = components.get(f"pkg:nuget/Microsoft.Web.WebView2@{sdk['version']}", {})
+        if {"alg": "SHA-256", "content": sdk["local_library_sha256"]} not in component.get("hashes", []):
+            raise ValueError("WebView2 package or pinned SDK hash absent from SBOM")
     missing = sorted(package for package, record in inventory["packages"].items() if not record["notices"])
     if missing != sorted(inventory["missing_notice_text"]):
         raise ValueError("notice gaps disagree with packaged inventory")
     return {"cargo_packages": len(inventory["packages"]), "sbom_components": len(components),
-            "notice_files_verified": len(expected), "missing_notice_text": missing}
+            "notice_files_verified": len(expected), "missing_notice_text": missing,
+            "blocked_attribution": sorted(blocked)}
 
 
-def audit(path, target):
+def audit(path, target, expected_sha256=None):
     windows = target == "win-x64"
-    app_root = "" if windows else "Kvalah Workspace.app/Contents/"
+    app_root = "" if windows else MAC_APP + "/Contents/"
     resources = "" if windows else app_root + "Resources/"
     binaries = ("Kvalah.exe", "kvalah-desktop.exe") if windows else (
         app_root + "MacOS/Kvalah", app_root + "MacOS/kvalah-desktop"
     )
     hashes = {}
-    seen = set()
-    with zipfile.ZipFile(path) as archive:
-        for info in archive.infolist():
-            name = member_name(info.filename)
-            key = name.casefold()
-            if key in seen:
-                raise ValueError(f"duplicate archive member: {name}")
-            seen.add(key)
-            if info.is_dir():
-                continue
-            if windows and any(
-                part.endswith((" ", "."))
-                or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", part.split(".")[0])
-                for part in PurePosixPath(name).parts
-            ):
-                raise ValueError(f"unsafe Windows path: {name}")
-            if windows and stat.S_ISLNK(info.external_attr >> 16):
-                raise ValueError(f"symbolic link in Windows package: {name}")
-            with archive.open(info) as stream:
-                hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-
-        source = read_json(archive, "BUILD-MANIFEST.json" if windows else resources + "build-source.json")
-        for field in ("candidate_commit", "candidate_tree"):
-            if not re.fullmatch(r"[a-f0-9]{40}", source[field]):
-                raise ValueError(f"invalid source {field}")
-        if source["version"] != "0.10.0" or type(source["build"]) is not int or source["build"] <= 0:
-            raise ValueError("invalid Workspace product or build version")
-        if windows:
-            if source["signature"] != "unsigned_candidate":
-                raise ValueError("expected an unsigned candidate provenance manifest")
-            payload = {name: sha for name, sha in hashes.items() if name != "BUILD-MANIFEST.json"}
-            if payload != source["files"]:
-                raise ValueError("Windows package bytes differ from inner manifest")
-        if any(binary not in hashes for binary in binaries):
-            raise ValueError("missing Workspace or service executable")
-        if hashes.get(resources + "LICENSE") != source["license_sha256"]:
-            raise ValueError("Kvalah application license does not match the pinned source")
-        if resources + "historical-licenses/kvalah/LICENSE-MIT" not in hashes:
-            raise ValueError("missing historical license")
-        notices = verify_notices(archive, resources + "third-party/", hashes)
+    seen = {}
+    with path.open("rb") as package:
+        archive_bytes = package.seek(0, 2)
+        package.seek(0)
+        sha256 = hashlib.file_digest(package, "sha256").hexdigest()
+        if expected_sha256 and sha256 != expected_sha256.lower():
+            raise ValueError("Approved archive SHA-256 does not match")
+        package.seek(0)
+        with zipfile.ZipFile(package) as archive:
+            notices, source = verify_payload(archive, hashes, seen, windows, resources, binaries, app_root)
 
     provenance_keys = ("version", "build", "candidate_commit", "candidate_tree", "source_archive",
                        "source_sha256", "license_sha256")
@@ -127,10 +117,63 @@ def audit(path, target):
         "schema": "kvalah-workspace-package-audit/1",
         "target": target,
         **{key: source[key] for key in provenance_keys},
-        "archive": path.name, "archive_sha256": digest(path), "archive_bytes": path.stat().st_size,
+        "archive": path.name, "archive_sha256": sha256, "archive_bytes": archive_bytes,
         "binaries": {binary: hashes[binary] for binary in binaries},
         "notices": notices, "files": hashes,
     }
+
+
+def verify_payload(archive, hashes, seen, windows, resources, binaries, app_root):
+    for info in archive.infolist():
+        name = member_name(info.filename)
+        key = unicodedata.normalize("NFC", name.casefold())
+        if key in seen:
+            raise ValueError(f"duplicate archive member: {name}")
+        seen[key] = info.is_dir()
+        if windows and any(
+            part.endswith((" ", "."))
+            or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", part.split(".")[0])
+            for part in PurePosixPath(name).parts
+        ):
+            raise ValueError(f"unsafe Windows path: {name}")
+        mode = info.external_attr >> 16
+        file_type = stat.S_IFMT(mode)
+        expected_type = stat.S_IFDIR if info.is_dir() else stat.S_IFREG
+        if file_type not in ({0, expected_type} if windows else {expected_type}):
+            raise ValueError(f"non-regular archive member: {name}")
+        if not windows:
+            if key != MAC_APP.casefold() and not name.startswith(app_root):
+                if name != MAC_APP + "/Contents":
+                    raise ValueError(f"unexpected macOS archive member: {name}")
+            if name in binaries and (info.create_system != 3 or mode & 0o111 != 0o111):
+                raise ValueError(f"missing Mach-O execute permissions: {name}")
+        if not info.is_dir():
+            with archive.open(info) as stream:
+                hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    for key in seen:
+        if any(seen.get(parent.as_posix()) is False for parent in PurePosixPath(key).parents):
+            raise ValueError(f"archive file used as a directory: {key}")
+
+    source = read_json(archive, "BUILD-MANIFEST.json" if windows else resources + "build-source.json")
+    for field in ("candidate_commit", "candidate_tree"):
+        if not re.fullmatch(r"[a-f0-9]{40}", source[field]):
+            raise ValueError(f"invalid source {field}")
+    if source["version"] != "0.10.0" or type(source["build"]) is not int or source["build"] <= 0:
+        raise ValueError("invalid Workspace product or build version")
+    if windows:
+        if source["signature"] != "unsigned_candidate":
+            raise ValueError("expected an unsigned candidate provenance manifest")
+        payload = {name: sha for name, sha in hashes.items() if name != "BUILD-MANIFEST.json"}
+        if payload != source["files"]:
+            raise ValueError("Windows package bytes differ from inner manifest")
+    if any(binary not in hashes for binary in binaries):
+        raise ValueError("missing Workspace or service executable")
+    if hashes.get(resources + "LICENSE") != source["license_sha256"]:
+        raise ValueError("Kvalah application license does not match the pinned source")
+    if resources + "historical-licenses/kvalah/LICENSE-MIT" not in hashes:
+        raise ValueError("missing historical license")
+    return verify_notices(archive, resources + "third-party/", hashes, windows), source
 
 
 def main():
@@ -140,16 +183,20 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--expected-sha256")
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--expected-commit")
+    parser.add_argument("--expected-tree")
     args = parser.parse_args()
-    if args.expected_sha256 and digest(args.archive) != args.expected_sha256.lower():
-        parser.exit(2, "Approved archive SHA-256 does not match\n")
     try:
-        result = audit(args.archive, args.target)
+        result = audit(args.archive, args.target, args.expected_sha256)
+        if any(expected and result[field] != expected.lower() for field, expected in (
+            ("candidate_commit", args.expected_commit), ("candidate_tree", args.expected_tree),
+        )):
+            raise ValueError("Approved source revision does not match")
     except (OSError, KeyError, ValueError, zipfile.BadZipFile) as error:
         parser.exit(2, f"{error}\n")
     with args.report.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    if args.require_complete and result["notices"]["missing_notice_text"]:
+    if args.require_complete and any(result["notices"][gate] for gate in ("missing_notice_text", "blocked_attribution")):
         parser.exit(3, "BLOCKED_NOTICE_PROVENANCE\n")
 
 
