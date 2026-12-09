@@ -1,82 +1,88 @@
 {
   "alloc-stdlib-0.2.4": {
     "LICENSE": {
-      "origin": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE",
-      "git_blob_sha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15"
+      "git_blob_sha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15",
+      "origin": "https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE"
     }
   },
   "asn1-rs-impl-0.2.0": {
-    "LICENSE-MIT": {
-      "origin": "https://github.com/rusticata/asn1-rs/blob/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT",
-      "git_blob_sha1": "290e7b9be19d39a81c8eb24c75a6b5f1e57fea71"
-    },
     "LICENSE-APACHE": {
-      "origin": "https://github.com/rusticata/asn1-rs/blob/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE",
-      "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1"
+      "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "origin": "https://github.com/rusticata/asn1-rs/blob/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "290e7b9be19d39a81c8eb24c75a6b5f1e57fea71",
+      "origin": "https://github.com/rusticata/asn1-rs/blob/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT"
     }
   },
   "clipboard-win-5.5.0": {
     "LICENSE": {
-      "origin": "https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE",
-      "git_blob_sha1": "36b7cd93cdfbac762f5be4c6ce276df2ea6305c2"
+      "git_blob_sha1": "36b7cd93cdfbac762f5be4c6ce276df2ea6305c2",
+      "origin": "https://github.com/DoumanAsh/clipboard-win/blob/a71229f8eab05000491982a0e6b4b3e66b3e0c6c/LICENSE"
     }
   },
   "profiling-1.0.18": {
-    "LICENSE-MIT": {
-      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
-      "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d"
-    },
     "LICENSE-APACHE": {
-      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
-      "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65"
+      "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65",
+      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
     }
   },
   "profiling-procmacros-1.0.18": {
-    "LICENSE-MIT": {
-      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
-      "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d"
-    },
     "LICENSE-APACHE": {
-      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
-      "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65"
+      "git_blob_sha1": "139dce95d473c201a8561ef17536314d8b8cda65",
+      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+      "origin": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
     }
   },
   "subsecond-0.7.10": {
-    "LICENSE-MIT": {
-      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT",
-      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031"
-    },
     "LICENSE-APACHE": {
-      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-APACHE",
-      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031",
+      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT"
     }
   },
   "subsecond-types-0.7.10": {
-    "LICENSE-MIT": {
-      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT",
-      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031"
-    },
     "LICENSE-APACHE": {
-      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-APACHE",
-      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-APACHE"
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031",
+      "origin": "https://github.com/DioxusLabs/dioxus/blob/57d6794ad60b949e5bd8aa282f6f8c3dc97a365e/LICENSE-MIT"
     }
   },
   "webview2-com-0.38.2": {
     "LICENSE": {
-      "origin": "https://github.com/wravery/webview2-rs/blob/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE",
-      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812"
-    }
-  },
-  "webview2-com-sys-0.38.2": {
-    "LICENSE": {
-      "origin": "https://github.com/wravery/webview2-rs/blob/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE",
-      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812"
+      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812",
+      "origin": "https://github.com/wravery/webview2-rs/blob/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE"
     }
   },
   "webview2-com-macros-0.8.1": {
     "LICENSE": {
-      "origin": "https://github.com/wravery/webview2-rs/blob/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE",
-      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812"
+      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812",
+      "origin": "https://github.com/wravery/webview2-rs/blob/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE"
+    }
+  },
+  "webview2-com-sys-0.38.2": {
+    "LICENSE": {
+      "git_blob_sha1": "de9a7e660e173136b351982a34f715af424ff812",
+      "origin": "https://github.com/wravery/webview2-rs/blob/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE"
+    }
+  },
+  "zune-inflate-0.2.54": {
+    "LICENSE.md": {
+      "git_blob_sha1": "ee9ce454f54f6dfd13d10218af4178f07497fde0",
+      "origin": "https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md"
     }
   }
 }
