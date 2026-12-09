@@ -71,7 +71,9 @@ async function command(args, key=false) {
   return {code, output, error:handles.diagnostics()};
 }
 async function open(registered) {
-  const launch = processFor(registered ? ['--registered-workspace',profile] : [profile,'--storage-http'], !registered);
+  const args = registered === 'inspector' ? ['--local-workspace',path.join(scope,'inspect-profile')]
+    : registered ? ['--registered-workspace',profile] : [profile,'--storage-http'];
+  const launch = processFor(args, registered === false);
   const lines=createInterface({input:launch.child.stdout, crlfDelay:Infinity});
   const [line] = await deadline(Promise.race([
     once(lines, 'line'), launch.exit.then(() => assert.fail('Desktop exited: ' + launch.diagnostics()))
@@ -147,6 +149,41 @@ try {
   assert.equal(hash(await fs.readFile(identityFile)),originalIdentity);
   assert.equal(hash(await fs.readFile(stateFile)),profileBefore);
   evidence.checks.key_proof_and_unchanged_files=true;
+  stage='explicit_key_verification';
+  const inspect=await open('inspector');
+  const planPath = '/api/workspace/profile-plan';
+  const verifyPath = '/api/workspace/profile-verify';
+  const selection={path:profile, source:'native_storage'};
+  const assessment=await inspect.request(planPath,selection);
+  assert.equal(assessment.handoff.record_present,true);
+  assert.equal(assessment.handoff.binding_verified,true);
+  assert.equal(assessment.handoff.credential_open_verified,null);
+  assert.equal(assessment.handoff.service_open_ready,false);
+  const localAssessment = await inspect.request(planPath, {path:path.join(scope,'inspect-profile'),source:'local_standalone'});
+  assert.equal(localAssessment.kind,'local_standalone');
+  const receiptFile=path.join(credentials,'workspace-owner-v1.json');
+  const protectedReceipt=await fs.readFile(receiptFile);
+  const replacement=JSON.parse(protectedReceipt);
+  replacement.envelope=Buffer.from('damaged DPAPI envelope').toString('base64');
+  await fs.writeFile(receiptFile,JSON.stringify(replacement));
+  try {
+    const stale=await inspect.request(verifyPath,{path:profile,verification:assessment.handoff.verification},409);
+    assert.equal(stale.code,'PROFILE_APPROVAL_STALE');
+    const changed=await inspect.request(planPath,selection);
+    assert.equal(changed.handoff.binding_verified,true);
+    assert.equal(changed.handoff.service_open_ready,false);
+    const denied=await inspect.request(verifyPath,{path:profile,verification:changed.handoff.verification});
+    assert.equal(denied.credential_open_verified,false);
+    assert.equal(denied.service_open_ready,false);
+    assert.equal(denied.error,'PROFILE_SYSTEM_KEY_UNAVAILABLE');
+  } finally {
+    await fs.writeFile(receiptFile,protectedReceipt);
+  }
+  const verified=await inspect.request(verifyPath,{path:profile,verification:assessment.handoff.verification});
+  assert.equal(verified.credential_open_verified,true);
+  assert.equal(verified.service_open_ready,true);
+  await inspect.stop();
+  evidence.checks.explicit_key_verification=true;
   const workspace=await open(true);
   const session=await workspace.request('/api/workspace/session');
   assert.equal(session.mode,'registered_storage');
@@ -199,6 +236,14 @@ try {
   stage='revoke_and_reopen_legacy';
   await compute(workspace,'consent/revoke',{});
   assert.equal((await compute(workspace,'state')).consent.current,null);
+  const staleConsent=await compute(workspace,'consent/accept',{
+    project_id:paired.link.project_id,text_revision:paired.consent.text.text_revision,
+    compute:false,storage_delivery:true,prepare:false,
+    expected_consent:consent.consent.current,
+  },409);
+  assert.equal(staleConsent.code,'PROFILE_CONSENT_CHANGED');
+  assert.equal((await compute(workspace,'state')).consent.current,null);
+  evidence.checks.old_consent_cannot_restore_revocation=true;
   await eventually(async()=>(await workspace.request('/api/chats/catalog')).history.state==='ready','registered chat catalogue');
   const chat = await workspace.request('/api/chats',{});
   await workspace.stop();

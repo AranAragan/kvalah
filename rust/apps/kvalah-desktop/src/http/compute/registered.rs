@@ -15,6 +15,8 @@ use std::{
 
 const FORMAT: &str = "kvalah-workspace-owner/1";
 const RECEIPT: &str = "workspace-owner-v1.json";
+const PENDING: &str = "workspace-owner-pending-v1.json";
+const PENDING_FORMAT: &str = "kvalah-workspace-owner-pending/1";
 const WRITER: &str = ".kvalah-desktop-writer";
 const RECEIPT_LIMIT: u64 = 16 << 10;
 
@@ -186,13 +188,79 @@ struct Receipt {
     approved_plan: Sha256Digest,
     preview: bool,
     envelope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transaction: Option<Sha256Digest>,
 }
 
-fn credential_scope(binding: Sha256Digest, approved_plan: Sha256Digest) -> [u8; 32] {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    format: String,
+    scope: Sha256Digest,
+    approved_plan: Sha256Digest,
+    preview: bool,
+    transaction: Sha256Digest,
+}
+
+impl Pending {
+    fn read(credentials: &Directory) -> io::Result<Option<Self>> {
+        credentials.read(PENDING, 4096).map_err(io::Error::other)?
+            .map(|bytes| {
+                let value: Self = serde_json::from_slice(&bytes)
+                    .map_err(|_| fail("PROFILE_HANDOFF_PENDING_CORRUPT"))?;
+                if value.format != PENDING_FORMAT {
+                    return Err(fail("PROFILE_HANDOFF_PENDING_CORRUPT"));
+                }
+                Ok(value)
+            }).transpose()
+    }
+
+    fn begin(binding: &Binding, preview: bool) -> io::Result<Self> {
+        if let Some(pending) = Self::read(&binding.credentials)? {
+            if pending.scope != binding.scope || pending.approved_plan != binding.plan
+                || pending.preview != preview
+            {
+                return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
+            }
+            return Ok(pending);
+        }
+        let pending = Self {
+            format: PENDING_FORMAT.to_owned(),
+            scope: binding.scope,
+            approved_plan: binding.plan,
+            preview,
+            transaction: Sha256Digest::from_bytes(super::super::random::<32>()?),
+        };
+        // Give the Keychain account a durable, exclusive owner before the
+        // first OS write. A retry can then find the same, exact account.
+        binding.credentials.create(PENDING, &serde_json::to_vec(&pending)?)
+            .map_err(io::Error::other)?;
+        Ok(pending)
+    }
+
+    fn remove(&self, binding: &Binding) -> io::Result<()> {
+        if !Self::read(&binding.credentials)?.is_some_and(|current| {
+            current.transaction == self.transaction && current.scope == self.scope
+                && current.approved_plan == self.approved_plan && current.preview == self.preview
+        }) {
+            return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
+        }
+        binding.credentials.remove(PENDING).map_err(io::Error::other)
+    }
+}
+
+fn credential_scope(
+    binding: Sha256Digest,
+    approved_plan: Sha256Digest,
+    transaction: Option<Sha256Digest>,
+) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"kvalah-workspace-credential/1");
     digest.update(binding.as_bytes());
     digest.update(approved_plan.as_bytes());
+    if let Some(transaction) = transaction {
+        digest.update(transaction.as_bytes());
+    }
     digest.finalize().into()
 }
 
@@ -200,24 +268,118 @@ fn read_receipt(credentials: &Directory) -> io::Result<Option<Receipt>> {
     credentials
         .read(RECEIPT, RECEIPT_LIMIT)
         .map_err(io::Error::other)?
-        .map(|data| {
-            let item: Receipt =
-                serde_json::from_slice(&data).map_err(|_| fail("PROFILE_HANDOFF_CORRUPT"))?;
-            if item.format != FORMAT {
-                return Err(fail("PROFILE_HANDOFF_UNSUPPORTED"));
-            }
-            Ok(item)
-        })
+        .as_deref()
+        .map(decode_receipt)
         .transpose()
 }
 
-pub(super) fn prepared(dir: &Directory) -> bool {
-    dir.child("credentials", false)
-        .ok()
-        .and_then(|credentials| read_receipt(&credentials).ok().flatten())
-        .is_some_and(|receipt| {
-            Binding::load(dir, receipt.preview).is_ok_and(|binding| binding.scope == receipt.scope)
-        })
+fn decode_receipt(data: &[u8]) -> io::Result<Receipt> {
+    let item: Receipt =
+        serde_json::from_slice(data).map_err(|_| fail("PROFILE_HANDOFF_CORRUPT"))?;
+    if item.format != FORMAT {
+        return Err(fail("PROFILE_HANDOFF_UNSUPPORTED"));
+    }
+    Ok(item)
+}
+
+#[derive(Default, Serialize)]
+pub(in crate::http) struct Inspection {
+    record_present: bool,
+    binding_verified: bool,
+    credential_open_verified: Option<bool>,
+    service_open_ready: bool,
+    preparation_pending: bool,
+    pub(super) verification: Option<Sha256Digest>,
+}
+
+fn verification(binding: &Binding, bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kvalah-workspace-key-verification/1");
+    hasher.update(binding.plan.as_bytes());
+    hasher.update(digest(bytes).as_bytes());
+    Sha256Digest::from_bytes(hasher.finalize().into())
+}
+
+pub(super) fn inspect(dir: &Directory) -> Inspection {
+    let mut report = Inspection::default();
+    let Ok(credentials) = dir.child("credentials", false) else {
+        return report;
+    };
+    report.preparation_pending = credentials.open_file(PENDING).is_ok();
+    let bytes = match credentials.read(RECEIPT, RECEIPT_LIMIT) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return report,
+        Err(_) => {
+            report.record_present = credentials.open_file(RECEIPT).is_ok();
+            return report;
+        }
+    };
+    report.record_present = true;
+    if let Ok(receipt) = decode_receipt(&bytes)
+        && let Ok(binding) = Binding::load(dir, receipt.preview)
+        && receipt.scope == binding.scope
+    {
+        report.binding_verified = true;
+        report.verification = Some(verification(&binding, &bytes));
+    }
+    report
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::http) struct VerificationRequest {
+    path: PathBuf,
+    verification: Sha256Digest,
+}
+
+#[derive(Serialize)]
+pub(in crate::http) struct Verification {
+    record_present: bool,
+    binding_verified: bool,
+    credential_open_verified: bool,
+    service_open_ready: bool,
+    error: Option<&'static str>,
+}
+
+pub(in crate::http) fn verify(request: VerificationRequest) -> io::Result<Verification> {
+    let path = profile_path(&request.path)?;
+    let dir = Directory::open(&path).map_err(io::Error::other)?;
+    let _writer = lock(&dir)?;
+    verify_directory(&path, &dir)?;
+    let credentials = dir
+        .child("credentials", false)
+        .map_err(|_| fail("PROFILE_KEY_MISSING"))?;
+    let bytes = credentials
+        .read(RECEIPT, RECEIPT_LIMIT)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| fail("PROFILE_HANDOFF_REQUIRED"))?;
+    let receipt = decode_receipt(&bytes)?;
+    let binding = Binding::load(&dir, receipt.preview)?;
+    if receipt.scope != binding.scope || verification(&binding, &bytes) != request.verification {
+        return Err(fail("PROFILE_APPROVAL_STALE"));
+    }
+    let worker_profile = Profile::open(&path.join(&binding.worker)).map_err(io::Error::other)?;
+    let _worker = worker_profile
+        .writer(Backend::Rust)
+        .map_err(|_| fail("PROFILE_WORKER_BUSY"))?;
+    let credential = read_identity(&binding, &receipt);
+    let credential_open_verified = credential.is_ok();
+    let workspace_available = dir.child("workspace", false).is_ok();
+    let error = match credential {
+        Err(error) if error.to_string() == "PROFILE_SYSTEM_KEY_UNAVAILABLE" => {
+            Some("PROFILE_SYSTEM_KEY_UNAVAILABLE")
+        }
+        Err(_) => Some("PROFILE_KEY_PROOF_FAILED"),
+        Ok(_) if !workspace_available => Some("PROFILE_WORKSPACE_UNAVAILABLE"),
+        Ok(_) => None,
+    };
+    Ok(Verification {
+        record_present: true,
+        binding_verified: true,
+        credential_open_verified,
+        service_open_ready: error.is_none(),
+        error,
+    })
 }
 
 fn read_identity(binding: &Binding, receipt: &Receipt) -> io::Result<TransferIdentity> {
@@ -227,7 +389,7 @@ fn read_identity(binding: &Binding, receipt: &Receipt) -> io::Result<TransferIde
     let envelope = STANDARD
         .decode(&receipt.envelope)
         .map_err(|_| fail("PROFILE_HANDOFF_CORRUPT"))?;
-    let scope = credential_scope(receipt.scope, receipt.approved_plan);
+    let scope = credential_scope(receipt.scope, receipt.approved_plan, receipt.transaction);
     let frame =
         credentials::open(&scope, &envelope).map_err(|_| fail("PROFILE_SYSTEM_KEY_UNAVAILABLE"))?;
     let identity = TransferIdentity::from_frame(&frame, receipt.preview)?;
@@ -263,6 +425,7 @@ pub(in crate::http) fn announce(path: &Path, preview: bool) -> io::Result<()> {
             "endpoint": binding.enrollment.origin,
             "pin": binding.enrollment.pin,
             "evaluation_preview": preview,
+            "preparation_pending": binding.credentials.open_file(PENDING).is_ok(),
         }),
     )?;
     writeln!(output)
@@ -277,7 +440,9 @@ fn lock(dir: &Directory) -> io::Result<File> {
     Ok(lock)
 }
 
-pub(in crate::http) fn prepare(path: &Path, plan: Sha256Digest, preview: bool) -> io::Result<()> {
+pub(in crate::http) fn prepare(
+    path: &Path, plan: Sha256Digest, preview: bool, discard: bool,
+) -> io::Result<()> {
     let frame = TransferIdentity::read_frame()?;
     let path = profile_path(path)?;
     let dir = Directory::open(&path).map_err(io::Error::other)?;
@@ -289,7 +454,49 @@ pub(in crate::http) fn prepare(path: &Path, plan: Sha256Digest, preview: bool) -
         .writer(Backend::Rust)
         .map_err(|_| fail("PROFILE_WORKER_BUSY"))?;
     let _resources = crate::ownership::lock_quiescent(&dir)?;
+    if discard {
+        return discard_pending(&path, &dir, &binding, &frame, plan, preview);
+    }
+    if read_receipt(&binding.credentials)?.is_none()
+        && kvalah_worker::unresolved_handoff(&profile)
+            .map_err(|_| fail("PROFILE_AUTHORITY_UNCONFIRMED"))?
+    {
+        return Err(fail("PROFILE_AUTHORITY_UNCONFIRMED"));
+    }
     apply(&path, &dir, &binding, &frame, plan, preview)
+}
+
+fn discard_pending(
+    path: &Path,
+    dir: &Directory,
+    binding: &Binding,
+    frame: &[u8],
+    plan: Sha256Digest,
+    preview: bool,
+) -> io::Result<()> {
+    if binding.plan != plan {
+        return Err(fail("PROFILE_APPROVAL_STALE"));
+    }
+    let identity = TransferIdentity::from_frame(frame, preview)?;
+    binding.prove(&identity)?;
+    let Some(pending) = Pending::read(&binding.credentials)? else { return Ok(()) };
+    if pending.scope != binding.scope || pending.preview != preview {
+        return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
+    }
+    verify_directory(path, dir)?;
+    if let Some(receipt) = read_receipt(&binding.credentials)? {
+        // A crash after publication can leave the journal behind. The
+        // published credential and its OS item still belong to that receipt.
+        if receipt.transaction != Some(pending.transaction) || receipt.approved_plan != pending.approved_plan {
+            return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
+        }
+        read_identity(binding, &receipt)?;
+        return pending.remove(binding);
+    }
+    let scope = credential_scope(pending.scope, pending.approved_plan, Some(pending.transaction));
+    credentials::discard_pending(&scope, frame)
+        .map_err(|_| fail("PROFILE_HANDOFF_CLEANUP_UNCONFIRMED"))?;
+    pending.remove(binding)
 }
 
 fn apply(
@@ -310,10 +517,19 @@ fn apply(
     binding.prove(&identity)?;
     if let Some(receipt) = read_receipt(&binding.credentials)? {
         read_identity(binding, &receipt)?;
+        if let Some(pending) = Pending::read(&binding.credentials)? {
+            if receipt.transaction != Some(pending.transaction) || receipt.approved_plan != pending.approved_plan
+                || pending.scope != binding.scope || pending.preview != preview
+            {
+                return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
+            }
+            return pending.remove(binding);
+        }
         return Ok(());
     }
 
-    let scope = credential_scope(binding.scope, plan);
+    let pending = Pending::begin(binding, preview)?;
+    let scope = credential_scope(binding.scope, plan, Some(pending.transaction));
     let protected =
         credentials::protect(&scope, frame).map_err(|_| fail("PROFILE_SYSTEM_KEY_UNAVAILABLE"))?;
     let receipt = Receipt {
@@ -322,6 +538,7 @@ fn apply(
         approved_plan: plan,
         preview,
         envelope: STANDARD.encode(protected),
+        transaction: Some(pending.transaction),
     };
     read_identity(binding, &receipt)?;
     verify_directory(path, dir)?;
@@ -334,7 +551,7 @@ fn apply(
         .credentials
         .create(RECEIPT, &serde_json::to_vec(&receipt)?)
         .map_err(io::Error::other)?;
-    Ok(())
+    pending.remove(binding)
 }
 
 #[cfg(test)]
@@ -455,7 +672,7 @@ mod tests {
             .to_string(),
             "PROFILE_KEY_DOES_NOT_MATCH"
         );
-        assert!(!prepared(&fixture.dir));
+        assert!(!inspect(&fixture.dir).record_present);
         assert!(read_receipt(&after.credentials).unwrap().is_none());
         assert_eq!(
             open(&fixture.dir).err().unwrap().to_string(),
@@ -512,7 +729,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(prepared(&fixture.dir));
+        let inspection = inspect(&fixture.dir);
+        assert!(inspection.record_present && inspection.binding_verified);
+        assert!(!inspection.service_open_ready);
+        assert_eq!(inspection.credential_open_verified, None);
         assert_eq!(
             open(&fixture.dir).unwrap().device,
             binding.enrollment.device
@@ -579,4 +799,86 @@ mod tests {
             "PROFILE_SYSTEM_KEY_UNAVAILABLE"
         );
     }
+
+    #[test]
+    fn pending_record_is_inert_and_can_be_reopened_or_discarded() {
+        let fixture = fixture();
+        let initial = Binding::load(&fixture.dir, false).unwrap();
+        let staged = Pending::begin(&initial, false).unwrap();
+        let retry = Pending::begin(&initial, false).unwrap();
+        assert_eq!(retry.transaction, staged.transaction);
+        assert!(inspect(&fixture.dir).preparation_pending);
+        assert!(!inspect(&fixture.dir).binding_verified);
+        assert!(read_receipt(&initial.credentials).unwrap().is_none());
+
+        write_prefs(&fixture, false);
+        let fresh = Binding::load(&fixture.dir, false).unwrap();
+        assert_eq!(fresh.scope, initial.scope);
+        assert_eq!(Pending::begin(&fresh, false).err().unwrap().to_string(),
+            "PROFILE_HANDOFF_PENDING_CHANGED");
+        assert!(discard_pending(
+            &fixture.path, &fixture.dir, &fresh, b"wrong key", fresh.plan, false,
+        ).is_err());
+        assert_eq!(Pending::read(&initial.credentials).unwrap().unwrap().transaction, staged.transaction);
+        #[cfg(windows)]
+        {
+            discard_pending(&fixture.path, &fixture.dir, &fresh, &fixture.frame, fresh.plan, false).unwrap();
+            assert!(Pending::read(&fresh.credentials).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn unfinished_storage_lease_keeps_the_old_authority() {
+        let fixture = fixture();
+        let binding = Binding::load(&fixture.dir, false).unwrap();
+        let worker = Profile::open(&fixture.path.join(&binding.worker)).unwrap();
+        let _owner = worker.writer(Backend::Rust).unwrap();
+        assert!(!kvalah_worker::unresolved_handoff(&worker).unwrap());
+        let data = fixture.dir.child(&binding.worker, false).unwrap();
+        data.create("storage-last-interruption.json", b"{}").unwrap();
+        assert!(kvalah_worker::unresolved_handoff(&worker).unwrap());
+        assert!(!inspect(&fixture.dir).record_present);
+        assert_eq!(data.read("storage-last-interruption.json", 64).unwrap().unwrap(), b"{}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verification_separates_damaged_envelope_from_stale_binding_and_locked_writer() {
+        let fixture = fixture();
+        fixture.dir.child("workspace", true).unwrap();
+        let binding = Binding::load(&fixture.dir, false).unwrap();
+        let staged = Pending::begin(&binding, false).unwrap();
+        let scope = credential_scope(staged.scope, staged.approved_plan, Some(staged.transaction));
+        // Simulate process exit after protection and before the publication.
+        credentials::protect(&scope, &fixture.frame).unwrap();
+        assert!(read_receipt(&binding.credentials).unwrap().is_none());
+        apply(&fixture.path, &fixture.dir, &binding, &fixture.frame, binding.plan, false).unwrap();
+        assert!(Pending::read(&binding.credentials).unwrap().is_none());
+        let request = |verification| VerificationRequest { path: fixture.path.clone(), verification };
+        let observed = inspect(&fixture.dir).verification.unwrap();
+        {
+            let _writer = lock(&fixture.dir).unwrap();
+            assert_eq!(verify(request(observed)).err().unwrap().to_string(), "PROFILE_WRITER_BUSY");
+        }
+        let good = verify(request(observed)).unwrap();
+        assert!(good.credential_open_verified && good.service_open_ready);
+        let mut receipt = read_receipt(&binding.credentials).unwrap().unwrap();
+        // Keep the correct scope and change only the OS envelope.
+        receipt.envelope = STANDARD.encode(b"broken DPAPI");
+        binding.credentials.replace(RECEIPT, &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert_eq!(verify(request(observed)).err().unwrap().to_string(), "PROFILE_APPROVAL_STALE");
+        let bad = inspect(&fixture.dir);
+        assert!(bad.record_present && bad.binding_verified);
+        assert!(!bad.service_open_ready && bad.credential_open_verified.is_none());
+        let checked = verify(request(bad.verification.unwrap())).unwrap();
+        assert!(!checked.credential_open_verified && !checked.service_open_ready);
+        assert_eq!(checked.error, Some("PROFILE_SYSTEM_KEY_UNAVAILABLE"));
+        // A crash after the receipt write must never remove the published item.
+        binding.credentials.create(PENDING, &serde_json::to_vec(&staged).unwrap()).unwrap();
+        assert!(discard_pending(
+            &fixture.path, &fixture.dir, &binding, &fixture.frame, binding.plan, false,
+        ).is_err());
+        assert!(read_receipt(&binding.credentials).unwrap().is_some());
+    }
+
 }

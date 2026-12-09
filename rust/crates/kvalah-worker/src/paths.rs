@@ -121,6 +121,32 @@ impl Drop for StorageReadCharge {
     }
 }
 
+/// Check the durable Worker paths under the caller's existing writer locks.
+pub fn unresolved_handoff(profile: &Profile) -> Result<bool> {
+    let dir = kvalah_storage::Directory::open(profile.path())?;
+    if dir.read("storage-last-interruption.json", 32 << 10)?.is_some() {
+        // This is an observation of an interrupted lease, not an authority
+        // acknowledgement. The interruption remains intact in the old profile.
+        return Ok(true);
+    }
+    for name in ["outbox", "fusion-training-outbox", "fusion-evaluation-outbox"] {
+        match dir.child(name, false) {
+            Ok(outbox) => {
+                let paths = outbox.entries_bounded(4098)?;
+                if paths.iter().any(|(name, kind)| {
+                    name != "retained" && name != "publication.lock"
+                        && (*kind != "directory" || name.parse::<kvalah_core::Sha256Digest>().is_err())
+                }) || !FileOutbox::open(&profile.path().join(name))?.recoverable()?.is_empty() {
+                    return Ok(true);
+                }
+            }
+            Err(error) if error.code == ErrorCode::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 impl Store {
     pub fn open(profile: Profile) -> Result<Self> {
         let storage = Storage::open(profile.clone(), "rust05-worker", 32)?;

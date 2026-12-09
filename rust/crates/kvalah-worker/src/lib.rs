@@ -6,6 +6,7 @@ mod execution;
 mod fusion_evaluation;
 mod fusion_training;
 mod paths;
+pub use paths::unresolved_handoff;
 mod storage_delivery;
 mod task;
 mod wire;
@@ -613,6 +614,10 @@ impl Worker {
             .filter(|stop| !stop.is_cancelled())
             .cloned()
             .ok_or_else(|| failure(ErrorCode::Stopped, "managed training consent withdrawn"))
+    }
+
+    pub fn admission_sensors(&self) -> Sensors {
+        self.state.lock().unwrap().sensors.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {

@@ -11,7 +11,8 @@ const nativePreview=process.argv.includes('--rust-native-preview');
 const nativeStorage=process.argv.includes('--rust-storage');
 if(nativePreview&&nativeStorage)throw Error('Choose one Native launcher');
 const nativeProduct=nativePreview||nativeStorage;
-const prepareWorkspace=process.argv.includes('--prepare-rust-workspace');
+const discardWorkspacePreparation=process.argv.includes('--cancel-rust-workspace-preparation');
+const prepareWorkspace=(process.argv.includes('--prepare-rust-workspace') || discardWorkspacePreparation);
 if(prepareWorkspace&&!nativeProduct)throw Error('Select the existing Native Storage or Native Preview shell');
 const nativeSwitch=nativePreview?'--rust-native-preview':'--rust-storage';
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
@@ -235,22 +236,27 @@ async function handoffWorkspace(){
     throw Error('The Rust runtime did not return a valid Workspace profile plan');
   }
   const russian=uiLanguage==='ru';
+  if(discardWorkspacePreparation&&!plan.preparation_pending){app.quit();return;}
   const answer=await dialog.showMessageBox({
     type:'question',title:'Kvalah',defaultId:1,cancelId:1,
     buttons:russian?['Разрешить','Отмена']:['Allow','Cancel'],
-    message:russian?'Разрешить Rust Workspace использовать сохранённую регистрацию?'
-      :'Allow Rust Workspace to use the saved registration?',
+    message:discardWorkspacePreparation
+      ?(russian?'Отменить незавершённую подготовку профиля?':'Discard the unfinished profile preparation?')
+      :(russian?'Разрешить Rust Workspace использовать сохранённую регистрацию?':'Allow Rust Workspace to use the saved registration?'),
     detail:[plan.device,plan.project,plan.endpoint,plan.pin,
       russian?'Ключ останется в системном хранилище. Rust Workspace откроет существующий профиль.'
         :'The key stays under system protection. Rust Workspace will open the existing profile.'].join('\n')
   });
   if(answer.response!==0){app.quit();return;}
   const identity=await nativeStorageIdentity(profile,true);
-  await handoffCommand(executable,['--prepare-registered-workspace',profile,mode,plan.plan],identity);
+  const operation=discardWorkspacePreparation?'--cancel-registered-preparation':'--prepare-registered-workspace';
+  await handoffCommand(executable,[operation,profile,mode,plan.plan],identity);
   await dialog.showMessageBox({
     type:'info',title:'Kvalah',
-    message:russian?'Профиль подготовлен. Выберите его в настройках Rust Workspace.'
-      :'Profile prepared. Select it in Rust Workspace Settings.'
+    message:discardWorkspacePreparation
+      ?(russian?'Незавершённая подготовка снята.':'The unfinished preparation was cleared.')
+      :(russian?'Квитанция сохранена. Проверьте системный ключ в настройках Rust Workspace.'
+        :'The receipt was saved. Check the system key in Rust Workspace Settings.')
   });
   app.quit();
 }

@@ -21,6 +21,24 @@ pub fn open(scope: &[u8; 32], envelope: &[u8]) -> io::Result<Zeroizing<Vec<u8>>>
     platform::open(scope, envelope)
 }
 
+/// Retire only the named credential of a proved, unpublished transaction.
+/// The caller supplies the original frame and owns the durable journal.
+pub fn discard_pending(scope: &[u8; 32], secret: &[u8]) -> io::Result<()> {
+    if secret.is_empty() || secret.len() > MAX_SECRET {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform::discard_pending(scope, secret)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // DPAPI returns an envelope and keeps no per-transaction item.
+        let _ = scope;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -112,6 +130,7 @@ mod platform {
 
     const SERVICE: &[u8] = b"org.kvalah.workspace.worker";
     const DUPLICATE_ITEM: i32 = -25299;
+    const ITEM_NOT_FOUND: i32 = -25300;
 
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
@@ -137,11 +156,12 @@ mod platform {
             item: *mut *mut c_void,
         ) -> i32;
         fn SecKeychainItemFreeContent(attributes: *mut c_void, data: *mut c_void) -> i32;
+        fn SecKeychainItemDelete(item: *mut c_void) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRelease(value: *mut c_void);
+        fn CFRelease(value: *const c_void);
     }
 
     struct Keychain(*mut c_void);
@@ -199,16 +219,24 @@ mod platform {
         }
     }
 
-    pub(super) fn open(scope: &[u8; 32], envelope: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-        if !envelope.is_empty() {
-            return Err(io::ErrorKind::InvalidData.into());
+    struct Item(*mut c_void);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: releases a retained Keychain item reference once.
+                unsafe { CFRelease(self.0) };
+            }
         }
+    }
+
+    fn find(scope: &[u8; 32]) -> io::Result<Option<(Item, Zeroizing<Vec<u8>>)>> {
         let keychain = Keychain::default_for_user()?;
         let account = account(scope);
         let mut length = 0;
         let mut password = ptr::null_mut();
-        // SAFETY: the named item is looked up only in this user's default
-        // keychain. Security.framework owns allocation of the returned bytes.
+        let mut item = Item(ptr::null_mut());
+        // SAFETY: only the specific service, account and default keychain
+        // are searched. Security.framework returns owned item and password outputs.
         let status = unsafe {
             SecKeychainFindGenericPassword(
                 keychain.0,
@@ -218,23 +246,48 @@ mod platform {
                 account.as_ptr(),
                 &mut length,
                 &mut password,
-                ptr::null_mut(),
+                &mut item.0,
             )
         };
+        if status == ITEM_NOT_FOUND {
+            return Ok(None);
+        }
         if status != 0 || password.is_null() {
             return Err(io::Error::other("Workspace key unavailable in Keychain"));
         }
         // SAFETY: successful lookup returned a mutable allocation of length bytes.
         let bytes = unsafe { slice::from_raw_parts_mut(password.cast::<u8>(), length as usize) };
-        let result = if bytes.is_empty() || bytes.len() > MAX_SECRET {
+        let result = if item.0.is_null() || bytes.is_empty() || bytes.len() > MAX_SECRET {
             Err(io::ErrorKind::InvalidData.into())
         } else {
-            Ok(Zeroizing::new(bytes.to_vec()))
+            Ok(Some((item, Zeroizing::new(bytes.to_vec()))))
         };
         bytes.zeroize();
         // SAFETY: releases the returned allocation after its last use.
         unsafe { SecKeychainItemFreeContent(ptr::null_mut(), password) };
         result
+    }
+
+    pub(super) fn open(scope: &[u8; 32], envelope: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+        if !envelope.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        find(scope)?.map(|(_, secret)| secret)
+            .ok_or_else(|| io::Error::other("Workspace key unavailable in Keychain"))
+    }
+
+    pub(super) fn discard_pending(scope: &[u8; 32], secret: &[u8]) -> io::Result<()> {
+        let Some((item, stored)) = find(scope)? else { return Ok(()) };
+        if stored.as_slice() != secret {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: the retained reference is to the exact item whose contents
+        // were checked. The OS enforces the item's existing access controls.
+        let status = unsafe { SecKeychainItemDelete(item.0) };
+        if status != 0 && status != ITEM_NOT_FOUND {
+            return Err(io::Error::other("could not retire the pending Workspace key"));
+        }
+        Ok(())
     }
 }
 

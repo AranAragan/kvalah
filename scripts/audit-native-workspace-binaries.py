@@ -77,13 +77,21 @@ def inspect(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--stage", choices=("input", "pre-sign", "signed-archive"), default="input")
+    parser.add_argument("--archive", type=Path)
     parser.add_argument("files", nargs="+", type=Path)
     arguments = parser.parse_args()
+    if (arguments.stage == "signed-archive") != (arguments.archive is not None):
+        parser.error("signed-archive requires --archive, which applies only to that stage")
     records = [inspect(path) for path in arguments.files]
-    report = {"format": "kvalah-binary-hygiene/1",
+    report = {"format": "kvalah-binary-hygiene/1", "stage": arguments.stage,
               "status": "FAIL" if any(r["counts"] for r in records) else "PASS",
               "method": "full bytes, ASCII and UTF-16LE, no matched text logged",
               "files": records}
+    if arguments.archive is not None:
+        with arguments.archive.open("rb") as stream:
+            report["archive"] = {"name": arguments.archive.name,
+                                 "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
     text = json.dumps(report, indent=2) + "\n"
     if arguments.report:
         arguments.report.write_text(text, encoding="utf-8")

@@ -1037,6 +1037,24 @@ impl DesktopCompute {
             }
         }
         let mut state = self.inner.lock().await;
+        if app.registered_workspace
+            && method == Method::POST
+            && let Some(expected) = input.get("expected_link")
+        {
+            let actual = state.preferences.participation.link.as_ref().map(|link| {
+                json!({"device_id":link.device_id,"project_id":link.project_id,
+                    "fingerprint":link.fingerprint,"endpoint":link.endpoint})
+            });
+            if actual.as_ref() != Some(expected) {
+                return Err(ApiError::blocked("PROFILE_AUTHORITY_CHANGED"));
+            }
+        }
+        if app.registered_workspace && method == Method::POST
+            && let Some(expected) = input.get("expected_consent")
+            && state.preferences.participation.consent_view()["current"] != *expected
+        {
+            return Err(ApiError::blocked("PROFILE_CONSENT_CHANGED"));
+        }
         let value = match (&method, route) {
             (&Method::GET, "state") => return self.snapshot(app, &state).await.map(ok),
             (&Method::POST, "feature") => {
@@ -1992,6 +2010,7 @@ fn worker_view(state: &Inner) -> Value {
         return Value::Null;
     };
     let observed = native.runtime.snapshot();
+    let sample = native.runtime.admission_sensors();
     let preferences = &state.preferences;
     let enabled = preferences.participation.enabled
         && !preferences.participation.paused
@@ -2009,8 +2028,16 @@ fn worker_view(state: &Inner) -> Value {
         "transfer_blocking_reason":observed.transfer_blocking_reason,
         "storage_admission":observed.storage_admission,
         "transfer_progress":observed.storage_delivery.as_ref().map(|report| json!({
-            "phase":report.phase,"durable_bytes":report.durable_bytes,"total_bytes":report.bytes
+            "phase":report.phase,"durable_bytes":report.durable_bytes,"total_bytes":report.bytes,
+            "assignment":report.id,"generation":report.generation,
+            "artifact_sha256":report.artifact,"grant_sequence":report.grant_sequence
         })),
+        "admission_sensors":{
+            "source":"worker_governor","ram_available_bytes":sample.ram_available_bytes,
+            "ram_observed_at_ms":sample.ram_observed_at,
+            "ram_age_ms":sample.ram_observed_at.and_then(|at|clock().checked_sub(at)),
+            "idle_seconds":sample.idle_s,"on_battery":sample.on_battery,"game":sample.game
+        },
         "compute_ready":ready,"compute_blocking_reason":observed.compute_blocking_reason,
         "delivery_ready":enabled && observed.delivery_ready,
         "ready":ready,"runtime_ready":observed.ready,"registration":observed.registration,

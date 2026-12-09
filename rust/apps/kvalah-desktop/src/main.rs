@@ -167,7 +167,8 @@ async fn main() -> io::Result<()> {
         }
         return http::serve_registered(Path::new(&path)).await;
     }
-    if first == "--registered-profile-plan" || first == "--prepare-registered-workspace" {
+    let discard_preparation = first == "--cancel-registered-preparation";
+    if first == "--registered-profile-plan" || first == "--prepare-registered-workspace" || discard_preparation {
         let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;
         let preview = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
             Some("storage") => false,
@@ -177,11 +178,11 @@ async fn main() -> io::Result<()> {
         if first == "--registered-profile-plan" && args.next().is_none() {
             return http::plan_registered(Path::new(&path), preview);
         }
-        if first == "--prepare-registered-workspace" {
+        if first == "--prepare-registered-workspace" || discard_preparation {
             let plan = args.next().and_then(|value| value.to_str()?.parse().ok())
                 .ok_or_else(|| io::Error::other("missing approved profile plan"))?;
             if args.next().is_none() {
-                return http::prepare_registered(Path::new(&path), plan, preview);
+                return http::prepare_registered(Path::new(&path), plan, preview, discard_preparation);
             }
         }
         return Err(io::Error::other("unexpected profile handoff argument"));

@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 enum Kind {
     Node,
     NativeStorage,
+    LocalStandalone,
 }
 
 #[derive(Deserialize)]
@@ -31,7 +32,8 @@ pub(in crate::http) struct ProfilePlan {
     credential: &'static str,
     registration: &'static str,
     writer: &'static str,
-    prepared_path: Option<std::path::PathBuf>,
+    verify_path: Option<std::path::PathBuf>,
+    handoff: super::registered::Inspection,
     storage_consent: Option<bool>,
     evaluation_consent: Option<bool>,
     paused: Option<bool>,
@@ -59,6 +61,23 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         return Err(invalid());
     }
     let root = Directory::open(path).map_err(bridge_error)?;
+    if selection.source == Some(Kind::LocalStandalone) {
+        if !crate::local_workspace::recognized(&root).map_err(bridge_error)? {
+            return Err(ApiError::blocked("PROFILE_LAYOUT_UNKNOWN"));
+        }
+        return Ok(ProfilePlan {
+            format: "kvalah-profile-assessment/1",
+            kind: Kind::LocalStandalone,
+            credential: "local_only",
+            registration: "local_only",
+            writer: "unverified",
+            verify_path: None,
+            handoff: super::registered::Inspection::default(),
+            storage_consent: None,
+            evaluation_consent: None,
+            paused: None,
+        });
+    }
     let native_path = if selection.source == Some(Kind::Node) {
         None
     } else if path.file_name().is_some_and(|name| name == "rust-storage") {
@@ -87,7 +106,8 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         credential: "missing",
         registration: "not_verified",
         writer: "unverified",
-        prepared_path: None,
+        verify_path: None,
+        handoff: super::registered::Inspection::default(),
         storage_consent: None,
         evaluation_consent: None,
         paused: None,
@@ -162,11 +182,12 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
             };
         }
     }
+    plan.handoff = super::registered::inspect(&directory);
     if plan.registration == "stored_identity_matches"
         && writer_guard.is_some()
-        && super::registered::prepared(&directory)
+        && plan.handoff.verification.is_some()
     {
-        plan.prepared_path = native_path;
+        plan.verify_path = native_path;
     }
     drop(writer_guard);
     Ok(plan)
@@ -274,7 +295,7 @@ mod tests {
         writer.try_lock().unwrap();
         let plan = select(Some(Kind::NativeStorage)).unwrap();
         assert_eq!(plan.writer, "busy_or_inaccessible");
-        assert!(plan.prepared_path.is_none());
+        assert!(plan.verify_path.is_none());
         drop(writer);
         assert_eq!(select(Some(Kind::NativeStorage)).unwrap().writer, "idle_at_inspection");
 

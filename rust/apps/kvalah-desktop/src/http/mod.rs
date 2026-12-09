@@ -384,6 +384,25 @@ async fn route(
             .await
             .map_err(|_| ApiError::internal())?
         }
+        (&Method::POST, "/api/workspace/profile-verify") if app.local_workspace => {
+            let request = serde_json::from_value(body(req).await?)
+                .map_err(|_| ApiError::bad("srv.badJson"))?;
+            tokio::task::spawn_blocking(move || {
+                compute::registered::verify(request)
+                    .map(|result| ok(json!(result)))
+                    .map_err(|error| {
+                        let code = match error.to_string().as_str() {
+                            "PROFILE_WRITER_BUSY" => "PROFILE_WRITER_BUSY",
+                            "PROFILE_WORKER_BUSY" => "PROFILE_WORKER_BUSY",
+                            "PROFILE_APPROVAL_STALE" => "PROFILE_APPROVAL_STALE",
+                            _ => "PROFILE_VERIFICATION_UNAVAILABLE",
+                        };
+                        ApiError::blocked(code)
+                    })
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+        }
         (&Method::GET, "/api/workspace/host") => {
             let activity = kvalah_platform::host_activity();
             let at = clock();
@@ -706,9 +725,9 @@ pub(crate) fn plan_registered(profile: &Path, preview: bool) -> io::Result<()> {
 }
 
 pub(crate) fn prepare_registered(
-    profile: &Path, plan: kvalah_core::Sha256Digest, preview: bool,
+    profile: &Path, plan: kvalah_core::Sha256Digest, preview: bool, discard: bool,
 ) -> io::Result<()> {
-    compute::registered::prepare(profile, plan, preview)
+    compute::registered::prepare(profile, plan, preview, discard)
 }
 
 async fn serve_mode(

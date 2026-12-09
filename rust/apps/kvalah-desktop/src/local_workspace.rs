@@ -7,6 +7,10 @@ use std::{
 const MARKER: &str = ".kvalah-workspace";
 const FORMAT: &[u8] = b"kvalah-local-chat/1\n";
 
+pub fn recognized(dir: &Directory) -> kvalah_core::Result<bool> {
+    Ok(dir.read(MARKER, 256)?.as_deref() == Some(FORMAT))
+}
+
 pub fn open(root: &Path) -> io::Result<PathBuf> {
     if !root.is_absolute() {
         return Err(io::Error::other("an absolute local workspace is required"));

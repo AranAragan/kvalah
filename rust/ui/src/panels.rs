@@ -50,6 +50,17 @@ fn Models() -> Element {
     let mut state = use_context::<State>();
     let names = state.models.read();
     let error = state.model_error.read();
+    let gguf = use_resource(move || async move {
+        let api = state.api.read().clone();
+        if let Some(api) = api {
+            api.get::<Value>("/api/devices/gguf", &[]).await
+                .map(|report| report["models"].as_array().cloned().unwrap_or_default())
+                .map_err(|error| error.detail)
+        } else {
+            Ok(Vec::new())
+        }
+    });
+    let local_models = gguf.read();
     rsx! {
         div { class:"cards",
             if let Some(error)=error.as_ref() {
@@ -66,6 +77,23 @@ fn Models() -> Element {
                     button {class:"secondary",disabled:state.live.read().is_some(),
                         onclick:{let name=name.clone();move |_|{state.model.set(name.clone());state.page.set(Page::Chat);}},
                         "Использовать в чате"}
+                }
+            }
+            article {class:"card",
+                h3 {"Файлы GGUF в хранилище профиля"}
+                match local_models.as_ref() {
+                    Some(Ok(models)) if models.is_empty() => rsx! {p {"В хранилище нет обнаруженных моделей."}},
+                    Some(Ok(models)) => rsx! {
+                        ul {
+                            for (index, model) in models.iter().take(64).enumerate() {
+                                li {key:"{index}",
+                                    "{model[\"name\"].as_str().unwrap_or_default()} · {gib(model[\"size\"].as_u64().unwrap_or_default())} ГиБ"
+                                }
+                            }
+                        }
+                    },
+                    Some(Err(_)) => rsx! {p {role:"alert","Хранилище моделей временно недоступно."}},
+                    None => rsx! {p {"Ищем модели…"}},
                 }
             }
         }
@@ -129,29 +157,50 @@ fn RegisteredWorker(show_controls: bool) -> Element {
     let mut stale = use_signal(|| false);
     let mut action_pending = use_signal(|| false);
     let mut action_error = use_signal(|| false);
+    let mut command_generation = use_signal(|| 0u64);
     let caps = state.session.read().capabilities.clone();
     use_future(move || async move {
         loop {
-            if let Some(api) = state.local() {
-                match api.get::<Value>("/api/compute/v2/state", &[]).await {
-                    Ok(value) => { status.set(Some(value)); stale.set(false); }
-                    Err(_) => stale.set(true),
+            if let Some(api) = state.local()
+                && !*action_pending.peek()
+            {
+                let generation = *command_generation.peek();
+                let result = api.get::<Value>("/api/compute/v2/state", &[]).await;
+                if generation == *command_generation.peek() {
+                    match result {
+                        Ok(value) => { status.set(Some(value)); stale.set(false); }
+                        Err(_) => stale.set(true),
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
-    let mut update = move |route: &'static str| {
+    let mut update = move |route: &'static str, mut data: Value, expected: Option<Value>| {
         let Some(api) = state.local() else { return };
+        if *action_pending.peek() { return; }
+        let live_link = status.peek().as_ref().and_then(expected_link);
+        if expected.is_some() && live_link != expected {
+            action_error.set(true);
+            return;
+        }
+        if let Some(link) = live_link {
+            data["expected_link"] = link;
+        }
         action_pending.set(true);
+        let generation = command_generation.peek().saturating_add(1);
+        command_generation.set(generation);
         spawn(async move {
-            let change = api.post::<Value>(&format!("/api/compute/v2/{route}"), &json!({})).await;
-            action_error.set(change.is_err());
-            if let Ok(value)=api.get::<Value>("/api/compute/v2/state",&[]).await {
-                status.set(Some(value));
-                stale.set(false);
+            let change = api.post::<Value>(&format!("/api/compute/v2/{route}"), &data).await;
+            let polled = api.get::<Value>("/api/compute/v2/state",&[]).await;
+            if generation == *command_generation.peek() {
+                action_error.set(change.is_err());
+                match polled {
+                    Ok(value) => { status.set(Some(value)); stale.set(false); }
+                    Err(_) => stale.set(true),
+                }
+                action_pending.set(false);
             }
-            action_pending.set(false);
         });
     };
     let snapshot = status.read();
@@ -162,54 +211,122 @@ fn RegisteredWorker(show_controls: bool) -> Element {
             if let Some(value) = snapshot.as_ref() {
                 if value["feature_enabled"] != true {
                     p {"Участие в Compute выключено."}
+                    if show_controls {
+                        button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                            onclick:move |_|update("feature",json!({"enabled":true}),None),
+                            "Включить Compute"}
+                    }
                 } else {
                     if let Some(device)=value["link"]["device_id"].as_str() { p {"{device}"} }
                     if let Some(endpoint)=value["link"]["endpoint"].as_str() { p {"{endpoint}"} }
                     p {
-                        if value["worker"]["connection_ready"]==true {
-                            "Координатор на связи"
-                        } else if value["manual_pause"]==true {
+                        if value["manual_pause"]==true {
                             "Участие приостановлено"
                         } else if value["consent"]["current"].is_null() {
-                            "Требуется согласие на участие"
+                            if consent_revoked(value) {"Согласие отозвано."} else {"Требуется согласие на участие."}
+                        } else if value["worker"]["connection_ready"]==true {
+                            "Координатор на связи"
+                        } else if value["worker"]["last_heartbeat_at_ms"].is_null()
+                            && value["worker"]["last_error"].is_null()
+                            && !value["worker"].is_null()
+                        {
+                            "Ожидаем первое подтверждение связи"
                         } else {
-                            "Свежая связь с координатором не подтверждена"
+                            "Координатор недоступен. Worker восстанавливает связь."
                         }
                     }
                     if let Some(heartbeat)=value["worker"]["last_heartbeat_at_ms"].as_u64() {
-                        p {"Последний heartbeat — {heartbeat} мс Unix"}
+                        p {"Последний подтверждённый heartbeat · {age_seconds(heartbeat)} с назад"}
                     }
-                    if !show_controls {
-                        for (role, label, supported) in [
-                            ("storage", "Передача данных", caps.storage_transfer),
-                            ("evaluation", "Evaluation", caps.evaluation),
-                            ("delivery", "Доставка результатов", caps.delivery),
-                        ] {
-                            p { key:"{role}", "{label} · {role_status(&value[\"roles\"][role], supported)}" }
+                    for (role, label, supported) in [
+                        ("storage", "Передача данных", caps.storage_transfer),
+                        ("evaluation", "Оценка", caps.evaluation),
+                        ("delivery", "Доставка результатов", caps.delivery),
+                    ] {
+                        p { key:"{role}", "{label} · {role_status(&value[\"roles\"][role], supported)}" }
+                    }
+                    if let Some(bytes)=value["worker"]["admission_sensors"]["ram_available_bytes"].as_u64()
+                        && let Some(age)=value["worker"]["admission_sensors"]["ram_age_ms"].as_u64()
+                    {
+                        p {"Оценка Worker · свободно {gib(bytes)} ГиБ · замер {age / 1000} с назад"}
+                    }
+                    if let Some(progress)=value["worker"]["transfer_progress"].as_object()
+                        && let (Some(durable),Some(total))=(progress.get("durable_bytes").and_then(Value::as_u64),
+                                                           progress.get("total_bytes").and_then(Value::as_u64))
+                    {
+                        p {role:"status","Передача · подтверждено {durable} из {total} Б"}
+                        if progress.get("phase").and_then(Value::as_str)==Some("committed")
+                            && let Some(digest)=progress.get("artifact_sha256").and_then(Value::as_str)
+                        {
+                            p {role:"status","Координатор подтвердил завершение · SHA-256 {digest}"}
+                            if let Some(assignment)=progress.get("assignment").and_then(Value::as_str)
+                                && let Some(generation)=progress.get("generation").and_then(Value::as_u64)
+                            {
+                                p {"Задание {assignment} · поколение {generation}"}
+                            }
                         }
+                    }
+                    if show_controls && caps.storage_transfer
+                        && value["roles"]["storage"]["consented"]!=true
+                        && value["consent"]["current"]["scopes"]["compute"]!=true
+                        && let (Some(authority),Some(terms))=(expected_link(value),
+                            value["consent"]["text"]["text_revision"].as_str())
+                    {
+                        button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                            onclick:{
+                                let details=storage_consent_details(&authority);
+                                let consent=json!({"project_id":authority["project_id"],"text_revision":terms,
+                                    "compute":false,"prepare":false,"storage_delivery":true,
+                                    "evaluation":value["roles"]["evaluation"]["consented"]==true,
+                                    "expected_consent":value["consent"]["current"]});
+                                move |_|{
+                                    let details=details.clone();
+                                    let consent=consent.clone();
+                                    let authority=authority.clone();
+                                    spawn(async move {
+                                        if rfd::AsyncMessageDialog::new().set_title("Разрешение на передачу данных")
+                                            .set_description(details).set_buttons(rfd::MessageButtons::YesNo).show().await
+                                            == rfd::MessageDialogResult::Yes
+                                        {
+                                            update("consent/accept",consent,Some(authority));
+                                        }
+                                    });
+                                }
+                            },"Разрешить задания передачи"}
                     }
                     if show_controls && !value["consent"]["current"].is_null() {
                         div {class:"row-actions",
+                            if value["participation"]!=true {
+                                button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                                    onclick:move |_|update("participation",json!({"enabled":true}),None),
+                                    "Включить участие"}
+                            }
                             button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
-                                onclick:move |_| update("link/refresh"),"Обновить связь"}
+                                onclick:move |_| update("link/refresh",json!({}),None),"Обновить связь"}
                             button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
                                 onclick:{
                                     let operation=if value["manual_pause"]==true {"resume"} else {"pause"};
-                                    move |_| update(operation)
+                                    move |_| update(operation,json!({}),None)
                                 },
                                 if value["manual_pause"]==true {"Возобновить участие"} else {"Приостановить участие"}
                             }
                             button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
-                                onclick:move |_|{
-                                    spawn(async move {
-                                        if rfd::AsyncMessageDialog::new().set_title("Kvalah")
-                                            .set_description("Отозвать согласие на участие этого устройства?")
-                                            .set_buttons(rfd::MessageButtons::YesNo).show().await
-                                            == rfd::MessageDialogResult::Yes
-                                        {
-                                            update("consent/revoke");
-                                        }
-                                    });
+                                onclick:{
+                                    let expected=expected_link(value);
+                                    let consent=value["consent"]["current"].clone();
+                                    move |_|{
+                                        let expected=expected.clone();
+                                        let consent=consent.clone();
+                                        spawn(async move {
+                                            if rfd::AsyncMessageDialog::new().set_title("Kvalah")
+                                                .set_description("Отозвать согласие на участие этого устройства?")
+                                                .set_buttons(rfd::MessageButtons::YesNo).show().await
+                                                == rfd::MessageDialogResult::Yes
+                                            {
+                                                update("consent/revoke",json!({"expected_consent":consent}),expected);
+                                            }
+                                        });
+                                    }
                                 },"Отозвать согласие"}
                         }
                     }
@@ -222,6 +339,42 @@ fn RegisteredWorker(show_controls: bool) -> Element {
     }
 }
 
+fn expected_link(value: &Value) -> Option<Value> {
+    let link=&value["link"];
+    Some(json!({
+        "device_id":link["device_id"].as_str()?,
+        "project_id":link["project_id"].as_str()?,
+        "fingerprint":link["fingerprint"].as_str()?,
+        "endpoint":link["endpoint"].as_str()?,
+    }))
+}
+
+fn storage_consent_details(link: &Value) -> String {
+    format!("Разрешить этому координатору назначать подписанные задания передачи? Governor продолжит применять действующие ограничения ресурсов и сети.\n\nПроект {}\n{}\nОтпечаток {}",
+        link["project_id"].as_str().unwrap_or_default(),
+        link["endpoint"].as_str().unwrap_or_default(),
+        link["fingerprint"].as_str().unwrap_or_default())
+}
+
+fn consent_revoked(value: &Value) -> bool {
+    value["consent"]["history"].as_array().is_some_and(|history| {
+        history.iter().rev().find(|row| row["device_id"]==value["link"]["device_id"]
+            && row["project_id"]==value["link"]["project_id"]
+            && row["fingerprint"]==value["link"]["fingerprint"])
+            .is_some_and(|row| row["revoked_at"].is_u64())
+    })
+}
+
+fn age_seconds(at: u64) -> u64 {
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs();
+    now.saturating_sub(at/1000)
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.2}",bytes as f64 / (1u64<<30) as f64)
+}
+
 fn role_status(role: &Value, supported: bool) -> &'static str {
     if !supported {
         "недоступно в этой сборке"
@@ -232,7 +385,15 @@ fn role_status(role: &Value, supported: bool) -> &'static str {
     } else if role["configured"] != true {
         "требуется настройка"
     } else {
-        "допуск пока не подтверждён"
+        match role["reason"].as_str() {
+            Some("user_active") => "ожидает простоя устройства",
+            Some("coordinator_offline") => "ожидает связи с координатором",
+            Some("manual_pause") => "приостановлено вручную",
+            Some("low_memory" | "memory_pressure" | "memory_warning" | "STORAGE_PAYLOAD_MEMORY") => "мало свободной памяти",
+            Some("sensor_unavailable_memory" | "sensor_unavailable_idle" | "sensor_unavailable_game" | "sensor_unavailable_power") => "недоступен системный датчик",
+            Some("TRAFFIC_CAP" | "traffic_cap") => "достигнут лимит трафика",
+            _ => "допуск пока не подтверждён",
+        }
     }
 }
 
@@ -415,17 +576,34 @@ struct ProfileAssessment {
     kind: String,
     writer: String,
     credential: String,
-    prepared_path: Option<std::path::PathBuf>,
+    verify_path: Option<std::path::PathBuf>,
+    handoff: ProfileHandoff,
     registration: String,
     storage_consent: Option<bool>,
     evaluation_consent: Option<bool>,
     paused: Option<bool>,
 }
 
+#[derive(serde::Deserialize)]
+struct ProfileHandoff {
+    record_present: bool,
+    binding_verified: bool,
+    preparation_pending: bool,
+    verification: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileVerification {
+    credential_open_verified: bool,
+    service_open_ready: bool,
+    error: Option<String>,
+}
+
 #[component]
 fn ProfilePlan() -> Element {
     let state = use_context::<State>();
     let mut report = use_signal(|| None::<ProfileAssessment>);
+    let mut verified = use_signal(|| None::<ProfileVerification>);
     let mut pending = use_signal(|| false);
     let mut error = use_signal(|| None::<&'static str>);
     let mut source = use_signal(|| "native_storage".to_owned());
@@ -434,9 +612,10 @@ fn ProfilePlan() -> Element {
             summary {"Открыть существующий профиль"}
             label {"Источник"
                 select {class:"select",value:"{source}",disabled:*pending.read(),
-                    onchange:move |event| {source.set(event.value());report.set(None);error.set(None);},
-                    option {value:"native_storage","Native Storage · Rust Worker"}
+                    onchange:move |event| {source.set(event.value());report.set(None);verified.set(None);error.set(None);},
+                    option {value:"native_storage","Native Storage / Evaluation Preview"}
                     option {value:"node","Electron · Compute v2"}
+                    option {value:"local_standalone","Отдельный локальный профиль"}
                 }
             }
             button {class:"secondary",disabled:*pending.read(),
@@ -448,6 +627,7 @@ fn ProfilePlan() -> Element {
                         if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
                             error.set(None);
                             report.set(None);
+                            verified.set(None);
                             match api.post("/api/workspace/profile-plan", &json!({"path":folder.path(),"source":selected})).await {
                                 Ok(value) => report.set(Some(value)),
                                 Err(problem) => error.set(Some(if problem.is("PROFILE_LAYOUT_AMBIGUOUS") {
@@ -467,16 +647,24 @@ fn ProfilePlan() -> Element {
             }
             if let Some(plan) = report.read().as_ref() {
                 div {role:"status",
-                    p { if plan.kind == "native_storage" {"Профиль Native Storage"} else {"Профиль действующей оболочки"} }
+                    p {
+                        match plan.kind.as_str() {
+                            "native_storage" => "Зарегистрированный профиль Rust Worker",
+                            "local_standalone" => "Локальный профиль чата и Agent",
+                            _ => "Профиль действующей оболочки Electron",
+                        }
+                    }
                     p { match plan.credential.as_str() {
                         "os_sealed" => "Сохранён защищённый ключ Worker.",
                         "unsealed" => "Ключ Worker сохранён без системной защиты.",
+                        "local_only" => "Этот профиль использует локальную историю и настройки провайдера.",
                         _ => "Ключ Worker отсутствует.",
                     } }
                     p { match plan.registration.as_str() {
                         "stored_identity_matches" => "Сохранённая регистрация соответствует ключу и pin координатора.",
                         "stored_identity_mismatch" => "Данные регистрации, ключа или pin различаются.",
                         "enrollment_missing" => "Запись регистрации отсутствует.",
+                        "local_only" => "Регистрация Worker для этого профиля не требуется.",
                         _ => "Регистрация ждёт проверки через действующую оболочку.",
                     } }
                     if plan.writer == "busy_or_inaccessible" {
@@ -485,7 +673,29 @@ fn ProfilePlan() -> Element {
                     if plan.storage_consent == Some(true) { p {"Согласие на Storage сохранено."} }
                     if plan.evaluation_consent == Some(true) { p {"Согласие на Evaluation сохранено."} }
                     if plan.paused == Some(true) { p {"Участие приостановлено."} }
-                    if let Some(path) = plan.prepared_path.clone() {
+                    if plan.handoff.preparation_pending && !plan.handoff.record_present {
+                        p {"Подготовка прервалась. Продолжите или отмените её в прежней оболочке Native Storage."}
+                    }
+                    if plan.handoff.record_present && !plan.handoff.binding_verified {
+                        p {role:"alert","Квитанция переноса повреждена или относится к другой регистрации."}
+                    }
+                    if let Some(result)=verified.read().as_ref() {
+                        if result.credential_open_verified {
+                            p {"Доступ к системному ключу и владение им подтверждены."}
+                        }
+                        if let Some(code)=result.error.as_deref() {
+                            p {role:"alert",
+                                match code {
+                                    "PROFILE_SYSTEM_KEY_UNAVAILABLE" => "Системное хранилище не открыло ключ профиля.",
+                                    "PROFILE_WORKSPACE_UNAVAILABLE" => "Рабочая папка профиля недоступна.",
+                                    _ => "Хранилище не подтвердило владение ключом регистрации.",
+                                }
+                            }
+                        }
+                    }
+                    if verified.read().as_ref().is_some_and(|result| result.service_open_ready)
+                        && let Some(path) = plan.verify_path.clone()
+                    {
                         button {class:"secondary",
                             onclick:move |_|{
                                 let opened=std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
@@ -493,9 +703,38 @@ fn ProfilePlan() -> Element {
                                     .arg("--registered-profile").arg(&path).spawn());
                                 if opened.is_err() {error.set(Some("Не удалось запустить Rust Workspace с выбранным профилем."));}
                             },"Подключить профиль в новом окне"}
-                    } else if plan.kind=="native_storage" {
+                    } else if let (Some(path), Some(verification)) =
+                        (plan.verify_path.clone(), plan.handoff.verification.clone())
+                    {
+                        button {class:"secondary", disabled:*pending.read(),
+                            onclick:move |_|{
+                                let Some(api)=state.local() else { return };
+                                let path=path.clone();
+                                let verification=verification.clone();
+                                error.set(None);
+                                pending.set(true);
+                                spawn(async move {
+                                    match api.post("/api/workspace/profile-verify",
+                                        &json!({"path":path,"verification":verification})).await
+                                    {
+                                        Ok(value)=>verified.set(Some(value)),
+                                        Err(problem)=>{
+                                            verified.set(None);
+                                            error.set(Some(if problem.is("PROFILE_WRITER_BUSY") || problem.is("PROFILE_WORKER_BUSY") {
+                                                "Профиль занят. Закройте прежний Worker и повторите проверку."
+                                            } else if problem.is("PROFILE_APPROVAL_STALE") {
+                                                "Профиль изменился. Выберите папку повторно."
+                                            } else {
+                                                "Проверка ключа прервалась. Проверьте доступ к системному хранилищу."
+                                            }));
+                                        }
+                                    }
+                                    pending.set(false);
+                                });
+                            },"Проверить системный ключ"}
+                    } else if plan.kind=="native_storage" && !plan.handoff.record_present {
                         p {"Подтвердите перенос ключа в прежней оболочке Native Storage. После её закрытия снова проверьте профиль."}
-                    } else {
+                    } else if plan.kind=="node" {
                         p {"Профиль Compute v2 пока открывается в действующей оболочке Electron."}
                     }
                 }

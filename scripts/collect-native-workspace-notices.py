@@ -9,6 +9,30 @@ import tomllib
 from pathlib import Path
 
 
+def collect_webview2(registry, supplementary, output):
+    sdk_label = "Microsoft.Web.WebView2-1.0.3650.58"
+    sdk = supplementary / sdk_label
+    provenance = (sdk / "SDK-PROVENANCE.json").read_bytes()
+    proof = json.loads(provenance)
+    library = (registry / proof["crate"] / "x64/WebView2LoaderStatic.lib").read_bytes()
+    if hashlib.sha256(library).hexdigest() != proof["local_static_lib_sha256"]:
+        raise ValueError("locked WebView2 x64 loader differs from the verified Microsoft SDK")
+    target = output / sdk_label
+    target.mkdir()
+    for name in ("LICENSE.txt", "NOTICE.txt"):
+        data = (sdk / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != proof["notices"][name]:
+            raise ValueError(f"WebView2 SDK notice bytes differ: {name}")
+        (target / name).write_bytes(data)
+    (target / "SDK-PROVENANCE.json").write_bytes(provenance)
+    return {
+        "version": proof["version"],
+        "distribution": "x64 loader statically linked in Kvalah.exe",
+        "local_library_sha256": proof["local_static_lib_sha256"],
+        "notices": proof["notices"],
+    }
+
+
 def main():
     source, registry, output, *graphs = [Path(arg).resolve() for arg in sys.argv[1:]]
     output.mkdir()
@@ -86,6 +110,16 @@ def main():
     unresolved = [key for key, entry in inventory.items() if not entry["notices"]]
     report = {"packages": inventory, "missing_notice_text": unresolved,
               "native_components": ["Microsoft WebView2 Loader (Windows)", "WKWebView (macOS system)"]}
+    if "webview2-com-sys-0.38.2" in inventory:
+        sdk = collect_webview2(registry, supplementary, output)
+        report["native_sdk_evidence"] = {"Microsoft.Web.WebView2": sdk}
+        components.append({
+            "type": "library", "name": "Microsoft.Web.WebView2", "version": sdk["version"],
+            "licenses": [{"expression": "BSD-3-Clause"}],
+            "purl": f"pkg:nuget/Microsoft.Web.WebView2@{sdk['version']}",
+            "hashes": [{"alg": "SHA-256", "content": sdk["local_library_sha256"]}],
+            "properties": [{"name": "kvalah:artifact", "value": "build/native/x64/WebView2LoaderStatic.lib"}],
+        })
     (output / "dependencies.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (output / "SBOM.cdx.json").write_text(json.dumps({
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
@@ -98,9 +132,11 @@ def main():
     for key, entry in inventory.items():
         filenames = ", ".join(sorted(entry["notices"])) or "upstream text pending"
         text.append(f"| {key} | {entry['license'] or 'unresolved'} | {filenames} |")
-    text.extend(["", "Windows includes the statically linked WebView2 loader code.",
-        "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors.",
-        "The linked SDK's redistribution conditions require separate verification.", ""])
+    text.extend(["", "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors."])
+    if "native_sdk_evidence" in report:
+        text.extend(["Windows includes the statically linked WebView2 1.0.3650.58 x64 loader.",
+            "The Microsoft.Web.WebView2-1.0.3650.58 directory contains the matching SDK license and notices."])
+    text.append("")
     (output / "THIRD_PARTY_NOTICES.md").write_text("\n".join(text), encoding="utf-8")
     print(json.dumps({"packages": len(inventory), "notice_texts_missing": unresolved}))
 

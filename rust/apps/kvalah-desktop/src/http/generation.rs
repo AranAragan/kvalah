@@ -479,28 +479,14 @@ pub fn start(
             }
             write_profile.finished("terminal_persistence", persistence);
             (version, persisted, journaled)
-        }).await;
-        let (version, persisted, journaled) = match publication {
-            Ok(state) => state,
-            Err(error) => {
-                eprintln!("Desktop terminal publication task ended: {}", if error.is_cancelled() {
-                    "cancelled"
-                } else {
-                    "panicked"
-                });
-                let version = history::revision(&chat);
-                let writer = Arc::clone(&app);
-                let write_chat = Arc::clone(&chat);
-                let parent_revision = acknowledged.clone();
-                let pending_revision = version.clone();
-                let journaled = tokio::task::spawn_blocking(move || {
-                    // A publication may have succeeded before the task ended.
-                    // Retry only the journal. Explicit recovery checks the final bytes.
-                    history::stash_terminal(&writer, &write_chat, &pending_revision, Some(&parent_revision))
-                }).await.unwrap_or(false);
-                (version, false, journaled)
-            }
-        };
+        });
+        let writer = Arc::clone(&app);
+        let fallback_revision = acknowledged.clone();
+        let (version, persisted, journaled) = terminal_result(
+            publication, Arc::clone(&chat), move |record, revision| {
+                history::stash_terminal(&writer, record, revision, Some(&fallback_revision))
+            },
+        ).await;
         let durable = if persisted { version.clone() } else { acknowledged };
         let view = {
             let mut runtime = app.runtime.lock().expect("Desktop state");
@@ -545,6 +531,59 @@ pub fn start(
         send_terminal(&send, event).await;
     });
     Ok(response)
+}
+
+async fn terminal_result(
+    publication: tokio::task::JoinHandle<(String, bool, bool)>,
+    record: Arc<Value>,
+    stash: impl FnOnce(&Value, &str) -> bool + Send + 'static,
+) -> (String, bool, bool) {
+    match publication.await {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("Desktop terminal publication task ended: {}", if error.is_cancelled() {
+                "cancelled"
+            } else {
+                "panicked"
+            });
+            let version = history::revision(&record);
+            let pending = version.clone();
+            // The first task may already have published. Only retry the
+            // journal here. Explicit recovery checks the final bytes.
+            let journaled = tokio::task::spawn_blocking(move || stash(&record, &pending))
+                .await
+                .unwrap_or(false);
+            (version, false, journaled)
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_publication_panic_defers_ack_and_preserves_a_recoverable_record() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = super::Directory::open(scratch.path()).unwrap();
+    let record = Arc::new(json!({"id":"fixture","messages":[{"role":"assistant","content":"Ответ"}]}));
+    let bytes = serde_json::to_vec(&*record).unwrap();
+    let expected = history::revision(&record);
+    let primary = tokio::task::spawn_blocking(|| panic!("publication fault"));
+    let (version, persisted, journaled) = terminal_result(
+        primary, Arc::clone(&record), move |record, version| {
+            assert_eq!(version, history::revision(record));
+            dir.create("pending.json", &serde_json::to_vec(record).unwrap()).is_ok()
+        },
+    ).await;
+    assert_eq!(version, expected);
+    assert!(!persisted && journaled);
+    assert_eq!(std::fs::read(scratch.path().join("pending.json")).unwrap(), bytes);
+
+    let dir = super::Directory::open(scratch.path()).unwrap();
+    let publication = tokio::task::spawn_blocking(|| panic!("publication fault"));
+    let (_, persisted, journaled) = terminal_result(
+        publication, Arc::clone(&record), move |_, _| dir.create("pending.json", b"different").is_ok(),
+    ).await;
+    assert!(!persisted && !journaled);
+    assert_eq!(std::fs::read(scratch.path().join("pending.json")).unwrap(), bytes);
+    assert_eq!(record["messages"][0]["content"], "Ответ");
 }
 
 fn messages(chat: &mut Value) -> &mut Vec<Value> {
