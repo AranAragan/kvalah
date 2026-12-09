@@ -61,6 +61,18 @@ def main():
             if git_blob != proof["git_blob_sha1"]:
                 raise ValueError(f"upstream notice bytes differ: {package_id}/{relative}")
             add(relative, data, proof["origin"], git_blob)
+        if not notices and version == "0.7.10":
+            vcs = crate / ".cargo_vcs_info.json"
+            origin = package.get("repository", "").lower().rstrip("/")
+            upstream = "https://github.com/dioxuslabs/dioxus"
+            if (
+                (origin == upstream or origin.startswith(upstream + "/tree/"))
+                and vcs.is_file()
+                and json.loads(vcs.read_text(encoding="utf-8"))["git"]["sha1"]
+                    == "57d6794ad60b949e5bd8aa282f6f8c3dc97a365e"
+            ):
+                for notice in sorted((source / "rust/ui/vendor/dioxus-desktop").glob("LICENSE-*")):
+                    add(notice.name, notice.read_bytes(), "dioxus-0.7.10-upstream-root")
         license_id = package.get("license", "").replace("MIT/Apache-2.0", "MIT OR Apache-2.0")
         inventory[package_id] = {"license": license_id or declared, "notices": notices}
         component = {"type": "library", "name": name, "version": version,
