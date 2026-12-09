@@ -25,7 +25,16 @@ elif [[ "$mode" != candidate ]]; then
 fi
 
 [[ -d "$notices" && -s "$provenance" ]]
+python=${KVALAH_PACKAGE_PYTHON:-python3}
 mkdir "$output"
+audit_inputs=("$ui" "$service")
+for binary in "$ui" "$service"; do
+  for symbols in "$binary.dSYM"/Contents/Resources/DWARF/*; do
+    if [[ -f "$symbols" ]]; then audit_inputs+=("$symbols"); fi
+  done
+done
+"$python" "$source_root/scripts/audit-native-workspace-binaries.py" \
+  --report "$output/macos-binary-hygiene.json" "${audit_inputs[@]}"
 bundle="$output/Kvalah Workspace.app"
 executable="$bundle/Contents/MacOS"
 resources="$bundle/Contents/Resources"
@@ -38,7 +47,8 @@ install -m 644 "$source_root/LICENSE" "$resources/LICENSE"
 mkdir -p "$resources/historical-licenses/kvalah"
 install -m 644 "$source_root/LICENSE-MIT" "$resources/historical-licenses/kvalah/LICENSE-MIT"
 install -m 644 "$provenance" "$resources/build-source.json"
-printf '{"version":"0.10.0","channel":"%s","runtime":"local_chat"}\n' "$mode" >"$resources/package.json"
+install -m 644 "$output/macos-binary-hygiene.json" "$resources/BINARY-HYGIENE.json"
+printf '{"version":"0.10.0","channel":"%s","runtime":"rust_workspace"}\n' "$mode" >"$resources/package.json"
 cat >"$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -48,7 +58,7 @@ cat >"$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Kvalah Workspace</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.10.0</string>
-<key>CFBundleVersion</key><string>8</string>
+<key>CFBundleVersion</key><string>9</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

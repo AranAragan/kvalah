@@ -15,6 +15,7 @@ mod onboarding;
 mod participation;
 mod preparation;
 pub(super) mod profile_plan;
+pub(super) mod registered;
 mod reports;
 mod smoke;
 mod transfer;
@@ -677,6 +678,23 @@ impl DesktopCompute {
         })
     }
 
+    pub(super) async fn workspace_capabilities(&self, registered: bool) -> Value {
+        let mut capabilities = json!({
+            "chat":true,"agent":true,"local_provider":true,"history":true,
+            "enrollment":false,"remote_execution":false,"storage_transfer":false,
+            "delivery":false,"evaluation":false,"training":false
+        });
+        if registered {
+            let state = self.inner.lock().await;
+            let participation = &state.preferences.participation;
+            capabilities["enrollment"] = json!(participation.link.is_some());
+            capabilities["storage_transfer"] = json!(true);
+            capabilities["delivery"] = json!(self.evaluation_preview());
+            capabilities["evaluation"] = json!(self.evaluation_preview());
+        }
+        capabilities
+    }
+
     pub async fn shutdown(&self) -> io::Result<()> {
         let mut inner = self.inner.lock().await;
         inner.cancel_setup();
@@ -1002,6 +1020,12 @@ impl DesktopCompute {
                 ) if self.evaluation_preview() => (),
                 _ => return Err(blocked()),
             }
+        }
+        if app.registered_workspace
+            && method == Method::POST
+            && matches!(route, "link/pair" | "onboarding/join" | "link/forget")
+        {
+            return Err(ApiError::blocked("PROFILE_AUTHORITY_CHANGE_REQUIRES_LEGACY"));
         }
         if method == Method::POST {
             match route {

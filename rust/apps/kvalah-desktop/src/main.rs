@@ -160,6 +160,32 @@ async fn main() -> io::Result<()> {
         let data = local_workspace::open(Path::new(&path))?;
         return http::serve_local(&data).await;
     }
+    if first == "--registered-workspace" {
+        let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected registered workspace argument"));
+        }
+        return http::serve_registered(Path::new(&path)).await;
+    }
+    if first == "--registered-profile-plan" || first == "--prepare-registered-workspace" {
+        let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;
+        let preview = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("storage") => false,
+            Some("evaluation-preview") => true,
+            _ => return Err(io::Error::other("select the existing Native shell mode")),
+        };
+        if first == "--registered-profile-plan" && args.next().is_none() {
+            return http::plan_registered(Path::new(&path), preview);
+        }
+        if first == "--prepare-registered-workspace" {
+            let plan = args.next().and_then(|value| value.to_str()?.parse().ok())
+                .ok_or_else(|| io::Error::other("missing approved profile plan"))?;
+            if args.next().is_none() {
+                return http::prepare_registered(Path::new(&path), plan, preview);
+            }
+        }
+        return Err(io::Error::other("unexpected profile handoff argument"));
+    }
     #[cfg(unix)]
     if first == "guard-sidecar" {
         let program = args

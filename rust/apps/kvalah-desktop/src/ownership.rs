@@ -431,6 +431,18 @@ fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
     Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"))
 }
 
+pub fn lock_quiescent(dir: &Directory) -> io::Result<std::fs::File> {
+    let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
+    lock.try_lock().map_err(|_| resource_busy())?;
+    let fence = load(dir)?;
+    if fence.owner.is_some() || fence.worker_lanes.is_some_and(|lanes| {
+        lanes.compute.is_some() || lanes.transfer.is_some()
+    }) {
+        return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
+    }
+    Ok(lock)
+}
+
 fn load(dir: &Directory) -> io::Result<Fence> {
     match dir
         .read("resource-ownership.json", 4096)

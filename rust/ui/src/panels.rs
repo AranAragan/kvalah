@@ -96,17 +96,22 @@ fn Devices() -> Element {
         div {class:"cards",
             article {class:"card",
                 h3 { "Это устройство" }
-                p { "Локальный чат · {std::env::consts::OS} {std::env::consts::ARCH}" }
+                p { "{std::env::consts::OS} {std::env::consts::ARCH}" }
                 p { if source.as_ref().is_some_and(Result::is_ok) { "Локальный сервис на связи" } else { "Ожидаю данные сервиса" } }
             }
             article {class:"card",
                 h3 { "Удалённые устройства" }
                 p { if state.session.read().capabilities.remote_execution {
                     "Удалённое выполнение доступно."
+                } else if state.session.read().capabilities.enrollment {
+                    "Подключение Worker к координатору отображается в карточке регистрации."
                 } else {
-                    "Этот режим использует локальный профиль. Регистрации доступны в действующей оболочке Kvalah."
+                    "Зарегистрированный профиль можно подключить в настройках."
                 }}
                 if let Some(Err(error))=source.as_ref() { p {role:"alert","{error}"} }
+            }
+            if state.session.read().capabilities.enrollment {
+                RegisteredWorker { show_controls: true }
             }
             if let Some(devices)=devices {
                 for device in devices.iter().take(64) {
@@ -114,6 +119,120 @@ fn Devices() -> Element {
                 }
             }
         }
+    }
+}
+
+#[component]
+fn RegisteredWorker(show_controls: bool) -> Element {
+    let state = use_context::<State>();
+    let mut status = use_signal(|| None::<Value>);
+    let mut stale = use_signal(|| false);
+    let mut action_pending = use_signal(|| false);
+    let mut action_error = use_signal(|| false);
+    let caps = state.session.read().capabilities.clone();
+    use_future(move || async move {
+        loop {
+            if let Some(api) = state.local() {
+                match api.get::<Value>("/api/compute/v2/state", &[]).await {
+                    Ok(value) => { status.set(Some(value)); stale.set(false); }
+                    Err(_) => stale.set(true),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    let mut update = move |route: &'static str| {
+        let Some(api) = state.local() else { return };
+        action_pending.set(true);
+        spawn(async move {
+            let change = api.post::<Value>(&format!("/api/compute/v2/{route}"), &json!({})).await;
+            action_error.set(change.is_err());
+            if let Ok(value)=api.get::<Value>("/api/compute/v2/state",&[]).await {
+                status.set(Some(value));
+                stale.set(false);
+            }
+            action_pending.set(false);
+        });
+    };
+    let snapshot = status.read();
+    rsx! {
+        article {class:"card",
+            h3 {"Регистрация Worker"}
+            if *stale.read() { p {role:"status","Связь с локальным сервисом прервана. Показаны последние полученные данные."} }
+            if let Some(value) = snapshot.as_ref() {
+                if value["feature_enabled"] != true {
+                    p {"Участие в Compute выключено."}
+                } else {
+                    if let Some(device)=value["link"]["device_id"].as_str() { p {"{device}"} }
+                    if let Some(endpoint)=value["link"]["endpoint"].as_str() { p {"{endpoint}"} }
+                    p {
+                        if value["worker"]["connection_ready"]==true {
+                            "Координатор на связи"
+                        } else if value["manual_pause"]==true {
+                            "Участие приостановлено"
+                        } else if value["consent"]["current"].is_null() {
+                            "Требуется согласие на участие"
+                        } else {
+                            "Свежая связь с координатором не подтверждена"
+                        }
+                    }
+                    if let Some(heartbeat)=value["worker"]["last_heartbeat_at_ms"].as_u64() {
+                        p {"Последний heartbeat — {heartbeat} мс Unix"}
+                    }
+                    if !show_controls {
+                        for (role, label, supported) in [
+                            ("storage", "Передача данных", caps.storage_transfer),
+                            ("evaluation", "Evaluation", caps.evaluation),
+                            ("delivery", "Доставка результатов", caps.delivery),
+                        ] {
+                            p { key:"{role}", "{label} · {role_status(&value[\"roles\"][role], supported)}" }
+                        }
+                    }
+                    if show_controls && !value["consent"]["current"].is_null() {
+                        div {class:"row-actions",
+                            button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                                onclick:move |_| update("link/refresh"),"Обновить связь"}
+                            button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                                onclick:{
+                                    let operation=if value["manual_pause"]==true {"resume"} else {"pause"};
+                                    move |_| update(operation)
+                                },
+                                if value["manual_pause"]==true {"Возобновить участие"} else {"Приостановить участие"}
+                            }
+                            button {class:"secondary",disabled:*action_pending.read() || *stale.read(),
+                                onclick:move |_|{
+                                    spawn(async move {
+                                        if rfd::AsyncMessageDialog::new().set_title("Kvalah")
+                                            .set_description("Отозвать согласие на участие этого устройства?")
+                                            .set_buttons(rfd::MessageButtons::YesNo).show().await
+                                            == rfd::MessageDialogResult::Yes
+                                        {
+                                            update("consent/revoke");
+                                        }
+                                    });
+                                },"Отозвать согласие"}
+                        }
+                    }
+                    if *action_error.read() { p {role:"alert","Действие не подтверждено. Проверьте текущее состояние Worker."} }
+                }
+            } else {
+                p {"Ожидаем состояние регистрации."}
+            }
+        }
+    }
+}
+
+fn role_status(role: &Value, supported: bool) -> &'static str {
+    if !supported {
+        "недоступно в этой сборке"
+    } else if role["consented"] != true {
+        "нет действующего согласия"
+    } else if role["ready"] == true {
+        "готово"
+    } else if role["configured"] != true {
+        "требуется настройка"
+    } else {
+        "допуск пока не подтверждён"
     }
 }
 
@@ -151,17 +270,15 @@ fn Research() -> Element {
     };
     rsx! {
         div {class:"cards",
-            article {class:"card", h3 {"Передача данных"}
-                p {if caps.storage_transfer {"Доступна по политике устройства."} else {"Требуется зарегистрированный Worker."}}
-            }
-            article {class:"card", h3 {"Evaluation"}
-                p {if caps.evaluation {"Готовность определяется по допуску и профилю."} else {"Операция недоступна в локальном режиме."}}
-            }
-            article {class:"card", h3 {"Доставка результата"}
-                p {"Локальные диалоги сохраняются на устройстве. Для доставки подписанных вычислительных результатов требуется Worker."}
+            if caps.enrollment {
+                RegisteredWorker { show_controls: false }
+            } else {
+                article {class:"card", h3 {"Участие в сети"}
+                    p {"Подключите зарегистрированный профиль в настройках, чтобы увидеть доступные роли Worker."}
+                }
             }
             article {class:"card", h3 {"Обучение"}
-                p {if caps.training {"Доступно по отдельному допуску."} else {"Недоступно в этой сборке."}}
+                p {if caps.training {"Доступно по отдельному допуску."} else {"Эта сборка Rust Workspace не принимает задания на обучение."}}
             }
             article {class:"card", h3 {"Хранилище на этом устройстве"}
                 if let Some(error)=reported_error.read().as_ref() { p {role:"alert","{error}"} }
@@ -298,6 +415,7 @@ struct ProfileAssessment {
     kind: String,
     writer: String,
     credential: String,
+    prepared_path: Option<std::path::PathBuf>,
     registration: String,
     storage_consent: Option<bool>,
     evaluation_consent: Option<bool>,
@@ -310,18 +428,27 @@ fn ProfilePlan() -> Element {
     let mut report = use_signal(|| None::<ProfileAssessment>);
     let mut pending = use_signal(|| false);
     let mut error = use_signal(|| None::<&'static str>);
+    let mut source = use_signal(|| "native_storage".to_owned());
     rsx! {
         details {
-            summary {"Проверка существующего профиля"}
+            summary {"Открыть существующий профиль"}
+            label {"Источник"
+                select {class:"select",value:"{source}",disabled:*pending.read(),
+                    onchange:move |event| {source.set(event.value());report.set(None);error.set(None);},
+                    option {value:"native_storage","Native Storage · Rust Worker"}
+                    option {value:"node","Electron · Compute v2"}
+                }
+            }
             button {class:"secondary",disabled:*pending.read(),
                 onclick: move |_| {
                     let Some(api) = state.local() else { return };
                     pending.set(true);
+                    let selected = source.peek().clone();
                     spawn(async move {
                         if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
                             error.set(None);
                             report.set(None);
-                            match api.post("/api/workspace/profile-plan", &json!({"path":folder.path()})).await {
+                            match api.post("/api/workspace/profile-plan", &json!({"path":folder.path(),"source":selected})).await {
                                 Ok(value) => report.set(Some(value)),
                                 Err(problem) => error.set(Some(if problem.is("PROFILE_LAYOUT_AMBIGUOUS") {
                                     "Найдено несколько профилей. Выберите папку нужного профиля."
@@ -358,7 +485,19 @@ fn ProfilePlan() -> Element {
                     if plan.storage_consent == Some(true) { p {"Согласие на Storage сохранено."} }
                     if plan.evaluation_consent == Some(true) { p {"Согласие на Evaluation сохранено."} }
                     if plan.paused == Some(true) { p {"Участие приостановлено."} }
-                    p {"Для подключения в Rust требуется перенос системного ключа и подписанное подтверждение координатора."}
+                    if let Some(path) = plan.prepared_path.clone() {
+                        button {class:"secondary",
+                            onclick:move |_|{
+                                let opened=std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+                                    .arg("--profile-base").arg(&crate::options().base)
+                                    .arg("--registered-profile").arg(&path).spawn());
+                                if opened.is_err() {error.set(Some("Не удалось запустить Rust Workspace с выбранным профилем."));}
+                            },"Подключить профиль в новом окне"}
+                    } else if plan.kind=="native_storage" {
+                        p {"Подтвердите перенос ключа в прежней оболочке Native Storage. После её закрытия снова проверьте профиль."}
+                    } else {
+                        p {"Профиль Compute v2 пока открывается в действующей оболочке Electron."}
+                    }
                 }
             }
         }

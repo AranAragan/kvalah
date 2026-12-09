@@ -199,10 +199,8 @@ impl ServerCertVerifier for CoordinatorIdentity {
     }
 }
 
-pub(crate) fn client_config(
-    fingerprint: &str,
-    mode: KeyExchange,
-) -> Result<Arc<ClientConfig>, TransportError> {
+/// Parse the exact certificate fingerprint formats used by KC2 pairing.
+pub fn parse_certificate_pin(fingerprint: &str) -> Result<[u8; 32], TransportError> {
     let compact = if fingerprint.len() == 95 && fingerprint.split(':').all(|x| x.len() == 2) {
         fingerprint.replace(':', "")
     } else {
@@ -216,6 +214,14 @@ pub(crate) fn client_config(
         *b = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16)
             .map_err(|_| TransportError::schema())?;
     }
+    Ok(pin)
+}
+
+pub(crate) fn client_config(
+    fingerprint: &str,
+    mode: KeyExchange,
+) -> Result<Arc<ClientConfig>, TransportError> {
+    let pin = parse_certificate_pin(fingerprint)?;
     let provider = provider(mode);
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(mode.versions())

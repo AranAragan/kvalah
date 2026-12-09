@@ -167,6 +167,7 @@ struct Runtime {
 
 struct App {
     runtime: Mutex<Runtime>,
+    _writer: std::fs::File,
     store: ChatStore,
     configured_provider: Mutex<Option<(Endpoint, Provider)>>,
     inventory: Arc<kvalah_agent::inventory::Inventory>,
@@ -185,6 +186,7 @@ struct App {
     token: String,
     epoch: String,
     local_workspace: bool,
+    registered_workspace: bool,
     shutdown: CancellationToken,
 }
 
@@ -361,7 +363,8 @@ async fn route(
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     if app.local_workspace
-        && ((path.starts_with("/api/compute/v2/") && path != "/api/compute/v2/state")
+        && ((!app.registered_workspace && path.starts_with("/api/compute/v2/")
+            && path != "/api/compute/v2/state")
             || (path.starts_with("/api/devices") && method != Method::GET))
     {
         return Err(ApiError::blocked("LOCAL_WORKSPACE_CAPABILITY"));
@@ -369,10 +372,8 @@ async fn route(
     match (&method, path.as_str()) {
         (&Method::GET, "/api/workspace/session") => Ok(ok(json!({
             "protocol": 1, "epoch": app.epoch,
-            "mode": if app.local_workspace {"local_chat"} else {"native_preview"},
-            "capabilities":{"chat":true,"agent":true,"local_provider":true,"history":true,
-                "enrollment":false,"remote_execution":false,"storage_transfer":false,
-                "evaluation":false,"training":false}
+            "mode": if app.registered_workspace {"registered_storage"} else if app.local_workspace {"local_chat"} else {"native_preview"},
+            "capabilities": app.compute.workspace_capabilities(app.registered_workspace).await
         }))),
         (&Method::POST, "/api/workspace/profile-plan") if app.local_workspace => {
             let selection = serde_json::from_value(body(req).await?)
@@ -688,22 +689,38 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
 pub(crate) use compute::TransferIdentity;
 
 pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Result<()> {
-    serve_mode(profile, transfer, false).await
+    serve_mode(profile, transfer, false, false).await
 }
 
 pub async fn serve_local(profile: &Path) -> io::Result<()> {
-    serve_mode(profile, None, true).await
+    serve_mode(profile, None, true, false).await
+}
+
+pub(crate) async fn serve_registered(profile: &Path) -> io::Result<()> {
+    let profile = compute::registered::profile_path(profile)?;
+    serve_mode(&profile, None, true, true).await
+}
+
+pub(crate) fn plan_registered(profile: &Path, preview: bool) -> io::Result<()> {
+    compute::registered::announce(profile, preview)
+}
+
+pub(crate) fn prepare_registered(
+    profile: &Path, plan: kvalah_core::Sha256Digest, preview: bool,
+) -> io::Result<()> {
+    compute::registered::prepare(profile, plan, preview)
 }
 
 async fn serve_mode(
     profile: &Path,
     transfer: Option<TransferIdentity>,
     local_workspace: bool,
+    registered_workspace: bool,
 ) -> io::Result<()> {
     let parent = profile
         .parent()
         .ok_or_else(|| io::Error::other("missing profile directory"))?;
-    let workspace_root = if transfer.is_some() { profile } else { parent };
+    let workspace_root = if registered_workspace || transfer.is_some() { profile } else { parent };
     let workspace = workspace_root.join("workspace");
     let workspace = workspace.canonicalize()?;
     if !workspace.is_dir() || workspace.parent() != Some(workspace_root) {
@@ -724,6 +741,12 @@ async fn serve_mode(
     writer
         .try_lock()
         .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
+    let transfer = if registered_workspace {
+        compute::registered::verify_directory(profile, &data)?;
+        Some(compute::registered::open(&data)?)
+    } else {
+        transfer
+    };
     let store = ChatStore::open_records(Directory::open(profile).map_err(io::Error::other)?)?;
     let parent_owned = local_workspace
         || transfer.is_some()
@@ -766,6 +789,9 @@ async fn serve_mode(
     let server = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = server.local_addr()?;
     let app = Arc::new(App {
+        // Blocking tasks hold App until they finish. In particular EOF or
+        // a slow publication cannot let another owner race their writes.
+        _writer: writer,
         runtime: Mutex::new(Runtime {
             chats: Vec::new(),
             archives: Vec::new(),
@@ -797,6 +823,7 @@ async fn serve_mode(
         token: hex(&random::<24>()?),
         epoch: hex(&random::<16>()?),
         local_workspace,
+        registered_workspace,
         shutdown: CancellationToken::new(),
     });
     app.compute.restore_storage(&app).await;
@@ -905,7 +932,6 @@ async fn serve_mode(
         devices.shutdown(&app).await?;
     }
     app.compute.shutdown().await?;
-    drop(writer);
     if recoverable {
         Ok(())
     } else {

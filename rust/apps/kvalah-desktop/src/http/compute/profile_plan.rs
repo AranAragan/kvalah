@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Node,
@@ -31,6 +31,7 @@ pub(in crate::http) struct ProfilePlan {
     credential: &'static str,
     registration: &'static str,
     writer: &'static str,
+    prepared_path: Option<std::path::PathBuf>,
     storage_consent: Option<bool>,
     evaluation_consent: Option<bool>,
     paused: Option<bool>,
@@ -48,6 +49,8 @@ fn child(dir: &Directory, name: &str) -> ApiResult<Option<Directory>> {
 #[serde(deny_unknown_fields)]
 pub(in crate::http) struct Selection {
     pub(super) path: std::path::PathBuf,
+    #[serde(default)]
+    source: Option<Kind>,
 }
 
 pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
@@ -56,22 +59,27 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         return Err(invalid());
     }
     let root = Directory::open(path).map_err(bridge_error)?;
-    let inside_native = root.read(CONFIG, 2 << 20).map_err(bridge_error)?;
-    let nested_native = child(&root, "rust-storage")?;
-    let node = if let Some(data) = child(&root, "data")? {
+    let native_path = if selection.source == Some(Kind::Node) {
+        None
+    } else if path.file_name().is_some_and(|name| name == "rust-storage") {
+        Some(path.to_path_buf())
+    } else {
+        child(&root, "rust-storage")?.map(|_| path.join("rust-storage"))
+    };
+    let node = if selection.source == Some(Kind::NativeStorage) {
+        None
+    } else if path.file_name().is_some_and(|name| name == "compute-v2") {
+        Some(Directory::open(path).map_err(bridge_error)?)
+    } else if let Some(data) = child(&root, "data")? {
         child(&data, "compute-v2")?
     } else {
         child(&root, "compute-v2")?
     };
-    let (kind, directory, config) = match (inside_native, nested_native, node) {
-        (Some(bytes), None, None) => (Kind::NativeStorage, root, Some(bytes)),
-        (None, Some(native), None) => {
-            let bytes = native.read(CONFIG, 2 << 20).map_err(bridge_error)?;
-            (Kind::NativeStorage, native, bytes)
-        }
-        (None, None, Some(node)) => (Kind::Node, node, None),
-        (None, None, None) => return Err(ApiError::blocked("PROFILE_LAYOUT_UNKNOWN")),
-        _ => return Err(ApiError::blocked("PROFILE_LAYOUT_AMBIGUOUS")),
+    let (kind, directory) = match (&native_path, node) {
+        (Some(path), None) => (Kind::NativeStorage, Directory::open(path).map_err(bridge_error)?),
+        (None, Some(node)) => (Kind::Node, node),
+        (None, None) => return Err(ApiError::blocked("PROFILE_LAYOUT_UNKNOWN")),
+        (Some(_), Some(_)) => return Err(ApiError::blocked("PROFILE_LAYOUT_AMBIGUOUS")),
     };
     let mut plan = ProfilePlan {
         format: "kvalah-profile-assessment/1",
@@ -79,6 +87,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         credential: "missing",
         registration: "not_verified",
         writer: "unverified",
+        prepared_path: None,
         storage_consent: None,
         evaluation_consent: None,
         paused: None,
@@ -115,7 +124,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
     }
     let mut writer_guard = None;
     plan.writer = match directory.open_file(".kvalah-desktop-writer") {
-        Ok(file) if file.try_lock().is_ok() => {
+        Ok(file) if file.try_lock_shared().is_ok() => {
             writer_guard = Some(file);
             "idle_at_inspection"
         }
@@ -123,7 +132,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         Err(error) if error.code == ErrorCode::NotFound => "unverified",
         Err(_) => "busy_or_inaccessible",
     };
-    if let Some(config) = config {
+    if let Some(config) = directory.read(CONFIG, 512 << 10).map_err(bridge_error)? {
         let config: Preferences = serde_json::from_slice(&config).map_err(|_| invalid())?;
         let participation = config.participation;
         plan.storage_consent = Some(participation.storage_allowed());
@@ -152,6 +161,12 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
                 None => "enrollment_missing",
             };
         }
+    }
+    if plan.registration == "stored_identity_matches"
+        && writer_guard.is_some()
+        && super::registered::prepared(&directory)
+    {
+        plan.prepared_path = native_path;
     }
     drop(writer_guard);
     Ok(plan)
@@ -201,6 +216,7 @@ mod tests {
         let check = || {
             inspect(Selection {
                 path: scratch.path().to_path_buf(),
+                source: None,
             })
             .unwrap()
         };
@@ -227,6 +243,7 @@ mod tests {
         fs::write(&file, fixture.to_string()).unwrap();
         let report = inspect(Selection {
             path: scratch.path().to_path_buf(),
+            source: None,
         })
         .unwrap();
         let encoded = serde_json::to_string(&report).unwrap();
@@ -236,4 +253,35 @@ mod tests {
         assert!(!encoded.contains("dev-fixture"));
         assert_eq!(fs::read_to_string(file).unwrap(), fixture.to_string());
     }
+
+    #[test]
+    fn coexistence_is_explicit_and_unselected_corruption_is_ignored() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let native = root.join("rust-storage");
+        let node = root.join("data/compute-v2/identity");
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(&node).unwrap();
+        fs::write(native.join(CONFIG), b"corrupt config").unwrap();
+        let select = |source| inspect(Selection { path: root.to_path_buf(), source });
+        assert_eq!(select(None).err().unwrap().code, Some("PROFILE_LAYOUT_AMBIGUOUS"));
+        assert!(select(Some(Kind::Node)).unwrap().kind == Kind::Node);
+        assert!(select(Some(Kind::NativeStorage)).is_err());
+
+        fs::write(native.join(CONFIG), b"{}").unwrap();
+        let dir = Directory::open(&native).unwrap();
+        let writer = dir.lock_file(".kvalah-desktop-writer").unwrap();
+        writer.try_lock().unwrap();
+        let plan = select(Some(Kind::NativeStorage)).unwrap();
+        assert_eq!(plan.writer, "busy_or_inaccessible");
+        assert!(plan.prepared_path.is_none());
+        drop(writer);
+        assert_eq!(select(Some(Kind::NativeStorage)).unwrap().writer, "idle_at_inspection");
+
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let absent = inspect(Selection { path: empty, source: Some(Kind::NativeStorage) });
+        assert_eq!(absent.err().unwrap().code, Some("PROFILE_LAYOUT_UNKNOWN"));
+    }
+
 }

@@ -76,7 +76,7 @@ fn binary(ui: &Path) -> &'static str {
     }
 }
 
-pub fn start(profile: &Path) -> Result<Api, Error> {
+pub fn start(profile: &Path, registered: bool) -> Result<Api, Error> {
     let exe = std::env::current_exe().map_err(|error| Error::new(error.to_string()))?;
     let package = exe
         .parent()
@@ -86,12 +86,18 @@ pub fn start(profile: &Path) -> Result<Api, Error> {
     } else {
         package.join("resources/public")
     };
-    let public = std::env::var_os("KVALAH_WORKSPACE_PUBLIC").map_or(public, PathBuf::from);
-    let service = std::env::var_os("KVALAH_WORKSPACE_BACKEND")
-        .map_or_else(|| package.join(binary(&exe)), PathBuf::from);
+    let service = package.join(binary(&exe));
+    let (public, service) = if !registered || cfg!(debug_assertions) {
+        (
+            std::env::var_os("KVALAH_WORKSPACE_PUBLIC").map_or(public, PathBuf::from),
+            std::env::var_os("KVALAH_WORKSPACE_BACKEND").map_or(service, PathBuf::from),
+        )
+    } else {
+        (public, service)
+    };
     let mut command = Command::new(service);
     command
-        .arg("--local-workspace")
+        .arg(if registered {"--registered-workspace"} else {"--local-workspace"})
         .arg(profile)
         .env("KVALAH_DESKTOP_PUBLIC", public)
         .env_remove("KVALAH_NATIVE_COMPUTE_FIXTURE")
@@ -114,7 +120,11 @@ pub fn start(profile: &Path) -> Result<Api, Error> {
             .map_err(|_| Error::new("Native service startup output unavailable"))
             .and_then(|_| {
                 serde_json::from_slice::<Ready>(&line)
-                    .map_err(|_| Error::new("Native service did not open the local profile"))
+                    .map_err(|_| Error::new(if registered {
+                        "Профиль Native Storage не открыт. Закройте прежнюю оболочку и проверьте разрешение на перенос и доступ к системному ключу."
+                    } else {
+                        "Не удалось открыть локальный профиль Rust Workspace."
+                    }))
             });
         let _ = send.send(result);
     });

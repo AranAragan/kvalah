@@ -107,15 +107,31 @@ pub(super) fn saved(
 }
 
 pub(super) fn stash(app: &App, record: &mut Pending) {
-    if record.journaled {
-        return;
+    if !record.journaled {
+        record.journaled = stash_terminal(app, &record.record, &record.version, record.preceding.as_deref());
     }
-    if let Ok(bytes) = serde_json::to_vec(record)
-        && (bytes.len() as u64) <= PENDING_BYTES
-        && app.data.create(PENDING_FILE, &bytes).is_ok()
-    {
-        record.journaled = true;
+}
+
+pub(super) fn stash_terminal(
+    app: &App, record: &Value, version: &str, preceding: Option<&str>,
+) -> bool {
+    #[derive(Serialize)]
+    struct Journal<'a> {
+        record: &'a Value,
+        version: &'a str,
+        preceding: Option<&'a str>,
     }
+    let Ok(bytes) = serde_json::to_vec(&Journal { record, version, preceding }) else {
+        return false;
+    };
+    (bytes.len() as u64) <= PENDING_BYTES
+        && (app.data.create(PENDING_FILE, &bytes).is_ok()
+            || app.data.read(PENDING_FILE, PENDING_BYTES).is_ok_and(|saved| saved.as_deref() == Some(&bytes)))
+}
+
+pub(super) fn clear_terminal(app: &App) {
+    // Recovery also recognizes a journal whose exact revision is on disk.
+    let _ = app.data.remove(PENDING_FILE);
 }
 
 pub(super) fn recover_pending(app: &App) -> io::Result<Option<Pending>> {

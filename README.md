@@ -13,6 +13,8 @@ Kvalah brings local chat, Agent and device participation to a desktop workspace.
 
 Verify the archive SHA-256 against its delivery manifest. Extract it to a new folder. Use a package accepted by the operating system for regular installation. A macOS laboratory archive with an ad-hoc signature requires a Developer ID build with a notarization ticket for distribution. Signed installers, update feeds and package-manager channels for the candidate are pending release acceptance. See [release and signing](docs/WORKSPACE-RELEASE.md).
 
+The candidate also has a registered Native Storage mode. It opens the original profile with its existing Worker identity after a one-time confirmed handoff from the compatibility shell.
+
 Launch the app and open Settings. Select an available Ollama or OpenAI-compatible provider and a model. Local history opens offline. Generation connects to the selected provider. You can point the compatible endpoint at a locally running llama.cpp server.
 
 ## Chat and Agent

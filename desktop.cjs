@@ -11,6 +11,8 @@ const nativePreview=process.argv.includes('--rust-native-preview');
 const nativeStorage=process.argv.includes('--rust-storage');
 if(nativePreview&&nativeStorage)throw Error('Choose one Native launcher');
 const nativeProduct=nativePreview||nativeStorage;
+const prepareWorkspace=process.argv.includes('--prepare-rust-workspace');
+if(prepareWorkspace&&!nativeProduct)throw Error('Select the existing Native Storage or Native Preview shell');
 const nativeSwitch=nativePreview?'--rust-native-preview':'--rust-storage';
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
 const requestedProfile=app.commandLine.getSwitchValue('user-data-dir');
@@ -19,7 +21,11 @@ const explicitProfile=TEST_ROOT||(requestedProfile&&path.resolve(requestedProfil
 const profileRoot=explicitProfile||app.getPath('userData');
 const shellProfile=nativeProduct?path.join(profileRoot,'rust-storage-shell'):profileRoot;
 if(explicitProfile||nativeProduct){
-  fs.mkdirSync(shellProfile,{recursive:true});
+  if(prepareWorkspace){
+    if(!fs.lstatSync(shellProfile).isDirectory())throw Error('The previous Native shell profile is required');
+  }else{
+    fs.mkdirSync(shellProfile,{recursive:true});
+  }
   app.setPath('userData',shellProfile);
 }
 const relaunchArgs=[
@@ -81,7 +87,7 @@ if(!LOCK){app.quit();}
 else{
   app.on('open-url',(event,url)=>{event.preventDefault();queueComputeInvite([url]);});
   app.on('second-instance',(_event,args)=>{queueComputeInvite(args);if(win){if(win.isMinimized())win.restore();win.show();win.focus();}});
-  app.whenReady().then(start).catch(e=>{if(TEST_ROOT)fs.writeFileSync(path.join(TEST_ROOT,'smoke-error.txt'),e.stack||e.message);else dialog.showErrorBox(L('desktop.startError'),e.message);app.exit(1);});
+  app.whenReady().then(prepareWorkspace?handoffWorkspace:start).catch(e=>{if(TEST_ROOT)fs.writeFileSync(path.join(TEST_ROOT,'smoke-error.txt'),e.stack||e.message);else dialog.showErrorBox(L('desktop.startError'),e.message);app.exit(1);});
 }
 const iconPath=path.join(__dirname,'public','favicon.ico');
 function shortcuts(){
@@ -119,11 +125,7 @@ async function launchBackend(){
     try{
       if(process.platform!=='win32'&&(process.platform!=='darwin'||process.arch!=='arm64'))
         throw Error('Native Storage is available on Windows and Apple Silicon');
-      const binary=process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop';
-      const executable=app.isPackaged?path.join(process.resourcesPath,'native',binary)
-        :process.env.KVALAH_RUST_DESKTOP_BINARY;
-      if(!executable||!path.isAbsolute(executable)||!fs.statSync(executable).isFile())
-        throw Error('The Native Storage runtime is missing from this build');
+      const executable=nativeExecutable();
       const identity=await nativeStorageIdentity(profile);
       return await launchNativeHttp(profile,logs,log,{executable,identity,nativePreview});
     }catch(error){log.end();throw error;}
@@ -178,12 +180,90 @@ async function launchBackend(){
   });
 }
 
-async function nativeStorageIdentity(profile){
+function nativeExecutable(){
+  const binary=process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop';
+  const executable=app.isPackaged?path.join(process.resourcesPath,'native',binary)
+    :process.env.KVALAH_RUST_DESKTOP_BINARY;
+  if(!executable||!path.isAbsolute(executable)||!fs.statSync(executable).isFile())
+    throw Error('The Native Storage runtime is missing from this build');
+  return executable;
+}
+
+function identityFrame(pipe,identity){
+  const {device_id,public_key,private_key}=identity;
+  const material=Buffer.from(JSON.stringify({device:device_id,public_key,pkcs8:private_key}));
+  identity.private_key=null;
+  const size=Buffer.alloc(4);
+  size.writeUInt32BE(material.length);
+  pipe.write(size);
+  pipe.write(material,()=>material.fill(0));
+}
+
+function handoffCommand(executable,args,identity){
+  return new Promise((resolve,reject)=>{
+    const child=spawn(executable,args,{
+      cwd:__dirname,windowsHide:true,stdio:['pipe','pipe','ignore']
+    });
+    let bytes=0;
+    const output=[];
+    const timer=setTimeout(()=>{child.kill();reject(Error('Workspace key handoff timed out'));},45000);
+    child.once('error',error=>{clearTimeout(timer);reject(error);});
+    child.stdin.on('error',()=>{});
+    child.stdout.on('data',chunk=>{
+      bytes+=chunk.length;
+      if(bytes>8192)child.kill();
+      else output.push(chunk);
+    });
+    child.once('close',code=>{
+      clearTimeout(timer);
+      if(code!==0||bytes>8192)return reject(Error('Workspace handoff refused. Check the existing profile, Worker shutdown and credential store.'));
+      resolve(Buffer.concat(output).toString('utf8'));
+    });
+    if(identity)identityFrame(child.stdin,identity);
+    child.stdin.end();
+  });
+}
+
+async function handoffWorkspace(){
+  const profile=path.join(profileRoot,'rust-storage');
+  const executable=nativeExecutable();
+  const mode=nativePreview?'evaluation-preview':'storage';
+  const plan=JSON.parse(await handoffCommand(executable,['--registered-profile-plan',profile,mode]));
+  if(plan.format!=='kvalah-workspace-owner/1'||!(/^[a-f0-9]{64}$/).test(plan.plan)
+    ||typeof plan.device!=='string'||typeof plan.project!=='string'||typeof plan.endpoint!=='string'
+    ||!(/^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i).test(plan.pin)){
+    throw Error('The Rust runtime did not return a valid Workspace profile plan');
+  }
+  const russian=uiLanguage==='ru';
+  const answer=await dialog.showMessageBox({
+    type:'question',title:'Kvalah',defaultId:1,cancelId:1,
+    buttons:russian?['Разрешить','Отмена']:['Allow','Cancel'],
+    message:russian?'Разрешить Rust Workspace использовать сохранённую регистрацию?'
+      :'Allow Rust Workspace to use the saved registration?',
+    detail:[plan.device,plan.project,plan.endpoint,plan.pin,
+      russian?'Ключ останется в системном хранилище. Rust Workspace откроет существующий профиль.'
+        :'The key stays under system protection. Rust Workspace will open the existing profile.'].join('\n')
+  });
+  if(answer.response!==0){app.quit();return;}
+  const identity=await nativeStorageIdentity(profile,true);
+  await handoffCommand(executable,['--prepare-registered-workspace',profile,mode,plan.plan],identity);
+  await dialog.showMessageBox({
+    type:'info',title:'Kvalah',
+    message:russian?'Профиль подготовлен. Выберите его в настройках Rust Workspace.'
+      :'Profile prepared. Select it in Rust Workspace Settings.'
+  });
+  app.quit();
+}
+
+async function nativeStorageIdentity(profile,existingOnly=false){
   const dir=path.join(profile,'credentials');
   const {loadIdentity,createIdentity}=await import('./compute/worker/identity.mjs');
   const options={requireSealed:true};
   async function openIdentity(safe){
-    return await loadIdentity(dir,safe,options)??await createIdentity(dir,safe,options);
+    const identity=await loadIdentity(dir,safe,options);
+    if(identity)return identity;
+    if(existingOnly)throw Error('The saved Worker key was not found');
+    return await createIdentity(dir,safe,options);
   }
   if(process.platform!=='darwin'){
     return await openIdentity({
@@ -223,12 +303,7 @@ function launchNativeHttp(dataDir,logs,log,registration){
   backend.stderr.pipe(log,{end:false});
   backend.stdin.on('error',()=>{});
   if(registration){
-    const {device_id,public_key,private_key}=registration.identity;
-    const material=Buffer.from(JSON.stringify({device:device_id,public_key,pkcs8:private_key}));
-    const size=Buffer.alloc(4);
-    size.writeUInt32BE(material.length);
-    backend.stdin.write(size);
-    backend.stdin.write(material,()=>material.fill(0));
+    identityFrame(backend.stdin,registration.identity);
     registration.identity=null;
   }
   backend.once('exit',code=>{

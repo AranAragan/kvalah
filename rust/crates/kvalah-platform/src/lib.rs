@@ -8,6 +8,7 @@ use std::{
 
 mod endpoint;
 pub use endpoint::PrivateListener;
+pub mod credentials;
 mod filesystem;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 #[cfg(windows)]

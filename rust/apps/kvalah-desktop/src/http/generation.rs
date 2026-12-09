@@ -455,22 +455,55 @@ pub fn start(
             .map(String::as_str)
             .unwrap_or_else(|error| error.code.unwrap_or("error"))
             .to_owned();
+        let acknowledged = latest.lock().expect("acknowledged chat").clone();
+        if !terminal_committed.load(Ordering::Relaxed) {
+            chat["updated"] = json!(clock());
+        }
+        let chat = Arc::new(chat);
+        let write_chat = Arc::clone(&chat);
         let writer = Arc::clone(&app);
+        let parent_revision = acknowledged.clone();
         let write_profile = profile.clone();
-        let (persisted, view) = tokio::task::spawn_blocking(move || {
-            let app = writer;
-            let mut runtime = app.runtime.lock().expect("Desktop state");
-            let persisted = terminal_committed.load(Ordering::Relaxed) || {
-                chat["updated"] = json!(clock());
-                app.store.save(&chat).is_ok()
-            };
+        let publication = tokio::task::spawn_blocking(move || {
+            let version = history::revision(&write_chat);
+            if version == parent_revision {
+                return (version, true, false);
+            }
+            // Stage the exact terminal record before publishing it. The
+            // runtime lock remains free while either file is being synced.
+            let journaled =
+                history::stash_terminal(&writer, &write_chat, &version, Some(&parent_revision));
+            let persisted = writer.store.save(&write_chat).is_ok();
+            if persisted && journaled {
+                history::clear_terminal(&writer);
+            }
             write_profile.finished("terminal_persistence", persistence);
-            let version = history::revision(&chat);
-            let durable = if persisted {
-                version.clone()
-            } else {
-                latest.lock().expect("acknowledged chat").clone()
-            };
+            (version, persisted, journaled)
+        }).await;
+        let (version, persisted, journaled) = match publication {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Desktop terminal publication task ended: {}", if error.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "panicked"
+                });
+                let version = history::revision(&chat);
+                let writer = Arc::clone(&app);
+                let write_chat = Arc::clone(&chat);
+                let parent_revision = acknowledged.clone();
+                let pending_revision = version.clone();
+                let journaled = tokio::task::spawn_blocking(move || {
+                    // A publication may have succeeded before the task ended.
+                    // Retry only the journal. Explicit recovery checks the final bytes.
+                    history::stash_terminal(&writer, &write_chat, &pending_revision, Some(&parent_revision))
+                }).await.unwrap_or(false);
+                (version, false, journaled)
+            }
+        };
+        let durable = if persisted { version.clone() } else { acknowledged };
+        let view = {
+            let mut runtime = app.runtime.lock().expect("Desktop state");
             if let Some(turn) = runtime.turns.iter_mut().find(|turn| turn.run == run_id) {
                 turn.revision = Some(version.clone());
                 turn.persisted_revision = Some(durable.clone());
@@ -479,25 +512,18 @@ pub fn start(
             if persisted {
                 history::update(&mut runtime, &chat);
             } else {
-                let mut pending = history::Pending {
-                    record: chat,
+                runtime.dirty_chat = Some(history::Pending {
+                    record: Arc::unwrap_or_clone(chat),
                     version: version.clone(),
                     preceding: Some(durable.clone()),
-                    journaled: false,
-                };
-                history::stash(&app, &mut pending);
-                runtime.dirty_chat = Some(pending);
+                    journaled,
+                });
             }
             runtime.approvals.retain(|_, value| value.run != run_id);
             runtime.active = None;
-            (
-                persisted,
-                json!({"revision":version,"persisted_revision":durable,"pending":!persisted,"terminal_reason":reason,
-                    "durability":if persisted {"durable"} else if runtime.dirty_chat.as_ref().is_some_and(|pending| pending.journaled) {
-                        "recovery_journal"
-                    } else {"in_memory"}}),
-            )
-        }).await.expect("terminal history publication");
+            json!({"revision":version,"persisted_revision":durable,"pending":!persisted,"terminal_reason":reason,
+                "durability":if persisted {"durable"} else if journaled {"recovery_journal"} else {"in_memory"}})
+        };
         let mut event = if persisted {
             match outcome {
                 Ok(reason) => json!({"type":"done","reason":reason}),

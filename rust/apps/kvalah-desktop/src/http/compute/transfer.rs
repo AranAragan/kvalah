@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 pub(crate) struct TransferIdentity {
     pub(super) device: DeviceId,
-    pub(super) keys: Keys,
+    pub(super) keys: Arc<WorkerSigningKey>,
     pub(super) evaluation_preview: bool,
 }
 
@@ -14,13 +14,10 @@ impl TransferIdentity {
     /// Electron sends a bounded frame on the anonymous parent pipe, after
     /// opening the installation key with the platform credential store.
     pub(crate) fn read_from_parent(evaluation_preview: bool) -> io::Result<Self> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Bootstrap<'a> {
-            device: DeviceId,
-            public_key: &'a str,
-            pkcs8: &'a str,
-        }
+        Self::from_frame(&Self::read_frame()?, evaluation_preview)
+    }
+
+    pub(super) fn read_frame() -> io::Result<Zeroizing<Vec<u8>>> {
         let mut input = io::stdin().lock();
         let mut size = [0; 4];
         input.read_exact(&mut size)?;
@@ -30,7 +27,18 @@ impl TransferIdentity {
         }
         let mut bytes = Zeroizing::new(vec![0; n]);
         input.read_exact(&mut bytes)?;
-        let boot: Bootstrap<'_> = serde_json::from_slice(&bytes)
+        Ok(bytes)
+    }
+
+    pub(super) fn from_frame(bytes: &[u8], evaluation_preview: bool) -> io::Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Bootstrap<'a> {
+            device: DeviceId,
+            public_key: &'a str,
+            pkcs8: &'a str,
+        }
+        let boot: Bootstrap<'_> = serde_json::from_slice(bytes)
             .map_err(|_| io::Error::other("invalid Native Storage identity"))?;
         let signing = WorkerSigningKey::from_pkcs8_b64(boot.device.clone(), boot.pkcs8)
             .map_err(io::Error::other)?;

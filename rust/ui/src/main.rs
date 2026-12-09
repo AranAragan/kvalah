@@ -16,6 +16,7 @@ use std::{io, path::PathBuf, sync::OnceLock, time::Duration};
 
 struct Options {
     base: PathBuf,
+    registered: Option<PathBuf>,
     test_port: Option<u16>,
 }
 
@@ -47,6 +48,7 @@ fn arguments() -> io::Result<Option<Options>> {
     let mut args = std::env::args_os().skip(1);
     let mut base = None;
     let mut test_port = None;
+    let mut registered = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--version") => {
@@ -61,6 +63,14 @@ fn arguments() -> io::Result<Option<Options>> {
                     args.next()
                         .ok_or_else(|| io::Error::other("Missing profile path"))?,
                 ));
+            }
+            Some("--registered-profile") => {
+                let profile = args.next().map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| io::Error::other("Выберите абсолютный путь к профилю Native Storage."))?;
+                if registered.replace(profile).is_some() {
+                    return Err(io::Error::other("Можно открыть один зарегистрированный профиль."));
+                }
             }
             Some("--lab-webview-port") if cfg!(debug_assertions) => {
                 test_port = args
@@ -84,7 +94,7 @@ fn arguments() -> io::Result<Option<Options>> {
         return Err(io::Error::other("An absolute profile base is required"));
     }
     std::fs::create_dir_all(&base)?;
-    Ok(Some(Options { base, test_port }))
+    Ok(Some(Options { base, registered, test_port }))
 }
 
 fn main() {
@@ -100,7 +110,11 @@ fn main() {
         }
     };
     let test_port = config.test_port;
-    let webview = config.base.join("webview");
+    let webview = config.base.join(if config.registered.is_some() {
+        "webview-registered"
+    } else {
+        "webview"
+    });
     let _ = OPTIONS.set(config);
     let mut window = Config::new()
         .with_close_behaviour(WindowCloseBehaviour::WindowHides)
@@ -174,8 +188,9 @@ fn app() -> Element {
         }
     });
     use_future(move || async move {
-        let profile = options().base.join("profile");
-        let launched = tokio::task::spawn_blocking(move || api::start(&profile)).await;
+        let registered = options().registered.is_some();
+        let profile = options().registered.clone().unwrap_or_else(|| options().base.join("profile"));
+        let launched = tokio::task::spawn_blocking(move || api::start(&profile, registered)).await;
         let connection = match launched {
             Ok(Ok(connection)) => connection,
             Ok(Err(error)) => {
@@ -191,7 +206,11 @@ fn app() -> Element {
             .get::<wire::Session>("/api/workspace/session", &[])
             .await;
         match snapshot {
-            Ok(session) if session.protocol == 1 && session.mode == "local_chat" => {
+            Ok(session) if session.protocol == 1 && session.mode == if registered {
+                "registered_storage"
+            } else {
+                "local_chat"
+            } => {
                 state.session.set(session)
             }
             Ok(_) => {

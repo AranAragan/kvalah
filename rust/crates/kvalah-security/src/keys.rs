@@ -193,6 +193,23 @@ pub struct WorkerSigningKey {
 }
 
 impl WorkerSigningKey {
+    /// Prove possession locally in a separate signing domain from KC2 claims,
+    /// pairing and receipts.
+    pub fn prove_workspace(
+        &self,
+        expected: &PublicIdentity,
+        scope: &[u8; 32],
+        nonce: &[u8; 32],
+    ) -> Result<()> {
+        let message = [
+            b"KVALAH-WORKSPACE-KEY/1\0".as_slice(),
+            scope.as_slice(),
+            nonce.as_slice(),
+        ].concat();
+        let signature = STANDARD.encode(self.signing.sign(&message).to_bytes());
+        expected.verify(&message, &signature)
+    }
+
     pub fn from_pkcs8_b64(device: DeviceId, pkcs8_b64: &str) -> Result<Self> {
         if pkcs8_b64.len() > MAX_KEY_B64 {
             return Err(err(ErrorCode::TooLarge));

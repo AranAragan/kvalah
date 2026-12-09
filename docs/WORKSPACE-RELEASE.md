@@ -13,11 +13,23 @@ Unpack the candidate into a new directory. Compare every digest in its manifest 
 
 ## Profile, authority and rollback
 
-Use the candidate's separate profile until its registered-profile transition passes admission. A portable history migration uses its own plan, dry-run, copy verification and atomic publication to a new destination. Original records remain the recovery source. Native history recovery also checks the previous revision before restoring a pending write.
+Local chat remains the default and keeps its separate profile. In Settings, select **Native Storage · Rust Worker** or **Electron · Compute v2** before inspecting a shared data directory. The profile inspector reads only the selected source. Workspace V9 can reuse a Native Storage registration. Keep the Electron shell for a Node Compute v2 profile. The portable history copy remains available as a separate procedure.
 
-A registered-profile cutover needs explicit user consent, one writer, the original Worker identity and pin, and a signed heartbeat. Existing authority owns in-flight assignments. SQLite WAL, leases, approvals, calibration, outbox records and receipts need independent checks on reopen. Enrollment is ready only when real registered device roles have been verified. A code inventory and laboratory credentials cannot establish that gate.
+### Adopt a Native Storage profile
 
-To exit candidate testing, close the candidate after its latest confirmed save and reopen the existing desktop application. Use export to retain new candidate work. Apply a supported import or rollback plan before merging post-test writes. Keep both data directories until their contents are verified.
+1. Close the prior shell normally and wait for its Worker and resource ownership to settle. The handoff refuses a live Desktop writer, a busy Worker database or unresolved local resource ownership.
+2. Run the V9 compatibility shell with the existing Native Storage or Native Preview switch, the same profile root, and the additional `--prepare-rust-workspace` flag. Use the same user account. Review the device, project, Coordinator endpoint and pin in the native confirmation. Keep the enrollment and consent in their current state.
+3. The compatibility shell opens the original key through its platform credential store. It passes the bounded credential frame to the Rust service through an anonymous pipe. The service checks the current plan, proves possession against the saved Ed25519 public key and verifies the saved Worker enrollment. It then verifies the DPAPI envelope or Keychain item before publishing `credentials/workspace-owner-v1.json`.
+4. In Rust Workspace Settings, choose the prepared Native Storage profile and open it. The service checks the binding and key again after acquiring the existing profile writer lock. The Worker reopens its persisted state in place. Its runtime, policy, role-specific consent and admission still determine availability.
+5. Check the connection and last heartbeat under Devices and inspect the Storage, Evaluation and Delivery roles under Research. The Native Storage mode supports Storage. Native Preview can additionally expose Evaluation and its Delivery lane when the existing runtime, model and calibration permit it. Managed Training and a change to the registered Coordinator authority remain in the compatibility workflow.
+
+The profile keeps its original SQLite data, WAL, checkpoint paths, receipts and outbox. A pending marker write only prepares the launcher. The existing Worker protocol still owns remote lease renewal and result recovery. V9 has no independent Coordinator acknowledgement of a migration boundary.
+
+### Roll back
+
+Exit Rust Workspace after a confirmed save. If an operator still sees a pending save, retry it or export the record using Workspace before switching. Reopen the matching Native Storage or Native Preview shell with the same root. Both shells use the same Rust records and lock. A separate local-chat profile still requires its portable history migration to move records.
+
+Changing the profile directory identity, device identity, enrollment or Coordinator pin invalidates the protected binding. Keep the original profile and key. Use the explicit pairing workflow in the existing shell for an authority change. Platform credentials and live profiles require acceptance on each supported OS.
 
 ## Signing and distribution
 

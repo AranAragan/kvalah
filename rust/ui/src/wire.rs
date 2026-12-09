@@ -13,6 +13,8 @@ pub struct Session {
 pub struct Capabilities {
     pub agent: bool,
     pub remote_execution: bool,
+    pub enrollment: bool,
+    pub delivery: bool,
     pub storage_transfer: bool,
     pub evaluation: bool,
     pub training: bool,

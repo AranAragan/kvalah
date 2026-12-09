@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import struct
 import sys
 import tarfile
@@ -10,7 +11,14 @@ from pathlib import Path
 
 out, ui, service, third_party = [Path(arg).resolve() for arg in sys.argv[1:]]
 source = json.loads((out / "build-source.json").read_text(encoding="utf-8"))
-stem = "kvalah-0.10.0-v8-" + source["candidate_tree"][:12]
+stem = f"kvalah-0.10.0-v{source['build']}-" + source["candidate_tree"][:12]
+symbols = sorted(set(ui.parent.glob("*.pdb")) | set(service.parent.glob("*.pdb")))
+audit = out / "windows-binary-hygiene.json"
+subprocess.run(
+    [sys.executable, str(Path(__file__).with_name("audit-native-workspace-binaries.py")),
+     "--report", str(audit), str(ui), str(service), *map(str, symbols)],
+    check=True,
+)
 
 
 def sha(data):
@@ -38,11 +46,11 @@ with tarfile.open(exported, "r:gz") as archive:
     for member in archive:
         if member.isfile() and member.name.startswith("public/i18n/") and member.name.endswith(".json"):
             files["resources/" + member.name] = archive.extractfile(member).read()
-files["resources/package.json"] = b'{"version":"0.10.0","channel":"candidate","runtime":"local_chat"}\n'
+files["resources/package.json"] = b'{"version":"0.10.0","channel":"candidate","runtime":"rust_workspace"}\n'
 files["START.txt"] = (
     "Kvalah Workspace 0.10.0 candidate\r\n"
     "Extract this ZIP and run Kvalah.exe. Windows x64 requires Microsoft Edge WebView2 Runtime.\r\n"
-    "This candidate opens a separate local-chat profile under LocalAppData.\r\n"
+    "The candidate starts in local chat. See docs/WORKSPACE-RELEASE.md for registered profiles.\r\n"
     "Source tree " + source["candidate_tree"] + "\r\n"
 ).encode()
 
@@ -57,10 +65,12 @@ manifest = {
     "tree": source["candidate_tree"],
     "target": "x86_64-pc-windows-msvc",
     "profile": "release",
-    "mode": "local_chat",
+    "modes": ["local_chat", "registered_storage"],
     "signature": "unsigned_candidate",
     "files": {name: sha(data) for name, data in sorted(files.items())},
 }
+files["BINARY-HYGIENE.json"] = audit.read_bytes()
+manifest["files"]["BINARY-HYGIENE.json"] = sha(files["BINARY-HYGIENE.json"])
 files["BUILD-MANIFEST.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
 destination = out / (stem + "-win-x64.zip")
 with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
