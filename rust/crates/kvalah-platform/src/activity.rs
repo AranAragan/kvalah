@@ -40,6 +40,7 @@ pub const fn game_supported() -> bool {
     cfg!(windows)
 }
 
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
 fn observed<T>(value: Option<T>, at_ms: u64) -> Observation<T> {
     match value {
         Some(value) => Observation::Measured { value, at_ms },
