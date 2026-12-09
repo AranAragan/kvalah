@@ -168,6 +168,10 @@ button, input, select, textarea { color: inherit }
 .transfer-confirmation { color: var(--accent); font-size: 1.2rem }
 .transfer-progress { inline-size: 100%; accent-color: var(--coral) }
 .device-details { grid-column: 1 / -1 }
+.peer-connections label { display: grid; gap: 6px; margin-block: 9px; max-width: 35rem }
+.peer-connections label input { width: 100%; min-width: 0; padding: 8px; font: inherit }
+.peer-connections .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.peer-connections code { overflow-wrap: anywhere }
 .device-details summary, .node-cutover summary { cursor: pointer; font-weight: 620 }
 .role-list, .diagnostics-list { margin: 8px 0; display: grid; gap: 5px; font-size: .9rem }
 .role-list div { display: grid; gap: 4px 10px; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: baseline }

@@ -80,27 +80,14 @@ fn Models() -> Element {
 #[component]
 fn Devices() -> Element {
     let mut state = use_context::<State>();
-    let mut observed = use_signal(|| None::<Result<Value, String>>);
-    use_future(move || async move {
-        if let Some(api) = state.local() {
-            let epoch = state.session.peek().epoch.clone();
-            let response = api
-                .get("/api/devices", &[])
-                .await
-                .map_err(|error| error.detail);
-            if state.session.peek().epoch == epoch {
-                observed.set(Some(response));
-            }
-        }
-    });
-    let observed = observed.read();
+    let ready = state.api.read().is_some();
     let registered = state.session.read().capabilities.enrollment;
     rsx! {
         div {class:"device-overview",
             article {class:"card device-local",
                 h3 {"Это устройство"}
                 strong { "{platform_label()}" }
-                p { if observed.as_ref().is_some_and(Result::is_ok) {"Локальный сервис на связи"} else {"Ожидаем локальный сервис"} }
+                p { if ready {"Локальный сервис на связи"} else {"Ожидаем локальный сервис"} }
             }
             if registered {
                 RegisteredWorker { show_controls: true }

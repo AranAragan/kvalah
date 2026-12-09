@@ -93,7 +93,7 @@ pub(super) fn PeerConnections() -> Element {
     let busy = *pending.read();
     let unavailable = busy || snapshot.is_none();
     rsx! {
-        article {class:"card device-details",
+        article {class:"card device-details peer-connections",
             h3 {"Подключения в локальной сети"}
             div {class:"actions",
                 button {class:"secondary",disabled:unavailable,onclick:move |_|send.call(json!({"action":"invite"})),
