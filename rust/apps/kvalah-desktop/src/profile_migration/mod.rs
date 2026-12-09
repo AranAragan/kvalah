@@ -1,5 +1,9 @@
 //! M1-A local export of the portable Node profile into a new Native profile.
 mod snapshot;
+
+pub(crate) fn require_closed_node(directories: &[&Directory]) -> io::Result<()> {
+    snapshot::check_quiescence(directories).map_err(|error| io::Error::other(error.code))
+}
 #[cfg(test)]
 mod tests;
 

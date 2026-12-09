@@ -11,6 +11,7 @@ mod mlx_conversion;
 mod mlx_preflight;
 mod model_assets;
 mod native_holdout;
+pub(super) mod node_profile;
 mod onboarding;
 mod participation;
 mod preparation;

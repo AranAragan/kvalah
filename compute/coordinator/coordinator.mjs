@@ -133,6 +133,25 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
     db.prepare('delete from nonces where expires_at<?').run(now());
     try{db.prepare('insert into nonces(nonce,device_id,expires_at) values(?,?,?)').run(n,deviceId,now()+ttl);}catch{fail('REPLAY','request replay detected');}
   }
+  function profileBoundary(id,input,other=[]){
+    const device=authDevice(id);
+    if(Object.keys(input).sort().join(',')!=='challenge,plan' ||
+       ![input.challenge,input.plan].every(value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)))
+      fail('INVALID_SCHEMA','invalid profile boundary request');
+    const blocked=[...other];
+    if(db.prepare("SELECT 1 FROM tasks WHERE device_id=? AND state IN ('leased','submitted') LIMIT 1").get(id))
+      blocked.push('legacy_lease');
+    if(db.prepare(`SELECT 1 FROM updates u LEFT JOIN tasks t ON t.task_id=u.task_id
+      LEFT JOIN assignments a ON a.id=t.assignment_id
+      LEFT JOIN rounds r ON r.experiment_id=a.experiment_id AND r.idx=a.round_idx AND r.attempt=a.round_attempt
+      WHERE u.device_id=? AND (u.state IN ('declared','uploaded') OR
+        (u.state='accepted' AND (r.state IS NULL OR r.state NOT IN ('COMMITTED','FAILED','CANCELLED')))) LIMIT 1`).get(id))
+      blocked.push('legacy_update');
+    const record={format:'kvalah-compute-profile-boundary/1',device:id,
+      key_digest:sha256(Buffer.from(device.public_key,'base64')),project:projectId,
+      coordinator_key:key.publicKey,challenge:input.challenge,plan:input.plan,observed_at:now(),blocked};
+    return {record,signature:signJSON(key.privateKey,record)};
+  }
   function startSession(id){
     const d=authDevice(id,{allowPending:true});const sid='ses-'+randomBytes(12).toString('hex');
     if(d.session_id&&d.last_heartbeat&&now()-d.last_heartbeat<HEARTBEAT_OFFLINE_MS)event('warn','device.session_superseded',{device:id},{note:'a newer session replaced an active one; if this was not you, revoke the device'});
@@ -808,7 +827,7 @@ export function createCoordinator({dir,now=Date.now,evaluate=null,log=()=>{}}){
   const latestEvents=(limit=200)=>db.prepare('select * from events order by seq desc limit ?').all(Math.min(1000,limit)).reverse().map(e=>({...e,details:P(e.details)}));
   const checkpoint=hash=>cas.get(hash);
   const latestCheckpoint=id=>{const e=experiment(id);return db.prepare('select * from checkpoints where experiment_id=? order by round_idx desc limit 1').get(e.id);};
-  return {db,cas,projectId,coordinatorKey:key.publicKey,createPairing,pairStart,pairComplete,approveDevice,revokeDevice,drainDevice,renameDevice,authDevice,useNonce,startSession,heartbeat,listDevices,
+  return {db,cas,projectId,coordinatorKey:key.publicKey,createPairing,pairStart,pairComplete,approveDevice,revokeDevice,drainDevice,renameDevice,authDevice,useNonce,startSession,heartbeat,listDevices,profileBoundary,
     registerVariant,variants,registerDataset,datasetManifest,listDatasets,dryRun,createExperiment,startExperiment,pauseExperiment,resumeExperiment,cancelExperiment,finishAfterRound,
     claim,renew,progress,abandon,artifactFor,declareUpdate,putContent,commitUpdate,updateStatus,transfer,tick,recover,status,rounds,listExperiments,events,latestEvents,checkpoint,latestCheckpoint,evaluateTest,
     onEvent:fn=>{listeners.add(fn);return ()=>listeners.delete(fn);},close:()=>{closed=true;db.close();}};

@@ -5,6 +5,7 @@ mod api;
 mod desktop;
 mod desktop_data;
 mod enrollment;
+mod profile_boundary;
 mod evaluation;
 mod lease;
 mod legacy_fusion;

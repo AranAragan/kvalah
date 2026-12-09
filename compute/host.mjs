@@ -2,8 +2,24 @@
 // Controller and talks to the server over the Node IPC channel only — no ports of its own except the
 // optional Training Lab coordinator. Exits when the parent goes away, so closing Kvalah stops Compute.
 import {createController} from './controller.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomBytes} from 'node:crypto';
 const dir=process.env.KVALAH_COMPUTE_DIR;
 if(!dir||!process.send){console.error('compute host must be started by the Kvalah server');process.exit(2);}
+// Publish the live writer before observing the durable handoff fence. A
+// migration either sees this writer, or this host sees the fence and exits.
+fs.mkdirSync(dir,{recursive:true});
+const owner=path.join(dir,'.kvalah-node-'+process.pid+'-'+randomBytes(8).toString('hex')+'.writer');
+fs.writeFileSync(owner,'kvalah-node-writer/1\n',{flag:'wx',mode:0o600});
+process.once('exit',()=>{try{fs.unlinkSync(owner);}catch{}});
+try{
+  fs.lstatSync(path.join(dir,'.kvalah-node-workspace-fence.json'));
+  console.error('Node Compute profile is owned by a Workspace handoff.');
+  process.exit(2);
+}catch(error){
+  if(error.code!=='ENOENT')throw error;
+}
 const pending=new Map(),requests=new Map();let seq=0;
 let booting=true,closing=false;
 // Secret box backed by Electron safeStorage in the desktop main process (DPAPI / Keychain), relayed by the server.

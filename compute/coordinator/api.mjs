@@ -10,7 +10,7 @@ import {requestPayload,verifyBytes} from '../protocol/sign.mjs';
 import {MAX_UPDATE_BYTES} from './coordinator.mjs';
 import {EVALUATION_FEATURE} from '../fusion/evaluation-protocol.mjs';
 export const MAX_JSON=64*1024,SKEW_MS=120*1000;
-export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},renewLog=()=>{},connectionLog=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null}){
+export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerSec=20,log=()=>{},renewLog=()=>{},connectionLog=()=>{},fusion=null,fusionWork=null,fusionEvaluation=null,profileBoundaryOther=null}){
   let inflight=0,payloads=0;const buckets=new Map();
   function rate(id){
     const t=now(),b=buckets.get(id)||{tokens:ratePerSec*2,at:t};
@@ -77,6 +77,10 @@ export function createApi(coord,{cert,key,now=Date.now,maxConcurrent=32,ratePerS
       if(req.method==='POST'&&p==='/v2/pair/start')return json(res,200,coord.pairStart());
       if(req.method==='POST'&&p==='/v2/pair/complete')return json(res,200,coord.pairComplete(parse()));
       const dev=authenticate(req,route,body);device=dev;
+      if(req.method==='POST'&&p==='/v2/devices/profile-boundary'){
+        if(!profileBoundaryOther&&(fusion||fusionWork||fusionEvaluation))fail('UNAVAILABLE','authority has an unresolved work domain');
+        return json(res,200,coord.profileBoundary(dev,parse(),profileBoundaryOther?.(dev)??[]));
+      }
       let m;
       if(fusionEvaluation&&p.startsWith('/v2/fusion/evaluation/')){
         if(req.method==='POST'&&p==='/v2/fusion/evaluation/claim')return json(res,200,fusionEvaluation.claim(dev,parse()));

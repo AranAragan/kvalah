@@ -24,6 +24,7 @@ pub enum Route<'a> {
     PairStart,
     PairComplete,
     DeviceState,
+    ProfileBoundary,
     Session,
     Heartbeat,
     LinkSample,
@@ -106,6 +107,7 @@ pub fn route<'a>(method: &Method, path: &'a str) -> Route<'a> {
         (&Method::POST, "/v2/pair/complete") => PairComplete,
         (&Method::GET, "/v2/devices/state") => DeviceState,
         (&Method::POST, "/v2/devices/session") => Session,
+        (&Method::POST, "/v2/devices/profile-boundary") => ProfileBoundary,
         (&Method::POST, "/v2/devices/heartbeat") => Heartbeat,
         (&Method::POST, "/v2/devices/link-sample") => LinkSample,
         (&Method::POST, "/v2/tasks/claim") => Claim,
@@ -441,6 +443,7 @@ impl Coordinator {
                 self.read(move |tx| Ok(json!({"state":Device::get(tx,&device,true)?.state})))
                     .await?
             }
+            ProfileBoundary => self.profile_boundary(device, body()?).await?,
             Session => self.new_session(device).await?,
             Heartbeat => {
                 let heartbeat = body()?;

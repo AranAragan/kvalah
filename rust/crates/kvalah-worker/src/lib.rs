@@ -44,6 +44,7 @@ use std::{
 };
 use tokio::sync::Notify;
 use wire::{Remote, WireResult, invalid, wall_ms};
+pub use wire::verify_profile_boundary;
 
 #[derive(Debug)]
 pub enum WorkerError {

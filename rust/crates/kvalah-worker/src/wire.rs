@@ -122,6 +122,45 @@ pub struct Enrollment {
     pub coordinator_key: String,
 }
 
+/// Prove that the current pinned authority recognizes this exact key and
+/// has no unreconciled assignment. This never acquires a Worker session.
+pub async fn verify_profile_boundary(
+    link: &Enrollment, keys: Keys, plan: Sha256Digest, stop: &CancellationToken,
+) -> WireResult<Value> {
+    let remote = Remote::enrolled(link, keys, None)?;
+    remote.synchronize(stop).await?;
+    let challenge = Sha256Digest::from_bytes(random::<32>()?);
+    let reply = remote.post("/v2/devices/profile-boundary", json!({
+        "challenge":challenge, "plan":plan
+    }), stop).await;
+    let now = remote.now();
+    remote.close();
+    let reply = reply?;
+    let record = &reply["record"];
+    let invalid_proof = || TransportError::new(Diagnostic::InvalidSignature, "PROFILE_BOUNDARY_INVALID");
+    let key = PublicIdentity::from_spki_b64(&link.coordinator_key).map_err(|_| invalid_proof())?;
+    let bytes = serde_json::to_vec(&record).map_err(|_| invalid_proof())?;
+    let canonical = kvalah_protocol::canonical::canonical_json(&bytes, Default::default())
+        .map_err(|_| invalid_proof())?;
+    key.verify(&canonical, reply["signature"].as_str().ok_or_else(invalid_proof)?)
+        .map_err(|_| invalid_proof())?;
+    if record["format"] != "kvalah-compute-profile-boundary/1"
+        || record["device"].as_str() != Some(link.device.as_str())
+        || record["project"] != link.project
+        || record["coordinator_key"] != link.coordinator_key
+        || record["key_digest"].as_str() != Some(&link.key_digest.to_string())
+        || record["challenge"].as_str() != Some(&challenge.to_string())
+        || record["plan"].as_str() != Some(&plan.to_string())
+        || !record["observed_at"].as_u64().is_some_and(|at| now.abs_diff(at) <= 15_000)
+    {
+        return Err(invalid_proof());
+    }
+    if !record["blocked"].as_array().is_some_and(Vec::is_empty) {
+        return Err(TransportError::new(Diagnostic::Unknown, "PROFILE_BOUNDARY_BUSY"));
+    }
+    Ok(reply)
+}
+
 pub(crate) enum PairStage {
     Enrolled,
     Recover,

@@ -167,6 +167,22 @@ async fn main() -> io::Result<()> {
         }
         return http::serve_registered(Path::new(&path)).await;
     }
+    if first == "--node-compute-profile-plan" || first == "--import-node-compute-profile"
+        || first == "--rollback-node-compute-profile" {
+        let path = args.next().ok_or_else(|| io::Error::other("missing Node Compute profile"))?;
+        if first == "--node-compute-profile-plan" && args.next().is_none() {
+            return http::plan_node_profile(Path::new(&path));
+        }
+        let plan = args.next().and_then(|value| value.to_str()?.parse().ok())
+            .ok_or_else(|| io::Error::other("missing approved Node profile plan"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected Node profile handoff argument"));
+        }
+        if first == "--rollback-node-compute-profile" {
+            return http::rollback_node_profile(Path::new(&path), plan).await;
+        }
+        return http::import_node_profile(Path::new(&path), plan).await;
+    }
     let discard_preparation = first == "--cancel-registered-preparation";
     if first == "--registered-profile-plan" || first == "--prepare-registered-workspace" || discard_preparation {
         let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;

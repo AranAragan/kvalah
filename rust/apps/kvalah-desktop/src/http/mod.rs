@@ -720,6 +720,22 @@ pub(crate) async fn serve_registered(profile: &Path) -> io::Result<()> {
     serve_mode(&profile, None, true, true).await
 }
 
+pub(crate) fn plan_node_profile(profile: &Path) -> io::Result<()> {
+    compute::node_profile::announce(profile)
+}
+
+pub(crate) async fn import_node_profile(
+    profile: &Path, plan: kvalah_core::Sha256Digest,
+) -> io::Result<()> {
+    compute::node_profile::import(profile, plan).await
+}
+
+pub(crate) async fn rollback_node_profile(
+    profile: &Path, plan: kvalah_core::Sha256Digest,
+) -> io::Result<()> {
+    compute::node_profile::rollback(profile, plan).await
+}
+
 pub(crate) fn plan_registered(profile: &Path, preview: bool) -> io::Result<()> {
     compute::registered::announce(profile, preview)
 }
@@ -760,6 +776,7 @@ async fn serve_mode(
     writer
         .try_lock()
         .map_err(|_| io::Error::other("desktop profile has an active writer"))?;
+    compute::node_profile::ensure_open(&data)?;
     let transfer = if registered_workspace {
         compute::registered::verify_directory(profile, &data)?;
         Some(compute::registered::open(&data)?)

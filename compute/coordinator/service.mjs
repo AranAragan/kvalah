@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite';
 // Coordinator service: owns the coordinator state machine, the HTTPS server, the periodic tick, the
 // trusted evaluator and administrator operations (dataset import, model registration, pairing, reports).
 // Used by the desktop compute host and by the headless CLI. Admin methods are only reachable in-process.
@@ -188,7 +189,23 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     }:null;
     if(fusionWork&&fs.existsSync(path.join(fusionDir,'production-work')))managed();
     const fusionEvaluation=fusionWork?remoteEvaluation():null;
-    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork,fusionEvaluation,
+    function profileBoundaryOther(device){
+      const dbPath=path.join(fusionDir,'fusion.sqlite');
+      const opened=!fusionRegistry&&fs.existsSync(dbPath)?new DatabaseSync(dbPath,{readOnly:true}):null;
+      const database=fusionRegistry?.db??opened;
+      const blocked=[];
+      try{
+        const table=name=>database?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+        if(table('leases')&&database.prepare("SELECT 1 FROM leases WHERE device=? AND state IN ('leased','accepted') LIMIT 1").get(device))
+          blocked.push('fusion_lease');
+        if(table('fusion_evaluation_leases_v1')&&database.prepare("SELECT 1 FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED' LIMIT 1").get(device))
+          blocked.push('evaluation_lease');
+        if(/^[a-zA-Z0-9_-]{1,128}$/.test(device)&&fs.existsSync(path.join(fusionDir,'grants',device+'.json')))
+          blocked.push('legacy_fusion_grant');
+        return blocked;
+      }finally{opened?.close();}
+    }
+    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork,fusionEvaluation,profileBoundaryOther,
       renewLog:createRenewJournal(path.join(dir,'fusion-renew.jsonl')),connectionLog:createRenewJournal(path.join(dir,'worker-connection.jsonl'))});
     await new Promise((resolve,reject)=>{srv.once('error',reject);srv.listen(port,bindIp,()=>{srv.off('error',reject);resolve();});}).catch(e=>{
       fail('UNAVAILABLE',e.code==='EADDRINUSE'?`port ${port} is already in use on ${bindIp}`:'cannot listen: '+e.message);});

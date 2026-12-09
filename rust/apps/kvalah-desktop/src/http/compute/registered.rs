@@ -70,6 +70,7 @@ struct Binding {
 
 impl Binding {
     fn load(dir: &Directory, preview: bool) -> io::Result<Self> {
+        super::node_profile::ensure_open(dir)?;
         let config = dir
             .read(CONFIG, 512 << 10)
             .map_err(io::Error::other)?
@@ -497,6 +498,16 @@ fn discard_pending(
     credentials::discard_pending(&scope, frame)
         .map_err(|_| fail("PROFILE_HANDOFF_CLEANUP_UNCONFIRMED"))?;
     pending.remove(binding)
+}
+
+pub(super) fn prepare_import(
+    path: &Path,
+    dir: &Directory,
+    frame: &[u8],
+) -> io::Result<()> {
+    let _writer = lock(dir)?;
+    let binding = Binding::load(dir, false)?;
+    apply(path, dir, &binding, frame, binding.plan, false)
 }
 
 fn apply(

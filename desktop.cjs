@@ -12,8 +12,13 @@ const nativeStorage=process.argv.includes('--rust-storage');
 if(nativePreview&&nativeStorage)throw Error('Choose one Native launcher');
 const nativeProduct=nativePreview||nativeStorage;
 const discardWorkspacePreparation=process.argv.includes('--cancel-rust-workspace-preparation');
-const prepareWorkspace=(process.argv.includes('--prepare-rust-workspace') || discardWorkspacePreparation);
-if(prepareWorkspace&&!nativeProduct)throw Error('Select the existing Native Storage or Native Preview shell');
+const rollbackNodeWorkspace=process.argv.includes('--rollback-node-compute-workspace');
+const importNodeWorkspace=process.argv.includes('--import-node-compute-workspace')||rollbackNodeWorkspace;
+const prepareWorkspace=process.argv.includes('--prepare-rust-workspace') || discardWorkspacePreparation || importNodeWorkspace;
+if(importNodeWorkspace&&(nativeProduct||discardWorkspacePreparation))
+  throw Error('Select the original Node Compute desktop profile for import');
+if(prepareWorkspace&&!nativeProduct&&!importNodeWorkspace)
+  throw Error('Select the existing Native Storage or Native Preview shell');
 const nativeSwitch=nativePreview?'--rust-native-preview':'--rust-storage';
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
 const requestedProfile=app.commandLine.getSwitchValue('user-data-dir');
@@ -226,6 +231,7 @@ function handoffCommand(executable,args,identity){
 }
 
 async function handoffWorkspace(){
+  if(importNodeWorkspace)return handoffNodeCompute();
   const profile=path.join(profileRoot,'rust-storage');
   const executable=nativeExecutable();
   const mode=nativePreview?'evaluation-preview':'storage';
@@ -261,8 +267,44 @@ async function handoffWorkspace(){
   app.quit();
 }
 
+async function handoffNodeCompute(){
+  const executable=nativeExecutable();
+  const plan=JSON.parse(await handoffCommand(executable,['--node-compute-profile-plan',profileRoot]));
+  if(plan.format!=='kvalah-node-compute-profile/1'||!(/^[a-f0-9]{64}$/).test(plan.plan)
+    ||typeof plan.device!=='string'||typeof plan.project!=='string'||typeof plan.endpoint!=='string'
+    ||!(/^[a-f0-9]{64}$/).test(plan.pin)){
+    throw Error('The saved Node Compute profile could not be verified');
+  }
+  const russian=uiLanguage==='ru';
+  const answer=await dialog.showMessageBox({
+    type:'question',title:'Kvalah',defaultId:1,cancelId:1,
+    buttons:rollbackNodeWorkspace?(russian?['Вернуть профиль','Отмена']:['Return profile','Cancel'])
+      :(russian?['Перенести профиль','Отмена']:['Move profile','Cancel']),
+    message:rollbackNodeWorkspace
+      ?(russian?'Вернуть регистрацию исходному Node Compute?':'Return the registration to Node Compute?')
+      :(russian?'Перенести регистрацию Node Compute в Rust Workspace?':'Move the Node Compute registration to Rust Workspace?'),
+    detail:[plan.device,plan.project,plan.endpoint,plan.pin,
+      russian?'Будет использован тот же системный ключ. Устройства, задания и история согласий в исходных данных сохранятся. Для передачи данных потребуется отдельное согласие.'
+        :'The existing system key will be reused. Device records, assignments and consent history stay in the original data. Storage requires separate consent.'].join('\n')
+  });
+  if(answer.response!==0){app.quit();return;}
+  const identity=await sealedIdentity(path.join(profileRoot,'data','compute-v2','identity'),true);
+  const operation=rollbackNodeWorkspace?'--rollback-node-compute-profile':'--import-node-compute-profile';
+  await handoffCommand(executable,[operation,profileRoot,plan.plan],identity);
+  await dialog.showMessageBox({
+    type:'info',title:'Kvalah',message:rollbackNodeWorkspace
+      ?(russian?'Регистрация возвращена Node Compute.':'Registration returned to Node Compute.')
+      :russian?'Регистрация перенесена. В Rust Workspace выберите профиль Native Storage и проверьте системный ключ.'
+      :'Registration moved. Select the Native Storage profile in Rust Workspace and check the system key.'
+  });
+  app.quit();
+}
+
 async function nativeStorageIdentity(profile,existingOnly=false){
-  const dir=path.join(profile,'credentials');
+  return sealedIdentity(path.join(profile,'credentials'),existingOnly);
+}
+
+async function sealedIdentity(dir,existingOnly){
   const {loadIdentity,createIdentity}=await import('./compute/worker/identity.mjs');
   const options={requireSealed:true};
   async function openIdentity(safe){
@@ -273,7 +315,7 @@ async function nativeStorageIdentity(profile,existingOnly=false){
   }
   if(process.platform!=='darwin'){
     return await openIdentity({
-      available:safeStorage.isEncryptionAvailable(),
+      available:safeStorage.isEncryptionAvailable()&&(process.platform!=='linux'||safeStorage.getSelectedStorageBackend?.()!=='basic_text'),
       scheme:'electron-safeStorage',
       seal:async key=>safeStorage.encryptString(key).toString('base64'),
       open:async sealed=>safeStorage.decryptString(Buffer.from(sealed,'base64'))

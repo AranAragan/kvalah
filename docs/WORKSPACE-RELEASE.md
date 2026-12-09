@@ -13,7 +13,7 @@ Unpack the candidate into a new directory. Compare every digest in its manifest 
 
 ## Profile, authority and rollback
 
-Local chat remains the default and keeps its separate profile. In Settings, select **Native Storage · Rust Worker** or **Electron · Compute v2** before inspecting a shared data directory. The profile inspector reads only the selected source. Workspace V10 supports a separate inspection for an existing local chat profile and the registered Native Storage handoff. Keep the Electron shell for a Node Compute v2 profile. The portable history copy remains available as a separate procedure.
+Local chat remains the default and keeps its separate profile. In Settings, select **Native Storage · Rust Worker** or **Electron · Compute v2** before inspecting a shared data directory. The profile inspector reads only the selected source. Workspace V10 supports a separate inspection for an existing local chat profile and the registered Native Storage handoff. Use the compatibility Electron shell to unlock the saved Node Compute key before registering the Rust owner. The portable history copy remains available as a separate procedure. Use the Node Compute handoff below to migrate an existing sealed Worker identity only after its assignments and outboxes have settled.
 
 ### Adopt a Native Storage profile
 
@@ -27,7 +27,16 @@ The first credential preparation writes a durable transaction under the existing
 
 The profile keeps its original SQLite data, WAL, checkpoint paths, receipts and outbox. A pending marker write only prepares the launcher. The existing Worker protocol still owns remote lease renewal and result recovery. Readiness of the system key confirms local access. Verification of a signed migration boundary remains a separate release requirement.
 
+### Move an existing Node Compute Worker
+
+1. In the previous shell, resolve pending deliveries and pause work. Close the shell and verify its Worker has exited. The Coordinator must provide a signed profile-boundary response. A busy assignment, unresolved outbox, unavailable authority or revoked device keeps the original profile closed to import.
+2. Run the compatibility Electron shell with its original Node user-data directory and --import-node-compute-workspace. Confirm the saved device, project, Coordinator endpoint and TLS pin. The system key is sent to the Rust service through an anonymous pipe.
+3. In Rust Workspace, select the Native Storage profile at the same user-data root. Inspect it, check the system key, then open it. The imported profile uses the same Worker registration. Storage begins after new consent and Governor admission.
+4. Keep the original Compute directory. Its histories, runtime and model references, and closed outbox files are retained there. The handoff does not download any models. An interrupted staged import can be repeated against the same approved source snapshot.
+
 ### Roll back
+
+Before the migrated profile grants new native consent, close Rust Workspace and run the original compatibility shell with --rollback-node-compute-workspace. This requires the original system key and a fresh signed idle boundary from the same Coordinator. The Rust directory is retained under the transaction name before the Node fence is lifted. A native consent history requires reconciliation before returning ownership.
 
 Exit Rust Workspace after a confirmed save. If an operator still sees a pending save, retry it or export the record using Workspace before switching. Reopen the matching Native Storage or Native Preview shell with the same root. Both shells use the same Rust records and lock. A separate local-chat profile still requires its portable history migration to move records.
 

@@ -75,7 +75,12 @@ impl Source {
     }
 
     pub fn check_quiescence(&self) -> Result<()> {
-        for directory in [&self.shell, &self.data] {
+        check_quiescence(&[&self.shell, &self.data])
+    }
+}
+
+pub(super) fn check_quiescence(directories: &[&Directory]) -> Result<()> {
+    for directory in directories {
             for (name, _) in directory.entries_bounded(super::MAX_OBJECTS)? {
                 if name.starts_with(".kvalah-node-") && name.ends_with(".writer") {
                     check_node_writer(directory, &name)?;
@@ -92,8 +97,7 @@ impl Source {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

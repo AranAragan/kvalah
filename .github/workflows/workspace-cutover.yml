@@ -1,0 +1,71 @@
+name: Workspace cutover verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/rust-workspace-v11-ci
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      KVALAH_CANDIDATE_SHA: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.20.0"
+      - name: System WebView dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
+      - name: Pin Rust toolchains and record revision
+        run: |
+          git rev-parse HEAD
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup toolchain install 1.89.0 --profile minimal
+          rustc +1.100.1 -vV
+      - name: Desktop, Worker, Coordinator and UI tests
+        run: |
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-worker -p kvalah-coordinator -p kvalah-transport
+          cargo +1.100.1 test --locked --manifest-path rust/ui/Cargo.toml
+          node --test scripts/lab/registered-storage-evidence.test.mjs
+      - name: Existing Node registrations and protected history
+        if: runner.os == 'Windows'
+        run: |
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-coordinator --example coordinator_lab
+          node rust/tests/rust07final/node-compute-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe node-handoff.json
+          node rust/tests/rust07final/workspace-registered-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe native-profile.json
+      - name: Strict Clippy and verified MSRV
+        run: |
+          cargo +1.100.1 clippy --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-worker -p kvalah-coordinator --all-targets -- -D warnings
+          cargo +1.100.1 clippy --locked --manifest-path rust/ui/Cargo.toml --all-targets -- -D warnings
+          cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          cargo +1.89.0 check --locked --manifest-path rust/ui/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows' && always()
+        with:
+          name: windows-profile-verification
+          path: |
+            node-handoff.json
+            native-profile.json
+          if-no-files-found: ignore
