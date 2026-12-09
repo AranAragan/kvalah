@@ -9,12 +9,23 @@
       "revision_evidence": "upstream_release_source",
       "status": "blocked_attribution",
       "upstream_archive_sha256": "066103089d68721a845195ffe303173dab0e2494d05fcc00b67eaed90a864c9d",
-      "upstream_notice_paths": []
+      "upstream_notice_paths": [],
+      "upstream_notice_proposal": {
+        "origin": "https://github.com/SSheldon/rust-block/pull/14",
+        "state": "open_unmerged"
+      }
     },
     "malloc_buf-0.0.6": {
       "crate_sha256": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
       "crate_url": "https://static.crates.io/crates/malloc_buf/malloc_buf-0.0.6.crate",
       "declared_license": "MIT",
+      "later_upstream_notice": {
+        "applicability_to_locked_version": "not_established",
+        "git_blob_sha1": "c852b1d181129b0ea5ca454ce3c370cbe8586692",
+        "origin": "https://github.com/SSheldon/malloc_buf/blob/d9a3e539642bd90e07df458d226b19cdfa606863/LICENSE",
+        "revision": "d9a3e539642bd90e07df458d226b19cdfa606863",
+        "version": "1.0.0"
+      },
       "repository": "https://github.com/SSheldon/malloc_buf",
       "revision": "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9",
       "revision_evidence": "upstream_release_source",

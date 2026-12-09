@@ -11,20 +11,16 @@ block() {
   exit 3
 }
 
-preflight() {
+identity_probe() {
   [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || block "Apple Silicon host required"
   for tool in notarytool stapler; do
     /usr/bin/xcrun --find "$tool" >/dev/null || block "Missing $tool"
   done
-  local identities count identifier
+  local identities count approved
   identities=$(/usr/bin/security find-identity -v -p codesigning)
   count=$(printf '%s\n' "$identities" | awk '/"Developer ID Application: / {n++} END {print n+0}')
   printf 'developer_id_application_count=%s\n' "$count"
   [[ "$count" != 0 ]] || block "No valid Developer ID Application identity in the signing keychain"
-  identifier=$(printenv KVALAH_MAC_STABLE_BUNDLE_ID || true)
-  [[ "$identifier" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+$ ]] \
-    && [[ "$identifier" != org.kvalah.workspace.preview && "$identifier" != *.preview ]] \
-    || block "Owner-approved production bundle identifier required"
   [[ "${KVALAH_MAC_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] || block "Owner-approved Apple Team ID required"
   [[ "${KVALAH_DEVELOPER_ID:-}" == "Developer ID Application: "* ]] \
     && [[ "$KVALAH_DEVELOPER_ID" == *"($KVALAH_MAC_TEAM_ID)" ]] \
@@ -32,12 +28,34 @@ preflight() {
   identity=$(printf '%s\n' "$identities" | awk -v expected="$KVALAH_DEVELOPER_ID" \
     'index($0, "\"" expected "\"") && length($2) == 40 && $2 ~ /^[A-Fa-f0-9]+$/ {print $2}')
   [[ "$identity" =~ ^[a-fA-F0-9]{40}$ ]] || block "Approved identity must match exactly one valid certificate"
+  approved=${KVALAH_MAC_CERTIFICATE_SHA1:-}
+  [[ "$approved" =~ ^[a-fA-F0-9]{40}$ ]] || block "Owner-approved certificate SHA-1 is required"
+  approved=$(printf '%s' "$approved" | tr '[:lower:]' '[:upper:]')
+  [[ "$identity" == "$approved" ]] || block "Local identity does not match the approved certificate fingerprint"
+  printf '%s\n' 'developer_id_identity_match=PASS'
+}
+
+preflight() {
+  local identifier
+  identity_probe
+  identifier=$(printenv KVALAH_MAC_STABLE_BUNDLE_ID || true)
+  [[ "$identifier" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+$ ]] \
+    && [[ "$identifier" != org.kvalah.workspace.preview && "$identifier" != *.preview ]] \
+    || block "Owner-approved production bundle identifier required"
   [[ -n "${KVALAH_NOTARY_PROFILE:-}" ]] || block "Configured notarytool keychain profile required"
   printf '%s\n' 'local_signing_configuration=PASS'
 }
 
+notary_access() {
+  [[ -n "${KVALAH_NOTARY_PROFILE:-}" ]] || block "Configured notarytool keychain profile required"
+  /usr/bin/xcrun notarytool history --keychain-profile "$KVALAH_NOTARY_PROFILE" --output-format json >/dev/null \
+    || block "Notary Tool could not authenticate using the local profile"
+  printf '%s\n' 'notary_history_access=PASS'
+}
+
 verify_signature() {
   local metadata entitlements
+  /usr/bin/codesign --verify --strict -R="anchor apple generic and certificate leaf = H\"$identity\"" "$1"
   metadata=$(/usr/bin/codesign --display --verbose=4 "$1" 2>&1)
   grep -Fxq "Authority=$KVALAH_DEVELOPER_ID" <<<"$metadata"
   grep -Fxq "TeamIdentifier=$KVALAH_MAC_TEAM_ID" <<<"$metadata"
@@ -45,7 +63,7 @@ verify_signature() {
   grep -Eq '^Timestamp=.+$' <<<"$metadata"
   entitlements=$(/usr/bin/codesign --display --entitlements :- "$1" 2>/dev/null)
   if [[ -n "$entitlements" ]]; then
-    printf '%s' "$entitlements" | "$python" -c 'import plistlib,sys; assert not plistlib.load(sys.stdin.buffer)'
+    printf '%s' "$entitlements" | "$python" -c 'import plistlib,sys; raise SystemExit(bool(plistlib.load(sys.stdin.buffer)))'
   fi
   printf '%s\n' "$metadata" | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CDHash)='
 }
@@ -79,12 +97,15 @@ sign_bundle() {
   [[ "$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$bundle/Contents/Info.plist")" == "$build" ]]
 }
 
-if [[ "$#" == 1 && "$1" == preflight ]]; then
-  preflight
-  exit
+if [[ "$#" == 1 ]]; then
+  case "$1" in
+    identity) identity_probe; exit ;;
+    preflight) preflight; exit ;;
+    notary-access) notary_access; exit ;;
+  esac
 fi
 if [[ "$#" != 4 || "$1" != stage || ! "$3" =~ ^[a-fA-F0-9]{64}$ ]]; then
-  echo "Usage: $0 preflight | stage <approved-candidate.zip> <sha256> <new-output-dir>" >&2
+  echo "Usage: $0 identity | preflight | notary-access | stage <approved-candidate.zip> <sha256> <new-output-dir>" >&2
   exit 2
 fi
 preflight
@@ -95,7 +116,7 @@ install -m 600 "$candidate" "$output/approved-candidate.zip"
 "$python" "$scripts/audit-native-workspace-package.py" "$output/approved-candidate.zip" \
   --target mac-arm64 --expected-sha256 "$3" --require-complete --report "$output/unsigned-input.json"
 build=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["build"])' "$output/unsigned-input.json")
-/usr/bin/xcrun notarytool history --keychain-profile "$KVALAH_NOTARY_PROFILE" --output-format json >/dev/null
+notary_access
 
 mkdir "$output/staged"
 /usr/bin/ditto -x -k "$output/approved-candidate.zip" "$output/staged"

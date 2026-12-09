@@ -7,6 +7,7 @@ on:
       - codex/rust-workspace-v11-ci
       - codex/rust-workspace-v12-ci
       - codex/rust-workspace-v13-ci
+      - codex/rust-workspace-v14-ci
 
 permissions:
   contents: read

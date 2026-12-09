@@ -1,4 +1,4 @@
-# Kvalah Workspace 0.10.0 candidate
+# Kvalah Workspace 0.10.0 release candidate
 
 ## Product version and install path
 
@@ -45,11 +45,11 @@ Changing the profile directory identity, device identity, enrollment or Coordina
 
 ## Signing and distribution
 
-- Windows uses an unsigned portable ZIP for candidate testing. The protected signing stage verifies the approved input ZIP, dependencies and owner-approved Windows identity before staging Authenticode and an NSIS installer. Acceptance includes the installed files, uninstaller, timestamp, update and rollback.
-- Apple Silicon candidate ZIP uses the preview identifier and ad-hoc signature. The protected signing stage uses the Apple Team and bundle ID approved by the owner. It validates the notarization and the extracted ZIP on Apple Silicon. Keychain migration and Gatekeeper are separate checks on the signed distribution.
-- Verify the source archive, exact Git commit and tree, and final binary and ZIP checksums. Stable requires completed third-party notices, exact platform CI, installer acceptance and an approved scope across supported roles. Release feed and package-manager changes wait for the owner’s approval.
+- Windows x64 uses a portable ZIP marked `UNSIGNED` and `rc`. SmartScreen or organizational policy may block the executable. Verify the approved download and SHA-256, then extract each update into a separate folder. Authenticode and the NSIS installer belong to a separate future Windows channel.
+- macOS ARM64 uses Developer ID Application, Apple notarization and a ticket stapled to the app for public distribution. The owner approves the permanent bundle identifier and Team ID. The preview identifier belongs to the ad-hoc laboratory package. Test ordinary quarantine, Gatekeeper, Keychain access and rollback with the actual notarized app.
+- Source commit, both locked graphs, full notices and the feature acceptance gates apply to each channel. Publish release assets and enable an updater only after the owner approves the release and its scope. The existing Electron channel continues to provide compatibility features.
 
-See [code signing](SIGNING.md), [license and distribution](LICENSING.md) and [function parity](FUNCTION_PARITY_AND_RELEASE_GATES.md). Compatibility Electron distributions keep their established workflow and channel.
+See [code signing](SIGNING.md), [license and distribution](LICENSING.md) and [function parity](FUNCTION_PARITY_AND_RELEASE_GATES.md).
 
 ## Toolchain
 

@@ -45,7 +45,7 @@ mkdir -p "$resources/historical-licenses/kvalah"
 install -m 644 "$source_root/LICENSE-MIT" "$resources/historical-licenses/kvalah/LICENSE-MIT"
 install -m 644 "$provenance" "$resources/build-source.json"
 install -m 644 "$output/macos-binary-hygiene-pre-sign.json" "$resources/BINARY-HYGIENE-PRE-SIGN.json"
-printf '{"version":"0.10.0","channel":"%s","runtime":"rust_workspace"}\n' "$mode" >"$resources/package.json"
+printf '{"version":"0.10.0","channel":"rc","runtime":"rust_workspace"}\n' >"$resources/package.json"
 cat >"$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -1,10 +1,14 @@
 # Подпись Kvalah Workspace 0.10.0
 
-Native Rust Workspace выпускается как кандидат. Совместимая сборка Electron использует собственные теги, ключи подписи, обновления, bundle ID и профиль. Workflow прежнего Desktop отклоняет тег 0.10.0. Сборка кандидата и подготовка подписанных файлов не публикуют релиз.
+Native Rust Workspace выпускается как кандидат. Совместимая сборка Electron использует собственные теги, ключи подписи, обновления, bundle ID и профиль. Workflow прежнего Desktop исключает теги Native Rust Workspace 0.10.0 и 0.10.0-rc. Сборка кандидата и подготовка подписанных файлов не публикуют релиз.
 
-## Windows x64
+## Windows x64 UNSIGNED portable
 
-На доверенном рабочем месте издателя выполните предварительную проверку.
+Текущий канал кандидата использует ZIP с пометкой UNSIGNED и номером rc. У приложения нет доверенного издателя Authenticode. SmartScreen или политика организации могут заблокировать запуск. Проверяйте утверждённое происхождение и SHA-256. Для обновления используйте новый каталог и сохраните старый профиль. [Windows distribution options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options)
+
+### Отдельный будущий канал с Authenticode
+
+Для подписанного установщика используется доверенное рабочее место издателя. Этот процесс можно запустить после отдельного решения по Windows.
 
 ```powershell
 pwsh -NoProfile -File scripts/sign-native-workspace-windows.ps1 -Action Preflight
@@ -26,10 +30,14 @@ CA с подходящим code-signing сертификатом или комм
 
 Владелец Apple Developer Program утверждает постоянный, уникальный bundle ID и команду Apple. До закрепления нового ID проверьте, как он открывает лабораторную копию Keychain-профиля. Установите Developer ID Application в доступный подписывающей команде Keychain. В Xcode настройте профиль notarytool. Для ZIP с приложением достаточно Developer ID Application. Отдельная Developer ID Installer нужна при распространении PKG. Для организации Apple может потребовать верификацию юридического лица и D‑U‑N‑S. [Apple Developer enrollment](https://developer.apple.com/help/account/membership/enrolling-in-the-app)
 
-Штатный preflight читает только подходящие удостоверения. Укажите утверждённые KVALAH_MAC_STABLE_BUNDLE_ID, KVALAH_MAC_TEAM_ID, KVALAH_DEVELOPER_ID и имя уже настроенного KVALAH_NOTARY_PROFILE на Mac.
+Проверка identity читает подходящие удостоверения из Keychain и сверяет точный отпечаток. Укажите утверждённые KVALAH_MAC_TEAM_ID, KVALAH_DEVELOPER_ID и KVALAH_MAC_CERTIFICATE_SHA1. Полный preflight также проверяет утверждённый KVALAH_MAC_STABLE_BUNDLE_ID и настройку имени KVALAH_NOTARY_PROFILE.
+
+Профиль нотарификации на Mac можно создать локально интерактивной командой `xcrun notarytool store-credentials "kvalah-notary"`. Используйте данные учётной записи в диалоге инструмента. Для Apple Account требуется app-specific password. Профиль хранится в Keychain. Проверка `notary-access` обращается к Apple с параметром `--keychain-profile`. [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 ```bash
+bash scripts/sign-native-workspace-mac.sh identity
 bash scripts/sign-native-workspace-mac.sh preflight
+bash scripts/sign-native-workspace-mac.sh notary-access
 bash scripts/sign-native-workspace-mac.sh stage "$candidate_zip" "$verified_sha256" "$new_staging_directory"
 ```
 
@@ -39,6 +47,6 @@ bash scripts/sign-native-workspace-mac.sh stage "$candidate_zip" "$verified_sha2
 
 ## Release gate
 
-Принимается точный commit, Cargo.lock обоих графов, SHA-256 исходного архива и конечных файлов. Нужны положительные проверки обеих ОС и отрицательные проверки изменённого ZIP или манифеста, чужого издателя, неподписанного helper, подписи без timestamp, ad-hoc macOS, чужой команды или bundle ID, отклонённого нотариата и неподписанного обновления. Проверка подписи кандидата не заменяет проверку установленного обновления от утверждённого издателя.
+Принимается точный commit, Cargo.lock обоих графов, SHA-256 исходного архива и конечных файлов. Для Windows UNSIGNED проверяются содержимое ZIP, обязательные notices и ручной путь установки. Для macOS дополнительно требуются доверенная подпись, билет нотарификации, чистая установка и откат с проверкой Keychain. Gate Authenticode действует для будущего доверенного Windows канала. Проверку изменённого ZIP и манифеста выполняют для обеих платформ. На macOS отдельно проверяют отказ чужому Team ID, bundle ID и неподписанному обновлению.
 
 Храните закрытые ключи, пароли и токены в защищённом подписывающем окружении. Не отправляйте их в Git, в журнал или в сообщения. Stable tag и обновляющий канал требуют полной матрицы приёмки и отдельного решения владельца.

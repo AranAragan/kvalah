@@ -8,10 +8,10 @@ Kvalah brings local chat, Agent and device participation to a desktop workspace.
 
 | Platform | Package | Requirement |
 | --- | --- | --- |
-| Windows x64 | Portable ZIP with `Kvalah.exe` | Microsoft Edge WebView2 Runtime |
+| Windows x64 | `UNSIGNED` portable ZIP with `Kvalah.exe` | Microsoft Edge WebView2 Runtime |
 | macOS ARM64 | ZIP with `Kvalah Workspace.app` | Apple Silicon and WKWebView |
 
-Verify the archive SHA-256 against its delivery manifest. Extract it to a new folder. Use a package accepted by the operating system for regular installation. A macOS laboratory archive with an ad-hoc signature requires a Developer ID build with a notarization ticket for distribution. Signed installers, update feeds and package-manager channels for the candidate are pending release acceptance. See [release and signing](docs/WORKSPACE-RELEASE.md) and [role acceptance](docs/FUNCTION_PARITY_AND_RELEASE_GATES.md).
+Verify the approved download and SHA-256 against its delivery manifest, then extract it to a new folder. Windows SmartScreen or organizational policy may block the unsigned portable build. It uses manual, checksum-verified updates. Public macOS distribution requires Developer ID Application, notarization and a stapled ticket. The macOS preview bundle is for laboratory testing. The update feed and package-manager channels require separate acceptance. See [release and signing](docs/WORKSPACE-RELEASE.md) and [role acceptance](docs/FUNCTION_PARITY_AND_RELEASE_GATES.md).
 
 Settings can inspect a registered Native Storage profile and explicitly confirm access to its system key. Devices shows the last heartbeat, admission and durable transfer progress. Node Compute v2 continues to use its compatibility shell.
 
