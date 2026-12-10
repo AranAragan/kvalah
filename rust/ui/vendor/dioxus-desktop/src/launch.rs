@@ -18,8 +18,19 @@ pub fn launch_virtual_dom_blocking(virtual_dom: VirtualDom, mut desktop_config: 
 
     event_loop.run(move |window_event, event_loop, control_flow| {
         // Set the control flow and check if any events need to be handled in the app itself
-        if let Event::UserEvent(UserWindowEvent::RecoverWebview(id)) = &window_event {
-            app.detach_webview(*id);
+        if let Event::UserEvent(event) = &window_event {
+            match event {
+                UserWindowEvent::RecoverWebview(id) if !app.detach_webview(*id) => return,
+                UserWindowEvent::Ipc { id, .. }
+                | UserWindowEvent::WindowsDragDrop(id)
+                | UserWindowEvent::WindowsDragLeave(id)
+                    if !app.webviews.get(id).is_some_and(|view| view.renderer_attached()) =>
+                {
+                    // The predecessor only polls its Rust tasks during handoff.
+                    return;
+                }
+                _ => {}
+            }
         }
         app.tick(&window_event);
 

@@ -28,17 +28,17 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default)]
 struct CrashBudget {
-    first: Option<Instant>,
+    ready_since: Option<Instant>,
     handoffs: u8,
 }
 
 impl CrashBudget {
     fn claim(&mut self, now: Instant) -> bool {
         if self
-            .first
-            .is_none_or(|at| now.duration_since(at) >= CRASH_BURST)
+            .ready_since
+            .take()
+            .is_some_and(|at| now.duration_since(at) >= CRASH_BURST)
         {
-            self.first = Some(now);
             self.handoffs = 0;
         }
         if self.handoffs == MAX_HANDOFFS {
@@ -84,6 +84,9 @@ impl Resume {
         // The predecessor keeps ownership through the readiness deadline. A late
         // or interrupted replacement must never expose a second service owner.
         self.ready.take()?.send(()).ok()?;
+        let mut budget = self.budget.get();
+        budget.ready_since = Some(Instant::now());
+        self.budget.set(budget);
         state.api.set(Some(self.api.clone()));
         if !self.chat_id.is_empty() {
             state.load(self.chat_id.clone(), false);
@@ -294,13 +297,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_two_renderer_failures_and_a_browser_failure_in_the_same_interval() {
+    fn successive_replacements_share_one_crash_budget() {
+        let now = Instant::now();
+        let budget = Rc::new(Cell::new(CrashBudget::default()));
+        for offset in [0, 125, 250] {
+            let replacement = budget.clone();
+            let mut current = replacement.get();
+            assert!(current.claim(now + Duration::from_millis(offset)));
+            current.ready_since = Some(now + Duration::from_millis(offset + 10));
+            replacement.set(current);
+        }
+        assert!(!budget.get().claim(now + Duration::from_millis(375)));
+        assert!(budget.get().claim(now + Duration::from_millis(260) + CRASH_BURST));
+    }
+
+    #[test]
+    fn a_slow_failed_replacement_cannot_reset_the_automatic_budget() {
         let now = Instant::now();
         let mut budget = CrashBudget::default();
-        for offset in [0, 125, 250] {
-            assert!(budget.claim(now + Duration::from_millis(offset)));
+        for attempt in 0..u32::from(MAX_HANDOFFS) {
+            assert!(budget.claim(now + SETTLE_TIMEOUT * attempt));
         }
-        assert!(!budget.claim(now + Duration::from_millis(375)));
-        assert!(budget.claim(now + CRASH_BURST));
+        assert!(!budget.claim(now + SETTLE_TIMEOUT * u32::from(MAX_HANDOFFS)));
     }
 }

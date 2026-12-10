@@ -445,6 +445,15 @@ impl WebviewInstance {
             })
             .with_asynchronous_custom_protocol(String::from("dioxus"), request_handler);
 
+        #[cfg(target_os = "macos")]
+        if recover {
+            use wry::WebViewBuilderExtDarwin;
+            let proxy = shared.proxy.clone();
+            webview = webview.with_on_web_content_process_terminate_handler(move || {
+                let _ = proxy.send_event(UserWindowEvent::RecoverWebview(window_id));
+            });
+        }
+
         // Enable https scheme on android, needed for secure context API, like the geolocation API
         #[cfg(target_os = "android")]
         {
@@ -592,12 +601,19 @@ impl WebviewInstance {
         })
     }
 
-    pub fn detach(&mut self) {
-        self.edits.detached.set(true);
+    pub(crate) fn renderer_attached(&self) -> bool {
+        !self.edits.detached.get()
+    }
+
+    pub fn detach(&mut self) -> bool {
+        if self.edits.detached.replace(true) {
+            return false;
+        }
         if !self.initialized {
             self.initialized = true;
             self.dom.rebuild(&mut NoOpMutations);
         }
+        true
     }
 
     pub fn poll_vdom(&mut self) {

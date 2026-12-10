@@ -441,10 +441,8 @@ impl App {
     /// The waker we give it is connected to the event loop, so it will wake up the event loop when it's ready to be polled again
     ///
     /// All IO is done on the tokio runtime we started earlier
-    pub fn detach_webview(&mut self, id: WindowId) {
-        if let Some(view) = self.webviews.get_mut(&id) {
-            view.detach();
-        }
+    pub fn detach_webview(&mut self, id: WindowId) -> bool {
+        self.webviews.get_mut(&id).is_some_and(WebviewInstance::detach)
     }
 
     pub fn poll_vdom(&mut self, id: WindowId) {

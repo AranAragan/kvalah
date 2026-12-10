@@ -102,6 +102,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          python -B scripts/lab/windows-provider-stop.py rust/target/debug/kvalah-desktop.exe public
           cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-coordinator --example coordinator_lab
           node rust/tests/rust07final/node-compute-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe node-handoff.json
           node rust/tests/rust07final/workspace-registered-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe native-profile.json
