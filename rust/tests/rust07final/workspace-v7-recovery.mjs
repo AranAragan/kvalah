@@ -183,10 +183,33 @@ async function legacyFaults() {
   return {source_open_partial:true,destination_partial:true,finalize_partial:true,archived_not_resurrected:true,source_preserved:true};
 }
 
+async function composerDraft() {
+  const route='/api/workspace/composer-draft';
+  const empty=await ok(route);
+  assert.equal(empty.draft,'');
+  const draft='Несохранённый черновик Ω · 日本語\nСтрока 2';
+  assert.equal((await ok(route,{epoch:empty.epoch,draft})).saved,true);
+  assert.equal((await call(route,{epoch:'preceding-session',draft:'unapproved'}))[0],409);
+  assert.equal((await call(route,{epoch:empty.epoch,draft:'x'.repeat((128<<10)+1)}))[0],400);
+  assert.equal((await ok(route)).draft,draft);
+  assert.equal((await ok('/api/workspace/exit',{})).ready,true);
+  await stop();
+  await open();
+  const restored=await ok(route);
+  assert.notEqual(restored.epoch,empty.epoch);
+  assert.equal(restored.draft,draft);
+  await ok(route,{epoch:restored.epoch,draft:''});
+  await stop();
+  await open();
+  assert.equal((await ok(route)).draft,'');
+  return {unicode_after_restart:true,stale_and_oversized_rejected:true,clear_persisted:true};
+}
+
 try {
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   await open();
+  report.checks.composer_draft=await composerDraft();
   const settings=(await ok('/api/state')).settings;
   await ok('/api/settings',{...settings,provider:'ollama',model:'v7-recovery:latest',
     ollamaUrl:'http://127.0.0.1:'+server.address().port});

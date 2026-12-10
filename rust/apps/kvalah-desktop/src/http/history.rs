@@ -11,6 +11,8 @@ use tokio::sync::OwnedSemaphorePermit;
 const PAGE: usize = 100;
 pub(super) const HISTORY_SLOTS: usize = 2;
 const PENDING_FILE: &str = "pending-history-v1.json";
+const DRAFT_FILE: &str = "composer-draft.txt";
+const DRAFT_BYTES: usize = 128 << 10;
 const PENDING_BYTES: u64 = kvalah_agent::store::READ_LIMIT + 4096;
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +193,26 @@ pub(super) fn pending(app: &App) -> Response<Body> {
     ok(
         json!({"epoch":app.epoch,"pending":pending,"journalBlocked":runtime.history.journal_blocked}),
     )
+}
+
+pub(super) fn composer_draft(app: &App) -> Option<String> {
+    let bytes = app.data.read(DRAFT_FILE, DRAFT_BYTES as u64).ok()?.unwrap_or_default();
+    String::from_utf8(bytes).ok()
+}
+
+pub(super) fn save_composer_draft(app: &App, request: &Value) -> ApiResult<Response<Body>> {
+    let draft = request["draft"]
+        .as_str()
+        .filter(|draft| draft.len() <= DRAFT_BYTES)
+        .ok_or_else(|| ApiError::bad("srv.badJson"))?;
+    let runtime = app.runtime.lock().expect("Desktop state");
+    if request["epoch"] != app.epoch || runtime.closing {
+        return Err(ApiError::blocked("WORKSPACE_COMMAND_SCOPE"));
+    }
+    app.data
+        .replace(DRAFT_FILE, draft.as_bytes())
+        .map_err(|_| ApiError::blocked("WORKSPACE_DRAFT_SAVE_FAILED"))?;
+    Ok(ok(json!({"epoch": app.epoch, "saved": true})))
 }
 
 pub(super) fn prepare_exit(app: &App) -> ApiResult<Response<Body>> {

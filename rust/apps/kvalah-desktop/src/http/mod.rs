@@ -376,6 +376,19 @@ async fn route(
             "mode": if app.registered_workspace {"registered_storage"} else if app.local_workspace {"local_chat"} else {"native_preview"},
             "capabilities": app.compute.workspace_capabilities(app.registered_workspace).await
         }))),
+        (&Method::GET, "/api/workspace/composer-draft") if app.local_workspace => {
+            tokio::task::spawn_blocking(move || {
+                ok(json!({"epoch": app.epoch, "draft": history::composer_draft(&app)}))
+            })
+            .await
+            .map_err(|_| ApiError::internal())
+        }
+        (&Method::POST, "/api/workspace/composer-draft") if app.local_workspace => {
+            let request = body(req).await?;
+            tokio::task::spawn_blocking(move || history::save_composer_draft(&app, &request))
+                .await
+                .map_err(|_| ApiError::internal())?
+        }
         (&Method::POST, "/api/workspace/profile-plan") if app.local_workspace => {
             let selection = serde_json::from_value(body(req).await?)
                 .map_err(|_| ApiError::bad("srv.badJson"))?;

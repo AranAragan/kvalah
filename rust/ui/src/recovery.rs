@@ -57,6 +57,7 @@ pub struct Resume {
     chat_id: String,
     page: Page,
     draft: String,
+    can_save_draft: bool,
     uploads: Vec<Attachment>,
     model: String,
     models: Vec<String>,
@@ -70,6 +71,7 @@ impl Resume {
     pub async fn restore(&self, mut state: State, window: &DesktopContext) -> Option<Api> {
         state.session.set(self.session.clone());
         state.draft.set(self.draft.clone());
+        state.can_save_draft.set(self.can_save_draft);
         state.uploads.set(self.uploads.clone());
         state.models.set(self.models.clone());
         state.model.set(self.model.clone());
@@ -247,6 +249,7 @@ async fn open_replacement(
         chat_id: state.selected.peek().id.clone(),
         page: *state.page.peek(),
         draft: state.draft.peek().clone(),
+        can_save_draft: *state.can_save_draft.peek(),
         uploads: state.uploads.peek().clone(),
         model: state.model.peek().clone(),
         models: state.models.peek().clone(),

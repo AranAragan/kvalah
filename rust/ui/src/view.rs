@@ -380,6 +380,7 @@ fn Composer() -> Element {
                 textarea { aria_label:"Сообщение", placeholder:"Напишите сообщение…", value:"{draft}",
                     oninput:move|event| {
                         if !*state.closing.peek() {
+                            state.draft_edited.set(true);
                             state.draft.set(prefix(&event.value(),128<<10).into());
                         }
                     },

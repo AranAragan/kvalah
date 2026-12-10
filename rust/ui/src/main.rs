@@ -326,6 +326,18 @@ async fn launch_service(mut state: State) -> Option<api::Api> {
             return None;
         }
     }
+    if let Ok(document) = connection.get::<Value>("/api/workspace/composer-draft", &[]).await
+        && document["epoch"].as_str() == Some(state.session.peek().epoch.as_str())
+    {
+        if let Some(draft) = document["draft"].as_str() {
+            if !*state.draft_edited.peek() {
+                state.draft.set(draft.into());
+            }
+            state.can_save_draft.set(true);
+        } else {
+            state.inform("Не удалось открыть сохранённый черновик.");
+        }
+    }
     state.api.set(Some(connection.clone()));
     state.restore_pending().await;
     Some(connection)

@@ -228,6 +228,8 @@ pub struct State {
     pub selected: Signal<Selected>,
     selection_task: Signal<Option<Task>>,
     pub draft: Signal<String>,
+    pub draft_edited: Signal<bool>,
+    pub can_save_draft: Signal<bool>,
     pub model: Signal<String>,
     pub models: Signal<Vec<String>>,
     pub model_error: Signal<Option<String>>,
@@ -261,6 +263,8 @@ impl State {
             selected: use_signal(Selected::default),
             selection_task: use_signal(|| None),
             draft: use_signal(String::new),
+            draft_edited: use_signal(|| false),
+            can_save_draft: use_signal(|| false),
             model: use_signal(String::new),
             models: use_signal(Vec::new),
             model_error: use_signal(|| None),
@@ -300,6 +304,9 @@ impl State {
             Some("LOCAL_WORKSPACE_CAPABILITY") => {
                 "Действие недоступно в режиме локального рабочего пространства.".into()
             }
+            Some("WORKSPACE_DRAFT_SAVE_FAILED") => {
+                "Не удалось сохранить черновик. Текст остался в поле сообщения.".into()
+            }
             Some("WORKSPACE_EXIT_CANCELLING") => {
                 "Останавливаю текущий ответ. После остановки повторите выход.".into()
             }
@@ -322,9 +329,21 @@ impl State {
             return;
         };
         let epoch = self.session.peek().epoch.clone();
+        let draft = (*self.can_save_draft.peek()).then(|| self.draft.peek().clone());
         self.closing.set(true);
         spawn(async move {
-            match api.post::<Value>("/api/workspace/exit", &json!({})).await {
+            let result = async {
+                if let Some(draft) = draft {
+                    api.post::<Value>(
+                        "/api/workspace/composer-draft",
+                        &json!({"epoch": epoch, "draft": draft}),
+                    )
+                    .await?;
+                }
+                api.post::<Value>("/api/workspace/exit", &json!({})).await
+            }
+            .await;
+            match result {
                 Ok(ack) if ack["epoch"] == epoch && ack["ready"] == true => {
                     if matches!(
                         tokio::task::spawn_blocking(move || api.stop()).await,
