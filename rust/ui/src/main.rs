@@ -191,7 +191,8 @@ fn workspace_menu() -> Option<dioxus_desktop::muda::Menu> {
 }
 
 fn app() -> Element {
-    let mut state = State::use_state();
+    let resume = use_hook(try_consume_context::<std::rc::Rc<recovery::Resume>>);
+    let mut state = State::use_state(resume.is_some());
     use_context_provider(|| state);
     let window = dioxus_desktop::use_window();
     let closing_window = window.clone();
@@ -207,12 +208,12 @@ fn app() -> Element {
             state.request_exit(closing_window.clone());
         }
     });
-    let resume = recovery::use_recovery(state, window);
+    recovery::use_recovery(state, window, resume.clone());
     use_future(move || {
         let resume = resume.clone();
         async move {
             let Some(connection) = (match &resume {
-                Some(resume) => Some(resume.restore(state).await),
+                Some(resume) => resume.restore(state).await,
                 None => launch_service(state).await,
             }) else {
                 return;

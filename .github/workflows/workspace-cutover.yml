@@ -8,6 +8,7 @@ on:
       - codex/rust-workspace-v12-ci
       - codex/rust-workspace-v13-ci
       - codex/rust-workspace-v14-ci
+      - codex/v14-rc18-hardening
 
 permissions:
   contents: read

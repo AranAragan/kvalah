@@ -246,7 +246,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn use_state() -> Self {
+    pub fn use_state(restoring: bool) -> Self {
         Self {
             api: use_signal(|| None),
             session: use_signal(Session::default),
@@ -274,7 +274,7 @@ impl State {
             notifications: use_signal(|| false),
             theme: use_signal(crate::theme::read),
             follow: use_signal(|| true),
-            closing: use_signal(|| false),
+            closing: use_signal(move || restoring),
         }
     }
 
@@ -501,8 +501,12 @@ impl State {
         });
     }
 
-    pub async fn restore_pending(mut self) {
+    pub async fn restore_pending(self) {
         let Some(api) = self.local() else { return };
+        self.restore_pending_from(&api).await;
+    }
+
+    pub async fn restore_pending_from(mut self, api: &Api) {
         let epoch = self.session.peek().epoch.clone();
         if let Ok(snapshot) = api
             .get::<PendingSnapshot>("/api/workspace/pending", &[])
