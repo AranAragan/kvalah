@@ -10,6 +10,7 @@ on:
       - codex/rust-workspace-v14-ci
       - codex/v14-rc18-hardening
       - codex/rc22-production-acceptance
+      - codex/rc24-autonomous-acceptance
 
 permissions:
   contents: read
@@ -58,8 +59,16 @@ jobs:
           bash -n scripts/sign-native-workspace-mac.sh
           bash -n scripts/owner-sign-native-workspace-mac.sh
           node --test scripts/lab/registered-storage-evidence.test.mjs
+      - name: QA Runner fixture and compiler checks
+        if: github.ref_name == 'codex/rc24-autonomous-acceptance'
+        run: |
+          python -B -m unittest discover -s scripts/lab/macos-qa -p test_qa.py
+          if [ "$RUNNER_OS" = macOS ]; then
+            bash -n scripts/lab/macos-qa/Bootstrap.command
+            xcrun swiftc scripts/lab/macos-qa/QAUI.swift -o "$RUNNER_TEMP/KvalahQARunner"
+          fi
       - name: Verify locked release notices and SBOM
-        if: github.ref_name == 'codex/rc22-production-acceptance' && runner.os != 'Linux'
+        if: (github.ref_name == 'codex/rc22-production-acceptance' || github.ref_name == 'codex/rc24-autonomous-acceptance') && runner.os != 'Linux'
         run: |
           case "$RUNNER_OS" in
             Windows) target=x86_64-pc-windows-msvc ;;

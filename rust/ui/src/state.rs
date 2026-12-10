@@ -323,13 +323,23 @@ impl State {
         if *self.closing.peek() {
             return;
         }
-        let Some(api) = self.local() else {
+        let api = self.local();
+        let can_save_draft = *self.can_save_draft.peek();
+        if (api.is_none() || !can_save_draft) && !self.draft.peek().is_empty() {
+            self.inform(
+                "Дождитесь локальной службы или скопируйте черновик и очистите поле, чтобы выйти.",
+            );
+            window.set_visible(true);
+            window.set_focus();
+            return;
+        }
+        let Some(api) = api else {
             window.set_close_behavior(dioxus_desktop::WindowCloseBehaviour::WindowCloses);
             window.close();
             return;
         };
         let epoch = self.session.peek().epoch.clone();
-        let draft = (*self.can_save_draft.peek()).then(|| self.draft.peek().clone());
+        let draft = can_save_draft.then(|| self.draft.peek().clone());
         self.closing.set(true);
         spawn(async move {
             let result = async {

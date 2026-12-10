@@ -1,0 +1,275 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CryptoKit
+import Foundation
+
+private enum DriverError: Error, CustomStringConvertible {
+    case unsafeJob, permission, missingWindow, missingControl(String), action(String)
+    var description: String {
+        switch self {
+        case .unsafeJob: "Unsafe or malformed QA job"
+        case .permission: "OS_PERMISSION: Accessibility and posting events"
+        case .missingWindow: "The launched QA window is unavailable"
+        case .missingControl(let name): "Missing UI control: \(name)"
+        case .action(let name): "AX action failed: \(name)"
+        }
+    }
+}
+
+private struct Job: Decodable {
+    let token: String
+    let bundle: String
+    let executable: String
+    let sha256: String
+    let bundleID: String
+}
+
+private struct Request: Decodable {
+    let seq: Int
+    let token: String
+    let op: String
+    let label: String?
+    let text: String?
+}
+
+private func trusted() -> [String: Bool] {
+    [
+        "accessibility": AXIsProcessTrusted(),
+        "eventPosting": CGPreflightPostEventAccess()
+    ]
+}
+
+private func writeJSON(_ value: [String: Any], at destination: URL) throws {
+    let bytes = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .prettyPrinted])
+    try bytes.write(to: destination, options: .atomic)
+}
+
+private func within(_ url: URL, _ parent: URL) -> Bool {
+    url.resolvingSymlinksInPath().path.hasPrefix(parent.resolvingSymlinksInPath().path + "/")
+}
+
+private func digest(_ url: URL) throws -> String {
+    SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+}
+
+private func attr(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(node, name as CFString, &value) == .success ? value : nil
+}
+
+private func strings(_ node: AXUIElement, _ attributes: [String]) -> [String] {
+    attributes.compactMap { attr(node, $0) as? String }
+}
+
+private func role(_ node: AXUIElement) -> String? { attr(node, "AXRole") as? String }
+
+private final class Driver {
+    let directory: URL
+    let spec: Job
+    var target: NSRunningApplication?
+
+    init(directory: URL, spec: Job) {
+        self.directory = directory
+        self.spec = spec
+    }
+
+    private func app() throws -> NSRunningApplication {
+        guard let app = target, !app.isTerminated else { throw DriverError.missingWindow }
+        return app
+    }
+
+    private func tree() throws -> [AXUIElement] {
+        let root = AXUIElementCreateApplication(try app().processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 1)
+        var nodes = [root]
+        var cursor = 0
+        while cursor < nodes.count && nodes.count < 1500 {
+            let item = nodes[cursor]
+            cursor += 1
+            if let children = attr(item, "AXChildren") as? [AXUIElement] {
+                nodes.append(contentsOf: children.prefix(1500 - nodes.count))
+            }
+        }
+        return nodes
+    }
+
+    private func find(_ name: String, roles: Set<String>) throws -> AXUIElement {
+        for node in try tree()
+            where roles.contains(role(node) ?? "")
+                && strings(node, ["AXTitle","AXDescription","AXLabel","AXHelp"]).contains(name) {
+            return node
+        }
+        throw DriverError.missingControl(name)
+    }
+
+    private func composer() throws -> AXUIElement {
+        try find("Сообщение", roles: ["AXTextArea", "AXTextField"])
+    }
+
+    private func key(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
+        let pid = try app().processIdentifier
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+                throw DriverError.action("keyboard")
+            }
+            event.flags = flags
+            if !text.isEmpty {
+                text.withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress!)
+                }
+            }
+            event.postToPid(pid)
+        }
+    }
+
+    private func launch() throws -> [String: Any] {
+        guard target?.isTerminated != false else { throw DriverError.action("existing instance") }
+        let bundle = directory.appendingPathComponent(spec.bundle)
+        let executable = bundle.appendingPathComponent(spec.executable)
+        let profile = directory.appendingPathComponent("profile-base")
+        guard within(bundle, directory), within(executable, bundle), within(profile, directory),
+              (try digest(executable)) == spec.sha256,
+              Bundle(url: bundle)?.bundleIdentifier == spec.bundleID else {
+            throw DriverError.unsafeJob
+        }
+        let options = NSWorkspace.OpenConfiguration()
+        options.arguments = ["--profile-base", profile.path]
+        options.createsNewApplicationInstance = true
+        options.activates = true
+        var opened: NSRunningApplication?
+        var failure: Error?
+        NSWorkspace.shared.openApplication(at: bundle, configuration: options) { value, error in
+            opened = value
+            failure = error
+        }
+        let deadline = Date().addingTimeInterval(20)
+        while opened == nil && failure == nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        }
+        if let failure { throw failure }
+        guard let instance = opened, let actual = instance.executableURL,
+              instance.bundleIdentifier == spec.bundleID, try digest(actual) == spec.sha256 else {
+            throw DriverError.unsafeJob
+        }
+        target = instance
+        return ["pid": instance.processIdentifier, "appTranslocation": actual.path.contains("/AppTranslocation/")]
+    }
+
+    func execute(_ request: Request) throws -> [String: Any] {
+        if request.op == "permissions" { return trusted() }
+        guard trusted().values.allSatisfy({ $0 }) else { throw DriverError.permission }
+        switch request.op {
+        case "launch":
+            return try launch()
+        case "status":
+            guard let app = target, !app.isTerminated else { return ["running": false] }
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
+            let visible = windows.contains { (attr($0, "AXMinimized") as? Bool) != true }
+            return ["running": true, "visible": visible, "pid": app.processIdentifier]
+        case "value":
+            guard let value = try attr(composer(), "AXValue") as? String else {
+                throw DriverError.action("AXValue")
+            }
+            return ["value": value]
+        case "focus":
+            let node = try composer()
+            guard AXUIElementSetAttributeValue(node, "AXFocused" as CFString, kCFBooleanTrue) == .success else {
+                throw DriverError.action("focus composer")
+            }
+            return [:]
+        case "type":
+            guard let text = request.text, text.utf16.count <= 256,
+                  (try attr(composer(), "AXFocused") as? Bool) == true else {
+                throw DriverError.action("focused Unicode input")
+            }
+            for character in text { try key(0, text: Array(String(character).utf16)) }
+            return [:]
+        case "press":
+            guard let label = request.label, ["Новый диалог","Отправить","Стоп","Повторить сохранение"].contains(label) else {
+                throw DriverError.unsafeJob
+            }
+            let node = try find(label, roles: ["AXButton"])
+            guard (attr(node, "AXEnabled") as? Bool) != false,
+                  AXUIElementPerformAction(node, "AXPress" as CFString) == .success else {
+                throw DriverError.action(label)
+            }
+            return [:]
+        case "has-text":
+            guard let text = request.text, !text.isEmpty, text.utf16.count <= 256 else { throw DriverError.unsafeJob }
+            let found = try tree().contains {
+                strings($0, ["AXTitle","AXDescription","AXValue"]).contains { $0.contains(text) }
+            }
+            return ["found": found]
+        case "quit":
+            try key(12, flags: .maskCommand)
+            return [:]
+        case "finish":
+            if let app = target, !app.isTerminated, !app.terminate() {
+                throw DriverError.action("terminate isolated QA app")
+            }
+            return [:]
+        default:
+            throw DriverError.unsafeJob
+        }
+    }
+}
+
+do {
+    let args = CommandLine.arguments
+    let uid = getuid()
+    let console = try FileManager.default.attributesOfItem(atPath: "/dev/console")[.ownerAccountID] as? NSNumber
+    guard uid != 0, console?.uint32Value == uid, NSUserName() == "kvalahqa" else {
+        throw DriverError.permission
+    }
+    guard args.count == 2 else { throw DriverError.unsafeJob }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let qaRoot = home.appendingPathComponent("Library/Application Support/Kvalah QA")
+    if args[1] == "--await-permission" {
+        let option = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(option)
+        let deadline = Date().addingTimeInterval(300)
+        while Date() < deadline {
+            let permissions = trusted()
+            try writeJSON(permissions, at: qaRoot.appendingPathComponent("permissions.json"))
+            if permissions.values.allSatisfy({ $0 }) { exit(0) }
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+        }
+        exit(3)
+    }
+    let directory = URL(fileURLWithPath: args[1], isDirectory: true).resolvingSymlinksInPath()
+    let jobs = qaRoot.appendingPathComponent("jobs")
+    guard within(directory, jobs),
+          directory.lastPathComponent.range(of: "^attempt-[1-9][0-9]*$", options: .regularExpression) != nil,
+          directory.deletingLastPathComponent().deletingLastPathComponent().path == jobs.resolvingSymlinksInPath().path else {
+        throw DriverError.unsafeJob
+    }
+    let spec = try JSONDecoder().decode(Job.self, from: Data(contentsOf: directory.appendingPathComponent("driver.json")))
+    guard spec.bundleID == "org.kvalah.workspace", spec.token.count == 64, spec.sha256.count == 64 else {
+        throw DriverError.unsafeJob
+    }
+    let driver = Driver(directory: directory, spec: spec)
+    let deadline = Date().addingTimeInterval(550)
+    try writeJSON(trusted(), at: directory.appendingPathComponent("permissions.json"))
+    guard trusted().values.allSatisfy({ $0 }) else { exit(3) }
+    var sequence = 1
+    while Date() < deadline {
+        let command = directory.appendingPathComponent("command-\(sequence).json")
+        if FileManager.default.fileExists(atPath: command.path) {
+            let request = try JSONDecoder().decode(Request.self, from: Data(contentsOf: command))
+            guard request.seq == sequence, request.token == spec.token else { throw DriverError.unsafeJob }
+            let response = directory.appendingPathComponent("response-\(sequence).json")
+            do { try writeJSON(["ok": true, "result": try driver.execute(request)], at: response) }
+            catch { try writeJSON(["ok": false, "error": String(describing: error)], at: response) }
+            try FileManager.default.removeItem(at: command)
+            sequence += 1
+            if request.op == "finish" { break }
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    }
+    if let app = driver.target, !app.isTerminated { _ = app.terminate() }
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
+    exit(4)
+}
