@@ -90,10 +90,43 @@ impl ReportOwner {
     }
 }
 
-fn lock_reports(book: &Directory) -> io::Result<fs::File> {
+struct ReportLock(fs::File);
+
+impl Drop for ReportLock {
+    fn drop(&mut self) {
+        // An in-flight fork can retain the open file until exec closes its
+        // descriptor. Release the lock at the end of the report transaction.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_reports(book: &Directory) -> io::Result<ReportLock> {
     let lock = book.lock_file(".writer").map_err(io::Error::other)?;
     lock.try_lock().map_err(io::Error::other)?;
-    Ok(lock)
+    Ok(ReportLock(lock))
+}
+
+#[cfg(all(test, unix))]
+mod report_lock_tests {
+    use super::{Directory, lock_reports};
+
+    #[test]
+    fn report_lock_is_released_while_a_duplicate_descriptor_is_open() {
+        let profile = tempfile::tempdir().unwrap();
+        let book = Directory::open(profile.path()).unwrap();
+        let owner = lock_reports(&book).unwrap();
+        let inherited = owner.0.try_clone().unwrap();
+        let next = book.lock_file(".writer").unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        next.try_lock()
+            .expect("a retained descriptor must not hold the previous report lock");
+        next.unlock().unwrap();
+        drop(inherited);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
