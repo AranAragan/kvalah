@@ -173,7 +173,7 @@ fn window_config() -> Config {
     });
     let mut window = Config::new()
         .with_webview_recovery()
-        .with_close_behaviour(WindowCloseBehaviour::WindowHides)
+        .with_close_behaviour(WindowCloseBehaviour::ApplicationDecides)
         .with_disable_context_menu(!cfg!(debug_assertions))
         .with_window(WindowBuilder::new().with_title("Kvalah")
             .with_inner_size(LogicalSize::new(1220,820)).with_min_inner_size(LogicalSize::new(515,475)))

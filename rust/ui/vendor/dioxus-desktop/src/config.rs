@@ -31,6 +31,9 @@ pub enum WindowCloseBehaviour {
     /// Window will hide instead of closing
     WindowHides,
 
+    /// Leave the window open until the application explicitly allows closing.
+    ApplicationDecides,
+
     /// Window will close
     WindowCloses,
 }

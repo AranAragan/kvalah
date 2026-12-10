@@ -208,6 +208,7 @@ impl App {
         };
 
         match window.desktop_context.close_behaviour.get() {
+            WindowCloseBehaviour::ApplicationDecides => {}
             // If the window is just set to hide when closed, we can just hide it
             WindowCloseBehaviour::WindowHides => {
                 window.desktop_context.window.set_visible(false);
