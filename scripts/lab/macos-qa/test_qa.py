@@ -2,9 +2,13 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
+
+import qa
 
 from qa import QAError, import_object, inspect_zip
 
@@ -46,6 +50,33 @@ class ArtifactTest(unittest.TestCase):
         entry.external_attr = (stat.S_IFLNK | 0o777) << 16
         with self.assertRaisesRegex(QAError, "symlink escapes"):
             inspect_zip(self.archive(entry, b"../../../outside"))
+
+
+class DestinationTests(unittest.TestCase):
+    def setUp(self):
+        scope = tempfile.TemporaryDirectory()
+        self.addCleanup(scope.cleanup)
+        self.job = Path(scope.name)
+        qa.json_set(self.job / "status.json", {"status": "FAIL_TEST", "attempts": 1})
+        qa.json_set(self.job / "evidence-1.json", {"driver_sha256": "a" * 64})
+
+    def test_only_a_changed_driver_enables_one_retry(self):
+        with patch.object(qa, "driver_revision", return_value="a" * 64):
+            self.assertFalse(qa.retry_changed_driver(self.job))
+        with patch.object(qa, "driver_revision", return_value="b" * 64):
+            self.assertTrue(qa.retry_changed_driver(self.job))
+            self.assertEqual(qa.json_get(self.job / "status.json")["status"], "QUEUED")
+            self.assertFalse(qa.retry_changed_driver(self.job))
+            qa.json_set(self.job / "status.json", {"status": "FAIL_TEST", "attempts": 2})
+            self.assertFalse(qa.retry_changed_driver(self.job))
+
+    def test_malformed_route_probe_never_means_offline(self):
+        allowed = subprocess.CompletedProcess("route", 1, "", "route: not in table")
+        blocked = subprocess.CompletedProcess("route", 1, "", "Permission denied")
+        with patch.object(qa.subprocess, "run", side_effect=[allowed, blocked]):
+            self.assertFalse(qa.routes_missing())
+        with patch.object(qa.subprocess, "run", side_effect=[allowed, allowed]):
+            self.assertTrue(qa.routes_missing())
 
 
 if __name__ == "__main__":

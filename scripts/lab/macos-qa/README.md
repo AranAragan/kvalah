@@ -29,3 +29,28 @@ The offline case observes both default routes. Establish the isolated offline se
 ## Fixture tests
 
 `python3 -B -m unittest discover -s scripts/lab/macos-qa -p test_qa.py` verifies artifact hashing, CAS reuse, and unsafe archive paths. Builds and fixture tests do not verify macOS GUI state. Physical acceptance uses the evidence produced by the Aqua runner.
+
+## Recover an owner-controlled notarization
+
+The tracked `notary_resume.py` generates `Sign-RC24-Resume.command` in the
+private signing stage. Supply the stage path, exact candidate commit and tree,
+approved Team ID and certificate fingerprint. For a fresh signing step, supply
+the approved Developer ID Application name with `--identity`. Start the
+generated command in the local owner Terminal. It calls the existing signer
+with its original terminal streams and preserves both the published legal
+gate and the pinned signing identity.
+
+An existing submission ID is retained across status queries. The default does
+not upload a new package. An explicitly authorized first upload records
+uncertainty before invoking Apple. After an ambiguous response, recover
+the exact ID from the owner notary history and supply `--submission-id`.
+Apple acceptance must match the signed input digest and both code directory
+hashes. The `--verify-only` mode validates already accepted and stapled
+artifacts without accessing the owner Keychain.
+
+For an isolated QA retry after the driver changes, use the same test account
+and staged production SHA with `bootstrap --update-runner`. The update
+retains old receipts and allows one retry of a failed fixture with a different
+driver. It checks ordinary macOS permissions through the compiled runner.
+Offline status requires a known result for both routing tables before, during
+and after each of the two launches.

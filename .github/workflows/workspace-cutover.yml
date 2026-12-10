@@ -62,7 +62,7 @@ jobs:
       - name: QA Runner fixture and compiler checks
         if: github.ref_name == 'codex/rc24-autonomous-acceptance'
         run: |
-          python -B -m unittest discover -s scripts/lab/macos-qa -p test_qa.py
+          python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
           if [ "$RUNNER_OS" = macOS ]; then
             bash -n scripts/lab/macos-qa/Bootstrap.command
             xcrun swiftc scripts/lab/macos-qa/QAUI.swift -o "$RUNNER_TEMP/KvalahQARunner"

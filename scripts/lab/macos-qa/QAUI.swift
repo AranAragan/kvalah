@@ -107,20 +107,83 @@ private final class Driver {
         try find("Сообщение", roles: ["AXTextArea", "AXTextField"])
     }
 
+    private func foreground() throws -> NSRunningApplication {
+        let candidate = try app()
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != candidate.processIdentifier {
+            _ = candidate.activate(options: [])
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != candidate.processIdentifier && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        }
+        let console = try FileManager.default.attributesOfItem(atPath: "/dev/console")[.ownerAccountID] as? NSNumber
+        guard console?.uint32Value == getuid(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.processIdentifier else {
+            throw DriverError.action("verified QA foreground window")
+        }
+        return candidate
+    }
+
     private func key(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
-        let pid = try app().processIdentifier
+        let pid = try foreground().processIdentifier
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
                 throw DriverError.action("keyboard")
             }
             event.flags = flags
-            if !text.isEmpty {
+            if down && !text.isEmpty {
                 text.withUnsafeBufferPointer {
                     event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress!)
                 }
             }
-            event.postToPid(pid)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                throw DriverError.action("QA app lost focus during key event")
+            }
+            // WKWebView owns its editable input in a WebContent process. The
+            // WindowServer routes the physical shortcut to the focused view.
+            event.post(tap: .cghidEventTap)
         }
+    }
+
+    private func enter(_ text: String) throws -> String {
+        _ = try foreground()
+        let node = try composer()
+        guard (attr(node, "AXFocused") as? Bool) == true else {
+            throw DriverError.action("focused Unicode input")
+        }
+        let board = NSPasteboard.general
+        let items = board.pasteboardItems ?? []
+        // Preserve simple QA clipboard text. Rich items stay untouched.
+        let simple = items.isEmpty || (items.count == 1 && items[0].types == [.string])
+        if simple {
+            let previous = board.string(forType: .string)
+            if (previous?.utf16.count ?? 0) <= 8192 {
+                _ = board.prepareForNewContents(with: [.currentHostOnly])
+                guard board.setString(text, forType: .string) else {
+                    throw DriverError.action("synthetic QA clipboard")
+                }
+                let revision = board.changeCount
+                defer {
+                    if board.changeCount == revision {
+                        _ = board.prepareForNewContents(with: [.currentHostOnly])
+                        if let previous { _ = board.setString(previous, forType: .string) }
+                    }
+                }
+                try key(0, flags: .maskCommand)
+                try key(9, flags: .maskCommand)
+                let deadline = Date().addingTimeInterval(3)
+                while Date() < deadline {
+                    if (try attr(composer(), "AXValue") as? String) == text { break }
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target?.processIdentifier else {
+                        throw DriverError.action("QA app lost focus during paste")
+                    }
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+                }
+                return "windowserver-paste"
+            }
+        }
+        for character in text { try key(0, text: Array(String(character).utf16)) }
+        return "windowserver-unicode"
     }
 
     private func launch() throws -> [String: Any] {
@@ -174,18 +237,17 @@ private final class Driver {
             }
             return ["value": value]
         case "focus":
+            _ = try foreground()
             let node = try composer()
             guard AXUIElementSetAttributeValue(node, "AXFocused" as CFString, kCFBooleanTrue) == .success else {
                 throw DriverError.action("focus composer")
             }
             return [:]
         case "type":
-            guard let text = request.text, text.utf16.count <= 256,
-                  (try attr(composer(), "AXFocused") as? Bool) == true else {
-                throw DriverError.action("focused Unicode input")
+            guard let text = request.text, !text.isEmpty, text.utf16.count <= 256 else {
+                throw DriverError.unsafeJob
             }
-            for character in text { try key(0, text: Array(String(character).utf16)) }
-            return [:]
+            return ["method": try enter(text)]
         case "press":
             guard let label = request.label, ["Новый диалог","Отправить","Стоп","Повторить сохранение"].contains(label) else {
                 throw DriverError.unsafeJob

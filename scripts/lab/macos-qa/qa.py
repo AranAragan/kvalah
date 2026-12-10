@@ -74,11 +74,15 @@ def within(path, root):
     return path.resolve().is_relative_to(root.resolve()) and path.resolve() != root.resolve()
 
 
-def assert_qa(require_console=True):
+def pwd_name():
     import pwd
 
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def assert_qa(require_console=True):
     uid = os.getuid()
-    if uid == 0 or pwd.getpwuid(uid).pw_name != "kvalahqa":
+    if uid == 0 or pwd_name() != "kvalahqa":
         raise QAError("OS_PERMISSION: local standard account kvalahqa required")
     if require_console and Path("/dev/console").stat().st_uid != uid:
         raise QAError("OS_PERMISSION: sign into the Aqua session as kvalahqa")
@@ -153,23 +157,52 @@ def import_object(archive, expected, store):
     return target
 
 
-def pack_runner():
+def driver_revision():
+    return file_sha(SCRIPT / "QAUI.swift")
+
+
+def pack_runner(update=False):
+    revision = driver_revision()
+    backup = None
+    if APP.is_symlink():
+        raise QAError("Unsafe runner destination")
     if APP.exists():
         execute("/usr/bin/codesign", "--verify", "--strict", str(APP))
-        return
-    APP.parent.mkdir(exist_ok=True)
+        info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
+        if info.get("CFBundleIdentifier") != "org.kvalah.qa.runner":
+            raise QAError("Existing application does not belong to this runner")
+        if info.get("KvalahRunnerSourceSHA256") == revision:
+            return False
+        if not update:
+            raise QAError("Use the explicit QA Runner update in the local QA console")
+        qa = pwd_name()
+        running = execute("/bin/ps", "-U", qa, "-o", "comm=").stdout.splitlines()
+        if any(Path(line.strip()).name == "KvalahQARunner" for line in running):
+            raise QAError("The previous QA driver still owns a job")
+        backup = ROOT / f"previous-runner-{secrets.token_hex(8)}.app"
+    else:
+        APP.parent.mkdir(exist_ok=True)
     scratch = ROOT / f"build-{secrets.token_hex(8)}.app"
     executable = scratch / "Contents/MacOS/KvalahQARunner"
     executable.parent.mkdir(parents=True)
     info = {"CFBundleIdentifier": "org.kvalah.qa.runner", "CFBundleName": "Kvalah QA Runner",
             "CFBundleExecutable": executable.name, "CFBundlePackageType": "APPL",
-            "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0", "LSUIElement": True}
+            "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0", "LSUIElement": True,
+            "KvalahRunnerSourceSHA256": revision}
     (scratch / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     try:
         execute("/usr/bin/xcrun", "swiftc", str(SCRIPT / "QAUI.swift"), "-o", str(executable), timeout=120)
         execute("/usr/bin/codesign", "--force", "--sign", "-", str(scratch))
         execute("/usr/bin/codesign", "--verify", "--strict", str(scratch))
-        scratch.rename(APP)
+        if backup is not None:
+            APP.rename(backup)
+        try:
+            scratch.rename(APP)
+        except OSError:
+            if backup is not None:
+                backup.rename(APP)
+            raise
+        return True
     finally:
         if scratch.exists():
             shutil.rmtree(scratch)
@@ -256,7 +289,10 @@ class UI:
         (job / "permissions.json").unlink(missing_ok=True)
         execute("/usr/bin/open", "-n", "-a", str(APP), "--args", str(job))
         permission = wait(lambda: self.read_if(job / "permissions.json"), "No permission receipt from the Aqua runner")
-        if not all(permission.values()):
+        self.permission = permission
+        self.last_input = None
+        self.last_value = None
+        if not all(permission.get(key) is True for key in ("accessibility", "eventPosting")):
             raise QAError("OS_PERMISSION: grant Accessibility to Kvalah QA Runner in the QA login")
 
     @staticmethod
@@ -286,7 +322,13 @@ class UI:
     def readable(self, value):
         def match():
             result = self.available("value")
-            return result if result is not None and result.get("value") == value else None
+            if result is not None and isinstance(result.get("value"), str):
+                observed = result["value"]
+                self.last_value = {"utf16_units": len(observed.encode("utf-16-le")) // 2,
+                                   "sha256": data_sha(observed.encode())}
+                if observed == value:
+                    return result
+            return None
         return wait(match, "AXValue did not reach the expected synthetic value")
 
     def press(self, label):
@@ -299,12 +341,19 @@ class UI:
 
     def type(self, value):
         wait(lambda: self.available("focus") is not None, "Composer did not receive focus")
-        self.send("type", text=value)
+        self.last_input = self.send("type", text=value)
         return self.readable(value)
+
+    def helper_pids(self):
+        profile = str(self.job / "profile-base/profile")
+        lines = execute("/bin/ps", "-U", pwd_name(), "-ww", "-o", "pid=,command=").stdout.splitlines()
+        return [int(line.split(None, 1)[0]) for line in lines
+                if "/Contents/MacOS/kvalah-desktop" in line and profile in line]
 
     def quit(self):
         self.send("quit")
         wait(lambda: not self.send("status")["running"], "GUI did not close", 20)
+        wait(lambda: not self.helper_pids(), "The owned helper did not exit", 20)
 
 
 class Fixture:
@@ -455,7 +504,9 @@ def run_gui(app, attempt, report):
         product = attempt / "Kvalah Workspace.app"
         execute("/usr/bin/ditto", str(app), str(product), timeout=60)
         ui = UI(attempt, product)
+        report["permissions"] = ui.permission
         report["initial_launch"] = ui.launch()
+        report["initial_launch"]["helper_pids"] = wait(ui.helper_pids, "No owned native helper")
         if not fixture.models_requested.wait(20):
             raise QAError("The product did not request the fixture model catalogue")
         ui.press("Новый диалог")
@@ -463,6 +514,7 @@ def run_gui(app, attempt, report):
         entered = ui.type(DRAFT)
         report["entered_ax_sha256"] = data_sha(entered["value"].encode())
         ui.quit()
+        report["quit_gui_and_helper_exited"] = True
         saved = fixture.storage / "composer-draft.txt"
         if saved.read_bytes() != DRAFT.encode():
             raise QAError("PRODUCT_DEFECT: draft differs after Cmd+Q")
@@ -515,6 +567,8 @@ def run_gui(app, attempt, report):
         report["after_restart"] = True
     finally:
         if ui is not None:
+            report["last_input_method"] = ui.last_input
+            report["last_ax_observation"] = ui.last_value
             with contextlib.suppress(QAError):
                 ui.send("finish")
         report["provider_calls"] = fixture.calls
@@ -522,34 +576,61 @@ def run_gui(app, attempt, report):
         fixture.close()
 
 
+def route_snapshot():
+    result = {}
+    for family in ("inet", "inet6"):
+        check = subprocess.run(("/sbin/route", "-n", "get", f"-{family}", "default"),
+                               capture_output=True, text=True, timeout=5)
+        detail = (check.stdout + check.stderr).lower()
+        result[family] = ("present" if check.returncode == 0 else
+                          "absent" if "not in table" in detail or "no such process" in detail else "unknown")
+    return result
+
+
 def routes_missing():
-    return all(subprocess.run(("/sbin/route", "-n", "get", *family, "default"),
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode
-               for family in ((), ("-inet6",)))
+    return set(route_snapshot().values()) == {"absent"}
 
 
 def run_offline(app, attempt, report):
-    if not routes_missing():
-        raise QAError("OS_PERMISSION: requires an isolated, locally controlled no-route session")
+    snapshots = []
+    report["routes"] = snapshots
+
+    def snapshot(at):
+        observed = route_snapshot()
+        snapshots.append({"at": at, **observed})
+        if set(observed.values()) != {"absent"}:
+            raise QAError("OS_PERMISSION: the isolated offline session requires both default routes to be absent")
+
+    snapshot("before")
     product = attempt / "Kvalah Workspace.app"
     execute("/usr/bin/ditto", str(app), str(product), timeout=60)
     gatekeeper = execute("/usr/sbin/spctl", "--status")
     if "assessments enabled" not in gatekeeper.stdout + gatekeeper.stderr:
         raise QAError("Gatekeeper policy not enabled")
-    execute("/usr/bin/xattr", "-w", "com.apple.quarantine",
-            f"0081;{int(time.time()):08x};Kvalah QA;", str(product))
-    report["quarantine"] = True
+    quarantine = f"0081;{int(time.time()):08x};Kvalah QA;"
+    execute("/usr/bin/xattr", "-w", "com.apple.quarantine", quarantine, str(product))
+    if execute("/usr/bin/xattr", "-p", "com.apple.quarantine", str(product)).stdout.strip() != quarantine:
+        raise QAError("No matching quarantine attribute on the exact launch bundle")
+    report["gatekeeper_enabled"] = True
+    report["quarantine_verified"] = True
+    report["launches"] = []
     ui = UI(attempt, product)
     try:
-        report["launch"] = ui.launch()
-        wait(lambda: (attempt / "profile-base/profile/.kvalah-workspace").is_file(), "No profile marker")
-        if not routes_missing():
-            raise QAError("Default route returned during the launch")
-        ui.quit()
-        if not routes_missing():
-            raise QAError("Default route returned before completion")
+        report["permissions"] = ui.permission
+        marker = attempt / "profile-base/profile/.kvalah-workspace"
+        if marker.exists():
+            raise QAError("Expected a fresh isolated offline profile")
+        for index in (1, 2):
+            snapshot(f"before_launch_{index}")
+            launch = ui.launch()
+            wait(marker.is_file, "No profile marker")
+            launch["helper_pids"] = wait(ui.helper_pids, "No owned native helper")
+            snapshot(f"during_launch_{index}")
+            ui.quit()
+            launch["clean_exit"] = True
+            snapshot(f"after_exit_{index}")
+            report["launches"].append(launch)
         report["no_default_routes"] = True
-        report["clean_exit"] = True
     finally:
         with contextlib.suppress(QAError):
             ui.send("finish")
@@ -567,7 +648,9 @@ def complete(job):
         raise QAError("An interrupted attempt requires cleanup before resume")
     attempt.mkdir(mode=0o700)
     add_owned(job, attempt.name)
-    report = {"case": prior["case"], "artifact": prior["artifact"], "attempt": index}
+    report = {"case": prior["case"], "artifact": prior["artifact"], "attempt": index,
+              "profile": data_sha(str(attempt / "profile-base/profile").encode()),
+              "driver_sha256": driver_revision(), "console_uid": Path("/dev/console").stat().st_uid}
     state(job, "RUNNING", attempts=index, owner_pid=os.getpid())
     try:
         app = stage(job, ROOT / "objects" / prior["artifact"], prior["artifact"])
@@ -593,6 +676,17 @@ def complete(job):
             output.chmod(0o755)
             json_set(output / "evidence.json", receipt)
             (output / "evidence.json").chmod(0o644)
+
+
+def retry_changed_driver(job):
+    prior = json_get(job / "status.json")
+    if prior["status"] != "FAIL_TEST" or not 1 <= prior["attempts"] < 2:
+        return False
+    receipt = json_get(job / f"evidence-{prior['attempts']}.json")
+    if receipt.get("driver_sha256") == driver_revision():
+        return False
+    state(job, "QUEUED")
+    return True
 
 
 def permission_ready():
@@ -667,6 +761,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["preflight", "bootstrap", "run", "resume", "cleanup", "report", "_agent"])
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--update-runner", action="store_true")
     parser.add_argument("--export-receipts", type=Path)
     parser.add_argument("--sha256", default=RC22)
     parser.add_argument("--case", default="gui", choices=["gui", "offline"])
@@ -682,8 +777,11 @@ def main():
             if not within(directory, Path("/Users/Shared")) or directory.name != "receipts":
                 raise QAError("Unsafe shared receipt directory")
             json_set(ROOT / "receipts-path.json", {"directory": str(directory)})
-        pack_runner()
-        create_job(args.sha256, "gui")
+        if pack_runner(args.update_runner):
+            (ROOT / "permissions.json").unlink(missing_ok=True)
+        job = create_job(args.sha256, args.case)
+        if args.update_runner:
+            retry_changed_driver(job)
         launch_agent()
         if not permission_ready():
             print("Grant Accessibility for Kvalah QA Runner in System Settings.", flush=True)
