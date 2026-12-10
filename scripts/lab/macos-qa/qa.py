@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kvalah macOS QA jobs. All writes stay inside the dedicated test account."""
+"""Build the macOS QA Runner and run jobs in the dedicated test account."""
 import argparse
 import contextlib
 import hashlib
@@ -15,6 +15,8 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -23,10 +25,19 @@ import zipfile
 HOME = Path.home()
 ROOT = HOME / "Library/Application Support/Kvalah QA"
 APP = HOME / "Applications/Kvalah QA Runner.app"
+CODE = HOME / "Library/Application Support/Kvalah QA code"
 SCRIPT = Path(__file__).resolve().parent
 RC22 = "3c93178000e5924e64733fd8173e4837bb260eac16a45389f1ad0b2de6fae057"
 TEAM = "7X7ZWG2GV4"
 BUNDLE = "org.kvalah.workspace"
+RUNNER_ID = "org.kvalah.qa.runner"
+RUNNER_BIN = Path("Contents/MacOS/KvalahQARunner")
+RUNNER_PLIST = Path("Contents/Info.plist")
+RUNNER_REQUIREMENT = (
+    f'anchor apple generic and identifier "{RUNNER_ID}" and certificate leaf[subject.OU] = "{TEAM}" '
+    "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+)
 OWNER_TOKEN = ".kvalah-qa-root"
 DRAFT = "RC24 · черновик Ω · 日本語"
 SECOND = "RC24 · проверка сохранения №2"
@@ -161,51 +172,122 @@ def driver_revision():
     return file_sha(SCRIPT / "QAUI.swift")
 
 
-def pack_runner(update=False):
-    revision = driver_revision()
-    backup = None
-    if APP.is_symlink():
+def runner_info():
+    return {"CFBundleIdentifier": RUNNER_ID, "CFBundleName": "Kvalah QA Runner",
+            "CFBundleExecutable": RUNNER_BIN.name, "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "2", "CFBundleShortVersionString": "1.1", "LSUIElement": True,
+            "KvalahRunnerSourceSHA256": driver_revision(),
+            "KvalahRunnerOrchestratorSHA256": file_sha(SCRIPT / "qa.py")}
+
+
+def verify_runner(bundle, *, developer_id):
+    executable = bundle / RUNNER_BIN
+    metadata = bundle / RUNNER_PLIST
+    if bundle.is_symlink() or any(p.is_symlink() for p in (executable, metadata)):
+        raise QAError("Unexpected symlink in the runner bundle")
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise QAError("QA Runner executable is missing or not executable")
+    info = plistlib.loads(metadata.read_bytes())
+    if info != runner_info():
+        raise QAError("QA Runner Info.plist does not match the compiled sources or executable")
+    execute("/usr/bin/plutil", "-lint", str(metadata))
+    if execute("/usr/bin/lipo", "-archs", str(executable)).stdout.strip() != "arm64":
+        raise QAError("QA Runner must be a native arm64 executable")
+    requirements = (f"-R={RUNNER_REQUIREMENT}",) if developer_id else ()
+    execute("/usr/bin/codesign", "--verify", "--strict", *requirements, str(bundle))
+    if developer_id:
+        detail = execute("/usr/bin/codesign", "--display", "--verbose=4", str(bundle)).stderr
+        if not re.search(r"^CodeDirectory .*flags=.*\(runtime\)", detail, re.MULTILINE):
+            raise QAError("QA Runner requires Hardened Runtime")
+        if not re.search(r"^Timestamp=.+", detail, re.MULTILINE):
+            raise QAError("QA Runner requires a secure timestamp")
+    execute(str(executable), "--self-test")
+    return info
+
+
+def build_runner(bundle, identity):
+    if identity is not None and not re.fullmatch(r"[A-F0-9]{40}", identity):
+        raise QAError("Expected the approved Developer ID certificate fingerprint")
+    if bundle.exists() or bundle.is_symlink():
+        raise QAError("Runner build destination already exists")
+    with tempfile.TemporaryDirectory(prefix=".runner-package-", dir=bundle.parent) as tmp:
+        candidate = Path(tmp) / bundle.name
+        executable = candidate / RUNNER_BIN
+        executable.parent.mkdir(parents=True)
+        (candidate / RUNNER_PLIST).write_bytes(plistlib.dumps(runner_info()))
+        execute("/usr/bin/xcrun", "swiftc", "-target", "arm64-apple-macos14.0",
+                str(SCRIPT / "QAUI.swift"), "-o", str(executable), timeout=120)
+        options = ("--options", "runtime", "--timestamp") if identity else ()
+        execute("/usr/bin/codesign", "--force", *options, "--sign", identity or "-", str(candidate), timeout=120)
+        verify_runner(candidate, developer_id=identity is not None)
+        candidate.rename(bundle)
+
+
+def install_runner(candidate, update=False):
+    if APP.is_symlink() or APP.parent.is_symlink() or CODE.is_symlink():
         raise QAError("Unsafe runner destination")
+    if candidate is None:
+        verify_runner(APP, developer_id=True)
+        if SCRIPT != CODE:
+            raise QAError("Verified runner bundle required for installing QA sources")
+        return False
     if APP.exists():
-        execute("/usr/bin/codesign", "--verify", "--strict", str(APP))
-        info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
-        if info.get("CFBundleIdentifier") != "org.kvalah.qa.runner":
-            raise QAError("Existing application does not belong to this runner")
-        if info.get("KvalahRunnerSourceSHA256") == revision:
-            return False
         if not update:
-            raise QAError("Use the explicit QA Runner update in the local QA console")
-        qa = pwd_name()
-        running = execute("/bin/ps", "-U", qa, "-o", "comm=").stdout.splitlines()
-        if any(Path(line.strip()).name == "KvalahQARunner" for line in running):
+            raise QAError("Use --update-runner to replace an installed QA Runner")
+        execute("/usr/bin/codesign", "--verify", "--strict", str(APP))
+        if plistlib.loads((APP / RUNNER_PLIST).read_bytes()).get("CFBundleIdentifier") != RUNNER_ID:
+            raise QAError("Existing application does not belong to this runner")
+        running = execute("/bin/ps", "-U", pwd_name(), "-o", "comm=").stdout.splitlines()
+        if any(Path(line.strip()).name == RUNNER_BIN.name for line in running):
             raise QAError("The previous QA driver still owns a job")
-        backup = ROOT / f"previous-runner-{secrets.token_hex(8)}.app"
-    else:
-        APP.parent.mkdir(exist_ok=True)
-    scratch = ROOT / f"build-{secrets.token_hex(8)}.app"
-    executable = scratch / "Contents/MacOS/KvalahQARunner"
-    executable.parent.mkdir(parents=True)
-    info = {"CFBundleIdentifier": "org.kvalah.qa.runner", "CFBundleName": "Kvalah QA Runner",
-            "CFBundleExecutable": executable.name, "CFBundlePackageType": "APPL",
-            "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0", "LSUIElement": True,
-            "KvalahRunnerSourceSHA256": revision}
-    (scratch / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
-    try:
-        execute("/usr/bin/xcrun", "swiftc", str(SCRIPT / "QAUI.swift"), "-o", str(executable), timeout=120)
-        execute("/usr/bin/codesign", "--force", "--sign", "-", str(scratch))
-        execute("/usr/bin/codesign", "--verify", "--strict", str(scratch))
-        if backup is not None:
+    APP.parent.mkdir(mode=0o700, exist_ok=True)
+    CODE.mkdir(mode=0o700, exist_ok=True)
+    if any(p.stat().st_uid != os.getuid() for p in (APP.parent, CODE)):
+        raise QAError("QA runner destination has a different owner")
+    sources = (SCRIPT / "qa.py", SCRIPT / "QAUI.swift")
+    source_targets = tuple(CODE / source.name for source in sources)
+    if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in source_targets):
+        raise QAError("Unsafe QA source destination")
+    with tempfile.TemporaryDirectory(prefix="runner-update-", dir=ROOT) as tmp:
+        staging = Path(tmp)
+        scratch = staging / APP.name
+        if candidate.is_symlink() or not candidate.is_dir():
+            raise QAError("Expected a verified Developer ID runner bundle")
+        execute("/usr/bin/ditto", str(candidate), str(scratch))
+        info = verify_runner(scratch, developer_id=True)
+        if APP.exists() and file_sha(APP / RUNNER_BIN) == file_sha(scratch / RUNNER_BIN):
+            if all(p.is_file() and file_sha(p) == file_sha(s) for p, s in zip(source_targets, sources)):
+                return False
+        for source in sources:
+            shutil.copyfile(source, staging / source.name)
+        if (file_sha(staging / "QAUI.swift") != info["KvalahRunnerSourceSHA256"]
+                or file_sha(staging / "qa.py") != info["KvalahRunnerOrchestratorSHA256"]):
+            raise QAError("QA sources changed during staging")
+        backup = None
+        installed_sources = []
+        if APP.exists():
+            backup = ROOT / f"previous-runner-{secrets.token_hex(8)}.app"
             APP.rename(backup)
         try:
             scratch.rename(APP)
+            for dest in source_targets:
+                previous = staging / f"previous-{dest.name}"
+                if dest.exists():
+                    shutil.copy2(dest, previous)
+                (staging / dest.name).replace(dest)
+                installed_sources.append((dest, previous))
         except OSError:
+            for dest, previous in reversed(installed_sources):
+                if previous.exists():
+                    previous.replace(dest)
+                else:
+                    dest.unlink()
+            if APP.exists():
+                APP.rename(scratch)
             if backup is not None:
                 backup.rename(APP)
             raise
-        return True
-    finally:
-        if scratch.exists():
-            shutil.rmtree(scratch)
+    return True
 
 
 def state(job, status, **changes):
@@ -691,19 +773,31 @@ def retry_changed_driver(job):
 
 def permission_ready():
     path = ROOT / "permissions.json"
-    return path.is_file() and all(json_get(path).get(key) is True for key in ("accessibility", "eventPosting"))
+    try:
+        receipt = json_get(path)
+        return (all(receipt.get(key) is True for key in ("accessibility", "eventPosting"))
+                and receipt.get("binary_sha256") == file_sha(APP / RUNNER_BIN))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
-def run_queue():
+@contextlib.contextmanager
+def queue_lock():
     import fcntl
 
-    if not permission_ready():
-        return
-    lock = ROOT / "logs/queue.lock"
-    with lock.open("a") as stream:
+    fd = os.open(ROOT / "logs/queue.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def run_queue():
+    with queue_lock() as acquired:
+        if not acquired or not permission_ready():
             return
         for job in sorted((ROOT / "jobs").iterdir()):
             if job.is_dir() and not job.is_symlink() and (job / "status.json").is_file():
@@ -741,7 +835,7 @@ def report_jobs():
 def launch_agent():
     plist = HOME / f"Library/LaunchAgents/{LABEL}.plist"
     plist.parent.mkdir(exist_ok=True)
-    spec = {"Label": LABEL, "ProgramArguments": ["/usr/bin/python3", str(SCRIPT / "qa.py"), "_agent"],
+    spec = {"Label": LABEL, "ProgramArguments": ["/usr/bin/python3", str(CODE / "qa.py"), "_agent"],
             "RunAtLoad": True, "WatchPaths": [str(ROOT / "jobs")],
             "LimitLoadToSessionType": "Aqua", "StandardErrorPath": str(ROOT / "logs/agent.stderr")}
     if plist.exists() and plistlib.loads(plist.read_bytes()) != spec:
@@ -759,13 +853,23 @@ def launch_agent():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["preflight", "bootstrap", "run", "resume", "cleanup", "report", "_agent"])
+    parser.add_argument("command", choices=["package-runner", "preflight", "bootstrap", "run", "resume",
+                                            "cleanup", "report", "_agent"])
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--update-runner", action="store_true")
+    parser.add_argument("--runner-bundle", type=Path)
+    parser.add_argument("--signing-fingerprint")
     parser.add_argument("--export-receipts", type=Path)
     parser.add_argument("--sha256", default=RC22)
     parser.add_argument("--case", default="gui", choices=["gui", "offline"])
     args = parser.parse_args()
+    if args.command == "package-runner":
+        if args.runner_bundle is None or args.runner_bundle.suffix != ".app":
+            raise QAError("--runner-bundle must be a new .app path")
+        build_runner(args.runner_bundle, args.signing_fingerprint)
+        print("Developer ID QA Runner verified" if args.signing_fingerprint else
+              "Ad hoc QA Runner verified for staging only")
+        return
     assert_qa(args.command != "report")
     init_root()
     if args.command == "bootstrap":
@@ -777,16 +881,19 @@ def main():
             if not within(directory, Path("/Users/Shared")) or directory.name != "receipts":
                 raise QAError("Unsafe shared receipt directory")
             json_set(ROOT / "receipts-path.json", {"directory": str(directory)})
-        if pack_runner(args.update_runner):
-            (ROOT / "permissions.json").unlink(missing_ok=True)
-        job = create_job(args.sha256, args.case)
-        if args.update_runner:
-            retry_changed_driver(job)
+        with queue_lock() as acquired:
+            if not acquired:
+                raise QAError("The previous executor still owns the QA queue")
+            if install_runner(args.runner_bundle, args.update_runner):
+                (ROOT / "permissions.json").unlink(missing_ok=True)
+            job = create_job(args.sha256, args.case)
+            if args.update_runner:
+                retry_changed_driver(job)
         launch_agent()
         if not permission_ready():
             print("Grant Accessibility for Kvalah QA Runner in System Settings.", flush=True)
             execute("/usr/bin/open", "-n", "-a", str(APP), "--args", "--await-permission")
-            wait(permission_ready, "OS_PERMISSION: grant remains pending", 295)
+            wait(permission_ready, "OS_PERMISSION: grant remains pending", 310)
         execute("/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{LABEL}")
     elif args.command == "preflight":
         print(json.dumps({"active_console": True, "runner_installed": APP.is_dir(),
@@ -823,5 +930,9 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         main()
-    except (OSError, QAError, subprocess.SubprocessError) as error:
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            print(error.stderr.rstrip(), file=sys.stderr)
+        raise SystemExit(str(error))
+    except (OSError, ValueError, QAError, subprocess.SubprocessError) as error:
         raise SystemExit(str(error))

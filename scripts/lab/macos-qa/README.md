@@ -1,10 +1,10 @@
 # Kvalah QA Runner
 
-The runner validates the signed macOS Workspace in the local console. The QA account is the standard local user `kvalahqa`. The runner is a separate ad-hoc-signed app with one Accessibility grant. The driver uses Accessibility and Core Graphics, so it sends no Apple Events and requires no Automation or Full Disk Access.
+The runner validates the signed macOS Workspace in the local console. The QA account is the standard local user `kvalahqa`. The runner has its own Developer ID identity and uses Accessibility and Core Graphics. Opening it in Finder shows the permission status and can resume the Aqua queue. Job launches remain in the background.
 
 ## Bootstrap and queue
 
-Run `Bootstrap.command` from a local kit while signed in as `kvalahqa`. The kit contains `runtime/qa.py`, `runtime/QAUI.swift`, `candidate.zip`, `artifact.sha256` and a local receipts directory. The exact ZIP must match the approved SHA-256. Bootstrap stores the verified bytes read-only, installs the runner under that account and loads its Aqua LaunchAgent. The only input during the GUI test comes from the runner.
+Open `Bootstrap.command` from the prepared kit while signed in as `kvalahqa`. The kit contains `runtime/qa.py`, `runtime/QAUI.swift` and the verified `Kvalah QA Runner.app`. It uses the pinned ZIP and receipt directory from the kit. The installer verifies the staged signature, the source hashes and the executable before replacing the existing Runner. The LaunchAgent stays in the QA Aqua session. After macOS reports permission for the installed binary, the queue runs automatically.
 
 The queue and test profiles live in `~/Library/Application Support/Kvalah QA`. Files shuttled between the orchestrator and its driver are private to the QA account. Each action consumes one sequence number. The driver activates only the process it opened from the verified test bundle and checks the running executable hash. It records the Composer AXValue hash before and after a real quit, before retyping, and checks confirmed persistence with the journal and provider observations.
 
@@ -13,7 +13,8 @@ From the QA login use these commands with Python 3.
 | Command | Result |
 | --- | --- |
 | `qa.py preflight` | Console, cached artifact, driver permissions, and offline precondition |
-| `qa.py bootstrap --archive ZIP --sha256 SHA` | Imports the image, installs the runner and queues the GUI case |
+| `qa.py package-runner --runner-bundle APP --signing-fingerprint FINGERPRINT` | Builds a new arm64 Runner with the approved Developer ID in the signing session |
+| `qa.py bootstrap --runner-bundle APP --archive ZIP --sha256 SHA --update-runner` | Verifies the Runner and product ZIP, then resumes the QA queue |
 | `qa.py run --sha256 SHA --case gui` | Runs the one bounded GUI case |
 | `qa.py run --sha256 SHA --case offline` | Runs the quarantined signed app in an isolated no-route session |
 | `qa.py resume --sha256 SHA --case gui` | Continues after a permission or interrupted executor condition |
@@ -28,7 +29,7 @@ The offline case observes both default routes. Establish the isolated offline se
 
 ## Fixture tests
 
-`python3 -B -m unittest discover -s scripts/lab/macos-qa -p test_qa.py` verifies artifact hashing, CAS reuse, and unsafe archive paths. Builds and fixture tests do not verify macOS GUI state. Physical acceptance uses the evidence produced by the Aqua runner.
+`python3 -B -m unittest discover -s scripts/lab/macos-qa -p test_qa.py` verifies artifact hashing, CAS reuse, unsafe archive paths, rejection of an invalid update and permission receipt binding. On macOS CI, `package-runner` builds a staging bundle and runs the Swift launch-mode tests. The installer requires an Apple Developer ID Application signature with Hardened Runtime and a secure timestamp. Physical acceptance uses the evidence produced by the Aqua runner.
 
 ## Recover an owner-controlled notarization
 
@@ -49,8 +50,8 @@ hashes. The `--verify-only` mode validates already accepted and stapled
 artifacts without accessing the owner Keychain.
 
 For an isolated QA retry after the driver changes, use the same test account
-and staged production SHA with `bootstrap --update-runner`. The update
-retains old receipts and allows one retry of a failed fixture with a different
-driver. It checks ordinary macOS permissions through the compiled runner.
+and staged production SHA. Bootstrap retains the old application and receipts.
+It allows one retry of a failed fixture with a different driver. The first
+upgrade from the ad hoc build can require a new grant in System Settings.
 Offline status requires a known result for both routing tables before, during
 and after each of the two launches.

@@ -3,28 +3,28 @@ set -euo pipefail
 umask 077
 
 here=$(cd "$(dirname "$0")" && pwd -P)
-if [[ "$(id -un)" != "kvalahqa" || "$(/usr/bin/stat -f %u /dev/console)" != "$(id -u)" || "$(id -u)" == 0 ]]; then
+if [[ "$(id -un)" != "kvalahqa" || "$(/usr/bin/stat -f %u /dev/console)" != "$(id -u)" ||
+      "$(id -u)" == 0 || -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then
     printf '%s\n' 'Войдите локально в стандартную тестовую учётную запись kvalahqa и запустите этот файл из Finder.'
     exit 3
 fi
 [[ "$here" == /Users/Shared/Kvalah-RC24.* ]]
-[[ -f "$here/runtime/qa.py" && -f "$here/runtime/QAUI.swift" && -f "$here/candidate.zip" ]]
-[[ -d "$here/receipts" && ! -L "$here/receipts" ]]
-code="$HOME/Library/Application Support/Kvalah QA code"
-if [[ ! -d "$code" ]]; then
-    /bin/mkdir -m 700 "$code"
+if [[ -f "$here/candidate.zip" ]]; then
+    kit="$here"
+    archive="$kit/candidate.zip"
+    manifest="$kit/artifact.sha256"
+else
+    kit=$(cd "$here/.." && pwd -P)
+    [[ "$kit" == /Users/Shared/Kvalah-RC24.* ]]
+    archive="$kit/production-rc24.zip"
+    manifest="$kit/production-rc24.sha256"
 fi
-[[ ! -L "$code" && "$(/usr/bin/stat -f %u "$code")" == "$(id -u)" ]]
-for name in qa.py QAUI.swift; do
-    if [[ -f "$code/$name" ]]; then
-        /usr/bin/cmp -s "$here/runtime/$name" "$code/$name" || {
-            printf '%s\n' 'Existing QA Runner source differs from the prepared kit.'
-            exit 4
-        }
-    else
-        /usr/bin/install -m 600 "$here/runtime/$name" "$code/$name"
-    fi
-done
-expected=$(cat "$here/artifact.sha256")
+[[ -f "$archive" && -f "$manifest" && -d "$kit/receipts" && ! -L "$kit/receipts" ]]
+[[ -f "$here/runtime/qa.py" && -f "$here/runtime/QAUI.swift" && ! -L "$here/runtime" ]]
+[[ ! -w "$here" && ! -w "$here/runtime" && ! -w "$here/runtime/qa.py" && ! -w "$here/runtime/QAUI.swift" ]]
+runner="$here/Kvalah QA Runner.app"
+[[ -d "$runner" && ! -L "$runner" ]]
+expected=$(/bin/cat "$manifest")
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-exec /usr/bin/python3 "$code/qa.py" bootstrap --archive "$here/candidate.zip" --sha256 "$expected" --export-receipts "$here/receipts"
+exec /usr/bin/python3 -B "$here/runtime/qa.py" bootstrap --update-runner --runner-bundle "$runner" \
+    --archive "$archive" --sha256 "$expected" --export-receipts "$kit/receipts"

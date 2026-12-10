@@ -1,6 +1,8 @@
 import hashlib
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -77,6 +79,69 @@ class DestinationTests(unittest.TestCase):
             self.assertFalse(qa.routes_missing())
         with patch.object(qa.subprocess, "run", side_effect=[allowed, allowed]):
             self.assertTrue(qa.routes_missing())
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        scope = tempfile.TemporaryDirectory()
+        self.addCleanup(scope.cleanup)
+        fixture = Path(scope.name)
+        self.root = fixture / "qa"
+        self.root.mkdir()
+        self.source = fixture / "runtime"
+        self.source.mkdir()
+        (self.source / "qa.py").write_bytes(b"new orchestrator")
+        (self.source / "QAUI.swift").write_bytes(b"new driver")
+        self.app = fixture / "Applications/Kvalah QA Runner.app"
+        self.code = fixture / "qa-code"
+        self.code.mkdir()
+        layout = patch.multiple(qa, ROOT=self.root, APP=self.app, CODE=self.code, SCRIPT=self.source)
+        layout.start()
+        self.addCleanup(layout.stop)
+
+    def bundle(self, path, binary):
+        executable = path / qa.RUNNER_BIN
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(binary)
+        executable.chmod(0o700)
+        (path / qa.RUNNER_PLIST).write_bytes(plistlib.dumps(qa.runner_info()))
+        return path
+
+    def test_permission_receipt_is_bound_to_exact_installed_binary(self):
+        self.bundle(self.app, b"driver A")
+        receipt = self.root / "permissions.json"
+        values = {"accessibility": True, "eventPosting": True}
+        qa.json_set(receipt, values)
+        self.assertFalse(qa.permission_ready())
+        qa.json_set(receipt, dict(values, binary_sha256=qa.data_sha(b"driver A")))
+        self.assertTrue(qa.permission_ready())
+        (self.app / qa.RUNNER_BIN).write_bytes(b"driver B")
+        self.assertFalse(qa.permission_ready())
+        receipt.write_text("[", encoding="utf-8")
+        self.assertFalse(qa.permission_ready())
+
+    @unittest.skipUnless(os.name == "posix", "macOS bundle permissions")
+    def test_untrusted_update_leaves_existing_bundle_and_receipts(self):
+        self.bundle(self.app, b"installed driver")
+        candidate = self.bundle(self.root / "candidate.app", b"replacement")
+        (self.code / "qa.py").write_bytes(b"old orchestrator")
+        receipt = self.root / "existing-receipt.json"
+        qa.json_set(receipt, {"status": "FAIL_TEST"})
+
+        def execute(*args, **_kwargs):
+            if args[0] == "/usr/bin/ditto":
+                shutil.copytree(args[1], args[2])
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with (patch.object(qa, "execute", side_effect=execute),
+              patch.object(qa, "pwd_name", return_value="kvalahqa"),
+              patch.object(qa, "verify_runner", side_effect=QAError("signature rejected")) as verify):
+            with self.assertRaisesRegex(QAError, "signature rejected"):
+                qa.install_runner(candidate, update=True)
+            self.assertTrue(verify.call_args.kwargs["developer_id"])
+        self.assertEqual((self.app / qa.RUNNER_BIN).read_bytes(), b"installed driver")
+        self.assertEqual((self.code / "qa.py").read_bytes(), b"old orchestrator")
+        self.assertEqual(qa.json_get(receipt), {"status": "FAIL_TEST"})
 
 
 if __name__ == "__main__":

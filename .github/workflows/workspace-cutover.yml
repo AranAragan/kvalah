@@ -65,7 +65,8 @@ jobs:
           python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
           if [ "$RUNNER_OS" = macOS ]; then
             bash -n scripts/lab/macos-qa/Bootstrap.command
-            xcrun swiftc scripts/lab/macos-qa/QAUI.swift -o "$RUNNER_TEMP/KvalahQARunner"
+            python -B scripts/lab/macos-qa/qa.py package-runner \
+              --runner-bundle "$RUNNER_TEMP/Kvalah QA Runner.app"
           fi
       - name: Verify locked release notices and SBOM
         if: (github.ref_name == 'codex/rc22-production-acceptance' || github.ref_name == 'codex/rc24-autonomous-acceptance') && runner.os != 'Linux'

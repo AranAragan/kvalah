@@ -33,6 +33,36 @@ private struct Request: Decodable {
     let text: String?
 }
 
+private enum LaunchMode: Equatable {
+    case finder, permissionProbe, job(String), selfTest
+}
+
+private func launchMode(_ arguments: [String]) throws -> LaunchMode {
+    if arguments.isEmpty { return .finder }
+    guard arguments.count == 1, let argument = arguments.first else { throw DriverError.unsafeJob }
+    switch argument {
+    case "--await-permission": return .permissionProbe
+    case "--self-test": return .selfTest
+    default:
+        guard argument.hasPrefix("/") else { throw DriverError.unsafeJob }
+        return .job(argument)
+    }
+}
+
+private func testLaunchModes() throws {
+    let cases: [([String], LaunchMode)] = [
+        ([], .finder), (["--await-permission"], .permissionProbe),
+        (["/qa/jobs/example/attempt-1"], .job("/qa/jobs/example/attempt-1"))
+    ]
+    for (arguments, expected) in cases {
+        guard try launchMode(arguments) == expected else { throw DriverError.unsafeJob }
+    }
+    for invalid in [["--unknown"], ["attempt-1"], ["--await-permission", "/qa/job"]] {
+        guard (try? launchMode(invalid)) == nil else { throw DriverError.unsafeJob }
+    }
+    print("QA Runner launch modes PASS")
+}
+
 private func trusted() -> [String: Bool] {
     [
         "accessibility": AXIsProcessTrusted(),
@@ -51,6 +81,85 @@ private func within(_ url: URL, _ parent: URL) -> Bool {
 
 private func digest(_ url: URL) throws -> String {
     SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+}
+
+private func activeQAConsole() -> Bool {
+    let console = try? FileManager.default.attributesOfItem(atPath: "/dev/console")
+    let owner = console?[.ownerAccountID] as? NSNumber
+    return getuid() != 0 && owner?.uint32Value == getuid() && NSUserName() == "kvalahqa"
+        && CGSessionCopyCurrentDictionary() != nil
+}
+
+private func checkOwnedRoot(_ root: URL) throws {
+    let token = root.appendingPathComponent(".kvalah-qa-root")
+    let directory = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    let marker = try token.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    guard directory.isDirectory == true, directory.isSymbolicLink == false,
+          marker.isRegularFile == true, marker.isSymbolicLink == false else { throw DriverError.unsafeJob }
+    let owner = try FileManager.default.attributesOfItem(atPath: root.path)[.ownerAccountID] as? NSNumber
+    let value = try JSONSerialization.jsonObject(with: Data(contentsOf: token)) as? [String: Any]
+    guard owner?.uint32Value == getuid(), value?["owner"] as? UInt32 == getuid(),
+          value?["purpose"] as? String == "kvalah-macos-qa" else { throw DriverError.unsafeJob }
+}
+
+private func cachePermissions(at root: URL, request: Bool) throws -> Bool {
+    guard let executable = Bundle.main.executableURL else { throw DriverError.unsafeJob }
+    let binary = try digest(executable)
+    if request && !AXIsProcessTrusted() {
+        let option = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(option)
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + (request ? 300 : 0)
+    var requestedPosting = false
+    repeat {
+        guard activeQAConsole() else { throw DriverError.permission }
+        let permissions = trusted()
+        var receipt: [String: Any] = permissions
+        receipt["binary_sha256"] = binary
+        try writeJSON(receipt, at: root.appendingPathComponent("permissions.json"))
+        if permissions.values.allSatisfy({ $0 }) { return true }
+        if !request { return false }
+        if permissions["accessibility"] == true && permissions["eventPosting"] == false && !requestedPosting {
+            requestedPosting = true
+            _ = CGRequestPostEventAccess()
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    return false
+}
+
+private func showRunnerStatus(at root: URL) throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate()
+    let alert = NSAlert()
+    alert.messageText = "Kvalah QA Runner"
+    do { try checkOwnedRoot(root) }
+    catch {
+        alert.informativeText = "The local QA profile has not been prepared. Open the approved RC24 QA bootstrap."
+        alert.addButton(withTitle: "Close")
+        alert.runModal()
+        throw error
+    }
+    let ready = try cachePermissions(at: root, request: false)
+    alert.informativeText = ready
+        ? "The local QA queue can use Accessibility and post input events."
+        : "Allow Kvalah QA Runner in System Settings to run the local QA queue."
+    alert.addButton(withTitle: ready ? "Resume QA Queue" : "Request Access")
+    alert.addButton(withTitle: "Close")
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    guard try cachePermissions(at: root, request: !ready) else { throw DriverError.permission }
+    guard activeQAConsole() else { throw DriverError.permission }
+    let launch = Process()
+    launch.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    launch.arguments = ["kickstart", "gui/\(getuid())/org.kvalah.qa.runner.queue"]
+    try launch.run()
+    launch.waitUntilExit()
+    if launch.terminationStatus != 0 {
+        let unavailable = NSAlert(error: DriverError.action("Aqua QA queue unavailable"))
+        unavailable.runModal()
+        throw DriverError.action("Aqua QA queue unavailable")
+    }
 }
 
 private func attr(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -279,28 +388,24 @@ private final class Driver {
 }
 
 do {
-    let args = CommandLine.arguments
-    let uid = getuid()
-    let console = try FileManager.default.attributesOfItem(atPath: "/dev/console")[.ownerAccountID] as? NSNumber
-    guard uid != 0, console?.uint32Value == uid, NSUserName() == "kvalahqa" else {
-        throw DriverError.permission
+    let mode = try launchMode(Array(CommandLine.arguments.dropFirst()))
+    if mode == .selfTest {
+        try testLaunchModes()
+        exit(0)
     }
-    guard args.count == 2 else { throw DriverError.unsafeJob }
+    guard activeQAConsole() else { throw DriverError.permission }
     let home = FileManager.default.homeDirectoryForCurrentUser
     let qaRoot = home.appendingPathComponent("Library/Application Support/Kvalah QA")
-    if args[1] == "--await-permission" {
-        let option = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(option)
-        let deadline = Date().addingTimeInterval(300)
-        while Date() < deadline {
-            let permissions = trusted()
-            try writeJSON(permissions, at: qaRoot.appendingPathComponent("permissions.json"))
-            if permissions.values.allSatisfy({ $0 }) { exit(0) }
-            RunLoop.current.run(until: Date().addingTimeInterval(2))
-        }
-        exit(3)
+    if mode == .finder {
+        try showRunnerStatus(at: qaRoot)
+        exit(0)
     }
-    let directory = URL(fileURLWithPath: args[1], isDirectory: true).resolvingSymlinksInPath()
+    try checkOwnedRoot(qaRoot)
+    if mode == .permissionProbe {
+        exit(try cachePermissions(at: qaRoot, request: true) ? 0 : 3)
+    }
+    guard case .job(let attempt) = mode else { throw DriverError.unsafeJob }
+    let directory = URL(fileURLWithPath: attempt, isDirectory: true).resolvingSymlinksInPath()
     let jobs = qaRoot.appendingPathComponent("jobs")
     guard within(directory, jobs),
           directory.lastPathComponent.range(of: "^attempt-[1-9][0-9]*$", options: .regularExpression) != nil,
@@ -317,6 +422,7 @@ do {
     guard trusted().values.allSatisfy({ $0 }) else { exit(3) }
     var sequence = 1
     while Date() < deadline {
+        guard activeQAConsole() else { break }
         let command = directory.appendingPathComponent("command-\(sequence).json")
         if FileManager.default.fileExists(atPath: command.path) {
             let request = try JSONDecoder().decode(Request.self, from: Data(contentsOf: command))
