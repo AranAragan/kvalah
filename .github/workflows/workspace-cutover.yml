@@ -9,6 +9,7 @@ on:
       - codex/rust-workspace-v13-ci
       - codex/rust-workspace-v14-ci
       - codex/v14-rc18-hardening
+      - codex/rc22-production-acceptance
 
 permissions:
   contents: read
@@ -57,6 +58,34 @@ jobs:
           bash -n scripts/sign-native-workspace-mac.sh
           bash -n scripts/owner-sign-native-workspace-mac.sh
           node --test scripts/lab/registered-storage-evidence.test.mjs
+      - name: Verify locked release notices and SBOM
+        if: github.ref_name == 'codex/rc22-production-acceptance' && runner.os != 'Linux'
+        run: |
+          case "$RUNNER_OS" in
+            Windows) target=x86_64-pc-windows-msvc ;;
+            macOS) target=aarch64-apple-darwin ;;
+          esac
+          stage=$(mktemp -d)
+          registry=$(python -c 'import os,pathlib,sys; root=pathlib.Path(os.environ.get("CARGO_HOME") or pathlib.Path.home()/".cargo")/"registry"/"src"; (registry,)=root.glob("index.crates.io-*"); sys.stdout.write(registry.as_posix())')
+          cargo +1.100.1 tree --locked --manifest-path rust/Cargo.toml -p kvalah-desktop \
+            --target "$target" -e normal,build --prefix none >"$stage/service-graph.txt"
+          cargo +1.100.1 tree --locked --manifest-path rust/ui/Cargo.toml \
+            --target "$target" -e normal,build --prefix none >"$stage/ui-graph.txt"
+          python scripts/collect-native-workspace-notices.py . "$registry" "$stage/notices" \
+            "$stage/service-graph.txt" "$stage/ui-graph.txt"
+          python - "$stage/notices" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          inventory = json.loads((root / "dependencies.json").read_bytes())
+          if inventory["missing_notice_text"]:
+              raise SystemExit("missing required release materials: " + ", ".join(inventory["missing_notice_text"]))
+          sbom_bytes = (root / "SBOM.cdx.json").read_bytes()
+          for document in ("dependencies.json", "SBOM.cdx.json", "THIRD_PARTY_NOTICES.md"):
+              print(document, hashlib.sha256((root / document).read_bytes()).hexdigest())
+          print("SBOM Cargo dependencies:", len(inventory["packages"]))
+          print("SBOM components:", len(json.loads(sbom_bytes)["components"]))
+          PY
       - name: Existing Node registrations and protected history
         if: runner.os == 'Windows'
         run: |
