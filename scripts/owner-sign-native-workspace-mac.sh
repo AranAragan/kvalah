@@ -25,10 +25,13 @@ python=${KVALAH_PACKAGE_PYTHON:-python3}
   printf '%s\n' 'Use the absolute path to the verified ZIP and a new absolute output directory.' >&2
   exit 2
 }
-[[ "$(git -C "$repo" rev-parse HEAD)" == "$commit" +  && "$(git -C "$repo" rev-parse 'HEAD^{tree}')" == "$tree" +  && -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$repo" status --porcelain --untracked-files=no)" ]] || {
+actual_commit=$(git -C "$repo" rev-parse HEAD)
+actual_tree=$(git -C "$repo" rev-parse 'HEAD^{tree}')
+dirty=$(GIT_OPTIONAL_LOCKS=0 git -C "$repo" status --porcelain --untracked-files=no)
+if [[ "$actual_commit" != "$commit" || "$actual_tree" != "$tree" || -n "$dirty" ]]; then
   printf '%s\n' 'Signing scripts must run from the clean, exact approved commit and tree.' >&2
   exit 2
-}
+fi
 
 # Audit the exact local bytes before inspecting an identity or contacting Apple.
 if [[ "$mode" == check ]]; then
@@ -39,7 +42,9 @@ if [[ "$mode" == check ]]; then
   exit
 fi
 
-if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 || ! -t 0 || ! -t 1 +      || -n "${SSH_CONNECTION:-}${SSH_TTY:-}" +      || "$(/usr/bin/stat -f '%Su' /dev/console)" != "$(id -un)" ]]; then
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 || ! -t 0 || ! -t 1 ||
+      -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ||
+      "$(/usr/bin/stat -f '%Su' /dev/console)" != "$(id -un)" ]]; then
   printf '%s\n' 'BLOCKED_EXTERNAL_SIGNING: open Terminal in the macOS owner session.' >&2
   exit 3
 fi
