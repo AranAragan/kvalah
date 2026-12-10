@@ -56,8 +56,11 @@ def write_json(path, value):
 def file_digest(path):
     if not path.is_file() or path.is_symlink():
         raise NotaryError(f"Expected a regular file: {path.name}")
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def submission_id(text):

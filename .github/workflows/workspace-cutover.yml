@@ -62,11 +62,13 @@ jobs:
       - name: QA Runner fixture and compiler checks
         if: github.ref_name == 'codex/rc24-autonomous-acceptance'
         run: |
-          python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
           if [ "$RUNNER_OS" = macOS ]; then
+            /usr/bin/python3 -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
             bash -n scripts/lab/macos-qa/Bootstrap.command
-            python -B scripts/lab/macos-qa/qa.py package-runner \
+            /usr/bin/python3 -B scripts/lab/macos-qa/qa.py package-runner \
               --runner-bundle "$RUNNER_TEMP/Kvalah QA Runner.app"
+          else
+            python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
           fi
       - name: Verify locked release notices and SBOM
         if: (github.ref_name == 'codex/rc22-production-acceptance' || github.ref_name == 'codex/rc24-autonomous-acceptance') && runner.os != 'Linux'

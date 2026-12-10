@@ -35,7 +35,9 @@ The offline case observes both default routes. Establish the isolated offline se
 
 The tracked `notary_resume.py` generates `Sign-RC24-Resume.command` in the
 private signing stage. Supply the stage path, exact candidate commit and tree,
-approved Team ID and certificate fingerprint. For a fresh signing step, supply
+approved Team ID and certificate fingerprint. Generate the launcher with
+Python 3.11 or later because the pinned product package auditor uses that
+runtime. For a fresh signing step, supply
 the approved Developer ID Application name with `--identity`. Start the
 generated command in the local owner Terminal. It calls the existing signer
 with its original terminal streams and preserves both the published legal
