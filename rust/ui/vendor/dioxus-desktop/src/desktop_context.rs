@@ -139,7 +139,7 @@ impl DesktopService {
     // - https://github.com/tauri-apps/wry/issues/583
     // - https://github.com/DioxusLabs/dioxus/issues/3080
     pub fn new_window(&self, dom: VirtualDom, cfg: Config) -> PendingDesktopContext {
-        let (window, context) = PendingWebview::new(dom, cfg);
+        let (window, context) = PendingWebview::new(dom, cfg, false, false);
 
         self.shared
             .proxy
@@ -148,6 +148,21 @@ impl DesktopService {
 
         self.shared.pending_webviews.borrow_mut().push(window);
 
+        context
+    }
+
+    /// Queue a hidden replacement whose creation is cancelled if its owner stops waiting.
+    pub fn new_recovery_window(
+        &self,
+        dom: VirtualDom,
+        mut cfg: Config,
+        simulate_failure: bool,
+    ) -> PendingDesktopContext {
+        cfg.window = cfg.window.with_visible(false);
+        let (window, context) = PendingWebview::new(dom, cfg, true, simulate_failure);
+        if self.shared.proxy.send_event(UserWindowEvent::NewWindow).is_ok() {
+            self.shared.pending_webviews.borrow_mut().push(window);
+        }
         context
     }
 

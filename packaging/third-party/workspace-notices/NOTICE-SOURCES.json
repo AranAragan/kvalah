@@ -8,6 +8,7 @@
       "revision": "47178790cfc9d4a8b092051d8b413b78bd31254a",
       "revision_evidence": "upstream_release_source",
       "status": "blocked_attribution",
+      "targets": ["mac-arm64"],
       "upstream_archive_sha256": "066103089d68721a845195ffe303173dab0e2494d05fcc00b67eaed90a864c9d",
       "upstream_notice_paths": [],
       "upstream_notice_proposal": {
@@ -30,6 +31,7 @@
       "revision": "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9",
       "revision_evidence": "upstream_release_source",
       "status": "blocked_attribution",
+      "targets": ["mac-arm64"],
       "upstream_archive_sha256": "8330230be0e979256e4c2f04252068a1d4d8b4462241d0dac47650361882cc0f",
       "upstream_notice_paths": []
     },
@@ -41,6 +43,7 @@
       "revision": "28482ad209bcc6f203655cfe901a12ea7559a057",
       "revision_evidence": "crate_cargo_vcs_info",
       "status": "blocked_attribution",
+      "targets": ["mac-arm64", "win-x64"],
       "upstream_archive_sha256": "87d5953d1d85d9a302adb15afc23b9dfb1c53e149c32cbe5718feee3b5af7664",
       "upstream_notice_paths": []
     },
@@ -52,6 +55,7 @@
       "revision": "24919e24cb23980bdd4cdc7c4278a4ba285ec1c9",
       "revision_evidence": "crate_cargo_vcs_info",
       "status": "blocked_attribution",
+      "targets": ["mac-arm64", "win-x64"],
       "upstream_archive_sha256": "0429f7d8d2fb585c0b25067d77aa79661a81857778ebfed10640a2277d02a3c5",
       "upstream_notice_paths": []
     },
@@ -63,6 +67,7 @@
       "revision": "0697185d71299f0558063807e1647330f7052e03",
       "revision_evidence": "crate_cargo_vcs_info",
       "status": "blocked_attribution",
+      "targets": ["mac-arm64", "win-x64"],
       "upstream_archive_sha256": "5851a9b32413ca5cd2d20e16ff26b6b2f6adbf1b6b0fbbe13c0b0e68aeefb9a4",
       "upstream_notice_paths": []
     },

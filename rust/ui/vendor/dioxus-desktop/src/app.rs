@@ -190,11 +190,12 @@ impl App {
     pub fn handle_new_window(&mut self) {
         for pending_webview in self.shared.pending_webviews.borrow_mut().drain(..) {
             match pending_webview.create_window(&self.shared) {
-                Ok(window) => {
+                Ok(Some(window)) => {
                     let id = window.desktop_context.window.id();
                     self.webviews.insert(id, window);
                     _ = self.shared.proxy.send_event(UserWindowEvent::Poll(id));
                 }
+                Ok(None) => {}
                 Err(error) => tracing::error!(%error, "Could not create the replacement WebView"),
             }
         }
@@ -317,8 +318,10 @@ impl App {
 
         view.edits.wry_queue.send_edits();
 
-        #[cfg(not(target_os = "linux"))]
-        {
+        if view.recovery_pending {
+            view.desktop_context.window.set_visible(false);
+        } else {
+            #[cfg(not(target_os = "linux"))]
             view.desktop_context
                 .window
                 .set_visible(self.is_visible_before_start);

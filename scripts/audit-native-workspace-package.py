@@ -10,6 +10,8 @@ import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from workspace_notice_manifest import NOTICE_SCHEMA, distribution_license, git_blob, render_notices, verify_reviewed_notices
+
 NOTICE_SOURCES = Path(__file__).resolve().parents[1] / "packaging/third-party/workspace-notices/NOTICE-SOURCES.json"
 MAC_APP = "Kvalah Workspace.app"
 
@@ -28,7 +30,7 @@ def read_json(archive, name):
     return json.loads(archive.read(name))
 
 
-def verify_notices(archive, prefix, hashes, windows):
+def verify_notices(archive, prefix, hashes, windows, build):
     inventory = read_json(archive, prefix + "dependencies.json")
     sbom = read_json(archive, prefix + "SBOM.cdx.json")
     if sbom["bomFormat"] != "CycloneDX" or prefix + "THIRD_PARTY_NOTICES.md" not in hashes:
@@ -37,27 +39,61 @@ def verify_notices(archive, prefix, hashes, windows):
     if len(components) != len(sbom["components"]):
         raise ValueError("duplicate SBOM component")
     cargo_packages = {
-        f"{component['name']}-{component['version']}"
+        f"{component['name']}-{component['version']}": component
         for purl, component in components.items()
         if purl == f"pkg:cargo/{component['name']}@{component['version']}"
     }
     cargo_components = len(components) - int(windows)
-    if not cargo_packages or cargo_packages != set(inventory["packages"]) or len(cargo_packages) != cargo_components:
+    if not cargo_packages or set(cargo_packages) != set(inventory["packages"]) or len(cargo_packages) != cargo_components:
         raise ValueError("Cargo inventory and SBOM contain different components")
-    locked_reviews = json.loads(NOTICE_SOURCES.read_text(encoding="utf-8")).get("_locked_crate_reviews", {})
+    modern = inventory.get("schema") == NOTICE_SCHEMA
+    if build >= 19 and not modern:
+        raise ValueError("missing current Workspace notice inventory schema")
+    source_notices = json.loads(NOTICE_SOURCES.read_text(encoding="utf-8"))
+    locked_reviews = source_notices.get("_locked_crate_reviews", {})
+    if modern:
+        if archive.read(prefix + "THIRD_PARTY_NOTICES.md") != render_notices(inventory).encode():
+            raise ValueError("THIRD_PARTY_NOTICES does not describe the packaged inventory")
+        target = "win-x64" if windows else "mac-arm64"
+        if any(target in review.get("targets", []) and package not in cargo_packages
+               for package, review in locked_reviews.items()):
+            raise ValueError("reviewed dependency missing from target inventory")
     blocked = []
     expected = set()
     for package, record in inventory["packages"].items():
         review = locked_reviews.get(package)
-        if record.get("locked_crate_review") != review:
+        archived_review = review if modern or review is None else {
+            key: value for key, value in review.items() if key != "targets"
+        }
+        if record.get("locked_crate_review") != archived_review:
             raise ValueError(f"locked notice review differs from release tooling: {package}")
         if review and review["status"] == "blocked_attribution":
             blocked.append(package)
+        if modern:
+            license_id = record["license"]
+            declared = cargo_packages[package].get("licenses", [])
+            accepted = ([{"expression": license_id}], [{"license": {"name": license_id}}]) if license_id else ([],)
+            if declared not in accepted:
+                raise ValueError(f"SBOM license declaration differs: {package}")
+            selected = distribution_license(review, license_id, package)
+            properties = [
+                prop["value"] for prop in cargo_packages[package].get("properties", [])
+                if prop["name"] == "kvalah:distribution-license"
+            ]
+            if record.get("distribution_license") != selected or properties != ([selected] if selected else []):
+                raise ValueError(f"unexpected distribution license selection: {package}")
+            verify_reviewed_notices(review, record["notices"], package)
+            for relative, proof in source_notices.get(package, {}).items():
+                actual = record["notices"].get(relative, {})
+                if any(actual.get(key) != proof[key] for key in ("origin", "git_blob_sha1")):
+                    raise ValueError(f"pinned upstream notice missing or changed: {package}/{relative}")
         for relative, proof in record["notices"].items():
             member = prefix + member_name(f"{package}/{relative}")
             expected.add(member)
             if hashes.get(member) != proof["sha256"]:
                 raise ValueError(f"package notice missing or changed: {member}")
+            if modern and "git_blob_sha1" in proof and git_blob(archive.read(member)) != proof["git_blob_sha1"]:
+                raise ValueError(f"notice bytes differ from the pinned Git blob: {member}")
     for relative, proof in inventory["license_text_references"].items():
         member = prefix + "license-terms/" + member_name(relative)
         expected.add(member)
@@ -84,6 +120,8 @@ def verify_notices(archive, prefix, hashes, windows):
         component = components.get(f"pkg:nuget/Microsoft.Web.WebView2@{sdk['version']}", {})
         if {"alg": "SHA-256", "content": sdk["local_library_sha256"]} not in component.get("hashes", []):
             raise ValueError("WebView2 package or pinned SDK hash absent from SBOM")
+        if modern and component.get("licenses") != [{"expression": "BSD-3-Clause"}]:
+            raise ValueError("unexpected WebView2 SDK license declaration")
     missing = sorted(package for package, record in inventory["packages"].items() if not record["notices"])
     if missing != sorted(inventory["missing_notice_text"]):
         raise ValueError("notice gaps disagree with packaged inventory")
@@ -173,7 +211,7 @@ def verify_payload(archive, hashes, seen, windows, resources, binaries, app_root
         raise ValueError("Kvalah application license does not match the pinned source")
     if resources + "historical-licenses/kvalah/LICENSE-MIT" not in hashes:
         raise ValueError("missing historical license")
-    return verify_notices(archive, resources + "third-party/", hashes, windows), source
+    return verify_notices(archive, resources + "third-party/", hashes, windows, source["build"]), source
 
 
 def main():

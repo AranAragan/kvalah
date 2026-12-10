@@ -244,6 +244,7 @@ pub(crate) struct WebviewInstance {
     pub desktop_context: DesktopContext,
     pub waker: Waker,
     pub initialized: bool,
+    pub recovery_pending: bool,
 
     // Wry assumes the webcontext is alive for the lifetime of the webview.
     // We need to keep the webcontext alive, otherwise the webview will crash
@@ -583,6 +584,7 @@ impl WebviewInstance {
             dom,
             edits,
             initialized: false,
+            recovery_pending: false,
             waker: tao_waker(shared.proxy.clone(), desktop_context.window.id()),
             desktop_context,
             _menu: menu,
@@ -726,24 +728,34 @@ pub(crate) struct PendingWebview {
     dom: VirtualDom,
     cfg: Config,
     sender: futures_channel::oneshot::Sender<DesktopContext>,
+    recovery: bool,
+    simulate_failure: bool,
 }
 
 impl PendingWebview {
-    pub(crate) fn new(dom: VirtualDom, cfg: Config) -> (Self, PendingDesktopContext) {
+    pub(crate) fn new(dom: VirtualDom, cfg: Config, recovery: bool, simulate_failure: bool) -> (Self, PendingDesktopContext) {
         let (sender, receiver) = futures_channel::oneshot::channel();
-        let webview = Self { dom, cfg, sender };
+        let webview = Self { dom, cfg, sender, recovery, simulate_failure };
         let pending = PendingDesktopContext { receiver };
         (webview, pending)
     }
 
-    pub(crate) fn create_window(self, shared: &Rc<SharedContext>) -> Result<WebviewInstance, String> {
-        let window = WebviewInstance::new(self.cfg, self.dom, shared.clone())?;
+    pub(crate) fn create_window(self, shared: &Rc<SharedContext>) -> Result<Option<WebviewInstance>, String> {
+        if self.recovery && self.sender.is_canceled() {
+            return Ok(None);
+        }
+        if cfg!(debug_assertions) && self.simulate_failure {
+            return Err("Injected recovery window construction failure".into());
+        }
+        let mut window = WebviewInstance::new(self.cfg, self.dom, shared.clone())?;
+        window.recovery_pending = self.recovery;
 
         let cx = window
             .dom
             .in_scope(ScopeId::ROOT, consume_context::<Rc<DesktopService>>);
-        _ = self.sender.send(cx);
-
-        Ok(window)
+        if self.sender.send(cx).is_err() && self.recovery {
+            return Ok(None);
+        }
+        Ok(Some(window))
     }
 }

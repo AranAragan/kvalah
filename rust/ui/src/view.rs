@@ -377,7 +377,11 @@ fn Composer() -> Element {
             }
             div { class:"composer",
                 textarea { aria_label:"Сообщение", placeholder:"Напишите сообщение…", value:"{draft}",
-                    oninput:move|event|state.draft.set(prefix(&event.value(),128<<10).into()),
+                    oninput:move|event| {
+                        if !*state.closing.peek() {
+                            state.draft.set(prefix(&event.value(),128<<10).into());
+                        }
+                    },
                     onkeydown:move|event| {
                         if event.key()==Key::Enter && !event.modifiers().contains(Modifiers::SHIFT) && !event.is_composing() {
                             event.prevent_default();
@@ -576,7 +580,11 @@ pub fn Workspace() -> Element {
     let theme = state.theme.read().clone();
     rsx! {
         div { class:"app", "data-theme":theme,
+            "inert": if *state.closing.read() { Some("") } else { None },
             onkeydown:move|event| {
+                if *state.closing.peek() {
+                    return;
+                }
                 let modifiers=event.modifiers();
                 if !event.is_composing() && (modifiers.contains(Modifiers::CONTROL)||modifiers.contains(Modifiers::META)) {
                     match workspace_shortcut(event.code(), event.key()) {

@@ -567,7 +567,7 @@ impl State {
     }
 
     pub fn save_pending(mut self) {
-        if *self.saving.peek() {
+        if *self.saving.peek() || *self.closing.peek() {
             return;
         }
         let Some(api) = self.local() else {
@@ -620,6 +620,9 @@ impl State {
     }
 
     pub fn approve(mut self, approval: Approval, allowed: bool) {
+        if *self.closing.peek() {
+            return;
+        }
         let Some(api) = self.local() else {
             return;
         };

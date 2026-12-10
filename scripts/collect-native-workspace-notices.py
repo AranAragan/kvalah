@@ -8,6 +8,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from workspace_notice_manifest import NOTICE_SCHEMA, distribution_license, git_blob, render_notices, verify_reviewed_notices
+
 
 def collect_webview2(registry, supplementary, output):
     sdk_label = "Microsoft.Web.WebView2-1.0.3650.58"
@@ -66,13 +68,13 @@ def main():
         package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
         notices = {}
 
-        def add(relative, raw, origin, git_blob=None):
+        def add(relative, raw, origin, blob=None):
             location = output / package_id / relative
             location.parent.mkdir(parents=True, exist_ok=True)
             location.write_bytes(raw)
             notice = {"sha256": hashlib.sha256(raw).hexdigest(), "origin": origin}
-            if git_blob:
-                notice["git_blob_sha1"] = git_blob
+            if blob:
+                notice["git_blob_sha1"] = blob
             notices[relative] = notice
 
         for folder in (crate, crate / "aws-lc", crate / "LICENSES"):
@@ -86,12 +88,18 @@ def main():
         declared = package.get("license-file")
         if declared and (crate / declared).is_file() and declared not in notices:
             add(Path(declared).name, (crate / declared).read_bytes(), "locked-source")
-        for relative, proof in provenance.get(package_id, {}).items():
+        review = reviews.get(package_id)
+        approved_mit = review.get("verified_mit_notices", {}) if review else {}
+        supplemental = provenance.get(package_id, {})
+        for relative in sorted(supplemental.keys() | approved_mit.keys()):
+            proof = approved_mit.get(relative, supplemental.get(relative))
             data = (supplementary / package_id / relative).read_bytes()
-            git_blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
-            if git_blob != proof["git_blob_sha1"]:
+            blob = git_blob(data)
+            if blob != proof["git_blob_sha1"]:
                 raise ValueError(f"upstream notice bytes differ: {package_id}/{relative}")
-            add(relative, data, proof["origin"], git_blob)
+            if relative in notices and hashlib.sha256(data).hexdigest() != notices[relative]["sha256"]:
+                raise ValueError(f"upstream notice would replace a published file: {package_id}/{relative}")
+            add(relative, data, proof["origin"], blob)
             if "scope" in proof:
                 notices[relative]["scope"] = proof["scope"]
         if not notices and version == "0.7.10":
@@ -107,28 +115,29 @@ def main():
                 for notice in sorted((source / "rust/ui/vendor/dioxus-desktop").glob("LICENSE-*")):
                     add(notice.name, notice.read_bytes(), "dioxus-0.7.10-upstream-root")
         license_id = package.get("license", "").replace("MIT/Apache-2.0", "MIT OR Apache-2.0")
-        review = reviews.get(package_id)
+        selected_license = distribution_license(review, license_id, package_id)
         if review:
             if locked.get(package_id) != {review["crate_sha256"]} or (
                 package.get("repository"), license_id
             ) != (review["repository"], review["declared_license"]):
                 raise ValueError(f"reviewed crate identity changed: {package_id}")
+            cached = registry.parents[1] / "cache" / registry.name / f"{package_id}.crate"
+            with cached.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != review["crate_sha256"]:
+                    raise ValueError(f"reviewed crate archive bytes changed: {package_id}")
             if review["revision_evidence"] == "crate_cargo_vcs_info":
                 vcs = json.loads((crate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
                 if vcs["git"]["sha1"] != review["revision"]:
                     raise ValueError(f"reviewed crate revision changed: {package_id}")
-            if review["status"] == "blocked_attribution" and notices:
-                raise ValueError(f"Review the new notice provenance explicitly: {package_id}")
-            if review["status"] == "apache_2_redistribution":
-                if license_id != "MIT OR Apache-2.0" or review["upstream_notice_paths"]:
-                    raise ValueError(f"Apache distribution review no longer applies: {package_id}")
+            if selected_license == "Apache-2.0":
                 proof = review["notice"]
                 data = (supplementary / "license-terms" / proof["reference"]).read_bytes()
-                blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+                blob = git_blob(data)
                 if blob != proof["git_blob_sha1"]:
                     raise ValueError(f"reviewed license text changed: {package_id}")
                 add("LICENSE-APACHE-2.0.txt", data, proof["origin"], blob)
                 notices["LICENSE-APACHE-2.0.txt"]["scope"] = "declared_apache_2_distribution_license"
+        verify_reviewed_notices(review, notices, package_id)
         inventory[package_id] = {"license": license_id or declared, "notices": notices}
         if review:
             inventory[package_id]["locked_crate_review"] = review
@@ -138,12 +147,13 @@ def main():
             component["licenses"] = [{"expression": license_id}]
         elif declared:
             component["licenses"] = [{"license": {"name": declared}}]
-        if review and review["status"] == "apache_2_redistribution":
-            component["properties"] = [{"name": "kvalah:distribution-license", "value": "Apache-2.0"}]
+        if selected_license:
+            inventory[package_id]["distribution_license"] = selected_license
+            component["properties"] = [{"name": "kvalah:distribution-license", "value": selected_license}]
         components.append(component)
 
     unresolved = [key for key, entry in inventory.items() if not entry["notices"]]
-    report = {"packages": inventory, "missing_notice_text": unresolved,
+    report = {"schema": NOTICE_SCHEMA, "packages": inventory, "missing_notice_text": unresolved,
               "native_components": ["Microsoft WebView2 Loader (Windows)", "WKWebView (macOS system)"]}
     terms = supplementary / "license-terms"
     references = json.loads((terms / "LICENSE-TERMS.json").read_text(encoding="utf-8"))
@@ -151,7 +161,7 @@ def main():
     (output / "license-terms").mkdir()
     for name, proof in sorted(references.items()):
         raw = (terms / name).read_bytes()
-        blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        blob = git_blob(raw)
         if blob != proof["git_blob_sha1"]:
             raise ValueError(f"reference license bytes differ: {name}")
         (output / "license-terms" / name).write_bytes(raw)
@@ -174,22 +184,7 @@ def main():
         "metadata": {"component": {"type": "application", "name": "Kvalah Workspace", "version": "0.10.0"}},
         "components": components,
     }, indent=2) + "\n", encoding="utf-8")
-    text = ["# Kvalah Workspace · third-party notices", "",
-        "Dependency declarations and supplied notices for this locked build.", "",
-        "| Package | License declaration | Notice files |", "| --- | --- | --- |"]
-    for key, entry in inventory.items():
-        filenames = ", ".join(sorted(entry["notices"])) or "upstream text pending"
-        text.append(f"| {key} | {entry['license'] or 'unresolved'} | {filenames} |")
-    text.extend([
-        "", "The license-terms directory contains reference text from SPDX.",
-        "Reference texts do not replace missing package-specific notices or attribution.",
-        "The WebView2 Runtime and WKWebView are supplied by their respective platform vendors.",
-    ])
-    if "native_sdk_evidence" in report:
-        text.extend(["Windows includes the statically linked WebView2 1.0.3650.58 x64 loader.",
-            "The Microsoft.Web.WebView2-1.0.3650.58 directory contains the matching SDK license and notices."])
-    text.append("")
-    (output / "THIRD_PARTY_NOTICES.md").write_text("\n".join(text), encoding="utf-8")
+    (output / "THIRD_PARTY_NOTICES.md").write_text(render_notices(report), encoding="utf-8", newline="\n")
     print(json.dumps({"packages": len(inventory), "notice_texts_missing": unresolved}))
 
 

@@ -67,7 +67,7 @@ pub struct Resume {
 }
 
 impl Resume {
-    pub async fn restore(&self, mut state: State) -> Option<Api> {
+    pub async fn restore(&self, mut state: State, window: &DesktopContext) -> Option<Api> {
         state.session.set(self.session.clone());
         state.draft.set(self.draft.clone());
         state.uploads.set(self.uploads.clone());
@@ -90,6 +90,8 @@ impl Resume {
             state.inform("Окно восстановлено. Для команды, ожидавшей одобрения, запрошена остановка. Её результат доступен в истории.");
         }
         state.closing.set(false);
+        window.set_visible(true);
+        window.set_focus();
         Some(self.api.clone())
     }
 }
@@ -114,7 +116,7 @@ pub fn use_recovery(mut state: State, window: DesktopContext, resume: Option<Rc<
     });
     let menu_window = window.clone();
     dioxus_desktop::use_muda_event_handler(move |event| match event.id().as_ref() {
-        "workspace-recover" => requested.set(true),
+        "workspace-recover" if !*state.closing.peek() => requested.set(true),
         "workspace-quit" => state.request_exit(menu_window.clone()),
         _ => {}
     });
@@ -193,7 +195,7 @@ async fn settle_active_work(mut state: State, api: &Api) -> Option<bool> {
         // Let an existing stream or save keep its original owner. An approval
         // prompt cannot be used after the renderer is gone. Cancel only that
         // run with its existing request ID. Never decide or replay approval.
-        if state.live.peek().is_none() && !*state.saving.peek() {
+        if state.live.peek().is_none() && !*state.saving.peek() && api.bulk_metrics().0 == 0 {
             return Some(cancel_attempts > 0);
         }
         let now = Instant::now();
@@ -253,15 +255,23 @@ async fn open_replacement(
         pending: state.pending.peek().clone(),
         cancellation_requested,
     })));
-    let Ok(replacement) = window
-        .new_window(dom, crate::window_config())
-        .try_resolve()
-        .await
+    let deadline = tokio::time::Instant::now() + RESTORE_TIMEOUT;
+    let Ok(Ok(replacement)) = tokio::time::timeout_at(
+        deadline,
+        window
+            .new_recovery_window(
+                dom,
+                crate::window_config(),
+                crate::fail_lab_recovery_window(),
+            )
+            .try_resolve(),
+    )
+    .await
     else {
         return false;
     };
     if matches!(
-        tokio::time::timeout(RESTORE_TIMEOUT, restored).await,
+        tokio::time::timeout_at(deadline, restored).await,
         Ok(Ok(()))
     ) {
         true

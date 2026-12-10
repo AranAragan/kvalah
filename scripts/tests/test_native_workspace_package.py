@@ -1,5 +1,7 @@
 from pathlib import Path
+from unittest.mock import patch
 import hashlib
+import importlib.util
 import json
 import stat
 import subprocess
@@ -7,6 +9,14 @@ import sys
 import tempfile
 import unittest
 import zipfile
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+from workspace_notice_manifest import NOTICE_SCHEMA, git_blob, render_notices
+
+spec = importlib.util.spec_from_file_location("workspace_package_audit", SCRIPTS / "audit-native-workspace-package.py")
+auditor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(auditor)
 
 
 class PackageAudit(unittest.TestCase):
@@ -30,7 +40,8 @@ class PackageAudit(unittest.TestCase):
         return hashlib.sha256(content).hexdigest()
 
     def fixture(self, *, incomplete=False, corrupt=False, extra=None,
-                sdk=True, sbom_extra=None, target="win-x64", execute=True):
+                sdk=True, sbom_extra=None, target="win-x64", execute=True, modern=False,
+                review=None, declared_license="MIT", stale_summary=False):
         notice = "third-party/sample-1.0.0/LICENSE"
         files = self.files.copy()
         expected = {} if incomplete else {"LICENSE": {"sha256": self.sha(files[notice])}}
@@ -61,6 +72,25 @@ class PackageAudit(unittest.TestCase):
                 }}
         if sbom_extra:
             components.append(sbom_extra)
+        if modern:
+            inventory["schema"] = NOTICE_SCHEMA
+            entry = inventory["packages"]["sample-1.0.0"]
+            entry["license"] = "MIT"
+            components[0]["licenses"] = [{"expression": declared_license}]
+            if target == "win-x64":
+                components[1]["licenses"] = [{"expression": "BSD-3-Clause"}]
+            if review:
+                entry["locked_crate_review"] = review
+                if review["status"] == "mit_redistribution":
+                    entry["distribution_license"] = "MIT"
+                    components[0]["properties"] = [{"name": "kvalah:distribution-license", "value": "MIT"}]
+                    if expected:
+                        expected["LICENSE"].update({
+                            "git_blob_sha1": git_blob(files[notice]),
+                            "origin": "synthetic fixture source",
+                        })
+            if not stale_summary:
+                files["third-party/THIRD_PARTY_NOTICES.md"] = render_notices(inventory).encode()
         files["third-party/dependencies.json"] = json.dumps(inventory).encode()
         files["third-party/SBOM.cdx.json"] = json.dumps({
             "bomFormat": "CycloneDX", "components": components,
@@ -71,7 +101,7 @@ class PackageAudit(unittest.TestCase):
             files[notice] = b"invalid notice bytes"
         files["BUILD-MANIFEST.json"] = json.dumps({
             "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
-            "signature": "unsigned_candidate", "build": 13, "version": "0.10.0",
+            "signature": "unsigned_candidate", "build": 19 if modern else 13, "version": "0.10.0",
             "source_archive": "synthetic.tar.gz", "source_sha256": "c" * 64,
             "license_sha256": self.sha(files["LICENSE"]),
             "files": {name: self.sha(content) for name, content in files.items()},
@@ -154,3 +184,43 @@ class PackageAudit(unittest.TestCase):
             with self.subTest(relative=relative):
                 self.fixture(extra=relative)
                 self.assertEqual(self.verify().returncode, 2)
+
+    def test_modern_requires_matching_notices_and_sbom(self):
+        for target in ("win-x64", "mac-arm64"):
+            with self.subTest(target=target):
+                self.fixture(target=target, modern=True, stale_summary=True)
+                self.assertIn("THIRD_PARTY_NOTICES does not describe", self.verify(target=target).stderr)
+                self.fixture(target=target, modern=True)
+                self.assertIn("reviewed dependency missing", self.verify(target=target).stderr)
+
+    def test_modern_approved_mit_is_bound_to_reviewed_bytes_and_target(self):
+        target = "mac-arm64"
+        raw = self.files["third-party/sample-1.0.0/LICENSE"]
+        review = {"status": "mit_redistribution", "declared_license": "MIT", "targets": [target],
+                  "verified_mit_notices": {"LICENSE": {
+                      "sha256": self.sha(raw), "git_blob_sha1": git_blob(raw), "origin": "synthetic fixture source",
+                  }}}
+        source = self.root / "notice-review.json"
+        source.write_text(json.dumps({"_locked_crate_reviews": {"sample-1.0.0": review}}), encoding="utf-8")
+        with patch.object(auditor, "NOTICE_SOURCES", source):
+            self.fixture(target=target, modern=True, review=review)
+            status = auditor.audit(self.zip, target)["notices"]
+            self.assertEqual(status["missing_notice_text"], [])
+            self.assertEqual(status["blocked_attribution"], [])
+            self.fixture(target=target, modern=True, review=review, declared_license="Apache-2.0")
+            with self.assertRaisesRegex(ValueError, "SBOM license declaration differs"):
+                auditor.audit(self.zip, target)
+            self.files["third-party/sample-1.0.0/LICENSE"] = b"unrelated replacement"
+            self.fixture(target=target, modern=True, review=review)
+            with self.assertRaisesRegex(ValueError, "approved MIT notice missing or changed"):
+                auditor.audit(self.zip, target)
+
+    def test_candidate_with_attribution_gap_stays_blocked_when_a_notice_is_present(self):
+        review = {"status": "blocked_attribution", "declared_license": "MIT", "targets": ["mac-arm64"]}
+        source = self.root / "notice-review.json"
+        source.write_text(json.dumps({"_locked_crate_reviews": {"sample-1.0.0": review}}), encoding="utf-8")
+        self.fixture(target="mac-arm64", modern=True, review=review)
+        with patch.object(auditor, "NOTICE_SOURCES", source):
+            result = auditor.audit(self.zip, "mac-arm64")["notices"]
+        self.assertEqual(result["missing_notice_text"], [])
+        self.assertEqual(result["blocked_attribution"], ["sample-1.0.0"])

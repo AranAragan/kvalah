@@ -13,18 +13,38 @@ use dioxus::prelude::*;
 use dioxus_desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, launch::launch};
 use serde_json::Value;
 use state::State;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::{io, path::PathBuf, sync::OnceLock, time::Duration};
 
 struct Options {
     base: PathBuf,
     registered: Option<PathBuf>,
     test_port: Option<u16>,
+    #[cfg(debug_assertions)]
+    lab_recovery_failures: AtomicU8,
 }
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();
 
 fn options() -> &'static Options {
     OPTIONS.get().expect("launcher initialized")
+}
+
+fn fail_lab_recovery_window() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        let counter = &options().lab_recovery_failures;
+        let remaining = counter.load(Ordering::Relaxed);
+        remaining > 0
+            && counter
+                .compare_exchange(remaining, remaining - 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 fn standard_root() -> io::Result<PathBuf> {
@@ -50,6 +70,8 @@ fn arguments() -> io::Result<Option<Options>> {
     let mut base = None;
     let mut test_port = None;
     let mut registered = None;
+    #[cfg(debug_assertions)]
+    let mut lab_recovery_failures = 0;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--version") => {
@@ -88,12 +110,28 @@ fn arguments() -> io::Result<Option<Options>> {
                     return Err(io::Error::other("Invalid laboratory loopback port"));
                 }
             }
+            #[cfg(debug_assertions)]
+            Some("--lab-recovery-failures") => {
+                lab_recovery_failures = args
+                    .next()
+                    .and_then(|value| value.to_str()?.parse::<u8>().ok())
+                    .filter(|count| (1..=3).contains(count))
+                    .ok_or_else(|| {
+                        io::Error::other("Invalid number of laboratory window failures")
+                    })?;
+            }
             _ => return Err(io::Error::other("Unrecognized Kvalah Workspace option")),
         }
     }
     if test_port.is_some() && base.is_none() {
         return Err(io::Error::other(
             "A disposable profile is required for WebView testing",
+        ));
+    }
+    #[cfg(debug_assertions)]
+    if lab_recovery_failures != 0 && (test_port.is_none() || registered.is_some()) {
+        return Err(io::Error::other(
+            "Window failure injection requires a disposable, unregistered laboratory profile",
         ));
     }
     let base = base.map_or_else(standard_root, Ok)?;
@@ -105,6 +143,8 @@ fn arguments() -> io::Result<Option<Options>> {
         base,
         registered,
         test_port,
+        #[cfg(debug_assertions)]
+        lab_recovery_failures: AtomicU8::new(lab_recovery_failures),
     }))
 }
 
@@ -208,12 +248,13 @@ fn app() -> Element {
             state.request_exit(closing_window.clone());
         }
     });
-    recovery::use_recovery(state, window, resume.clone());
+    recovery::use_recovery(state, window.clone(), resume.clone());
     use_future(move || {
         let resume = resume.clone();
+        let window = window.clone();
         async move {
             let Some(connection) = (match &resume {
-                Some(resume) => resume.restore(state).await,
+                Some(resume) => resume.restore(state, &window).await,
                 None => launch_service(state).await,
             }) else {
                 return;
