@@ -124,8 +124,9 @@ fn Sidebar() -> Element {
             }
             button { class:"new-chat", onclick:move |_|state.create(), Glyph { name:"edit" } "Новый диалог" }
             if let Some(query) = state.search.read().as_ref() {
-                input { class:"search", r#type:"search", autofocus:true, aria_label:"Поиск по названиям диалогов",
-                    placeholder:"Поиск по названиям", value:"{query}",
+                input { key: "{state.search_focus.read()}", class:"search", r#type:"search",
+                    aria_label:"Поиск по названиям диалогов", placeholder:"Поиск по названиям", value:"{query}",
+                    onmounted:move |element|async move { let _=element.set_focus(true).await; },
                     oninput:move |event| { state.search.set(Some(prefix(&event.value(),512).into())); state.reset_page(); }
                 }
             }
@@ -589,7 +590,14 @@ pub fn Workspace() -> Element {
                 if !event.is_composing() && (modifiers.contains(Modifiers::CONTROL)||modifiers.contains(Modifiers::META)) {
                     match workspace_shortcut(event.code(), event.key()) {
                         Code::KeyN=>{event.prevent_default();state.create();}
-                        Code::KeyK=>{event.prevent_default();state.search.set(Some(String::new()));state.side.set(true);state.reset_page();}
+                        Code::KeyK=>{
+                            event.prevent_default();
+                            state.search.set(Some(String::new()));
+                            state.side.set(true);
+                            // Remount the field so the shortcut also focuses a search already open.
+                            state.search_focus.with_mut(|focus|*focus=focus.wrapping_add(1));
+                            state.reset_page();
+                        }
                         Code::KeyQ if !modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT) => {
                             event.prevent_default();
                             state.request_exit(window.clone());
