@@ -5,8 +5,9 @@ import hashlib
 import json
 import re
 import sys
+import tarfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from workspace_notice_manifest import NOTICE_SCHEMA, distribution_license, git_blob, render_notices, verify_reviewed_notices
 
@@ -35,6 +36,52 @@ def collect_webview2(registry, supplementary, output):
     }
 
 
+def notice_inputs(names, read):
+    package = tomllib.loads(read("Cargo.toml").decode())["package"]
+    notices = {}
+    for name in sorted(names):
+        path = PurePosixPath(name)
+        if path.parent == PurePosixPath("LICENSES") or (
+            path.parent in (PurePosixPath("."), PurePosixPath("aws-lc"))
+            and path.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING", "COPYRIGHT"))
+        ):
+            notices[name] = read(name)
+    declared = package.get("license-file")
+    if declared in names and declared not in notices:
+        name = PurePosixPath(declared).name
+        data = read(declared)
+        if name in notices and notices[name] != data:
+            raise ValueError(f"declared license conflicts with an included notice: {declared}")
+        notices[name] = data
+    vcs = json.loads(read(".cargo_vcs_info.json")) if ".cargo_vcs_info.json" in names else None
+    return package, notices, vcs
+
+
+def locked_crate_inputs(registry, package_id, checksums):
+    cache = registry.parents[1] / "cache" / registry.name / f"{package_id}.crate"
+    with cache.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() not in checksums:
+            raise ValueError(f"locked crate archive bytes changed: {package_id}")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+            prefix = f"{package_id}/"
+            members = {}
+            for member in archive:
+                if not member.isfile():
+                    continue
+                name = member.name.removeprefix(prefix)
+                if (name == member.name or ".." in PurePosixPath(name).parts
+                        or name in members or not name or name.startswith("/")):
+                    raise ValueError(f"unexpected file in locked crate: {package_id}/{member.name}")
+                members[name] = member
+
+            def read(name):
+                with archive.extractfile(members[name]) as file:
+                    return file.read()
+
+            return notice_inputs(members, read)
+
+
 def main():
     source, registry, output, *graphs = [Path(arg).resolve() for arg in sys.argv[1:]]
     output.mkdir()
@@ -57,15 +104,18 @@ def main():
     components = []
     for name, version in sorted(active):
         package_id = f"{name}-{version}"
-        crate = registry / package_id
         if package_id == "dioxus-desktop-0.7.10":
             crate = source / "rust/ui/vendor/dioxus-desktop"
-        manifest = crate / "Cargo.toml"
-        if not manifest.is_file():
-            if name.startswith("kvalah-"):
-                continue
-            raise FileNotFoundError(f"locked dependency is absent from registry: {package_id}")
-        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+            names = {path.relative_to(crate).as_posix() for path in crate.rglob("*") if path.is_file()}
+            package, original_notices, vcs = notice_inputs(names, lambda name: (crate / name).read_bytes())
+        elif package_id in locked:
+            package, original_notices, vcs = locked_crate_inputs(registry, package_id, locked[package_id])
+        elif name.startswith("kvalah-"):
+            continue
+        else:
+            raise ValueError(f"dependency is not in the registry lockfiles: {package_id}")
+        if (package["name"], package["version"]) != (name, version):
+            raise ValueError(f"locked crate manifest identity changed: {package_id}")
         notices = {}
 
         def add(relative, raw, origin, blob=None):
@@ -77,17 +127,9 @@ def main():
                 notice["git_blob_sha1"] = blob
             notices[relative] = notice
 
-        for folder in (crate, crate / "aws-lc", crate / "LICENSES"):
-            if not folder.is_dir():
-                continue
-            for notice in sorted(folder.iterdir()):
-                if notice.is_file() and (folder.name == "LICENSES" or notice.name.upper().startswith(
-                    ("LICENSE", "NOTICE", "COPYING", "COPYRIGHT")
-                )):
-                    add(notice.relative_to(crate).as_posix(), notice.read_bytes(), "locked-source")
+        for relative, raw in original_notices.items():
+            add(relative, raw, "locked-source")
         declared = package.get("license-file")
-        if declared and (crate / declared).is_file() and declared not in notices:
-            add(Path(declared).name, (crate / declared).read_bytes(), "locked-source")
         review = reviews.get(package_id)
         approved_mit = review.get("verified_mit_notices", {}) if review else {}
         supplemental = provenance.get(package_id, {})
@@ -103,14 +145,12 @@ def main():
             if "scope" in proof:
                 notices[relative]["scope"] = proof["scope"]
         if not notices and version == "0.7.10":
-            vcs = crate / ".cargo_vcs_info.json"
             origin = package.get("repository", "").lower().rstrip("/")
             upstream = "https://github.com/dioxuslabs/dioxus"
             if (
                 (origin == upstream or origin.startswith(upstream + "/tree/"))
-                and vcs.is_file()
-                and json.loads(vcs.read_text(encoding="utf-8"))["git"]["sha1"]
-                    == "57d6794ad60b949e5bd8aa282f6f8c3dc97a365e"
+                and vcs is not None
+                and vcs["git"]["sha1"] == "57d6794ad60b949e5bd8aa282f6f8c3dc97a365e"
             ):
                 for notice in sorted((source / "rust/ui/vendor/dioxus-desktop").glob("LICENSE-*")):
                     add(notice.name, notice.read_bytes(), "dioxus-0.7.10-upstream-root")
@@ -121,13 +161,8 @@ def main():
                 package.get("repository"), license_id
             ) != (review["repository"], review["declared_license"]):
                 raise ValueError(f"reviewed crate identity changed: {package_id}")
-            cached = registry.parents[1] / "cache" / registry.name / f"{package_id}.crate"
-            with cached.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != review["crate_sha256"]:
-                    raise ValueError(f"reviewed crate archive bytes changed: {package_id}")
             if review["revision_evidence"] == "crate_cargo_vcs_info":
-                vcs = json.loads((crate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
-                if vcs["git"]["sha1"] != review["revision"]:
+                if not vcs or vcs["git"]["sha1"] != review["revision"]:
                     raise ValueError(f"reviewed crate revision changed: {package_id}")
             if selected_license == "Apache-2.0":
                 proof = review["notice"]

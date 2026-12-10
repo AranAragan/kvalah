@@ -46,7 +46,8 @@ for binary in files.values():
     assert_amd64(binary)
 exported = out / source["source_archive"]
 with exported.open("rb") as stream:
-    assert hashlib.file_digest(stream, "sha256").hexdigest() == source["source_sha256"]
+    if hashlib.file_digest(stream, "sha256").hexdigest() != source["source_sha256"]:
+        raise ValueError("Source archive SHA-256 does not match the build metadata")
 with tarfile.open(exported, "r:gz") as archive:
     files["LICENSE"] = archive.extractfile("LICENSE").read()
     assert sha(files["LICENSE"]) == source["license_sha256"]
@@ -103,7 +104,8 @@ with zipfile.ZipFile(destination) as archive:
     assert b"--lab-webview-port" not in archive.read("Kvalah.exe")
 subprocess.run(
     [sys.executable, str(Path(__file__).with_name("audit-native-workspace-package.py")),
-     str(destination), "--target", "win-x64", "--report", str(out / "BUILD-MANIFEST.win-x64.json")],
+     str(destination), "--target", "win-x64", "--report", str(out / "BUILD-MANIFEST.win-x64.json"),
+     "--approved-notices", str(third_party), "--source-archive", str(exported)],
     check=True,
 )
 print(json.dumps({

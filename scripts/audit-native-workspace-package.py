@@ -60,6 +60,7 @@ def verify_notices(archive, prefix, hashes, windows, build):
             raise ValueError("reviewed dependency missing from target inventory")
     blocked = []
     expected = set()
+    metadata = {prefix + name for name in ("dependencies.json", "SBOM.cdx.json", "THIRD_PARTY_NOTICES.md")}
     for package, record in inventory["packages"].items():
         review = locked_reviews.get(package)
         archived_review = review if modern or review is None else {
@@ -111,6 +112,7 @@ def verify_notices(archive, prefix, hashes, windows, build):
             expected.add(member)
             if hashes.get(member) != sha:
                 raise ValueError(f"WebView2 notice missing or changed: {member}")
+        metadata.add(sdk_prefix + "SDK-PROVENANCE.json")
         proof = read_json(archive, sdk_prefix + "SDK-PROVENANCE.json")
         source_proof = NOTICE_SOURCES.parent / f"Microsoft.Web.WebView2-{sdk['version']}" / "SDK-PROVENANCE.json"
         if proof != json.loads(source_proof.read_text(encoding="utf-8")) or (
@@ -122,6 +124,8 @@ def verify_notices(archive, prefix, hashes, windows, build):
             raise ValueError("WebView2 package or pinned SDK hash absent from SBOM")
         if modern and component.get("licenses") != [{"expression": "BSD-3-Clause"}]:
             raise ValueError("unexpected WebView2 SDK license declaration")
+    if modern and {name for name in hashes if name.startswith(prefix)} != expected | metadata:
+        raise ValueError("untracked or missing files in third-party notices")
     missing = sorted(package for package, record in inventory["packages"].items() if not record["notices"])
     if missing != sorted(inventory["missing_notice_text"]):
         raise ValueError("notice gaps disagree with packaged inventory")
@@ -130,7 +134,23 @@ def verify_notices(archive, prefix, hashes, windows, build):
             "blocked_attribution": sorted(blocked)}
 
 
-def audit(path, target, expected_sha256=None):
+def verify_approved_notices(directory, prefix, hashes):
+    if not directory.is_dir():
+        raise ValueError("Approved notice directory is missing")
+    expected = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"Linked file in approved notice directory: {path.name}")
+        if path.is_file():
+            name = prefix + path.relative_to(directory).as_posix()
+            with path.open("rb") as stream:
+                expected[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    observed = {name: sha for name, sha in hashes.items() if name.startswith(prefix)}
+    if expected != observed:
+        raise ValueError("Packaged notices differ from the approved notice directory")
+
+
+def audit(path, target, expected_sha256=None, *, approved_notices=None, source_archive=None):
     windows = target == "win-x64"
     app_root = "" if windows else MAC_APP + "/Contents/"
     resources = "" if windows else app_root + "Resources/"
@@ -148,6 +168,12 @@ def audit(path, target, expected_sha256=None):
         package.seek(0)
         with zipfile.ZipFile(package) as archive:
             notices, source = verify_payload(archive, hashes, seen, windows, resources, binaries, app_root)
+    if approved_notices is not None:
+        verify_approved_notices(approved_notices, resources + "third-party/", hashes)
+    if source_archive is not None:
+        with source_archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != source["source_sha256"]:
+                raise ValueError("Source archive SHA-256 does not match the package manifest")
 
     provenance_keys = ("version", "build", "candidate_commit", "candidate_tree", "source_archive",
                        "source_sha256", "license_sha256")
@@ -194,6 +220,8 @@ def verify_payload(archive, hashes, seen, windows, resources, binaries, app_root
             raise ValueError(f"archive file used as a directory: {key}")
 
     source = read_json(archive, "BUILD-MANIFEST.json" if windows else resources + "build-source.json")
+    if not re.fullmatch(r"[a-f0-9]{64}", source["source_sha256"]):
+        raise ValueError("invalid source archive SHA-256 in package manifest")
     for field in ("candidate_commit", "candidate_tree"):
         if not re.fullmatch(r"[a-f0-9]{40}", source[field]):
             raise ValueError(f"invalid source {field}")
@@ -223,9 +251,12 @@ def main():
     parser.add_argument("--require-complete", action="store_true")
     parser.add_argument("--expected-commit")
     parser.add_argument("--expected-tree")
+    parser.add_argument("--approved-notices", type=Path, help="independently collected notice directory")
+    parser.add_argument("--source-archive", type=Path, help="independent source archive to verify")
     args = parser.parse_args()
     try:
-        result = audit(args.archive, args.target, args.expected_sha256)
+        result = audit(args.archive, args.target, args.expected_sha256,
+                       approved_notices=args.approved_notices, source_archive=args.source_archive)
         if any(expected and result[field] != expected.lower() for field, expected in (
             ("candidate_commit", args.expected_commit), ("candidate_tree", args.expected_tree),
         )):

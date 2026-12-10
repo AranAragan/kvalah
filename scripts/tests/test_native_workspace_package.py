@@ -2,10 +2,12 @@ from pathlib import Path
 from unittest.mock import patch
 import hashlib
 import importlib.util
+import io
 import json
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -17,6 +19,47 @@ from workspace_notice_manifest import NOTICE_SCHEMA, git_blob, render_notices
 spec = importlib.util.spec_from_file_location("workspace_package_audit", SCRIPTS / "audit-native-workspace-package.py")
 auditor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(auditor)
+spec = importlib.util.spec_from_file_location("workspace_notice_collector", SCRIPTS / "collect-native-workspace-notices.py")
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+
+
+class LockedCrateNotices(unittest.TestCase):
+    def setUp(self):
+        scope = tempfile.TemporaryDirectory()
+        self.addCleanup(scope.cleanup)
+        root = Path(scope.name)
+        self.registry = root / "src" / "index"
+        cache = root / "cache" / "index"
+        cache.mkdir(parents=True)
+        self.package_id = "sample-1.0.0"
+        self.archive = cache / f"{self.package_id}.crate"
+        self.original = b"fixture published license and copyright"
+        files = {
+            "Cargo.toml": b'[package]\nname="sample"\nversion="1.0.0"\nlicense="MIT"\n',
+            "LICENCE.txt": self.original,
+            "COPYRIGHT": b"fixture original attribution",
+        }
+        unpacked = self.registry / self.package_id
+        unpacked.mkdir(parents=True)
+        (unpacked / "LICENCE.txt").write_bytes(b"altered extracted cache file")
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for path, data in files.items():
+                member = tarfile.TarInfo(f"{self.package_id}/{path}")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+    def test_reads_original_licence_and_copyright_from_locked_archive(self):
+        package, notices, vcs = collector.locked_crate_inputs(self.registry, self.package_id, {self.digest})
+        self.assertEqual(package["license"], "MIT")
+        self.assertEqual(notices, {"LICENCE.txt": self.original, "COPYRIGHT": b"fixture original attribution"})
+        self.assertIsNone(vcs)
+
+    def test_rejects_replaced_crate_archive(self):
+        self.archive.write_bytes(b"substituted archive")
+        with self.assertRaisesRegex(ValueError, "locked crate archive bytes changed"):
+            collector.locked_crate_inputs(self.registry, self.package_id, {self.digest})
 
 
 class PackageAudit(unittest.TestCase):
@@ -41,17 +84,22 @@ class PackageAudit(unittest.TestCase):
 
     def fixture(self, *, incomplete=False, corrupt=False, extra=None,
                 sdk=True, sbom_extra=None, target="win-x64", execute=True, modern=False,
-                review=None, declared_license="MIT", stale_summary=False):
-        notice = "third-party/sample-1.0.0/LICENSE"
-        files = self.files.copy()
+                review=None, declared_license="MIT", stale_summary=False,
+                component_version="1.0.0", copyright_text=None, source_sha256=None):
+        package_id = f"sample-{component_version}"
+        notice = f"third-party/{package_id}/LICENSE"
+        files = {name.replace("sample-1.0.0/", f"{package_id}/"): value for name, value in self.files.items()}
         expected = {} if incomplete else {"LICENSE": {"sha256": self.sha(files[notice])}}
+        if copyright_text is not None:
+            files[f"third-party/{package_id}/COPYRIGHT"] = copyright_text
+            expected["COPYRIGHT"] = {"sha256": self.sha(copyright_text)}
         inventory = {
-            "packages": {"sample-1.0.0": {"notices": expected}},
-            "missing_notice_text": ["sample-1.0.0"] if incomplete else [],
+            "packages": {package_id: {"notices": expected}},
+            "missing_notice_text": [package_id] if incomplete else [],
             "license_text_references": {},
         }
         components = [
-            {"name": "sample", "version": "1.0.0", "purl": "pkg:cargo/sample@1.0.0"},
+            {"name": "sample", "version": component_version, "purl": f"pkg:cargo/sample@{component_version}"},
         ]
         if target == "win-x64":
             reference = (Path(__file__).resolve().parents[2] /
@@ -74,7 +122,7 @@ class PackageAudit(unittest.TestCase):
             components.append(sbom_extra)
         if modern:
             inventory["schema"] = NOTICE_SCHEMA
-            entry = inventory["packages"]["sample-1.0.0"]
+            entry = inventory["packages"][package_id]
             entry["license"] = "MIT"
             components[0]["licenses"] = [{"expression": declared_license}]
             if target == "win-x64":
@@ -102,7 +150,7 @@ class PackageAudit(unittest.TestCase):
         files["BUILD-MANIFEST.json"] = json.dumps({
             "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
             "signature": "unsigned_candidate", "build": 19 if modern else 13, "version": "0.10.0",
-            "source_archive": "synthetic.tar.gz", "source_sha256": "c" * 64,
+            "source_archive": "synthetic.tar.gz", "source_sha256": source_sha256 or "c" * 64,
             "license_sha256": self.sha(files["LICENSE"]),
             "files": {name: self.sha(content) for name, content in files.items()},
         }).encode()
@@ -224,3 +272,49 @@ class PackageAudit(unittest.TestCase):
             result = auditor.audit(self.zip, "mac-arm64")["notices"]
         self.assertEqual(result["missing_notice_text"], [])
         self.assertEqual(result["blocked_attribution"], ["sample-1.0.0"])
+
+    def test_independent_reference_rejects_consistent_notice_inventory_changes(self):
+        target = "mac-arm64"
+        reference = self.root / "empty-review.json"
+        reference.write_text("{}", encoding="utf-8")
+        notice_dir = self.root / "approved"
+        prefix = "Kvalah Workspace.app/Contents/Resources/third-party/"
+        self.fixture(target=target, modern=True, copyright_text=b"fixture original attribution")
+        with zipfile.ZipFile(self.zip) as archive:
+            for name in archive.namelist():
+                if name.startswith(prefix):
+                    destination = notice_dir / name.removeprefix(prefix)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(archive.read(name))
+        with patch.object(auditor, "NOTICE_SOURCES", reference):
+            self.assertEqual(auditor.audit(self.zip, target, approved_notices=notice_dir)["notices"]["missing_notice_text"], [])
+            for name, fields in (
+                ("removed copyright", {}),
+                ("unapproved copyright", {"copyright_text": b"fixture substituted attribution"}),
+                ("wrong dependency version", {"component_version": "1.2.0", "copyright_text": b"fixture original attribution"}),
+            ):
+                with self.subTest(name=name):
+                    self.fixture(target=target, modern=True, **fields)
+                    with self.assertRaisesRegex(ValueError, "differ from the approved notice directory"):
+                        auditor.audit(self.zip, target, approved_notices=notice_dir)
+
+    def test_rejects_untracked_notice_file_in_modern_package(self):
+        target = "mac-arm64"
+        reference = self.root / "empty-review.json"
+        reference.write_text("{}", encoding="utf-8")
+        self.fixture(target=target, modern=True,
+                     extra="Kvalah Workspace.app/Contents/Resources/third-party/sample-1.0.0/COPYRIGHT")
+        with patch.object(auditor, "NOTICE_SOURCES", reference):
+            with self.assertRaisesRegex(ValueError, "untracked or missing files"):
+                auditor.audit(self.zip, target)
+
+    def test_checks_independent_source_archive_bytes(self):
+        source = self.root / "synthetic.tar.gz"
+        source.write_bytes(b"fixture approved source archive")
+        self.fixture(source_sha256=self.sha(source.read_bytes()))
+        result = self.verify("--source-archive", str(source), "--require-complete")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source.write_bytes(b"different source archive")
+        result = self.verify("--source-archive", str(source), "--require-complete")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Source archive SHA-256 does not match", result.stderr)
