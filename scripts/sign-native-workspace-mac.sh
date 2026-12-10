@@ -124,21 +124,33 @@ if [[ "$#" == 1 ]]; then
     notary-access) notary_access; exit ;;
   esac
 fi
-if [[ "$#" != 4 || "$1" != stage || ! "$3" =~ ^[a-fA-F0-9]{64}$ ]]; then
-  echo "Usage: $0 identity | preflight | notary-access | stage <approved-candidate.zip> <sha256> <new-output-dir>" >&2
+if [[ "$#" != 4 || ( "$1" != stage && "$1" != test-sign ) || ! "$3" =~ ^[a-fA-F0-9]{64}$ ]]; then
+  echo "Usage: $0 identity | preflight | notary-access | test-sign|stage <approved-candidate.zip> <sha256> <new-output-dir>" >&2
   exit 2
 fi
-preflight
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 || ! -t 0 || ! -t 1 ||
+      -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ||
+      "$(/usr/bin/stat -f '%Su' /dev/console)" != "$(id -un)" ]]; then
+  block "open Terminal in the macOS owner session"
+fi
+mode=$1
+gate=public-distribution
+if [[ "$mode" == test-sign ]]; then
+  gate=technical-package
+fi
 candidate=$2
 output=$4
 mkdir "$output"
 install -m 600 "$candidate" "$output/approved-candidate.zip"
 "$python" "$scripts/audit-native-workspace-package.py" "$output/approved-candidate.zip" \
-  --target mac-arm64 --expected-sha256 "$3" --require-complete \
+  --target mac-arm64 --expected-sha256 "$3" --gate "$gate" \
   --expected-commit "${KVALAH_MAC_CANDIDATE_COMMIT:-}" --expected-tree "${KVALAH_MAC_CANDIDATE_TREE:-}" \
   --report "$output/unsigned-input.json"
 build=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["build"])' "$output/unsigned-input.json")
-notary_access
+preflight
+if [[ "$mode" == stage ]]; then
+  notary_access
+fi
 
 mkdir "$output/staged"
 /usr/bin/ditto -x -k "$output/approved-candidate.zip" "$output/staged"
@@ -148,6 +160,20 @@ sign_bundle "$bundle" sign >"$output/codesign-staged.log" 2>&1
 
 notary_input="$output/notarization-input.zip"
 /usr/bin/ditto -c -k --keepParent "$bundle" "$notary_input"
+if [[ "$mode" == test-sign ]]; then
+  mkdir "$output/verified"
+  /usr/bin/ditto -x -k "$notary_input" "$output/verified"
+  verified="$output/verified/Kvalah Workspace.app"
+  sign_bundle "$verified" verify >"$output/codesign-test.log" 2>&1
+  "$python" "$scripts/audit-native-workspace-binaries.py" --stage signed-archive \
+    --archive "$notary_input" --report "$output/macos-binary-hygiene.json" \
+    "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
+  "$python" "$scripts/audit-native-workspace-package.py" "$notary_input" --target mac-arm64 \
+    --gate technical-package --report "$output/test-sign-audit.json"
+  /usr/bin/shasum -a 256 "$notary_input" >"$output/notarization-input.sha256"
+  printf '%s\n' 'test_signing=PASS' 'notarization_submission=NOT_RUN'
+  exit
+fi
 notarize "$notary_input" "$output/notarization"
 /usr/bin/xcrun stapler staple "$bundle"
 final="$output/kvalah-0.10.0-signed-candidate-mac-arm64.zip"
@@ -164,7 +190,7 @@ grep -Fxq 'source=Notarized Developer ID' "$output/gatekeeper.log"
   --archive "$final" --report "$output/macos-binary-hygiene.json" \
   "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
 "$python" "$scripts/audit-native-workspace-package.py" "$final" --target mac-arm64 \
-  --require-complete --report "$output/BUILD-MANIFEST.mac-arm64.json"
+  --gate public-distribution --report "$output/BUILD-MANIFEST.mac-arm64.json"
 image="$output/kvalah-0.10.0-signed-candidate-mac-arm64.dmg"
 /usr/bin/hdiutil create -format UDZO -volname 'Kvalah Workspace' -srcfolder "$output/verified" "$image" \
   >"$output/dmg-create.log" 2>&1

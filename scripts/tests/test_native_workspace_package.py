@@ -14,7 +14,9 @@ import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from workspace_notice_manifest import NOTICE_SCHEMA, git_blob, render_notices
+from workspace_notice_manifest import (
+    LEGACY_NOTICE_SCHEMA, NOTICE_SCHEMA, apply_mit_review, git_blob, missing_notice_text, render_notices,
+)
 
 spec = importlib.util.spec_from_file_location("workspace_package_audit", SCRIPTS / "audit-native-workspace-package.py")
 auditor = importlib.util.module_from_spec(spec)
@@ -85,7 +87,8 @@ class PackageAudit(unittest.TestCase):
     def fixture(self, *, incomplete=False, corrupt=False, extra=None,
                 sdk=True, sbom_extra=None, target="win-x64", execute=True, modern=False,
                 review=None, declared_license="MIT", stale_summary=False,
-                component_version="1.0.0", copyright_text=None, source_sha256=None):
+                component_version="1.0.0", copyright_text=None, source_sha256=None, current=False,
+                missing_spdx=False, tampered_spdx=False, scoped_notice=None, declared_inventory="MIT"):
         package_id = f"sample-{component_version}"
         notice = f"third-party/{package_id}/LICENSE"
         files = {name.replace("sample-1.0.0/", f"{package_id}/"): value for name, value in self.files.items()}
@@ -120,10 +123,10 @@ class PackageAudit(unittest.TestCase):
                 }}
         if sbom_extra:
             components.append(sbom_extra)
-        if modern:
-            inventory["schema"] = NOTICE_SCHEMA
+        if modern or current:
+            inventory["schema"] = NOTICE_SCHEMA if current else LEGACY_NOTICE_SCHEMA
             entry = inventory["packages"][package_id]
-            entry["license"] = "MIT"
+            entry["license"] = declared_inventory
             components[0]["licenses"] = [{"expression": declared_license}]
             if target == "win-x64":
                 components[1]["licenses"] = [{"expression": "BSD-3-Clause"}]
@@ -137,6 +140,29 @@ class PackageAudit(unittest.TestCase):
                             "git_blob_sha1": git_blob(files[notice]),
                             "origin": "synthetic fixture source",
                         })
+                if review["status"] == "mit_review_required":
+                    components[0]["properties"] = [{"name": "kvalah:license-status", "value": "REVIEW_REQUIRED"}]
+                    if scoped_notice is not None:
+                        name, proof = next(iter(review["scoped_notices"].items()))
+                        files[f"third-party/{package_id}/{name}"] = scoped_notice
+                        expected[name] = {
+                            "sha256": self.sha(scoped_notice), "git_blob_sha1": git_blob(scoped_notice),
+                            "origin": proof["origin"], "scope": proof["scope"],
+                        }
+            if current:
+                terms = auditor.NOTICE_SOURCES.parent / "license-terms"
+                upstream = Path(__file__).resolve().parents[2] / "packaging/third-party/workspace-notices/license-terms"
+                references = json.loads((terms / "LICENSE-TERMS.json").read_text(encoding="utf-8"))
+                for name, reference in references.items():
+                    if name == "MIT.txt" and missing_spdx:
+                        continue
+                    data = (upstream / name).read_bytes()
+                    if name == "MIT.txt" and tampered_spdx:
+                        data += b"tampered"
+                        reference["git_blob_sha1"] = git_blob(data)
+                    files[f"third-party/license-terms/{name}"] = data
+                    inventory["license_text_references"][name] = {**reference, "sha256": self.sha(data)}
+                inventory["missing_notice_text"] = missing_notice_text(inventory["packages"])
             if not stale_summary:
                 files["third-party/THIRD_PARTY_NOTICES.md"] = render_notices(inventory).encode()
         files["third-party/dependencies.json"] = json.dumps(inventory).encode()
@@ -149,7 +175,7 @@ class PackageAudit(unittest.TestCase):
             files[notice] = b"invalid notice bytes"
         files["BUILD-MANIFEST.json"] = json.dumps({
             "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
-            "signature": "unsigned_candidate", "build": 19 if modern else 13, "version": "0.10.0",
+            "signature": "unsigned_candidate", "build": 21 if current else 19 if modern else 13, "version": "0.10.0",
             "source_archive": "synthetic.tar.gz", "source_sha256": source_sha256 or "c" * 64,
             "license_sha256": self.sha(files["LICENSE"]),
             "files": {name: self.sha(content) for name, content in files.items()},
@@ -176,6 +202,7 @@ class PackageAudit(unittest.TestCase):
                 archive.writestr(entry, content)
 
     def verify(self, *args, target="win-x64"):
+        self.report.unlink(missing_ok=True)
         verifier = Path(__file__).resolve().parents[1] / "audit-native-workspace-package.py"
         return subprocess.run([
             sys.executable, str(verifier), str(self.zip), "--target", target,
@@ -218,7 +245,7 @@ class PackageAudit(unittest.TestCase):
         self.fixture(incomplete=True)
         result = self.verify("--require-complete")
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("BLOCKED_NOTICE_PROVENANCE", result.stderr)
+        self.assertIn("REVIEW_REQUIRED", result.stderr)
 
     def test_detects_tampered_notice_and_archive_sha(self):
         self.fixture(corrupt=True)
@@ -254,13 +281,13 @@ class PackageAudit(unittest.TestCase):
             self.fixture(target=target, modern=True, review=review)
             status = auditor.audit(self.zip, target)["notices"]
             self.assertEqual(status["missing_notice_text"], [])
-            self.assertEqual(status["blocked_attribution"], [])
+            self.assertEqual(status["legacy_unresolved_attribution"], [])
             self.fixture(target=target, modern=True, review=review, declared_license="Apache-2.0")
             with self.assertRaisesRegex(ValueError, "SBOM license declaration differs"):
                 auditor.audit(self.zip, target)
             self.files["third-party/sample-1.0.0/LICENSE"] = b"unrelated replacement"
             self.fixture(target=target, modern=True, review=review)
-            with self.assertRaisesRegex(ValueError, "approved MIT notice missing or changed"):
+            with self.assertRaisesRegex(ValueError, "applicable notice missing or changed"):
                 auditor.audit(self.zip, target)
 
     def test_candidate_with_attribution_gap_stays_blocked_when_a_notice_is_present(self):
@@ -271,7 +298,7 @@ class PackageAudit(unittest.TestCase):
         with patch.object(auditor, "NOTICE_SOURCES", source):
             result = auditor.audit(self.zip, "mac-arm64")["notices"]
         self.assertEqual(result["missing_notice_text"], [])
-        self.assertEqual(result["blocked_attribution"], ["sample-1.0.0"])
+        self.assertEqual(result["legacy_unresolved_attribution"], ["sample-1.0.0"])
 
     def test_independent_reference_rejects_consistent_notice_inventory_changes(self):
         target = "mac-arm64"
@@ -318,3 +345,110 @@ class PackageAudit(unittest.TestCase):
         result = self.verify("--source-archive", str(source), "--require-complete")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("Source archive SHA-256 does not match", result.stderr)
+
+
+    def current_review(self):
+        target = "mac-arm64"
+        package = "sample-1.0.0"
+        self.original_scoped_notice = b"fixture original copyright and permission"
+        self.notice_policy = self.root / "notice-review.json"
+        legacy = {"status": "blocked_attribution", "declared_license": "MIT", "targets": [target],
+                  "crate_sha256": "e" * 64}
+        policy = {"open_questions": ["Fixture review question"], "scoped_notices": {"COPYRIGHT": {
+            "sha256": self.sha(self.original_scoped_notice), "git_blob_sha1": git_blob(self.original_scoped_notice),
+            "origin": "synthetic origin", "scope": "fixture scope", "source_path": "fixtures/COPYRIGHT",
+        }}}
+        self.notice_policy.write_text(json.dumps({
+            "_locked_crate_reviews": {package: legacy}, "_mit_review_policies": {package: policy},
+        }), encoding="utf-8")
+        upstream = auditor.NOTICE_SOURCES.parent / "license-terms/LICENSE-TERMS.json"
+        terms = self.root / "license-terms"
+        terms.mkdir()
+        (terms / upstream.name).write_bytes(upstream.read_bytes())
+        return apply_mit_review(legacy, policy)
+
+    def verify_current(self, *args):
+        self.report.unlink(missing_ok=True)
+        command = ["audit", str(self.zip), "--target", "mac-arm64", "--report", str(self.report), *args]
+        with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy), patch.object(sys, "argv", command):
+            with patch.object(sys, "stderr", io.StringIO()):
+                try:
+                    auditor.main()
+                except SystemExit as result:
+                    code = result.code
+                else:
+                    code = 0
+        return code, json.loads(self.report.read_text(encoding="utf-8"))
+
+    def test_scoped_attribution_gap_allows_technical_only(self):
+        review = self.current_review()
+        with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy):
+            self.fixture(target="mac-arm64", current=True, review=review, incomplete=True,
+                         scoped_notice=self.original_scoped_notice)
+        for option, expected in (("technical-package", 0), ("public-distribution", 3)):
+            with self.subTest(gate=option):
+                code, report = self.verify_current("--gate", option)
+                self.assertEqual(code, expected)
+                self.assertEqual(report["status"], "REVIEW_REQUIRED")
+                self.assertEqual(report["gates"], {"TECHNICAL_PACKAGE_GATE": "PASS", "PUBLIC_DISTRIBUTION_GATE": "BLOCKED"})
+                component = report["notices"]["review_required"]["sample-1.0.0"]
+                self.assertEqual(component["declared_terms"]["license"], "MIT")
+                self.assertEqual(component["known_obligations"]["retained_notices"], ["COPYRIGHT"])
+                self.assertEqual(component["evidence"]["open_questions"], ["Fixture review question"])
+        self.assertEqual(self.verify_current("--require-complete")[0], 3)
+
+    def test_v3_missing_or_substituted_mandatory_text_blocks_both_gates(self):
+        review = self.current_review()
+        for change in (
+            {"scoped_notice": None},
+            {"scoped_notice": b"not original", "incomplete": True},
+            {"scoped_notice": self.original_scoped_notice, "missing_spdx": True},
+            {"scoped_notice": self.original_scoped_notice, "tampered_spdx": True},
+            {"scoped_notice": self.original_scoped_notice, "declared_license": "Apache-2.0",
+             "declared_inventory": "Apache-2.0"},
+        ):
+            with self.subTest(change=change):
+                with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy):
+                    self.fixture(target="mac-arm64", current=True, review=review, **change)
+                for gate in ("technical-package", "public-distribution"):
+                    code, report = self.verify_current("--gate", gate)
+                    self.assertEqual(code, 4)
+                    self.assertEqual(report["status"], "NON_COMPLIANT")
+                    self.assertEqual(set(report["gates"].values()), {"FAIL"})
+
+    def test_v3_bad_zip_digest_is_integrity_failure(self):
+        review = self.current_review()
+        with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy):
+            self.fixture(target="mac-arm64", current=True, review=review, scoped_notice=self.original_scoped_notice)
+        code, report = self.verify_current("--gate", "technical-package", "--expected-sha256", "9" * 64)
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "INTEGRITY_FAILURE")
+        self.assertEqual(set(report["gates"].values()), {"FAIL"})
+
+    def test_public_decision_is_external_pinned_and_bound_to_candidate_and_scope(self):
+        review = self.current_review()
+        with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy):
+            self.fixture(target="mac-arm64", current=True, review=review, scoped_notice=self.original_scoped_notice)
+        document = self.root / "synthetic-approval.json"
+        approval = {
+            "schema": "kvalah-workspace-public-decision/1", "decision": "approve-public-distribution",
+            "owner": "Fixture owner", "assessment_reference": "Fixture legal assessment",
+            "archive_sha256": self.sha(self.zip.read_bytes()), "target": "mac-arm64",
+            "candidate_commit": "a" * 40, "candidate_tree": "b" * 40, "reviewed_packages": ["sample-1.0.0"],
+        }
+        options = ("--gate", "public-distribution", "--public-decision", str(document))
+        for update, expected in (({}, 0), ({"reviewed_packages": []}, 2),
+                                 ({"archive_sha256": "9" * 64}, 2), ({"owner": " "}, 2)):
+            with self.subTest(update=update):
+                raw = json.dumps({**approval, **update}).encode()
+                document.write_bytes(raw)
+                code, report = self.verify_current(*options, "--expected-decision-sha256", self.sha(raw))
+                self.assertEqual(code, expected)
+                if expected == 0:
+                    self.assertEqual(report["status"], "REVIEW_REQUIRED")
+                    self.assertEqual(report["gates"]["PUBLIC_DISTRIBUTION_GATE"], "PASS")
+        self.assertEqual(self.verify_current(*options, "--expected-decision-sha256", "9" * 64)[0], 2)
+        with patch.object(auditor, "NOTICE_SOURCES", self.notice_policy):
+            self.fixture(target="mac-arm64", current=True, review=review, missing_spdx=True,
+                         scoped_notice=self.original_scoped_notice)
+        self.assertEqual(self.verify_current(*options, "--expected-decision-sha256", self.sha(document.read_bytes()))[0], 4)

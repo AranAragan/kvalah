@@ -93,4 +93,4 @@ fi
   "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
 /usr/bin/shasum -a 256 "$archive" "$verified/Contents/MacOS/Kvalah" "$verified/Contents/MacOS/kvalah-desktop"
 "$python" "$source_root/scripts/audit-native-workspace-package.py" "$archive" --target mac-arm64 \
-  --report "$output/BUILD-MANIFEST.mac-arm64.json" --approved-notices "$notices"
+  --gate technical-package --report "$output/BUILD-MANIFEST.mac-arm64.json" --approved-notices "$notices"

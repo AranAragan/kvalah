@@ -38,12 +38,26 @@ CA с подходящим code-signing сертификатом или комм
 bash scripts/sign-native-workspace-mac.sh identity
 bash scripts/sign-native-workspace-mac.sh preflight
 bash scripts/sign-native-workspace-mac.sh notary-access
-bash scripts/sign-native-workspace-mac.sh stage "$candidate_zip" "$verified_sha256" "$new_staging_directory"
+bash scripts/owner-sign-native-workspace-mac.sh test-sign "$commit" "$tree" "$candidate_zip" "$verified_sha256" "$new_staging_directory"
 ```
 
-Сценарий проверяет входной ZIP и полноту notices, удостоверение и доступ к notarytool. Вложенные Mach-O подписываются раньше оболочки с Hardened Runtime и secure timestamp. Актуальный пакет использует Rust, WKWebView из системы и отдельный Rust helper. При появлении нового вложенного bundle проверьте его назначение и порядок подписи. Регулярная упаковка кандидата выполняется на Mac. Для подписанной поставки notarytool должен вернуть Accepted и журнал без нерешённых замечаний. Stapler прикрепляет билет к приложению. Из приложения формируется новый ZIP через ditto. После извлечения проверьте Team, identifier, entitlements, разрешения, arm64, codesign, stapler, Gatekeeper и BUILD-MANIFEST.mac-arm64.json. [Порядок Apple](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+В Терминале владельца `test-sign` перепроверяет точные commit, tree и SHA-256 входного ZIP. `TECHNICAL_PACKAGE_GATE` допускает испытательную подпись при сохранении проверенного текста лицензий и обязательных notices. `REVIEW_REQUIRED` остаётся в отчёте. Сценарий собирает и перепроверяет подписанный `notarization-input.zip`. Отправка Apple выполняется отдельной процедурой. Режим `stage` использует `PUBLIC_DISTRIBUTION_GATE` и проверяет доступ к notarytool. Вложенные Mach-O подписываются раньше оболочки с Hardened Runtime и secure timestamp. Актуальный пакет использует Rust, WKWebView из системы и отдельный Rust helper. При появлении нового вложенного bundle проверьте его назначение и порядок подписи. Регулярная упаковка кандидата выполняется на Mac. Для подписанной поставки notarytool должен вернуть Accepted и журнал без нерешённых замечаний. Stapler прикрепляет билет к приложению. Из приложения формируется новый ZIP через ditto. После извлечения проверьте Team, identifier, entitlements, разрешения, arm64, codesign, stapler, Gatekeeper и BUILD-MANIFEST.mac-arm64.json. [Порядок Apple](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 На другом Mac загрузите конечный архив с обычным quarantine. Откройте Finder с включённым Gatekeeper, в том числе без сети после загрузки. Подтвердите повторный запуск, изолированную миграцию Keychain, профиль, обновление и откат. Сохраняйте журналы только с лабораторной информацией.
+
+
+## Аудит лицензионных материалов
+
+`audit-native-workspace-package.py` формирует JSON с состоянием обоих gates. Используйте `--gate technical-package` для упаковки и `--gate public-distribution` для распространения. `--require-complete` выбирает публичный gate для существующих сценариев.
+
+| Exit code | Результат |
+| --- | --- |
+| 0 | Выбранный gate пройден |
+| 2 | `INTEGRITY_FAILURE`. Нарушена целостность входов, состава или доказательств |
+| 3 | `REVIEW_REQUIRED`. Выбранный gate ожидает проверку материалов или решение по открытым вопросам |
+| 4 | `NON_COMPLIANT`. Установлено конкретное нарушение применимого требования |
+
+Публичное решение для пакета со статусом `REVIEW_REQUIRED` хранится отдельно от ZIP. Оно должно опираться на документированную оценку и аутентифицированное решение владельца. Передайте файл через `--public-decision` и утверждённый по независимому каналу отпечаток через `--expected-decision-sha256`. Формат `kvalah-workspace-public-decision/1` связывает `decision` (`approve-public-distribution`), `owner`, `assessment_reference`, `target`, `archive_sha256`, `candidate_commit`, `candidate_tree` и полный отсортированный список `reviewed_packages`. Одобрение действует только для этих байтов и сохраняет исходный статус `REVIEW_REQUIRED`.
 
 ## Release gate
 

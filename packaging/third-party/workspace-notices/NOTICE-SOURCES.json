@@ -261,5 +261,50 @@
       "git_blob_sha1": "ee9ce454f54f6dfd13d10218af4178f07497fde0",
       "origin": "https://github.com/etemesi254/zune-image/blob/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md"
     }
+  },
+  "_mit_review_policies": {
+    "sledgehammer_bindgen-0.6.0": {
+      "open_questions": [
+        "Confirm attribution coverage for the full crate beyond the legacy source fragments identified in examples."
+      ],
+      "scoped_notices": {
+        "LICENCE-sledgehammer-legacy": {
+          "source_path": "historical-sledgehammer/LICENCE-sledgehammer-legacy",
+          "origin": "https://github.com/ealmloff/sledgehammer/blob/9fa6d1f731ebcc8d02fe15d5f6be2f5d40ca40d6/LICENCE",
+          "git_blob_sha1": "95d1ef45a07ae2d09e57d8bfddba33a48eaebe44",
+          "sha256": "a80f95e2ea2bd02e352214b626135262ab32133846304fd961b80dae4685ee71",
+          "scope": "Original archived Sledgehammer notice retained for source overlap in examples/typed_elements.js, examples/typed_elements.rs and examples/wry.rs."
+        }
+      }
+    },
+    "sledgehammer_bindgen_macro-0.6.5": {
+      "open_questions": [
+        "Confirm release-specific authorship notices. The archived Sledgehammer notice has no verified scope for this macro release."
+      ]
+    },
+    "sledgehammer_utils-0.3.1": {
+      "open_questions": [
+        "Confirm attribution coverage for the full crate beyond the legacy source fragments identified in src/lib.rs."
+      ],
+      "scoped_notices": {
+        "LICENCE-sledgehammer-legacy": {
+          "source_path": "historical-sledgehammer/LICENCE-sledgehammer-legacy",
+          "origin": "https://github.com/ealmloff/sledgehammer/blob/9fa6d1f731ebcc8d02fe15d5f6be2f5d40ca40d6/LICENCE",
+          "git_blob_sha1": "95d1ef45a07ae2d09e57d8bfddba33a48eaebe44",
+          "sha256": "a80f95e2ea2bd02e352214b626135262ab32133846304fd961b80dae4685ee71",
+          "scope": "Original archived Sledgehammer notice retained for source overlap between encoder/src/lib.rs and the published src/lib.rs."
+        }
+      }
+    },
+    "block-0.1.6": {
+      "open_questions": [
+        "Confirm release-specific attribution. The proposed LICENSE-MIT in rust-block PR 14 remains an unmerged proposal."
+      ]
+    },
+    "malloc_buf-0.0.6": {
+      "open_questions": [
+        "Confirm release-specific attribution and the scope of the MIT notice merged in 2020 for the 2015 release."
+      ]
+    }
   }
 }

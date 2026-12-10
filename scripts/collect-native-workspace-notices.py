@@ -9,7 +9,10 @@ import tarfile
 import tomllib
 from pathlib import Path, PurePosixPath
 
-from workspace_notice_manifest import NOTICE_SCHEMA, distribution_license, git_blob, render_notices, verify_reviewed_notices
+from workspace_notice_manifest import (
+    NOTICE_SCHEMA, apply_mit_review, distribution_license, git_blob, missing_notice_text,
+    render_notices, verify_reviewed_notices,
+)
 
 
 def collect_webview2(registry, supplementary, output):
@@ -88,6 +91,7 @@ def main():
     supplementary = source / "packaging/third-party/workspace-notices"
     provenance = json.loads((supplementary / "NOTICE-SOURCES.json").read_text(encoding="utf-8"))
     reviews = provenance.get("_locked_crate_reviews", {})
+    mit_policies = provenance.get("_mit_review_policies", {})
     locked = {}
     for lock_path in (source / "rust/Cargo.lock", source / "rust/ui/Cargo.lock"):
         for package in tomllib.loads(lock_path.read_text(encoding="utf-8"))["package"]:
@@ -130,12 +134,13 @@ def main():
         for relative, raw in original_notices.items():
             add(relative, raw, "locked-source")
         declared = package.get("license-file")
-        review = reviews.get(package_id)
+        review = apply_mit_review(reviews.get(package_id), mit_policies.get(package_id))
         approved_mit = review.get("verified_mit_notices", {}) if review else {}
         supplemental = provenance.get(package_id, {})
-        for relative in sorted(supplemental.keys() | approved_mit.keys()):
-            proof = approved_mit.get(relative, supplemental.get(relative))
-            data = (supplementary / package_id / relative).read_bytes()
+        additional = {**supplemental, **approved_mit, **(review or {}).get("scoped_notices", {})}
+        for relative, proof in sorted(additional.items()):
+            source_path = proof.get("source_path", f"{package_id}/{relative}")
+            data = (supplementary / source_path).read_bytes()
             blob = git_blob(data)
             if blob != proof["git_blob_sha1"]:
                 raise ValueError(f"upstream notice bytes differ: {package_id}/{relative}")
@@ -185,9 +190,11 @@ def main():
         if selected_license:
             inventory[package_id]["distribution_license"] = selected_license
             component["properties"] = [{"name": "kvalah:distribution-license", "value": selected_license}]
+        if review and review["status"] == "mit_review_required":
+            component["properties"] = [{"name": "kvalah:license-status", "value": "REVIEW_REQUIRED"}]
         components.append(component)
 
-    unresolved = [key for key, entry in inventory.items() if not entry["notices"]]
+    unresolved = missing_notice_text(inventory)
     report = {"schema": NOTICE_SCHEMA, "packages": inventory, "missing_notice_text": unresolved,
               "native_components": ["Microsoft WebView2 Loader (Windows)", "WKWebView (macOS system)"]}
     terms = supplementary / "license-terms"
@@ -203,6 +210,10 @@ def main():
         report["license_text_references"][name] = {
             **proof, "sha256": hashlib.sha256(raw).hexdigest()
         }
+    for package_id, record in inventory.items():
+        review = record.get("locked_crate_review", {})
+        if review.get("status") == "mit_review_required" and review["permission_reference"] not in references:
+            raise ValueError(f"MIT permission reference is required for {package_id}")
     if "webview2-com-sys-0.38.2" in inventory:
         sdk = collect_webview2(registry, supplementary, output)
         report["native_sdk_evidence"] = {"Microsoft.Web.WebView2": sdk}
@@ -213,12 +224,12 @@ def main():
             "hashes": [{"alg": "SHA-256", "content": sdk["local_library_sha256"]}],
             "properties": [{"name": "kvalah:artifact", "value": "build/native/x64/WebView2LoaderStatic.lib"}],
         })
-    (output / "dependencies.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (output / "dependencies.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
     (output / "SBOM.cdx.json").write_text(json.dumps({
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"component": {"type": "application", "name": "Kvalah Workspace", "version": "0.10.0"}},
         "components": components,
-    }, indent=2) + "\n", encoding="utf-8")
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
     (output / "THIRD_PARTY_NOTICES.md").write_text(render_notices(report), encoding="utf-8", newline="\n")
     print(json.dumps({"packages": len(inventory), "notice_texts_missing": unresolved}))
 

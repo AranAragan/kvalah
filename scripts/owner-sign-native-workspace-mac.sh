@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run stage in the Mac owner's Terminal. Check mode performs no signing or network call.
+# Run signing modes in the Mac owner's Terminal. Check mode performs only the local technical audit.
 set -euo pipefail
 umask 077
 
-if [[ "$#" != 6 || ( "$1" != check && "$1" != stage ) ]]; then
-  printf '%s\n' 'Usage: owner-sign-native-workspace-mac.sh check|stage <commit> <tree> <ZIP> <SHA-256> <new-output-dir>' >&2
+if [[ "$#" != 6 || ( "$1" != check && "$1" != test-sign && "$1" != stage ) ]]; then
+  printf '%s\n' 'Usage: owner-sign-native-workspace-mac.sh check|test-sign|stage <commit> <tree> <ZIP> <SHA-256> <new-output-dir>' >&2
   exit 2
 fi
 mode=$1
@@ -38,7 +38,7 @@ if [[ "$mode" == check ]]; then
   mkdir "$output"
   "$python" "$scripts/audit-native-workspace-package.py" "$candidate" --target mac-arm64 \
     --expected-sha256 "$digest" --expected-commit "$commit" --expected-tree "$tree" \
-    --require-complete --report "$output/unsigned-input.json"
+    --gate technical-package --report "$output/unsigned-input.json"
   exit
 fi
 
@@ -54,4 +54,4 @@ fi
 }
 export KVALAH_MAC_STABLE_BUNDLE_ID=org.kvalah.workspace
 export KVALAH_MAC_CANDIDATE_COMMIT="$commit" KVALAH_MAC_CANDIDATE_TREE="$tree"
-exec /bin/bash "$scripts/sign-native-workspace-mac.sh" stage "$candidate" "$digest" "$output"
+exec /bin/bash "$scripts/sign-native-workspace-mac.sh" "$mode" "$candidate" "$digest" "$output"

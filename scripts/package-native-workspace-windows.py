@@ -104,7 +104,7 @@ with zipfile.ZipFile(destination) as archive:
     assert b"--lab-webview-port" not in archive.read("Kvalah.exe")
 subprocess.run(
     [sys.executable, str(Path(__file__).with_name("audit-native-workspace-package.py")),
-     str(destination), "--target", "win-x64", "--report", str(out / "BUILD-MANIFEST.win-x64.json"),
+     str(destination), "--target", "win-x64", "--gate", "technical-package", "--report", str(out / "BUILD-MANIFEST.win-x64.json"),
      "--approved-notices", str(third_party), "--source-archive", str(exported)],
     check=True,
 )
