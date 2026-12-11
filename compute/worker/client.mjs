@@ -2,6 +2,7 @@
 // server-time offset, bounded timeouts, no system proxy, no redirects.
 import https from 'node:https';
 import tls from 'node:tls';
+import {randomUUID} from 'node:crypto';
 import {sha256} from '../protocol/hash.mjs';
 import {requestPayload,signBytes,nonce} from '../protocol/sign.mjs';
 import {normFingerprint} from '../coordinator/tls.mjs';
@@ -31,7 +32,8 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
   const controlAgent=new https.Agent({keepAlive:true,maxSockets:4,maxFreeSockets:2});
   const transferAgent=new https.Agent({keepAlive:true,maxSockets:1,maxFreeSockets:1});
   const pinError=()=>new ComputeError('UNAUTHORIZED','coordinator certificate fingerprint does not match the pairing string');
-  const netError=e=>e instanceof ComputeError?e:Object.assign(new ComputeError('UNAVAILABLE','coordinator unreachable: '+(e.code||e.message)),{network:true});
+  const netError=e=>e instanceof ComputeError?e:Object.assign(new ComputeError('UNAVAILABLE','coordinator unreachable: '+(e.code||e.message)),{network:true,errno:e.code});
+  const timeoutError=()=>Object.assign(new ComputeError('UNAVAILABLE','coordinator timeout'),{network:true,errno:'ETIMEDOUT'});
   // Trust exactly one certificate: the one whose SHA-256 fingerprint was pinned out of band. We read the
   // presented certificate in a handshake that sends no application data, compare the fingerprint, and
   // then use that certificate as the only CA (plus the same fingerprint check) for every request.
@@ -44,7 +46,7 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
         if(!c?.raw||normFingerprint(c.fingerprint256)!==pin)return reject(pinError());
         caPem='-----BEGIN CERTIFICATE-----\n'+c.raw.toString('base64').match(/.{1,64}/g).join('\n')+'\n-----END CERTIFICATE-----\n';resolve();
       });
-      s.on('timeout',()=>s.destroy(new ComputeError('UNAVAILABLE','coordinator timeout')));
+      s.on('timeout',()=>s.destroy(timeoutError()));
       s.on('error',e=>reject(netError(e)));
     }).finally(()=>{handshake=null;});
     return handshake;
@@ -55,6 +57,7 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
     const timeout=AbortSignal.timeout(deadline);
     const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout;
     const route=p.split('?')[0].replace(/\/(?:task|upd)-[\w-]+/g,'/:id').replace(/\/artifacts\/[0-9a-f]{64}$/,'/artifacts/:sha');
+    const requestId=route.endsWith('/renew')?randomUUID():null;
     const start=performance.now();
     let stage='tls';
     let receivedPayload=0;
@@ -71,6 +74,7 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
     const buf=body==null?Buffer.alloc(0):Buffer.isBuffer(body)?body:Buffer.from(JSON.stringify(body));
     if(payload&&buf.length>maxPayload)throw new ComputeError('TRAFFIC_CAP','payload exceeds the remaining traffic budget');
     const h={'content-length':buf.length,...headers};
+    if(requestId)h['x-kc-request-id']=requestId;
     if(body!=null&&!Buffer.isBuffer(body))h['content-type']='application/json';
     if(signed){
       const ts=Math.round(Date.now()+offset),n=nonce();
@@ -86,9 +90,9 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
         stage='read';
         const chunks=[];let n=0;
         const limit=payload&&!json&&res.statusCode===200?Math.min(maxPayload,MAX_RESPONSE):MAX_RESPONSE;
-        res.on('aborted',()=>reject(new ComputeError('UNAVAILABLE','coordinator response interrupted')));
+        res.on('aborted',()=>reject(Object.assign(new ComputeError('UNAVAILABLE','coordinator response interrupted'),{network:true,errno:'ECONNRESET'})));
         res.on('error',reject);
-        res.on('close',()=>{if(!res.complete)reject(new ComputeError('UNAVAILABLE','coordinator response incomplete'));});
+        res.on('close',()=>{if(!res.complete)reject(Object.assign(new ComputeError('UNAVAILABLE','coordinator response incomplete'),{network:true,errno:'ECONNRESET'}));});
         if(Number(res.headers['content-length'])>limit){
           const code=limit<MAX_RESPONSE?'TRAFFIC_CAP':'TOO_LARGE';
           reject(new ComputeError(code,'response exceeds the allowed body size'));
@@ -121,7 +125,7 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
           socket.once('secureConnect',()=>{handshakeAt=performance.now();stage='send';});
         }
       });
-      r.on('timeout',()=>r.destroy(new ComputeError('UNAVAILABLE','coordinator timeout')));
+      r.on('timeout',()=>r.destroy(timeoutError()));
       r.on('error',e=>reject(netError(e)));
       bytesOut+=buf.length;r.end(buf);
     });
@@ -133,23 +137,24 @@ export function createClient({endpoint,fingerprint,identity,timeoutMs=30000,cont
     if(payload)transferFailures=0;
     return reply;
     }catch(error){
-      const err=requestSignal.aborted&&signal?.aborted&&signal.reason instanceof ComputeError ? signal.reason : netError(error);
+      const err=requestSignal.aborted&&signal?.aborted&&signal.reason instanceof ComputeError ? signal.reason : timeout.aborted?timeoutError():netError(error);
       if(payload&&!err.circuitOpen&&!signal?.aborted&&(err.network||err.code==='UNAVAILABLE')){
         if(++transferFailures>=3){transferBlockedUntil=performance.now()+Math.min(20000,1000*2**Math.min(4,transferFailures-3));transferAgent.destroy();}
       }
       err.rpc={method,route,stage,channel,duration_ms:Math.round(performance.now()-start),timeout_ms:deadline,
         socket_wait_ms:socketAt===null?null:Math.round(socketAt-start),tls_ms:handshakeAt===null?null:Math.round(handshakeAt-socketAt),
-        reused_socket:reused,status:err.httpStatus??null,source:err.httpStatus?'http':err.circuitOpen?'circuit':'local',
-        code:err.code,correlation_id:err.correlationId,errno:error.cause?.code||error.code};
+        reused_socket:reused,status:err.httpStatus??null,source:err.httpStatus?'http':err.circuitOpen?'circuit':err.network?'transport':'local',
+        code:err.code,correlation_id:err.correlationId??requestId,errno:err.errno??error.cause?.code??(error instanceof ComputeError?null:error.code)};
       throw err;
     }finally{
       if(receivedPayload)onTraffic(receivedPayload,'in');
     }
   }
-  let features=[];
+  let features=[],protocolVersion=null;
   return {
-    async syncTime({signal}={}){const t0=Date.now();const r=await request('GET','/v2/health/live',{signed:false,signal});const t1=Date.now();offset=r.server_time-(t0+t1)/2;features=Array.isArray(r.features)?r.features:[];return offset;},
+    async syncTime({signal}={}){const t0=Date.now();const r=await request('GET','/v2/health/live',{signed:false,signal});const t1=Date.now();offset=r.server_time-(t0+t1)/2;features=Array.isArray(r.features)?r.features:[];protocolVersion=r.protocol_version??null;return offset;},
     get features(){return [...features];},
+    get protocolVersion(){return protocolVersion;},
     get offset(){return offset;},get bytes(){return {in:bytesIn,out:bytesOut};},fingerprint:pin,endpoint,
     close(){controlAgent.destroy();transferAgent.destroy();},
     post:(p,body,o)=>request('POST',p,{body:body??{},...o}),

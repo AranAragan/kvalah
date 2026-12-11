@@ -1,5 +1,5 @@
 // Text helpers for edits: encoding/EOL preservation, tolerant fragment matching,
-// real unified diffs and the multi-file apply_patch format (Codex-style and unified diff).
+// real unified diffs and the multi-file apply_patch format (sectioned or unified diff).
 
 export function decodeText(buffer){
   const bom=buffer.length>=3&&buffer[0]===0xef&&buffer[1]===0xbb&&buffer[2]===0xbf;
@@ -115,14 +115,14 @@ export function unifiedDiff(before,after,file='file',{context=3,maxChars=14000}=
 }
 export function diffStats(diff){let add=0,del=0;for(const l of String(diff).split('\n')){if(l.startsWith('+')&&!l.startsWith('+++'))add++;else if(l.startsWith('-')&&!l.startsWith('---'))del++;}return {added:add,removed:del};}
 
-// apply_patch: parses Codex-style "*** Begin Patch" or a standard unified/git diff.
+// apply_patch: parses sectioned "*** Begin Patch" or a standard unified/git diff.
 export function parsePatch(input){
   const text=toLF(input).replace(/^```[\w-]*\n/,'').replace(/\n```\s*$/,'');
-  if(/^\*\*\* (?:Begin Patch|Add File|Update File|Delete File)/m.test(text))return parseCodexPatch(text);
+  if(/^\*\*\* (?:Begin Patch|Add File|Update File|Delete File)/m.test(text))return parseSectionedPatch(text);
   if(/^--- /m.test(text)&&/^\+\+\+ /m.test(text))return parseUnified(text);
   throw Error('Patch format not recognized. Use "*** Begin Patch / *** Update File: path / @@ / -old / +new / *** End Patch".');
 }
-function parseCodexPatch(text){
+function parseSectionedPatch(text){
   const lines=text.split('\n'),ops=[];let cur=null,hunk=null;
   const push=()=>{if(cur)ops.push(cur);cur=null;hunk=null;};
   for(const raw of lines){

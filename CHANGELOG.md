@@ -5,6 +5,60 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- License new first-party Kvalah application, Rust, Offload and skill distributions under the Kvalah Source Available License 1.0. Personal and internal commercial use remain free; redistribution, white-label, embedding and hosted access for third parties require a separate written license. Prior MIT grants and third-party licenses remain in effect. See [the transition policy](docs/LICENSING.md).
+- Align npm and Cargo metadata, source contribution terms, dependency inventory and future package-manager manifests with the new license. Preserve historical release licenses and remove obsolete SignPath Foundation eligibility instructions.
+
+## [0.10.0] - 2026-12-11
+
+- Publish the Developer ID signed and notarized Rust Workspace ZIP for Apple Silicon. Release tag `v0.10.0` identifies the accepted source commit independently of the integration history.
+- Keep the Electron update manifests on their existing stable channel. Install and verify Rust Workspace from its own release page.
+
+## [0.10.0-rc.14] - 2026-12-09
+
+- Identify the Windows x64 portable archive as UNSIGNED and document manual checksum-verified updates.
+- Pin the owner-approved Developer ID certificate fingerprint and check notarization credentials separately on macOS.
+- Reserve native candidate tags for a reviewed release workflow and retain the established compatibility Desktop channel.
+
+## [0.10.0 candidate V13] - 2026-12-09
+
+- Repair the Agent integration fixtures for scoped report ownership and test rejected owner changes.
+- Add native signed-candidate staging for Windows and Apple Silicon, pin the approved publishers, and verify archive and notice bytes.
+- Record the Apache-2.0 distribution choice for the two locked warnings dependencies. Keep undocumented MIT attribution as a release gate.
+
+## [0.10.0 candidate V8] - 2026-12-09
+
+- Recover Windows history publication when the destination reader shares DELETE. Existing readers keep their prior revision. Incompatible handles keep their original refusal semantics.
+- Move the final chat write and recovery journal work onto the blocking pool.
+- Inspect the selected legacy or Native Storage profile before cutover. The assessment shows stored credential protection and compares the Native Storage registration, key digest and pin.
+- Include the locked dependency inventory, supplementary upstream notices and the candidate installation guide.
+
+
+## [0.10.0-fusion.1.dev.8-hotfix.1] - 2026-12-01
+
+- Bind named Workers to explicit numbered slots and require confirmation of the current round preview.
+- Keep Compute state visible during startup and brief connection failures. Recover signed heartbeats with bounded retries and display connection diagnostics.
+- Publish a distinct build identifier while retaining the dev.8 runtime identity and compatible calibration keys.
+
+- Build macOS packages on macOS and verify Unix metadata, nested signing, notarization and LaunchServices startup from the final ARM64 ZIP before distribution.
+
+## [0.10.0-fusion.1.dev.8] - 2026-12-01
+
+- Pin named Workers, model variants, Train shards, token budgets and quorum to a persisted round contract before dispatch.
+- Recheck the configured Python interpreter after an app update and verify the actual Sidecar before new remote Fusion work.
+- Pause, resume or cancel individual training and evaluation assignments through the Coordinator. Report when a lost process requires a restart.
+- Retry step observations after lost acknowledgements and export Ed25519 training receipts and original calibration signatures.
+- Record correlated renewal failures and Governor pause boundaries with the existing rate limits.
+- Evaluate audited held-out Test datasets on local CUDA and remote CUDA/MLX. Store these measurements separately from Validation and Quality Gate.
+
+## [0.10.0-fusion.1.dev.7] - 2026-11-30
+
+- Added signed remote Fusion Validation on CUDA NF4 and Native MLX 4-bit for the bare model, an immutable adapter, or both.
+- Added evaluation-only admission, cold and warm memory preflight, trusted calibration and Governor controls.
+- Added a separate evaluation history, progress, cancellation, backend comparison and export of signed evidence.
+- dev.6 Workers continue using their existing task protocol. Remote Validation requires a compatible Worker.
+
 ## [0.10.0-fusion.1.dev.6] - 2026-11-30
 
 - Align FFA-LoRA AdamW on CUDA and MLX, and retain measured loss during run progress updates.

@@ -1,0 +1,28 @@
+[package]
+name = "kvalah-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures = "0.3"
+serde.workspace = true
+kvalah-core.workspace = true
+kvalah-storage = { path = "../kvalah-storage" }
+process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1","job-object","creation-flags","process-group","kill-on-drop"] }
+regex = "1.12"
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["process","io-util","time","macros","sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3.23"
+
+[lints]
+workspace = true

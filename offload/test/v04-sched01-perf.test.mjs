@@ -16,7 +16,9 @@ const tokensFor=b=>b.includes('BIGJOB')?60:3;
 
 async function setup(extra={}){
   const local=await mockOllama({tokenMs:2,tokensFor});                                                   // fast GPU
-  const peer=await mockOllama({tokenMs:20,tokensFor,prefix:'/peer/llm',token:'s3cret'});                // slow box
+  // Space events well beyond a Windows timer tick so the measured 3x assertion
+  // also distinguishes the same devices on a native Windows runner.
+  const peer=await mockOllama({tokenMs:100,tokensFor,prefix:'/peer/llm',token:'s3cret'});               // slow box
   const root=await workspace({'a.txt':'x\n'});
   const e={KVALAH_MODEL:'m',KVALAH_LOCAL_URL:local.url,KVALAH_WORKSPACE:root,KVALAH_CACHE:'off',KVALAH_MAX_PARALLEL:'1',
     KVALAH_DATA_DIR:await mkdtemp(path.join(tmpdir(),'kv4s-')),KVALAH_LAN:'1',KVALAH_LAN_ALLOW:'slow-box',KVALAH_LAN_ALLOW_PLAINTEXT:'1',...extra};
@@ -34,7 +36,7 @@ test('v04 SCHED-01: a big job goes to the device with the higher measured genera
     // … while the peer is busy, the big job runs on the fast local GPU
     const b=s.app.engine.delegate(job(2,true));await Promise.all([a,b]);
     assert.equal(s.local.st.completed,1);assert.equal(s.peer.st.completed,1);
-    // next big job: local generated 60 tokens at ~2 ms/token, the peer 3 tokens at ~20 ms/token
+    // next big job: local generated 60 tokens with a 2 ms timer, the peer 3 with a 100 ms timer
     await s.app.engine.delegate(job(3,true));
     assert.equal(s.local.st.completed,2,'big job was sent to the slow device (scored by last job wall time)');
     const perf=s.app.engine.metrics().devicePerf;assert.ok(perf,'no device performance in metrics');

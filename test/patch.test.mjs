@@ -22,7 +22,7 @@ test('unifiedDiff produces separate hunks with context',()=>{
   assert.equal((d.match(/^@@/gm)||[]).length,2);assert.match(d,/^-l2$/m);assert.match(d,/^\+L25$/m);
   assert.match(unifiedDiff(null,'x','n'),/^--- \/dev\/null/);assert.equal(unifiedDiff('same','same'),'');
 });
-test('Codex-style patch: update, add, delete, move',()=>{
+test('Sectioned patch: update, add, delete, move',()=>{
   const ops=parsePatch('*** Begin Patch\n*** Update File: src/a.js\n@@ function f\n-  return 1;\n+  return 2;\n*** Add File: b.txt\n+hi\n*** Delete File: c.txt\n*** Update File: d.js\n*** Move to: e.js\n@@\n-x\n+y\n*** End Patch');
   assert.deepEqual(ops.map(o=>o.type),['update','add','delete','update']);assert.equal(ops[3].moveTo,'e.js');
   assert.equal(applyHunks('function f(){\n  return 1;\n}\nfunction g(){\n  return 1;\n}',ops[0].hunks),'function f(){\n  return 2;\n}\nfunction g(){\n  return 1;\n}');

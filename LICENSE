@@ -1,21 +1,176 @@
-MIT License
+Kvalah Source Available License
+Version 1.0
 
 Copyright (c) 2026 Enver Abdullaev
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Scope and definitions
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Licensor" means Enver Abdullaev.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+"Software" means the Kvalah source code, executable code, and associated
+documentation that Licensor owns or controls and expressly makes available
+under this License.
+
+"You" means the individual or legal entity exercising permissions under
+this License.
+
+"Internal Use" means use for Your own activities or the internal activities
+of Your organization. It includes use by employees and contractors acting
+solely on Your behalf. It does not include offering the Software itself,
+or access to its functionality, as a product or service to third parties.
+
+Third-party components and material previously licensed under other terms
+are addressed in Section 7.
+
+2. Permitted use
+
+Subject to this License, Licensor grants You a worldwide, non-exclusive,
+royalty-free permission to:
+
+a. download, install, run, and make reasonable copies of the Software for
+   personal use or Internal Use, including commercial Internal Use;
+
+b. inspect and study the source code, and modify it for Your permitted
+   personal use or Internal Use;
+
+c. use the Software in paid employment, consulting, development, research,
+   and other commercial activities, provided that You use it as an
+   internal tool and do not provide the Software or access to its
+   functionality to third parties, except as expressly permitted by
+   Section 3; and
+
+d. make backup copies and provide copies to employees and contractors
+   solely as necessary for permitted Internal Use, subject to these terms.
+
+No payment is required to Licensor for the uses permitted by this License.
+
+3. Source collaboration and direct peer connections
+
+You may create and maintain source-code forks of the official Kvalah
+repository, including public forks on GitHub, and publish source patches
+for studying, testing, developing permitted modifications, or proposing
+contributions to Kvalah.
+
+Such forks and patches must retain applicable notices and this License,
+must be clearly identified as unofficial where modified, and must not be
+presented as an official Kvalah release. This permission does not authorize
+distribution or marketing of a separate end-user product or operation of
+a hosted service for third parties. Test builds shared solely for
+reviewing or validating a contribution are permitted.
+
+You may also establish voluntary, direct peer-to-peer connections between
+users who each have an independently authorized copy of the Software,
+including sharing device resources for permitted personal use or Internal
+Use. This permission does not authorize selling compute capacity, offering
+managed hosting, or providing a paid computing service to third parties.
+
+Contributions submitted to Licensor are subject to any separately
+applicable contribution terms. This License alone does not transfer
+ownership of Your original contributions to Licensor.
+
+4. Uses requiring a separate license
+
+Except as expressly permitted by Sections 2 and 3, or by another applicable
+license, You may not, without a separate written license from Licensor:
+
+a. sell, resell, sublicense, or redistribute the Software or modified
+   versions of it to third parties;
+
+b. offer the Software or its functionality to third parties through a
+   hosted, managed, software-as-a-service, remote-access, or API service;
+
+c. distribute the Software, or a substantial portion of it, as part of
+   another product offered to third parties; or
+
+d. white-label or rebrand the Software for distribution to third parties.
+
+These restrictions apply whether the restricted offering is provided
+directly or through an intermediary, and whether or not a fee is charged,
+except that the specific peer-to-peer permission in Section 3 applies
+according to its terms.
+
+Merely using the Software to create or deliver Your own work product does
+not constitute a restricted offering. For example, using Kvalah to write
+code, prepare documents, or perform work for a client is permitted when
+the client is not being given the Software or access to its functionality
+as a service.
+
+5. Inputs, outputs, and independent work
+
+This License does not claim ownership of Your inputs, data, or original
+work product. It does not restrict commercial use of outputs solely
+because they were produced using the Software.
+
+Rights and restrictions that independently apply to models, datasets,
+third-party material, or material contained in an output remain unchanged.
+An output does not acquire permission to include or redistribute the
+Software merely because it was generated using the Software.
+
+6. Notices and identity
+
+Keep this License and applicable copyright, attribution, and third-party
+license notices with copies of the Software that You make or are permitted
+to share.
+
+Do not falsely represent a modified version as an official Kvalah release
+or imply Licensor's endorsement.
+
+No trademark or branding rights are granted except as reasonably necessary
+to identify the Software and provide accurate attribution.
+
+7. Earlier licenses and third-party components
+
+This License does not revoke, replace, or restrict permissions already
+granted for previously published copies or material under the MIT License
+or another license. Those copies and material remain usable under their
+applicable terms.
+
+Third-party components retain their own licenses. This License does not
+replace those licenses or reduce permissions they independently grant.
+Applicable third-party notices and license texts must be preserved.
+
+The permissions and restrictions in this License apply only to the extent
+Licensor has the right to grant or impose them.
+
+8. Compliance and termination
+
+The permissions in this License continue for as long as You comply with
+its terms.
+
+If You materially breach this License, Licensor may give You written notice
+identifying the breach. Your permissions terminate if You do not fully
+cure the breach within 30 days after receiving that notice.
+
+The cure period does not authorize prohibited conduct or waive remedies
+available under applicable law.
+
+On termination, You must stop exercising permissions granted by this
+License. Termination does not affect rights independently available to You
+under an earlier license, a third-party license, a separate agreement,
+or mandatory applicable law.
+
+9. Warranty and liability
+
+The Software is provided "as is" and "as available". To the fullest extent
+permitted by applicable law, Licensor makes no express or implied warranty
+concerning the Software, including warranties of fitness for a particular
+purpose, merchantability, non-infringement, availability, or correctness.
+
+To the fullest extent permitted by applicable law, Licensor is not liable
+for loss of data, loss of profits, interruption of business, or any other
+direct, indirect, incidental, consequential, or special loss arising from
+use of, or inability to use, the Software.
+
+Nothing in this License excludes or limits a right, warranty, or liability
+that cannot lawfully be excluded or limited.
+
+10. Additional permissions and later versions
+
+Rights not expressly granted by this License are reserved, subject to
+Section 7 and applicable law.
+
+A separate written agreement with Licensor may grant additional
+permissions and governs within its stated scope.
+
+Publication of a later version of this License does not by itself change
+the terms applicable to a copy lawfully obtained under this version.

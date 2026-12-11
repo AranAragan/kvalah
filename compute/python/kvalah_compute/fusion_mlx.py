@@ -113,8 +113,12 @@ class MLXFusion:
         norm=mx.sqrt(sum(mx.sum(v.astype(mx.float32)**2) for _,v in flat));mx.eval(norm)
         if not np.isfinite(nll) or not np.isfinite(norm.item()):raise SidecarError("NONFINITE","invalid MLX Fusion loss or gradient")
         clip=min(1.0,self.clip/(norm.item()+1e-6))
-        self.opt.update(self.lm,tree_unflatten([(key,value*clip) for key,value in flat]))
+        clipped=[(key,value*clip) for key,value in flat]
+        self.opt.update(self.lm,tree_unflatten(clipped))
         mx.eval(self.lm.trainable_parameters(),self.opt.state)
+        post_clip=mx.sqrt(sum(mx.sum(v.astype(mx.float32)**2) for _,v in clipped))
+        self.step_metrics={"grad_norm_before_clip":norm.item(),"grad_norm_after_clip":post_clip.item(),
+                           "optimizer_state_bytes":sum(v.nbytes for _,v in tree_flatten(self.opt.state) if hasattr(v,"nbytes"))}
         if not all(np.isfinite(np.array(v)).all() for _,v in tree_flatten(self.lm.trainable_parameters())):
             raise SidecarError("NONFINITE","invalid MLX optimizer result")
         return nll,total

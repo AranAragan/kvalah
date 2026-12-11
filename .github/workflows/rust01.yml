@@ -1,0 +1,576 @@
+name: Rust native acceptance and parity
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust01.yml'
+
+permissions:
+  contents: read
+
+env:
+  RUST01_CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+  RUST01_ORIGINAL_LOCK: 24a7e49a95e6d306d4c1828fd661915d06e818205080427bbdb581a22bdc3002
+  RUST01_EVIDENCE: rust/target/rust01-evidence
+
+jobs:
+  native:
+    name: Native ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: kvalah-ctl.exe
+            node_arch: x64
+          - os: macos-26
+            target: aarch64-apple-darwin
+            binary: kvalah-ctl
+            node_arch: arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: kvalah-ctl
+            node_arch: x64
+    runs-on: ${{ matrix.os }}
+    # Windows reached the RPC smoke near minute 58, before the cold MSRV build.
+    timeout-minutes: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 80 || 60 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve Oracle Git blob bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+          cache: npm
+          cache-dependency-path: offload/package-lock.json
+      - name: Cache locked Cargo registry inputs
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: rust01-registry-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Verify native architecture and candidate
+        env:
+          EXPECTED_HOST: ${{ matrix.target }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+        run: |
+          mkdir -p "$RUST01_EVIDENCE"
+          {
+            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'machine=%s\n' "$(uname -m)"
+            printf 'runner_os=%s\nrunner_arch=%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'run_id=%s\nrun_attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$RUST01_EVIDENCE/platform.txt"
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          if [ "$EXPECTED_HOST" = 'aarch64-apple-darwin' ]; then
+            test "$(uname -m)" = arm64
+            test "$RUNNER_ARCH" = ARM64
+          fi
+          (cd rust && rustup show && rustc -vV && cargo -V) 2>&1 | tee "$RUST01_EVIDENCE/toolchain.log"
+          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx "host: $EXPECTED_HOST"
+          tr -d '\r' < "$RUST01_EVIDENCE/toolchain.log" | grep -Fx 'release: 1.100.1'
+          node --input-type=module - <<'NODE' | tee "$RUST01_EVIDENCE/runtime.json"
+          import { createHash } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync } from 'node:fs';
+          const lock = createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex');
+          const runtime = { node: process.version, node_arch: process.arch, cargo_lock_sha256: lock };
+          console.log(JSON.stringify(runtime));
+          const gitLock = rev => createHash('sha256').update(execFileSync('git',['show',rev+':rust/Cargo.lock'])).digest('hex');
+          if (runtime.node !== 'v24.20.0' || runtime.node_arch !== process.env.EXPECTED_NODE_ARCH ||
+              lock !== gitLock(process.env.RUST01_CANDIDATE) ||
+              gitLock('76599d18ae4961f756ec72a06d94ed9ebf9eb95a') !== process.env.RUST01_ORIGINAL_LOCK) process.exitCode = 1;
+          NODE
+      - name: Check out the immutable Node oracle separately from the candidate
+        run: |
+          oracle="$RUNNER_TEMP/kvalah-node-oracle"
+          git -c core.autocrlf=false worktree add --detach "$oracle" 6bf57cad12c1d6c706d7967d25963472eb0afad6
+          npm ci --prefix "$oracle/offload" --ignore-scripts
+          echo "KVALAH_NODE_ORACLE_DIR=$oracle" >> "$GITHUB_ENV"
+      - run: npm ci --prefix offload --ignore-scripts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install isolated CPU test environment
+        run: |
+          python -m pip install --disable-pip-version-check numpy==2.3.5 safetensors==0.8.0 transformers==5.24.1 tokenizers==0.23.3 Jinja2==3.1.6 MarkupSafe==3.0.3
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --disable-pip-version-check torch==2.11.0
+          else
+            python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          fi
+          python -c "import torch; assert torch.version.cuda is None"
+          python -c "from transformers import AutoTokenizer; t=AutoTokenizer.from_pretrained('rust/apps/kvalah-daemon/fixtures', local_files_only=True); assert len(t.apply_chat_template([{'role':'user','content':'Привет'}],tokenize=True,return_dict=False))==2"
+          python -c "import sys; print('KVALAH_RUST02_PYTHON='+sys.executable)" >> "$GITHUB_ENV"
+          npm ci
+          node node_modules/electron/install.js
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo chown root:root node_modules/electron/dist/chrome-sandbox
+            sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          fi
+      - name: Locked build, style and tests
+        id: locked_build
+        run: |
+          (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
+          (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
+          # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
+          (cd rust && cargo test --workspace --locked -- --include-ignored) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
+          (cd rust && cargo build --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/debug-build.log"
+          (cd rust && cargo build --workspace --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/release-build.log"
+          (cd rust && cargo build --workspace --examples --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/examples.log"
+      - name: Node and Rust fixture replay
+        env:
+          CTL: ${{ matrix.binary }}
+        run: |
+          node --test rust/tests/parity/compare.test.mjs | tee "$RUST01_EVIDENCE/comparator.log"
+          node rust/tests/parity/run.mjs integrity | tee "$RUST01_EVIDENCE/integrity.json"
+          for profile in debug release; do
+            binary="rust/target/$profile/$CTL"
+            if [ "$RUNNER_OS" = macOS ]; then
+              lipo -archs "$binary" | tee "$RUST01_EVIDENCE/$profile-binary-arch.txt"
+              test "$(lipo -archs "$binary")" = arm64
+            fi
+            node rust/tests/parity/run.mjs replay "$binary" "$RUST01_EVIDENCE/$profile-parity.json"
+            node rust/tests/parity/run.mjs candidate "$binary" "$RUST01_EVIDENCE/$profile-observations.json" > /dev/null
+          done
+          git diff --exit-code HEAD -- rust/Cargo.lock
+          node --input-type=module - "$RUST01_EVIDENCE" <<'NODE' | tee "$RUST01_EVIDENCE/required-checks.json"
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const dir = process.argv[2];
+          const tests = readFileSync(join(dir, 'rust-tests.log'), 'utf8');
+          const results = [...tests.matchAll(/test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
+          const passed = results.reduce((sum, [, count]) => sum + Number(count), 0);
+          const unpassed = results.some(([, , failed, ignored]) => Number(failed) || Number(ignored));
+          const profiles = Object.fromEntries(['debug', 'release'].map(profile => {
+            const report = JSON.parse(readFileSync(join(dir, `${profile}-parity.json`)));
+            const exact = report.counts.EXACT_MATCH ?? 0;
+            const valid = report.status === 'PASS' && report.oracle_matches_golden && report.case_count === 91 &&
+              exact === 91 && Object.keys(report.counts).length === 1;
+            return [profile, { exact, valid }];
+          }));
+          const original = readFileSync(join(dir,'original-tests.log'),'utf8');
+          const originalCount = [...original.matchAll(/test result: ok\. (\d+) passed;/g)].reduce((n,m)=>n+Number(m[1]),0);
+          const ok = originalCount === 16 && passed > originalCount && !unpassed && Object.values(profiles).every(result => result.valid);
+          console.log(JSON.stringify({ status: ok ? 'PASS' : 'FAIL', rust_tests_passed: passed, profiles }));
+          if (!ok) process.exitCode = 1;
+          NODE
+      - name: Signed transport, isolated Python and private Electron IPC
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          node rust/crates/kvalah-security/tests/interop.mjs "$bin/examples/security_probe$ext" > "$RUST01_EVIDENCE/security.json"
+          node rust/crates/kvalah-transport/tests/loopback.mjs "$bin/examples/transport_lab$ext" --bench --rtt --output "$RUST01_EVIDENCE/transport.json"
+          node rust/crates/kvalah-python/tests/matrix.mjs "$bin/examples/supervise-fixture$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/supervisor.json" --bench
+          node rust/crates/kvalah-python/tests/b06-summary.mjs "$RUST01_EVIDENCE/supervisor.json" "$RUST01_EVIDENCE/b06-gates.json"
+          node rust/desktop/tests/ipc.mjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/ipc.json"
+          node rust/desktop/tests/ipc-bench.mjs "$bin/kvalah-daemon$ext" "$RUST01_EVIDENCE/ipc-bench.json"
+          display=()
+          if [ "$RUNNER_OS" = Linux ]; then display=(xvfb-run -a); fi
+          "${display[@]}" node node_modules/electron/cli.js rust/desktop/tests/electron.cjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/electron.json"
+          "${display[@]}" node node_modules/electron/cli.js rust/desktop/tests/fallback.cjs "$RUST01_EVIDENCE/node-fallback.json"
+      - name: Native B01
+        run: |
+          python rust/tests/parity/benchmark.py "$KVALAH_NODE_ORACLE_DIR" "rust/target/release/${{ matrix.binary }}" \
+            "$RUST01_EVIDENCE/b01.json" --pairs 5 --iterations 1500 2>&1 | tee "$RUST01_EVIDENCE/b01.log"
+      - name: Storage schemas, crash recovery and Node reopen
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          (
+            cd rust
+            cargo build --locked --release -p kvalah-storage --features fault-injection --example storage_probe
+          )
+          KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE" node rust/tests/rust03/matrix.mjs "rust/target/release/examples/storage_probe$ext" "$RUST01_EVIDENCE/storage.json"
+      - name: Rust Coordinator and unmodified Node Worker
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          coordinator="rust/target/release/examples/coordinator_lab$ext"
+          export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+          export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          node --disable-warning=ExperimentalWarning rust/tests/rust04/protocol-matrix.mjs "$coordinator" "$RUST01_EVIDENCE/coordinator-protocol.json"
+          node --disable-warning=ExperimentalWarning rust/tests/rust04/worker-matrix.mjs "$coordinator" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/coordinator-worker.json"
+          node rust/tests/rust04/bench-policy.mjs "rust/target/release/examples/policy_probe$ext" "$RUST01_EVIDENCE/coordinator-policy.json"
+      - name: Mixed native Worker matrix and recovery
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          (
+            cd rust
+            cargo build --locked --release -p kvalah-worker --example worker_lab --features fault-injection
+          )
+          worker="rust/target/release/examples/worker_lab$ext"
+          coordinator="rust/target/release/examples/coordinator_lab$ext"
+          export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+          export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs "$coordinator" "$worker" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-worker.json"
+          node --disable-warning=ExperimentalWarning rust/tests/rust05/lifecycle.mjs "$worker" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/worker-lifecycle.json"
+      - name: Fusion reducers and evaluation protocol differential
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          examples="rust/target/release/examples"
+          export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+          export KVALAH_CANDIDATE_SHA="$RUST01_CANDIDATE"
+          PYTHONPATH=compute/python "$KVALAH_RUST02_PYTHON" -B compute/python/tests/check_cuda_preflight_authority.py
+          node rust/tests/rust06/aggregation-parity.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-aggregation.json"
+          node rust/tests/rust06/bench-b07.mjs "$examples/aggregation_lab$ext" "$RUST01_EVIDENCE/fusion-b07.json"
+          node rust/tests/rust06/control-parity.mjs "$examples/control_lab$ext" "$RUST01_EVIDENCE/fusion-evaluation-protocol.json"
+          node rust/tests/rust06/training-receipt.mjs "$examples/control_lab$ext" "$RUST01_EVIDENCE/fusion-training-receipt.json"
+          node rust/tests/rust06/remote-evaluation.mjs "$examples/coordinator_lab$ext" "$RUST01_EVIDENCE/remote-evaluation.json"
+          node rust/tests/rust06/storage-peers.mjs "$examples/coordinator_lab$ext" "$RUST01_EVIDENCE/fusion-storage-peers.json"
+          node rust/tests/rust06/storage-during-probe.mjs "$examples/coordinator_lab$ext" \
+            "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/storage-during-probe.json"
+          node rust/tests/rust06/remote-evaluation-rust-worker.mjs "$examples/coordinator_lab$ext" \
+            "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/remote-evaluation-rust-worker.json"
+          KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \
+            "$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json"
+      - name: Signed managed CPU training and paired Quality Gate
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          export KVALAH_COMPUTE_PYTHON="$KVALAH_RUST02_PYTHON" CUDA_VISIBLE_DEVICES=-1
+          (cd rust && cargo clippy --locked --all-targets -p kvalah-coordinator -p kvalah-worker --features kvalah-coordinator/local-cpu-validation,kvalah-worker/fault-injection -- -D warnings)
+          (cd rust && cargo build --locked --release --examples -p kvalah-coordinator -p kvalah-worker --features kvalah-coordinator/local-cpu-validation,kvalah-worker/fault-injection)
+          for coordinator in Node Rust; do
+            for worker in Node Rust; do
+              for fixture in smoke repeat-token; do
+                node --disable-warning=ExperimentalWarning rust/tests/rust06/managed-workers.mjs \
+                  "rust/target/release/examples/coordinator_lab$ext" "rust/target/release/examples/worker_lab$ext" \
+                  "$coordinator" "$worker" "$RUST01_EVIDENCE/managed-$coordinator-$worker-$fixture.json" "$fixture"
+              done
+            done
+          done
+      - name: Desktop, Agent, Hybrid and paired inference in isolated profiles
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="rust/target/release/kvalah-desktop$ext"
+          node rust/tests/rust07/desktop.mjs "$bin" "$RUST01_EVIDENCE/desktop07.json"
+          node rust/tests/rust07/agent.mjs "$bin" "$RUST01_EVIDENCE/agent07.json"
+          node rust/tests/rust07/journal.mjs "$bin" "$RUST01_EVIDENCE/journal07.json"
+          node rust/tests/rust07/device-recovery.mjs "$bin" "$KVALAH_NODE_ORACLE_DIR/nodes.mjs" "$RUST01_EVIDENCE/recovery07.json"
+          node rust/tests/rust07/ownership.mjs "$bin" "$RUST01_EVIDENCE/ownership07.json"
+          node rust/tests/rust07/hybrid.mjs "$bin" "$RUST01_EVIDENCE/hybrid07.json"
+          node rust/tests/rust07/benchmark.mjs "$bin" "$RUST01_EVIDENCE/streaming-b09.json"
+          export KVALAH_RUST07_TEST_BINARY="$(node -p 'require("node:path").resolve(process.argv[1])' "$bin")"
+          node --test test/distributed.test.mjs test/storage-inventory.test.mjs test/model-response-timeout.test.mjs | tee "$RUST01_EVIDENCE/desktop07-regressions.log"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
+          else
+            node rust/tests/rust07/electron.mjs "$bin" "$RUST01_EVIDENCE/desktop07-electron.json"
+          fi
+      - name: Direct Rust Desktop HTTP, Agent, Hybrid and storage
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          node rust/tests/rust07completion/native-http.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-http.json"
+          node rust/tests/rust07completion/agent-parity.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent.json"
+          node rust/tests/rust07final/agent-context.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-agent-context.json"
+          node rust/tests/rust07completion/native-peer-tasks.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-peer-tasks.json"
+          node rust/tests/rust07completion/compute-native.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute.json" "$KVALAH_RUST02_PYTHON"
+          (cd rust && cargo build --locked --release -p kvalah-python --example fusion_generation_lab)
+          node rust/tests/rust07completion/compute-fusion-cpu.mjs "$bin/examples/fusion_generation_lab$ext" "$KVALAH_RUST02_PYTHON" \
+            "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-compute-fusion-cpu.json"
+          (cd rust && cargo build --locked --release -p kvalah-coordinator --example fusion_publication_lab)
+          node rust/tests/rust07completion/compute-fusion-http.mjs "$bin/kvalah-desktop$ext" "$bin/examples/fusion_publication_lab$ext" \
+            "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/completion-compute-fusion-http.json"
+          (cd rust && cargo build --locked --release -p kvalah-storage --example desktop_inventory_probe)
+          node --disable-warning=ExperimentalWarning rust/tests/rust07completion/inventory.mjs \
+            "$bin/examples/desktop_inventory_probe$ext" "$RUST01_EVIDENCE/completion-inventory.json" "$bin/kvalah-desktop$ext"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
+          else
+            node rust/tests/rust07/electron.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-electron.json" rust-native-lab
+          fi
+      - name: Authenticated LAN endpoint recovery in native Desktop
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          node --test rust/tests/rust07final/lab-session.test.mjs
+          node rust/tests/rust07final/lan-rebind.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
+          node rust/tests/rust07final/rpc-startup-ownership.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/rpc-startup-ownership.json"
+      - name: Native Compute implementation routes over Desktop HTTP
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          (cd rust && cargo build --locked --release -p kvalah-worker --features fault-injection --example worker_lab)
+          node rust/tests/rust06/desktop-transfer-only.mjs "$bin/kvalah-desktop$ext" "$bin/examples/coordinator_lab$ext" "$RUST01_EVIDENCE/desktop-transfer-only.json"
+          node rust/tests/rust07final/participation-recovery.mjs "$bin/kvalah-desktop$ext" "$bin/examples/coordinator_lab$ext" "$RUST01_EVIDENCE/participation-recovery.json"
+          if [ "$RUNNER_OS" = Windows ]; then
+            node rust/tests/rust07final/storage-plan-admission.mjs "$bin/examples/coordinator_lab$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/storage-plan-admission.json"
+            node rust/tests/rust07final/storage-read-window.mjs "$bin/examples/coordinator_lab$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/storage-read-window.json"
+          fi
+          node --test scripts/lab/storage-journal.test.mjs
+          node rust/tests/rust07final/implementation-a.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-a.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-b.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-b.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-c.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-c.json" "$KVALAH_RUST02_PYTHON"
+          node rust/tests/rust07final/implementation-d.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-d.json" "$KVALAH_RUST02_PYTHON"
+      - name: Real CPU distributed RPC via three native Desktop processes
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+          KVALAH_RUST07_RPC_TRACE: '1'
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive=llama-b12651-bin-win-cpu-x64.zip
+            expected=b2d794fa7587aba29f654d717ff9b73e31caeabf50a7766692903008bbe0855d
+            ext=.exe
+          elif [ "$RUNNER_OS" = macOS ]; then
+            archive=llama-b12651-bin-macos-arm64.tar.gz
+            expected=264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2
+          else
+            archive=llama-b12651-bin-ubuntu-x64.tar.gz
+            expected=17b242259181d5b1b1f7719aba27929700a8b0dab39bfaef1b971a992b397b38
+          fi
+          verify_digest() {
+            if [ "$RUNNER_OS" = macOS ]; then printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+            else printf '%s  %s\n' "$1" "$2" | sha256sum -c -; fi
+          }
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            "https://github.com/ggml-org/llama.cpp/releases/download/b12651/$archive" -o "$fixture/$archive"
+          verify_digest "$expected" "$fixture/$archive"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf \
+            -o "$fixture/stories260K.gguf"
+          verify_digest "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d" "$fixture/stories260K.gguf"
+          mkdir "$fixture/engine"
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$KVALAH_RUST02_PYTHON" -m zipfile -e "$fixture/$archive" "$fixture/engine"
+          else
+            tar -xzf "$fixture/$archive" -C "$fixture/engine"
+          fi
+          executable="$(find "$fixture/engine" -type f -name "llama-server$ext" -print -quit)"
+          test -n "$executable"
+          archive_for_install="$fixture/$archive"
+          if [ "$RUNNER_OS" = macOS ]; then
+            rpc="$(find "$fixture/engine" -type f -name 'ggml-rpc-server' -print -quit)"
+            test -n "$rpc"
+            test "$(lipo -archs "$executable")" = arm64
+            test "$(lipo -archs "$rpc")" = arm64
+            python3 rust/tests/rust07final/darwin-rpc-startup.py "$rpc" "$executable" "$RUST01_EVIDENCE"
+            # The pinned official binary registers Metal before parsing --device CPU.
+            # Advertise zero Metal devices only in this hosted CPU check.
+            export GGML_METAL_DEVICES=0
+            archive_for_install=""
+          fi
+          node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
+            "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$archive_for_install"
+      - name: Native x64 Rust 1.89.0 build and tests
+        if: matrix.target != 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          (
+            cd rust
+            rustup toolchain install 1.89.0 --profile minimal --no-self-update
+            rustc +1.89.0 -vV
+            cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            cargo +1.89.0 test --workspace --locked --target-dir target/msrv
+            git diff --exit-code HEAD -- Cargo.lock
+            echo 'Rust 1.89.0 build and tests PASS'
+          ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
+      - name: Native ARM64 Rust 1.89.0 build
+        if: ${{ !cancelled() && matrix.target == 'aarch64-apple-darwin' && steps.locked_build.outcome == 'success' }}
+        run: |
+          (
+            cd rust
+            rustup toolchain install 1.89.0 --profile minimal --no-self-update
+            rustc +1.89.0 -vV
+            cargo +1.89.0 build --workspace --locked --target-dir target/msrv
+            cargo +1.89.0 test --workspace --locked --target-dir target/msrv
+            git diff --exit-code HEAD -- Cargo.lock
+            echo 'Rust 1.89.0 build PASS'
+          ) 2>&1 | tee "$RUST01_EVIDENCE/msrv.log"
+      - name: Preserve the tested native Desktop build
+        run: |
+          set -euo pipefail
+          executable=kvalah-desktop
+          if [ "$RUNNER_OS" = Windows ]; then executable=kvalah-desktop.exe; fi
+          tar -czf "$RUST01_EVIDENCE/desktop-test-build.tar.gz" \
+            -C "$PWD/rust/target/release" "$executable" -C "$PWD" LICENSE LICENSE-MIT
+          node --input-type=module - "$executable" <<'NODE' > "$RUST01_EVIDENCE/desktop-test-build.json"
+          import {createHash} from 'node:crypto';
+          import {readFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+          const name = process.argv[2];
+          console.log(JSON.stringify({
+            source: process.env.RUST01_CANDIDATE, name, arch: process.arch, platform: process.platform,
+            profile: 'release', sha256: sha(join('rust/target/release', name)),
+            licenses: {LICENSE: sha('LICENSE'), 'LICENSE-MIT': sha('LICENSE-MIT')},
+            package_sha256: sha(join(process.env.RUST01_EVIDENCE, 'desktop-test-build.tar.gz'))
+          }));
+          NODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust01-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: rust/target/rust01-evidence/
+          if-no-files-found: error
+  macos-cpu-rpc:
+    name: Darwin ARM64 RPC with CPU-only llama.cpp
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      CUDA_VISIBLE_DEVICES: '-1'
+      KVALAH_RUST07_RPC_TRACE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - name: Build isolated CPU engines and run native Desktop RPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = arm64
+          test "$(node -p process.arch)" = arm64
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          fixture="$(mktemp -d)"
+          evidence="$PWD/rust/target/macos-cpu-rpc-evidence"
+          mkdir -p "$evidence" "$fixture/src"
+          {
+            printf 'commit=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+            printf 'runner_os=%s\nrunner_arch=%s\nrun_id=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_RUN_ID"
+            shasum -a 256 rust/Cargo.lock
+          } > "$evidence/provenance.txt"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            'https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b12651' -o "$fixture/source.tar.gz"
+          printf '%s  %s\n' f98dbe546ef7633d38400648244b981e9ef36edf4ac140c3c9721fb37f483702 "$fixture/source.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$fixture/source.tar.gz" --strip-components=1 -C "$fixture/src"
+          cmake -S "$fixture/src" -B "$fixture/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_RPC=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_BUILD_NUMBER=12651 -DLLAMA_BUILD_COMMIT=f5e6915c28f10330885fcb9243a93ae98d3115ab 2>&1 | tee "$evidence/configure.log"
+          cmake --build "$fixture/build" --parallel 3 --target llama-server ggml-rpc-server 2>&1 | tee "$evidence/engines.log"
+          engines="$fixture/build/bin"
+          test "$(lipo -archs "$engines/llama-server")" = arm64
+          test "$(lipo -archs "$engines/ggml-rpc-server")" = arm64
+          python3 - "$engines/ggml-rpc-server" "$evidence/upstream-rpc.log" <<'PY' || true
+          import pathlib, socket, subprocess, sys, time
+          binary, log = sys.argv[1:]
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as socket_guard:
+              socket_guard.bind(('127.0.0.1', 0))
+              port = socket_guard.getsockname()[1]
+          with pathlib.Path(log).open('wb') as output:
+              process = subprocess.Popen([binary, '--host', '127.0.0.1', '--port', str(port),
+                                          '--threads', '1', '--device', 'CPU'], cwd=pathlib.Path(binary).parent,
+                                         stdout=output, stderr=subprocess.STDOUT)
+              deadline = time.monotonic() + 10
+              try:
+                  while process.poll() is None and time.monotonic() < deadline:
+                      try:
+                          with socket.create_connection(('127.0.0.1', port), timeout=0.2):
+                              print('CPU RPC listening before Desktop orchestration')
+                          break
+                      except OSError:
+                          time.sleep(0.05)
+                  else:
+                      print('CPU RPC did not reach TCP readiness before Desktop orchestration', process.poll())
+              finally:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+                      process.wait()
+          PY
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            'https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf' \
+            -o "$fixture/stories260K.gguf"
+          printf '%s  %s\n' 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d "$fixture/stories260K.gguf" | shasum -a 256 -c -
+          (cd rust && cargo build --release --locked -p kvalah-desktop) 2>&1 | tee "$evidence/desktop.log"
+          shasum -a 256 "$engines/llama-server" "$engines/ggml-rpc-server" rust/target/release/kvalah-desktop >> "$evidence/provenance.txt"
+          node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop" \
+            "$engines" "$fixture/stories260K.gguf" "$evidence/completion-native-rpc.json" 2>&1 | tee "$evidence/native-rpc.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust07-macos-cpu-rpc-attempt-${{ github.run_attempt }}
+          path: rust/target/macos-cpu-rpc-evidence/
+          if-no-files-found: error
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - run: cargo install cargo-deny --version 0.22.2 --locked
+      - run: cargo deny --locked --all-features check
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - run: rustup toolchain install nightly-2026-12-01 --profile minimal
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Compiler-instrumented parser smoke tests
+        run: |
+          set -euo pipefail
+          node tests/parity/fuzz-corpus.mjs fuzz/corpus
+          node tests/rust02/corpus.mjs fuzz/corpus
+          node tests/rust03/corpus.mjs fuzz/corpus
+          node tests/rust04/fuzz-corpus.mjs fuzz/corpus
+          node tests/rust05/fuzz-corpus.mjs fuzz/corpus
+          mkdir -p target/fuzz-evidence
+          for target in json tensors wire kc2 envelope der_base64 ipc_frame jsonl_stream transport_response storage_manifest storage_outbox storage_chunk coordinator_target round_contract worker_pairing; do
+            cargo +nightly-2026-12-01 fuzz run "$target" --features fuzzing -- \
+              -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
+          done
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rust02-fuzz-attempt-${{ github.run_attempt }}
+          path: rust/target/fuzz-evidence/

@@ -8,6 +8,7 @@ import {createFileReader} from '../compute/files.mjs';
 import {createCache} from '../compute/cache.mjs';
 
 export const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+export const testSocket=dir=>process.platform==='win32'?'\\\\.\\pipe\\kvalah-test-'+path.basename(dir):path.join(dir,'s.sock');
 // Deterministic "model": extracts lines matching /ERROR|FATAL/ (or a custom pattern) from the data,
 // answers map prompts with quoted notes and final prompts with structured JSON. Enforces the context window.
 export function smartMock({pattern=/ERROR|FATAL/,delay=0,promptRatio=1.1,overflowCheck=true,reply=null,events=null}={}){

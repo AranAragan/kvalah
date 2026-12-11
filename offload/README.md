@@ -1,6 +1,6 @@
 # Kvalah Compute Offload v0.4
 
-An MCP server that lets cloud coding agents (Claude Code, Codex, Cursor and others) push bulky, read-only work onto **the user's own machine**. It uses an algorithm where one is enough and the local model only where text has to be read.
+An MCP server that lets cloud coding agents push bulky, read-only work onto **the user's own machine**. It uses an algorithm where one is enough and the local model only where text has to be read.
 
 | Level | What runs | Examples | Cloud cost |
 |---|---|---|---|
@@ -85,6 +85,9 @@ Client configuration formats follow each client's documentation; they were **not
 | `KVALAH_MAX_CHUNKS` | `24` | Map-reduce chunk limit before an explicit error (or retrieval with `query`) |
 | `KVALAH_MAX_PARALLEL` | `1` | Local slots (match `OLLAMA_NUM_PARALLEL`) |
 | `KVALAH_TIMEOUT_MS` / `KVALAH_QUEUE_TIMEOUT_MS` | `90000` / `120000` | Execution timeout per call / maximum queue wait |
+| `KVALAH_MODEL_RESPONSE_TIMEOUT_MINUTES` | `10` | Absolute model response budget in whole minutes (1–1440), including streaming and retries. A shorter execution or caller deadline still applies. |
+| `KVALAH_DESKTOP_BACKEND` | `node` | An integrated `rust-lab` Desktop shares the local execution permit with Offload. The lab launcher supplies its isolated profile and native executable. |
+| `KVALAH_TEST_ROOT` | unset | The Rust lab launcher supplies a temporary directory containing the marked `data` profile and its `workspace`. |
 | `KVALAH_REQUEST_DEADLINE_MS` | `900000` | Deadline for a whole request (reads, queue, all calls) |
 | `KVALAH_MAX_PENDING_CALLS` | `64` | Pending model calls before `OverloadError` |
 | `KVALAH_SECRET_POLICY` | `redact` | `redact` or `block` |
@@ -136,4 +139,4 @@ Read-only access inside `KVALAH_WORKSPACE` with descriptor-checked opening; secr
 ## Tests
 `npm test` runs the whole suite (unit, integration, MCP over the official SDK client in-memory and stdio, service IPC). `npm run check` syntax-checks every `.mjs`. CI matrix: Linux, macOS, Windows × Node 22.18 / 22.x / 24.11 / 24.x.
 
-License: MIT.
+License: [Kvalah Source Available License 1.0](LICENSE). Personal and internal commercial use are free; redistribution and providing the software as a product or hosted service to third parties require a separate written license. Previously published MIT copies and third-party components retain their applicable terms.

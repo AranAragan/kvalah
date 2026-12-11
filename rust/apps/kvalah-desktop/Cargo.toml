@@ -1,0 +1,51 @@
+[package]
+name = "kvalah-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+kvalah-agent = { path = "../../crates/kvalah-agent" }
+kvalah-coordinator = { path = "../../crates/kvalah-coordinator" }
+kvalah-core.workspace = true
+kvalah-fusion = { path = "../../crates/kvalah-fusion" }
+kvalah-governor = { path = "../../crates/kvalah-governor" }
+kvalah-inference = { path = "../../crates/kvalah-inference" }
+kvalah-platform = { path = "../../crates/kvalah-platform" }
+kvalah-protocol.workspace = true
+kvalah-python = { path = "../../crates/kvalah-python" }
+kvalah-scheduler = { path = "../../crates/kvalah-scheduler" }
+kvalah-security = { path = "../../crates/kvalah-security" }
+kvalah-storage = { path = "../../crates/kvalah-storage" }
+kvalah-transport = { path = "../../crates/kvalah-transport" }
+kvalah-worker = { path = "../../crates/kvalah-worker" }
+lopdf = { version = "0.47", default-features = false }
+quick-xml = "0.42"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url.workspace = true
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3.23"
+
+[lints]
+workspace = true

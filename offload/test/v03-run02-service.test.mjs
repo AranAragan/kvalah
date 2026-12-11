@@ -71,12 +71,12 @@ test('RUN-02: authentication, workspace binding and file permissions', async()=>
     await assert.rejects(connectService({socketPath:s.socketPath,tokenFile:s.tokenFile,workspace:null}),/workspace mismatch/);
     if(posix){
       assert.equal((await stat(s.tokenFile)).mode&0o777,0o600);assert.equal((await stat(s.socketPath)).mode&0o077,0);
-      const net=await import('node:net');                                        // silent client is dropped
-      const sock=net.connect(s.socketPath);await new Promise(r=>sock.once('connect',r));
-      sock.write('{"type":"call","id":1,"method":"status"}\n');
-      const got=await new Promise(r=>{let d='';sock.on('data',x=>d+=x);sock.on('close',()=>r(d));});
-      assert.match(got,/authentication failed/);assert.doesNotMatch(got,/"type":"result"/);
     }
+    const net=await import('node:net');
+    const sock=net.connect(s.socketPath);await new Promise(r=>sock.once('connect',r));
+    sock.write('{"type":"call","id":1,"method":"status"}\n');
+    const got=await new Promise(r=>{let d='';sock.on('data',x=>d+=x);sock.on('close',()=>r(d));});
+    assert.match(got,/authentication failed/);assert.doesNotMatch(got,/"type":"result"/);
     assert.ok(s.svc.metrics().authFailures>=2);
     // the MCP client in 'required' mode fails closed when the token is wrong
     const bad=path.join(s.dir,'bad');await writeFile(bad,'x'.repeat(64),{mode:0o600});

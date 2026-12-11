@@ -1,0 +1,127 @@
+name: Workspace cutover verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - integration/rust-workspace-main-cutover
+      - codex/rust-workspace-v11-ci
+      - codex/rust-workspace-v12-ci
+      - codex/rust-workspace-v13-ci
+      - codex/rust-workspace-v14-ci
+      - codex/v14-rc18-hardening
+      - codex/rc22-production-acceptance
+      - codex/rc24-autonomous-acceptance
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      KVALAH_CANDIDATE_SHA: ${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.20.0"
+      - name: System WebView dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev
+      - name: Pin Rust toolchains and record revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$KVALAH_CANDIDATE_SHA"
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup toolchain install 1.89.0 --profile minimal
+          rustc +1.100.1 -vV
+      - name: Desktop, Worker, Coordinator and UI tests
+        run: |
+          cargo +1.100.1 test --workspace --locked --manifest-path rust/Cargo.toml
+          cargo +1.100.1 test --workspace --locked --manifest-path rust/ui/Cargo.toml
+          python -m unittest discover -s scripts/tests -p test_native_workspace_package.py
+          bash -n scripts/package-native-workspace-mac.sh
+          bash -n scripts/sign-native-workspace-mac.sh
+          bash -n scripts/owner-sign-native-workspace-mac.sh
+          node --test scripts/lab/registered-storage-evidence.test.mjs
+      - name: QA Runner fixture and compiler checks
+        if: github.ref_name == 'codex/rc24-autonomous-acceptance' || github.ref_name == 'main' || github.ref_name == 'integration/rust-workspace-main-cutover'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            /usr/bin/python3 -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
+            bash -n scripts/lab/macos-qa/Bootstrap.command
+            /usr/bin/python3 -B scripts/lab/macos-qa/qa.py package-runner \
+              --runner-bundle "$RUNNER_TEMP/Kvalah QA Runner.app"
+          else
+            python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
+          fi
+      - name: Verify locked release notices and SBOM
+        if: runner.os != 'Linux' && contains(fromJSON('["codex/rc22-production-acceptance","codex/rc24-autonomous-acceptance","main","integration/rust-workspace-main-cutover"]'), github.ref_name)
+        run: |
+          case "$RUNNER_OS" in
+            Windows) target=x86_64-pc-windows-msvc ;;
+            macOS) target=aarch64-apple-darwin ;;
+          esac
+          stage=$(mktemp -d)
+          registry=$(python -c 'import os,pathlib,sys; root=pathlib.Path(os.environ.get("CARGO_HOME") or pathlib.Path.home()/".cargo")/"registry"/"src"; (registry,)=root.glob("index.crates.io-*"); sys.stdout.write(registry.as_posix())')
+          cargo +1.100.1 tree --locked --manifest-path rust/Cargo.toml -p kvalah-desktop \
+            --target "$target" -e normal,build --prefix none >"$stage/service-graph.txt"
+          cargo +1.100.1 tree --locked --manifest-path rust/ui/Cargo.toml \
+            --target "$target" -e normal,build --prefix none >"$stage/ui-graph.txt"
+          python scripts/collect-native-workspace-notices.py . "$registry" "$stage/notices" \
+            "$stage/service-graph.txt" "$stage/ui-graph.txt"
+          python - "$stage/notices" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          inventory = json.loads((root / "dependencies.json").read_bytes())
+          if inventory["missing_notice_text"]:
+              raise SystemExit("missing required release materials: " + ", ".join(inventory["missing_notice_text"]))
+          sbom_bytes = (root / "SBOM.cdx.json").read_bytes()
+          for document in ("dependencies.json", "SBOM.cdx.json", "THIRD_PARTY_NOTICES.md"):
+              print(document, hashlib.sha256((root / document).read_bytes()).hexdigest())
+          print("SBOM Cargo dependencies:", len(inventory["packages"]))
+          print("SBOM components:", len(json.loads(sbom_bytes)["components"]))
+          PY
+      - name: Existing Node registrations and protected history
+        if: runner.os == 'Windows'
+        run: |
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          python -B scripts/lab/windows-provider-stop.py rust/target/debug/kvalah-desktop.exe public
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-coordinator --example coordinator_lab
+          node rust/tests/rust07final/node-compute-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe node-handoff.json
+          node rust/tests/rust07final/workspace-registered-profile.mjs rust/target/debug/kvalah-desktop.exe public rust/target/debug/examples/coordinator_lab.exe native-profile.json
+      - name: Strict Clippy and verified MSRV
+        run: |
+          cargo +1.100.1 clippy --workspace --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+          cargo +1.100.1 clippy --locked --manifest-path rust/ui/Cargo.toml --all-targets -- -D warnings
+          cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          cargo +1.89.0 check --locked --manifest-path rust/ui/Cargo.toml
+      - name: Release build of the desktop service and Dioxus GUI
+        run: |
+          cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
+          cargo +1.100.1 build --release --locked --manifest-path rust/ui/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows' && always()
+        with:
+          name: windows-profile-verification
+          path: |
+            node-handoff.json
+            native-profile.json
+          if-no-files-found: ignore

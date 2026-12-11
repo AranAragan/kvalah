@@ -5,6 +5,7 @@ import {existsSync} from 'node:fs';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -64,18 +65,18 @@ function mockOllama(){
       res.write(JSON.stringify({message:{content:text}})+'\n');return res.end(JSON.stringify({done:true,done_reason:'stop',eval_count:3,prompt_eval_count:40})+'\n');}
     res.statusCode=404;res.end();});});srv.listen(0,'127.0.0.1',()=>r(srv));});
 }
-test('stdio e2e: real process, context window auto-detected from Ollama /api/show',async()=>{
+test('stdio e2e: real process, context window auto-detected from Ollama /api/show',async(tst)=>{
   const srv=await mockOllama();const root=await workspace(project);
-  const t=new StdioClientTransport({command:process.execPath,args:['mcp/server.mjs'],cwd:new URL('..',import.meta.url).pathname,stderr:'pipe',
+  tst.after(()=>srv.close());
+  const t=new StdioClientTransport({command:process.execPath,args:['mcp/server.mjs'],cwd:fileURLToPath(new URL('..',import.meta.url)),stderr:'pipe',
     env:{...process.env,KVALAH_MODEL:'m',KVALAH_LOCAL_URL:'http://127.0.0.1:'+srv.address().port,KVALAH_WORKSPACE:root,KVALAH_CACHE:'off',KVALAH_STANDALONE:'1'}});
-  const c=new Client({name:'e2e',version:'1'});await c.connect(t);
+  const c=new Client({name:'e2e',version:'1'});tst.after(()=>c.close());await c.connect(t);
   const s=(await call(c,'kvalah_status',{})).structuredContent;
   assert.equal(s.context.ctxTokens,8192);assert.equal(s.context.detected.modelMax,8192);assert.equal(s.kvalah.mode,'standalone');assert.equal(s.health.online,true);
   const d=await call(c,'kvalah_delegate',{kind:'logs',instruction:'errors',paths:['ci.log']});assert.ok(d.structuredContent.findings.length>=2,JSON.stringify(d).slice(0,300));
   assert.equal(d.structuredContent.coverage.ctxTokens,8192);
-  await c.close();srv.close();
 });
-const KHOME=process.env.KVALAH_HOME||'/workspace/kvalah-offload-review/kvalah-main';
+const KHOME=process.env.KVALAH_HOME||fileURLToPath(new URL('../../',import.meta.url));
 test('overlay mode: uses kvalah\'s own providers.mjs/scheduler.mjs/nodes.mjs when available',{skip:!existsSync(KHOME+'/providers.mjs')&&'kvalah checkout not found'},async()=>{
   const k=await loadKvalah({KVALAH_HOME:KHOME});assert.equal(k.mode,'overlay');
   const srv=await mockOllama();const root=await workspace(project);

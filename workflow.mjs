@@ -90,7 +90,7 @@ function editable(buffer,file){
   return info;
 }
 // Writes bytes (or deletes when next===null) with a checkpoint for undo. All file tools end here.
-export async function changeFile(chat,file,content,dataDir,expectedHash,{bytes,root}={}){
+export async function changeFile(chat,file,content,dataDir,expectedHash,{bytes,root,fileOps}={}){
   assertReadyToEdit(chat);
   const beforeBuf=await readExisting(file),before=beforeBuf===null?null:beforeBuf.toString('utf8');
   if(beforeBuf!==null&&!expectedHash)throw Error('Read the full file before replacing it, or use edit_file/apply_patch for exact fragments.');
@@ -102,11 +102,12 @@ export async function changeFile(chat,file,content,dataDir,expectedHash,{bytes,r
   const id=randomUUID(),snapshot={id,file,before,beforeBase64:beforeBuf&&!decodeText(beforeBuf).utf8?beforeBuf.toString('base64'):undefined,deleted:deleting,afterHash:deleting?null:hash(nextBuf),created:Date.now()};
   const store=path.join(dataDir,'checkpoints');await fs.mkdir(store,{recursive:true});
   await fs.writeFile(path.join(store,id+'.json'),JSON.stringify(snapshot),{flag:'wx'});
-  if(!deleting)await fs.mkdir(path.dirname(file),{recursive:true});
+  if(!deleting&&!fileOps)await fs.mkdir(path.dirname(file),{recursive:true});
   if(await canonicalPath(file)!==file)throw Error('Target path changed during edit.');
   const current=await readExisting(file);
   if(!(current===null&&beforeBuf===null)&&!(current&&beforeBuf&&current.equals(beforeBuf)))throw Error('Concurrent file change detected. Nothing was overwritten.');
-  if(deleting)await fs.unlink(file);else await fs.writeFile(file,nextBuf);
+  if(fileOps)await fileOps.change(file,beforeBuf===null?null:hash(beforeBuf),nextBuf);
+  else if(deleting)await fs.unlink(file);else await fs.writeFile(file,nextBuf);
   dirty(chat,(deleting?'File deleted: ':'File changed: ')+file);
   const label=root&&contains(root,file)?path.relative(root,file).split(path.sep).join('/'):path.basename(file);
   const diff=diffText(before===null?null:toLF(before),deleting?null:toLF(nextBuf.toString('utf8')),label);
@@ -115,26 +116,26 @@ export async function changeFile(chat,file,content,dataDir,expectedHash,{bytes,r
   await saveWorkflow(chat);return {saved:file,deleted:deleting||undefined,bytes:nextBuf?.length||0,hash:change.hash,changeId:id,diff:change.diff,...change.stats};
 }
 // Full replacement keeps the file's BOM and line endings.
-export async function writeFile(chat,file,content,dataDir,expectedHash,root){
+export async function writeFile(chat,file,content,dataDir,expectedHash,root,fileOps){
   const beforeBuf=await readExisting(file);
   const info=beforeBuf?editable(beforeBuf,file):{bom:false,eol:/\r\n/.test(content)?'\r\n':'\n'};
-  return changeFile(chat,file,'',dataDir,expectedHash,{bytes:encodeText(toLF(content),info),root});
+  return changeFile(chat,file,'',dataDir,expectedHash,{bytes:encodeText(toLF(content),info),root,fileOps});
 }
-export async function editFile(chat,file,args,dataDir,root){
+export async function editFile(chat,file,args,dataDir,root,fileOps){
   const beforeBuf=await fs.readFile(file),info=editable(beforeBuf,file);
   const {content,count,strategy}=replaceFragment(info.text,args.old_text,args.new_text,args.replace_all===true);
-  const result=await changeFile(chat,file,'',dataDir,args.expectedHash||hash(beforeBuf),{bytes:encodeText(content,info),root});
+  const result=await changeFile(chat,file,'',dataDir,args.expectedHash||hash(beforeBuf),{bytes:encodeText(content,info),root,fileOps});
   return {...result,replacements:count,match:strategy};
 }
-export async function appendFile(chat,file,text,dataDir,root){
+export async function appendFile(chat,file,text,dataDir,root,fileOps){
   const beforeBuf=await readExisting(file);
   const info=beforeBuf?editable(beforeBuf,file):{text:'',bom:false,eol:/\r\n/.test(text)?'\r\n':'\n'};
   const joined=info.text+(info.text&&!info.text.endsWith('\n')&&!toLF(text).startsWith('\n')?'\n':'')+toLF(text);
-  const result=await changeFile(chat,file,'',dataDir,beforeBuf?hash(beforeBuf):undefined,{bytes:encodeText(joined,info),root});
+  const result=await changeFile(chat,file,'',dataDir,beforeBuf?hash(beforeBuf):undefined,{bytes:encodeText(joined,info),root,fileOps});
   return {...result,diff:undefined,appended:Buffer.byteLength(text),totalLines:joined.split('\n').length};
 }
 // ops: parsed patch operations with absolute paths already permission-checked (path, moveTo).
-export async function applyPatch(chat,ops,dataDir,root){
+export async function applyPatch(chat,ops,dataDir,root,fileOps){
   assertReadyToEdit(chat);
   const plan=[];
   for(const op of ops){
@@ -149,19 +150,22 @@ export async function applyPatch(chat,ops,dataDir,root){
   }
   const results=[];
   for(const step of plan){
-    const r=step.delete?await changeFile(chat,step.file,null,dataDir,step.expected,{root}):await changeFile(chat,step.file,'',dataDir,step.expected,{bytes:step.bytes,root});
+    const r=step.delete?await changeFile(chat,step.file,null,dataDir,step.expected,{root,fileOps}):await changeFile(chat,step.file,'',dataDir,step.expected,{bytes:step.bytes,root,fileOps});
     results.push({path:step.file,deleted:r.deleted,unchanged:r.unchanged,changeId:r.changeId,added:r.added,removed:r.removed,diff:r.diff});
   }
   return {applied:results.length,files:results};
 }
-export async function undoChange(chat,id,dataDir){
+export async function undoChange(chat,id,dataDir,fileOps){
   const change=chat.workflow?.changes.find(c=>c.id===id&&!c.undone);if(!change)throw Error('Change not found.');
   const snapshot=JSON.parse(await fs.readFile(path.join(dataDir,'checkpoints',change.id+'.json'),'utf8'));
   if(await canonicalPath(snapshot.file)!==snapshot.file)throw Error('Path changed; automatic undo refused.');
   const current=await readExisting(snapshot.file);
   if(snapshot.deleted){if(current!==null)throw Error('A file was created at this path after deletion. Undo refused to preserve newer work.');}
   else if(current===null||hash(current)!==snapshot.afterHash)throw Error('File was modified after this change. Undo refused to preserve newer work.');
-  if(snapshot.before===null)await fs.unlink(snapshot.file);
+  if(fileOps){
+    const bytes=snapshot.before===null?null:snapshot.beforeBase64?Buffer.from(snapshot.beforeBase64,'base64'):Buffer.from(snapshot.before,'utf8');
+    await fileOps.change(snapshot.file,snapshot.afterHash,bytes);
+  }else if(snapshot.before===null)await fs.unlink(snapshot.file);
   else{await fs.mkdir(path.dirname(snapshot.file),{recursive:true});await fs.writeFile(snapshot.file,snapshot.beforeBase64?Buffer.from(snapshot.beforeBase64,'base64'):snapshot.before,snapshot.beforeBase64?undefined:'utf8');}
   change.undone=true;dirty(chat,'Restored file: '+snapshot.file);await saveWorkflow(chat);return {restored:snapshot.file};
 }

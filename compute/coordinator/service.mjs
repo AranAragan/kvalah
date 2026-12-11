@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite';
 // Coordinator service: owns the coordinator state machine, the HTTPS server, the periodic tick, the
 // trusted evaluator and administrator operations (dataset import, model registration, pairing, reports).
 // Used by the desktop compute host and by the headless CLI. Admin methods are only reachable in-process.
@@ -21,6 +22,10 @@ import {researchProvenance,verifyLocalConversion} from '../mlx-conversion.mjs';
 import {MAX_FILE_EXPERT_BYTES,normalizeExpert,openFusion,verifyEnvelope} from '../fusion/registry.mjs';
 import {createGrantStore} from '../fusion/provision.mjs';
 import {createFusionQueue} from '../fusion/queue.mjs';
+import {createRenewJournal} from '../fusion/renew-diagnostics.mjs';
+import {assertLoadedRuntime,checkedRuntimeProbe} from '../fusion/runtime-evidence.mjs';
+import {createEvaluationQueue} from '../fusion/evaluation-queue.mjs';
+import {createEvaluationService} from '../fusion/evaluation-service.mjs';
 import {createDiskUploads} from '../fusion/upload.mjs';
 import {detectBase,selectExpertConfiguration} from '../fusion/builder.mjs';
 import {fusionEligibility} from '../fusion/eligibility.mjs';
@@ -39,9 +44,10 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   fs.mkdirSync(dir,{recursive:true});
   let server=null,timer=null,bind=null,cert=null,evalBusy=false,closed=false,fusionRegistry=null,fusionQueue=null,fusionJobs=null,fusionUploads=null,fusionEvalBusy=false,fusionRetryAt=0;
   let compositionTask=null,compositionRetryAt=0;
+  let evaluationQueue=null,evaluationService=null;
   const fusionDir=path.join(dir,'..','fusion');
   function claimFusion(dev,body){
-    if(!fs.existsSync(path.join(fusionDir,'production-work')))return {task:null};
+    if(!fs.existsSync(path.join(fusionDir,'production-work'))||evaluationQueue?.active(dev))return {task:null};
     const result=managed().claim(dev,body);
     if(!result.task||body.storage_downloads!==true)return result;
     try{
@@ -60,13 +66,23 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   function managed(){
     if(fusionQueue)return fusionQueue;
     fusionRegistry??=openFusion(fusionDir);
-    fusionQueue=createFusionQueue(fusionRegistry,{now,devices:()=>coord.listDevices(),verifiedCalibration,readTrain:(id,digest,offset,count)=>{
+    fusionQueue=createFusionQueue(fusionRegistry,{now,devices:()=>coord.listDevices(),authDevice:coord.authDevice,verifiedCalibration,readTrain:(id,digest,offset,count)=>{
       const m=coord.datasetManifest(id);
       if(hashJSON(m)!==digest||!m.group_audit)fail('DATASET_INVALID','pinned Fusion Train manifest has changed');
       return readDatasetSplit(m,'train',offset,count);
     }});
     fusionJobs=compositionJobs(fusionRegistry,now);
     return fusionQueue;
+  }
+  function remoteEvaluation(){
+    if(evaluationQueue)return evaluationQueue;
+    fusionRegistry??=openFusion(fusionDir);
+    const fusionHasLeases=()=>!!fusionRegistry.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leases'").get();
+    evaluationQueue=createEvaluationQueue(fusionRegistry,{now,devices:()=>coord.listDevices(),authDevice:coord.authDevice,trainingBusy:device=>
+      (fusionHasLeases()&&!!fusionRegistry.db.prepare("SELECT 1 FROM leases WHERE device=? AND state='leased' AND expiry>?").get(device,now()))||
+      !!coord.db.prepare("SELECT 1 FROM tasks WHERE device_id=? AND state='leased' AND lease_expires_at>?").get(device,now())});
+    evaluationService=createEvaluationService({coord,registry:fusionRegistry,queue:evaluationQueue,readDatasetSplit,localEvaluator:evaluator,requireRuntime:true});
+    return evaluationQueue;
   }
   function workUploads(){
     return fusionUploads??=createDiskUploads(path.join(fusionDir,'uploads'),{quotaBytes:fusionQuotaBytes,maxArtifact:MAX_FILE_EXPERT_BYTES+1024**2,
@@ -172,12 +188,32 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
       begin:(...args)=>workUploads().begin(...args),put:(...args)=>workUploads().put(...args),complete:(...args)=>workUploads().complete(...args)
     }:null;
     if(fusionWork&&fs.existsSync(path.join(fusionDir,'production-work')))managed();
-    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork});
+    const fusionEvaluation=fusionWork?remoteEvaluation():null;
+    function profileBoundaryOther(device){
+      const dbPath=path.join(fusionDir,'fusion.sqlite');
+      const opened=!fusionRegistry&&fs.existsSync(dbPath)?new DatabaseSync(dbPath,{readOnly:true}):null;
+      const database=fusionRegistry?.db??opened;
+      const blocked=[];
+      try{
+        const table=name=>database?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+        if(table('leases')&&database.prepare("SELECT 1 FROM leases WHERE device=? AND state IN ('leased','accepted') LIMIT 1").get(device))
+          blocked.push('fusion_lease');
+        if(table('fusion_evaluation_leases_v1')&&database.prepare("SELECT 1 FROM fusion_evaluation_leases_v1 WHERE device=? AND status='LEASED' LIMIT 1").get(device))
+          blocked.push('evaluation_lease');
+        if(/^[a-zA-Z0-9_-]{1,128}$/.test(device)&&fs.existsSync(path.join(fusionDir,'grants',device+'.json')))
+          blocked.push('legacy_fusion_grant');
+        return blocked;
+      }finally{opened?.close();}
+    }
+    const srv=createApi(coord,{cert:cert.cert,key:cert.key,now,log,fusion,fusionWork,fusionEvaluation,profileBoundaryOther,
+      renewLog:createRenewJournal(path.join(dir,'fusion-renew.jsonl')),connectionLog:createRenewJournal(path.join(dir,'worker-connection.jsonl'))});
     await new Promise((resolve,reject)=>{srv.once('error',reject);srv.listen(port,bindIp,()=>{srv.off('error',reject);resolve();});}).catch(e=>{
       fail('UNAVAILABLE',e.code==='EADDRINUSE'?`port ${port} is already in use on ${bindIp}`:'cannot listen: '+e.message);});
     server=srv;bind={ip:bindIp,port:srv.address().port};
     timer=setInterval(()=>{try{
       coord.tick();
+      fusionQueue?.tick();
+      fusionEvaluation?.tick();
       void runFusionEvaluation().catch(e=>log('Fusion evaluation: '+e.message));
       if(!compositionTask&&!fusionEvalBusy){
         compositionTask=runCompositionJob().catch(e=>log('Fusion composition: '+e.message)).finally(()=>{compositionTask=null;});
@@ -277,7 +313,8 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     if(!dataset?.group_audited||!dataset.license)fail('DATASET_REQUIRED','registered audited Train and Validation are required');
     const queue=managed(),expert=fusionRegistry.get(input.expert_id);
     if(dataset.manifest_hash!==expert.dataset_sha256)fail('DATASET_INVALID','dataset was not pinned to this expert');
-    if(!Array.isArray(input.devices)||input.devices.some(id=>!coord.listDevices().some(d=>d.id===id&&d.state==='active')))
+    const approvedDevices=coord.listDevices().filter(d=>d.state==='active');
+    if(!Array.isArray(input.devices)||input.devices.some(id=>!approvedDevices.some(d=>d.id===id)))
       fail('NOT_FOUND','assigned Fusion device is not approved');
     const m=coord.datasetManifest(dataset.id);
     const model=detectBase({...rt,architecture_ok:true});
@@ -286,6 +323,10 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
       .map(v=>({backend:'mlx',digest:v.files_digest}));
     return {queue,manifest:m,expert,options:{expertId:expert.id,dataset:dataset.id,trainCount:m.split_counts.train,
       devices:input.devices,quorum:input.quorum,modelDigest:rt.files_digest,backend:rt.backend,modelVariants:variants,
+      controlled:input.devices.length>0,requireRuntime:rt.backend!=='torch-cpu-test'||input.require_runtime===true||
+        (input.devices.length>0&&input.devices.every(id=>approvedDevices.find(d=>d.id===id)?.capabilities?.fusion_reliable_v1===true)),
+      allowWaiting:input.allow_waiting===true,
+      previewId:input.preview_id,previewHash:input.preview_sha256,
       maxLength:m.max_length,modelLayout,schedule:{rounds:input.rounds,epochs:input.epochs,tokenBudget:input.supervised_token_budget,sampling:input.sampling,
         adaptive:input.adaptive_steps,partition:input.partition}}};
   }
@@ -334,39 +375,54 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     fs.writeFileSync(path.join(fusionDir,'production-work'),'1\n',{mode:0o600});
     return result;
   }
-  async function evaluateExpertVersion({id,version}){
-    if(typeof id!=='string'||!Number.isSafeInteger(version)||version<1)fail('INVALID_SCHEMA','choose a stored expert version');
+  async function evaluateExpertVersion({id,version,split='validation'}){
+    if(typeof id!=='string'||!Number.isSafeInteger(version)||version<1||!['validation','test'].includes(split))fail('INVALID_SCHEMA','choose a stored expert version and evaluation split');
     if(evalBusy||fusionEvalBusy||closed)fail('PAUSED','the trusted runtime already has an active operation');
     if(!canRunHeavy().run)fail('PAUSED','the local resource policy paused Fusion Validation');
     managed();
     const e=fusionRegistry.get(id,version),rt=evaluator();
     if(!rt?.python||!rt.files_digest)fail('RUNTIME_REQUIRED','configure a verified local evaluator');
+    const expectedRuntime=rt.runtime_check?.evidence;
+    if(split==='test'&&(!['cuda','torch-cpu-test'].includes(rt.backend)||!expectedRuntime))fail('RUNTIME_REQUIRED','Test requires a verified local CUDA evaluator');
     const compatible=rt.backend==='mlx'?coord.variants().some(v=>v.variant_id==='mlx-4bit'&&v.files_digest===rt.files_digest&&
       researchProvenance(v)&&v.manifest.local_conversion.source.revision===e.base.revision):rt.files_digest===e.base.backbone_sha256;
     if(!compatible)fail('MODEL_UNVERIFIED','the selected evaluator does not match the expert source');
     const dataset=coord.listDatasets().find(d=>d.manifest_hash===e.dataset_sha256&&d.group_audited&&d.license);
-    if(!dataset)fail('DATASET_REQUIRED','the pinned audited Validation split is unavailable');
+    if(!dataset)fail('DATASET_REQUIRED','the pinned audited dataset is unavailable');
     const manifest=coord.datasetManifest(dataset.id);
-    const archived=readDatasetSplit(manifest,'validation',0,4096).map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}));
+    const count=manifest.split_counts?.[split];
+    if(!Number.isSafeInteger(count)||count<1||count>4096)fail('DATASET_REQUIRED','the pinned evaluation split is empty or exceeds the row limit');
+    const archived=readDatasetSplit(manifest,split,0,count+1).map(r=>({input_ids:r.input_ids,target_mask:r.target_mask}));
     const tokens=archived.reduce((sum,row)=>sum+row.target_mask.slice(1).filter(Boolean).length,0);
-    if(!tokens)fail('DATASET_REQUIRED','the pinned Validation split is empty');
-    const raw=Buffer.from(canonicalJSON({split:'validation',rows:archived}));
-    if(raw.length>16*1024**2)fail('TOO_LARGE','Fusion Validation shard is too large');
+    if(!tokens||archived.length!==count||tokens!==manifest.tokens_by_split?.[split]?.supervised)fail('TOKEN_MISMATCH','the pinned evaluation split differs from its manifest');
+    const raw=Buffer.from(canonicalJSON({split,rows:archived}));
+    if(raw.length>16*1024**2)fail('TOO_LARGE','Fusion evaluation shard is too large');
     const sha=sha256(raw),inner=e.tensors.find(t=>t.name.endsWith('.gate.weight'));
     fusionEvalBusy=true;
     let d;
     try{
       d=fs.mkdtempSync(path.join(work,'fusion-history-'));
-      const rows=path.join(d,'validation.json');fs.writeFileSync(rows,raw);
-      const result=await withSidecar(rt,sc=>sc.call('fusion_evaluate',{backend:rt.backend,model_files_digest:rt.files_digest,
+      const rows=path.join(d,`${split}.json`);fs.writeFileSync(rows,raw);
+      const started=performance.now();
+      const assignment=split==='test'?fusionRegistry.signed({kind:'local-evaluation-only',id:randomUUID(),split,expert_id:id,expert_version:version,
+        dataset_manifest_sha256:dataset.manifest_hash,rows_sha256:sha,model_sha256:rt.files_digest,checkpoint_sha256:e.checkpoint.hash,
+        schema_sha256:e.schema_sha256,context:manifest.max_length,expected_rows:count,expected_tokens:tokens,runtime_evidence:expectedRuntime}):null;
+      let loaded;
+      const result=await withSidecar(rt,async sc=>{
+        if(assignment)loaded=assertLoadedRuntime(checkedRuntimeProbe(await sc.call('probe',{backend:rt.backend}).promise,rt),expectedRuntime);
+        return sc.call('fusion_evaluate',{backend:rt.backend,model_files_digest:rt.files_digest,split,
         expert:{key:e.key,kind:e.kind,layers:e.layers,rank:e.rank,alpha:e.alpha,intermediate:inner?.shape[0]??null,training_mode:inner?.trainable===false?'down':'full'},
         checkpoint_sha256:e.checkpoint.hash,rows_sha256:sha,max_length:manifest.max_length,
-        paths:{model_dir:rt.model_dir,rows,checkpoint:fusionRegistry.weightFile(e.checkpoint.hash)}}).promise,{heavy:true});
+        paths:{model_dir:rt.model_dir,rows,checkpoint:fusionRegistry.weightFile(e.checkpoint.hash)}}).promise;
+      },{heavy:true});
       for(const value of [result.candidate,result.control]){
         if(value?.tokens!==tokens)fail('TOKEN_MISMATCH','historical Validation token count changed');
         if(!Number.isFinite(value.nll_sum)||value.nll_sum<=0||!Number.isSafeInteger(value.correct)||value.correct<0||value.correct>tokens)
           fail('NONFINITE','invalid historical Validation result');
       }
+      if(assignment)return fusionRegistry.recordTestMeasurement(id,version,assignment,{split,rows_sha256:sha,checkpoint_sha256:e.checkpoint.hash,
+        model_sha256:rt.files_digest,backend:rt.backend,runtime:loaded,rows:count,tokens,nll:result.candidate.nll_sum/tokens,
+        summed_nll:result.candidate.nll_sum,accuracy:result.candidate.correct/tokens,control_nll:result.control.nll_sum/tokens,elapsed_ms:performance.now()-started});
       return fusionRegistry.recordMeasurement(id,version,{validation_sha256:sha,checkpoint_sha256:e.checkpoint.hash,model_sha256:rt.files_digest,
         runtime:rt.runtime??null,backend:rt.backend,tokens,nll:result.candidate.nll_sum/tokens,accuracy:result.candidate.correct/tokens,
         control_nll:result.control.nll_sum/tokens});
@@ -533,9 +589,24 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
   }
   return {coord,start,stop,info,createPairing,verifyModel,registerModel,checkProvenance,importMlxConversion,importDataset,evaluate,
     startFusion,previewFusion,recommendFusion,evaluateExpertVersion,fusionRuns:()=>fusionQueue?.list()??[],controlFusion:(id,action)=>managed().control(id,action),
+    controlFusionAssignment:({kind,id,device,action})=>{
+      if(!['training','evaluation'].includes(kind))fail('INVALID_SCHEMA','invalid Fusion assignment kind');
+      return (kind==='training'?managed():remoteEvaluation()).controlAssignment(id,device,action);
+    },
+    exportFusionTraining:({id})=>managed().exportEvidence(id),
+    exportFusionTest:({id})=>{managed();return fusionRegistry.exportTestMeasurement(id);},
     fusionMemoryProfiles:()=>fusionQueue?.memoryProfiles()??[],
     fusionMemoryCalibrations:()=>fusionQueue?.memoryCalibrations()??[],
     trustFusionMemoryCalibration:({id,trusted})=>managed().trustMemoryCalibration(id,trusted),
+    remoteEvaluationState(){const queue=remoteEvaluation();return {...evaluationService.inputs(),runs:queue.list(),calibrations:queue.calibrations()};},
+    remoteEvaluationPreview(input){remoteEvaluation();return evaluationService.preview(input);},
+    remoteEvaluationStart(input){
+      if(!info().running||!isPrivateV4(bind.ip))fail('UNAVAILABLE','start a private Compute coordinator first');
+      remoteEvaluation();return evaluationService.start(input);
+    },
+    remoteEvaluationCancel:({id})=>remoteEvaluation().cancel(id),
+    remoteEvaluationExport:({id})=>remoteEvaluation().export(id),
+    remoteEvaluationTrust:({id,trusted})=>remoteEvaluation().trust(id,trusted),
     evaluateComposition(input){
       if((input.router_mode!==undefined&&!['uniform','token'].includes(input.router_mode))||
         (input.fit_loop!==undefined&&typeof input.fit_loop!=='boolean'))fail('INVALID_SCHEMA','invalid composition stage');

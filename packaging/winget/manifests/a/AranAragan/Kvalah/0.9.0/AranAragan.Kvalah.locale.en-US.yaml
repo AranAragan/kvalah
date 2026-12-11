@@ -10,7 +10,7 @@ Author: Enver Abdullaev
 PackageName: kvalah
 PackageUrl: https://github.com/AranAragan/kvalah
 License: MIT
-LicenseUrl: https://github.com/AranAragan/kvalah/blob/main/LICENSE
+LicenseUrl: https://github.com/AranAragan/kvalah/blob/v0.9.0/LICENSE
 ShortDescription: Reliable local coding agent for open models on a single home GPU.
 Description: |-
   kvalah is a desktop coding agent for open-weight models (7–32B) served by Ollama, LM Studio,

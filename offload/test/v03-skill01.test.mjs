@@ -30,9 +30,15 @@ test('SKILL-01: limits, quoteVerified, coverage, retry-once fallback and the MCP
 
 test('SKILL-01: the skill folder ships text only, no secrets or binaries', async()=>{
   const walk=async d=>{const out=[];for(const e of await readdir(d,{withFileTypes:true})){const p=new URL(e.name+(e.isDirectory()?'/':''),d);if(e.isDirectory())out.push(...await walk(p));else out.push(p);}return out;};
+  const historicalLicense=new URL('LICENSE-MIT',dir);
   for(const f of await walk(dir)){
-    assert.match(f.pathname,/\.(md|txt)$|LICENSE$/,'unexpected file type: '+f.pathname);
-    const t=await readFile(f);assert.ok(!t.includes(0),'binary: '+f.pathname);
+    const t=await readFile(f);
+    if(f.href===historicalLicense.href){
+      assert.deepEqual(t,await readFile(new URL('../LICENSE-MIT',dir)));
+    }else{
+      assert.match(f.pathname,/\.(md|txt)$|LICENSE$/,'unexpected file type: '+f.pathname);
+    }
+    assert.ok(!t.includes(0),'binary: '+f.pathname);
     assert.deepEqual(scanSecrets(t.toString('utf8')).filter(x=>x.type!=='sensitive-assignment'),[],'secret-like content: '+f.pathname);
     assert.ok((await stat(f)).size<20000);
   }

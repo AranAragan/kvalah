@@ -26,6 +26,31 @@ Node.js 22+ is required. No build step: the app runs straight from the sources.
 | `test/` | tests |
 | `electron-builder.cjs`, `packaging/`, `bucket/`, `.github/workflows/` | packaging, signing, package managers, CI/release |
 
+## Contribution licensing
+
+These terms apply only to original contributions that you explicitly submit
+for inclusion in Kvalah under these terms after their publication. They do
+not change the terms of earlier contributions.
+
+You retain ownership of your original contribution. By submitting a
+contribution and affirming the contribution notice, you grant Enver Abdullaev
+a perpetual, worldwide, non-exclusive, irrevocable, royalty-free license to
+use, reproduce, modify, prepare derivative works from, distribute and
+sublicense your contribution under any license, including proprietary and
+commercial licenses.
+
+You represent that you have authority to grant these permissions. If your
+employer or another party owns relevant rights, obtain its authorization
+before submitting. Identify included third-party material and its applicable
+license. Do not submit third-party material under this grant unless you have
+authority to do so; its existing license remains applicable.
+
+Affirm the contribution notice in the pull request template, or include the
+same affirmation with a patch submitted through another channel. Maintainers
+must obtain that affirmation before accepting a new external contribution.
+Submitting a contribution does not guarantee acceptance. See
+[LICENSE](LICENSE) and [the licensing policy](docs/LICENSING.md).
+
 ## Pull requests
 
 - One topic per PR; describe what changed and how you tested it (model + server if it is agent behaviour).

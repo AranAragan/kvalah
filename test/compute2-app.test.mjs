@@ -12,7 +12,7 @@ const PY=['torch','transformers','tokenizers','safetensors','numpy'];
 const freePort=()=>new Promise(r=>{const s=net.createServer().listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p));});});
 async function startApp(extraEnv={}){
   const data=tmp('kc-app-'),port=await freePort();
-  const child=spawn(process.execPath,[path.join(ROOT,'server.mjs')],{env:{...process.env,LOCAL_CODEX_DATA:data,LOCAL_CODEX_PORT:String(port),KVALAH_WORKSPACE:data,OLLAMA_URL:'http://127.0.0.1:9',KVALAH_COMPUTE_TEST:'1',...extraEnv},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,[path.join(ROOT,'server.mjs')],{env:{...process.env,KVALAH_DATA_DIR:data,KVALAH_PORT:String(port),KVALAH_WORKSPACE:data,OLLAMA_URL:'http://127.0.0.1:9',KVALAH_COMPUTE_TEST:'1',...extraEnv},stdio:['ignore','pipe','pipe']});
   let out='';child.stdout.on('data',d=>out+=d);child.stderr.on('data',d=>out+=d);
   for(let i=0;i<100&&!/token=([0-9a-f]+)/.test(out);i++)await new Promise(r=>setTimeout(r,100));
   const token=/token=([0-9a-f]+)/.exec(out)?.[1];assert.ok(token,'server printed its URL: '+out.slice(-500));

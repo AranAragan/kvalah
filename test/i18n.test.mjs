@@ -46,14 +46,22 @@ test('all keys used in code exist, and every dictionary key is used',()=>{
   add(/\bt\('([\w.]+)'/g,read('updater.cjs')); // macOS administrator prompt
   const desktop=read('desktop.cjs');add(/\bL\('([\w.]+)'/g,desktop);add(/L\([^()]*?\?'([\w.]+)':'([\w.]+)'/g,desktop);
   for(const m of (app+server+desktop).matchAll(/\?'([a-z]\w*\.[\w.]+)':'([a-z]\w*\.[\w.]+)'/g)){used.add(m[1]);used.add(m[2]);}
+  // The native HTTP server shares this catalog with Node and the renderer.
+  for(const [,key] of read('rust/apps/kvalah-desktop/src/http/mod.rs').matchAll(/"(srv\.[\w.]+)"/g)){
+    if(Object.hasOwn(en,key))used.add(key);
+  }
   // Keys built from a prefix at runtime.
+  const research=read('rust/apps/kvalah-desktop/src/http/compute.rs');
+  const labelKeys=research.match(/pub\(super\) async fn research_view[\s\S]*?let labels = \[([^\]]+)\]/)?.[1];
+  assert.ok(labelKeys,'Native research labels have a declared set');
+  for(const [,key] of labelKeys.matchAll(/"([a-z]+)"/g))used.add('ustar.'+key);
   const tools=JSON.parse(app.match(/const TOOL_NAMES=(\[[^\]]+\])/)[1].replace(/'/g,'"'));
   for(const name of tools)used.add('tool.'+name);
   for(const p of ['inspect','implement','verified','blocked','completed'])used.add('phase.'+p);
   for(const r of ['awaiting_verification','step_limit','repeated_error','denied','length','completed'])used.add('done.'+r);
   for(const m of ['ask','auto','full'])used.add('approvalHint.'+m);
   used.add('lang.name');
-  const missing=[...used].filter(k=>en[k]===undefined&&!k.endsWith('.')&&k!=='chat.json'&&/\./.test(k)&&!/^(kvalah|local-codex|window|data\.)/.test(k));
+  const missing=[...used].filter(k=>en[k]===undefined&&!k.endsWith('.')&&k!=='chat.json'&&/\./.test(k)&&!/^(kvalah|workspace-pref|window|data\.)/.test(k));
   assert.deepEqual(missing,[],'keys used in code but missing in dictionaries');
   const unused=Object.keys(en).filter(k=>!used.has(k));
   assert.deepEqual(unused,[],'dictionary keys never used');

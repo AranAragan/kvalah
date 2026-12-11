@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "stage": "RUST-05",
+  "baseline": {
+    "source": "cc17fae249171eb9242d8034e9f9f2b3afb3fe4b",
+    "tree": "3762799fdb68b76691ebac2ebfd41a7ddde567a0",
+    "lock_sha256": "5d25ae870dfdc474cd49e60e8507eb33c2bce083c7bd077aec8933c0ed8fef07",
+    "node_oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+    "evidence": "a3826eaf287928d602b1f74b15dd23cfec9d45853df763193bd18856bc79d3fb"
+  },
+  "statuses": [
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "INCONCLUSIVE",
+    "NOT RUN"
+  ],
+  "pass": "All 24 required groups pass on a pinned candidate before RUST-06 implementation. Optional timing and production readiness remain separately measured.",
+  "groups": [
+    {
+      "id": 1,
+      "test": "worker-lifecycle",
+      "expect": "Run the isolated Worker through start, probe, idle, claimed work, delivery and stop. Status and authenticated heartbeat remain available during slow Python import. One instance owns one heartbeat and one recovery loop.",
+      "required": true
+    },
+    {
+      "id": 2,
+      "test": "identity",
+      "expect": "Pair with both Coordinator variants using the legacy one-time HMAC and Ed25519 wire contract. Restore the recorded endpoint, pin, project and same Worker public identity. Reject mismatched keys, pins, challenge or code.",
+      "required": true
+    },
+    {
+      "id": 3,
+      "test": "session-recovery",
+      "expect": "Interrupt the Coordinator and exercise SESSION_REQUIRED recovery, CLOCK_SKEW resync and deterministic, bounded retries. A superseded or revoked registration stops work and does not steal a session back.",
+      "required": true
+    },
+    {
+      "id": 4,
+      "test": "heartbeat",
+      "expect": "Verify exact current-session KC2 heartbeat at the negotiated 10-second cadence over the corrected Rust TLS listener. Cover idle socket retirement, freshness, no duplicate heartbeat loops, and an active data transfer.",
+      "required": true
+    },
+    {
+      "id": 5,
+      "test": "claim-renew",
+      "expect": "Use the native Worker and oracle over authenticated HTTPS. Verify claim, resumptions, prepare/compute/upload renew and progress, plus separation of control and transfer channels.",
+      "required": true
+    },
+    {
+      "id": 6,
+      "test": "lease-fencing",
+      "expect": "Prove a stale or expired lease cannot acquire another compute permit or deliver new effects. Same-owner replacement can reconcile already accepted results. No runtime or scope change can reuse an old permit.",
+      "required": true
+    },
+    {
+      "id": 7,
+      "test": "governor-integration",
+      "expect": "Drive real Python permit boundaries with synthetic sensors and local policy. Test disabled, local/admin pause, offline, memory, thermal, battery, CPU and GPU budgets, bounded throttle and recovery. Physical CUDA/MLX remain NOT RUN.",
+      "required": true
+    },
+    {
+      "id": 8,
+      "test": "resource-broker",
+      "expect": "Use one logical authority for typed Training, Evaluation, Local/Distributed/Hybrid Inference, Agent, Offload, Model Loading and Model Transfer. Verify budgets and the Training/Inference and Evaluation/Offload handoff only after actual quiescence.",
+      "required": true
+    },
+    {
+      "id": 9,
+      "test": "python-supervision",
+      "expect": "Exercise real supervised CPU/mock Sidecar, cancellation, owner exit and native abrupt termination. Record whether process tree/stdio cleanup is proven per platform and keep a production blocker for any unclosed R-19 or R-29 mechanism.",
+      "required": true
+    },
+    {
+      "id": 10,
+      "test": "cancellation",
+      "expect": "Cancel before and during compute/transfers, ensure no further permits, stop/reap owned children and preserve persisted results. Exercise shutdown races without touching unrelated processes.",
+      "required": true
+    },
+    {
+      "id": 11,
+      "test": "artifact-verification",
+      "expect": "Verify signed assignment, local profile, paths, SHA-256, size, Safetensors, Frozen A, row IDs, mask checksum and target token count before permit. Reject substitutions before Sidecar work.",
+      "required": true
+    },
+    {
+      "id": 12,
+      "test": "durable-outbox",
+      "expect": "Save original payload and signed assignment with exact byte length, token counts and stable idempotency key before declaring. Inject interruption before/after durable publication and verify reopen, corrupt-data handling and Node-compatible metadata.",
+      "required": true
+    },
+    {
+      "id": 13,
+      "test": "result-delivery",
+      "expect": "Validate exact metadata and use legacy content and chunked upload with partial resume. Exercise lost/duplicate ACK, accepted/committed separation and comparison of durable SHA-256 against remote status.",
+      "required": true
+    },
+    {
+      "id": 14,
+      "test": "restart-recovery",
+      "expect": "Restart Coordinator and Worker during an isolated run. Test interrupted upload/renew, session restoration, no retraining when valid outbox exists, and terminal expiry or retry according to the legacy contract.",
+      "required": true
+    },
+    {
+      "id": 15,
+      "test": "zero-duplicate-effects",
+      "expect": "Prove zero duplicate active assignments caused by retries and zero duplicate accepted or committed effect. Check Train cursor before and after commit and verify old telemetry does not overwrite newer observations.",
+      "required": true
+    },
+    {
+      "id": 16,
+      "test": "runtime-parity",
+      "expect": "Verify pinned Node/Python Runtime Identity and fingerprint for Windows CUDA, Darwin MLX and Linux CPU metadata. Include stale, package mutation, CRLF/LF, Unicode and interpreter/model mismatch. No physical inference/training claims.",
+      "required": true
+    },
+    {
+      "id": 17,
+      "test": "security",
+      "expect": "Retain STRICT-BASE64-01 and exact signatures. Test closed task and secret scopes, TLS pin, KC2, artifact and body bounds, durable replay, dependency audit and synthetic-only public fixtures.",
+      "required": true
+    },
+    {
+      "id": 18,
+      "test": "mixed-matrix",
+      "expect": "Run the unmodified Node Worker and real Rust Worker against both pinned Node and Rust Coordinators on all three native CI targets. Use CPU/mock Python and demonstrate restart, renew, exact uploads and cursor integrity per pairing.",
+      "required": true
+    },
+    {
+      "id": 19,
+      "test": "historical-integrity",
+      "expect": "Independently verify accepted RUST-03/04 bundle; compare original historical archives, required checkpoint bytes and Frozen A before and after RUST-05. Store only safe hashes or local evidence.",
+      "required": true
+    },
+    {
+      "id": 20,
+      "test": "previous-regressions",
+      "expect": "Run approved RUST-01–04 golden, security, transport, Python, storage, coordinator, scheduler and governor matrices with unchanged Node oracle/Sidecar. Record all suite outputs and provenance.",
+      "required": true
+    },
+    {
+      "id": 21,
+      "test": "windows-native",
+      "expect": "Run native Windows x64 MSVC integrated regression and Rust 1.89.0 locked build/test. Require final SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 22,
+      "test": "linux-native",
+      "expect": "Run Linux x64 GNU integrated regression and Rust 1.89.0 locked build/test. Require final SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 23,
+      "test": "macos-arm64-native",
+      "expect": "Run native macOS ARM64 integrated regression and Rust 1.89.0 locked build. Require arm64 binary and final SHA-bound observations.",
+      "required": true
+    },
+    {
+      "id": 24,
+      "test": "reproducible-evidence",
+      "expect": "Tie results, native receipts, artifact and benchmark scope to pinned source, tree and Cargo.lock. Independently verify manifest files, ZIP contents and external SHA-256 and reject credential data from public artifacts.",
+      "required": true
+    }
+  ],
+  "benchmark": {
+    "profile": "paired loopback legacy Smoke with independent Node and Rust Worker processes and CPU/mock Python",
+    "heartbeats_ms": 10000,
+    "limits": {
+      "concurrent_jobs_per_worker": 1
+    },
+    "required_observations": [
+      "startup",
+      "first_heartbeat",
+      "ready",
+      "heartbeat_p95_p99",
+      "renew_p95_p99",
+      "reconnect",
+      "cancel",
+      "outbox",
+      "transfer",
+      "worker_cpu_rss",
+      "python_cpu_rss",
+      "false_offline"
+    ]
+  }
+}

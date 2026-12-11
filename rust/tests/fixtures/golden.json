@@ -1,0 +1,1402 @@
+{
+  "version": 1,
+  "oracle_commit": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "oracle_tree": "ce65870b3d735241bd2ef9b6e5e643fa17ec0221",
+  "oracle_build": "0.10.0-fusion.1.dev.8-hotfix.1",
+  "cases_sha256": "e46e26ba53eb3b054fda2b013ece26225e6b13ce668602bcff457293c1f5b8d4",
+  "observations": [
+    {
+      "id": "canonical.recursive",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "eyIxMCI6MSwiMiI6MiwiQSI6ZmFsc2UsImIiOnt9LCJ6IjpbMyx7ImEiOm51bGwsIs6yIjo3fSxbXSx7fV19",
+          "sha256": "15f27eb3ba0821a71d4ef38c33b598fcdefff834ab3e0612d897f90371817e9f"
+        }
+      }
+    },
+    {
+      "id": "canonical.utf16",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "eyLQsCI6ItCa0LjRgNC40LvQu9C40YbQsCIsIlx1ZDgwMCI6ImhpIiwi8J+YgCI6ImFzdHJhbCIsIlx1ZGMwMCI6ImxvIiwi7oCAIjoiQk1QIiwi77+/IjoiZW5kIn0=",
+          "sha256": "4527d613e8da3a1a32cab6ca951c47b5b161a628827ee513b3be6b404b8ee3b9"
+        }
+      }
+    },
+    {
+      "id": "canonical.escapes",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "WyL0j7+/IiwiXHVkODAweFx1ZGMwMCIsIuKAqCIsIuKAqSIsIlx1MDAwMCIsIlx1MDAwYiIsIlxuXHRcclxiXGZcXFwiIiwiLyIsIi8iXQ==",
+          "sha256": "adbdae1e203cc37be31a42b68de666bfc62230bb9776c06b38464e876cb1e954"
+        }
+      }
+    },
+    {
+      "id": "canonical.binary64",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "WzkwMDcxOTkyNTQ3NDA5OTEsOTAwNzE5OTI1NDc0MDk5Miw5MDA3MTk5MjU0NzQwOTkyLDAsMWUtNywwLjAwMDAwMSwxMDAwMDAwMDAwMDAwMDAwMDAwMDAsMWUrMjEsMWUrMzA4LG51bGwsbnVsbCw1ZS0zMjQsMCwyLjIyNTA3Mzg1ODUwNzIwMTRlLTMwOCwxMDAwMDAwMDAwMDAwMDAwMTAwXQ==",
+          "sha256": "926688a00d83ac956d7e88f5841d54a62846e31105cced2621da1e15a3e9dc95"
+        }
+      }
+    },
+    {
+      "id": "canonical.duplicate",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "eyJhIjpmYWxzZSwibmVzdGVkIjp7InoiOnRydWV9LCJ4IjoxfQ==",
+          "sha256": "0d733e1dec5903dcff75145efaadd5e86955852197cf90d4b6146c76c150af11"
+        }
+      }
+    },
+    {
+      "id": "canonical.empty-null",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "W3siZW1wdHkiOltdfSx7ImVtcHR5Ijp7fX0se30seyJuIjpudWxsfSxudWxsXQ==",
+          "sha256": "5ce720ec03346f3a88c92280b52b625fe55371ad839a46a3c6aeab64f3bda7e7"
+        }
+      }
+    },
+    {
+      "id": "canonical.nesting",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbbnVsbF1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXQ==",
+          "sha256": "8905f04079b2d7f996c1493e892422c855afd2e9259cd1afe7fc0fcf9b48abdf"
+        }
+      }
+    },
+    {
+      "id": "canonical.bad-number",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "canonical.trailing",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "canonical.lone-invalid-utf8",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "canonical.binary64-seeded",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "WzMuNDAwNDc5NDE3MDM3NDU5NGUrMjE0LDkuNTI3MTAzMzIwMTg3OTU2ZS00MCwtMy4wMTE0Mzk4Mzg2ODk5MjJlLTgxLDEuMjg0MzYwOTcxNjk4NzY0ZS0yNzEsLTYuNTAxNDYyNTk4OTc1OTcxZS0xNjQsNC44NDIzMTU5NTA3NzQ0MTVlLTEyMSwyLjA0NDUzOTU0ODQ2MDQ4NzdlKzE1OSwtNC4xMzE5NDcwMjgzODYxMTY3ZS0zMDIsLTYuMjQ2ODU3MDg2MDEyMjEyZSsyNywxLjI5NjMzMDIxNDY0ODAzOTRlLTIzMywzLjgwMjkxNzc4ODgzODQ5MjNlLTUxLDQuMDAyMzU0Mjc0MjMyNDk2NWUtMTg1LC0zLjkzNTAzNDM3MjczMjc0OWUrOTUsMS44MjM3NzAyNTkzODM2MDg0ZS0yMzQsLTMuODM1NTMxOTYyNjIyNTAwM2UrNDYsLTIuNDc4MTc2NjgxMTMxOTA3M2UrMjY5LC02LjU4MDkxOTI3MDQ1MjgxNGUtMTcsMi4yMDk1MjAzNjM2NTA4OTdlLTI5Myw5Ljk5NzU4Njc4MDQ5OTU2MmUrMTMxLC0xLjUxMzI3ODM4NjAwMDE3NzhlKzI5Niw1LjA2MzI4ODk2OTQ4MTM3N2UtMTksMS43NDQwMjU1NTEwMTkxNjk1ZSsyNjUsNS4xODA1NTg3MTcyNTgyNjY1ZS0xNTUsLTguNTM3NzYxNDg1NTA2MzYyZSsxNzIsLTIuMzc5OTQ1OTU0NTg2MTgyZSsxNTAsLTkuNzA1MjkzNTI2MTMwMzkzZSs5NSwtMy42MjcwNTMyODA3ODgyNDQ2ZSsxMjEsNC40MDc1Nzk3MzAwNjI1OTU1ZSs1MSw2LjI2MTUyNjk1NDUyMjE1NGUtMzAxLC0yLjI1NzI1OTQ4NTY0NjcwNGUrMjg4LC0yLjUwMTI4MDQ4NjEyNTE5NzQsLTIuODQzMTkyMjQwODY3MDA2NmUtODksMi4wODUxNzgzNjA0NTkzMzVlLTE3OCwtMi45Mzc1Nzk5NTk2NjcxNzg0ZSsyNiw2LjEwMjQzNTIzODUyNDAzM2UtMjExLC0xLjA5ODA0NjYyODUyMjU2NTdlKzYyLC0xLjYyMzU3MzgxNDgzNzM1M2UtMTUwLC0yLjEyNDE4MTA4NjY0NjY4NDVlLTI0MywxLjA4ODQ3NDIyODY0NzEzNjJlLTExNCwzLjQ5ODcwNDQ2MDk5MzQ2MmUrMTg3LC05Ljc1MjEwNjIyNjkwMjkyMmUrNTksLTQuNzAzMjcwMDg2MTYwMDEyZSsyMjcsMS4xNzI5OTM1NTAzNzEwMTVlKzI2NCwtMy4zNjEzMjg0MDQ5OTg1MTJlKzI3MSwxLjYyMzY5MzE0MTMyMjY1NDllLTI0MiwzLjQxNzQ4MjcxMTQ1MTcxNWUrMjE3LDQuOTk2Nzc4MDI4Nzg2NDY0ZSsyOTksLTQuMjcxNDAyNDExMTg4NzQ3ZS0xNTQsMS40Njc3NjMxNDg5MDg2NDllLTI4LC03LjQ1NzgyNzU1Mjc0NDc3NGUrMzA0LDIuMDkzMzg3NTI2NDE0MTI4MmUtMzAwLC0xLjE4MDkyMjYxNjA0MDgwOTdlKzI5NCwtMi4zNTM1OTQ3NDAxMTU0MjFlKzEzNCwtMC4wMDAxNTM1ODA0ODY2MjYzMzIyNSwtMS41MjQ2MzcxNjE0MDAxNzQzZS0xMTksLTIuNTk1NzE5OTMxNzA0ODllKzIxOSwtMy45NTUyODU4NjUwMzM4NDgzZS0xNTQsLTEuMDMyMjM1MjQyNzAzMjY2M2UrMTY0LC0zLjEwODAyOTQ2OTA2NDA5OGUtOTYsLTUuOTk1NDM3MTIxMzIwNTJlLTI4NCwtMS42NDQxODc0NjYxMjkyNTczZS0xNDcsNy43OTY5MTI2ODIyOTg3NTVlKzIyMyw4Ljg5NTgyNDA5MDc2NjkyOGUrMTMxLDIuMzk3NjY3OTY0MjE4MTExN2UtMjUzLC0zLjA3MTg5OTA3OTA1NDgwN2UrMTczLDEuMTk3MjI0ODUxODUxNzM0NWUrMTkwLC0zLjQyNTE2NDU4NTc3NzAzNjZlKzQwLDEuMzUwODc0NzYzMzUyOTU1ZS0xNDgsMS4xMTk3OTY1NzQ0NTkxNTAzZS0yNDksMS44Mjc1NjgyMjAwODIxOThlLTE2NCwtMS44NjI1Mjc0NTYxMzg2MjZlKzk4LDIuMDk2OTgwODg5NzY0Mzk1NWUrOTIsNi42NDg0OTQ3MDE4NTI1MjRlLTM5LDE3MDU4NDI0NTIxODkzMTA0MCwtMS4xNDQxMjk2NzYyNzYwNjY4ZSsyNzUsNi44MDg5NTg4MTE0MDQxMTZlLTE5NSwyLjA2MzYzODM1NjQzMjQ4NzhlKzE5Nyw4LjAzNDE3ODgzNDgxNjAyM2UtMTMxLDEuOTQzNjUyNzAyODUzMTc5ZS0yMiw4NTEwOTAzMjI0ODg1MzU0MDAwMCwzLjM3NTE5MDI5NjA2NzIzNmUtNDgsLTMuOTcyMTYwMzk2MTAxMjgxNWUtODUsLTkuODA1MzY4MTQ2OTYwNDhlKzIzMywyLjEwMDg5MDQ3MzIxMDM4OTVlLTIxMywtMi44OTczMzM3ODE5MzEzNDg0ZSszMDQsLTEuMzY1MzM1Mzk0MDY0NjExN2UrMjc0LDUuOTU0MjE1MTIyMjg0NDcxZS0yOSwtMTM4OTQ3MzM0MzkxNjY5NDcwMDAwLC0xLjI0MjczNzU3MjQwNTY2N2UrMjA1LDEuMjAwMTM1Nzk4NDA0MjE3M2UtMjM1LDEuOTAyOTExMzM1MjUzNjMwNmUrMjI5LDEuNzU4NDQzMTQ5ODk5MzM5MmUrMjkxLDguNjcyNTQyMjg5ODQxNTllLTI4MywtOS4wMDE3NjY1MTI5Mzg3MjZlLTI2OCwtOS42MTgzMDEwODU1MDExOWUrMTQzLC03Ljc2MDIyOTI0MDc4NTExZS04OCwtMjU2NDU1NzgwMzQ2MTg1MTAsLTcuNjU4MDkxODA1NTQyNTUzZS02OCwyLjExMTY0OTAxNzk3Mjc1NmUrNDAsNS4zNTE4MzAxMjk0MTQ3NzNlLTU2LC02LjQ1NTg4OTQ0Nzc4OTM2MmUrMTU4LDEuNjc0Mzc3NjEyNDEyNjk4ZS0yNzgsMi4xNDcxMzA3MTUzNDEzNDI3ZSsxNDYsNy44NTQzNTY1Mzg3NjE3MjRlKzE3MCwxLjc1MTc3MTI5NzQ2MzE3OTZlLTE2LC0zLjI3OTYwMDc3MjgyOTE2M2UtMTY2LDIuODc2OTgwNTA4NDk1MTczZS04MiwyLjM4NjU3MTg2ODE3MTYwMWUtMTcyLC05LjA3ODE3NTEyNzYwMTIyNmUrMjksLTUuMjQyMzA4NTE3OTI0NDEyZSsyMjUsLTEuNDg1MDM2NTYzNzc1MTYxNmUtODEsNC42MTI5MDI3OTI0NDA4NDZlLTM0LDUuOTQ2MzE0MzE4MDM4NDE1NmUtMTUyLDEuOTQ4NDIwODEwMDYwMzY0NGUtMjM0LC00LjI4MzE5NTUyOTQ2OTE2MzdlLTIzOCwtMS4yMjY2NjM1NjgwOTQwNTYzZSsyMDgsLTEuMDQ2MTQwNzYyNjU5NjI0ZS0zOSwtOC44Njg4MTU1MTQwMjI0NzVlLTE1Myw1LjExMjU1NTk2OTUxNTEwMjZlLTI0MiwxLjM4MTI5NDk0MDU4MzQzOGUrMzAsNi4xNzE2ODg1NTU4NjczMThlKzIzLDQuMzc3OTQwOTg2Nzc5MzEzZS0yMjgsLTUuNDA2MTczNTQ3NDg1MjE2ZSsxMDgsMi4zNTAxNzQ3NDk3NDcwNzg2ZSs0OSw2LjU0NTI2Mjg4NDQ1MDI4OWUrMjcwLC0yLjgzMTM1NzEyMzI2MDgwODdlLTIyMCw2LjYwMjA5MTM4NzcwMjcwN2UrNTgsNC41NTc4MDU1MDA5ODM3NzhlLTI2Nyw2LjkwMjM0MDI2NzE3MTAzOWUtMTU0LDIuMTE4NDg1NjkxNzgyNjk4NGUtMTc3LC01Ljg3NDEyMTc5ODA4MTI5NTZlKzIwNiwtMi44OTA0OTU3NTUyNzMyNzU4ZS0xODAsLTcuMTYyMjk4NTc5ODYzNTkzZS0zMDIsMS4xODgwNzA2MTA2NDc0MzEzZSsxMzYsLTEuNDY0MjMyMzYyMjkyOTgxMWUtMjQ4LDIuNTI5NzQ4MjM1NzU4NjE0NmUrMjgwLDkuMjM3NjQ1NTY3Nzg2MTI1ZSs2NCwtMi4xOTUyNjMyNDI2NjkxNjg0ZS0yNDAsMS44ODE3ODI1MDg0ODM3MzczZS0yMDUsMy42MjIxMDU3MzE4NDE2MTA0ZSsxNzQsLTguMzQzMjQ3Mjg0NTI0MzA4ZS01OCw4Ljk4MzU1NTIwODI5MDQ2MmUrNzEsOS44NTI2Nzg3MzE4NzMwOTZlLTk1LDcuOTYxMDAwMjg5NzI1NzMzZS0yOTcsLTkuMTE3Njk0NzgzNTU4OTY1ZSs2NywtMC4wMjI5NDM2NTMwNzg0OTgzOTMsLTUuMzU3NDkyMTk4NTkxNTU3NGUrMjA2LDEuMDQ5NTQ0NzY5NjEyMDU4M2UrMjcsOC40NDY1ODQ5MTM3MTgyNzZlKzkxLDkuMDE4NjYxMjQwMTczMDU1ZSsyNzksMTE1MTQzNDEzNzEzMDM2MjgwMDAwLC0zLjI5MTQ4MzI5Njg0MjM0NGUrMjU0LDY3NDEyOTIwMjAyNzYuODA5LC00LjYzMDUyMzI5NjgwMjEzMTVlLTI1OCw3LjEwODMwNzIzNDAwNjEwNGUtMjcwLC02LjQxNjAwOTU0NTgwMzc0MWUrMTgyLDQuMTc1NTczODUyODMzOTE4NmUtMTE5LDQ0OS4yMzQ0ODU3NDE1OTE4NywtNS41NjE0NDA3NjkyMDA4MzRlLTI0LDQuMDk4MjQyNDkxNDIzODc1NGUtMjkxLDEuNDMyNzgzNzA5MTA0MTM4MWUrNjUsLTAuMDAwMjU5NzYzNDg0MzIyMTA0OCwyLjEzMTU0OTk1MzA5NjQ3MTNlKzU4LDQuMzUzMDMxNzQ2NDExMDI4ZS0xMjcsMC4wMDAxMTQ4NTg0NjY4NzQ5NDE2MSwtMi45MzI2NjgxMTg0NTQzNzhlLTE4NSwtMS40ODcyMTIwMjYyMDAyNjU2ZSsxMTAsLTMuMjQ3NjgxOTA2Nzc3MDhlKzI4MCwzLjkyNDIwMjY4MzIzNTUyNzZlLTg0LDEuNzM2MTM5MTc2NzExMDA3ZSszNiwtMi4wMTg3MjA4NTU4MTE3Mzc1ZSsyMzYsLTEuMjkzODM0MDg2MDI0MTczMmUrMTE4LDMuMDE4MzAyOTg1Njc3Mzk1NmUrMTM1LC0xLjg0MTI3MDIxMTEzOTU3NWUtODIsLTEuNzg2NDIwNzkxOTQyNzU4M2UtMjQyLC0zLjUzODU5MjkzMDU2ODAzZSsxMjMsODEzNDcyMjY0Nzk5NTEwLjUsLTEuODY3ODQ1OTcwODE5ODY1ZS0yODUsMy4yNjM0ODI4OTQ0MzcwOTA0ZS0yODMsNy41OTU5NzAxOTAzNDQ1MThlLTExNywyLjk1MjgyMDY1OTI1MDUxMDhlKzIwOSwxLjUzOTg1NjM0OTg4MDg2NTRlLTE0OSw1LjgzOTMxNDkxMTIzNjc4N2UrMzksLTE1MjQ1ODQ4NTAuMzUyMjI2NSwxLjc0Mjc5MjgzODcxMTE5OGUtOTQsOC40MDQwNTcwNzA2MTAzMjdlLTE1NSwtMy45ODQ4OTIzODU2NTAyNDllKzI1OSw0LjY3MDg4MDU3MDIzMTEyM2UrNjcsNS4xNDIyNDQ1NTE2Mzg5NzJlKzIzOCwtMS45NzA0MjczMDkyODIxNDRlLTE5OSwtOC4zNDE1MTQxMjcwMDUyNmUtMjk3LDQuMTcyNDA4OTk2MzE5ODI0ZSsyMTAsLTEuMzMwNzIxNDMyMjQyMTAyOWUtMTExLDEuMzQ3MzA1NjcwMjAwNTUwOGUtMTgzLDMuNDk2MTE1MzUxMzYzODAzZS01MCwyLjA4NjY4MTE0NDU3NTEzMjdlKzE0Nyw0LjgxMDk4MTAyMjUzMzE2NTVlLTcwLDQuNjg5NTQ0NDM3MDc0MTc4ZSs1MSwtMS4zNzc1MzMwMzA2NjUyNzg3ZSsxMjAsLTkuNDMxNjc3ODcwNDIzNzQxZSsxNzUsLTEuNTIzOTI1OTU2NDUwNzE4OGUtMjcyLC0yLjAzNzIzNjgwMzk3MTIzNDVlKzI2MCwtMS41OTI0NTIxMTIzMDkzMTU5ZS0xNTIsMS42ODcyNzY2Mzg4MDE5MzEyZS0yNDgsLTQuMjI2NTE1OTEwODc4ODU2ZSszMDQsMS4xMjE3NjExMjY0MDI2NDY5ZS0xODksMS4xMTg4Njc4ODg4OTk3MzE5ZSsyMDUsMC4wMDE5MDE5NTUxNTI1MTQ0MTMsLTEuOTkzNjI2NTQ1ODAwMzAxM2UrMjk1LDIuNDk3MjYyNDYwNzEzNTM4NmUrMzAsMi43Mjg3OTQ2NzY3NDcwOTllLTE4NCwtMi4xMTMzNDIxNzMyMDc2NzNlKzEzMywtMTczODAwNTcxOTk4ODQyNTUwMDAsNS4wODYzNDIzODgxMDUwMWUtNjcsLTEuNDI0MzU1OTQ1MzQ1MzIyZSsyMywzLjczODQ3ODMyMjQyMjIzMzZlKzI0NiwtMy4wMTc3Nzk3MTAwNTk0NjY2ZSsxNzIsLTUuOTkwMjM0NTI0OTgyMTM1ZS02NywtOC4zODA1NzUwNjM5OTk1NzdlKzEzMiwxLjM2ODk2NDQ5MzczNTAzMTVlKzI5MSwtMS4zMjgzNzIyOTk0MTg1MTUzZSsyNDQsMS4xNjU0MzM5NzAzMDE5ZS0yNzAsLTYuNDI1Mjk2OTU3ODY2NzQ1ZS0xOTAsMS40ODkxMDc1NjgzMjU1MDA4ZS04MSwtMi44Nzg1MzM4OTY1NDAzMzZlKzE2MSw0LjUyMzUzODg5MjE5NzU0OGUrOTQsNC43MzM3NzcxMDY0MTQxMzY3ZSs1MSwtMy41ODUwMjI2NzMzNTU4NzdlLTU1LDUuMDIzMjI3NzM1ODcyNTcyNmUtMTgyLC05LjkwNTY1ODIyMjg3MzM3N2UrMTgxLC05LjIyNzU0MjQ0Mjg4OTU5M2UrMTk4LC02LjA4Nzc2NTU0MjQ0MjQ0N2UtMzAwLC0xLjA5MjA5MTAwMjc1NjMxMTNlKzI5OCwtMS45ODUwNzg5ODQzMDI5NThlKzE5MSwtOTMxNTI5MzU4MTk5MTc4OTAwMDAsLTUuMTAzMjUxMjExNDAzOTE2ZS0xNzQsLTEuODAzMTI4Njk5MjM2Mzg5OGUtMjI4LC03LjMwMzU5NjAxODY5NTc3NGUtMjQ2LDMuNzM1MzAxMDk2NTgxODU3NGUrNDAsMS4yNzk3MjA4ODI5NTkxOTg2ZSs4NiwtMi43MjQwOTUwNTg2Mjk3NTEzZS04NSwtMS41MTQ1NDEzOTY0NzM3ODdlLTEyMCwtMy41NDY2NjczMTQxOTAzODA2ZS0xNDYsMy4wNTkxMTE4MzkzNDQ0MDc3ZS0yNDYsMi40Njg5ODUxNDU0NTY1MDQ2ZSs2NiwtMy45NTQ4NTc4NjMzODYzNTI1ZSsxMDQsMS4wMzkzNTUzNjM0NTA0NzY3ZS0yODksMS4yMjc0MjkzNjAyMTEzMjYzZSsyNDAsLTQuODc0MzIwMTY1MDE4MTk2NGUtMjc5LC04LjA1NTE0NDc5NTU1MTYwN2UrMjkxLC00LjI4ODI1NTgzODg1OTcxNGUrNjIsMS44Mjk4NTU2OTU5NjkzMDEyZSsxOTYsLTMuODY4ODczNDA1NzYyOTkyZSs4OCwyLjAwMDA4MjMyMzEzNDE5MDRlKzEzNywxLjcyNzYzMjE4ODkxMzE1N2UrMjI2LDEuNjQzNjAwNTc1ODY0NTAxMWUtNzQsNy41MDU1Mjk4NDY5MDczNjdlKzIwMSw3Ljk4OTM1OTMzMDIwNzE0OGUrMjI4LC00Ljg1NjI5NjIxMDQyOTgyODZlLTI4NywtNC4zOTk3MDU5MjE4OTY2NzJlLTE4NCwtOC43MDQ5MTg3NzE3NzQ3NzFlLTI5NiwyLjU5NzI5NTkyMzQ5MjE1OGUrMTU5LDYuNTQ3MzE1OTU5MTcwNDEyZSs1OCw5LjUxOTU5NDA1OTk5ODc2ZSsxODcsLTIuMDkxNTMzNTE3OTAzMzU3NWUtMjg0LDIuMjU1MzIzNzA0MDc0OTA1N2UrMTAyLDUuNTI2NjU5MjI0OTYyMTVlLTg4LDEuMTkxMTM5Nzc2MzI0OTc3MWUtMTM3LDQuNDEzMzYwMTA4MzM5NDcyZS0yMzgsNy4wMjkwOTE3MDUwNjA0NDRlLTE5NSwxLjMxNjA2NDE2NzQyMTI2NzhlLTQ1LDMuNjM0MzgyMDE1NTUyODI1N2UtMjY3LDMuMDkyMDgwNDUzNjA5NDk2ZS0xNDMsOC43NTMzMjc3NDIzMTQ3MTZlLTE4LDIuMjAwNjcxNDIwOTEzOTAyNGUrMTM3LC02LjgyNjAyNjIzOTMzMTg4OWUrMjU2LDEuNTcyOTU3Mjc1MDk0OTQ3ZSsyNzQsNS43OTk4NzYwNDc1MDYzMjQ2ZS0yMTYsMi4wMDY4MDk5NzAwMTI5OTUyZS0yNSwyLjU1OTAyMzQxOTU5NjQ2MjRlLTIxNiwxLjYwNjczOTk3ODgwMzQxNDRlKzM5LC0xLjI1MjY4ODEyNTgxMDA4MmUtMjM1LDMuNzcyOTgwMzI0NzE5NzgzZS0zMCwxLjEwNDU2MTI3MjQzOTA2NTdlKzk1LDEuNTQ2Nzc0NDI1NDEyNTIzNmUtMjksMi40Nzc5MTcyNDI5NzI3OTA3ZS0xODEsMi40MTY5MDM1MTYwOTI0MTFlLTI4LDkuMzkwNTUzMjk5NTA4MzVlKzI1NiwxLjM4OTk1NzUzMjMyODQ3NWUtNzMsLTkuODA0MjMzOTY3NTQ5ODIzZS0yNzAsLTguMDcwNjg0MTI5MDU5NjI3ZSsyODQsMi4wMDQyMjIzMTEwNDU4MjE2ZS0zMDUsMy45MzQyMzM2NDA1OTUzNDRlKzU0LC0xLjQ2MTg4NjY5MDg5MzUyMjVlKzkxLC04LjQ2NTE1MTYzOTg1MTM0MmUrMjUxLDUuMjAxMzI2NjM0Nzc3OTIzZSsxODIsLTYuNjE1NzEzNDQwODgxMDA4ZSs0OSwtMS44MTM1NzcwMjkxMzA5MDllLTMwMywtNC40MjM0OTIyOTEyMDk1NjdlKzEzNywtMS40MDI4NDQ4NDI3MDI4MDUyZS00MSwtOC43MzgxMTg4MjU1MDU3MDJlKzIyMCwtNy43OTQ4OTE1OTk4NzE2MTFlKzMwNCwtOS4wMjMwMjQzNDEwODAxOTdlLTEyMiwyLjgwMjUyNzU5MzMwNjg1N2UtMjYwLDcuMjYzMTUyNjc2NjQyMDRlKzI0NiwzLjI1ODY0OTYwMDE1NDk3MWUtMTAsLTcuMDIxOTU0MDUwMDkzNzgxZSsxOTUsMy44Nzg4MTkyMzEzMDI1MDhlKzEwNiwxLjc4NTA5MTAyODIyMTQ5MzRlKzQ1LDIuMTg5NzY2ODc2OTQ5NDNlLTExNiwtNC44ODM5NzkyMzI0MzQ0NjFlLTI0NiwtMS4xMjI0OTQwMDg0NTg0NjkyZS0yMCwtMS4xMTg0NDg0NTIxOTYzNDE2ZS0yNjEsMi45NDUwODYwODU1NTU4OTU0ZS0yMDIsLTMuNTAxOTc5MDU4MzQ2NDk0ZSsyMzEsLTQuMjI5ODI0MjgzNjkyNjNlLTgwLC0xLjg1ODMwMjM1MjcyOTY5OGUrMTM4LDkuNTQ5NjMzOTA3ODU3MDVlKzMwMCwtMS4yODkxNzM2Nzk2NTMzMzgzZSs1MywtNy45ODY4ODc3OTY4ODcwM2UtMjE4LDIuODEyMTIzMDQwMTA2MTc1NmUrMjMzLDguNzY5MzQ3Mjg3NDU5Njc4ZS01MSwxLjM4MTg3MTM4NjMxODU1MTllKzI3NSwxLjU1MTAwNzI3NDYyNDA2MDdlLTIxNCwtMy4wMDY5OTk4MjU4NTg2MTZlLTIyNiwxOTgxMjEzNTIxMTUwNDI2MDAwMDAsLTEuNjA5ODgyMDYzMzQ0NjE5NWUrMTYyLC0zLjMxMTY1MTA0Njc2ODkwODhlKzE2OCwtNi4zNjQ3NzczMjY4MjMyNDRlLTI4NCwtOS4wMDU3NjY2MTUyNzE0NzhlKzE0MCwyLjk4NTU1MjYzNTQ0Njk3MjZlLTM2LDIuMDMwOTc0NzI1MDI3NzgwM2UrMTczLDMuNjE4Mjg3ODcwNjk4NjQxZS03LC00LjQ4NTg3NjE2Nzg4MzQwM2UrMTA3LDkuOTIwMTQ1OTAyNzU3NzUzZSsxMjgsNy4xMjc5NjIyNjYzMzk0MDdlKzI1NCwtMy45MzU4NDkwNDg3NDAyMjJlLTYwLC0zLjgyNTE2OTk3MDEzODMxM2UtMTk3LDMuODc0MDUwMTY1MTY2NTQyZSs3NSwtMS41MjUxODEyNjE4MjY3NjdlKzI2MiwtNy42NTI1NzE1NzM0MjMwMzhlLTEyOCwtMS41ODQzMDkwNDE2MDcwMzg2ZSsyOTYsLTIuNzAwNzEyNDM1MjAyODg4NGUtMjkwLC0xLjcyNzE1NTIwMDEwODQzNmUtNzIsMS43Mzc0ODY0MjczODgzNzQzZSsxMzEsLTEuMDM1MTEyMTE1NDE3NDQyZSsxOTcsMS4yODc4MzQwOTkwNzUyMjc1ZSsxODAsMS44OTQ2NjUxODUzMDAxNDZlLTc2LDEuNDczOTk2MTI3ODQ3OTg3OGUtMTYyLC0zLjg4MDQ5MTg4MTg1MzcxMWUtMjg2LC02LjY5ODQzMzk3NTAxNzc2NWUrMjA0LDIuNzM2MzAyMzMyOTY1OTc2NmUrMjg2LC0xLjA2NTc4ODQzMDA5NzI3NmUtMTMsMS4xMTcwMDEwMzIxNzY2MTI0ZSs5NSwzLjQ5NDk4ODc4NzcwOTIwN2UtMjc0LDIuMDg0NTkxNzU0Njk3NDk3M2UrMjkxLDIuNzc2MTAyNDcyMjYzNDc0NWUtMTk2LC0xLjMyODk2MjAzMTcxNjkzMDVlKzExMywtNS4yNTYwODA0MjI4NzgwNTllKzIxMywxLjI2NDU4MzE0NTk4MDY2NWUtMjY0LC0zLjE2MTc2MDc1Nzg5OTE4OGUrMjU1LDUuMjY0NDAzODMzMzkzNDExZS0yNzcsNS4wOTg5OTY0ODU5ODEzMTc2ZSsxMTMsNS4wNTY5MDEyNjE2ODc4MzVlLTI1OCwxLjU5Mzc3MzM2MTIwMTQ4N2UtMTE4LC0xLjY2NTAxMTQ1MjEyMzM1NmUtNzIsLTEuNjEyMTI3MzAyNTYxNDcyOGUrMTgyLC03LjIwMzQ4NTAwNDc5OTEwNWUrNDAsLTEuNDU4NjM3MDQ4MjMwMjU3M2UrMTU2LDEuNzk4MDYwNDk3OTA5ODRlKzE3Niw0Ljc0NTQ1ODgyODgxNDE3NGUrMTUyLDIuMTM1MjkxOTA2Nzk2OTk1ZSsxODAsLTEuNTIzMTM4MjY5NTA1OTI5M2UrMjI3LC0yLjg2NTU3NzgyMzk2MDkxNmUrMjI3LDI1NC4xNTQxMzMwNzU4MjUzLDQuNTI0MjgxNTgyNDc1NzE2ZS0yOTMsNi44NzYyMzM2MTY5MzM4MzNlKzI0MCw0LjA0OTcwNjYwMDY2NTk5OGUtMjQ1LC0yLjg4OTM4NzA4NDQxNDQ0NGUrMjUyLC0yLjAxMTE0OTM2NDQ0MTY0NDdlKzE5OSwtMS45NTM3MDExNzUwODE4MjRlLTEwNiw1Ljc2NTIxODA4MzY4ODUyNmUtMjA0LC03LjExMzE5ODg1MjYzNjMwNmUtMTA1LDguODU2NTc3OTk4MjM0NzUzZS0xNDIsMy4zMzc2NzE4NjQ1NjU2NTM0ZSsyNTgsLTMuNjgxMDAwODE4NjUxNjk5ZS0yMTcsLTIuMDE3OTM1MTkxNjU4NTgxNmUrMTY5LDIuMjMzNTEwOTc4ODc5OTM2NWUtNjIsMS40NDA5NDEwMTc5ODY5MzU4ZSs3NCwtMS42NDgzMDQ0NDM4MzcwNDY1ZS0zMDcsNy40Njc3MDg3NTE2NjQwMWUtMTMwLDQuMTU2OTg1OTEwMjEwMzFlKzI5MywtMi4zMzkxMDYzOTQ3OTk5NTdlKzIzOCwtNy4yOTczNDU2NDIzNzQ1MzdlLTEzMSwtMS41MjAwMDA4NzEyMjg3NjAzZS03LC00LjkxMjQyOTMwMzE0MDU3OTNlKzEyMywtMS41MjQxMzczOTE3MTczNTEyZSsxNjIsMi43Mzg0NzA3ODMxMzc4ODI0ZSsxOTgsLTUuMTY0NjQyMjk0NjU0NTM3NmUtMjg3LDEuNjgyNjU2NzA1NjU2OTk2NmUtMzA1LDcuOTMxMzcxNjA2NDExNDVlLTc2LDQuMDI4OTIxMDUxODc0NTk1ZS03NywtMi4yNjM2NDc4Nzk4MDY1NTEzZSszOSwtMS41NTA4MjU4MjYyMTMxMzllKzI2MCwyLjk3ODM3MDczOTQ5NTA2NjVlLTcxLDEuMjUxNTk0MjkyNTAwNTQxMmUtNzEsLTEuNjE1OTY4ODMxMzE4NzcyMmUrMTQ4LC01Ljc1ODIwNTkwNTE2ODk2N2UtOTAsMS4yNzkyMDk2MzA4MzI0NDY0ZS0yOTIsMS42NDU0MjcyNzUyODE5MTM0ZS0xMjUsNS40NDA1ODY4MTY4NDMyNzdlLTM5LC0yLjA3MTI1MTAxNzEzOTQ0NGUrOTMsMS4xNTQ2NTEzODMyNjM3NjIzZS0xMDMsMS4wMTQ3MDM3NzgxODc3MzgyZS0xNzgsNC43NDc2Mzc2NTMzNTAzOWUtMTE4LC0xLjU3Njk1Njc3OTEwMTQ1ODFlKzI1Miw0LjA0MDg2NTU0NTcwOTM2N2UrMzYsLTQuMzQwNDM3NTQxNzcxNjI4NWUtMjAzLDAuMDAwODUxMzYzOTEzNDM0ODI3NSwtMi42MTYxMzgwMDEwMDcyOTJlLTI1OSwtNC45MjExNzM4NjA3MjY2MThlLTEzMSwtMjY1NjMwODcuMjUzNDU4NzY0LC03Ljg5OTQ4NDE4NjE1NzY1NGUrMjUyLDEuNzE3ODYxMTA3Mzk1MDEwNGUrMjM0LC01LjE5NjIzMDcxMTk1MTQ2MmUtNTgsLTguMjM1MTg5MjkwOTI2NDQyZS0xODQsMi43NTcwNTEyNTQ4MTExMDM0ZSsyMTEsLTkuMDQzODQzMjA4Mzg0Nzg0ZS0xNDcsLTcuODkzOTI3NzExNjM2OTE3ZS0xODcsLTEuODAyMTQ5MzgxNDAzMDFlLTE5MCwtMi42OTI4OTE0NjE4ODA1ODM3ZSsyNDMsMy4xMjA3ODMxOTkxNzkyMDc1ZS0yNzQsLTE4MjgwNzU1MzAuOTYwNzk3MywtMy4zOTIxMzI1Njg0NzQ1MTNlLTEzMiwtMS4wOTUwNzg4MjY5MTM3MDQ3ZS0xMTYsMS44Mzc5NjgxMzkzNjQ5NDI3ZS00Nyw2LjQ1OTgwODE0OTc3NDc5MWUtMjQ5LDMuNDIyNjg3MzgzMTUzNzcxMmUrMjc3LDIuNjQ4Mjc1MjU3MjA2NjE1ZSs1MiwtNi4zMTQzNTQ4MDU0NzE3MWUrMTM2LDMuOTkyMjUzMzUzMTYwNzQ3ZS0yODcsNy4wMzcyMjc3MDA0NDgxODhlLTUzLC0xLjI3Mjc5ODI4OTMwNDczNTllKzk0LC0xLjQzMjM1MjE1NTI1NzczMjJlLTgxLDUuNjQxODM4MTczNzI3NzU0ZSsxNDIsMi44ODA1NTgzMzczMzM3NzhlLTIyMCwtMS41NjgyMjA5NjQ1MzAyMTQ4ZSsyNzEsLTcuMTQyMzUxMzg1OTk3MTcyZS04MiwtOC41NzAxMTg3NzUwMTQ2MjVlLTE4LC04LjUzNzY0MzYyNDc0NzA0MmUrODQsLTQuMTkzOTc5NTc3OTQwODA3NGUtNjYsOC4wODI3ODAzMTgzNTk2MzNlLTIyMywtMi4yNjQ3MzExNDQ3NzgzOTAyZSsxNDgsMjI1MDczNDkzMjYxNzkxMy44LC0xLjcyNjEwOTczODA4MTEwN2UtMTgsNS4zMTAyODQ4ODc0ODA3NThlKzE2OSwtOC43MzM4MDQyMTU0Njk5OTZlKzE1NiwxLjIyMjMwNjU0MzMyMDc4ZSsyMDUsLTYuODQ2NzA3ODcyODQ3NzQyZSsxNjUsNS4yNzAwNzA3NTU5MjkyODFlKzI1NCwyLjU1ODc1NzAzNDE1NDE4OWUrMTg2LC0yLjgzNzQwMjQxOTU1OTQ0MzZlKzExNSw3LjQ3MjM5MDc3MzAwMDMwMWUrMjExLC0xLjA5OTIxNzU5MDM4NDczODZlKzM3LDEuMjg3ODcxMTE1NTAwMzQzZS05OSwtNS44ODIwODQzNDczMTU2MzhlKzI2NiwtMi4wNzQzNTE0MTMyMjQ4MjQ0ZS0yMTUsLTkuMDA0MzI1MDE4NjU2MDYxZS0xOTgsMy4zMTQ4MTQyNTIzODUxMzdlLTMwOCwtNC4wNzMzMzE2NDIxMjMwNDc2ZSsyNTQsMi41MTM5NDk2NzgyMDAwNTM3ZS0zMCw1NDMzODI3MTY5NzEyMzg1LDUuMTY3ODAyMzYxMTA0NjIwNWUtMzAzLC05LjIwNDQyMTE4MDg4MjM1MWUtMTI5LC0yLjE1MTI0ODcwNTY5MjY1MDVlLTUyLC0xLjc3MzkwMTY1OTI1MTUwMzJlKzI0OCwtNC45MzQzMjU3OTQzNzE2ODJlKzEyMSwtMi45NjA1MjE4NzE2ODM4MjU3ZS0xMDMsLTUuOTM0Mzc5NDUxNDQ4MTgzZSs3MywtMS4xNjMxODk2MTA4Njg0MDA3ZSsyNTQsLTMuMDkzNTQ0NTEyMTY3NTY5ZS0yMzMsMi4zNzAwODE0MDU0NTQ5MTA4ZS0zMDYsNi43MTA5MjI4MzkwNzc3NTVlKzE4MiwtNy43MzMxMzM2MjU1NDI3OWUrMTkyLDIuMDYzMDgzNDQ2MjE0MDA0OGUtNzksLTEuNDY5NjYzNzM0OTA0MTQ0NmUtMjU3LC0yLjQzMzY2Mjg5MjkxMDAyOTRlKzMwNywxLjMxMzc0NTIyNTA5Mjc3OThlKzEwMSwzLjUxMjQ4MDQ2MzY0ODg2ODZlKzc2LDQuNDA5OTU0NDc3OTQzMTM3NWUrMjA0LC0zLjcxOTYxNTE4NTgzOTI0MjhlLTMwMSw0LjUyNjQ4MDkxMTE2MDEyNWUrMzMsNy4xMTMwODY4NDEyMjkzOThlLTI4MCwtOC4xOTI4NDUyNTUzMzA1MDVlKzcyLDEuNDE4Mzg0Nzk0NzQxMDQ1NmUtODcsLTEuNDA1MDU0ODM3OTcyOTMxMWUtMjk5LC0zLjAzODM4NTIyMDk0MTIxMjRlLTE2OCwtMi44MjQzNDA1MDQ5NTczMjJlKzIxMSw2LjU5MzQ5MDIzMTk5MDE4OWUtMjEyLC0xLjE0MjgzNjc3NjkyNjg5ZS0yNzQsLTEuNTE0NzQzMTUzNDQ1NzQ4OWUrODgsNC42NTcxNTgyMTE1NTYyNzVlLTE4MCw0LjI5NzQ3OTI5NDAyMzg2MTRlLTMwMSw2Ljg3NzA1NzA2ODY4ODgxOWUrMjY4LDEuODYxMTUzMjg4NjU3MzAyM2UtMjYxLC05MTgxOC43OTEzNzE5MDUxNywyLjYwNTc1MjE5NjkxNzQxN2UrMjIsNS41NTI2OTA5MzA3MDg0NjFlKzQzLC0yLjA2ODUyMTc4MjE1MDQ1NTZlLTEzOCwzLjI3NzEzMjI1ODg5NTgwMzRlLTI5MCwtMS42Njk5MjQ4NDk2MDY1NDQzZSsxMTcsLTguMjg0NjI1MTk3NzMwNTI1ZS0yNl0=",
+          "sha256": "6541e8f3e3a2379a5033ef12384fd4e84c9bb5095a86a6f5c2ffb2ed1cabdb0b"
+        }
+      }
+    },
+    {
+      "id": "canonical.hash",
+      "outcome": {
+        "ok": true,
+        "value": "6d06f8e2da56e38724cbff38af4881f2b78b261d35816b71adf09feae26c0220"
+      }
+    },
+    {
+      "id": "sha.empty",
+      "outcome": {
+        "ok": true,
+        "value": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "id": "sha.binary",
+      "outcome": {
+        "ok": true,
+        "value": "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+      }
+    },
+    {
+      "id": "sha.multiblock",
+      "outcome": {
+        "ok": true,
+        "value": "a99ef13648dd6ef3295fee83ecdcd100f773138d94fdb208ce84f6e6f68e9ef7"
+      }
+    },
+    {
+      "id": "uri.0",
+      "outcome": {
+        "ok": true,
+        "value": "/v2/updates/%2F/parts/0?z=1&z=&a&b=&q=%25%20+"
+      }
+    },
+    {
+      "id": "kc2.0",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyL3VwZGF0ZXMvJTJGL3BhcnRzLzA/ej0xJno9JmEmYj0mcT0lMjUlMjArCjRkNWMzZmU5ZGNmNzZhMDZmNjU3MzVkYTBlOTg4YmEwYzIxNTllNDgzZDc4ZjM1NTMwNmUxN2M1MjNmYjI2ZDgKMTc5NjEyMDAwMDAwMAowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZgpkZXYtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+          "sha256": "84ea08059294a473bf960f4925acd82bf72694c98cfc73ff758d5a563cf07e9f"
+        }
+      }
+    },
+    {
+      "id": "uri.1",
+      "outcome": {
+        "ok": true,
+        "value": "/v2/%D1%82%D0%B5%D1%81%D1%82/%F0%9F%98%80?%D0%BA%D0%BB%D1%8E%D1%87=%D0%B4%D0%B0&x=%2f"
+      }
+    },
+    {
+      "id": "kc2.1",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyLyVEMSU4MiVEMCVCNSVEMSU4MSVEMSU4Mi8lRjAlOUYlOTglODA/JUQwJUJBJUQwJUJCJUQxJThFJUQxJTg3PSVEMCVCNCVEMCVCMCZ4PSUyZgo0ZDVjM2ZlOWRjZjc2YTA2ZjY1NzM1ZGEwZTk4OGJhMGMyMTU5ZTQ4M2Q3OGYzNTUzMDZlMTdjNTIzZmIyNmQ4CjE3OTYxMjAwMDAwMDAKMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYKZGV2LTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVm",
+          "sha256": "4160aedbf005acf6d7bf7921d723a0a8021d95e49e7ade0132b92c09f364a50f"
+        }
+      }
+    },
+    {
+      "id": "uri.2",
+      "outcome": {
+        "ok": true,
+        "value": "/v2//devices/session"
+      }
+    },
+    {
+      "id": "kc2.2",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyLy9kZXZpY2VzL3Nlc3Npb24KNGQ1YzNmZTlkY2Y3NmEwNmY2NTczNWRhMGU5ODhiYTBjMjE1OWU0ODNkNzhmMzU1MzA2ZTE3YzUyM2ZiMjZkOAoxNzk2MTIwMDAwMDAwCjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmCmRldi0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg==",
+          "sha256": "28617510c806c7349d05ad99314ac4faf7598f35951f4723909ec38e8c0f8788"
+        }
+      }
+    },
+    {
+      "id": "uri.3",
+      "outcome": {
+        "ok": true,
+        "value": "/v2/tasks/left%2Fright?name=O%27Neil&retained=%ff"
+      }
+    },
+    {
+      "id": "kc2.3",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyL3Rhc2tzL2xlZnQlMkZyaWdodD9uYW1lPU8lMjdOZWlsJnJldGFpbmVkPSVmZgo0ZDVjM2ZlOWRjZjc2YTA2ZjY1NzM1ZGEwZTk4OGJhMGMyMTU5ZTQ4M2Q3OGYzNTUzMDZlMTdjNTIzZmIyNmQ4CjE3OTYxMjAwMDAwMDAKMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYKZGV2LTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVm",
+          "sha256": "04de3605ddb7c3d84d039634211750407ed1688540a5bbefa1044d57fbb386ae"
+        }
+      }
+    },
+    {
+      "id": "uri.4",
+      "outcome": {
+        "ok": true,
+        "value": "/v2/health/live?z=1&first=&item=2"
+      }
+    },
+    {
+      "id": "kc2.4",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyL2hlYWx0aC9saXZlP3o9MSZmaXJzdD0maXRlbT0yCjRkNWMzZmU5ZGNmNzZhMDZmNjU3MzVkYTBlOTg4YmEwYzIxNTllNDgzZDc4ZjM1NTMwNmUxN2M1MjNmYjI2ZDgKMTc5NjEyMDAwMDAwMAowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZgpkZXYtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+          "sha256": "2aef6635d7a343b48d333f5200d2ef5c5f689dfe2e98e6b7f5d2810c9acbef8c"
+        }
+      }
+    },
+    {
+      "id": "uri.5",
+      "outcome": {
+        "ok": true,
+        "value": "/v2/pair/start?bare&bare="
+      }
+    },
+    {
+      "id": "kc2.5",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyClBPU1QKL3YyL3BhaXIvc3RhcnQ/YmFyZSZiYXJlPQo0ZDVjM2ZlOWRjZjc2YTA2ZjY1NzM1ZGEwZTk4OGJhMGMyMTU5ZTQ4M2Q3OGYzNTUzMDZlMTdjNTIzZmIyNmQ4CjE3OTYxMjAwMDAwMDAKMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYKZGV2LTAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVm",
+          "sha256": "2caf9e717447aa7504e867f1593dc6c359d62f92cd1ff251ddc21e76413913d9"
+        }
+      }
+    },
+    {
+      "id": "kc2.empty-body",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "S0MyCkdFVAovdjIvaGVhbHRoL2xpdmUKZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NQoxNzk2MTIwMDAwMDAwCjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmCmRldi0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg==",
+          "sha256": "3aa27edebcedc42d4c4d09bb5dfed365da1cfc615570fc6a43538c1a733b1483"
+        }
+      }
+    },
+    {
+      "id": "errors.all",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "UNAUTHORIZED": 401,
+          "BAD_SIGNATURE": 401,
+          "CLOCK_SKEW": 401,
+          "REPLAY": 401,
+          "REVOKED": 403,
+          "FORBIDDEN_SCOPE": 403,
+          "NOT_OWNER": 403,
+          "PENDING_APPROVAL": 403,
+          "CONSENT_REQUIRED": 403,
+          "NOT_FOUND": 404,
+          "STALE": 409,
+          "CONFLICT": 409,
+          "DUPLICATE_DIFFERENT": 409,
+          "SESSION_SUPERSEDED": 409,
+          "SESSION_REQUIRED": 409,
+          "INVALID_TRANSITION": 409,
+          "IMMUTABLE": 409,
+          "STOPPED": 409,
+          "PAUSED": 409,
+          "CHUNK_RETRY": 409,
+          "LEASE_EXPIRED": 410,
+          "PAIRING_EXPIRED": 410,
+          "TOO_LARGE": 413,
+          "INVALID_SCHEMA": 422,
+          "INVALID_TENSOR": 422,
+          "NONFINITE": 422,
+          "HASH_MISMATCH": 422,
+          "TOKEN_MISMATCH": 422,
+          "FROZEN_A_CHANGED": 422,
+          "UPDATE_NORM_LIMIT": 422,
+          "MEMORY_TELEMETRY": 422,
+          "BLOCKED_INSUFFICIENT_UNIFIED_MEMORY": 409,
+          "RUNTIME_REQUIRED": 422,
+          "RUNTIME_MISMATCH": 422,
+          "MODEL_REQUIRED": 422,
+          "PREFLIGHT_FAILED": 422,
+          "DOWNLOAD_APPROVAL": 422,
+          "SETUP_REQUIRED": 422,
+          "INVITE_REPLACE": 409,
+          "DISK_SPACE": 422,
+          "SMOKE_BLOCKED": 409,
+          "UNSUPPORTED_PROTOCOL": 422,
+          "DATASET_REQUIRED": 422,
+          "DATASET_INVALID": 422,
+          "MODEL_UNVERIFIED": 422,
+          "NO_TARGET_TOKENS": 422,
+          "CONVERSION_INVALID": 422,
+          "CONVERSION_SOURCE_UNAVAILABLE": 503,
+          "DATASET_SPLIT_OVERLAP": 422,
+          "CHECKPOINT_INCOMPATIBLE": 422,
+          "RATE_LIMITED": 429,
+          "TOO_MANY_ATTEMPTS": 429,
+          "TRAFFIC_CAP": 429,
+          "UNAVAILABLE": 503,
+          "NO_TASK": 204,
+          "INTERNAL": 500
+        }
+      }
+    },
+    {
+      "id": "tensor.write-legacy",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "eAAAAAAAAAB7InRpbnkuQSI6eyJkdHlwZSI6IkYzMiIsInNoYXBlIjpbMSwyXSwiZGF0YV9vZmZzZXRzIjpbMCw4XX0sInRpbnkuQiI6eyJkdHlwZSI6IkYzMiIsInNoYXBlIjpbMl0sImRhdGFfb2Zmc2V0cyI6WzgsMTZdfX0AAIA/AAAgwAAAgD4AAACA",
+          "sha256": "da497544ad076c1d5fc1b55628199440a0f208f9f00937b078478d517df60466"
+        }
+      }
+    },
+    {
+      "id": "tensor.write-legacy-metadata",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "xAAAAAAAAAB7Il9fbWV0YWRhdGFfXyI6eyI5IjoibnVtZXJpYyIsItGA0YPRgSI6ItC00LDQvdC90YvQtfCfmYIiLCLOuyI6InVuaWNvZGUifSwidGlueS5BIjp7ImR0eXBlIjoiRjMyIiwic2hhcGUiOlsxLDJdLCJkYXRhX29mZnNldHMiOlswLDhdfSwidGlueS5CIjp7ImR0eXBlIjoiRjMyIiwic2hhcGUiOlsyXSwiZGF0YV9vZmZzZXRzIjpbOCwxNl19fSAgAACAPwAAIMAAAIA+AAAAgA==",
+          "sha256": "f98141eb3f366728c6beb9a791a77f99987a62a6f8ad052d55aea4f2ac2a0b7b"
+        }
+      }
+    },
+    {
+      "id": "tensor.write-legacy-empty",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "GAAAAAAAAAB7Il9fbWV0YWRhdGFfXyI6e319ICAgICA=",
+          "sha256": "214e5bd85c9a18734667b71fd914dd9ef5a09a8b2b63bc5c29737d0b11f5e3d7"
+        }
+      }
+    },
+    {
+      "id": "tensor.write-legacy-unicode-name",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "RAAAAAAAAAB7Is67LtC40LzRjy5BIjp7ImR0eXBlIjoiRjMyIiwic2hhcGUiOlsxXSwiZGF0YV9vZmZzZXRzIjpbMCw0XX19ICAgIAAAAD8=",
+          "sha256": "cf36563545d35719623b95e5f85269044eae0c899719f75d13161f103cd199fc"
+        }
+      }
+    },
+    {
+      "id": "tensor.write-fusion",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "bytes_b64": "eAAAAAAAAAB7InRpbnkuQSI6eyJkdHlwZSI6IkYzMiIsInNoYXBlIjpbMSwyXSwiZGF0YV9vZmZzZXRzIjpbMCw4XX0sInRpbnkuQiI6eyJkdHlwZSI6IkYzMiIsInNoYXBlIjpbMl0sImRhdGFfb2Zmc2V0cyI6WzgsMTZdfX0AAIA/AAAgwAAAgD4AAACA",
+          "sha256": "da497544ad076c1d5fc1b55628199440a0f208f9f00937b078478d517df60466"
+        }
+      }
+    },
+    {
+      "id": "tensor.write-fusion-cross-block",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "sha256": "c9c06bf03dd1a9f2588fdb0c73446c35f7e68a5cc1a9950ba70beeeb1ce6d73e",
+          "bytes": 262324
+        }
+      }
+    },
+    {
+      "id": "tensor.reject-truncated",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-overlap",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-gap",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-range",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-dtype",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-shape",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-metadata",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_TENSOR",
+        "status": 422
+      }
+    },
+    {
+      "id": "tensor.reject-nonfinite",
+      "outcome": {
+        "ok": false,
+        "code": "NONFINITE",
+        "status": 422
+      }
+    },
+    {
+      "id": "dto.health",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "ok": true,
+          "server_time": 1796120000000,
+          "protocol_version": "2.0",
+          "features": [
+            "chunked-update-v1",
+            "fusion-evaluation-v1"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dto.session",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "session_id": "0123456789abcdef0123456789abcdef",
+          "state": "active",
+          "server_time": 1796120000000,
+          "heartbeat_s": 10
+        }
+      }
+    },
+    {
+      "id": "dto.error",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "error": {
+            "code": "SESSION_REQUIRED",
+            "message": "new session required",
+            "correlation_id": "fixture-id",
+            "details": null
+          }
+        }
+      }
+    },
+    {
+      "id": "dto.runtime",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "protocol": 1,
+          "backend": "cuda",
+          "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+          "runtime": {
+            "os": "win32",
+            "os_version": "11",
+            "python": "3.12.10",
+            "mlx": null,
+            "torch": "2.11.0+cu128",
+            "sidecar": "0.4.0",
+            "kvalah": "0.10.0-fusion.1.dev.8"
+          }
+        }
+      }
+    },
+    {
+      "id": "dto.runtime-reject-sidecar",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "dto.runtime-normalize",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "protocol": 1,
+          "backend": "cuda",
+          "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+          "runtime": {
+            "os": "win32",
+            "os_version": null,
+            "python": "3.12.10",
+            "mlx": null,
+            "torch": "2.11.0+cu128",
+            "sidecar": "0.4.0",
+            "kvalah": "0.10.0-fusion.1.dev.8"
+          }
+        }
+      }
+    },
+    {
+      "id": "dto.capabilities",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "backend": "cuda",
+          "runtime": {
+            "os": "win32",
+            "os_version": "11",
+            "python": "3.12.10",
+            "sidecar": "0.4.0",
+            "kvalah": "0.10.0-fusion.1.dev.8",
+            "mlx": null,
+            "torch": "2.11.0+cu128"
+          },
+          "app_build": "0.10.0-fusion.1.dev.8-hotfix.1",
+          "runtime_check": null,
+          "variants": [
+            {
+              "profile_id": "fixture",
+              "variant_id": "cuda-nf4",
+              "files_digest": "1212121212121212121212121212121212121212121212121212121212121212"
+            }
+          ],
+          "fusion_evaluation_v1": true,
+          "preflight_ready": true
+        }
+      }
+    },
+    {
+      "id": "dto.heartbeat",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "session_id": "0123456789abcdef0123456789abcdef",
+          "status": {
+            "state": "IDLE",
+            "eligible": true,
+            "pause_reason": null
+          },
+          "capabilities": {
+            "backend": "cuda",
+            "runtime": {
+              "os": "win32",
+              "os_version": "11",
+              "python": "3.12.10",
+              "sidecar": "0.4.0",
+              "kvalah": "0.10.0-fusion.1.dev.8",
+              "mlx": null,
+              "torch": "2.11.0+cu128"
+            },
+            "app_build": "0.10.0-fusion.1.dev.8-hotfix.1",
+            "runtime_check": null,
+            "variants": [
+              {
+                "profile_id": "fixture",
+                "variant_id": "cuda-nf4",
+                "files_digest": "1212121212121212121212121212121212121212121212121212121212121212"
+              }
+            ],
+            "fusion_evaluation_v1": true,
+            "preflight_ready": true
+          },
+          "metrics": {
+            "vram_free_bytes": 7340032
+          }
+        }
+      }
+    },
+    {
+      "id": "dto.heartbeat-absent",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "session_id": "0123456789abcdef0123456789abcdef",
+          "capabilities": null
+        }
+      }
+    },
+    {
+      "id": "dto.artifact",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "kind": "validation",
+          "bytes": 7,
+          "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "chunk_bytes": 262144,
+          "parts": [
+            {
+              "bytes": 7,
+              "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dto.artifact-bad-part",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "dto.dataset",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "dataset_id": "sft-fixture",
+          "revision": "1",
+          "license": "CC0-1.0",
+          "source": "synthetic",
+          "provenance": "fixture",
+          "preprocessing_version": "fixture",
+          "profile_id": "fixture",
+          "max_length": 256,
+          "tokenizer_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "chat_template_hash": "1212121212121212121212121212121212121212121212121212121212121212",
+          "tokenizer_options": {
+            "training_mode": "finetuning",
+            "prefix_mode": "serving"
+          },
+          "split_seed": 73,
+          "split_counts": {
+            "train": 1,
+            "validation": 1,
+            "test": 1
+          },
+          "tokens_by_split": {
+            "train": {
+              "processed": 16,
+              "supervised": 4
+            },
+            "validation": {
+              "processed": 17,
+              "supervised": 6
+            },
+            "test": {
+              "processed": 19,
+              "supervised": 7
+            }
+          },
+          "shards": {
+            "train": [
+              {
+                "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                "rows": 1
+              }
+            ],
+            "validation": [
+              {
+                "sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+                "rows": 1
+              }
+            ],
+            "test": [
+              {
+                "sha256": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                "rows": 1
+              }
+            ]
+          },
+          "split_fingerprint": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "group_audit": {
+            "disjoint": true
+          },
+          "synthetic": true,
+          "status": "SMOKE_ONLY"
+        }
+      }
+    },
+    {
+      "id": "dto.cursor",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "epoch": 0,
+          "index": 4
+        }
+      }
+    },
+    {
+      "id": "dto.compute-assignment",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "manifest": {
+            "protocol_version": "2.0",
+            "task_type": "ffa_lora_sft",
+            "task_id": "task-11111111-1111-4111-8111-111111111111",
+            "lease_id": "lease-fixture",
+            "experiment_id": "experiment-fixture",
+            "round": 0,
+            "round_attempt": 1,
+            "device_id": "dev-0123456789abcdef0123456789abcdef",
+            "base_adapter_hash": "1212121212121212121212121212121212121212121212121212121212121212",
+            "frozen_A_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "schema_hash": "1212121212121212121212121212121212121212121212121212121212121212",
+            "dataset_shard_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "expected_supervised_tokens": 4,
+            "lease_expires_at": 1796120010000,
+            "round_deadline_at": 1796120020000,
+            "model_files_digest": null,
+            "max_length": 256,
+            "optimizer": {
+              "name": "adamw",
+              "lr": 0.001
+            },
+            "mask_checksum": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.fusion-assignment",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "manifest": {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "device": "dev-0123456789abcdef0123456789abcdef",
+            "parent": "1212121212121212121212121212121212121212121212121212121212121212",
+            "artifacts": [
+              {
+                "kind": "train",
+                "bytes": 7,
+                "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                "chunk_bytes": 262144,
+                "parts": [
+                  {
+                    "bytes": 7,
+                    "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                  }
+                ]
+              }
+            ],
+            "runtime_evidence": {
+              "protocol": 1,
+              "backend": "cuda",
+              "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              }
+            },
+            "round_contract_sha256": null,
+            "training": {
+              "local_steps": 4,
+              "lr": 0.0001,
+              "grad_accum": 1
+            },
+            "frozen": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.contract",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "id": "11111111-1111-4111-8111-111111111111:1",
+          "allowed_workers": [
+            "dev-0123456789abcdef0123456789abcdef"
+          ],
+          "parent": "1212121212121212121212121212121212121212121212121212121212121212",
+          "parent_version": 1,
+          "dataset_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "context": 256,
+          "cursor": {
+            "epoch": 0,
+            "index": 4
+          },
+          "next_cursor": {
+            "epoch": 0,
+            "index": 8
+          },
+          "quorum": 1,
+          "train_tokens": 4,
+          "aggregation": "fedavg",
+          "missing_result": {
+            "policy": "wait_for_named_workers_then_reject",
+            "timeout_ms": 7200000
+          },
+          "acceptance": {
+            "require_all_slots": true,
+            "exact_tokens": true,
+            "frozen_tensors": "unchanged",
+            "metric": "validation_nll",
+            "min_relative_improvement": 0.01,
+            "max_relative_perplexity_growth": null
+          },
+          "slots": [
+            {
+              "slot": 0,
+              "device_id": "dev-0123456789abcdef0123456789abcdef",
+              "backend": "cuda",
+              "model_variant": "cuda-nf4",
+              "model_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "runtime": {
+                "protocol": 1,
+                "backend": "cuda",
+                "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+                "runtime": {
+                  "os": "win32",
+                  "os_version": "11",
+                  "python": "3.12.10",
+                  "sidecar": "0.4.0",
+                  "kvalah": "0.10.0-fusion.1.dev.8",
+                  "mlx": null,
+                  "torch": "2.11.0+cu128"
+                }
+              },
+              "train_indices": [
+                4,
+                5,
+                6,
+                7
+              ],
+              "train_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+              "tokens": 4,
+              "steps": 4,
+              "parameter_mask": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dto.governor",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "kind": "paused",
+          "reason": "manual_pause",
+          "at_ms": 3.25
+        }
+      }
+    },
+    {
+      "id": "dto.training-receipt",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "record": {
+            "format": "kvalah-fusion-training-receipt/1",
+            "assignment_id": "11111111-1111-4111-8111-111111111111",
+            "device_id": "dev-0123456789abcdef0123456789abcdef",
+            "parent_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+            "train_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "round_contract_sha256": null,
+            "update_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "supervised_tokens": 4,
+            "steps": 4,
+            "status": "UPDATE_READY",
+            "frozen_unchanged": true,
+            "metrics": {
+              "compute_ms": 5.25
+            },
+            "governor_events": [
+              {
+                "kind": "paused",
+                "reason": "manual_pause",
+                "at_ms": 3.25
+              }
+            ],
+            "runtime": {
+              "protocol": 1,
+              "backend": "cuda",
+              "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              }
+            }
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.evaluation-assignment",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "manifest": {
+            "format": "kvalah-fusion/1",
+            "kind": "evaluation-only",
+            "protocol_version": 1,
+            "operation": "evaluate",
+            "assignment_id": "11111111-1111-4111-8111-111111111111",
+            "evaluation_id": "22222222-2222-4222-8222-222222222222",
+            "device_id": "dev-0123456789abcdef0123456789abcdef",
+            "backend": "cuda",
+            "model_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+            "evaluation_mode": "bare",
+            "dataset_manifest_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+            "checkpoint_sha256": null,
+            "adapter_schema": null,
+            "validation_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "split": "validation",
+            "rows_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "runtime_evidence": {
+              "protocol": 1,
+              "backend": "cuda",
+              "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              }
+            },
+            "context": 256,
+            "expected_rows": 1,
+            "expected_supervised_tokens": 4,
+            "memory_profile": {
+              "purpose": "fusion-evaluation",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              }
+            },
+            "memory_requirements": {
+              "ram_bytes": 1024,
+              "vram_bytes": 2048
+            },
+            "artifacts": [
+              {
+                "kind": "validation",
+                "bytes": 7,
+                "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                "chunk_bytes": 262144,
+                "parts": [
+                  {
+                    "bytes": 7,
+                    "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                  }
+                ]
+              }
+            ],
+            "lease_expires_at": 1796120010000,
+            "expiration": 1796120020000
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.evaluation-receipt",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "record": {
+            "assignment_id": "11111111-1111-4111-8111-111111111111",
+            "evaluation_id": "22222222-2222-4222-8222-222222222222",
+            "device_id": "dev-0123456789abcdef0123456789abcdef",
+            "status": "COMPLETE",
+            "passes": [
+              {
+                "mode": "bare",
+                "rows": 1,
+                "supervised_tokens": 4,
+                "nll": 1.25
+              }
+            ],
+            "model_sha256": "1212121212121212121212121212121212121212121212121212121212121212",
+            "checkpoint_sha256": null,
+            "runtime_evidence": {
+              "protocol": 1,
+              "backend": "cuda",
+              "fingerprint": "1212121212121212121212121212121212121212121212121212121212121212",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              }
+            }
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.memory-calibration",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "record": {
+            "version": 1,
+            "method": "fusion-evaluation-cold-warm-v1",
+            "profile": {
+              "purpose": "fusion-evaluation",
+              "runtime": {
+                "os": "win32",
+                "os_version": "11",
+                "python": "3.12.10",
+                "sidecar": "0.4.0",
+                "kvalah": "0.10.0-fusion.1.dev.8",
+                "mlx": null,
+                "torch": "2.11.0+cu128"
+              },
+              "device_id": "dev-0123456789abcdef0123456789abcdef"
+            },
+            "recorded_at": 1796120000000,
+            "expires_at": 1796120001000,
+            "samples": [
+              {
+                "residency": "cold",
+                "system_available_start_bytes": 1000,
+                "system_available_min_bytes": 800,
+                "allocator_peak_bytes": 200,
+                "process_peak_bytes": 500,
+                "process_baseline_bytes": 250,
+                "memory_pressure": "unavailable"
+              },
+              {
+                "residency": "warm",
+                "system_available_start_bytes": 1000,
+                "system_available_min_bytes": 800,
+                "allocator_peak_bytes": 200,
+                "process_peak_bytes": 500,
+                "process_baseline_bytes": 250,
+                "memory_pressure": "unavailable"
+              }
+            ],
+            "assignment_id": "11111111-1111-4111-8111-111111111111"
+          },
+          "signature": "fixture-envelope"
+        }
+      }
+    },
+    {
+      "id": "dto.step",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "step": 1,
+          "loss": 2.23333333333,
+          "supervised_tokens": 4,
+          "grad_norm_before_clip": 1.3
+        }
+      }
+    },
+    {
+      "id": "dto.desktop",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "request",
+          "id": 1,
+          "method": "GET",
+          "route": "state",
+          "body": {},
+          "cancellable": false,
+          "stream": false
+        }
+      }
+    },
+    {
+      "id": "dto.desktop-response",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "response",
+          "id": 1,
+          "ok": true,
+          "data": null
+        }
+      }
+    },
+    {
+      "id": "dto.offload-hello",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "hello",
+          "protocol": 1,
+          "token": "synthetic",
+          "client": "fixture",
+          "workspace": null,
+          "scope": "device"
+        }
+      }
+    },
+    {
+      "id": "dto.offload-call",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "call",
+          "id": 0,
+          "method": "lease",
+          "args": {}
+        }
+      }
+    },
+    {
+      "id": "dto.offload-cancel",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "cancel",
+          "id": "fixture-call"
+        }
+      }
+    },
+    {
+      "id": "dto.offload-result",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "result",
+          "id": 3,
+          "ok": true,
+          "result": null
+        }
+      }
+    },
+    {
+      "id": "dto.offload-welcome",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "welcome",
+          "protocol": 1,
+          "pid": 1,
+          "model": null,
+          "workspace": false,
+          "limits": {}
+        }
+      }
+    },
+    {
+      "id": "dto.offload-reject-null-args",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "dto.offload-reject-unknown",
+      "outcome": {
+        "ok": false,
+        "code": "INVALID_SCHEMA",
+        "status": 422
+      }
+    },
+    {
+      "id": "dto.sidecar-command",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "cmd": "tokenize",
+          "id": "c1",
+          "model_dir": "fixture",
+          "rows": [
+            {
+              "text": "Ёж 🙂"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dto.sidecar-fusion-text",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "fusion_text",
+          "id": "c2",
+          "text": "Привет, hello 🙂",
+          "generated_tokens": 4
+        }
+      }
+    },
+    {
+      "id": "dto.sidecar-error",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "type": "error",
+          "code": "INVALID_SCHEMA",
+          "message": "command must be a JSON object"
+        }
+      }
+    },
+    {
+      "id": "dto.sidecar-trace",
+      "outcome": {
+        "ok": true,
+        "value": [
+          {
+            "type": "permit_request",
+            "id": "c1",
+            "step": 1
+          },
+          {
+            "type": "permit_request",
+            "id": "c2",
+            "step": 1
+          },
+          {
+            "type": "step",
+            "id": "c1",
+            "step": 1,
+            "loss": 1.25,
+            "supervised_tokens": 2
+          },
+          {
+            "type": "result",
+            "id": "c2",
+            "data": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "dto.renew-diagnostics",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "assignment_id": "11111111-1111-4111-8111-111111111111",
+          "status": null,
+          "code": "UNAVAILABLE",
+          "source": "transport",
+          "errno": "ECONNRESET",
+          "stage": "read"
+        }
+      }
+    },
+    {
+      "id": "renew.timeout",
+      "outcome": {
+        "ok": true,
+        "value": "TIMEOUT"
+      }
+    },
+    {
+      "id": "renew.rate",
+      "outcome": {
+        "ok": true,
+        "value": "RATE_LIMITED"
+      }
+    },
+    {
+      "id": "renew.unavailable",
+      "outcome": {
+        "ok": true,
+        "value": "UNAVAILABLE"
+      }
+    },
+    {
+      "id": "renew.unknown",
+      "outcome": {
+        "ok": true,
+        "value": "UNKNOWN"
+      }
+    },
+    {
+      "id": "renew.bad_signature",
+      "outcome": {
+        "ok": true,
+        "value": "INVALID_SIGNATURE"
+      }
+    },
+    {
+      "id": "renew.lease",
+      "outcome": {
+        "ok": true,
+        "value": "EXPIRED_LEASE"
+      }
+    },
+    {
+      "id": "signature.rfc8032",
+      "outcome": {
+        "ok": true,
+        "value": true
+      }
+    },
+    {
+      "id": "signature.envelope",
+      "outcome": {
+        "ok": true,
+        "value": true
+      }
+    },
+    {
+      "id": "signature.changed-message",
+      "outcome": {
+        "ok": false,
+        "code": "BAD_SIGNATURE",
+        "status": 401
+      }
+    },
+    {
+      "id": "tensor.read-legacy-header",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "metadata": {
+            "9": "numeric",
+            "рус": "данные🙂",
+            "λ": "unicode"
+          },
+          "tensors": {
+            "tiny.A": {
+              "shape": [
+                1,
+                2
+              ],
+              "start": 204,
+              "end": 212
+            },
+            "tiny.B": {
+              "shape": [
+                2
+              ],
+              "start": 212,
+              "end": 220
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "tensor.verify-legacy",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "sha256": "f98141eb3f366728c6beb9a791a77f99987a62a6f8ad052d55aea4f2ac2a0b7b",
+          "frozen": "e96f40b10815e4330821e21d679fffa730c572b9daacd0ecca2f7639d0e01e44"
+        }
+      }
+    },
+    {
+      "id": "tensor.verify-fusion",
+      "outcome": {
+        "ok": true,
+        "value": {
+          "frozen": "e96f40b10815e4330821e21d679fffa730c572b9daacd0ecca2f7639d0e01e44",
+          "sha256": "da497544ad076c1d5fc1b55628199440a0f208f9f00937b078478d517df60466"
+        }
+      }
+    }
+  ]
+}

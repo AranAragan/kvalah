@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, integration/rust-workspace-main-cutover]
   pull_request:
   workflow_dispatch:
 
@@ -32,6 +32,16 @@ jobs:
         run: npm run check
       - name: Tests
         run: npm test
+      - name: Offload syntax and tests
+        if: matrix.node == 24
+        working-directory: offload
+        run: |
+          npm ci
+          npm run check
+          npm test
+      - name: Test macOS ZIP validation
+        if: matrix.node == 24
+        run: python3 -m unittest discover -s test -p 'test_mac_archive.py'
 
   package:
     name: Packaging smoke build (Linux, unpacked)
@@ -55,11 +65,12 @@ jobs:
 
   mac-update:
     name: macOS ARM64 packaging and self-update smoke
-    runs-on: macos-latest
+    runs-on: macos-15
     needs: [test, compute-cpu]
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -67,19 +78,25 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test -- test/mac-updater.test.mjs
-      - name: Build ARM64 DMG and ZIP (ad-hoc signed)
-        env:
-          # This job never receives signing secrets. Keep ad-hoc signing enabled on PRs.
-          CSC_FOR_PULL_REQUEST: 'true'
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --mac dmg zip --arm64 --publish never
-      - name: Verify the original packages and launch from the ARM64 disk image
-        run: |
-          bash scripts/verify-mac-packages.sh release "$(node -p 'require("./package.json").version')" arm64 launch
+      - name: Build ARM64 DMG and ZIP and launch from the extracted archive
+        run: npm run dist:mac -- arm64
       - name: Update an installed copy with the real helper, open and codesign
         run: node scripts/mac-update-smoke.mjs release
       - name: Write macOS package hashes
-        run: cd release && shasum -a 256 ./*-mac-arm64.dmg ./*-mac-arm64.zip > macos-arm64-SHA256SUMS.txt
+        run: |
+          cat release/*-mac-arm64.verified.sha256 > release/macos-arm64-SHA256SUMS.txt
+          (cd release && shasum -a 256 -c macos-arm64-SHA256SUMS.txt)
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+          writeFileSync('release/macos-arm64-source.json', JSON.stringify({
+            source: git('rev-parse', 'HEAD'),
+            tree: git('rev-parse', 'HEAD^{tree}'),
+            cargo_lock_sha256: createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex'),
+          }) + '\n');
+          NODE
       - name: Upload ARM64 test packages
         uses: actions/upload-artifact@v7
         with:
@@ -88,6 +105,15 @@ jobs:
             release/*-mac-arm64.dmg
             release/*-mac-arm64.zip
             release/macos-arm64-SHA256SUMS.txt
+            release/macos-arm64-source.json
+          if-no-files-found: error
+      - name: Upload ARM64 package verification evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-macos-arm64-verification
+          path: |
+            release/macos-arm64-SHA256SUMS.txt
+            release/macos-arm64-source.json
           if-no-files-found: error
 
   mlx-parity:

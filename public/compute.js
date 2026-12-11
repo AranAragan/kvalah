@@ -11,7 +11,10 @@
     for(const [name, replacement] of Object.entries(values))value=value.replaceAll('{'+name+'}',String(replacement));
     return value;
   };
-  const friendly=code=>X[code]?tx(code):code&&D[lang()]['r.'+code]?ct('r.'+code):tx('errorDefault');
+  const friendly=code=>{
+    const lower=typeof code==='string'?code.toLowerCase():'';
+    return X[code]?tx(code):X[lower]?tx(lower):D[lang()]['r.'+lower]?ct('r.'+lower):tx('errorDefault');
+  };
   const trust=p=>tx(p==='locally_attested'?'trustLocal':p==='verified'?'trustReady':'trustUnknown');
   const reason=r=>r?(X[r]?tx(r):D[lang()]['r.'+r]?ct('r.'+r):String(r)):'';
   const short=h=>h?String(h).slice(0,12):ct('none');
@@ -20,8 +23,8 @@
   const fmtN=value=>value==null?'—':value.toLocaleString(lang());
   const when=ts=>ts?new Date(ts).toLocaleString(lang()):ct('none');
   const desktop=()=>window.kvalahDesktop;
-  const call=(route,body)=>api('/api/compute/v2/'+route,body);
-  const fusionCall=(route,body)=>api('/api/compute/fusion/'+route,body);
+  const call=(route,body,options)=>api('/api/compute/v2/'+route,body,options);
+  const fusionCall=(route,body,options)=>api('/api/compute/fusion/'+route,body,options);
   const fx=(ru,en)=>lang()==='ru'?ru:en;
   function fusionDecisionText(d){
     const mem=d.code==='INSUFFICIENT_VRAM'?'vram_bytes':d.code==='INSUFFICIENT_RAM'?'ram_bytes':null;
@@ -36,19 +39,25 @@
       BACKEND_INCOMPATIBLE:fx('Устройство несовместимо с этим планом','Device is incompatible with this plan'),
       CONTEXT_UNSUPPORTED:fx('Устройство не проверено на таком контексте','Device preflight does not cover this context'),
       DEVICE_BUSY:fx('Устройство выполняет другое задание','Device is busy'),ASSIGNMENT_MISMATCH:fx('Устройство не назначено на это задание','Device is not assigned to this job'),
+      UNSUPPORTED_PROTOCOL:fx('Worker нужно обновить','Update the Worker'),RUNTIME_MISMATCH:fx('Нужна проверка runtime Worker','Verify the Worker runtime'),
+      WAITING_FOR_NAMED_WORKER:fx('Ожидается выбранный Worker','Waiting for a named Worker'),
       NO_COMPATIBLE_TASK:fx('Нет совместимого задания','No compatible task'),
       WAITING_FOR_EVALUATION:fx('Идёт проверка checkpoint','Waiting for checkpoint evaluation'),WAITING_FOR_AGGREGATION:fx('Ожидает обновления раунда','Waiting for round updates')};
     const unified=d.available?.unified_memory;
-    const detail=mem?` · ${fx('Нужно','Required')} ${fmtB(d.required?.[mem])} · ${fx('Бюджет','Budget')} ${fmtB(unified?.budget_bytes??d.available?.[mem])}`:'';
+    const exact=d.required?.[mem==='vram_bytes'||unified?'required_bytes':'required_ram_bytes'];
+    const detail=mem?` · ${fx('Нужно','Required')} ${fmtB(exact??d.required?.[mem])} · ${fx('Бюджет','Budget')} ${fmtB(unified?.budget_bytes??d.available?.[mem])}`:'';
     return (labels[d.code]??friendly(d.code))+detail;
   }
   let form={},planInput=null;
   let S=null,tab='overview',computeTab='devices',open=false,busy=false,timer=null,selExp=null,expData=null,coordEvents=[],plan=null,pairing=null,lastResult={};
   let fusionState=null,fusionTab='summary',fusionEstimate=null,fusionError=null;
+  let remoteEvaluation=null,remoteEvaluationError=null,remoteEvaluationPreview=null;
   let fusionLayers=new Set([0]);
+  let fusionStartDraft=null;
   let fusionOutput=null,fusionGeneration=null;
   let mode=localStorage.getItem('kvalah-compute-mode')==='laboratory'?'laboratory':'contribution';
-  let refreshId=0,stale=false,hardware=null,smoke=null,requestId=null,smokeIds=[],expanded=new Set(),invitationEpoch=0;
+  let refreshing=null,refreshAgain=false,stale=false,snapshotError=null,snapshotAt=null;
+  let hardware=null,smoke=null,requestId=null,smokeIds=[],expanded=new Set(),invitationEpoch=0;
   const presets={gentle:10,balanced:25,productive:50};
   const root=()=>document.getElementById('computeView');
   const body=()=>document.getElementById('computeContent');
@@ -62,33 +71,52 @@
     if(options.navigate!==false)window.kvWorkspace?.navigate(on?'research':'chat');
     if(on){refresh(true);clearInterval(timer);timer=setInterval(()=>{if(!document.hidden)refresh(false);},2000);}else clearInterval(timer);
   }
-  async function refresh(full){
-    const id=++refreshId;
-    let next;
-    try{next=await call('state');}catch{
-      if(id!==refreshId)return;
-      stale=true;render(full);return;
+  function refresh(full=false){
+    if(refreshing){
+      refreshAgain||=full;
+      return refreshing;
     }
-    if(id!==refreshId)return;
-    S=next;stale=false;
+    refreshing=(async()=>{
+      do{
+        refreshAgain=false;
+        await loadSnapshot(full);
+        full=refreshAgain;
+      }while(open&&refreshAgain);
+    })().finally(()=>{refreshing=null;});
+    return refreshing;
+  }
+  async function loadSnapshot(full){
+    let next;
+    try{next=await call('state',undefined,{signal:AbortSignal.timeout(12000)});}catch(error){
+      stale=true;snapshotError=error;render(full);return;
+    }
+    S=next;stale=false;snapshotError=null;snapshotAt=Date.now();
+    render(full);
     if(S.expert_fusion_enabled&&mode==='laboratory'&&tab==='fusion'){
+      const evaluation=fusionTab==='evaluation',options={signal:AbortSignal.timeout(12000)};
       try{
-        const current=await fusionCall('state');
-        if(id!==refreshId)return;
+        const remote=evaluation?fusionCall('evaluation-runs',undefined,options).then(data=>({data}),error=>({error})):null;
+        const current=await fusionCall('state',undefined,options);
         if(fusionState?.builder?.model?.id!==current.builder?.model?.id){fusionEstimate=null;fusionLayers=new Set([0]);}
         fusionState=current;fusionError=null;
-      }catch(error){if(id!==refreshId)return;fusionError=error.message;}
+        if(remote){
+          const {data,error}=await remote;
+          if(data)remoteEvaluation=data;
+          remoteEvaluationError=error??null;
+        }
+      }catch(error){fusionError=error.message;}
+      if(mode==='laboratory'&&tab==='fusion')render(false);
     }
     if(S.feature_enabled&&S.lab&&mode==='laboratory'&&tab==='monitor'){
       const exps=S.lab.experiments||[];
       if(!selExp||!exps.some(e=>e.id===selExp))selExp=exps[0]?.id||null;
       try{
-        const [exp,events]=await Promise.all([selExp?call('lab/experiment/status',{id:selExp}):null,call('lab/events',{tail:true})]);
-        if(id!==refreshId)return;
+        const options={signal:AbortSignal.timeout(12000)};
+        const [exp,events]=await Promise.all([selExp?call('lab/experiment/status',{id:selExp},options):null,call('lab/events',{tail:true},options)]);
         expData=exp;coordEvents=Array.isArray(events)?events.slice(-60):[];
-      }catch{if(id!==refreshId)return;expData=null;}
+      }catch{/* Retain the previous monitoring snapshot. */}
+      if(mode==='laboratory'&&tab==='monitor')render(false);
     }
-    render(full);
     if(dialog().open&&dialog().dataset.kind==='smoke'&&!busy)void refreshSmoke();
   }
   const editing=()=>{const a=document.activeElement;return a&&root()?.contains(a)&&/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName);};
@@ -104,14 +132,21 @@
       b.textContent=b.dataset.mode==='contribution'?'Compute':tx('laboratory');
       b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
     }
-    document.getElementById('computeBadge').innerHTML=stale?pill(tx('stale'),'warn'):
-      mode==='laboratory'&&S?.participation?btn('stop',tx('stop')):'';
+    document.getElementById('computeBadge').innerHTML=(stale?pill(tx('stale'),'warn'):'')+
+      (mode==='laboratory'&&S?.participation?btn('stop',tx('stop')):'');
+    refreshFusionSlots();
     if(!full&&editing())return;
     const focus=body().contains(document.activeElement)?document.activeElement:null;
     const act=focus?.getAttribute('data-act'),arg=focus?.getAttribute('data-arg');
     const detailsKey=focus?.tagName==='SUMMARY'?focus.parentElement.dataset.expand:null;
     const y=scroll().scrollTop;
-    body().innerHTML=S?(mode==='contribution'?participate():laboratory()):'<p class="kc-subtle" role="status">'+esc(stale?tx('stale'):tx('checking'))+'</p>';
+    const snapshotWarning=stale?notice(tx('stale')+(snapshotAt?' · '+fx('Последние данные','Last update')+' '+when(snapshotAt):''),'warn')+
+      plain(snapshotError?.name==='TimeoutError'?fx('Локальный процесс Compute не ответил вовремя.','The local Compute process did not respond in time.'):
+        fx('Локальное состояние Compute недоступно.','The local Compute state is unavailable.')+
+        (snapshotError?.code||snapshotError?.status?' · '+(snapshotError.code??snapshotError.status):''),'kc-caption')+
+      row(btn('refresh-now',fx('Обновить','Refresh'))):'';
+    body().innerHTML=snapshotWarning+(S?(mode==='contribution'?participate():laboratory()):
+      stale?'':'<p class="kc-subtle" role="status">'+esc(tx('checking'))+'</p>');
     for(const d of body().querySelectorAll('details[data-expand]'))d.open=expanded.has(d.dataset.expand);
     for(const [id,value] of Object.entries(form)){
       const el=body().querySelector('#'+CSS.escape(id));if(!el)continue;
@@ -142,9 +177,7 @@
     (value==='—'?' title="'+esc(tx('noMeasure'))+'"':'')+'>'+esc(value)+'</dd></div>').join('')+'</dl>';
   const notice=(message,tone='')=>'<p class="kc-notice" data-tone="'+tone+'">'+esc(message)+'</p>';
   const meter=ms=>ms==null?'—':Math.floor(ms/60000)+' '+(lang()==='ru'?'мин':'min');
-  const activeProfile=()=>Object.keys(presets).find(key=>{
-    const p=S.policy;return p?p.gpu_target_pct===presets[key]&&p.cpu_target_pct===presets[key]&&p.daily_hours===4:key==='gentle';
-  });
+  const activeProfile=()=>Object.hasOwn(presets,S.active_preset)?S.active_preset:null;
   const stateText=state=>({
     CREATED:tx('draft'),RUNNING:tx('inProgress'),PAUSED:tx('paused'),BLOCKED:tx('blocked'),
     COMPLETED:tx('completion'),CANCELLED:tx('cancelled'),COMMITTED:tx('completion'),
@@ -160,12 +193,8 @@
     }).join('')+'</ol>'+
       (p.total_bytes?'<progress class="kc-bytes-progress" aria-label="'+esc(tx('stageModel'))+'" max="'+p.total_bytes+'" value="'+(p.bytes||0)+'"></progress>'+plain(fmtB(p.bytes||0)+' / '+fmtB(p.total_bytes),'kc-caption'):'');
   }
-  function participationStatus(){
+  function setupStatus(){
     const p=S.preparation||{},active=['running','waiting'].includes(p.status);
-    if(!S.link)return pill(tx('offline'))+h2(tx('joinTitle'))+plain(tx('joinText'))+
-      row(btn('join-wizard',tx('join'),{primary:true})+btn('switch-lab',tx('ownLab')));
-    if(S.link.device_state==='revoked')return pill(tx('revoked'),'bad')+h2(tx('actionNeeded'))+plain(friendly('REVOKED'))+row(btn('join-wizard',tx('join'),{primary:true}));
-    if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+plain(tx('consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
     if(active||p.status==='blocked'||p.status==='cancelled'){
       const offer=S.download_offer;
       const head=active?tx('preparing'):tx('actionNeeded');
@@ -177,19 +206,166 @@
         row(btn('setup-retry',tx('retry'),{primary:true})+btn('expert-open',tx('expert')));
       return pill(head,active?'warn':'bad')+h2(head)+plain(tx('preparingText'))+progressList(p)+action;
     }
-    if(S.missing?.size||S.missing?.length)return pill(tx('temporary'),'warn')+h2(tx('actionNeeded'))+
-      row(btn('review-consent',tx('finishSetup'),{primary:true})+btn('expert-open',tx('expert')));
-    if(!S.participation)return pill(tx('stopped'))+h2(tx('stopped'))+plain(tx('readyText'))+row(btn('start-participation',tx('resume'),{primary:true}));
-    const blocked=stale||['PAUSED','BLOCKED_BY_TRAFFIC_POLICY','ERROR_RECOVERABLE'].includes(S.state);
-    const moving={TRAINING:'busyTraining',UPLOADING:'busyUpload',PREPARING:'preparing',CONNECTING:'checking',STOPPING:'stopped'}[S.state];
-    const head=blocked?(S.state==='ERROR_RECOVERABLE'||stale?tx('reconnecting'):tx('paused')):tx(moving||'ready');
-    const reasonCode=S.worker?.last_rpc_error?.code&&S.state==='ERROR_RECOVERABLE'?S.worker.last_rpc_error.code:S.reason;
-    return pill(blocked?tx('temporary'):moving?head:tx('connected'),blocked?'warn':'good')+h2(head)+
-      plain(blocked?(stale?tx('stale'):friendly(reasonCode)):tx('readyText'))+
-      (S.worker?.task?plain(ct('task',{round:(S.worker.task.round??0)+1,step:S.worker.task.step,steps:S.worker.task.steps,tokens:S.worker.task.expected_tokens}),'kc-caption'):'')+
-      row((S.manual_pause?btn('resume',tx('resume'),{primary:true}):btn('pause',tx(blocked?'pauseManual':'pause')))+btn('stop',tx('stop')));
+    if(S.missing?.length)return pill(tx('temporary'),'warn')+h2(tx('actionNeeded'))+
+      row(btn(S.roles?'setup-retry':'review-consent',tx('finishSetup'),{primary:true})+btn('expert-open',tx('expert')));
+    return '';
   }
-  function advancedPolicy(){
+  function workerControls(blocked){
+    return row((S.manual_pause?btn('resume',tx('resume'),{primary:true}):btn('pause',tx(blocked?'pauseManual':'pause')))+btn('stop',tx('stop')));
+  }
+  function previewRole(label,role){
+    const activity=role?.activity;
+    const phase=activity?.phase;
+    const running=['STORAGE_DOWNLOADING','PREPARING','WAITING_DATA','STAGING','VERIFYING_RUNTIME','EVALUATING','SAVING_RECEIPT','UPLOADING'].includes(phase);
+    const reasons={
+      EVALUATION_PREFLIGHT_REQUIRED:fx('Нужен одобренный Evaluation Preflight для этого профиля.','An approved Evaluation preflight is required for this profile.'),
+      MODEL_UNVERIFIED:fx('Подтвердите происхождение установленной модели.','Verify the installed model provenance.'),
+      RUNTIME_REQUIRED:fx('Подтвердите локальную вычислительную среду.','Verify the local compute runtime.'),
+      MEMORY_TELEMETRY:fx('Недоступен свежий замер памяти устройства.','A fresh device memory sample is unavailable.'),
+      CONNECTING:tx('reconnecting')
+    };
+    const blocked=activity?.last_error||role?.reason;
+    const status=!role?.consented?tx('roleNotAllowed'):running?tx('inProgress'):role.ready?tx('ready'):tx('checking');
+    const progress=activity?.progress;
+    const stages={
+      VERIFYING_RUNTIME:fx('Проверяем вычислительную среду','Checking the compute runtime'),
+      VERIFYING_MODEL:fx('Проверяем файлы модели','Verifying model files'),
+      PLACING_MODEL:fx('Размещаем модель в памяти','Loading model into memory'),
+      WAITING_DATA:fx('Ожидаем очередь передачи','Waiting for the transfer queue'),
+      STAGING:fx('Получаем данные оценки','Receiving evaluation data'),
+      SAVING_RECEIPT:fx('Сохраняем результат','Saving the result'),
+      PENDING_ACK:fx('Ожидаем подтверждение','Waiting for acknowledgement'),
+      GPU_DUTY_CYCLE:fx('Ожидаем по лимиту GPU','Waiting for the GPU duty limit'),
+      RENEW_UNCONFIRMED:fx('Ожидаем продление задания','Waiting for assignment renewal')
+    };
+    const stage=stages[progress?.wait_reason]||stages[progress?.phase]||stages[progress?.status]||stages[phase];
+    const detail=role?.consented?(activity?.last_error?(reasons[blocked]||friendly(blocked)):stage||(blocked?(reasons[blocked]||friendly(blocked)):null)):null;
+    return '<li><span><strong>'+esc(label)+'</strong>'+
+      (detail?'<small>'+esc(detail)+'</small>':'')+
+      (Number.isFinite(progress?.bytes)&&Number.isFinite(progress?.total)?
+        '<small>'+esc(tx('storageProgress',{done:fmtB(progress.bytes),total:fmtB(progress.total)}))+'</small>':
+        Number.isFinite(progress?.rows)?'<small>'+esc(fx('Проверено записей','Rows evaluated')+' '+fmtN(progress.rows))+'</small>':'')+
+      '</span>'+pill(status,running||role?.ready?'good':blocked?'warn':'')+'</li>';
+  }
+  function nativePreviewStatus(){
+    const {storage,evaluation,delivery}=S.roles||{};
+    return '<ul class="dev-list">'+previewRole(tx('storageRole'),storage)+
+      previewRole(fx('Оценка модели','Model evaluation'),evaluation)+
+      previewRole(fx('Доставка результатов','Result delivery'),delivery)+'</ul>'+
+      (Number(delivery?.committed)>0?plain(fx('Подтверждено результатов','Acknowledged results')+' '+fmtN(delivery.committed),'kc-caption'):'')+
+      (S.participation?workerControls(!!S.manual_pause):row(btn('start-participation',tx('resume'),{primary:true})))+
+      row(btn('review-consent',fx('Разрешения','Permissions')));
+  }
+  function nativePreviewSetup(){
+    const cuda=S.platform==='win32';
+    const option=(value,label,on)=>'<option value="'+esc(value)+'"'+(on?' selected':'')+'>'+esc(label)+'</option>';
+    const model=S.model;
+    const context=S.roles?.evaluation?.context||256;
+    return '<details class="kc-panel kc-extra" data-expand="evaluation-preparation"><summary>'+
+      esc(fx('Подготовка оценки модели','Model evaluation setup'))+'</summary>'+
+      plain(fx('Выберите установленную среду и модель. Затем координатор должен назначить Evaluation Preflight на это устройство и одобрить подписанный замер.',
+        'Choose the installed runtime and model. Then the Coordinator must assign an Evaluation preflight to this device and approve the signed measurement.'))+
+      row(btn('preview-detect',fx('Найти установленные файлы','Find installed files')))+
+      '<div class="kc-grid">'+field('kcPython',tx('stageRuntime'),S.runtime?.python,{browse:'file'})+
+      field('kcModelDir',tx('stageModel'),model?.model_dir,{browse:'folder'})+'</div>'+
+      '<select id="kcBackend" aria-label="'+esc(tx('stageRuntime'))+'">'+option(cuda?'cuda':'mlx',cuda?'CUDA':'Native MLX',true)+'</select>'+
+      '<select id="kcVariant" aria-label="'+esc(tx('stageModel'))+'">'+option(cuda?'cuda-nf4':'mlx-4bit',cuda?'Ministral CUDA NF4':'Ministral Native MLX 4-bit',true)+'</select>'+
+      '<select id="kcEvaluationContext" aria-label="'+esc(ct('data.context'))+'">'+option('256','256',context===256)+option('512','512',context===512)+'</select>'+
+      row(btn('runtime',fx('Проверить среду','Verify runtime'))+btn('model',fx('Проверить файлы','Verify files'))+
+        (cuda?btn('provenance',ct('data.checkHub'),{disabled:!model}):btn('show-mlx-import',fx('Импорт манифеста MLX','Import MLX manifest')))+
+        btn('preview-context',fx('Сохранить контекст','Save context')))+
+      (model?plain(model.variant_id+' · '+trust(model.provenance)+' · '+short(model.files_digest),'kc-caption'):'')+
+      msg('runtime')+msg('model')+'</details>';
+  }
+  function storageStatus(storage,compute){
+    const progress=S.worker?.transfer_progress;
+    const connected=S.worker?.connection_ready===true;
+    const blocked=!storage.ready||!!storage.reason||S.manual_pause||!!S.connection?.error;
+    const title=S.manual_pause?tx('paused'):S.connection?.error||!connected?tx('reconnecting'):
+      blocked?tx('paused'):tx(progress?.phase==='downloading'?'storageActive':'storageReady');
+    const detail=S.manual_pause?friendly('manual_pause'):S.connection?.error?connectionReason(S.connection.error):
+      storage.reason?friendly(storage.reason):tx(blocked?'checking':'readyText');
+    const computeState=!compute.supported?tx('roleUnavailable'):!compute.consented?tx('roleNotAllowed'):
+      compute.ready?tx('ready'):compute.missing?.length?tx('roleNotReady'):
+      compute.reason?friendly(compute.reason):tx('checking');
+    const computeLine=plain(tx('computeRole')+' · '+computeState,'kc-caption');
+    const prepare=compute.supported&&compute.consented&&compute.missing?.length?
+      computeLine+setupStatus():computeLine;
+    return pill(tx('storageRole'),blocked?'warn':'good')+h2(title)+plain(detail)+
+      (progress?.total_bytes&&progress.phase!=='committed'?plain(tx('storageProgress',{done:fmtB(progress.durable_bytes),total:fmtB(progress.total_bytes)}),'kc-caption'):'')+
+      workerControls(blocked)+prepare;
+  }
+  function participationStatus(){
+    if(stale)return pill(tx('stale'),'warn')+h2(tx('stale'))+row(btn('refresh-now',fx('Обновить','Refresh')));
+    if(S.startup==='CHECKING_RUNTIME')return pill(tx('checking'),'warn')+
+      h2(fx('Проверяем вычислительную среду','Checking the compute runtime'))+
+      plain(fx('Состояние сети обновится после запуска Compute.','Network status updates as Compute starts.'));
+    if(!S.link)return pill(tx('offline'))+h2(tx(S.capabilities?.storage_only?'storageRole':'joinTitle'))+
+      plain(tx(S.capabilities?.storage_only?'storageIntro':'joinText'))+
+      row(btn('join-wizard',tx('join'),{primary:true})+btn('switch-lab',tx('ownLab')));
+    if(S.link.device_state==='revoked')return pill(tx('revoked'),'bad')+h2(tx('revoked'))+plain(friendly('REVOKED'))+row(btn('join-wizard',tx('join'),{primary:true}));
+    if(S.consent?.required)return pill(tx('checking'))+h2(tx('consentTitle'))+
+      plain(tx(S.capabilities?.storage_only?'roleNotAllowed':'consentText'))+row(btn('review-consent',tx('next'),{primary:true}));
+    if(S.capabilities?.worker==='native_preview')return nativePreviewStatus();
+    if(S.roles){
+      const {storage,compute}=S.roles;
+      const transfer=storage.supported&&storage.consented;
+      if(transfer&&!S.participation)return pill(tx('storageRole'))+h2(tx('stopped'))+
+        row(btn('start-participation',tx('resume'),{primary:true}));
+      if(S.manual_pause&&S.participation){
+        if(transfer)return storageStatus(storage,compute);
+        if(compute.supported&&compute.consented)return pill(tx('paused'),'warn')+h2(tx('paused'))+
+          plain(friendly('manual_pause'))+workerControls(true);
+      }
+      if(S.link.device_state==='pending'&&S.worker?.registration==='pending')
+        return pill(tx('approval'),'warn')+h2(tx('approval'));
+      if(transfer)return storageStatus(storage,compute);
+      if(!compute.supported||!compute.consented)return pill(tx('checking'))+h2(tx('chooseParticipationRole'))+
+        row(btn('review-consent',tx('next'),{primary:true}));
+    }
+    const setup=setupStatus();
+    if(setup)return setup;
+    if(!S.participation)return pill(tx('stopped'))+h2(tx('stopped'))+plain(tx('readyText'))+row(btn('start-participation',tx('resume'),{primary:true}));
+    const linkFailure=S.connection?.error;
+    const waiting=!!S.roles&&!S.roles.compute.ready;
+    const blocked=!!linkFailure||['PAUSED','BLOCKED_BY_TRAFFIC_POLICY','ERROR_RECOVERABLE'].includes(S.state);
+    const moving={TRAINING:'busyTraining',EVALUATING:'inProgress',UPLOADING:'busyUpload',PREPARING:'preparing',CONNECTING:'checking',STOPPING:'stopped'}[S.state];
+    const head=linkFailure?tx(S.connection.state==='BLOCKED'?'actionNeeded':'reconnecting'):
+      blocked?tx('paused'):tx(moving||(waiting?'checking':'ready'));
+    const reasonCode=S.worker?.last_rpc_error?.code&&S.state==='ERROR_RECOVERABLE'?S.worker.last_rpc_error.code:S.reason||S.roles?.compute.reason;
+    return pill(blocked?tx('temporary'):moving?head:tx('connected'),blocked?'warn':'good')+h2(head)+
+      plain(blocked?(linkFailure?connectionReason(linkFailure):friendly(reasonCode)):waiting&&reasonCode?friendly(reasonCode):tx('readyText'))+
+      (S.worker?.task?plain(ct('task',{round:(S.worker.task.round??0)+1,step:S.worker.task.step,steps:S.worker.task.steps,tokens:S.worker.task.expected_tokens}),'kc-caption'):'')+
+      workerControls(blocked);
+  }
+  function connectionReason(error){
+    if(error.code==='UNAUTHORIZED'&&error.stage==='tls')
+      return fx('Сертификат Coordinator не совпадает с сохранённым отпечатком.','The Coordinator certificate differs from the pinned fingerprint.');
+    if(error.errno==='ETIMEDOUT')return fx('Coordinator не ответил вовремя.','The Coordinator did not respond in time.');
+    if(error.errno==='ECONNREFUSED')return fx('Указанный адрес не принимает подключения Compute.','The configured address refused the Compute connection.');
+    if(['ENETUNREACH','EHOSTUNREACH','ENOTFOUND'].includes(error.errno))
+      return fx('Сеть не может найти сохранённый адрес Coordinator.','The saved Coordinator address is unreachable.');
+    if(error.status===503)return fx('Coordinator ответил, что временно недоступен.','The Coordinator reported temporary unavailability.');
+    if(error.status===500)return fx('Coordinator вернул внутреннюю ошибку.','The Coordinator returned an internal error.');
+    return friendly(error.code);
+  }
+  function connectionDetails(){
+    const link=S.link,connection=S.connection;
+    if(!link)return '';
+    const error=connection?.error;
+    const values=[
+      [fx('Адрес Coordinator','Coordinator address'),esc(link.endpoint)],
+      connection?.protocol_version?[fx('Протокол','Protocol'),esc(connection.protocol_version)]:null,
+      [fx('Последний heartbeat','Last heartbeat'),esc(when(connection?.last_heartbeat_at))],
+      connection?.runtime_checking?[fx('Runtime','Runtime'),esc(friendly('runtime_checking'))]:null,
+      connection?.retry_at?[fx('Следующая попытка','Next attempt'),esc(when(connection.retry_at))]:null,
+      error?[fx('Ошибка','Error'),esc([error.code,error.status?'HTTP '+error.status:null,error.errno,error.stage,error.correlation_id].filter(Boolean).join(' · '))]:null,
+      S.app_build?[fx('Сборка','Build'),esc(S.app_build)]:null
+    ];
+    return '<details class="kc-extra" data-expand="worker-connection"><summary>'+
+      esc(fx('Диагностика соединения','Connection diagnostics'))+'</summary>'+kv(values)+'</details>';
+  }
+  function advancedPolicy(storageOnly){
     const p=S.policy;
     if(!p)return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+row(btn('feature-on',ct('feature.enable')))+
       plain(tx('powerNote'),'kc-caption')+'</details>';
@@ -199,18 +375,26 @@
     const select=(key,label,choices)=>'<label class="kc-field"><span>'+esc(label)+'</span><select data-pol="'+key+'">'+
       choices.map(([value,name])=>'<option value="'+esc(value)+'"'+(p[key]===value?' selected':'')+'>'+esc(name)+'</option>').join('')+'</select></label>';
     const quiet='<div class="kc-quiet"><label class="kc-check"><input type="checkbox" data-pol="quiet_hours.enabled"'+(p.quiet_hours.enabled?' checked':'')+'> '+esc(ct('quiet'))+'</label>'+
-      ['from','to'].map(k=>'<label>'+esc(ct('quiet.'+k))+' <input type="time" data-pol="quiet_hours.'+k+'" value="'+esc(p.quiet_hours[k])+'"></label>').join('')+'</div>';
-    return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+
-      slider('gpu_target_pct',ct('gpu'),p.profile==='full'?100:50)+slider('cpu_target_pct',ct('cpu'),100)+slider('daily_hours',ct('hours'),p.extended_hours?24:12,lang()==='ru'?' ч':' h')+
-      '<div class="kc-detail-grid">'+['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered','extended_hours'].map(checkbox).join('')+'</div>'+
-      '<div class="kc-detail-grid">'+input('idle_minutes',1,120)+input('min_free_ram_gib',0,256,.5)+input('temp_limit_c',50,95)+input('daily_traffic_mb',10,1000000,10)+
-      input('lan_traffic_mb',10,1000000,1,tx('lanTraffic'))+input('wan_traffic_mb',10,1000000,1,tx('wanTraffic'))+
+      ['from','to'].map(k=>'<label>'+esc(ct('quiet.'+k))+' <input type="time" data-pol="quiet_hours.'+k+'" value="'+esc(p.quiet_hours[k])+'"'+(!p.quiet_hours.enabled&&S.backend==='rust'?' disabled':'')+'></label>').join('')+'</div>';
+    const storageMemory=S.storage_memory;
+    const reserve=storageMemory?input('storage_free_ram_mib',1024,262144,1,tx('storageReserveInput'))+
+      plain(tx(storageMemory.source==='explicit_role_reserve'?'storageReserveExplicit':'storageReserveShared',
+        {amount:(storageMemory.reserve_bytes/1048576).toLocaleString(lang())}),'kc-caption'):'';
+    const targets=storageOnly?'':slider('gpu_target_pct',ct('gpu'),p.profile==='full'?100:50)+
+      slider('cpu_target_pct',ct('cpu'),p.profile==='full'?100:50)+slider('daily_hours',ct('hours'),p.profile==='full'&&p.extended_hours?24:12,lang()==='ru'?' ч':' h');
+    const residency=!storageOnly&&S.backend!=='rust'?
       select('runtime_mode',tx('residentPolicy'),[['cold',tx('residentCold')],['warm',tx('residentWarm')],['adaptive',tx('residentAdaptive')]])+
       input('runtime_idle_s',5,3600,1,tx('idleTimeout'))+
+      select('update_chunk_bytes',tx('chunkSize'),[256,512,1024,2048,4096].map(k=>[k*1024,k+' KiB'])):'';
+    return '<details class="kc-extra" data-expand="policy"><summary>'+esc(tx('advanced'))+'</summary>'+
+      targets+'<div class="kc-detail-grid">'+['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered',...(!storageOnly?['extended_hours']:[])].map(checkbox).join('')+'</div>'+
+      '<div class="kc-detail-grid">'+input('idle_minutes',1,120)+input('min_free_ram_gib',0,256,.5,tx('commonReserve'))+reserve+
+      (storageOnly?'':input('temp_limit_c',50,95))+input('daily_traffic_mb',10,1000000,1)+
+      input('lan_traffic_mb',10,1000000,1,tx('lanTraffic'))+input('wan_traffic_mb',10,1000000,1,tx('wanTraffic'))+
       select('activity_mode',tx('resourceMode'),[['cooperative',tx('cooperativeMode')],['strict',tx('strictMode')]])+
-      select('update_chunk_bytes',tx('chunkSize'),[256,512,1024,2048,4096].map(k=>[k*1024,k+' KiB']))+'</div>'+quiet+
-      plain(tx('powerNote'),'kc-caption')+(S.platform==='darwin'?plain(ct('pause_on_games')+' · '+tx('unsupported'),'kc-caption'):'')+
-      row(btn('full-profile',ct('profile.full'))+btn('diag',tx('diag'))+btn('expert-open',tx('expert'))+(S.link?btn('link-forget',tx('leave'))+btn('consent-revoke',ct('consent.revoke')):''))+
+      residency+'</div>'+quiet+
+      (storageOnly?'':plain(tx('powerNote'),'kc-caption'))+(S.platform==='darwin'?plain(ct('pause_on_games')+' · '+tx('unsupported'),'kc-caption'):'')+
+      row((storageOnly?'':btn('full-profile',ct('profile.full')))+btn('diag',tx('diag'))+btn('expert-open',tx('expert'))+(S.link?btn('link-forget',tx('leave'))+btn('consent-revoke',ct('consent.revoke')):''))+
       '<details data-expand="sensors"><summary>'+esc(tx('technicalDetails'))+'</summary>'+sensorsBlock()+measuredBlock()+'</details>'+msg('policy')+msg('diag')+'</details>';
   }
   function measuredBlock(){
@@ -241,19 +425,28 @@
     return s?kv([...memoryRows(s),[ct('gpu.info'),esc(s.gpu?.name||tx('unsupported'))]]):'';
   }
   function participate(){
-    const p=S.policy,w=S.worker?.metrics,l=S.link;
+    const p=S.policy,w=S.worker?.metrics,l=S.link,preset=activeProfile();
+    const preview=S.capabilities?.worker==='native_preview';
+    const storageOnly=S.capabilities?.storage_only||S.roles?.storage.consented&&!S.roles?.compute.consented&&!preview;
     const profiles='<div class="kc-profiles">'+Object.entries(presets).map(([id,percent])=>
-      '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(activeProfile()===id)+'"><strong>'+esc(tx(id))+'</strong>'+
-      esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small></button>').join('')+'</div>';
+      '<button type="button" class="kc-profile" data-act="policy-preset" data-arg="'+id+'" aria-pressed="'+(preset===id)+'"><strong>'+esc(tx(id))+'</strong>'+
+      (storageOnly?'':esc(percent+'% GPU · '+percent+'% CPU')+'<small>'+esc(tx(id+'Note'))+'</small>')+'</button>').join('')+'</div>';
     const network=l?(S.lab?.info?.project_id===l.project_id?tx('laboratory'):tx('network')):tx('offline');
-    const linkState=l?(stale?tx('stale'):tx(l.device_state==='active'?'authorised':l.device_state==='revoked'?'revoked':'approval')):tx('offlineInfo');
-    return title(tx('contribution'),tx('contributionIntro'))+
+    const linkState=l?(stale?tx('stale'):l.device_state==='revoked'?tx('revoked'):
+      S.roles&&S.manual_pause?tx('paused'):S.connection?.error?connectionReason(S.connection.error):
+      S.roles&&!S.worker?.connection_ready&&S.worker?.registration!=='pending'?tx(S.participation?'reconnecting':'offline'):
+      tx(l.device_state==='active'?'authorised':'approval')):tx('offlineInfo');
+    const last=S.worker?.transfer_progress;
+    const contribution=storageOnly?
+      plain(last?.phase==='committed'?tx('storageLastTransfer',{bytes:fmtB(last.durable_bytes)}):tx(l?'storageHistoryUnavailable':'storageNoTransfer')):
+      scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
+      plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption');
+    return title(tx('contribution'),tx(storageOnly?'storageIntro':'contributionIntro'))+
       '<div class="kc-experience-grid"><div class="kc-stack">'+panel('',participationStatus()+msg('join'),'kc-hero')+
-      panel(tx('resources'),plain(tx('resourcesNote'))+profiles+advancedPolicy())+'</div><div class="kc-stack">'+
-      panel(tx('stats'),scores([[tx('accepted'),w?.tasks_accepted??'—'],[tx('included'),'—'],[tx('time'),meter(S.budget?.used_gpu_ms)],[tx('energy'),'—']])+
-      plain(tx('estimate',{h:S.nominal_monthly_hours??12}),'kc-caption'))+
-      panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>')+
-      '</div></div>'+computeAdministration();
+      panel(tx('resources'),plain(tx(storageOnly?'storageLimits':'resourcesNote'))+(p&&!preset?notice(tx('customProfile')):'')+profiles+advancedPolicy(storageOnly))+'</div><div class="kc-stack">'+
+      panel(tx('stats'),contribution)+
+      panel(tx('network'),'<div class="kc-network-line"><span class="kc-device-icon" aria-hidden="true">◈</span><div><strong>'+esc(network)+'</strong><small>'+esc(linkState)+'</small></div></div>'+connectionDetails())+
+      '</div></div>'+(preview?nativePreviewSetup():'')+computeAdministration();
   }
   function computeAdministration(){
     const header='<details class="kc-panel kc-extra" data-expand="compute-admin"><summary>'+esc(fx('Управление Compute','Compute administration'))+'</summary>';
@@ -275,15 +468,55 @@
     else content=labDevices();
     return header+tabs+content+'</details>';
   }
-  function collectPolicy(){
-    const p=JSON.parse(JSON.stringify(S.policy));
-    body().querySelectorAll('[data-pol]').forEach(el=>{
-      const k=el.dataset.pol;let v=el.type==='checkbox'?el.checked:el.type==='range'||el.type==='number'||k==='update_chunk_bytes'?Number(el.value):el.value;
-      if((k==='lan_traffic_mb'||k==='wan_traffic_mb')&&!el.value)v=null;
-      if(k.startsWith('quiet_hours.'))p.quiet_hours[k.slice(12)]=v;else p[k]=v;
-    });
-    if(p.daily_hours>(p.extended_hours?24:12))p.daily_hours=p.extended_hours?24:12;
-    return p;
+  const policyFlags=new Set(['only_idle','only_ac','pause_on_games','pause_on_local_ai','pause_on_fullscreen','allow_metered','extended_hours']);
+  const policyNumbers=new Set(['gpu_target_pct','cpu_target_pct','daily_hours','idle_minutes','min_free_ram_gib','temp_limit_c',
+    'daily_traffic_mb','lan_traffic_mb','wan_traffic_mb','runtime_idle_s','update_chunk_bytes','storage_free_ram_mib']);
+  const optionalPolicyNumbers=new Set(['lan_traffic_mb','wan_traffic_mb','storage_free_ram_mib']);
+  const nodePolicyFields=new Set(['runtime_mode','runtime_idle_s','update_chunk_bytes']);
+  function policyPatch(input){
+    const {policy,backend}=S;
+    const key=input.dataset.pol;
+    if(!policy||(nodePolicyFields.has(key)&&backend==='rust')||
+      (key==='storage_free_ram_mib'&&backend!=='rust'))return;
+    let patch;
+    if(key==='quiet_hours.enabled'||key==='quiet_hours.from'||key==='quiet_hours.to'){
+      const {enabled,from,to}=policy.quiet_hours;
+      const name=key.slice('quiet_hours.'.length);
+      const quiet={enabled,from,to};
+      const value=name==='enabled'?input.checked:input.value;
+      if(quiet[name]===value)return;
+      quiet[name]=value;
+      patch={quiet_hours:quiet};
+    }else{
+      let value;
+      if(policyFlags.has(key))value=input.checked;
+      else if(policyNumbers.has(key)){
+        if(input.value===''){
+          if(!optionalPolicyNumbers.has(key)||input.validity?.badInput)throw new Error('INVALID_SCHEMA');
+          value=null;
+        }else{
+          value=Number(input.value);
+          if(!Number.isFinite(value))throw new Error('INVALID_SCHEMA');
+        }
+      }else if(key==='activity_mode'||key==='runtime_mode')value=input.value;
+      else return;
+      if((policy[key]??null)===value)return;
+      patch={[key]:value};
+      if(key==='extended_hours'&&!value&&policy.daily_hours>12)patch.daily_hours=12;
+      if(key==='min_free_ram_gib'&&policy.storage_free_ram_mib!=null&&
+        window.confirm(tx('storageReserveKeep',{amount:policy.storage_free_ram_mib}))){
+        patch.storage_free_ram_mib=policy.storage_free_ram_mib;
+      }
+    }
+    return {policy:patch,revision:policy.revision};
+  }
+  function savePolicyField(input){
+    if(busy)return;
+    let request;
+    try{request=policyPatch(input);}catch{
+      note('policy',friendly('INVALID_SCHEMA'),true);render(true);return;
+    }
+    if(request)return run(()=>call('policy',request),'policy');
   }
   // ---------- consent ----------
   function openDialog(kind,heading,markup,actions=''){
@@ -301,20 +534,36 @@
     d.replaceChildren();d.dataset.kind='';
     invitationEpoch++;
     pairing=null;
+    fusionStartDraft=null;
   }
   function consentDialog(){
     const c=S?.consent?.text;
     if(!c||!S.link)return;
+    const storageOnly=S.capabilities?.storage_only===true;
+    if(S.capabilities?.worker==='native_preview'){
+      const check=(id,label,checked)=>'<label class="kc-check"><input type="checkbox" id="'+id+'"'+(checked?' checked':'')+'> '+esc(label)+'</label>';
+      openDialog('consent',tx('consentTitle'),
+        plain(fx('Оценка запускает проверенную модель на устройстве и отправляет координатору подписанный результат. Обе роли используют заданные лимиты.',
+          'Evaluation runs the verified model locally and sends a signed result to the Coordinator. Both roles follow your resource limits.'))+
+        check('kcConsentStorage',tx('storageRole'),S.roles?.storage.consented||!S.consent.current)+
+        check('kcConsentEvaluation',fx('Оценка модели','Model evaluation'),S.roles?.evaluation.consented)+
+        '<details><summary>'+esc(tx('technicalDetails'))+'</summary>'+kv([[ct('consent.endpoint'),esc(c.endpoint)],[ct('consent.fingerprint'),esc(c.fingerprint)]])+'</details>',
+        btn('close-dialog',tx('cancel'))+btn('preview-consent',fx('Сохранить','Save'),{primary:true}));
+      return;
+    }
     const name=S.lab?.info?.project_id===S.link.project_id?tx('laboratory'):tx('network');
     const percent=S.policy.gpu_target_pct+'% GPU · '+S.policy.cpu_target_pct+'% CPU · '+ct('hours.unit',{n:S.policy.daily_hours});
-    openDialog('consent',tx('consentTitle'),notice(name)+plain(tx('consentText'))+
-      '<div data-hardware-preview>'+hardwarePreview()+'</div>'+notice(percent)+plain(tx('consentTransfer'))+
+    openDialog('consent',tx('consentTitle'),notice(name)+(storageOnly?
+      plain(fx('Rust Storage получает подписанные файлы от выбранного координатора в пределах политики устройства.','Rust Storage receives signed files from your selected Coordinator within the device policy.')) :
+      plain(tx('consentText'))+'<div data-hardware-preview>'+hardwarePreview()+'</div>'+notice(percent)+plain(tx('consentTransfer')))+
       '<details><summary>'+esc(tx('technicalDetails'))+'</summary>'+kv([[ct('consent.endpoint'),esc(c.endpoint)],[ct('consent.fingerprint'),esc(c.fingerprint)]])+'</details>'+
       '<label class="kc-check"><input type="checkbox" id="kcAgree" autocomplete="off"> '+esc(tx('consentApprove'))+'</label>',
-      btn('close-dialog',tx('cancel'))+'<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>');
+      btn('close-dialog',tx('cancel'))+(S.backend==='rust'&&c.facts?.storage_delivery?
+        '<button type="button" id="kcAcceptStorage" data-act="accept-storage" disabled>'+esc(fx('Только передача данных','Transfer data only'))+'</button>':'')+
+      (storageOnly?'':'<button type="button" class="primary" id="kcAccept" data-act="accept-preparation" disabled>'+esc(tx('consentGo'))+'</button>'));
     const agreed=dialog().querySelector('#kcAgree');
-    agreed.onchange=()=>{dialog().querySelector('#kcAccept').disabled=!agreed.checked;};
-    void detectHardware();
+    agreed.onchange=()=>{for(const button of dialog().querySelectorAll('#kcAccept, #kcAcceptStorage'))button.disabled=!agreed.checked;};
+    if(!storageOnly)void detectHardware();
   }
   function hardwarePreview(){
     if(!hardware)return plain(tx('hardwareUnknown'),'kc-subtle');
@@ -511,7 +760,11 @@
     const defB=rt?.backend||(S.platform==='darwin'?'mlx':'cuda');
     let h=card(ct('data.profile'),'<label class="kc-field"><select id="kcProfile" data-act-change="profile">'+S.profile.available.map(p=>'<option value="'+esc(p)+'"'+(p===S.profile.id?' selected':'')+'>'+esc(p)+'</option>').join('')+'</select></label>');
     h+='<div class="kc-grid">'+card(ct('data.runtime'),'<p class="kc-note">'+esc(ct('data.runtime.note'))+'</p>'+field('kcPython',ct('data.python'),rt?.python||'',{browse:'file',wide:true,placeholder:S.platform==='win32'?'C:\\kvalah-compute\\.venv\\Scripts\\python.exe':'~/kvalah-compute/.venv/bin/python'})
-      +'<label class="kc-field"><span>'+esc(ct('data.backend'))+'</span><select id="kcBackend">'+backends.map(b=>'<option'+(b===defB?' selected':'')+'>'+b+'</option>').join('')+'</select></label>'+btn('runtime',ct('data.check'),{primary:true})
+      +'<label class="kc-field"><span>'+esc(ct('data.backend'))+'</span><select id="kcBackend">'+backends.map(b=>'<option'+(b===defB?' selected':'')+'>'+b+'</option>').join('')+'</select></label>'+btn('runtime',fx('Проверить runtime','Check runtime'),{primary:true})
+      +(rt?kv([[fx('В комплекте приложения','Bundled sidecar'),esc(rt.installed_sidecar)],
+        [fx('Проверен','Verified sidecar'),esc(rt.verification?.evidence?.runtime?.sidecar??'—')],
+        [fx('Последняя проверка','Last check'),esc(rt.checked_at?new Date(rt.checked_at).toLocaleString():'—')],
+        [fx('Загружен в Worker','Loaded by Worker'),esc(rt.loaded_evidence?.runtime?.sidecar??'—')]]):'')
       +(pr?(pr.backend_ok?'<p class="kc-msg">'+esc(ct('data.ok'))+'</p>':'<p class="kc-msg bad">'+esc(ct('data.fail',{e:pr.backend_error?.message||'?'}))+'</p>')+kv([['python',esc(pr.python)],pr.torch?['torch',esc(pr.torch+(pr.cuda?' · CUDA '+pr.cuda:''))]:null,pr.bitsandbytes?['bitsandbytes',esc(pr.bitsandbytes)]:null,pr.mlx?['mlx',esc(pr.mlx+(pr.mlx_vlm?' · mlx-vlm '+pr.mlx_vlm:''))]:null,pr.gpu?['GPU',esc(pr.gpu+(pr.memory_total_bytes?' · '+fmtB(pr.memory_total_bytes):''))]:null,pr.transformers?['transformers',esc(pr.transformers)]:null]):'')+msg('runtime'))
       +card(ct('data.model'),field('kcModelDir',ct('data.modelDir'),m?.model_dir||'',{browse:'folder',wide:true})
         +'<label class="kc-field"><span>'+esc(ct('data.variant'))+'</span><select id="kcVariant">'+(S.profile.runtime_variants||[]).map(v=>'<option'+(m?.variant_id===v?' selected':'')+'>'+esc(v)+'</option>').join('')+'</select></label>'
@@ -584,6 +837,81 @@
       panel(tx('networkStats'),scores([[tx('deviceReady'),n+' / 3'],[tx('experiments'),l.experiments.length],
       [tx('completedRounds'),l.experiments.reduce((a,r)=>a+r.committed_rounds,0)],[tx('devices'),l.devices.length]]))+'</div></div>';
   }
+  function renderRemoteEvaluation(){
+    const title=fx('Удалённая оценка','Remote evaluation');
+    if(remoteEvaluationError)return panel(title,notice(friendly(remoteEvaluationError.code),'warn'));
+    if(!remoteEvaluation)return panel(title,plain(tx('checking')));
+    const {devices,datasets,checkpoints,runs,calibrations}=remoteEvaluation;
+    const choose=(id,label,options)=>'<label class="kc-field"><span>'+esc(label)+'</span><select id="'+id+'">'+
+      options.map(([value,name])=>'<option value="'+esc(value)+'">'+esc(name)+'</option>').join('')+'</select></label>';
+    const backend=form.fxEvalBackend??'cuda',mode=form.fxEvalMode??'bare',dataset=form.fxEvalDataset??'',split=form.fxEvalSplit??'validation';
+    const selectedDevices=devices.filter(d=>d.backend===backend);
+    const versions=checkpoints.filter(v=>v.dataset_id===dataset);
+    const enabled=Boolean(datasets.some(d=>d.id===dataset&&d.split_counts?.[split]>0)&&selectedDevices.some(d=>d.id===form.fxEvalDevice&&d.supported)&&
+      (mode==='bare'||versions.some(v=>v.expert_id+'|'+v.version===form.fxEvalVersion)));
+    const modeText={bare:fx('Голая база','Bare model'),candidate:fx('Адаптер','Adapter'),paired:fx('Адаптер и голая база','Adapter and bare model')};
+    const select=fx('Выберите','Select');
+    const fields='<div class="kc-grid">'+
+      choose('fxEvalBackend',fx('Бэкенд','Backend'),[['cuda','CUDA NF4'],['mlx','Native MLX 4-bit']])+
+      choose('fxEvalDevice','Worker',[['',select],...selectedDevices.map(d=>[d.id,d.alias+(!d.supported?' · '+fx('Нужно обновление','Needs update'):!d.online?' · '+fx('Не в сети','Offline'):'')])])+
+      choose('fxEvalSplit',fx('Выборка','Dataset split'),[['validation','Validation'],['test','Test']])+
+      choose('fxEvalDataset',split==='test'?'Test':'Validation',[['',select],...datasets.filter(d=>d.split_counts?.[split]>0).map(d=>[d.id,d.id+' · '+fmtN(d.split_counts[split])+' / '+fmtN(d.tokens_by_split?.[split]?.supervised)])])+
+      choose('fxEvalMode',fx('Режим','Mode'),Object.entries(modeText))+
+      (mode==='bare'?'':choose('fxEvalVersion','Checkpoint',[['',select],...versions.map(v=>[v.expert_id+'|'+v.version,v.expert_name+' v'+v.version+' · '+short(v.sha256)])]))+'</div>';
+    const admissionView=d=>notice(fusionDecisionText({...d,code:d.code??'ELIGIBLE'}),d.code?'warn':'good')+kv([
+      [fx('Оперативная память','Host memory'),fmtB(d.required.required_ram_bytes??(d.required.vram_bytes?d.required.ram_bytes:d.required.required_bytes))],
+      d.required.vram_bytes?[fx('VRAM','VRAM'),fmtB(d.required.required_bytes)]:null,
+      [fx('Калибровка','Calibration'),esc(d.required.calibration_id?short(d.required.calibration_id):fx('Расчётная оценка','Estimated requirement'))],
+      d.required.calibration_margin_bytes!=null?[fx('Запас','Safety margin'),fmtB(d.required.calibration_margin_bytes)]:null]);
+    const controls=fields+row(btn('fusion-eval-preview',fx('Проверить допуск','Check admission'),{disabled:!enabled})+
+      btn('fusion-eval-start',fx('Запустить оценку','Run evaluation'),{primary:true,disabled:!enabled})+
+      btn('fusion-eval-preflight',fx('Измерить память','Measure memory'),{disabled:!enabled}))+
+      (remoteEvaluationPreview?admissionView(remoteEvaluationPreview.admission):'')+msg('remoteEvaluation');
+    const calibrationCards=calibrations.map(c=>card(c.record.profile.backend.toUpperCase()+' · '+short(c.id),kv([
+      [fx('Подпись','Signature'),fx('Проверена','Verified')],
+      [fx('Профиль','Profile'),esc([modeText[c.record.profile.evaluation.mode],c.record.profile.context,short(c.record.profile.model_sha256)].join(' · '))],
+      [fx('Одобрение','Approval'),c.trusted_at?esc(when(c.trusted_at)):fx('Ожидает одобрения','Awaiting approval')],
+      ...c.record.samples.map(s=>[s.residency,fmtB(s.process_peak_bytes)+' / '+fmtB(s.allocator_peak_bytes)])
+    ])+row(btn('fusion-eval-trust',c.trusted_at?fx('Отозвать','Revoke'):fx('Одобрить','Approve'),{arg:c.id+'|'+!c.trusted_at}))));
+    const runStatus={QUEUED:fx('В очереди','Queued'),RUNNING:fx('Выполняется','Running'),COMPLETE:fx('Завершено','Complete'),
+      RESTART_REQUIRED:fx('Нужен перезапуск','Restart required'),
+      CANCELLED:fx('Отменено','Cancelled'),FAILED:fx('Ошибка','Failed')};
+    const runCards=runs.map(r=>{
+      const active=['QUEUED','RUNNING'].includes(r.status);
+      const total=(r.operation==='preflight'?2:r.expected_rows)*(r.evaluation_mode==='paired'?2:1);
+      const name=devices.find(d=>d.id===r.device_id)?.alias??short(r.device_id);
+      const passes=(r.result?.passes??[]).map(p=>card(modeText[p.mode],kv([
+        ['NLL',p.nll.toFixed(6)],['Perplexity',p.perplexity.toFixed(4)],[fx('Строки / целевые токены','Rows / target tokens'),fmtN(p.rows)+' / '+fmtN(p.supervised_tokens)],
+        [fx('Точность','Token accuracy'),p.token_accuracy==null?'—':(p.token_accuracy*100).toFixed(2)+'%'],
+        [fx('Время прохода','Pass time'),fmtMs(p.elapsed_ms)]
+      ]))).join('');
+      return card(name+' · '+r.backend.toUpperCase()+' · '+(r.operation==='preflight'?fx('Замер памяти','Memory preflight'):modeText[r.evaluation_mode]),
+        pill(runStatus[r.status]??r.status,r.status==='COMPLETE'?'good':r.status==='FAILED'?'warn':'')+kv([
+          [r.split==='test'?'Test':'Validation',esc(r.dataset_id)],['Checkpoint',esc(short(r.checkpoint_sha256))],
+          active?[fx('Прогресс','Progress'),fmtN(r.progress?.rows??0)+' / '+fmtN(total)]:null,
+          r.result?.wall_ms!=null?[fx('Полное время / пик аллокатора','Wall time / allocator peak'),fmtMs(r.result.wall_ms)+' / '+fmtB(r.result.allocator_peak_bytes)]:null,
+          r.progress?.reason?[fx('Пауза','Pause'),esc(reason(r.progress.reason))]:null,
+          r.reason?[fx('Состояние','Status'),esc(reason(r.reason))]:null
+        ])+(active&&r.admission?admissionView(r.admission):'')+passes+assignmentControls(r.control,active)+
+        row((active?btn('fusion-eval-cancel',fx('Отменить','Cancel'),{arg:r.id}):'')+
+          btn('fusion-eval-export',fx('Экспорт JSON','Export JSON'),{arg:r.id})));
+    });
+    const comparable=new Map();
+    for(const r of runs)for(const p of r.result?.passes??[]){
+      const key=JSON.stringify([r.source_revision,r.dataset_manifest_sha256,r.split??'validation',r.rows_sha256??r.validation_sha256,p.mode,p.mode==='bare'?null:r.checkpoint_sha256]);
+      const pair=comparable.get(key)??{};
+      pair[r.backend]??={pass:p,run:r};
+      comparable.set(key,pair);
+    }
+    const comparisons=[...comparable.values()].filter(p=>p.cuda&&p.mlx).map(({cuda,mlx})=>
+      card(modeText[cuda.pass.mode]+' · '+(cuda.pass.mode==='bare'?short(cuda.run.validation_sha256):short(cuda.run.checkpoint_sha256)),kv([
+        ['CUDA NLL',cuda.pass.nll.toFixed(6)],['MLX NLL',mlx.pass.nll.toFixed(6)],['Δ MLX − CUDA',(mlx.pass.nll-cuda.pass.nll).toFixed(6)]
+      ])));
+    return panel(title,controls)+
+      (calibrationCards.length?panel(fx('Калибровки оценки','Evaluation calibrations'),calibrationCards.join('')):'')+
+      panel(fx('Запуски оценки','Evaluation runs'),runCards.join('')||plain(fx('Пока нет запусков','No runs yet')))+
+      (comparisons.length?panel(fx('Сравнение CUDA и MLX','Compare CUDA and MLX'),comparisons.join('')):'');
+  }
   function renderFusion(){
     if(!S.expert_fusion_enabled)return panel('Expert Fusion',plain(fx('Исследовательская лаборатория для экспертов, маршрутизации и циклических слоёв.','A research lab for experts, routing and looped layers.'))+
       row(S.feature_enabled?btn('fusion-enable',fx('Включить лабораторию','Enable laboratory'),{primary:true}):btn('feature-on',fx('Включить Compute','Enable Compute'),{primary:true}))+msg('fusion'));
@@ -636,7 +964,7 @@
     };
     if(fusionTab==='training'||fusionTab==='evaluation'){
       const evaluation=fusionTab==='evaluation',items=evaluation?runs.filter(r=>r.last_evaluated||['EVALUATING','PAUSED_EVALUATION'].includes(r.status)):runs;
-      return controls+panel(evaluation?fx('Проверка качества','Quality evaluation'):fx('Запуски экспертов','Expert runs'),
+      return controls+(evaluation?renderRemoteEvaluation():'')+panel(evaluation?fx('Проверки качества при обучении','Training quality checks'):fx('Запуски экспертов','Expert runs'),
         items.map(run=>card((experts.find(e=>e.id===run.expert)?.name??'')+' · '+short(run.id),assessment(run)+
           row(btn('fusion-nav',fx('Управление экспертами','Manage experts'),{arg:'experts'})))).join('')||
         plain(fx('Пока нет результатов для этой страницы','No results for this view yet')));
@@ -701,14 +1029,16 @@
           const p=l.progress;
           return '<li>'+esc(d?.alias??short(l.device))+' · '+esc(({leased:fx('Назначено','Assigned'),accepted:fx('Принято, ждёт агрегации','Accepted, awaiting aggregation'),
             committed:fx('Включено в checkpoint','Committed to checkpoint'),
-            expired:fx('Аренда истекла','Lease expired'),cancelled:fx('Отменено','Cancelled')})[l.state]??l.state)+
+            expired:fx('Аренда истекла','Lease expired'),cancelled:fx('Отменено','Cancelled'),restart_required:fx('Нужен перезапуск','Restart required')})[l.state]??l.state)+
             (p?' · '+esc(`${p.step} / ${p.steps??e.training.local_steps}`):'')+
             (Number.isFinite(p?.loss)&&Number.isInteger(p?.loss_step)?' · '+esc(`NLL ${p.loss.toFixed(4)}`):'')+
             (m?.compute_tokens_per_s?' · '+esc(m.compute_tokens_per_s.toFixed(1)+' tok/s'):'')+
-            (m?.peak_reserved_bytes||m?.mlx_peak_bytes?' · '+esc(fmtB(m.peak_reserved_bytes??m.mlx_peak_bytes)):'')+'</li>';
+            (m?.peak_reserved_bytes||m?.mlx_peak_bytes?' · '+esc(fmtB(m.peak_reserved_bytes??m.mlx_peak_bytes)):'')+
+            (l.step_telemetry?.status==='INCOMPLETE'?' · '+esc(fx('История шагов неполная','Step history incomplete')):'')+
+            assignmentControls(l.control,l.state==='leased')+(l.state==='committed'||l.state==='accepted'?row(btn('fusion-training-evidence',fx('Квитанция JSON','Receipt JSON'),{arg:l.id})):'')+'</li>';
         }).join('')+'</ul>':'')+
         (running&&run.decisions?.length?run.decisions.map(d=>notice(fusionDecisionText(d),'warn')).join(''):'')+
-        (running?row(btn('fusion-control',pauseAction==='pause'?fx('Пауза','Pause'):fx('Снять паузу','Resume paused run'),{arg:run.id+'|'+pauseAction,disabled:run.failure==='LEGACY_PARENT_REPLAN'})+
+        (running?row((run.leases?.some(l=>l.state==='leased'&&l.control)?'':btn('fusion-control',pauseAction==='pause'?fx('Пауза','Pause'):fx('Снять паузу','Resume paused run'),{arg:run.id+'|'+pauseAction,disabled:run.failure==='LEGACY_PARENT_REPLAN'}))+
           btn('fusion-control',fx('Остановить','Stop'),{arg:run.id+'|stop'})):'')+
         (base&&dataset&&canStart?row(btn('fusion-start-dialog',
           e.accepted_version?fx('Продолжить с принятой версии','Continue from accepted base'):fx('Запустить обучение','Start training'),{arg:e.id,primary:true})):'')+
@@ -864,20 +1194,74 @@
   const fieldElement=id=>(dialog().open?dialog().querySelector('#'+id):null)||body().querySelector('#'+id);
   const val=id=>fieldElement(id)?.value?.trim()||'';
   const numv=id=>{const v=val(id);return v===''?undefined:Number(v);};
+  const fusionPlanFields=new Set(['fxQuorum','fxRounds','fxEpochs','fxSupervision','fxAdaptiveSteps','fxPartitionLayers','fxAllowWaiting']);
+  function refreshFusionSlots(){
+    const draft=fusionStartDraft,d=dialog();
+    if(!draft||!d.open||d.dataset.kind!=='fusion-start')return;
+    const devices=(S?.lab?.devices??[]).filter(device=>device.state==='active');
+    for(const device of devices)draft.known.set(device.id,device);
+    const available=new Map(devices.map(device=>[device.id,device]));
+    for(const select of d.querySelectorAll('[data-fusion-slot]')){
+      const index=Number(select.dataset.fusionSlot),selected=draft.slots[index];
+      const choices=devices.slice().sort((a,b)=>(a.alias??a.id).localeCompare(b.alias??b.id,lang())||a.id.localeCompare(b.id));
+      if(selected&&!available.has(selected))choices.push({...draft.known.get(selected),id:selected,online:false});
+      const options='<option value="">'+esc(fx('Свободен','Unassigned'))+'</option>'+choices.map(device=>{
+        const occupied=draft.slots.includes(device.id)&&device.id!==selected;
+        const label=[device.alias??device.id,device.capabilities?.backend,
+          device.online?null:fx('нет связи','offline')].filter(Boolean).join(' · ');
+        return '<option value="'+esc(device.id)+'"'+(occupied?' disabled':'')+'>'+esc(label)+'</option>';
+      }).join('');
+      if(select.dataset.options!==options){
+        select.innerHTML=options;select.dataset.options=options;
+      }
+      select.value=selected;
+    }
+    const missing=draft.slots.some(id=>id&&!available.has(id));
+    const offline=draft.slots.some(id=>id&&available.get(id)?.online!==true);
+    const last=draft.slots.findLastIndex(Boolean),gap=draft.slots.slice(0,last+1).some(id=>!id);
+    const target=d.querySelector('[data-fusion-slot-note]');
+    target.textContent=gap?fx('Заполните слоты по порядку, начиная со слота 0.','Fill slots in order, starting at slot 0.'):
+      missing?fx('Назначенный Worker временно отсутствует в списке. Привязка сохранена.','A bound Worker is missing from the roster. Its slot is retained.'):'';
+    d.querySelector('[data-act=fusion-preview]').disabled=busy||gap||missing||stale;
+    const confirmed=d.querySelector('#fxConfirmRound')?.checked&&d.querySelector('#fxShareTrain').checked;
+    const checked=draft.preview?.result,waiting=d.querySelector('#fxAllowWaiting').checked;
+    const start=d.querySelector('[data-act=fusion-start]');
+    start.disabled=busy||stale||gap||missing||(last>=0&&(!confirmed||!checked?.sealable||(!waiting&&(offline||!checked?.ready))));
+  }
+  function invalidateFusionPreview(){
+    const draft=fusionStartDraft;
+    draft.preview=null;draft.id=crypto.randomUUID();
+    dialog().querySelector('[data-fusion-preview]').replaceChildren();
+    dialogError('');
+  }
   function fusionStartOptions(expertId){
     const e=fusionState.experts.find(x=>x.id===expertId),builder=fusionState.builder;
-    const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),device=val('fxDevice'),d=dialog();
-    return {expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices:device?[device]:[],
-      quorum:device?1:numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
+    const dataset=builder.datasets.find(d=>d.manifest_hash===e.dataset_sha256),d=dialog();
+    const devices=fusionStartDraft.slots.slice(0,fusionStartDraft.slots.findLastIndex(Boolean)+1);
+    if(devices.some(id=>!id)||new Set(devices).size!==devices.length)
+      throw Object.assign(Error('invalid Worker slot binding'),{code:'INVALID_SCHEMA'});
+    return {expert_id:e.id,dataset_id:dataset.id,model_sha256:builder.model.id,devices,
+      quorum:devices.length||numv('fxQuorum'),rounds:numv('fxRounds'),epochs:numv('fxEpochs'),supervised_token_budget:numv('fxSupervision'),sampling:'sequential',
       adaptive_steps:d.querySelector('#fxAdaptiveSteps').checked,partition:d.querySelector('#fxPartitionLayers').checked?'layers':'full',
+      allow_waiting:d.querySelector('#fxAllowWaiting').checked,
       share_train:d.querySelector('#fxShareTrain').checked};
   }
+  const fusionPreviewKey=({share_train,...plan})=>JSON.stringify(plan);
   function renderFusionPreview(preview){
     const summary=preview.ready?fx('Для этого плана достаточно готовых устройств.','Enough devices are ready for this plan.'):
       fx('Для этого плана пока недостаточно готовых устройств.','There are not enough eligible devices for this plan.');
-    const devices=preview.slots.map((slot,i)=>slot.length?'<ul>'+slot.map(d=>
-      '<li>'+esc((preview.slots.length>1?(i+1)+' · ':'')+(d.alias??short(d.device_id))+' · '+fusionDecisionText(d))+'</li>').join('')+'</ul>':'').join('');
-    dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+devices;
+    const devices=preview.slots.map((slot,i)=>slot.length?'<ul>'+slot.map(d=>{
+      const rt=d.runtime;
+      const status=[d.alias??short(d.device_id),d.backend,rt&&[rt.kvalah,'Sidecar '+rt.sidecar,'Python '+rt.python,rt.torch,rt.mlx].filter(Boolean).join(' / '),fusionDecisionText(d)];
+      const shard=d.train_sha256?'<br>'+esc(fx('Train, индексы ','Train indices ')+d.train_indices.join(', ')+' · '+d.steps+' '+fx('шагов','steps')+' · '+d.tokens+' '+fx('целевых токенов','target tokens'))+
+        '<br><code>'+esc(d.train_sha256)+'</code>':'';
+      return '<li>'+esc((preview.contract?fx('Слот ','Slot ')+i:i+1)+' · '+status.filter(Boolean).join(' · '))+shard+'</li>';
+    }).join('')+'</ul>':'').join('');
+    const c=preview.contract;
+    dialog().querySelector('[data-fusion-preview]').innerHTML=notice(summary,preview.ready?'':'warn')+
+      (c?kv([[fx('Кворум','Quorum'),esc(c.quorum)],[fx('Раунд','Round'),'<code>'+esc(c.id)+'</code>'],
+        [fx('Общий checkpoint','Shared parent checkpoint'),'<code>'+esc(c.parent)+'</code>']])+plain(fx('Раунд ожидает выбранные устройства до двух часов. При неполном кворуме результаты раунда отклоняются.','The round waits up to two hours for the named devices. Results are rejected if the quorum is incomplete.'),'kc-caption'):'')+devices+
+      (c&&preview.sealable?'<label class="kc-check"><input id="fxConfirmRound" type="checkbox"> '+esc(fx('Подтверждаю показанную привязку Worker и Train-шардов','I confirm the displayed Worker and Train shard bindings'))+'</label>':'');
   }
   const note=(k,text,bad)=>{lastResult[k]={text,bad};};
   function fusionAnswer(){
@@ -929,7 +1313,7 @@
     finally{fusionGeneration=null;render(true);}
   }
   async function run(fn,key){
-    if(busy)return;busy=true;body().querySelectorAll('button,input,select').forEach(el=>el.disabled=true);
+    if(busy)return;busy=true;body().querySelectorAll('button,input,select').forEach(el=>el.disabled=true);refreshFusionSlots();
     try{const r=await fn();if(key)delete lastResult[key];if(r&&typeof r==='object'&&'state' in r&&'policy' in r)S={feature_enabled:true,...r};return r;}
     catch(e){
       if(dialog().open&&dialog().querySelector('[data-dialog-error]'))dialogError(friendly(e.code));
@@ -971,9 +1355,12 @@
           [fx('Принятая позиция Train','Accepted Train cursor'),esc(fmtPosition(v.train_cursor))],
           ['Validation NLL',v.assessment?.candidate_nll?.toFixed(6)??'—'],
           [fx('Порог качества','Quality gate'),v.assessment?esc(v.assessment.passed?fx('Пройден','Passed'):fx('Отклонён','Rejected')):'—'],
-          ...v.measurements.map(m=>[`${m.backend} · ${short(m.model_sha256)}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)])])+
+          ...v.measurements.map(m=>[`Validation · ${m.backend} · ${short(m.model_sha256)}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)]),
+          ...(v.test_measurements??[]).map(m=>[`Test · ${m.backend}`,esc(`${m.nll.toFixed(6)} · ${fmtN(m.tokens)} tokens`)+
+            ' '+btn('fusion-test-evidence',fx('Доказательства JSON','Evidence JSON'),{arg:m.id})])])+
           row(btn('fusion-fork-dialog',fx('Создать ветвь','Branch from checkpoint'),{arg:ref})+
             btn('fusion-version-evaluate',fx('Оценить на Validation','Evaluate on Validation'),{arg:ref})+
+            btn('fusion-version-evaluate',fx('Оценить на Test','Evaluate on Test'),{arg:ref+'|test',disabled:S.runtime?.backend!=='cuda'})+
             btn('fusion-export-version',fx('Экспорт','Export'),{arg:ref,disabled:!desktop()})));
       }).join('')+'<p data-dialog-error role="alert"></p>',btn('close-dialog',tx('close')));
   }
@@ -987,7 +1374,34 @@
     if(initial){const [experiment_id,sha256]=initial.split('|');cfg.initial_checkpoint={experiment_id,sha256};}
     return cfg;
   }
+  function remoteEvaluationInput(operation='evaluate'){
+    const [expert_id,version]=val('fxEvalVersion').split('|');
+    return {operation,evaluation_mode:val('fxEvalMode'),backend:val('fxEvalBackend'),device_id:val('fxEvalDevice'),
+      dataset_id:val('fxEvalDataset'),split:val('fxEvalSplit')||'validation',expert_id,version:Number(version)||null};
+  }
+  function assignmentControls(c,active){
+    if(!c||!active&&c.state==='RUNNING')return '';
+    const labels={RUNNING:fx('Выполняется','Running'),PAUSE_REQUESTED:fx('Пауза запрошена','Pause requested'),PAUSED:fx('Пауза подтверждена','Paused'),
+      RESUME_REQUESTED:fx('Возобновление запрошено','Resume requested'),CANCELLED:fx('Отменено','Cancelled'),RESTART_REQUIRED:fx('Нужен перезапуск','Restart required')};
+    const arg=[c.kind,c.id,c.device].join('|')+'|';
+    return plain(labels[c.state]??c.state,'kc-caption')+(active?row(
+      (c.state==='RUNNING'?btn('fusion-assignment-control',fx('Пауза Worker','Pause Worker'),{arg:arg+'pause'}):'')+
+      (c.state==='PAUSED'?btn('fusion-assignment-control',fx('Продолжить на Worker','Resume on Worker'),{arg:arg+'resume'}):'')+
+      (!['RESTART_REQUIRED','CANCELLED'].includes(c.state)?btn('fusion-assignment-control',fx('Отменить задание','Cancel assignment'),{arg:arg+'cancel'}):'')):'');
+  }
+  function downloadEvaluation(id,data,prefix='evaluation'){
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+    const link=document.createElement('a');link.href=url;link.download='kvalah-'+prefix+'-'+id+'.json';link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  async function startRemoteEvaluation(operation){
+    const input=remoteEvaluationInput(operation);
+    remoteEvaluationPreview=await fusionCall('evaluation-preview',input);
+    if(remoteEvaluationPreview.admission.code)return;
+    await fusionCall('evaluation-start',input);
+  }
   const acts={
+    'refresh-now':()=>refresh(true),
     'feature-on':()=>run(async()=>{await api('/api/compute/v2/feature',{enabled:true});}),
     'feature-off':()=>run(async()=>{clearDialog();await api('/api/compute/v2/feature',{enabled:false});setMode('contribution');}),
     goto:el=>{tab=el.dataset.arg==='devices'?'devices':'data';setMode('laboratory');},
@@ -997,7 +1411,23 @@
     'lab-nav':el=>{tab=el.dataset.arg;lastResult={};scroll().scrollTop=0;render(true);void refresh(true);},
     'fusion-enable':()=>run(()=>call('fusion-feature',{enabled:true}),'fusion'),
     'fusion-disable':()=>run(async()=>{fusionGeneration?.abort();await call('fusion-feature',{enabled:false});fusionState=null;},'fusion'),
-    'fusion-nav':el=>{fusionTab=el.dataset.arg;render(true);},
+    'fusion-nav':el=>{fusionTab=el.dataset.arg;render(true);if(fusionTab==='evaluation')void refresh(true);},
+    'fusion-eval-preview':()=>run(async()=>{remoteEvaluationPreview=await fusionCall('evaluation-preview',remoteEvaluationInput());},'remoteEvaluation'),
+    'fusion-eval-start':()=>run(()=>startRemoteEvaluation('evaluate'),'remoteEvaluation'),
+    'fusion-eval-preflight':()=>run(()=>startRemoteEvaluation('preflight'),'remoteEvaluation'),
+    'fusion-eval-cancel':el=>run(()=>fusionCall('evaluation-cancel',{id:el.dataset.arg}),'remoteEvaluation'),
+    'fusion-eval-export':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('evaluation-export',{id:el.dataset.arg})),'remoteEvaluation'),
+    'fusion-training-evidence':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('training-evidence',{id:el.dataset.arg}),'training'),'fusion'),
+    'fusion-test-evidence':el=>run(async()=>downloadEvaluation(el.dataset.arg,await fusionCall('test-evidence',{id:el.dataset.arg}),'test'),'fusion'),
+    'fusion-assignment-control':el=>{
+      const [kind,id,device,action]=el.dataset.arg.split('|');
+      return run(()=>fusionCall('assignment-control',{kind,id,device,action}),kind==='evaluation'?'remoteEvaluation':'fusion');
+    },
+    'fusion-eval-trust':el=>run(async()=>{
+      const [id,value]=el.dataset.arg.split('|');
+      await fusionCall('evaluation-trust',{id,trusted:value==='true'});
+      remoteEvaluationPreview=null;
+    },'remoteEvaluation'),
     'fusion-layer':el=>{const i=Number(el.dataset.arg);if(fusionLayers.has(i))fusionLayers.delete(i);else fusionLayers.add(i);fusionEstimate=null;render(true);},
     'fusion-worker-toggle':()=>run(()=>call('policy',{policy:{fusion_training:!S.policy.fusion_training},revision:S.policy.revision}),'fusion'),
     'fusion-storage-toggle':()=>run(()=>call('policy',{policy:{fusion_peer_downloads:!S.policy.fusion_peer_downloads},revision:S.policy.revision}),'fusion'),
@@ -1043,8 +1473,8 @@
       clearDialog();
     },'fusion'),
     'fusion-version-evaluate':el=>run(async()=>{
-      const [id,v]=el.dataset.arg.split('|');
-      await fusionCall('version-evaluate',{id,version:Number(v)});
+      const [id,v,split='validation']=el.dataset.arg.split('|');
+      await fusionCall('version-evaluate',{id,version:Number(v),split});
       await showFusionHistory(id);
     },'fusion'),
     'fusion-export-version':el=>run(async()=>{
@@ -1055,15 +1485,18 @@
       const [id,value]=el.dataset.arg.split('|');return fusionCall('memory-trust',{id,trusted:value==='true'});
     },'fusion'),
     'fusion-start-dialog':el=>{
-      const devices=(S.lab?.devices??[]).filter(d=>d.state==='active');
+      fusionStartDraft={id:crypto.randomUUID(),slots:['','',''],known:new Map(),preview:null};
       const expert=fusionState.experts.find(e=>e.id===el.dataset.arg),t=expert.training;
       openDialog('fusion-start',fx('Запуск обучения эксперта','Start expert training'),
         kv([[fx('Оптимизатор','Optimizer'),esc(t.optimizer)],[fx('Скорость обучения','Learning rate'),esc(t.lr)],
           [fx('Локальных шагов','Local steps'),esc(t.local_steps)],[fx('Накопление градиента','Gradient accumulation'),esc(t.grad_accum)],
           [fx('Ограничение градиента','Gradient clipping'),esc(t.clip)]])+
-        '<label class="kc-field">'+esc(fx('Устройство','Device'))+'<select id="fxDevice"><option value="">'+esc(fx('Автоматическое назначение','Automatic assignment'))+'</option>'+
-          devices.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.alias??d.id)+'</option>').join('')+'</select></label>'+
-        field('fxQuorum',fx('Устройств на раунд','Devices per round'),1,{type:'number'})+
+        '<fieldset class="kc-field"><legend>'+esc(fx('Назначение Worker на слоты','Worker slot binding'))+'</legend>'+
+          '<div class="kc-grid">'+[0,1,2].map(index=>'<label class="kc-field"><span>'+esc(fx('Слот ','Slot ')+index)+
+            '</span><select data-fusion-slot="'+index+'"></select></label>').join('')+'</div>'+
+          plain(fx('Оставьте все слоты свободными для автоматического назначения.','Leave all slots unassigned for automatic placement.'),'kc-caption')+
+          '<p class="kc-caption" data-fusion-slot-note role="status"></p></fieldset>'+
+        field('fxQuorum',fx('Кворум при автоматическом назначении','Automatic assignment quorum'),1,{type:'number'})+
         field('fxRounds',fx('Максимум раундов','Maximum rounds'),1,{type:'number'})+
         field('fxEpochs',fx('Максимум эпох','Maximum epochs'),1,{type:'number'})+
         field('fxSupervision',fx('Бюджет целевых токенов','Supervised token budget'),1000000,{type:'number'})+
@@ -1075,20 +1508,31 @@
         '<div data-fusion-preview aria-live="polite"></div><p data-dialog-error role="alert"></p>',
         btn('fusion-preview',fx('Проверить готовность','Check readiness'),{arg:el.dataset.arg})+
         btn('fusion-start',fx('Запустить','Start'),{arg:el.dataset.arg,primary:true})+btn('close-dialog',tx('cancel')));
+      refreshFusionSlots();
     },
     'fusion-preview':el=>run(async()=>{
       dialogError('');
-      renderFusionPreview(await fusionCall('preview',fusionStartOptions(el.dataset.arg)));
+      const draft=fusionStartDraft,id=draft.id,input=fusionStartOptions(el.dataset.arg);
+      const preview=await fusionCall('preview',{...input,...(input.devices.length?{preview_id:id}:{})});
+      if(fusionStartDraft!==draft||draft.id!==id||!dialog().open)return;
+      draft.preview={input:fusionPreviewKey(input),result:preview};
+      renderFusionPreview(preview);
     },'fusion'),
     'fusion-start':el=>run(async()=>{
       const input=fusionStartOptions(el.dataset.arg);
       dialogError('');
-      const preview=await fusionCall('preview',input);
-      if(!preview.ready&&!dialog().querySelector('#fxAllowWaiting')?.checked){
+      const named=input.devices.length>0,checked=fusionStartDraft.preview;
+      if(named&&(checked?.input!==fusionPreviewKey(input)||!dialog().querySelector('#fxConfirmRound')?.checked)){
+        dialogError(fx('Проверьте и подтвердите актуальный контракт раунда.','Preview and confirm the current round contract.'));
+        return;
+      }
+      const preview=named?checked.result:await fusionCall('preview',input);
+      if(!preview.ready&&!input.allow_waiting||preview.sealable===false){
         renderFusionPreview(preview);
         return;
       }
-      await fusionCall('start',input);
+      try{await fusionCall('start',{...input,preview_id:preview.preview_id,preview_sha256:preview.contract_sha256});}
+      catch(error){if(named&&error.code==='STALE')invalidateFusionPreview();throw error;}
       clearDialog();
     },'fusion'),
     'fusion-create':()=>run(()=>fusionCall('expert/create',{model_id:val('fxModel'),dataset_id:val('fxDataset'),key:val('fxKey'),name:val('fxName'),
@@ -1157,6 +1601,24 @@
       }
     },'join'),
     'review-consent':consentDialog,
+    'preview-consent':()=>run(async()=>{
+      const c=S.consent.text;
+      await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,compute:false,
+        storage_delivery:dialog().querySelector('#kcConsentStorage').checked,
+        evaluation:dialog().querySelector('#kcConsentEvaluation').checked});
+      clearDialog();
+    },'join'),
+    'preview-context':()=>run(()=>call('evaluation/profile',{context:Number(val('kcEvaluationContext'))}),'model'),
+    'preview-detect':()=>run(async()=>{
+      const found=await call('onboarding/detect');
+      if(found.runtime_candidates?.[0]&&!val('kcPython'))form.kcPython=found.runtime_candidates[0];
+      if(found.model_candidates?.[0]&&!val('kcModelDir'))form.kcModelDir=found.model_candidates[0];
+    },'model'),
+    'accept-storage':()=>run(async()=>{
+      const c=S.consent.text;
+      await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:false,storage_delivery:true,compute:false});
+      clearDialog();setMode('contribution');
+    },'join'),
     'accept-preparation':()=>run(async()=>{
       const c=S.consent.text;
       await call('consent/accept',{text_revision:c.text_revision,project_id:c.project_id,prepare:true});
@@ -1224,9 +1686,10 @@
       const progress=dialog().querySelector('[data-mlx-progress]'),button=dialog().querySelector('[data-act=import-mlx]');
       progress.textContent=tx('verifyingMlx');button.disabled=true;
       try{
-        const result=await call('lab/import-mlx-conversion',{manifest_file:val('kcMlxManifest'),source_dir:val('kcMlxSource'),
+        const preview=S.capabilities?.worker==='native_preview';
+        const result=await call(preview?'model/local-conversion':'lab/import-mlx-conversion',{manifest_file:val('kcMlxManifest'),source_dir:val('kcMlxSource'),
           output_dir:val('kcMlxOutput'),reviewed:fieldElement('kcMlxReviewed').checked});
-        clearDialog();note('model',tx('mlxVerified',{hash:short(result.files_digest)}));
+        clearDialog();note('model',tx('mlxVerified',{hash:short(result.files_digest||result.model?.files_digest)}));
       }finally{progress.textContent='';button.disabled=false;}
     },'model'),
     'register-device-model':el=>{const [device_id,variant_id]=el.dataset.arg.split('|');run(async()=>{await call('lab/register-model',{device_id,variant_id});note('model',ct('saved'));},'model');},
@@ -1272,19 +1735,39 @@
     },true);
     const change=e=>{
       const t=e.target;
+      if(dialog().dataset.kind==='fusion-start'&&fusionStartDraft&&dialog().contains(t)){
+        if(t.dataset.fusionSlot!==undefined){
+          const slots=fusionStartDraft.slots,index=Number(t.dataset.fusionSlot);
+          if(t.value!==slots[index]&&(!t.value||!slots.includes(t.value))){
+            slots[index]=t.value;invalidateFusionPreview();
+          }
+        }else if(fusionPlanFields.has(t.id))invalidateFusionPreview();
+        refreshFusionSlots();return;
+      }
       if(t.dataset.smokeId){smokeIds=t.checked?[...new Set([...smokeIds,t.dataset.smokeId])]:smokeIds.filter(v=>v!==t.dataset.smokeId);updateSmoke();void refreshSmoke();return;}
       if(t.id==='kcSmokeUnverified'){updateSmoke();return;}
       if(t.id&&t.dataset.pol===undefined&&!t.dataset.actChange&&!['kcInvitation','kcAgree','kcReplace','kcIssuedCode','kcPairing'].includes(t.id)){
         form[t.id]=t.type==='checkbox'?t.checked:t.value;if(t.closest('.kc-form')){plan=null;const start=dialog().querySelector('[data-act=create]');if(start)start.disabled=true;}
       }
       if(t.dataset.actChange&&acts[t.dataset.actChange])return acts[t.dataset.actChange](t);
+      if(t.id?.startsWith('fxEval')){
+        if(t.id==='fxEvalBackend')delete form.fxEvalDevice;
+        if(t.id==='fxEvalSplit'){delete form.fxEvalDataset;delete form.fxEvalVersion;}
+        if(t.id==='fxEvalDataset')delete form.fxEvalVersion;
+        remoteEvaluationPreview=null;
+        delete lastResult.remoteEvaluation;
+        render(true);
+      }
       if(['fxLoopStart','fxLoopEnd','fxPasses','fxTrainingMode','fxContext','fxExperts','fxInner','fxTopK'].includes(t.id)){fusionEstimate=null;render(true);}
-      if(t.dataset.pol!==undefined){const p=collectPolicy();run(async()=>{lastResult.policy=null;await call('policy',{policy:p,revision:S.policy.revision});},'policy');}
+      if(t.dataset.pol!==undefined)return savePolicyField(t);
     };
     root().addEventListener('change',change);dialog().addEventListener('change',change);
     root().addEventListener('input',e=>{const t=e.target;if(t.id&&t.dataset.pol===undefined&&t.type!=='checkbox'&&t.id!=='kcPairing')form[t.id]=t.value;
       if(t.type==='range'&&t.dataset.pol){const n=document.getElementById('v_'+t.dataset.pol);if(n)n.textContent=t.value+t.dataset.unit;}});
     dialog().addEventListener('input',e=>{
+      if(dialog().dataset.kind==='fusion-start'&&fusionStartDraft&&e.target.type==='number'&&fusionPlanFields.has(e.target.id)){
+        invalidateFusionPreview();refreshFusionSlots();return;
+      }
       if(!e.target.closest('.kc-form'))return;
       plan=null;const b=dialog().querySelector('[data-act=create]');if(b)b.disabled=true;
     });
