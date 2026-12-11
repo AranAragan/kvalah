@@ -73,7 +73,7 @@ enum Event {
 }
 
 struct Session {
-    initialized: bool,
+    protocol: Option<&'static str>,
     pending: HashMap<Id, Control>,
     timeout: Duration,
     mode: payload::Mode,
@@ -127,7 +127,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         })?;
 
     let mut session = Session {
-        initialized: false,
+        protocol: None,
         pending: HashMap::new(),
         timeout,
         mode,
@@ -221,7 +221,7 @@ impl Session {
         if method == "ping" {
             return Some(success(id, json!({})));
         }
-        if !self.initialized {
+        if self.protocol.is_none() {
             return Some(rpc_error(
                 Some(id),
                 -32002,
@@ -236,7 +236,7 @@ impl Session {
     }
 
     fn initialize(&mut self, id: &Id, params: Option<&Value>) -> Value {
-        if self.initialized {
+        if self.protocol.is_some() {
             return rpc_error(Some(id), -32600, "MCP session is already initialized.");
         }
         let Some(params) = params else {
@@ -251,12 +251,12 @@ impl Session {
         {
             return rpc_error(Some(id), -32602, "Invalid MCP client information.");
         }
-        self.initialized = true;
         let negotiated = PROTOCOL_VERSIONS
             .iter()
             .find(|&&version| version == protocol)
             .copied()
             .unwrap_or(PROTOCOL_VERSIONS[0]);
+        self.protocol = Some(negotiated);
         success(
             id,
             json!({
@@ -264,7 +264,7 @@ impl Session {
                 "capabilities":{"tools":{}},
                 "serverInfo":{"name":"kvalah-offload-mcp","title":"Kvalah Compute Offload (Rust)",
                               "version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Read-only deterministic workspace tools. Search, hash, stats and todo are local CPU operations."
+                "instructions":"Read-only deterministic workspace tools. All eight deterministic operations run locally on the CPU."
             }),
         )
     }
@@ -321,9 +321,15 @@ impl Session {
         json!({
             "version":env!("CARGO_PKG_VERSION"),
             "backend":"rust",
+            "protocolVersion":self.protocol,
             "workspace":true,
             "readOnly":true,
             "deterministic":{"enabled":true,"ops":OPERATIONS},
+            "analyzers":{
+                "syntactic":{"engine":"tree-sitter","languages":["javascript","jsx","typescript","tsx"]},
+                "approximate":{"engine":"line-patterns","languages":["python","rust","go","java","kotlin","csharp"]},
+                "references":"textual","typeResolved":false,"graph":"workspace-static"
+            },
             "capabilities":{"stdio":true,"cancellation":true,"localModel":false,
                             "computeService":false,"shell":false},
             "limits":{"activeCpu":1,"pending":MAX_PENDING,"requestBytes":MAX_FRAME_BYTES,
@@ -333,7 +339,12 @@ impl Session {
                       "entries":kvalah_offload::MAX_ENTRIES,
                       "scanBytes":kvalah_offload::MAX_SCAN_BYTES,
                       "textFileBytes":kvalah_offload::TEXT_FILE_BYTES,
-                      "hashFileBytes":kvalah_offload::HASH_FILE_BYTES}
+                      "hashFileBytes":kvalah_offload::HASH_FILE_BYTES,
+                      "astFileBytes":kvalah_offload::AST_FILE_BYTES,
+                      "astNodes":kvalah_offload::AST_NODE_LIMIT,
+                      "astItemsPerKind":kvalah_offload::AST_ITEM_LIMIT,
+                      "indexFiles":kvalah_offload::MAX_INDEXED_FILES,
+                      "graphImportSpecifiers":kvalah_offload::MAX_GRAPH_IMPORTS}
         })
     }
 }
@@ -360,7 +371,7 @@ fn tools() -> Value {
          "annotations":annotations,
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"kvalah_compute","title":"Kvalah: deterministic compute (no LLM)",
-         "description":"Search or find TODO markers in workspace text, hash files, or summarize file sizes and lines.",
+         "description":"Search, outline, symbols, textual references, dependency graph, hash, stats and TODO within the granted workspace.",
          "annotations":annotations,
          "inputSchema":{"type":"object","additionalProperties":false,"required":["op"],
              "properties":{
@@ -370,6 +381,10 @@ fn tools() -> Value {
                 "caseSensitive":{"type":"boolean"},
                 "glob":{"type":"string","maxLength":200},
                 "contextLines":{"type":"integer","minimum":0,"maximum":5},
+                "path":{"type":"string","description":"Relative file for outline or a dependency view."},
+                "name":{"type":"string","maxLength":300,"description":"Symbol filter or whole-word textual reference."},
+                "fuzzy":{"type":"boolean"},
+                "full":{"type":"boolean"},
                 "paths":{"type":"array","items":{"type":"string"},"maxItems":kvalah_offload::MAX_PATHS},
                 "maxResults":{"type":"integer","minimum":1,"maximum":5000}
              }}}

@@ -1,0 +1,1173 @@
+{
+  "oracle": {
+    "revision": "1b51149d04dd6a04fa9c84cd05942a08dc533086",
+    "node": "24.20.0",
+    "offload": "0.4.0"
+  },
+  "fixture": {
+    "src/a.ts": "import type { Rec as R } from './b.js';\nexport { b as value } from './b.js';\nexport const run = async (x: R, opt = 1, ...rest: number[]) => x;\nexport default class Álpha extends Base { static item = 1; #keypart = 0; constructor() {} método() {} }\nexport function Outer() { const child = 1; function inner() { return child; } }\n",
+    "src/b.ts": "import './a.js';\nexport interface Rec { value: number }\nexport type Label = string;\nexport enum Choice { First }\nexport namespace Scope { export const b = 5; }\nexport const b = 1;\n",
+    "src/c.tsx": "import React from 'react';\nimport * as helpers from './b.js';\nconst label = '🦀'; export const Button = () => <div>{label}</div>;\n",
+    "src/d.mjs": "export * from './a.js';\nexport * as things from './b.js';\nconst load = () => import('./a.js');\nconst target = './b.js';\nconst dynamic = import(target);\nconst alias = require('@/helpers');\nconst moduleDep = require('./b.js');\nmodule.exports = load;\n",
+    "src/русский.js": "const marker = '🦀'; const Привет = () => marker;\n// Привет, names: Привет2, $Привет\n",
+    "other/example.py": "import abc\nclass Sample:\n    def method(self):\n        return 1\n",
+    "invalid/brk.ts": "export const = ;\nimport './gone.js';\n",
+    "notes.txt": "plain TODO\na\n"
+  },
+  "observations": [
+    {
+      "request": {
+        "op": "outline",
+        "path": "src/a.ts"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "src/a.ts",
+        "lines": 6,
+        "bytes": 329,
+        "language": "typescript",
+        "parseErrors": 0,
+        "dynamicNonLiteral": 0,
+        "symbols": [
+          {
+            "name": "run",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": true,
+            "params": [
+              "x",
+              "opt=",
+              "...rest"
+            ],
+            "async": true
+          },
+          {
+            "name": "Álpha",
+            "kind": "class",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "extends": "Base"
+          },
+          {
+            "name": "Álpha.item",
+            "kind": "property",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": true
+          },
+          {
+            "name": "Álpha.#keypart",
+            "kind": "property",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "name": "Álpha.constructor",
+            "kind": "constructor",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "name": "Álpha.método",
+            "kind": "method",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "name": "Outer",
+            "kind": "function",
+            "line": 5,
+            "endLine": 5,
+            "exported": true,
+            "async": false,
+            "params": []
+          }
+        ],
+        "imports": [
+          {
+            "source": "./b.js",
+            "line": 1,
+            "kind": "type",
+            "names": [
+              "Rec"
+            ]
+          },
+          {
+            "source": "./b.js",
+            "line": 2,
+            "kind": "reexport",
+            "names": [
+              "b"
+            ]
+          }
+        ],
+        "exports": [
+          {
+            "name": "value",
+            "local": "b",
+            "line": 2,
+            "from": "./b.js"
+          },
+          {
+            "name": "run",
+            "line": 3
+          },
+          {
+            "name": "default",
+            "line": 4
+          },
+          {
+            "name": "Outer",
+            "line": 5
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "src/b.ts"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "src/b.ts",
+        "lines": 7,
+        "bytes": 180,
+        "language": "typescript",
+        "parseErrors": 0,
+        "dynamicNonLiteral": 0,
+        "symbols": [
+          {
+            "name": "Rec",
+            "kind": "interface",
+            "line": 2,
+            "endLine": 2,
+            "exported": true
+          },
+          {
+            "name": "Label",
+            "kind": "type",
+            "line": 3,
+            "endLine": 3,
+            "exported": true
+          },
+          {
+            "name": "Choice",
+            "kind": "enum",
+            "line": 4,
+            "endLine": 4,
+            "exported": true
+          },
+          {
+            "name": "Scope",
+            "kind": "namespace",
+            "line": 5,
+            "endLine": 5,
+            "exported": true
+          },
+          {
+            "name": "b",
+            "kind": "variable",
+            "line": 6,
+            "endLine": 6,
+            "exported": true
+          }
+        ],
+        "imports": [
+          {
+            "source": "./a.js",
+            "line": 1,
+            "kind": "import",
+            "names": []
+          }
+        ],
+        "exports": [
+          {
+            "name": "Rec",
+            "line": 2
+          },
+          {
+            "name": "Label",
+            "line": 3
+          },
+          {
+            "name": "Choice",
+            "line": 4
+          },
+          {
+            "name": "Scope",
+            "line": 5
+          },
+          {
+            "name": "b",
+            "line": 6
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "src/c.tsx"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "src/c.tsx",
+        "lines": 4,
+        "bytes": 132,
+        "language": "typescript",
+        "parseErrors": 0,
+        "dynamicNonLiteral": 0,
+        "symbols": [
+          {
+            "name": "label",
+            "kind": "variable",
+            "line": 3,
+            "endLine": 3,
+            "exported": false
+          },
+          {
+            "name": "Button",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": true,
+            "params": [],
+            "async": false
+          }
+        ],
+        "imports": [
+          {
+            "source": "react",
+            "line": 1,
+            "kind": "import",
+            "names": [
+              "default"
+            ]
+          },
+          {
+            "source": "./b.js",
+            "line": 2,
+            "kind": "import",
+            "names": [
+              "*"
+            ]
+          }
+        ],
+        "exports": [
+          {
+            "name": "Button",
+            "line": 3
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "src/d.mjs"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "src/d.mjs",
+        "lines": 9,
+        "bytes": 248,
+        "language": "javascript",
+        "parseErrors": 0,
+        "dynamicNonLiteral": 1,
+        "symbols": [
+          {
+            "name": "load",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": false,
+            "params": [],
+            "async": false
+          },
+          {
+            "name": "target",
+            "kind": "variable",
+            "line": 4,
+            "endLine": 4,
+            "exported": false
+          },
+          {
+            "name": "dynamic",
+            "kind": "variable",
+            "line": 5,
+            "endLine": 5,
+            "exported": false
+          },
+          {
+            "name": "alias",
+            "kind": "variable",
+            "line": 6,
+            "endLine": 6,
+            "exported": false
+          },
+          {
+            "name": "moduleDep",
+            "kind": "variable",
+            "line": 7,
+            "endLine": 7,
+            "exported": false
+          }
+        ],
+        "imports": [
+          {
+            "source": "./a.js",
+            "line": 1,
+            "kind": "reexport",
+            "names": [
+              "*"
+            ]
+          },
+          {
+            "source": "./b.js",
+            "line": 2,
+            "kind": "reexport",
+            "names": [
+              null
+            ]
+          },
+          {
+            "source": "./a.js",
+            "line": 3,
+            "kind": "dynamic",
+            "names": []
+          },
+          {
+            "source": "@/helpers",
+            "line": 6,
+            "kind": "require",
+            "names": []
+          },
+          {
+            "source": "./b.js",
+            "line": 7,
+            "kind": "require",
+            "names": []
+          }
+        ],
+        "exports": [
+          {
+            "name": "*",
+            "from": "./a.js",
+            "line": 1
+          },
+          {
+            "name": "things",
+            "local": null,
+            "line": 2,
+            "from": "./b.js"
+          },
+          {
+            "name": "module.exports",
+            "line": 8
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "src/русский.js"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "src/русский.js",
+        "lines": 3,
+        "bytes": 111,
+        "language": "javascript",
+        "parseErrors": 0,
+        "dynamicNonLiteral": 0,
+        "symbols": [
+          {
+            "name": "marker",
+            "kind": "variable",
+            "line": 1,
+            "endLine": 1,
+            "exported": false
+          },
+          {
+            "name": "Привет",
+            "kind": "function",
+            "line": 1,
+            "endLine": 1,
+            "exported": false,
+            "params": [],
+            "async": false
+          }
+        ],
+        "imports": [],
+        "exports": []
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "other/example.py"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "other/example.py",
+        "lines": 5,
+        "bytes": 64,
+        "language": "python",
+        "approximate": true,
+        "symbols": [
+          {
+            "name": "Sample",
+            "kind": "class",
+            "line": 2
+          },
+          {
+            "name": "method",
+            "kind": "method",
+            "line": 3
+          }
+        ],
+        "imports": [
+          {
+            "source": "abc",
+            "line": 1,
+            "kind": "import",
+            "names": []
+          }
+        ],
+        "exports": []
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "invalid/brk.ts"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "invalid/brk.ts",
+        "lines": 3,
+        "bytes": 37,
+        "language": "javascript",
+        "approximate": true,
+        "parseError": "Unexpected token (1:13)",
+        "symbols": [],
+        "imports": [],
+        "exports": []
+      }
+    },
+    {
+      "request": {
+        "op": "outline",
+        "path": "notes.txt"
+      },
+      "result": {
+        "level": 1,
+        "op": "outline",
+        "path": "notes.txt",
+        "lines": 3,
+        "bytes": 13,
+        "language": null,
+        "supported": false,
+        "symbols": [],
+        "imports": [],
+        "exports": []
+      }
+    },
+    {
+      "request": {
+        "op": "symbols",
+        "glob": "src/*.{ts,tsx}",
+        "maxResults": 500
+      },
+      "result": {
+        "level": 1,
+        "op": "symbols",
+        "symbols": [
+          {
+            "path": "src/a.ts",
+            "name": "run",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": true,
+            "params": [
+              "x",
+              "opt=",
+              "...rest"
+            ],
+            "async": true
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Álpha",
+            "kind": "class",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "extends": "Base"
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Álpha.item",
+            "kind": "property",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": true
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Álpha.#keypart",
+            "kind": "property",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Álpha.constructor",
+            "kind": "constructor",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Álpha.método",
+            "kind": "method",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          },
+          {
+            "path": "src/a.ts",
+            "name": "Outer",
+            "kind": "function",
+            "line": 5,
+            "endLine": 5,
+            "exported": true,
+            "async": false,
+            "params": []
+          },
+          {
+            "path": "src/b.ts",
+            "name": "Rec",
+            "kind": "interface",
+            "line": 2,
+            "endLine": 2,
+            "exported": true
+          },
+          {
+            "path": "src/b.ts",
+            "name": "Label",
+            "kind": "type",
+            "line": 3,
+            "endLine": 3,
+            "exported": true
+          },
+          {
+            "path": "src/b.ts",
+            "name": "Choice",
+            "kind": "enum",
+            "line": 4,
+            "endLine": 4,
+            "exported": true
+          },
+          {
+            "path": "src/b.ts",
+            "name": "Scope",
+            "kind": "namespace",
+            "line": 5,
+            "endLine": 5,
+            "exported": true
+          },
+          {
+            "path": "src/b.ts",
+            "name": "b",
+            "kind": "variable",
+            "line": 6,
+            "endLine": 6,
+            "exported": true
+          },
+          {
+            "path": "src/c.tsx",
+            "name": "label",
+            "kind": "variable",
+            "line": 3,
+            "endLine": 3,
+            "exported": false
+          },
+          {
+            "path": "src/c.tsx",
+            "name": "Button",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": true,
+            "params": [],
+            "async": false
+          }
+        ],
+        "total": 14,
+        "filesIndexed": 3,
+        "scannedBytes": 641,
+        "truncated": false,
+        "precision": "syntactic",
+        "note": "Declarations from the syntax tree (JS/TS) or line patterns (other languages, approximate); not type-resolved."
+      }
+    },
+    {
+      "request": {
+        "op": "symbols",
+        "glob": "src/**",
+        "name": "MÉTODO"
+      },
+      "result": {
+        "level": 1,
+        "op": "symbols",
+        "symbols": [
+          {
+            "path": "src/a.ts",
+            "name": "Álpha.método",
+            "kind": "method",
+            "line": 4,
+            "endLine": 4,
+            "exported": true,
+            "static": false
+          }
+        ],
+        "total": 1,
+        "filesIndexed": 5,
+        "scannedBytes": 1000,
+        "truncated": false,
+        "precision": "syntactic",
+        "note": "Declarations from the syntax tree (JS/TS) or line patterns (other languages, approximate); not type-resolved."
+      }
+    },
+    {
+      "request": {
+        "op": "symbols",
+        "glob": "src/**",
+        "name": "utt",
+        "fuzzy": true
+      },
+      "result": {
+        "level": 1,
+        "op": "symbols",
+        "symbols": [
+          {
+            "path": "src/c.tsx",
+            "name": "Button",
+            "kind": "function",
+            "line": 3,
+            "endLine": 3,
+            "exported": true,
+            "params": [],
+            "async": false
+          }
+        ],
+        "total": 1,
+        "filesIndexed": 5,
+        "scannedBytes": 1000,
+        "truncated": false,
+        "precision": "syntactic",
+        "note": "Declarations from the syntax tree (JS/TS) or line patterns (other languages, approximate); not type-resolved."
+      }
+    },
+    {
+      "request": {
+        "op": "symbols",
+        "maxResults": 2
+      },
+      "result": {
+        "level": 1,
+        "op": "symbols",
+        "symbols": [
+          {
+            "path": "other/example.py",
+            "name": "Sample",
+            "kind": "class",
+            "line": 2
+          },
+          {
+            "path": "other/example.py",
+            "name": "method",
+            "kind": "method",
+            "line": 3
+          }
+        ],
+        "total": 23,
+        "filesIndexed": 7,
+        "scannedBytes": 1101,
+        "truncated": true,
+        "precision": "syntactic",
+        "note": "Declarations from the syntax tree (JS/TS) or line patterns (other languages, approximate); not type-resolved."
+      }
+    },
+    {
+      "request": {
+        "op": "references",
+        "name": "Привет"
+      },
+      "result": {
+        "level": 1,
+        "op": "references",
+        "matches": [
+          {
+            "path": "src/русский.js",
+            "line": 1,
+            "col": 28,
+            "text": "const marker = '🦀'; const Привет = () => marker;"
+          },
+          {
+            "path": "src/русский.js",
+            "line": 2,
+            "col": 4,
+            "text": "// Привет, names: Привет2, $Привет"
+          }
+        ],
+        "totalMatches": 2,
+        "filesScanned": 7,
+        "filesMatched": 1,
+        "scannedBytes": 1101,
+        "skipped": {
+          "tooLarge": 0,
+          "binary": 0,
+          "changed": 0,
+          "errors": 0,
+          "sample": []
+        },
+        "truncated": false,
+        "precision": "textual",
+        "note": "Textual whole-word matches (not type-resolved): may include unrelated identifiers with the same name and miss aliased/re-exported uses."
+      }
+    },
+    {
+      "request": {
+        "op": "references",
+        "name": "label"
+      },
+      "result": {
+        "level": 1,
+        "op": "references",
+        "matches": [
+          {
+            "path": "src/c.tsx",
+            "line": 3,
+            "col": 7,
+            "text": "const label = '🦀'; export const Button = () => <div>{label}</div>;"
+          }
+        ],
+        "totalMatches": 1,
+        "filesScanned": 7,
+        "filesMatched": 1,
+        "scannedBytes": 1101,
+        "skipped": {
+          "tooLarge": 0,
+          "binary": 0,
+          "changed": 0,
+          "errors": 0,
+          "sample": []
+        },
+        "truncated": false,
+        "precision": "textual",
+        "note": "Textual whole-word matches (not type-resolved): may include unrelated identifiers with the same name and miss aliased/re-exported uses."
+      }
+    },
+    {
+      "request": {
+        "op": "deps",
+        "glob": "src/*.{ts,tsx}",
+        "full": true
+      },
+      "result": {
+        "level": 1,
+        "op": "deps",
+        "files": 3,
+        "edges": 3,
+        "cycles": [
+          [
+            "src/a.ts",
+            "src/b.ts"
+          ]
+        ],
+        "externals": {
+          "react": 1
+        },
+        "unresolved": [],
+        "entryPointsOrOrphans": [
+          "src/c.tsx"
+        ],
+        "graph": {
+          "src/a.ts": [
+            "src/b.ts"
+          ],
+          "src/b.ts": [
+            "src/a.ts"
+          ],
+          "src/c.tsx": [
+            "src/b.ts"
+          ]
+        },
+        "truncated": false,
+        "scannedBytes": 641,
+        "complete": true,
+        "incomplete": {
+          "dynamicImports": 0,
+          "aliasImports": 0,
+          "unresolved": 0,
+          "parseProblems": 0,
+          "truncated": false
+        },
+        "precision": "syntactic"
+      }
+    },
+    {
+      "request": {
+        "op": "deps",
+        "glob": "src/*.{ts,tsx}",
+        "path": "./src/a.ts"
+      },
+      "result": {
+        "level": 1,
+        "op": "deps",
+        "path": "src/a.ts",
+        "imports": [
+          "src/b.ts"
+        ],
+        "importedBy": [
+          "src/b.ts"
+        ],
+        "transitiveImporters": [
+          "src/a.ts",
+          "src/b.ts",
+          "src/c.tsx"
+        ],
+        "externals": [],
+        "inCycle": [
+          "src/a.ts",
+          "src/b.ts"
+        ],
+        "scannedBytes": 641,
+        "complete": true,
+        "incomplete": {
+          "dynamicImports": 0,
+          "aliasImports": 0,
+          "unresolved": 0,
+          "parseProblems": 0,
+          "truncated": false
+        },
+        "precision": "syntactic"
+      }
+    },
+    {
+      "request": {
+        "op": "deps",
+        "full": true
+      },
+      "result": {
+        "level": 1,
+        "op": "deps",
+        "files": 6,
+        "edges": 5,
+        "cycles": [
+          [
+            "src/a.ts",
+            "src/b.ts"
+          ]
+        ],
+        "externals": {
+          "react": 1,
+          "@/helpers": 1
+        },
+        "unresolved": [],
+        "entryPointsOrOrphans": [
+          "invalid/brk.ts",
+          "src/c.tsx",
+          "src/d.mjs",
+          "src/русский.js"
+        ],
+        "graph": {
+          "invalid/brk.ts": [],
+          "src/a.ts": [
+            "src/b.ts"
+          ],
+          "src/b.ts": [
+            "src/a.ts"
+          ],
+          "src/c.tsx": [
+            "src/b.ts"
+          ],
+          "src/d.mjs": [
+            "src/a.ts",
+            "src/b.ts"
+          ],
+          "src/русский.js": []
+        },
+        "truncated": false,
+        "scannedBytes": 1037,
+        "complete": false,
+        "incomplete": {
+          "dynamicImports": 1,
+          "aliasImports": 1,
+          "unresolved": 0,
+          "parseProblems": 1,
+          "truncated": false
+        },
+        "precision": "syntactic"
+      }
+    },
+    {
+      "request": {
+        "op": "deps",
+        "path": "src/b.ts"
+      },
+      "result": {
+        "level": 1,
+        "op": "deps",
+        "path": "src/b.ts",
+        "imports": [
+          "src/a.ts"
+        ],
+        "importedBy": [
+          "src/a.ts",
+          "src/c.tsx",
+          "src/d.mjs"
+        ],
+        "transitiveImporters": [
+          "src/a.ts",
+          "src/b.ts",
+          "src/c.tsx",
+          "src/d.mjs"
+        ],
+        "externals": [],
+        "inCycle": [
+          "src/a.ts",
+          "src/b.ts"
+        ],
+        "scannedBytes": 1037,
+        "complete": false,
+        "incomplete": {
+          "dynamicImports": 1,
+          "aliasImports": 1,
+          "unresolved": 0,
+          "parseProblems": 1,
+          "truncated": false
+        },
+        "precision": "syntactic"
+      }
+    },
+    {
+      "request": {
+        "op": "deps",
+        "glob": "invalid/*.ts",
+        "full": true
+      },
+      "result": {
+        "level": 1,
+        "op": "deps",
+        "files": 1,
+        "edges": 0,
+        "cycles": [],
+        "externals": {},
+        "unresolved": [],
+        "entryPointsOrOrphans": [
+          "invalid/brk.ts"
+        ],
+        "graph": {
+          "invalid/brk.ts": []
+        },
+        "truncated": false,
+        "scannedBytes": 37,
+        "complete": false,
+        "incomplete": {
+          "dynamicImports": 0,
+          "aliasImports": 0,
+          "unresolved": 0,
+          "parseProblems": 1,
+          "truncated": false
+        },
+        "precision": "syntactic"
+      }
+    },
+    {
+      "request": {
+        "op": "search",
+        "pattern": "Привет"
+      },
+      "result": {
+        "level": 1,
+        "op": "search",
+        "matches": [
+          {
+            "path": "src/русский.js",
+            "line": 1,
+            "col": 28,
+            "text": "const marker = '🦀'; const Привет = () => marker;"
+          },
+          {
+            "path": "src/русский.js",
+            "line": 2,
+            "col": 4,
+            "text": "// Привет, names: Привет2, $Привет"
+          }
+        ],
+        "totalMatches": 2,
+        "filesScanned": 8,
+        "filesMatched": 1,
+        "scannedBytes": 1114,
+        "skipped": {
+          "tooLarge": 0,
+          "binary": 0,
+          "changed": 0,
+          "errors": 0,
+          "sample": []
+        },
+        "truncated": false
+      }
+    },
+    {
+      "request": {
+        "op": "hash",
+        "paths": [
+          "src/русский.js",
+          "notes.txt"
+        ]
+      },
+      "result": {
+        "level": 1,
+        "op": "hash",
+        "files": [
+          {
+            "path": "src/русский.js",
+            "sha256": "90d272eee4f4f02568a94127388cd763ddde6a3cc8473f05907e3fef70992473",
+            "bytes": 111
+          },
+          {
+            "path": "notes.txt",
+            "sha256": "d1543ec8d638f474b76636f7bd1ad0362d106e6b769ec992c5bc474412577836",
+            "bytes": 13
+          }
+        ],
+        "combined": "168d52c922eb16e3a12ab066b4f948864c4938d2c17f4f179fe6aedd40a9d5a4",
+        "algorithm": "sha256"
+      }
+    },
+    {
+      "request": {
+        "op": "stats"
+      },
+      "result": {
+        "level": 1,
+        "op": "stats",
+        "files": 8,
+        "lines": 40,
+        "bytes": 1114,
+        "byExtension": {
+          ".ts": {
+            "files": 3,
+            "lines": 16,
+            "bytes": 546
+          },
+          ".mjs": {
+            "files": 1,
+            "lines": 9,
+            "bytes": 248
+          },
+          ".py": {
+            "files": 1,
+            "lines": 5,
+            "bytes": 64
+          },
+          ".tsx": {
+            "files": 1,
+            "lines": 4,
+            "bytes": 132
+          },
+          ".txt": {
+            "files": 1,
+            "lines": 3,
+            "bytes": 13
+          },
+          ".js": {
+            "files": 1,
+            "lines": 3,
+            "bytes": 111
+          }
+        },
+        "truncated": false
+      }
+    },
+    {
+      "request": {
+        "op": "todo"
+      },
+      "result": {
+        "level": 1,
+        "op": "todo",
+        "matches": [],
+        "totalMatches": 0,
+        "filesScanned": 7,
+        "filesMatched": 0,
+        "scannedBytes": 1101,
+        "skipped": {
+          "tooLarge": 0,
+          "binary": 0,
+          "changed": 0,
+          "errors": 0,
+          "sample": []
+        },
+        "truncated": false
+      }
+    }
+  ],
+  "errors": [
+    {
+      "request": {
+        "op": "outline",
+        "path": "../outside.js"
+      },
+      "isError": true
+    },
+    {
+      "request": {
+        "op": "outline"
+      },
+      "isError": true
+    },
+    {
+      "request": {
+        "op": "references"
+      },
+      "isError": true
+    },
+    {
+      "request": {
+        "op": "deps",
+        "path": "notes.txt"
+      },
+      "isError": true
+    }
+  ]
+}
