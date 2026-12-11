@@ -1,4 +1,5 @@
 use super::{participation::domain, *};
+use crate::ownership::Lease;
 use kvalah_core::ErrorCode;
 use kvalah_governor::{Governor, Ledger, Moment, Phase, Sensors};
 use kvalah_python::{Config as PythonConfig, Request as PythonRequest, Supervisor, identity};
@@ -309,21 +310,8 @@ pub(super) async fn create_runtime(
         .map(|entry| wheels.join(&entry.name))
         .collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
-        let mut governor = local_governor(
-            &context.path,
-            context.policy.clone(),
-            Sensors::default(),
-            context.paused,
-        )?;
-        context.admit(&mut governor, started, Phase::Preflight)?;
-        let ownership = crate::ownership::Lease::take(&context.path, Workload::ModelLoading)
-            .map_err(|_| {
-                domain(
-                    ErrorCode::Conflict,
-                    "Another workload owns the Desktop resource",
-                )
-            })?;
+        let (ownership, mut governor, started) =
+            context.begin_local_work(Workload::ModelLoading, true, &stop)?;
         let mut execute = |program: &Path, args: &[&str], members: &[PathBuf]| -> ApiResult<()> {
             use std::process::{Command, Stdio};
             if stop.is_cancelled() {
@@ -512,6 +500,7 @@ pub(super) struct LocalContext {
     sensor_source: &'static str,
     pub test: bool,
     pub paused: bool,
+    resource_wait: Duration,
 }
 
 impl LocalContext {
@@ -539,7 +528,61 @@ impl LocalContext {
             sensor_source: source,
             test,
             paused: prefs.participation.paused,
+            resource_wait: Duration::ZERO,
         })
+    }
+
+    pub(super) fn for_background_setup(mut self) -> Self {
+        // The connected Worker may briefly own the same lease for its runtime probe.
+        self.resource_wait = Duration::from_secs(5);
+        self
+    }
+
+    fn begin_local_work(
+        &self,
+        workload: Workload,
+        governed: bool,
+        cancel: &CancellationToken,
+    ) -> ApiResult<(Lease, Governor, Instant)> {
+        let admit = |started| {
+            let mut governor = local_governor(
+                &self.path,
+                self.policy.clone(),
+                Sensors::default(),
+                self.paused,
+            )?;
+            if governed {
+                self.admit(&mut governor, started, Phase::Preflight)?;
+            }
+            Ok(governor)
+        };
+        let started = Instant::now();
+        let governor = admit(started)?;
+        let (lease, waited) =
+            take_preparation_lease(&self.path, workload, cancel, self.resource_wait)?;
+        let (governor, started) = if waited && !cancel.is_cancelled() {
+            // Load the latest ledger and sample again after the previous owner released.
+            // Waiting for the resource does not count as active compute time.
+            let started = Instant::now();
+            let governor = match admit(started) {
+                Ok(governor) => governor,
+                Err(error) => {
+                    lease.quiesced().map_err(|_| unavailable())?;
+                    return Err(error);
+                }
+            };
+            (governor, started)
+        } else {
+            (governor, started)
+        };
+        if cancel.is_cancelled() {
+            lease.quiesced().map_err(|_| unavailable())?;
+            return Err(domain(
+                ErrorCode::Stopped,
+                "Preparation cancelled before execution",
+            ));
+        }
+        Ok((lease, governor, started))
     }
 
     pub fn sample(&self) -> ApiResult<Sensors> {
@@ -741,6 +784,81 @@ pub(super) fn wait(
     }
 }
 
+fn take_preparation_lease(
+    path: &Path,
+    workload: Workload,
+    cancel: &CancellationToken,
+    wait: Duration,
+) -> ApiResult<(Lease, bool)> {
+    let deadline = Instant::now() + wait;
+    let mut waited = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(domain(
+                ErrorCode::Stopped,
+                "Preparation cancelled before execution",
+            ));
+        }
+        match Lease::take(path, workload) {
+            Ok(lease) => return Ok((lease, waited)),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                waited = true;
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(25)),
+                );
+            }
+            // An unconfirmed durable owner and other acquisition errors are not transient.
+            Err(_) => {
+                return Err(domain(
+                    ErrorCode::Conflict,
+                    "Could not obtain exclusive Desktop resource ownership",
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
+    let fence = dir.path().join("resource-ownership.json");
+    let durable = std::fs::read(&fence).unwrap();
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let error = take_preparation_lease(
+        dir.path(),
+        Workload::ModelLoading,
+        &stop,
+        Duration::from_secs(5),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, Some("STOPPED"));
+
+    let stop = CancellationToken::new();
+    let error = take_preparation_lease(dir.path(), Workload::ModelLoading, &stop, Duration::ZERO)
+        .err()
+        .unwrap();
+    assert_eq!(error.code, Some("CONFLICT"));
+    drop(owner);
+    let error = take_preparation_lease(
+        dir.path(),
+        Workload::ModelLoading,
+        &stop,
+        Duration::from_secs(5),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, Some("CONFLICT"));
+    assert_eq!(std::fs::read(fence).unwrap(), durable);
+}
+
 pub(super) async fn run_local<T: Send + 'static>(
     context: LocalContext,
     config: PythonConfig,
@@ -755,28 +873,8 @@ pub(super) async fn run_local<T: Send + 'static>(
         if cancel.is_cancelled() {
             return Err(domain(ErrorCode::Stopped, "Preparation cancelled"));
         }
-        let started = Instant::now();
-        let mut governor = local_governor(
-            &context.path,
-            context.policy.clone(),
-            Sensors::default(),
-            context.paused,
-        )?;
-        if governed {
-            context.admit(&mut governor, started, Phase::Preflight)?;
-        }
-        if cancel.is_cancelled() {
-            return Err(domain(
-                ErrorCode::Stopped,
-                "Preparation cancelled before execution",
-            ));
-        }
-        let lease = crate::ownership::Lease::take(&context.path, workload).map_err(|_| {
-            domain(
-                ErrorCode::Conflict,
-                "Another workload owns the Desktop resource",
-            )
-        })?;
+        let (lease, mut governor, started) =
+            context.begin_local_work(workload, governed, &cancel)?;
         if workload == Workload::Training {
             super::mlx_preflight::trace(started, "supervisor_spawn", json!({"state":"start"}));
         }

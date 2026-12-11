@@ -175,7 +175,7 @@ async fn prepare(
     mut prefs: Preferences,
     stop: &CancellationToken,
 ) -> ApiResult<Outcome> {
-    let context = LocalContext::new(&app.compute, app, &prefs)?;
+    let context = LocalContext::new(&app.compute, app, &prefs)?.for_background_setup();
     context.check_activity_support()?;
     {
         let mut inner = app.compute.inner.lock().await;
@@ -314,6 +314,26 @@ async fn prepare(
     Ok(Outcome::Ready(Box::new(prefs.setup)))
 }
 
+fn publish_preparation(
+    current: &mut Preferences,
+    prepared: Preferences,
+    save: impl FnOnce(&Preferences) -> ApiResult<()>,
+) -> bool {
+    if let Err(error) = save(&prepared) {
+        let phase = current.setup.preparation["phase"]
+            .as_str()
+            .unwrap_or("approval");
+        current.setup.preparation = status(
+            phase,
+            "blocked",
+            error.code.or(ApiError::store_failed().code),
+        );
+        return false;
+    }
+    *current = prepared;
+    true
+}
+
 async fn finish(app: &App, token: &str, outcome: ApiResult<Outcome>) {
     let mut inner = app.compute.inner.lock().await;
     if inner
@@ -361,21 +381,58 @@ async fn finish(app: &App, token: &str, outcome: ApiResult<Outcome>) {
             );
         }
     }
-    if DesktopCompute::save(app, &prefs).is_ok() {
-        inner.preferences = prefs;
-        if inner.preferences.setup.mock_ready() {
-            if inner.stop_worker().await.is_err() {
-                return;
-            }
-            if app
-                .compute
-                .reconcile_participation(app, &mut inner)
-                .await
-                .is_err()
-            {
-                inner.preferences.setup.preparation =
-                    status("preflight", "blocked", Some("UNAVAILABLE"));
-            }
+    if !publish_preparation(&mut inner.preferences, prefs, |prepared| {
+        DesktopCompute::save(app, prepared)
+    }) {
+        return;
+    }
+    if inner.preferences.setup.mock_ready() {
+        if inner.stop_worker().await.is_err() {
+            return;
         }
+        if app
+            .compute
+            .reconcile_participation(app, &mut inner)
+            .await
+            .is_err()
+        {
+            inner.preferences.setup.preparation =
+                status("preflight", "blocked", Some("UNAVAILABLE"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_preparation_save_is_terminal_and_preserves_retry_settings() {
+        let mut current = Preferences::default();
+        current.setup.requested = true;
+        current.setup.preparation = status("preflight", "running", None);
+        current.setup.approval = Some(model_assets::Approval {
+            id: "fixture".into(),
+            bytes: 81,
+        });
+        let mut prepared = current.clone();
+        prepared.setup.clear_request();
+        prepared.setup.preparation = status("preflight", "ready", None);
+        prepared.participation.enabled = true;
+
+        assert!(!publish_preparation(&mut current, prepared.clone(), |_| {
+            Err(ApiError::internal())
+        }));
+        assert_eq!(current.setup.preparation["phase"], "preflight");
+        assert_eq!(current.setup.preparation["status"], "blocked");
+        assert_eq!(current.setup.preparation["reason"], "DESKTOP_STORE_FAILED");
+        assert!(!current.participation.enabled);
+        assert!(current.setup.requested);
+        assert_eq!(current.setup.approval.as_ref().unwrap().bytes, 81);
+
+        assert!(publish_preparation(&mut current, prepared, |_| Ok(())));
+        assert_eq!(current.setup.preparation["status"], "ready");
+        assert!(current.participation.enabled);
+        assert!(current.setup.approval.is_none());
     }
 }

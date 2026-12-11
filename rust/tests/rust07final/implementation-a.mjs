@@ -11,13 +11,14 @@ import {tempDir} from '../../../test/helpers.mjs';
 import {eventually,keys} from '../rust04/lab.mjs';
 import {testIdentity,sensors} from '../rust05/worker-lab.mjs';
 import {startNative} from '../rust07completion/http-client.mjs';
+import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 
 const [binary,report,pythonArgument=process.env.KVALAH_COMPUTE_PYTHON]=process.argv.slice(2);
 assert.ok(binary&&report&&pythonArgument);
 process.env.KVALAH_COMPUTE_TEST='1';
 const route='/api/compute/v2/';
 const home=await tempDir('kvalah-implementation-a-');
-const data=path.join(home,'desktop');
+const data=path.join(home,'data');
 const model=path.join(home,'existing-model');
 const assets=path.join(home,'public-fixture-assets');
 const SHA=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -215,12 +216,35 @@ try{
   const offer=waiting.download_offer;
   assert.equal(offer.bytes,Buffer.byteLength(config));
   await expect('onboarding/download',{id:offer.id,bytes:offer.bytes+1},'DOWNLOAD_APPROVAL');
-  await expect('onboarding/download',{id:offer.id,bytes:offer.bytes});
+  const owner=await acquireLocalOwnership('model_loading',{env:{
+    ...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:home,
+    KVALAH_RUST_DESKTOP_BINARY:await fs.realpath(binary)
+  }});
+  try{
+    await expect('onboarding/download',{id:offer.id,bytes:offer.bytes});
+    await eventually(async()=>{
+      const view=await get();
+      return view.preparation.phase==='runtime'&&view;
+    },'approved setup reaches runtime while the profile lease is held',3000);
+    await delay(250);
+    const held=await get();
+    const fence=JSON.parse(await fs.readFile(path.join(data,'resource-ownership.json'),'utf8'));
+    evidence.onboarding_contention={preparation:held.preparation,generation:fence.generation,
+      owner:fence.owner,participation:held.participation};
+    assert.equal(fence.generation,owner.generation);
+    assert.equal(fence.owner,'model_loading');
+    assert.equal(held.participation,false);
+    assert.equal(held.preparation.phase,'runtime');
+    assert.equal(held.preparation.status,'running',JSON.stringify(evidence.onboarding_contention));
+  }finally{
+    await owner.release();
+  }
   const prepared=await waitForPreparation('ready','background setup installs approved fixture and performs preflight');
   assert.equal(await fs.readFile(path.join(data,'models',offer.id,'config.json'),'utf8'),config);
   assert.equal(prepared.preflight.ok,true);
   assert.equal(prepared.participation,true);
-  proof('onboarding/download',{approved_bytes:offer.bytes,hash_verified:SHA(config),wrong_size_refused:true});
+  proof('onboarding/download',{approved_bytes:offer.bytes,hash_verified:SHA(config),wrong_size_refused:true,
+    resumed_after_resource_release:true});
   proof('onboarding/retry',{recovered_after_cancel:true,preflight_and_enable:true});
   await app.stop();app=null;
   app=await startNative(binary,{data,env:fixtureEnv});
