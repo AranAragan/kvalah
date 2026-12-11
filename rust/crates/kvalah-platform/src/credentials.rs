@@ -272,12 +272,15 @@ mod platform {
         if !envelope.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        find(scope)?.map(|(_, secret)| secret)
+        find(scope)?
+            .map(|(_, secret)| secret)
             .ok_or_else(|| io::Error::other("Workspace key unavailable in Keychain"))
     }
 
     pub(super) fn discard_pending(scope: &[u8; 32], secret: &[u8]) -> io::Result<()> {
-        let Some((item, stored)) = find(scope)? else { return Ok(()) };
+        let Some((item, stored)) = find(scope)? else {
+            return Ok(());
+        };
         if stored.as_slice() != secret {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -285,7 +288,9 @@ mod platform {
         // were checked. The OS enforces the item's existing access controls.
         let status = unsafe { SecKeychainItemDelete(item.0) };
         if status != 0 && status != ITEM_NOT_FOUND {
-            return Err(io::Error::other("could not retire the pending Workspace key"));
+            return Err(io::Error::other(
+                "could not retire the pending Workspace key",
+            ));
         }
         Ok(())
     }

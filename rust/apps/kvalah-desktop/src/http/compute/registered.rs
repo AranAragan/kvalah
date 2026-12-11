@@ -205,7 +205,9 @@ struct Pending {
 
 impl Pending {
     fn read(credentials: &Directory) -> io::Result<Option<Self>> {
-        credentials.read(PENDING, 4096).map_err(io::Error::other)?
+        credentials
+            .read(PENDING, 4096)
+            .map_err(io::Error::other)?
             .map(|bytes| {
                 let value: Self = serde_json::from_slice(&bytes)
                     .map_err(|_| fail("PROFILE_HANDOFF_PENDING_CORRUPT"))?;
@@ -213,12 +215,14 @@ impl Pending {
                     return Err(fail("PROFILE_HANDOFF_PENDING_CORRUPT"));
                 }
                 Ok(value)
-            }).transpose()
+            })
+            .transpose()
     }
 
     fn begin(binding: &Binding, preview: bool) -> io::Result<Self> {
         if let Some(pending) = Self::read(&binding.credentials)? {
-            if pending.scope != binding.scope || pending.approved_plan != binding.plan
+            if pending.scope != binding.scope
+                || pending.approved_plan != binding.plan
                 || pending.preview != preview
             {
                 return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
@@ -234,19 +238,26 @@ impl Pending {
         };
         // Give the Keychain account a durable, exclusive owner before the
         // first OS write. A retry can then find the same, exact account.
-        binding.credentials.create(PENDING, &serde_json::to_vec(&pending)?)
+        binding
+            .credentials
+            .create(PENDING, &serde_json::to_vec(&pending)?)
             .map_err(io::Error::other)?;
         Ok(pending)
     }
 
     fn remove(&self, binding: &Binding) -> io::Result<()> {
         if !Self::read(&binding.credentials)?.is_some_and(|current| {
-            current.transaction == self.transaction && current.scope == self.scope
-                && current.approved_plan == self.approved_plan && current.preview == self.preview
+            current.transaction == self.transaction
+                && current.scope == self.scope
+                && current.approved_plan == self.approved_plan
+                && current.preview == self.preview
         }) {
             return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
         }
-        binding.credentials.remove(PENDING).map_err(io::Error::other)
+        binding
+            .credentials
+            .remove(PENDING)
+            .map_err(io::Error::other)
     }
 }
 
@@ -442,7 +453,10 @@ fn lock(dir: &Directory) -> io::Result<File> {
 }
 
 pub(in crate::http) fn prepare(
-    path: &Path, plan: Sha256Digest, preview: bool, discard: bool,
+    path: &Path,
+    plan: Sha256Digest,
+    preview: bool,
+    discard: bool,
 ) -> io::Result<()> {
     let frame = TransferIdentity::read_frame()?;
     let path = profile_path(path)?;
@@ -480,7 +494,9 @@ fn discard_pending(
     }
     let identity = TransferIdentity::from_frame(frame, preview)?;
     binding.prove(&identity)?;
-    let Some(pending) = Pending::read(&binding.credentials)? else { return Ok(()) };
+    let Some(pending) = Pending::read(&binding.credentials)? else {
+        return Ok(());
+    };
     if pending.scope != binding.scope || pending.preview != preview {
         return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
     }
@@ -488,23 +504,25 @@ fn discard_pending(
     if let Some(receipt) = read_receipt(&binding.credentials)? {
         // A crash after publication can leave the journal behind. The
         // published credential and its OS item still belong to that receipt.
-        if receipt.transaction != Some(pending.transaction) || receipt.approved_plan != pending.approved_plan {
+        if receipt.transaction != Some(pending.transaction)
+            || receipt.approved_plan != pending.approved_plan
+        {
             return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
         }
         read_identity(binding, &receipt)?;
         return pending.remove(binding);
     }
-    let scope = credential_scope(pending.scope, pending.approved_plan, Some(pending.transaction));
+    let scope = credential_scope(
+        pending.scope,
+        pending.approved_plan,
+        Some(pending.transaction),
+    );
     credentials::discard_pending(&scope, frame)
         .map_err(|_| fail("PROFILE_HANDOFF_CLEANUP_UNCONFIRMED"))?;
     pending.remove(binding)
 }
 
-pub(super) fn prepare_import(
-    path: &Path,
-    dir: &Directory,
-    frame: &[u8],
-) -> io::Result<()> {
+pub(super) fn prepare_import(path: &Path, dir: &Directory, frame: &[u8]) -> io::Result<()> {
     let _writer = lock(dir)?;
     let binding = Binding::load(dir, false)?;
     apply(path, dir, &binding, frame, binding.plan, false)
@@ -529,8 +547,10 @@ fn apply(
     if let Some(receipt) = read_receipt(&binding.credentials)? {
         read_identity(binding, &receipt)?;
         if let Some(pending) = Pending::read(&binding.credentials)? {
-            if receipt.transaction != Some(pending.transaction) || receipt.approved_plan != pending.approved_plan
-                || pending.scope != binding.scope || pending.preview != preview
+            if receipt.transaction != Some(pending.transaction)
+                || receipt.approved_plan != pending.approved_plan
+                || pending.scope != binding.scope
+                || pending.preview != preview
             {
                 return Err(fail("PROFILE_HANDOFF_PENDING_CHANGED"));
             }
@@ -825,15 +845,39 @@ mod tests {
         write_prefs(&fixture, false);
         let fresh = Binding::load(&fixture.dir, false).unwrap();
         assert_eq!(fresh.scope, initial.scope);
-        assert_eq!(Pending::begin(&fresh, false).err().unwrap().to_string(),
-            "PROFILE_HANDOFF_PENDING_CHANGED");
-        assert!(discard_pending(
-            &fixture.path, &fixture.dir, &fresh, b"wrong key", fresh.plan, false,
-        ).is_err());
-        assert_eq!(Pending::read(&initial.credentials).unwrap().unwrap().transaction, staged.transaction);
+        assert_eq!(
+            Pending::begin(&fresh, false).err().unwrap().to_string(),
+            "PROFILE_HANDOFF_PENDING_CHANGED"
+        );
+        assert!(
+            discard_pending(
+                &fixture.path,
+                &fixture.dir,
+                &fresh,
+                b"wrong key",
+                fresh.plan,
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            Pending::read(&initial.credentials)
+                .unwrap()
+                .unwrap()
+                .transaction,
+            staged.transaction
+        );
         #[cfg(windows)]
         {
-            discard_pending(&fixture.path, &fixture.dir, &fresh, &fixture.frame, fresh.plan, false).unwrap();
+            discard_pending(
+                &fixture.path,
+                &fixture.dir,
+                &fresh,
+                &fixture.frame,
+                fresh.plan,
+                false,
+            )
+            .unwrap();
             assert!(Pending::read(&fresh.credentials).unwrap().is_none());
         }
     }
@@ -846,10 +890,16 @@ mod tests {
         let _owner = worker.writer(Backend::Rust).unwrap();
         assert!(!kvalah_worker::unresolved_handoff(&worker).unwrap());
         let data = fixture.dir.child(&binding.worker, false).unwrap();
-        data.create("storage-last-interruption.json", b"{}").unwrap();
+        data.create("storage-last-interruption.json", b"{}")
+            .unwrap();
         assert!(kvalah_worker::unresolved_handoff(&worker).unwrap());
         assert!(!inspect(&fixture.dir).record_present);
-        assert_eq!(data.read("storage-last-interruption.json", 64).unwrap().unwrap(), b"{}");
+        assert_eq!(
+            data.read("storage-last-interruption.json", 64)
+                .unwrap()
+                .unwrap(),
+            b"{}"
+        );
     }
 
     #[cfg(windows)]
@@ -863,21 +913,41 @@ mod tests {
         // Simulate process exit after protection and before the publication.
         credentials::protect(&scope, &fixture.frame).unwrap();
         assert!(read_receipt(&binding.credentials).unwrap().is_none());
-        apply(&fixture.path, &fixture.dir, &binding, &fixture.frame, binding.plan, false).unwrap();
+        apply(
+            &fixture.path,
+            &fixture.dir,
+            &binding,
+            &fixture.frame,
+            binding.plan,
+            false,
+        )
+        .unwrap();
         assert!(Pending::read(&binding.credentials).unwrap().is_none());
-        let request = |verification| VerificationRequest { path: fixture.path.clone(), verification };
+        let request = |verification| VerificationRequest {
+            path: fixture.path.clone(),
+            verification,
+        };
         let observed = inspect(&fixture.dir).verification.unwrap();
         {
             let _writer = lock(&fixture.dir).unwrap();
-            assert_eq!(verify(request(observed)).err().unwrap().to_string(), "PROFILE_WRITER_BUSY");
+            assert_eq!(
+                verify(request(observed)).err().unwrap().to_string(),
+                "PROFILE_WRITER_BUSY"
+            );
         }
         let good = verify(request(observed)).unwrap();
         assert!(good.credential_open_verified && good.service_open_ready);
         let mut receipt = read_receipt(&binding.credentials).unwrap().unwrap();
         // Keep the correct scope and change only the OS envelope.
         receipt.envelope = STANDARD.encode(b"broken DPAPI");
-        binding.credentials.replace(RECEIPT, &serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert_eq!(verify(request(observed)).err().unwrap().to_string(), "PROFILE_APPROVAL_STALE");
+        binding
+            .credentials
+            .replace(RECEIPT, &serde_json::to_vec(&receipt).unwrap())
+            .unwrap();
+        assert_eq!(
+            verify(request(observed)).err().unwrap().to_string(),
+            "PROFILE_APPROVAL_STALE"
+        );
         let bad = inspect(&fixture.dir);
         assert!(bad.record_present && bad.binding_verified);
         assert!(!bad.service_open_ready && bad.credential_open_verified.is_none());
@@ -885,11 +955,21 @@ mod tests {
         assert!(!checked.credential_open_verified && !checked.service_open_ready);
         assert_eq!(checked.error, Some("PROFILE_SYSTEM_KEY_UNAVAILABLE"));
         // A crash after the receipt write must never remove the published item.
-        binding.credentials.create(PENDING, &serde_json::to_vec(&staged).unwrap()).unwrap();
-        assert!(discard_pending(
-            &fixture.path, &fixture.dir, &binding, &fixture.frame, binding.plan, false,
-        ).is_err());
+        binding
+            .credentials
+            .create(PENDING, &serde_json::to_vec(&staged).unwrap())
+            .unwrap();
+        assert!(
+            discard_pending(
+                &fixture.path,
+                &fixture.dir,
+                &binding,
+                &fixture.frame,
+                binding.plan,
+                false,
+            )
+            .is_err()
+        );
         assert!(read_receipt(&binding.credentials).unwrap().is_some());
     }
-
 }

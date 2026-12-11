@@ -783,7 +783,9 @@ impl DesktopCompute {
             };
             if let Some(expected) = input.get("expected_control") {
                 let actual = action_binding(app, &state)?;
-                if expected["epoch"] != actual["epoch"] || expected["revision"] != actual["revision"] {
+                if expected["epoch"] != actual["epoch"]
+                    || expected["revision"] != actual["revision"]
+                {
                     return Err(ApiError::blocked("PROFILE_CONTROL_CHANGED"));
                 }
             }

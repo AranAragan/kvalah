@@ -110,12 +110,20 @@ pub(super) fn saved(
 
 pub(super) fn stash(app: &App, record: &mut Pending) {
     if !record.journaled {
-        record.journaled = stash_terminal(app, &record.record, &record.version, record.preceding.as_deref());
+        record.journaled = stash_terminal(
+            app,
+            &record.record,
+            &record.version,
+            record.preceding.as_deref(),
+        );
     }
 }
 
 pub(super) fn stash_terminal(
-    app: &App, record: &Value, version: &str, preceding: Option<&str>,
+    app: &App,
+    record: &Value,
+    version: &str,
+    preceding: Option<&str>,
 ) -> bool {
     #[derive(Serialize)]
     struct Journal<'a> {
@@ -123,12 +131,19 @@ pub(super) fn stash_terminal(
         version: &'a str,
         preceding: Option<&'a str>,
     }
-    let Ok(bytes) = serde_json::to_vec(&Journal { record, version, preceding }) else {
+    let Ok(bytes) = serde_json::to_vec(&Journal {
+        record,
+        version,
+        preceding,
+    }) else {
         return false;
     };
     (bytes.len() as u64) <= PENDING_BYTES
         && (app.data.create(PENDING_FILE, &bytes).is_ok()
-            || app.data.read(PENDING_FILE, PENDING_BYTES).is_ok_and(|saved| saved.as_deref() == Some(&bytes)))
+            || app
+                .data
+                .read(PENDING_FILE, PENDING_BYTES)
+                .is_ok_and(|saved| saved.as_deref() == Some(&bytes)))
 }
 
 pub(super) fn clear_terminal(app: &App) {
@@ -196,7 +211,11 @@ pub(super) fn pending(app: &App) -> Response<Body> {
 }
 
 pub(super) fn composer_draft(app: &App) -> Option<String> {
-    let bytes = app.data.read(DRAFT_FILE, DRAFT_BYTES as u64).ok()?.unwrap_or_default();
+    let bytes = app
+        .data
+        .read(DRAFT_FILE, DRAFT_BYTES as u64)
+        .ok()?
+        .unwrap_or_default();
     String::from_utf8(bytes).ok()
 }
 

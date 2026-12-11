@@ -97,7 +97,10 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         child(&root, "compute-v2")?
     };
     let (kind, directory) = match (&native_path, node) {
-        (Some(path), None) => (Kind::NativeStorage, Directory::open(path).map_err(bridge_error)?),
+        (Some(path), None) => (
+            Kind::NativeStorage,
+            Directory::open(path).map_err(bridge_error)?,
+        ),
         (None, Some(node)) => (Kind::Node, node),
         (None, None) => return Err(ApiError::blocked("PROFILE_LAYOUT_UNKNOWN")),
         (Some(_), Some(_)) => return Err(ApiError::blocked("PROFILE_LAYOUT_AMBIGUOUS")),
@@ -113,7 +116,7 @@ pub(in crate::http) fn inspect(selection: Selection) -> ApiResult<ProfilePlan> {
         storage_consent: None,
         evaluation_consent: None,
         paused: None,
-            node_cutover: None,
+        node_cutover: None,
     };
     let key_dir = if kind == Kind::NativeStorage {
         "credentials"
@@ -290,8 +293,16 @@ mod tests {
         fs::create_dir_all(&native).unwrap();
         fs::create_dir_all(&node).unwrap();
         fs::write(native.join(CONFIG), b"corrupt config").unwrap();
-        let select = |source| inspect(Selection { path: root.to_path_buf(), source });
-        assert_eq!(select(None).err().unwrap().code, Some("PROFILE_LAYOUT_AMBIGUOUS"));
+        let select = |source| {
+            inspect(Selection {
+                path: root.to_path_buf(),
+                source,
+            })
+        };
+        assert_eq!(
+            select(None).err().unwrap().code,
+            Some("PROFILE_LAYOUT_AMBIGUOUS")
+        );
         assert!(select(Some(Kind::Node)).unwrap().kind == Kind::Node);
         assert!(select(Some(Kind::NativeStorage)).is_err());
 
@@ -303,12 +314,17 @@ mod tests {
         assert_eq!(plan.writer, "busy_or_inaccessible");
         assert!(plan.verify_path.is_none());
         drop(writer);
-        assert_eq!(select(Some(Kind::NativeStorage)).unwrap().writer, "idle_at_inspection");
+        assert_eq!(
+            select(Some(Kind::NativeStorage)).unwrap().writer,
+            "idle_at_inspection"
+        );
 
         let empty = root.join("empty");
         fs::create_dir(&empty).unwrap();
-        let absent = inspect(Selection { path: empty, source: Some(Kind::NativeStorage) });
+        let absent = inspect(Selection {
+            path: empty,
+            source: Some(Kind::NativeStorage),
+        });
         assert_eq!(absent.err().unwrap().code, Some("PROFILE_LAYOUT_UNKNOWN"));
     }
-
 }

@@ -308,7 +308,11 @@ mod tests {
             replacement.set(current);
         }
         assert!(!budget.get().claim(now + Duration::from_millis(375)));
-        assert!(budget.get().claim(now + Duration::from_millis(260) + CRASH_BURST));
+        assert!(
+            budget
+                .get()
+                .claim(now + Duration::from_millis(260) + CRASH_BURST)
+        );
     }
 
     #[test]

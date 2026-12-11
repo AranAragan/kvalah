@@ -81,22 +81,22 @@ impl Source {
 
 pub(super) fn check_quiescence(directories: &[&Directory]) -> Result<()> {
     for directory in directories {
-            for (name, _) in directory.entries_bounded(super::MAX_OBJECTS)? {
-                if name.starts_with(".kvalah-node-") && name.ends_with(".writer") {
-                    check_node_writer(directory, &name)?;
-                }
-            }
-            match directory.open_file(".kvalah-desktop-writer") {
-                Ok(file) => file.try_lock().map_err(|_| {
-                    fail(
-                        "SOURCE_REQUIRES_QUIESCENCE",
-                        "source has an active Desktop writer",
-                    )
-                })?,
-                Err(error) if error.code == ErrorCode::NotFound => (),
-                Err(error) => return Err(error.into()),
+        for (name, _) in directory.entries_bounded(super::MAX_OBJECTS)? {
+            if name.starts_with(".kvalah-node-") && name.ends_with(".writer") {
+                check_node_writer(directory, &name)?;
             }
         }
+        match directory.open_file(".kvalah-desktop-writer") {
+            Ok(file) => file.try_lock().map_err(|_| {
+                fail(
+                    "SOURCE_REQUIRES_QUIESCENCE",
+                    "source has an active Desktop writer",
+                )
+            })?,
+            Err(error) if error.code == ErrorCode::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(())
 }
 

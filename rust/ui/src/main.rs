@@ -38,7 +38,12 @@ fn fail_lab_recovery_window() -> bool {
         let remaining = counter.load(Ordering::Relaxed);
         remaining > 0
             && counter
-                .compare_exchange(remaining, remaining - 1, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(
+                    remaining,
+                    remaining - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
                 .is_ok()
     }
     #[cfg(not(debug_assertions))]
@@ -326,7 +331,9 @@ async fn launch_service(mut state: State) -> Option<api::Api> {
             return None;
         }
     }
-    if let Ok(document) = connection.get::<Value>("/api/workspace/composer-draft", &[]).await
+    if let Ok(document) = connection
+        .get::<Value>("/api/workspace/composer-draft", &[])
+        .await
         && document["epoch"].as_str() == Some(state.session.peek().epoch.as_str())
     {
         if let Some(draft) = document["draft"].as_str() {

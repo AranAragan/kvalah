@@ -207,7 +207,11 @@ impl Source {
             ledger,
             plan,
             consent_records: state.consents.len(),
-            revoked_records: state.consents.iter().filter(|row| row["revoked_at"].is_number()).count(),
+            revoked_records: state
+                .consents
+                .iter()
+                .filter(|row| row["revoked_at"].is_number())
+                .count(),
         })
     }
 
@@ -427,10 +431,14 @@ pub(super) fn assessment(path: &Path) -> Value {
         let code = error.to_string();
         let verified = matches!(
             code.as_str(),
-            "SOURCE_REQUIRES_QUIESCENCE" | "NODE_DESKTOP_PROFILE_REQUIRED"
-                | "NODE_PROFILE_INCOMPLETE" | "NODE_PROFILE_NOT_READY_FOR_HANDOFF"
-                | "NODE_PROFILE_KEY_MUST_BE_OS_SEALED" | "NODE_PROFILE_OUTBOX_PENDING"
-                | "NODE_PROFILE_OUTBOX_UNKNOWN" | "NODE_PROFILE_IMPORT_ALREADY_FENCED"
+            "SOURCE_REQUIRES_QUIESCENCE"
+                | "NODE_DESKTOP_PROFILE_REQUIRED"
+                | "NODE_PROFILE_INCOMPLETE"
+                | "NODE_PROFILE_NOT_READY_FOR_HANDOFF"
+                | "NODE_PROFILE_KEY_MUST_BE_OS_SEALED"
+                | "NODE_PROFILE_OUTBOX_PENDING"
+                | "NODE_PROFILE_OUTBOX_UNKNOWN"
+                | "NODE_PROFILE_IMPORT_ALREADY_FENCED"
                 | "NATIVE_WORKSPACE_DESTINATION_EXISTS"
         );
         json!({"blocker":if verified { code.as_str() } else { "NODE_PROFILE_UNAVAILABLE" }})
@@ -443,14 +451,18 @@ fn preview(path: &Path) -> io::Result<Value> {
     let fence = read(&source.compute, FENCE, 4096)?
         .map(|bytes| serde_json::from_slice::<Fence>(&bytes))
         .transpose()?;
-    if fence.as_ref().is_some_and(|f| f.format != FORMAT || f.plan != snapshot.plan) {
+    if fence
+        .as_ref()
+        .is_some_and(|f| f.format != FORMAT || f.plan != snapshot.plan)
+    {
         return Err(fail("NODE_PROFILE_IMPORT_ALREADY_FENCED"));
     }
     let target = optional_dir(&source.shell, TARGET)?;
     let phase = match (fence.as_ref(), target) {
         (Some(fence), Some(target)) => {
             let marker: Value = serde_json::from_slice(&required(&target, IMPORT, 512 << 10)?)?;
-            if marker["format"] != FORMAT || marker["plan"] != json!(snapshot.plan)
+            if marker["format"] != FORMAT
+                || marker["plan"] != json!(snapshot.plan)
                 || marker["transaction"] != json!(fence.stage)
             {
                 return Err(fail("NATIVE_WORKSPACE_DESTINATION_EXISTS"));
@@ -463,7 +475,10 @@ fn preview(path: &Path) -> io::Result<Value> {
         (None, None) => "ready_for_bridge",
     };
     let link = &snapshot.enrollment;
-    let daily_usage = snapshot.ledger.days.last_key_value()
+    let daily_usage = snapshot
+        .ledger
+        .days
+        .last_key_value()
         .map(|(day, usage)| json!({"day":day,"usage":usage}));
     Ok(json!({
         "format":FORMAT,"plan":snapshot.plan,"device":link.device,
@@ -481,7 +496,8 @@ pub(super) fn migration_boundary(dir: &Directory) -> io::Result<Option<Value>> {
     let import = read(dir, IMPORT, 512 << 10)?
         .map(|data| serde_json::from_slice::<Value>(&data))
         .transpose()?;
-    Ok(import.filter(|entry| entry["format"] == FORMAT)
+    Ok(import
+        .filter(|entry| entry["format"] == FORMAT)
         .and_then(|entry| entry.get("coordinator_boundary").cloned()))
 }
 

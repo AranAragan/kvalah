@@ -168,19 +168,27 @@ async fn main() -> io::Result<()> {
         return http::serve_local(&data).await;
     }
     if first == "--registered-workspace" {
-        let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;
+        let path = args
+            .next()
+            .ok_or_else(|| io::Error::other("missing registered profile"))?;
         if args.next().is_some() {
             return Err(io::Error::other("unexpected registered workspace argument"));
         }
         return http::serve_registered(Path::new(&path)).await;
     }
-    if first == "--node-compute-profile-plan" || first == "--import-node-compute-profile"
-        || first == "--rollback-node-compute-profile" {
-        let path = args.next().ok_or_else(|| io::Error::other("missing Node Compute profile"))?;
+    if first == "--node-compute-profile-plan"
+        || first == "--import-node-compute-profile"
+        || first == "--rollback-node-compute-profile"
+    {
+        let path = args
+            .next()
+            .ok_or_else(|| io::Error::other("missing Node Compute profile"))?;
         if first == "--node-compute-profile-plan" && args.next().is_none() {
             return http::plan_node_profile(Path::new(&path));
         }
-        let plan = args.next().and_then(|value| value.to_str()?.parse().ok())
+        let plan = args
+            .next()
+            .and_then(|value| value.to_str()?.parse().ok())
             .ok_or_else(|| io::Error::other("missing approved Node profile plan"))?;
         if args.next().is_some() {
             return Err(io::Error::other("unexpected Node profile handoff argument"));
@@ -191,8 +199,13 @@ async fn main() -> io::Result<()> {
         return http::import_node_profile(Path::new(&path), plan).await;
     }
     let discard_preparation = first == "--cancel-registered-preparation";
-    if first == "--registered-profile-plan" || first == "--prepare-registered-workspace" || discard_preparation {
-        let path = args.next().ok_or_else(|| io::Error::other("missing registered profile"))?;
+    if first == "--registered-profile-plan"
+        || first == "--prepare-registered-workspace"
+        || discard_preparation
+    {
+        let path = args
+            .next()
+            .ok_or_else(|| io::Error::other("missing registered profile"))?;
         let preview = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
             Some("storage") => false,
             Some("evaluation-preview") => true,
@@ -202,10 +215,17 @@ async fn main() -> io::Result<()> {
             return http::plan_registered(Path::new(&path), preview);
         }
         if first == "--prepare-registered-workspace" || discard_preparation {
-            let plan = args.next().and_then(|value| value.to_str()?.parse().ok())
+            let plan = args
+                .next()
+                .and_then(|value| value.to_str()?.parse().ok())
                 .ok_or_else(|| io::Error::other("missing approved profile plan"))?;
             if args.next().is_none() {
-                return http::prepare_registered(Path::new(&path), plan, preview, discard_preparation);
+                return http::prepare_registered(
+                    Path::new(&path),
+                    plan,
+                    preview,
+                    discard_preparation,
+                );
             }
         }
         return Err(io::Error::other("unexpected profile handoff argument"));

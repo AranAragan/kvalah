@@ -43,8 +43,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use wire::{Remote, WireResult, invalid, wall_ms};
 pub use wire::verify_profile_boundary;
+use wire::{Remote, WireResult, invalid, wall_ms};
 
 #[derive(Debug)]
 pub enum WorkerError {

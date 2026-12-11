@@ -205,7 +205,8 @@ impl WorkerSigningKey {
             b"KVALAH-WORKSPACE-KEY/1\0".as_slice(),
             scope.as_slice(),
             nonce.as_slice(),
-        ].concat();
+        ]
+        .concat();
         let signature = STANDARD.encode(self.signing.sign(&message).to_bytes());
         expected.verify(&message, &signature)
     }

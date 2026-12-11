@@ -193,12 +193,16 @@ fn report_authority_rejects_missing_and_forged_chat_ids() {
     fs::create_dir(&profile).unwrap();
     let mut tools = ToolWorkspace::new(&root, &profile, &project, json!({})).unwrap();
     let mut owner = json!({"id":"report-owner","project":{"path":project,"existing":true}});
-    tools.prepare(&mut owner, "Audit project", "audit-task").unwrap();
+    tools
+        .prepare(&mut owner, "Audit project", "audit-task")
+        .unwrap();
     let status_path = project.join(".kvalah/STATUS.md");
     let original = fs::read(&status_path).unwrap();
 
     let mut missing = json!({"project":{"path":project,"existing":true}});
-    let error = tools.prepare(&mut missing, "Replace report", "another-task").unwrap_err();
+    let error = tools
+        .prepare(&mut missing, "Replace report", "another-task")
+        .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "Invalid report owner");
     assert!(missing["workflow"]["reportGeneration"].is_null());
@@ -227,7 +231,8 @@ async fn assert_shell_cancellation(block_terminal: bool) {
     let profile = lab.path().join("data");
     fs::create_dir_all(&project).unwrap();
     fs::create_dir(&profile).unwrap();
-    let mut chat = json!({"id":"shell-cancellation","project":{"path":project,"existing":true},"messages":[]});
+    let mut chat =
+        json!({"id":"shell-cancellation","project":{"path":project,"existing":true},"messages":[]});
     let host = Fixture {
         allow: true,
         stop_after_output: true,
@@ -307,7 +312,8 @@ async fn native_tools_mutate_only_after_plan_and_restore_byte_checkpoint() {
     fs::write(project.join(".gitignore"), b"**/private.txt\n").unwrap();
     fs::write(project.join("private.txt"), b"Original ignored").unwrap();
     fs::write(root.join("approved.txt"), b"Authorized by the lab fixture").unwrap();
-    let mut chat = json!({"id":"native-tool-edits","project":{"path":project,"existing":true},"messages":[]});
+    let mut chat =
+        json!({"id":"native-tool-edits","project":{"path":project,"existing":true},"messages":[]});
     let host = Fixture::default();
     let mut tools = ToolWorkspace::new(&root, &profile, &project, json!({"context":8192})).unwrap();
     tools
@@ -932,7 +938,8 @@ async fn batch_edit_rechecks_the_original_hash_before_publishing() {
     fs::write(project.join("simple.txt"), b"\xef\xbb\xbforiginal\r\n").unwrap();
     fs::write(project.join("conflict.txt"), b"original").unwrap();
     let host = Fixture::default();
-    let mut chat = json!({"id":"batch-edit","project":{"path":project,"existing":true},"messages":[]});
+    let mut chat =
+        json!({"id":"batch-edit","project":{"path":project,"existing":true},"messages":[]});
     let mut tools = ToolWorkspace::new(&root, &profile, &project, json!({})).unwrap();
     tools
         .prepare(&mut chat, "Edit the fixture", "task-batch")
