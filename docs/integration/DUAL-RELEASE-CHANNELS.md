@@ -14,4 +14,4 @@
 - `ci.yml` и `workspace-cutover.yml` выполняют сборку и тесты с правами чтения. Тестовые Electron-пакеты не используют публикацию и не поступают в каналы обновления.
 - Установочные пакеты каждой линии сохраняют собственный порядок подписи, версию и формат установки. Для Rust Workspace используется отдельное назначение архива и профиля. [Подпись и профили](../WORKSPACE-RELEASE.md) · [Исторические лицензии](../LICENSING.md)
 
-Проверки правил воспроизводятся командой `node --test test/release-channel.test.mjs`. Проверки старого обновлятора находятся в `test/mac-updater.test.mjs`, `test/updater.test.mjs` и задании macOS packaging smoke. GitHub Actions для интеграции используют новый commit, а публичный ZIP подтверждается по SHA исходного RC24.
+Проверки правил воспроизводятся командой `node --test test/release-channel.test.mjs`. Проверки старого обновлятора находятся в `test/mac-updater.test.mjs`, `test/release.test.mjs` и задании macOS packaging smoke. GitHub Actions для интеграции используют новый commit, а публичный ZIP подтверждается по SHA исходного RC24.
