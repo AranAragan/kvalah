@@ -120,17 +120,19 @@ jobs:
             sudo chown root:root node_modules/electron/dist/chrome-sandbox
             sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
           fi
-      - name: Locked build, style and tests
+      - name: Locked build and style
         id: locked_build
         run: |
           (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
           (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
-          # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
-          (cd rust && cargo test --workspace --locked -- --include-ignored) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
-          (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
           (cd rust && cargo build --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/debug-build.log"
           (cd rust && cargo build --workspace --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/release-build.log"
           (cd rust && cargo build --workspace --examples --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/examples.log"
+      - name: Locked Rust workspace tests
+        run: |
+          # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
+          (cd rust && cargo test --workspace --locked -- --include-ignored) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: Node and Rust fixture replay
         env:
           CTL: ${{ matrix.binary }}
@@ -312,6 +314,7 @@ jobs:
           node --test rust/tests/rust07final/lab-session.test.mjs
           node rust/tests/rust07final/lan-rebind.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/completion-lan-rebind.json"
           node rust/tests/rust07final/rpc-startup-ownership.mjs "$PWD/rust/target/release/kvalah-desktop$ext" "$RUST01_EVIDENCE/rpc-startup-ownership.json"
+      # Exercise the built Desktop even when an independent workspace test fails.
       - name: Native Compute implementation routes over Desktop HTTP
         if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:

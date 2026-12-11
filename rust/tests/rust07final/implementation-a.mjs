@@ -11,13 +11,14 @@ import {tempDir} from '../../../test/helpers.mjs';
 import {eventually,keys} from '../rust04/lab.mjs';
 import {testIdentity,sensors} from '../rust05/worker-lab.mjs';
 import {startNative} from '../rust07completion/http-client.mjs';
+import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 
 const [binary,report,pythonArgument=process.env.KVALAH_COMPUTE_PYTHON]=process.argv.slice(2);
 assert.ok(binary&&report&&pythonArgument);
 process.env.KVALAH_COMPUTE_TEST='1';
 const route='/api/compute/v2/';
 const home=await tempDir('kvalah-implementation-a-');
-const data=path.join(home,'desktop');
+const data=path.join(home,'data');
 const model=path.join(home,'existing-model');
 const assets=path.join(home,'public-fixture-assets');
 const SHA=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -25,6 +26,7 @@ const identity=keys(),worker=testIdentity(),profile='tiny-test-ffa-r4';
 const evidence={status:'FAIL',scope:'isolated Native Rust Desktop, pinned loopback KC2, synthetic CPU/mock',platform:process.platform,
   executable_sha256:SHA(await fs.readFile(binary)),routes:{}};
 let app,oracle;
+const fixtureEnv={KVALAH_NATIVE_COMPUTE_FIXTURE:'1',CUDA_VISIBLE_DEVICES:'-1',KVALAH_ADMISSION_TRACE:'1'};
 const expect=async(id,input,code)=>{
   const reply=await app.api(route+id,input);
   if(code) assert.equal(reply.body.code,code,`${id} ${JSON.stringify(reply.body)}`);
@@ -40,6 +42,30 @@ const active=async()=>eventually(async()=>{
   const view=await get();
   return view.link?.device_state==='active'&&view.worker?.runtime_ready&&view;
 },'signed active Worker heartbeat');
+
+async function waitForPreparation(expectation, description){
+  const trace=evidence.preparation??=[];
+  let previous;
+  return eventually(async()=>{
+    const view=await get();
+    const {phase,status,reason,bytes,total_bytes}=view.preparation??{};
+    const state={expectation,phase,status,reason,bytes,total_bytes,
+      offer_kind:view.download_offer?.kind,offer_bytes:view.download_offer?.bytes,
+      connected:view.link?.connected,registration:view.link?.device_state,
+      worker_state:view.worker?.state,worker_error:view.worker?.last_error,
+      runtime_error:view.worker?.runtime_error,participation:view.participation};
+    const observed=JSON.stringify(state);
+    if(observed!==previous){
+      previous=observed;
+      trace.push({at_ms:Math.round(performance.now()),...state});
+      console.log('PREPARATION',observed);
+    }
+    const offered=status==='blocked'&&reason==='DOWNLOAD_APPROVAL'&&view.download_offer;
+    if(expectation==='offer'?offered:status==='ready') return view;
+    assert.ok(!['blocked','waiting','cancelled'].includes(status),description+' ended at '+observed);
+    return null;
+  },description,60000);
+}
 
 async function planTest(dataset,experimentTag){
   const id=`${dataset.manifest.dataset_id}@${dataset.manifest.revision}`;
@@ -73,7 +99,7 @@ try{
   const fixture={format:'kvalah-desktop-cpu-fixture/1',...identity,worker:{device:worker.device,signer:worker.pkcs8,
     python:path.resolve(pythonArgument),sensors:{...sensors(),idle_s:1000},model_assets:assets}};
   await fs.writeFile(path.join(data,'compute-rust-fixture.json'),JSON.stringify(fixture));
-  app=await startNative(binary,{data,env:{KVALAH_NATIVE_COMPUTE_FIXTURE:'1',CUDA_VISIBLE_DEVICES:'-1'}});
+  app=await startNative(binary,{data,env:fixtureEnv});
   await expect('feature',{enabled:true});
   const first=await expect('lab/start',{port:0});
   const port=first.lab.info.port;
@@ -186,25 +212,42 @@ try{
   assert.equal(cancelled.participation,false);
   proof('onboarding/cancel',{pending_job_cancelled:true,participation_stayed_disabled:true});
   await expect('onboarding/retry',{});
-  const waiting=await eventually(async()=>{
-    const view=await get();
-    return view.download_offer&&view;
-  },'background setup finds a download offer',60000);
+  const waiting=await waitForPreparation('offer','background setup finds a download offer');
   const offer=waiting.download_offer;
   assert.equal(offer.bytes,Buffer.byteLength(config));
   await expect('onboarding/download',{id:offer.id,bytes:offer.bytes+1},'DOWNLOAD_APPROVAL');
-  await expect('onboarding/download',{id:offer.id,bytes:offer.bytes});
-  const prepared=await eventually(async()=>{
-    const view=await get();
-    return view.preparation.status==='ready'&&view;
-  },'background setup installs approved fixture and performs preflight',60000);
+  const owner=await acquireLocalOwnership('model_loading',{env:{
+    ...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:home,
+    KVALAH_RUST_DESKTOP_BINARY:await fs.realpath(binary)
+  }});
+  try{
+    await expect('onboarding/download',{id:offer.id,bytes:offer.bytes});
+    await eventually(async()=>{
+      const view=await get();
+      return view.preparation.phase==='runtime'&&view;
+    },'approved setup reaches runtime while the profile lease is held',3000);
+    await delay(250);
+    const held=await get();
+    const fence=JSON.parse(await fs.readFile(path.join(data,'resource-ownership.json'),'utf8'));
+    evidence.onboarding_contention={preparation:held.preparation,generation:fence.generation,
+      owner:fence.owner,participation:held.participation};
+    assert.equal(fence.generation,owner.generation);
+    assert.equal(fence.owner,'model_loading');
+    assert.equal(held.participation,false);
+    assert.equal(held.preparation.phase,'runtime');
+    assert.equal(held.preparation.status,'running',JSON.stringify(evidence.onboarding_contention));
+  }finally{
+    await owner.release();
+  }
+  const prepared=await waitForPreparation('ready','background setup installs approved fixture and performs preflight');
   assert.equal(await fs.readFile(path.join(data,'models',offer.id,'config.json'),'utf8'),config);
   assert.equal(prepared.preflight.ok,true);
   assert.equal(prepared.participation,true);
-  proof('onboarding/download',{approved_bytes:offer.bytes,hash_verified:SHA(config),wrong_size_refused:true});
+  proof('onboarding/download',{approved_bytes:offer.bytes,hash_verified:SHA(config),wrong_size_refused:true,
+    resumed_after_resource_release:true});
   proof('onboarding/retry',{recovered_after_cancel:true,preflight_and_enable:true});
   await app.stop();app=null;
-  app=await startNative(binary,{data,env:{KVALAH_NATIVE_COMPUTE_FIXTURE:'1',CUDA_VISIBLE_DEVICES:'-1'}});
+  app=await startNative(binary,{data,env:fixtureEnv});
   const reboot=await get();
   assert.equal(reboot.link.device_id,worker.device);
   assert.equal(reboot.preflight.ok,true);
@@ -223,6 +266,9 @@ try{
   }
   evidence.status='PASS';
   evidence.persistent_restart=true;
+}catch(error){
+  evidence.failure=error.message;
+  throw error;
 }finally{
   if(evidence.status!=='PASS') evidence.log=app?.log();
   await fs.writeFile(report,JSON.stringify(evidence,null,2)+'\n');
