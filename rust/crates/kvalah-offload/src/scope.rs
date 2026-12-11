@@ -33,24 +33,20 @@ pub(crate) struct Text {
 impl Scope {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let open = || -> Result<Self> {
-            // Component parsing strips trailing separators and final dot components
-            // before lstat, which would otherwise follow a directory link on Unix.
+            // Resolve the parent of an explicit grant (for example /var on
+            // macOS). Open the granted directory itself without following a
+            // link, even if its entry changes while the parent is being opened.
             let declared = path.components().collect::<PathBuf>();
-            let given = std::fs::symlink_metadata(&declared).map_err(read_error)?;
-            if !given.is_dir() || given.is_symlink() {
-                return Err(Error::InvalidWorkspace);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if given.file_attributes() & 0x400 != 0 {
-                    return Err(Error::InvalidWorkspace);
-                }
-            }
-
-            // Resolve the explicit grant once (e.g. /var -> /private/var on Mac).
-            // Open the canonical components individually without following links.
-            let canonical = std::fs::canonicalize(&declared).map_err(read_error)?;
+            let member = declared.file_name();
+            let parent = if member.is_some() {
+                declared
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+            } else {
+                declared.as_path()
+            };
+            let canonical = std::fs::canonicalize(parent).map_err(read_error)?;
             let mut components = canonical.components().peekable();
             let mut volume = PathBuf::new();
             while matches!(
@@ -70,6 +66,9 @@ impl Scope {
                 let Component::Normal(name) = component else {
                     return Err(Error::InvalidWorkspace);
                 };
+                directory = checked_directory(&directory, Path::new(name), None)?;
+            }
+            if let Some(name) = member {
                 directory = checked_directory(&directory, Path::new(name), None)?;
             }
             let opened = directory.dir_metadata().map_err(read_error)?;
@@ -381,5 +380,16 @@ mod tests {
             Scope::open(&with_slash),
             Err(Error::InvalidWorkspace)
         ));
+    }
+
+    #[test]
+    fn authorized_workspace_can_have_a_symlinked_parent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().join("parent");
+        let workspace = parent.join("workspace");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        assert!(Scope::open(&alias.join("workspace")).is_ok());
     }
 }

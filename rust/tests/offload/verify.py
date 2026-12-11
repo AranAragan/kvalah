@@ -110,7 +110,7 @@ def parity(native, node):
     return passed
 
 
-def security_and_limits(native, legacy, root, outside):
+def security_and_limits(binary, native, legacy, root, outside):
     outside.mkdir()
     (outside / "outside.txt").write_text(OUTSIDE, encoding="utf-8")
     (root / "local.txt").write_text(f'api_key = "{SEALED}"\n', encoding="utf-8")
@@ -132,6 +132,13 @@ def security_and_limits(native, legacy, root, outside):
     with (root / "huge.txt").open("r+b") as file:
         file.truncate(50_000_001)
     try:
+        alias_env = fixture_environment(outside.parent / "root-alias", native=True)
+        for root_arg in (str(link), str(link) + os.sep):
+            outcome = subprocess.run([str(binary), "--workspace", root_arg],
+                                     env=alias_env, input=b"", capture_output=True, timeout=5)
+            assert outcome.returncode == 1 and b"INVALID_WORKSPACE" in outcome.stderr, outcome
+            assert not outcome.stdout and OUTSIDE.encode() not in outcome.stderr, outcome
+
         paths = ["../outside/outside.txt", str(outside / "outside.txt"), ".ENV.Local",
                  "directory-link/outside.txt", "hard-link.txt", "local.txt", "fixture.txt",
                  "bad-utf.txt", "huge.txt", "missing.txt"]
@@ -162,6 +169,7 @@ def security_and_limits(native, legacy, root, outside):
             assert rendered["totalMatches"] > 0 and SEALED not in json.dumps(rendered), rendered
         return {"path_denials":len(expected), "link_kind":"junction" if os.name == "nt" else "symlink",
                 "hardlink":True, "oversize_bytes":50_000_001, "outside_unchanged":True,
+                "root_alias_denials":2,
                 "node_common_path_denials":oracle_denials}
     finally:
         if os.name == "nt":
@@ -347,7 +355,7 @@ def main():
             result["equal_operation_cases"] = parity(native, oracle)
             result["node_malformed_json"] = bad_input(native, oracle)
             result["native_concurrency_and_resources"] = concurrent_and_resources(native)
-            result["workspace_protection"] = security_and_limits(native,oracle,root,base/"outside")
+            result["workspace_protection"] = security_and_limits(args.binary,native,oracle,root,base/"outside")
             make_large(root)
             corpus = native.operation(op="stats",glob="many/**")
             assert corpus["files"] == 6000 and corpus["byExtension"][".rs"]["files"] == 6000 and not corpus["truncated"], corpus
