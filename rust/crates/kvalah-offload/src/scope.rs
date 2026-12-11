@@ -12,6 +12,7 @@ const BLOCK: usize = 64 * 1024;
 pub(crate) struct Scope {
     directory: Dir,
     device: u64,
+    inode: u64,
 }
 
 pub(crate) struct Walk {
@@ -78,9 +79,20 @@ impl Scope {
             Ok(Self {
                 directory,
                 device: opened.dev(),
+                inode: opened.ino(),
             })
         };
         open().map_err(|_| Error::InvalidWorkspace)
+    }
+
+    pub(crate) fn binding(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(b"kvalah-local-offload-workspace/v1");
+        hash.update(self.device.to_le_bytes());
+        hash.update(self.inode.to_le_bytes());
+        crate::operations::hex_digest(&hash.finalize())
     }
 
     pub(crate) fn normalize(&self, input: &str, filter: &SecretFilter) -> Result<String> {

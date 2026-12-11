@@ -338,6 +338,15 @@ jobs:
           node rust/tests/rust07final/implementation-b.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-b.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-c.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-c.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-d.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-d.json" "$KVALAH_RUST02_PYTHON"
+      - name: Native local delegation through Desktop and MCP SDK
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          export KVALAH_TEST_SHA="$RUST01_CANDIDATE"
+          node rust/tests/offload/delegation-sdk.mjs "$bin/kvalah-desktop$ext" "$bin/kvalah-offload-mcp$ext" \
+            "$RUST01_EVIDENCE/delegation-sdk.json"
       - name: Real CPU distributed RPC via three native Desktop processes
         if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:

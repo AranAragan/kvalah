@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {once} from 'node:events';
+import fs from 'node:fs/promises';
+import {createReadStream} from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {Client} from '../../../offload/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
+import {StdioClientTransport} from '../../../offload/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
+import {createOffload} from '../../../offload/compute/offload.mjs';
+import {createFileReader} from '../../../offload/compute/files.mjs';
+import {openaiProvider} from '../../../offload/compute/providers-lite.mjs';
+import {createPolicy} from '../../../offload/compute/policy.mjs';
+import {heuristicTokens} from '../../../offload/compute/tokens.mjs';
+import {startNative} from '../rust07completion/http-client.mjs';
+import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
+
+const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
+assert.ok(desktop&&mcp&&engine&&weights&&report);
+async function sha(file){
+  const hash=createHash('sha256');
+  for await(const bytes of createReadStream(file))hash.update(bytes);
+  return hash.digest('hex');
+}
+const modelSha='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
+const free=os.freemem();
+const record={
+  status:'FAIL',source:process.env.KVALAH_TEST_SHA??null,platform:process.platform,arch:process.arch,
+  kind:'physical CPU llama.cpp and Qwen2.5 0.5B with a synthetic information extraction corpus',
+  cloudTelemetry:'NOT_MEASURED',energy:'NOT_MEASURED',processPeakRss:'NOT_MEASURED',
+  memoryBeforeBytes:free,attempts:[],
+  baseline:'Unmodified Node Offload with the same local model, task, corpus and configured budget.',
+};
+const temp=await fs.realpath(os.tmpdir());
+const root=await fs.mkdtemp(path.join(temp,'kvalah-physical-delegation-'));
+const ws=path.join(root,'workspace');
+const data=path.join(root,'data');
+const alias='offload-qwen-lab';
+const context=4096;
+const output=192;
+let child, childExit, app, client, ready;
+let engineLog='';
+
+async function port(){
+  const listener=net.createServer();
+  listener.listen(0,'127.0.0.1');
+  await once(listener,'listening');
+  const port=listener.address().port;
+  await new Promise(resolve=>listener.close(resolve));
+  return port;
+}
+
+const cases=[
+  {id:'short',strategy:'direct',path:'short.txt',fact:'violet',expected:'Record K-17 points to the colour violet.',padding:3,
+    instruction:'Which colour is associated with record K-17? Provide one finding quoting an intact source line with its path.'},
+  {id:'focused',strategy:'retrieve',path:'focused.txt',fact:'copper',expected:'Inventory item F-21 is made of copper.',padding:48,
+    query:'F-21 inventory item material',instruction:'Identify the material of item F-21 and cite one exact source line.'},
+  {id:'ordered-log',strategy:'map-reduce',path:'events.txt',fact:'accepted',expected:'Batch Z-73 finished with status accepted.',padding:55,
+    instruction:'Report the final status of batch Z-73. Include a finding with the exact source line and its path.'},
+];
+
+async function invoke(which, test, oracle, perf) {
+  const input={kind:test.id==='ordered-log'?'logs':'review',instruction:test.instruction,
+    paths:[test.path],strategy:test.strategy,...(test.query?{query:test.query}:{})};
+  const text=await fs.readFile(path.join(ws,test.path),'utf8');
+  const start=performance.now();
+  const samples=[];
+  perf.current=samples;
+  const attempt={case:test.id,implementation:which,order:record.attempts.length+1,
+    sourceSha:createHash('sha256').update(text).digest('hex'),sourceBytes:Buffer.byteLength(text),
+    configuredContext:context,configuredOutputTokens:output};
+  try{
+    const result=which==='rust'
+      ? await client.callTool({name:'kvalah_delegate',arguments:input},undefined,{timeout:120000})
+      : await oracle.delegate(input);
+    if(result.isError)throw Object.assign(Error('Native tool rejection'),{code:result.structuredContent?.error?.code});
+    const value=which==='rust'?result.structuredContent:result;
+    assert.ok(value?.summary);
+    const checks=value.findings??[];
+    const quote=checks.some(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
+    const fact=value.summary.toLowerCase().includes(test.fact)||checks.some(item=>item.text.toLowerCase().includes(test.fact));
+    const onWire=JSON.stringify(which==='rust'?result:value);
+    Object.assign(attempt,{status:'completed',fact,quote,passed:fact&&quote,wallMs:Math.round((performance.now()-start)*100)/100,
+      coverage:value.coverage?.sourceCoverage,tokens:value.localTokens,
+      providerTimings:which==='rust'?value.providerCalls:samples,
+      estimated:{rawSourceInput:heuristicTokens(text),mcpArguments:heuristicTokens(JSON.stringify(input)),
+        toolResponse:heuristicTokens(onWire)},response:value});
+  }catch(error){
+    Object.assign(attempt,{status:'failed',code:error.code??error.name,wallMs:Math.round((performance.now()-start)*100)/100});
+  }finally{
+    record.attempts.push(attempt);
+    await fs.writeFile(report,JSON.stringify(record,null,2)+'\n');
+  }
+}
+
+try{
+  if(free < 2.5*1024**3){
+    record.status='BLOCKED';
+    record.blocker='Initial free-memory check is below the isolated CPU lab minimum of 2.5 GiB.';
+  }else{
+    const actualModel=await sha(weights);
+    assert.equal(actualModel,modelSha,'The official model digest differs');
+    record.modelSha256=actualModel;
+    record.engineSha256=await sha(engine);
+    record.desktopSha256=await sha(desktop);
+    record.mcpSha256=await sha(mcp);
+    await Promise.all([fs.mkdir(ws),fs.mkdir(data)]);
+    for(const test of cases){
+      const line='Routine telemetry with no status change. An unrelated record remains pending.\n';
+      await fs.writeFile(path.join(ws,test.path),line.repeat(test.padding)+test.expected+'\n');
+    }
+    const endpoint='http://127.0.0.1:'+await port();
+    child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
+      '-c',String(context),'-ngl','0','-np','1','-t','2','--alias',alias,'--jinja'],
+      {env:{...process.env,CUDA_VISIBLE_DEVICES:'-1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+    childExit=once(child,'exit');
+    childExit.catch(()=>{});
+    const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
+    child.stderr.on('data',retain);
+    child.stdout.on('data',retain);
+    const deadline=performance.now()+25000;
+    let healthy=false;
+    while(performance.now()<deadline&&child.exitCode===null){
+      healthy=await fetch(endpoint+'/health',{signal:AbortSignal.timeout(1000)}).then(r=>r.ok,()=>false);
+      if(healthy)break;
+      await sleep(150);
+    }
+    assert.ok(healthy,'Pinned CPU server did not become healthy');
+    await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
+      provider:'openai',baseUrl:endpoint+'/v1',model:alias,context,
+    }));
+    app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
+      KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
+      KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',
+    }});
+    client=new Client({name:'physical-offload-lab',version:'1.0.0'});
+    await client.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],
+      env:{PATH:'',KVALAH_NATIVE_OFFLOAD:'1',KVALAH_OFFLOAD_ENDPOINT:ready.origin,
+        KVALAH_OFFLOAD_TOKEN:ready.token,KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'115000',KVALAH_SECRET_DENY:''},
+      stderr:'pipe'}));
+    const upstream=openaiProvider(endpoint+'/v1','',{localOnly:true});
+    const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,
+      KVALAH_RUST_DESKTOP_BINARY:desktop};
+    const provider={...upstream,async *chat(request){
+      const lease=await acquireLocalOwnership('offload',{signal:request.signal,env});
+      let terminal=false;
+      try{
+        for await(const event of upstream.chat(request)){
+          if(event.type==='done')terminal=true;
+          yield event;
+        }
+      }finally{
+        if(terminal)await lease.release();
+        else await lease.quarantine();
+      }
+    }};
+    const perf={current:[],observe(_node,stats){this.current.push(stats);}};
+    const oracle=createOffload({provider,model:alias,ctxTokens:context,maxTokens:output,
+      readFiles:createFileReader({root:ws}),policy:createPolicy({mode:'block'}),perf,temperature:0,
+      scheduler:{async run(call){return {value:await call(provider,alias,{id:'physical-cpu'})};}}});
+    for(const [index,test] of cases.entries()){
+      for(const which of index%2===0?['rust','node']:['node','rust']){
+        await invoke(which,test,oracle,perf);
+      }
+    }
+    record.quality={rust:record.attempts.filter(a=>a.implementation==='rust'&&a.passed).length,
+      node:record.attempts.filter(a=>a.implementation==='node'&&a.passed).length,
+      expected:cases.length};
+    record.status=record.quality.rust===cases.length?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
+      ?'PARTIAL':'BLOCKED';
+  }
+}catch(error){
+  record.blocker=error.message;
+}finally{
+  await client?.close().catch(()=>{});
+  await app?.stop().catch(error=>{record.desktopShutdownError=error.message;});
+  if(child&&child.exitCode===null){
+    child.kill();
+    await childExit.catch(()=>{});
+  }
+  record.engineLog=engineLog.replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]');
+  await fs.writeFile(report,JSON.stringify(record,null,2)+'\n');
+  const resolved=await fs.realpath(root);
+  assert.equal(path.dirname(resolved),temp);
+  assert(path.basename(resolved).startsWith('kvalah-physical-delegation-'));
+  await fs.rm(resolved,{recursive:true,force:true,maxRetries:5});
+}
+console.log(JSON.stringify({status:record.status,quality:record.quality??null,blocker:record.blocker??null,
+  attempts:record.attempts.map(({case:id,implementation,status,code,wallMs,fact,quote,tokens})=>
+    ({id,implementation,status,code,wallMs,fact,quote,tokens}))}));
+if(record.status!=='PASS')process.exitCode=1;

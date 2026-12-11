@@ -606,7 +606,12 @@ impl LocalContext {
         self
     }
 
-    fn admit(&self, governor: &mut Governor, started: Instant, phase: Phase) -> ApiResult<()> {
+    pub(super) fn admit(
+        &self,
+        governor: &mut Governor,
+        started: Instant,
+        phase: Phase,
+    ) -> ApiResult<()> {
         let sample = self.sample();
         let (decision, diagnostics) = apply_admission_sample(
             governor,

@@ -1,4 +1,5 @@
-use crate::{Settings, payload};
+use crate::{Settings, delegated, payload};
+use kvalah_offload::delegation::Failure;
 use kvalah_offload::{Control, Error, OPERATIONS, Request};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -55,9 +56,14 @@ struct ToolCall {
     _meta: Option<Map<String, Value>>,
 }
 
+enum Work {
+    Compute(Request),
+    Delegated(delegated::RequestKind, Value),
+}
+
 struct Job {
     id: Id,
-    request: Request,
+    request: Work,
     control: Control,
 }
 
@@ -79,6 +85,7 @@ struct Session {
     mode: payload::Mode,
     max_chars: usize,
     jobs: SyncSender<Job>,
+    delegation_timeout: Option<Duration>,
 }
 
 pub(crate) fn serve(settings: Settings) -> io::Result<()> {
@@ -87,7 +94,9 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         payload: mode,
         max_chars,
         timeout,
+        delegated,
     } = settings;
+    let delegation_timeout = delegated.as_ref().map(|bridge| bridge.timeout);
     let (events, incoming) = mpsc::sync_channel(8);
     let (jobs, work) = mpsc::sync_channel::<Job>(MAX_PENDING);
     let results = events.clone();
@@ -95,12 +104,20 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         .name("offload-cpu".into())
         .spawn(move || {
             while let Ok(job) = work.recv() {
-                let result = workspace
-                    .execute(job.request, &job.control)
-                    .map(|value| payload::success(value, mode, max_chars));
-                let value = match result.and_then(|value| job.control.check().map(|()| value)) {
-                    Ok(value) => value,
-                    Err(err) => tool_error(err),
+                let result = match job.request {
+                    Work::Compute(request) => workspace
+                        .execute(request, &job.control)
+                        .map_err(Failure::from),
+                    Work::Delegated(kind, args) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| kind.run(bridge, &workspace, args, &job.control)),
+                };
+                let value = match result
+                    .and_then(|value| job.control.check().map(|()| value).map_err(Failure::from))
+                {
+                    Ok(value) => payload::success(value, mode, max_chars),
+                    Err(err) => payload::failure(err.code(), err.message()),
                 };
                 if results.send(Event::Finished(job.id, value)).is_err() {
                     break;
@@ -133,6 +150,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         mode,
         max_chars,
         jobs,
+        delegation_timeout,
     };
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
@@ -229,7 +247,7 @@ impl Session {
             ));
         }
         match method {
-            "tools/list" => Some(success(id, tools())),
+            "tools/list" => Some(success(id, tools(self.delegation_timeout.is_some()))),
             "tools/call" => self.call(id, params),
             _ => Some(rpc_error(Some(id), -32601, "Unknown MCP method.")),
         }
@@ -264,7 +282,11 @@ impl Session {
                 "capabilities":{"tools":{}},
                 "serverInfo":{"name":"kvalah-offload-mcp","title":"Kvalah Compute Offload (Rust)",
                               "version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Read-only deterministic workspace tools. All eight deterministic operations run locally on the CPU."
+                "instructions":if self.delegation_timeout.is_some() {
+                    "Read-only deterministic tools and opt-in local model drafts. Verify any model draft before acting."
+                } else {
+                    "Read-only deterministic workspace tools. All eight deterministic operations run locally on the CPU."
+                }
             }),
         )
     }
@@ -281,23 +303,32 @@ impl Session {
             None => return Some(rpc_error(Some(id), -32602, "Invalid tool parameters.")),
         };
         let arguments = call.arguments.unwrap_or_default();
-        match call.name.as_str() {
-            "kvalah_status" => {
-                let result = if arguments.is_empty() {
-                    payload::success(self.status(), self.mode, self.max_chars)
-                } else {
-                    tool_error(Error::InvalidArguments)
-                };
-                return Some(success(id, result));
-            }
-            "kvalah_compute" => (),
-            _ => return Some(rpc_error(Some(id), -32602, "Unknown tool.")),
+        if call.name == "kvalah_status" {
+            let result = if arguments.is_empty() {
+                payload::success(self.status(), self.mode, self.max_chars)
+            } else {
+                tool_error(Error::InvalidArguments)
+            };
+            return Some(success(id, result));
         }
-        let request = match Request::parse(Value::Object(arguments)) {
-            Ok(request) => request,
-            Err(err) => return Some(success(id, tool_error(err))),
+        let (request, control) = if call.name == "kvalah_compute" {
+            let request = match Request::parse(Value::Object(arguments)) {
+                Ok(request) => request,
+                Err(err) => return Some(success(id, tool_error(err))),
+            };
+            (Work::Compute(request), Control::new(self.timeout))
+        } else {
+            let (Some(timeout), Some(kind)) = (
+                self.delegation_timeout,
+                delegated::RequestKind::from_name(&call.name),
+            ) else {
+                return Some(rpc_error(Some(id), -32602, "Unknown tool."));
+            };
+            (
+                Work::Delegated(kind, Value::Object(arguments)),
+                Control::for_delegation(timeout),
+            )
         };
-        let control = Control::new(self.timeout);
         if self.pending.len() >= MAX_PENDING
             || self
                 .jobs
@@ -330,7 +361,7 @@ impl Session {
                 "approximate":{"engine":"line-patterns","languages":["python","rust","go","java","kotlin","csharp"]},
                 "references":"textual","typeResolved":false,"graph":"workspace-static"
             },
-            "capabilities":{"stdio":true,"cancellation":true,"localModel":false,
+            "capabilities":{"stdio":true,"cancellation":true,"localModel":self.delegation_timeout.is_some(),
                             "computeService":false,"shell":false},
             "limits":{"activeCpu":1,"pending":MAX_PENDING,"requestBytes":MAX_FRAME_BYTES,
                       "payloadMode":self.mode.name(),"payloadChars":self.max_chars,
@@ -361,11 +392,11 @@ fn rpc_error(id: Option<&Id>, code: i32, message: &'static str) -> Value {
     json!({"jsonrpc":"2.0","id":id.map(Id::value),"error":{"code":code,"message":message}})
 }
 
-fn tools() -> Value {
+fn tools(with_delegation: bool) -> Value {
     let annotations = json!({
         "readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false
     });
-    json!({"tools":[
+    let mut definition = json!({"tools":[
         {"name":"kvalah_status","title":"Kvalah: status",
          "description":"Capabilities and limits of the native read-only workspace server.",
          "annotations":annotations,
@@ -388,7 +419,14 @@ fn tools() -> Value {
                 "paths":{"type":"array","items":{"type":"string"},"maxItems":kvalah_offload::MAX_PATHS},
                 "maxResults":{"type":"integer","minimum":1,"maximum":5000}
              }}}
-    ]})
+    ]});
+    if with_delegation {
+        definition["tools"]
+            .as_array_mut()
+            .expect("tool schema array")
+            .extend(delegated::tools());
+    }
+    definition
 }
 
 fn read_frame(input: &mut impl BufRead) -> io::Result<Option<Frame>> {

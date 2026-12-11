@@ -207,16 +207,31 @@ fn line_breaks(text: &str) -> usize {
 }
 
 impl Workspace {
-    pub fn prepare_delegation(&self, task: Task, control: &Control) -> Result<PreparedTask> {
-        control.check()?;
+    /// Local workspace identity. Transport authentication remains required.
+    pub fn delegation_scope(&self) -> String {
+        self.scope.binding()
+    }
+
+    pub fn check_delegation_input(&self, task: &Task) -> Result<()> {
         self.require_delegation_text(&task.instruction)?;
+        self.require_delegation_text(&task.context)?;
         if let Some(query) = &task.query {
             self.require_delegation_text(query)?;
         }
+        if let Some(paths) = &task.paths {
+            for path in paths {
+                self.scope.normalize(path, &self.filter)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_delegation(&self, task: Task, control: &Control) -> Result<PreparedTask> {
+        control.check()?;
+        self.check_delegation_input(&task)?;
         let mut sources = Vec::new();
         let mut remaining = MAX_INPUT_BYTES;
         if !task.context.trim().is_empty() {
-            self.require_delegation_text(&task.context)?;
             remaining -= task.context.len();
             sources.push(Source::new(None, task.context, None));
         }

@@ -471,6 +471,7 @@ pub(super) async fn execute(
 ) -> Result<Value> {
     let budget = Budget::new(budget.context_tokens, budget.output_tokens)?;
     control.check()?;
+    work.require_delegation_text(model.name())?;
     let whole: Vec<_> = task
         .sources
         .iter()

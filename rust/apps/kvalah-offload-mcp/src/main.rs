@@ -1,3 +1,4 @@
+mod delegated;
 mod payload;
 mod wire;
 
@@ -17,6 +18,7 @@ struct Settings {
     payload: Mode,
     max_chars: usize,
     timeout: Duration,
+    delegated: Option<delegated::Bridge>,
 }
 
 impl Settings {
@@ -61,6 +63,7 @@ impl Settings {
             payload,
             max_chars,
             timeout: Duration::from_millis(timeout_ms as u64),
+            delegated: delegated::Bridge::load()?,
         })
     }
 }
