@@ -44,6 +44,8 @@
 
 Для исправления обновлены записи только четырёх пакетов. Три составляющие serde используют доступную 1.0.228, а serde_json в основном workspace поднят до 1.0.157. Версии и контрольные суммы сверены с crates.io, существующая политика cargo-deny сохранена. [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) · [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) · [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)
 
+После обновления зависимостей аудит прошёл. В Linux основной Cargo workspace дал 250 PASS, 0 FAIL, 1 IGNORE. Исторический Node oracle и Rust ответили побайтно одинаково на 91 случай и в debug, и в release. Итоговый gate остановился из-за единственной синтетической HTTPS-фикстуры, которую обычный Cargo-прогон считает пропущенной, поскольку она требует Node. Hosted job уже устанавливает Node, поэтому полный набор включает эту фикстуру через --include-ignored. Проверка нулевого числа пропусков и критерий 91/91 сохранены. Отдельный адресный запуск той же фикстуры на физическом Mac прошёл за 4,80 с с Node 24.20.0. [Журнал e671bad](https://github.com/AranAragan/kvalah/actions/runs/48703972553/job/149710320060)
+
 Формат обоих Cargo workspace проверен закреплённым Rust 1.100.1 на физическом Mac после исправления. Точные итоги повторной Hosted-приёмки, включая сборки, dependency audit и differential replay, привязаны к текущему SHA в разделе Checks [Draft PR №6](https://github.com/AranAragan/kvalah/pull/6/checks).
 
 ## Доступность компонентов

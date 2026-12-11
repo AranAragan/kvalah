@@ -124,7 +124,8 @@ jobs:
         run: |
           (cd rust && cargo fmt --all -- --check && echo 'cargo fmt PASS') 2>&1 | tee "$RUST01_EVIDENCE/fmt.log"
           (cd rust && cargo clippy --workspace --all-targets --locked -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/clippy.log"
-          (cd rust && cargo test --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
+          (cd rust && cargo test --workspace --locked -- --include-ignored) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
           (cd rust && cargo build --workspace --locked) 2>&1 | tee "$RUST01_EVIDENCE/debug-build.log"
           (cd rust && cargo build --workspace --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/release-build.log"
