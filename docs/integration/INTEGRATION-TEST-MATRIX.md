@@ -46,6 +46,10 @@
 
 После обновления зависимостей аудит прошёл. В Linux основной Cargo workspace дал 250 PASS, 0 FAIL, 1 IGNORE. Исторический Node oracle и Rust ответили побайтно одинаково на 91 случай и в debug, и в release. Итоговый gate остановился из-за единственной синтетической HTTPS-фикстуры, которую обычный Cargo-прогон считает пропущенной, поскольку она требует Node. Hosted job уже устанавливает Node, поэтому полный набор включает эту фикстуру через --include-ignored. Проверка нулевого числа пропусков и критерий 91/91 сохранены. Отдельный адресный запуск той же фикстуры на физическом Mac прошёл за 4,80 с с Node 24.20.0. [Журнал e671bad](https://github.com/AranAragan/kvalah/actions/runs/48703972553/job/149710320060)
 
+На 0eb848b целевой CI Windows, macOS и Linux и оба Node/Electron workflow прошли. В расширенном Rust workflow Linux и macOS получили 251 PASS, а Windows 258 PASS. Все три платформы подтвердили 91/91 побайтных совпадений с Node в debug и release, без пропусков в общем Rust-наборе. Windows также прошёл Native Compute через Desktop HTTP, а этап распределённого CPU RPC остановился с кодом 127. На раннере отсутствовал unzip, хотя контрольные суммы ZIP и модели уже совпали. [Целевой CI](https://github.com/AranAragan/kvalah/actions/runs/48706599129) · [Расширенный Windows workflow](https://github.com/AranAragan/kvalah/actions/runs/48706605209/job/149719257967)
+
+Тот же ZIP проверен и распакован на Windows через установленный Python. Workflow использует этот способ для Windows и сохраняет SHA-256 до распаковки. Лимит всего Windows job увеличен с 60 до 80 минут. Раннер достиг RPC примерно через 58 минут до отдельной холодной сборки и тестов MSRV. Дедлайны отдельных проверок и лимит macOS/Linux сохранены.
+
 Формат обоих Cargo workspace проверен закреплённым Rust 1.100.1 на физическом Mac после исправления. Точные итоги повторной Hosted-приёмки, включая сборки, dependency audit и differential replay, привязаны к текущему SHA в разделе Checks [Draft PR №6](https://github.com/AranAragan/kvalah/pull/6/checks).
 
 ## Доступность компонентов

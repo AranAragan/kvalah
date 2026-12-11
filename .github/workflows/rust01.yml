@@ -35,7 +35,8 @@ jobs:
             binary: kvalah-ctl
             node_arch: x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Windows reached the RPC smoke near minute 58, before the cold MSRV build.
+    timeout-minutes: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 80 || 60 }}
     defaults:
       run:
         shell: bash
@@ -366,7 +367,11 @@ jobs:
             -o "$fixture/stories260K.gguf"
           verify_digest "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d" "$fixture/stories260K.gguf"
           mkdir "$fixture/engine"
-          if [ "$RUNNER_OS" = Windows ]; then unzip -q "$fixture/$archive" -d "$fixture/engine"; else tar -xzf "$fixture/$archive" -C "$fixture/engine"; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$KVALAH_RUST02_PYTHON" -m zipfile -e "$fixture/$archive" "$fixture/engine"
+          else
+            tar -xzf "$fixture/$archive" -C "$fixture/engine"
+          fi
           executable="$(find "$fixture/engine" -type f -name "llama-server$ext" -print -quit)"
           test -n "$executable"
           archive_for_install="$fixture/$archive"
