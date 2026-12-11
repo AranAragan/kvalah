@@ -2,7 +2,7 @@
 
 Статус полноты реализации `RUST_OFFLOAD_L2_PARTIAL` применяется к синтаксическому покрытию и точности графа. Все восемь операций доступны через Rust MCP.
 
-- TypeScript `in out` в `types.ts` даёт частичный синтаксический результат. Видимые узлы сопровождаются `complete=false` и диагностикой, диапазон задан в UTF-16. [Синтаксис TypeScript](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-7#optional-variance-annotations-for-type-parameters) · [Tree-sitter issue](https://github.com/tree-sitter/tree-sitter-typescript/issues/370)
+- TypeScript `in out` в `src/compiler/transformers/utilities.ts` даёт частичный синтаксический результат. Видимые узлы сопровождаются `complete=false` и диагностикой, диапазон задан в UTF-16. [Синтаксис TypeScript](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-7#optional-variance-annotations-for-type-parameters) · [Tree-sitter issue](https://github.com/tree-sitter/tree-sitter-typescript/issues/370)
 - 12 файлов исходного корпуса исключает SecretFilter. Ещё один файл превышает применяемый предел размера. Поэтому 63/77 и 63/64 отвечают на разные вопросы и сохраняются отдельными метриками.
 - `references` возвращает текстовые совпадения. `deps` отмечает динамические импорты, неизвестные относительные пути и конфигурацию, которую парсер не может полностью оценить. [Контракт и ограничения](RUST-OFFLOAD-02-PARITY.md)
 - AST-кэш между запросами остаётся отдельной задачей. Результаты при разном объёме обработки и при разном состоянии кэша сохраняются отдельными измерениями.
