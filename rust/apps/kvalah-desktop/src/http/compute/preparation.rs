@@ -859,6 +859,71 @@ fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
     assert_eq!(std::fs::read(fence).unwrap(), durable);
 }
 
+#[cfg(test)]
+#[test]
+fn preparation_rechecks_governor_after_waiting_for_ownership() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
+    let (sampled, initial_sample) = mpsc::channel();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let sampler_calls = samples.clone();
+    let policy = Policy {
+        only_idle: false,
+        only_ac: true,
+        pause_on_games: false,
+        pause_on_local_ai: false,
+        ..Policy::default()
+    };
+    let reserve = policy.ram_reserve_bytes();
+    let context = LocalContext {
+        path: dir.path().to_path_buf(),
+        root: dir.path().to_path_buf(),
+        version: String::new(),
+        policy,
+        sampler: Arc::new(move || {
+            let first = sampler_calls.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                sampled.send(()).unwrap();
+            }
+            Ok(Sensors {
+                ram_available_bytes: Some(if first { reserve + 1 } else { reserve - 1 }),
+                ram_observed_at: Some(moment(Instant::now()).wall_ms),
+                on_battery: Some(false),
+                ..Sensors::default()
+            })
+        }),
+        sensor_source: "fixture",
+        test: true,
+        paused: false,
+        resource_wait: Duration::ZERO,
+    }
+    .for_background_setup();
+
+    let result = std::thread::scope(|scope| {
+        let preparation = scope.spawn(|| {
+            context.begin_local_work(Workload::ModelLoading, true, &CancellationToken::new())
+        });
+        initial_sample.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Keep ownership through the first polling interval after admission.
+        std::thread::sleep(Duration::from_millis(125));
+        owner.quiesced().unwrap();
+        preparation.join().unwrap()
+    });
+    let error = result
+        .err()
+        .expect("the changed memory sample must deny the work");
+    assert!(error.detail.unwrap().contains("LowMemory"));
+    assert_eq!(samples.load(Ordering::SeqCst), 2);
+    // Admission denial after acquisition must return the lease normally.
+    Lease::take(dir.path(), Workload::ModelLoading)
+        .unwrap()
+        .quiesced()
+        .unwrap();
+}
+
 pub(super) async fn run_local<T: Send + 'static>(
     context: LocalContext,
     config: PythonConfig,

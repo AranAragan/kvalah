@@ -1,6 +1,6 @@
 # RUST-OFFLOAD-02 — архитектура
 
-Работа ведётся в `codex/rust-offload-02` от `1b51149d04dd6a04fa9c84cd05942a08dc533086`, вершины Draft PR №7. На момент выбора базы `main` указывал на `2cb5f0607547f4da5b47dffdd1ea3c984d1cf9cc`, а проверенная реализация L1 `e09ad6ae9f01aecc179c9ad11fa7868c93bd10e8` находилась в ветке PR №7. L2 образует последовательный Draft PR в `feature/rust-offload-mcp-01`. [PR №7](https://github.com/AranAragan/kvalah/pull/7)
+Работа над L2 началась в `codex/rust-offload-02` от `1b51149d04dd6a04fa9c84cd05942a08dc533086`, прежней вершины PR №7. После слияния L1 ветка L2 интегрирована с `main` `db8d9134e30e6092578971aeddb91c127f3c1ab1`. Новая база PR №8 включает исправления Native Compute HTTP. [Интеграция L2](RUST-OFFLOAD-02-INTEGRATION.md) · [PR №8](https://github.com/AranAragan/kvalah/pull/8)
 
 `kvalah-offload-mcp` объявляет восемь операций. `outline`, `symbols` и `deps` получают синтаксические данные из Tree-sitter с закреплёнными грамматиками JavaScript/JSX и TypeScript/TSX. На момент выбора проверенные выпуски Oxc требовали более новой версии Rust. Tree-sitter предоставляет callback, который позволяет применять существующий дедлайн и отмену во время парсинга. Сгенерированные грамматики и парсер компилируются в нативный бинарник. [Tree-sitter ParseOptions](https://docs.rs/tree-sitter/0.26.11/tree_sitter/struct.ParseOptions.html) [Oxc Cargo metadata](https://docs.rs/crate/oxc_parser/0.152.0/source/Cargo.toml)
 
