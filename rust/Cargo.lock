@@ -1216,6 +1216,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvalah-offload"
+version = "0.1.0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "kvalah-offload-mcp"
+version = "0.1.0"
+dependencies = [
+ "kvalah-offload",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kvalah-platform"
 version = "0.1.0"
 dependencies = [

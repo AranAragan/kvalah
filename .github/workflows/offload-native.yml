@@ -1,0 +1,91 @@
+name: Native Offload MCP L1
+
+on:
+  push:
+    branches: [feature/rust-offload-mcp-01]
+    paths:
+      - '.github/workflows/offload-native.yml'
+      - 'rust/apps/kvalah-offload-mcp/**'
+      - 'rust/crates/kvalah-offload/**'
+      - 'rust/tests/offload/**'
+      - 'rust/Cargo.lock'
+  pull_request:
+    paths:
+      - '.github/workflows/offload-native.yml'
+      - 'rust/apps/kvalah-offload-mcp/**'
+      - 'rust/crates/kvalah-offload/**'
+      - 'rust/tests/offload/**'
+      - 'rust/Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offload-native-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OFFLOAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  offload:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.OFFLOAD_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+          cache: npm
+          cache-dependency-path: offload/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install test oracle and pinned tools
+        run: |
+          test "$(git rev-parse HEAD)" = "$OFFLOAD_SHA"
+          npm ci --prefix offload --ignore-scripts --no-audit --no-fund
+          python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Format, Clippy and native tests
+        run: |
+          cargo +1.100.1 fmt --manifest-path rust/Cargo.toml -p kvalah-offload -p kvalah-offload-mcp -- --check
+          cargo +1.100.1 clippy --locked --manifest-path rust/Cargo.toml -p kvalah-offload -p kvalah-offload-mcp --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-offload -p kvalah-offload-mcp
+      - name: Check minimal Rust version
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp
+      - name: Native stdio acceptance and paired performance
+        run: |
+          cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp
+          binary=rust/target/release/kvalah-offload-mcp
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          evidence=rust/target/offload-l1-evidence
+          mkdir -p "$evidence"
+          printf '%s\n' "$OFFLOAD_SHA" > "$evidence/source-sha.txt"
+          node rust/tests/offload/sdk-smoke.mjs "$binary" | tee "$evidence/sdk-smoke.json"
+          python -X utf8 -B rust/tests/offload/verify.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/verification.json"
+          python -X utf8 -B rust/tests/offload/benchmark.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/benchmark.json"
+          cp "$binary" "$evidence/"
+          git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: offload-l1-${{ matrix.os }}-${{ env.OFFLOAD_SHA }}
+          path: rust/target/offload-l1-evidence/
+          if-no-files-found: warn
+          retention-days: 7
