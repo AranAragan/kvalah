@@ -1,8 +1,11 @@
 //! Workspace-scoped, deterministic Offload operations. No process or model runtime.
 
+mod dependency_graph;
 mod filter;
+mod intelligence;
 mod operations;
 mod scope;
+mod syntax;
 
 use filter::SecretFilter;
 use scope::Scope;
@@ -16,7 +19,20 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-pub const OPERATIONS: [&str; 4] = ["search", "hash", "stats", "todo"];
+pub use dependency_graph::MAX_GRAPH_IMPORTS;
+pub use intelligence::MAX_INDEXED_FILES;
+pub use syntax::{AST_FILE_BYTES, AST_ITEM_LIMIT, AST_NODE_LIMIT};
+
+pub const OPERATIONS: [&str; 8] = [
+    "search",
+    "outline",
+    "symbols",
+    "references",
+    "deps",
+    "hash",
+    "stats",
+    "todo",
+];
 pub const MAX_PATHS: usize = 2_000;
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_ENTRIES: usize = 200_000;
@@ -41,6 +57,7 @@ pub enum Error {
     Binary,
     Sensitive,
     ReadFailed,
+    ParseFailed,
     Budget,
     Cancelled,
     Deadline,
@@ -63,6 +80,7 @@ impl Error {
             Self::Binary => "NON_TEXT_FILE",
             Self::Sensitive => "SENSITIVE_CONTENT",
             Self::ReadFailed => "READ_FAILED",
+            Self::ParseFailed => "PARSE_FAILED",
             Self::Budget => "READ_BUDGET_EXCEEDED",
             Self::Cancelled => "CANCELLED",
             Self::Deadline => "DEADLINE_EXCEEDED",
@@ -85,6 +103,7 @@ impl Error {
             Self::Binary => "Binary or invalid UTF-8 file skipped.",
             Self::Sensitive => "Secret-like content withheld.",
             Self::ReadFailed => "Could not read the workspace entry.",
+            Self::ParseFailed => "The native parser could not finish the source tree.",
             Self::Budget => "The operation exhausted its aggregate read budget.",
             Self::Cancelled => "Operation cancelled.",
             Self::Deadline => "Operation exceeded its execution deadline.",
@@ -139,6 +158,10 @@ impl Control {
 #[serde(rename_all = "lowercase")]
 enum Operation {
     Search,
+    Outline,
+    Symbols,
+    References,
+    Deps,
     Hash,
     Stats,
     Todo,
@@ -147,10 +170,14 @@ enum Operation {
 impl Operation {
     fn name(self) -> &'static str {
         match self {
-            Self::Search => OPERATIONS[0],
-            Self::Hash => OPERATIONS[1],
-            Self::Stats => OPERATIONS[2],
-            Self::Todo => OPERATIONS[3],
+            Self::Search => "search",
+            Self::Outline => "outline",
+            Self::Symbols => "symbols",
+            Self::References => "references",
+            Self::Deps => "deps",
+            Self::Hash => "hash",
+            Self::Stats => "stats",
+            Self::Todo => "todo",
         }
     }
 }
@@ -166,6 +193,10 @@ pub struct Request {
     context_lines: Option<usize>,
     max_results: Option<usize>,
     paths: Option<Vec<String>>,
+    path: Option<String>,
+    name: Option<String>,
+    fuzzy: Option<bool>,
+    full: Option<bool>,
 }
 
 impl Request {
@@ -179,12 +210,28 @@ impl Request {
         let request: Self =
             serde_json::from_value(arguments).map_err(|_| Error::InvalidArguments)?;
         let search = request.op == Operation::Search;
-        let grep = search || request.op == Operation::Todo;
+        let limits_results = matches!(
+            request.op,
+            Operation::Search | Operation::Todo | Operation::Symbols | Operation::References
+        );
         let valid_pattern = request
             .pattern
             .as_ref()
             .is_some_and(|p| !p.is_empty() && p.encode_utf16().count() <= 300);
         if (search && !valid_pattern)
+            || request.name.as_ref().is_some_and(|name| {
+                !matches!(request.op, Operation::Symbols | Operation::References)
+                    || name.encode_utf16().count() > 300
+            })
+            || (request.op == Operation::References
+                && request.name.as_ref().is_none_or(String::is_empty))
+            || (request.op == Operation::Outline
+                && (request.path.as_ref().is_none_or(String::is_empty) || request.glob.is_some()))
+            || request.path.as_ref().is_some_and(|path| {
+                !matches!(request.op, Operation::Outline | Operation::Deps) || path.is_empty()
+            })
+            || (request.fuzzy.is_some() && request.op != Operation::Symbols)
+            || (request.full.is_some() && request.op != Operation::Deps)
             || (!search
                 && (request.pattern.is_some()
                     || request.regex.is_some()
@@ -197,7 +244,7 @@ impl Request {
             || request.context_lines.is_some_and(|n| n > 5)
             || request
                 .max_results
-                .is_some_and(|n| !grep || !(1..=5_000).contains(&n))
+                .is_some_and(|n| !limits_results || !(1..=5_000).contains(&n))
             || request.paths.as_ref().is_some_and(|p| {
                 request.op != Operation::Hash || request.glob.is_some() || p.len() > MAX_PATHS
             })
@@ -244,11 +291,13 @@ mod tests {
     fn declared_scope_and_number_of_operations_are_enforced() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(directory.path(), &[]).unwrap();
+        std::fs::write(directory.path().join("value.js"), "export const value = 1;").unwrap();
         for name in OPERATIONS {
-            let input = if name == "search" {
-                json!({"op":"search","pattern":"value"})
-            } else {
-                json!({"op":name})
+            let input = match name {
+                "search" => json!({"op":name,"pattern":"value"}),
+                "references" => json!({"op":name,"name":"value"}),
+                "outline" => json!({"op":name,"path":"value.js"}),
+                _ => json!({"op":name}),
             };
             let call = Request::parse(input).unwrap();
             let result = workspace

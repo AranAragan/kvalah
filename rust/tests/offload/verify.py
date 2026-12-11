@@ -12,7 +12,7 @@ import time
 
 from protocol import Client, file_sha256, fixture_environment, result_without_elapsed
 
-OPERATIONS = ["search", "hash", "stats", "todo"]
+OPERATIONS = ["search", "outline", "symbols", "references", "deps", "hash", "stats", "todo"]
 OUTSIDE = "fixture-content-from-outside-workspace-637194"
 SEALED = "lab-fixture-value-with-punctuation-793!"
 DENIED = "fixture-content-for-custom-policy-8271"
@@ -64,6 +64,8 @@ def parity(native, node):
     status = native.tool("kvalah_status", {})["structuredContent"]
     assert status["backend"] == "rust" and status["readOnly"] is True, status
     assert status["deterministic"] == {"enabled": True, "ops": OPERATIONS}
+    assert status["protocolVersion"] == "2025-11-25" and status["analyzers"]["references"] == "textual"
+    assert status["analyzers"]["typeResolved"] is False
     assert status["capabilities"]["localModel"] is False and status["capabilities"]["shell"] is False
     tools = native.request("tools/list")["result"]["tools"]
     assert {tool["name"] for tool in tools} == {"kvalah_status", "kvalah_compute"}
@@ -73,7 +75,7 @@ def parity(native, node):
     if node:
         old = node.tool("kvalah_status", {})["structuredContent"]
         assert old["deterministic"]["enabled"] is True
-        assert set(OPERATIONS) < set(old["deterministic"]["ops"])
+        assert set(OPERATIONS) == set(old["deterministic"]["ops"])
 
     passed = 0
     for request in operation_cases():
@@ -101,7 +103,7 @@ def parity(native, node):
             old = node.request("tools/call", {"name": "kvalah_compute", "arguments": invalid})
             assert "error" in old or old["result"]["isError"], old
 
-    unsupported = native.tool("kvalah_compute", {"op": "symbols"})
+    unsupported = native.tool("kvalah_compute", {"op": "unsupported"})
     assert unsupported["isError"], unsupported
     lookahead = {"op": "search", "pattern": "(?=Привет)", "regex": True}
     assert native.tool("kvalah_compute", lookahead)["structuredContent"]["error"]["code"] == "INVALID_PATTERN"

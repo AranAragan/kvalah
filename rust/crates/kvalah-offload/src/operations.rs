@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::LazyLock;
 
-const CODE_GLOB: &str = "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,py,go,rs,java,kt,cs}";
+pub(crate) const CODE_GLOB: &str = "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,py,go,rs,java,kt,cs}";
 const MAX_LINE: usize = 4_000;
 const MAX_MATCHES: usize = 2_000;
 const MAX_STATS_FILES: usize = 10_000;
@@ -39,7 +39,7 @@ impl Workspace {
                 };
                 let re = compile(&expression, !request.case_sensitive.unwrap_or(false))?;
                 self.grep(
-                    &re,
+                    LineMatch::Regex(&re),
                     request.glob.as_deref(),
                     request.max_results.unwrap_or(200).min(MAX_MATCHES),
                     request.context_lines.unwrap_or(0),
@@ -47,11 +47,25 @@ impl Workspace {
                 )
             }
             Operation::Todo => self.grep(
-                &TODO,
+                LineMatch::Regex(&TODO),
                 request
                     .glob
                     .as_deref()
                     .filter(|value| !value.is_empty())
+                    .or(Some(CODE_GLOB)),
+                request.max_results.unwrap_or(300).min(MAX_MATCHES),
+                0,
+                control,
+            ),
+            Operation::Outline => self.outline(&request, control),
+            Operation::Symbols => self.symbols(&request, control),
+            Operation::Deps => self.deps(&request, control),
+            Operation::References => self.grep(
+                LineMatch::Word(request.name.as_deref().ok_or(Error::InvalidArguments)?),
+                request
+                    .glob
+                    .as_deref()
+                    .filter(|glob| !glob.is_empty())
                     .or(Some(CODE_GLOB)),
                 request.max_results.unwrap_or(300).min(MAX_MATCHES),
                 0,
@@ -63,18 +77,29 @@ impl Workspace {
     }
 
     fn selected(&self, glob: Option<&str>, control: &Control) -> Result<crate::scope::Walk> {
+        self.selected_with(glob, control, |_| false)
+    }
+
+    pub(crate) fn selected_with(
+        &self,
+        glob: Option<&str>,
+        control: &Control,
+        additional: impl Fn(&str) -> bool,
+    ) -> Result<crate::scope::Walk> {
         let glob = glob.filter(|glob| !glob.is_empty());
         let re = glob.map(glob_regex).transpose()?;
         let use_basename = glob.is_some_and(|glob| !glob.contains('/'));
         self.scope.walk(&self.filter, control, |path, name| {
-            re.as_ref()
-                .is_none_or(|re| re.is_match(path) || (use_basename && re.is_match(name)))
+            additional(name)
+                || re
+                    .as_ref()
+                    .is_none_or(|re| re.is_match(path) || (use_basename && re.is_match(name)))
         })
     }
 
     fn grep(
         &self,
-        re: &Regex,
+        matcher: LineMatch<'_>,
         glob: Option<&str>,
         max_results: usize,
         context: usize,
@@ -89,6 +114,7 @@ impl Workspace {
         let mut total = 0;
         let mut scanned_bytes = 0;
         let mut capped = false;
+        let mut line_clipped = false;
 
         for path in &walk.paths {
             let item = match self.scope.read_text(
@@ -111,8 +137,8 @@ impl Workspace {
             };
             files_scanned += 1;
             scanned_bytes += item.bytes;
-            let file_matches = grep_file(
-                re,
+            let (file_matches, clipped) = grep_file(
+                matcher,
                 path,
                 &item.text,
                 context,
@@ -120,11 +146,14 @@ impl Workspace {
                 &mut matches,
                 control,
             )?;
+            line_clipped |= clipped;
             files_matched += usize::from(file_matches != 0);
             total += file_matches;
         }
 
         let kept = matches.len();
+        let complete =
+            total == kept && skipped.is_empty() && !walk.truncated && !capped && !line_clipped;
         let mut value = [
             ("matches".into(), Value::Array(matches)),
             ("totalMatches".into(), total.into()),
@@ -144,6 +173,12 @@ impl Workspace {
         .collect::<Map<_, _>>();
         if capped {
             value.insert("scanCapped".into(), true.into());
+        }
+        if matches!(matcher, LineMatch::Word(_)) {
+            value.insert("precision".into(), "textual".into());
+            value.insert("complete".into(), complete.into());
+            value.insert("lineTruncated".into(), line_clipped.into());
+            value.insert("note".into(), "Textual whole-word matches (not type-resolved): may include unrelated identifiers with the same name and miss aliased/re-exported uses.".into());
         }
         if total > kept {
             value.insert(
@@ -325,30 +360,65 @@ fn glob_regex(glob: &str) -> Result<Regex> {
     compile(&pattern, false)
 }
 
+#[derive(Clone, Copy)]
+enum LineMatch<'a> {
+    Regex(&'a Regex),
+    Word(&'a str),
+}
+
+impl LineMatch<'_> {
+    fn find(self, line: &str) -> Option<usize> {
+        match self {
+            Self::Regex(re) => re.find(line).map(|hit| hit.start()),
+            Self::Word(name) => {
+                // JavaScript word boundaries in the Offload contract are ASCII
+                // letters, digits, underscore and dollar, including near Unicode.
+                let word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+                let mut offset = 0;
+                while let Some(relative) = line.get(offset..)?.find(name) {
+                    let start = offset + relative;
+                    let end = start + name.len();
+                    let left = start
+                        .checked_sub(1)
+                        .is_some_and(|i| word(line.as_bytes()[i]));
+                    let right = line.as_bytes().get(end).is_some_and(|&byte| word(byte));
+                    if !left && !right {
+                        return Some(start);
+                    }
+                    offset = start + line[start..].chars().next()?.len_utf8();
+                }
+                None
+            }
+        }
+    }
+}
+
 fn grep_file(
-    re: &Regex,
+    matcher: LineMatch<'_>,
     path: &str,
     text: &str,
     context: usize,
     max_results: usize,
     matches: &mut Vec<Value>,
     control: &Control,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let mut history: VecDeque<&str> = VecDeque::with_capacity(context);
     let mut lines = text.split('\n').enumerate();
     let mut total = 0;
+    let mut clipped = false;
     while let Some((i, line)) = lines.next() {
         if i.is_multiple_of(128) {
             control.check()?;
         }
         let line_prefix = utf16_prefix(line, MAX_LINE);
-        if let Some(found) = re.find(line_prefix) {
+        clipped |= line_prefix.len() < line.len();
+        if let Some(found) = matcher.find(line_prefix) {
             total += 1;
             if matches.len() < max_results {
                 let trimmed = line_prefix.trim_matches(|c: char| {
                     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
                 });
-                let column = line_prefix[..found.start()].encode_utf16().count() + 1;
+                let column = line_prefix[..found].encode_utf16().count() + 1;
                 let mut row = json!({
                     "path":path,"line":i+1,"col":column,"text":utf16_prefix(trimmed,300)
                 });
@@ -377,7 +447,7 @@ fn grep_file(
             history.push_back(line);
         }
     }
-    Ok(total)
+    Ok((total, clipped))
 }
 
 fn utf16_prefix(text: &str, units: usize) -> &str {
@@ -412,6 +482,10 @@ struct Skipped {
 }
 
 impl Skipped {
+    fn is_empty(&self) -> bool {
+        self.too_large == 0 && self.binary == 0 && self.changed == 0 && self.errors == 0
+    }
+
     fn add(&mut self, path: &str, error: Error) {
         let counter = match error {
             Error::TooLarge => &mut self.too_large,

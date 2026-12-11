@@ -1,8 +1,8 @@
-name: Native Offload MCP L1
+name: Native Offload MCP L2
 
 on:
   push:
-    branches: [feature/rust-offload-mcp-01]
+    branches: [feature/rust-offload-mcp-01, codex/rust-offload-02]
     paths:
       - '.github/workflows/offload-native.yml'
       - 'rust/apps/kvalah-offload-mcp/**'
@@ -74,18 +74,21 @@ jobs:
           cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-offload-mcp
           binary=rust/target/release/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          evidence=rust/target/offload-l1-evidence
+          evidence=rust/target/offload-l2-evidence
           mkdir -p "$evidence"
           printf '%s\n' "$OFFLOAD_SHA" > "$evidence/source-sha.txt"
           node rust/tests/offload/sdk-smoke.mjs "$binary" | tee "$evidence/sdk-smoke.json"
           python -X utf8 -B rust/tests/offload/verify.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/verification.json"
           python -X utf8 -B rust/tests/offload/benchmark.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/benchmark.json"
-          cp "$binary" "$evidence/"
+          python -X utf8 -B rust/tests/offload/verify_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/ast-verification.json"
+          flags=()
+          if [ "$RUNNER_OS" = Linux ]; then flags+=(--real); fi
+          python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "${flags[@]}" --output "$evidence/ast-benchmark.json"
           git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: offload-l1-${{ matrix.os }}-${{ env.OFFLOAD_SHA }}
-          path: rust/target/offload-l1-evidence/
+          name: offload-l2-${{ matrix.os }}-${{ env.OFFLOAD_SHA }}
+          path: rust/target/offload-l2-evidence/
           if-no-files-found: warn
           retention-days: 7
