@@ -189,19 +189,9 @@ impl Workspace {
                     .read_text(path, CONFIG_BYTES, &self.filter, control, &mut budget)
                 {
                     Ok(config) => {
-                        // JSONC is common. Conservatively detect config keys rather
-                        // than evaluating extends, baseUrl, or external config code.
-                        if [
-                            r#""paths""#,
-                            r#""baseUrl""#,
-                            r#""extends""#,
-                            r#""rootDirs""#,
-                        ]
-                        .iter()
-                        .any(|key| config.text.contains(key))
-                        {
-                            coverage.alias_configs += 1;
-                        }
+                        let (may_alias, unknown) = config_resolution(&config.text);
+                        coverage.alias_configs += usize::from(may_alias);
+                        coverage.config_problems += usize::from(unknown);
                     }
                     Err(e @ (Error::Cancelled | Error::Deadline)) => return Err(e),
                     Err(e) => {
@@ -249,6 +239,35 @@ fn nonempty_glob<'a>(request: &'a Request, default: &'a str) -> &'a str {
         .as_deref()
         .filter(|value| !value.is_empty())
         .unwrap_or(default)
+}
+
+fn config_resolution(text: &str) -> (bool, bool) {
+    const OPTIONS: [&str; 3] = ["paths", "baseUrl", "rootDirs"];
+    if let Ok(config) = serde_json::from_str::<Value>(text)
+        && let Some(config) = config.as_object()
+    {
+        let options = config.get("compilerOptions");
+        let has_resolution = config.contains_key("extends")
+            || config.contains_key("references")
+            || options.is_some_and(|options| OPTIONS.iter().any(|key| options.get(key).is_some()));
+        return (
+            has_resolution,
+            options.is_some_and(|options| !options.is_object()),
+        );
+    }
+
+    // A configuration that cannot be inspected as JSON may be JSONC. Keep
+    // visible hints, but never certify graph completeness for unknown settings.
+    let has_resolution = [
+        r#""paths""#,
+        r#""baseUrl""#,
+        r#""extends""#,
+        r#""rootDirs""#,
+        r#""references""#,
+    ]
+    .iter()
+    .any(|key| text.contains(key));
+    (has_resolution, true)
 }
 
 fn is_analysis_config(name: &str) -> bool {

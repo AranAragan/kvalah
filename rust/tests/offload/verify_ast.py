@@ -203,6 +203,15 @@ def safety(client, root, sandbox):
     assert graph["files"] == 2 and graph["edges"] == 1 and not graph["complete"], graph
     assert graph["incomplete"]["aliasConfigs"] == 1 and graph["incomplete"]["dynamicImports"] == 2, graph
     assert graph["graph"] == {"paths/main.ts":["paths/ok.ts"],"paths/ok.ts":[]}, graph
+    write(root, "paths/tsconfig.json", r'{"compilerOptions":{"\u0070aths":{"@demo/*":["./*"]}}}')
+    write(root, "paths/main.ts", 'import "@demo/path";\n')
+    escaped_config = client.operation(op="deps", glob="paths/*.ts")
+    assert escaped_config["incomplete"]["aliasConfigs"] == 1
+    assert escaped_config["incomplete"]["configProblems"] == 0 and not escaped_config["complete"]
+    assert escaped_config["incomplete"]["dynamicImports"] == 0
+    write(root, "paths/tsconfig.json", '{ // JSONC without visible resolution keys\n "compilerOptions": {}\n}')
+    unknown_config = client.operation(op="deps", glob="paths/*.ts")
+    assert unknown_config["incomplete"]["configProblems"] == 1 and not unknown_config["complete"]
     write(root, "paths/absolute.ts", 'import "file:///outside.ts"; import "C:/outside.ts"; import "../../outside.ts";\n')
     absolute = client.operation(op="deps", glob="paths/absolute.ts")
     assert absolute["incomplete"]["unresolved"] == 3 and not absolute["externals"] and not absolute["complete"]
@@ -212,7 +221,7 @@ def safety(client, root, sandbox):
 
     return {"link_kind":"junction" if WINDOWS else "symlink","directory_replacement":True,
             "hardlink":True,"decoded_secret_redacted":True,"oversize_file":True,
-            "scope_unchanged":True,"config_alias_and_dynamic":True,"text_line_limit":True}
+            "scope_unchanged":True,"config_alias_and_dynamic":True,"escaped_and_unknown_config":True,"text_line_limit":True}
 
 
 def limits_and_cancel(native, root):
