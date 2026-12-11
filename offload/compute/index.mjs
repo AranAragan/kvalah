@@ -12,6 +12,7 @@ import {detectModelDigest} from './tokens.mjs';
 import {createStats} from './stats.mjs';
 import {pricingFromEnv} from './cost.mjs';
 import {createRouter} from './router.mjs';
+import {DEFAULT_RESPONSE_MINUTES,validResponseMinutes} from './model-deadline.mjs';
 import {createLan,defaultDataDir} from './lan.mjs';
 import {startDashboard} from './dashboard.mjs';
 import {createPerfModel,perfScheduler} from './perf.mjs';
@@ -27,6 +28,8 @@ export function defaultCacheDir(env=process.env){
   return path.join(env.XDG_CACHE_HOME||path.join(home,'.cache'),'kvalah-offload');
 }
 export function parseConfig(env=process.env){
+  const modelResponseTimeoutMinutes=Number(env.KVALAH_MODEL_RESPONSE_TIMEOUT_MINUTES??DEFAULT_RESPONSE_MINUTES);
+  if(!validResponseMinutes(modelResponseTimeoutMinutes))throw RangeError('Invalid KVALAH_MODEL_RESPONSE_TIMEOUT_MINUTES');
   const model=env.KVALAH_MODEL;if(!model)throw Error('Set KVALAH_MODEL to an installed local model');
   const provider=env.KVALAH_PROVIDER||'ollama';if(!['ollama','openai'].includes(provider))throw Error('KVALAH_PROVIDER must be "ollama" or "openai"');
   const url=new URL(env.KVALAH_LOCAL_URL||(provider==='ollama'?'http://127.0.0.1:11434':'http://127.0.0.1:1234/v1'));
@@ -34,7 +37,7 @@ export function parseConfig(env=process.env){
     throw Error('KVALAH_LOCAL_URL: only explicitly local http://127.0.0.1 / localhost / [::1] endpoints are supported (use KVALAH_LAN=1 for other machines)');
   if(/(-|:)cloud$/i.test(model)&&env.KVALAH_ALLOW_CLOUD_MODELS!=='1')throw Error('KVALAH_MODEL '+model+' is a cloud-backed model: source would leave this machine. Set KVALAH_ALLOW_CLOUD_MODELS=1 to allow it explicitly');
   const cacheOff=env.KVALAH_CACHE==='off';
-  return {model,provider,url:url.href,workspace:env.KVALAH_WORKSPACE||null,
+  return {model,provider,url:url.href,workspace:env.KVALAH_WORKSPACE||null,modelResponseTimeoutMinutes,
     maxParallel:int(env.KVALAH_MAX_PARALLEL,1,1,16),timeoutMs:int(env.KVALAH_TIMEOUT_MS,90000,1000,1800000),queueTimeoutMs:int(env.KVALAH_QUEUE_TIMEOUT_MS,120000,1000,3600000),
     maxTokens:int(env.KVALAH_MAX_TOKENS,2048,128,32768),ctxTokens:int(env.KVALAH_CONTEXT,16384,2048,1048576),maxChunks:int(env.KVALAH_MAX_CHUNKS,24,1,512),
     secretPolicy:env.KVALAH_SECRET_POLICY==='block'?'block':'redact',structured:env.KVALAH_STRUCTURED!=='0',
@@ -49,7 +52,20 @@ export async function createKvalahOffload({env=process.env,provider:providerOver
   const policy=createPolicy(policyFromEnv(env));
   const log=m=>rawLog(policy.text(String(m)));
   const k=await loadKvalah(env);
-  const provider=providerOverride||(cfg.provider==='ollama'?k.ollamaProvider(cfg.url):k.openaiProvider(cfg.url));
+  let provider=providerOverride||(cfg.provider==='ollama'?k.ollamaProvider(cfg.url):k.openaiProvider(cfg.url));
+  let native;
+  if(env.KVALAH_DESKTOP_BACKEND==='rust-lab'){
+    const {acquireLocalOwnership,noResidentModels}=await import('../../rust/desktop/ownership.mjs');
+    const {openNativeDesktop}=await import('../../rust/desktop/backend.mjs');
+    native=await openNativeDesktop(path.join(env.KVALAH_TEST_ROOT,'data'),env,{inferenceOnly:true});
+    const local=providerOverride||native.provider({kind:provider.kind,base:cfg.url,localOnly:true},provider,()=>cfg.modelResponseTimeoutMinutes);
+    provider={...local,async *chat(request){
+      const owner=await acquireLocalOwnership('offload',{env,signal:request.signal});
+      let completed=false;
+      try{for await(const event of local.chat(request)){if(event.type==='done')completed=true;yield event;}}
+      finally{if(completed||await noResidentModels(cfg.provider,cfg.url))await owner.release();else await owner.quarantine();}
+    }};
+  }
   // context window discovery (best effort, short timeout)
   let dt;const detected=providerOverride?{}:await Promise.race([detectContext(provider,cfg.model),new Promise(r=>{dt=setTimeout(()=>r({}),4000);dt.unref?.();})]).finally(()=>clearTimeout(dt));
   let lan=null;
@@ -78,13 +94,14 @@ export async function createKvalahOffload({env=process.env,provider:providerOver
   const stats=createStats({file:cfg.cacheDir?path.join(cfg.cacheDir,'stats.json'):null});await stats.load();
   const measured=await loadMeasured(env.KVALAH_BENCH_RESULTS);   // v0.4 BENCH-06
   const engine=createOffload({provider,model:cfg.model,scheduler,perf,devicePerf,readFiles,counter,cache,stats,pricing:cfg.pricing,measured,ctxTokens,maxTokens:cfg.maxTokens,
-    timeoutMs:cfg.timeoutMs,queueTimeoutMs:cfg.queueTimeoutMs,maxChunks:cfg.maxChunks,structured:cfg.structured,secretPolicy:cfg.secretPolicy,policy,requestDeadlineMs:cfg.requestDeadlineMs,maxPendingCalls:cfg.maxPendingCalls,
+    timeoutMs:cfg.timeoutMs,queueTimeoutMs:cfg.queueTimeoutMs,maxChunks:cfg.maxChunks,structured:cfg.structured,secretPolicy:cfg.secretPolicy,policy,modelResponseTimeoutMinutes:cfg.modelResponseTimeoutMinutes,requestDeadlineMs:cfg.requestDeadlineMs,maxPendingCalls:cfg.maxPendingCalls,
     modelDigest,cacheSensitive:cfg.cacheSensitive,cacheScope:()=>lan?.registry?lan.nodes().filter(n=>n.online).map(n=>n.id+':'+n.models.join(',')).sort().join('|'):null});
   // CPU-01: deterministic ops in a worker thread (KVALAH_DET_WORKER=0 → in-process, for debugging only)
   const det=!readFiles?null:env.KVALAH_DET_WORKER==='0'?createDeterministic({reader:readFiles}):createDeterministicPool({reader:readFiles,timeoutMs:int(env.KVALAH_DET_TIMEOUT_MS,20000,100,600000),memoryMb:int(env.KVALAH_DET_MEMORY_MB,256,32,8192)});
   let hc=null;const health=async()=>{if(hc&&Date.now()-hc.at<10000)return hc.v;let v;try{v=await provider.health();}catch(e){v={online:false,error:e.message};}
     if(!v.online&&lan?.capacity(cfg.model))v={online:true,via:'lan'};hc={at:Date.now(),v};return v;};
-  const router=createRouter({engine,det,counter,pricing:cfg.pricing,stats,health,capacity:()=>cfg.maxParallel+(lan?.capacity(cfg.model)||0),minSavingsUsd:cfg.minSavingsUsd,minTokens:cfg.routerMinTokens});
+  const router=createRouter({engine,det,counter,pricing:cfg.pricing,stats,health,capacity:()=>cfg.maxParallel+(lan?.capacity(cfg.model)||0),minSavingsUsd:cfg.minSavingsUsd,minTokens:cfg.routerMinTokens,
+    policy:native?budget=>native.call({op:'hybrid',budget}):undefined});
   let dashboard=null;const computeRunning=new Map();let stateExtra=null;
   const showPaths=env.KVALAH_DASHBOARD_SHOW_PATHS==='1';
   // UI-01: operator actions (dashboard / GUI over the service)
@@ -128,7 +145,7 @@ export async function createKvalahOffload({env=process.env,provider:providerOver
       return {...n,load:n.maxParallel?+((n.inflight||0)/n.maxParallel).toFixed(2):null,genTokensPerSec:p.genTokensPerSec??null,ttftMs:p.ttftMs??null,samples:p.samples??0,vramFreeBytes:p.vramFreeBytes??null};}),stats:stats.all()});}
   if(cfg.dashboard){dashboard=await startDashboard({getState:state,port:cfg.dashboardPort,actions:{cancel,clearCache},policy});log('dashboard: '+dashboard.url);}
   return {cfg,policy,engine,det,router,lan,compute,auto,status,state,cancel,clearCache,setStateExtra(fn){stateExtra=fn;},get dashboard(){return dashboard;},
-    async close(){lan?.stop();await det?.close?.();await stats.flush();await dashboard?.close();}};
+    async close(){try{lan?.stop();await det?.close?.();await stats.flush();await dashboard?.close();}finally{await native?.close();}}};
 }
 
 // v0.4 BENCH-06: "measured" savings exist only as the output of `node bench/paired.mjs analyze --json` over real,

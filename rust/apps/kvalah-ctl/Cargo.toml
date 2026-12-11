@@ -1,0 +1,17 @@
+[package]
+name = "kvalah-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+kvalah-core.workspace = true
+kvalah-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

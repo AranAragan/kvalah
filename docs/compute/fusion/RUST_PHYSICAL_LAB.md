@@ -1,0 +1,69 @@
+# RUST-07 physical ARM64 lab
+
+The physical Mac has Apple M1 Pro, 16 GiB of Unified Memory and an isolated Git checkout. The Windows host drives builds and tests over the user's existing SSH configuration. Keep connection details in a private environment or OpenSSH configuration. SSH uses batch authentication and checks the existing host key on every connection.
+
+## Preparing a revision
+
+From the Rust migration branch, run `scripts/lab/Invoke-KvalahMacLab.ps1` with PowerShell 7.4 or later. Supply `KVALAH_LAB_SSH_TARGET`, `KVALAH_LAB_WORKSPACE`, `KVALAH_LAB_RUST_BIN`, `KVALAH_LAB_NODE_BIN` and `KVALAH_LAB_PYTHON` in the local shell. Use absolute paths or `~/` paths on the Mac. If mDNS is unavailable, set `KVALAH_LAB_SSH_HOSTNAME` and `KVALAH_LAB_SSH_HOST_KEY_ALIAS` to the private address and the identity already pinned in `known_hosts`.
+
+```powershell
+$lab = './scripts/lab/Invoke-KvalahMacLab.ps1'
+$run = (Get-Date -Format 'yyyyMMdd-HHmmss')
+& $lab Inspect -Run $run
+$revision = git rev-parse HEAD
+& $lab Prepare -Run $run -Revision $revision -EngineArchive $arm64Archive -GgufFixture $publicGguf
+& $lab Build -Run $run
+& $lab Test -Run $run
+& $lab Msrv -Run $run
+& $lab Metal -Run $run
+& $lab Collect -Run $run -OutputDirectory $privateEvidenceDirectory
+```
+
+`Prepare` records the original checkout status and saves its tracked changes in a private patch. It creates a detached worktree pinned to the exact commit. If the Mac lacks that commit, pass `-SourceBundle` with a Git bundle of reviewed commits and prerequisites already on the Mac. The script compares the SHA-256 across the transfer before importing Git objects. It leaves the original branch, index and working files in place.
+
+Use `Mlx -Python $mlxPython` with an existing MLX interpreter for the runtime fingerprint and a single checked matrix operation. The runtime diagnostic also verifies that the local Fusion preflight requires a verified model.
+
+Use `MlxTrainingPreflight -Python $mlxPython -MlxFixtureDirectory $remoteFixture` to exercise the training memory route with actual weights. Keep `bf16`, `mlx`, `conversion.provenance.json` and the `verified-copy.json` copy inventory below the dedicated lab checkout's ignored `rust/target` directory. The script uses an isolated Desktop and Coordinator profile. It verifies the official BF16 inventory and local conversion, tests malformed manifests, then exercises a policy memory cap, an exclusive ownership conflict, cancellation and cold/warm measurement. The optimizer steps use disposable adapter weights and generated maximum-context rows. The evidence records CPU/GPU policy, model and runtime identity and observed peaks.
+
+The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `stories260K.gguf`. Their SHA-256 values must be `264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2` and `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. The standalone RPC probe records startup separately from the managed pool. A managed run requires both workers to receive layers, generate text, transfer RPC bytes, report connection loss and release ownership. Its peers run on one Mac and use loopback.
+
+The hosted ARM64 CPU job exercises the same pinned official archive with `GGML_METAL_DEVICES=0`. The upstream binary registers Metal before it parses `--device CPU`. The standalone diagnostic records default startup, `--device CPU` alone, and CPU startup with zero Metal devices. The managed CPU job keeps the same startup deadline. Leave `GGML_METAL_DEVICES` unset for the physical Metal check, which requires a real `MTL0` peer.
+
+## Physical LAN
+
+Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.
+
+```powershell
+& $lab Lan -Run $run -LocalDesktop $desktopExe -LocalEngine $cpuEngineDirectory `
+    -LocalLanIp $windowsLanIp -MacLanIp $macLanIp -GgufFixture $publicGguf `
+    -OutputDirectory $privateEvidenceDirectory
+& $lab Collect -Run $run -OutputDirectory $privateEvidenceDirectory
+```
+
+The Windows Desktop uses the physical LAN address for RPC and observes discovery over UDP. SSH controls the test Worker and carries its short-lived pairing offer. If broadcast delivery is unavailable, repeat with `-DiscoveryMode unicast` as a distinct observation. Keep both results. The test measures a port change and process restart at the current IP. IP changes and interface transitions require separate observations.
+
+The Windows CUDA Worker can run a verified export of the same source revision with the Windows x64 Desktop binary. Use `scripts/lab/Invoke-KvalahWindowsLab.ps1` with the pinned SSH target from local configuration. `Prepare` uses a new directory below `Developer/kvalah-rust-lab` and verifies the transferred ZIP and source revision. Its payload contains `bin/kvalah-desktop.exe`, `source-revision.txt`, the necessary source files under `source`, and the pinned engine in `engines/cuda` or `engines/cpu`. `Probe` runs the pinned engine's device listing. `WorkerCommand` produces the remote command for the selected physical addresses, discovery port, and mode. `Collect` hashes the report on both devices.
+
+`physical-lan-mixed.mjs` accepts a private JSON topology for a Windows host, one Metal or CUDA Worker, or both Workers together. The topology declares the Desktop binary, host engine directory, exact GGUF digest, context, physical addresses, and SSH arguments. Use independent runs for `smoke`, `before-token`, `in-flight`, and `multi-loss`. The last scenario requires both Workers. Retain the hardware inventory and each remote Worker report. Discovery, pairing and inference use the native data plane. The SSH channel carries process control and short-lived pairing offers.
+
+Use the verified IPv4 address and enrolled SSH host key for each physical Worker. In the private topology, set `address` to the verified IPv4 address and pass `-o HostKeyAlias=…` in `ssh` when the enrolled host key belongs to a configured alias. The mixed runner pins `HostName` to this address and enables strict host key checking and batch mode. Keep addresses, key aliases and logs outside Git.
+
+Start with direct, bidirectional TCP checks on all pairs before running the inference matrix. Save the TCP results, including unsuccessful samples. The physical harness bounds SSH replies at 28 seconds, shutdown at 22 seconds, engine readiness at 75 seconds, generation at 45 seconds, and authenticated rebind at 30 seconds. The Coordinator and Worker control processes have independent absolute limits of 500 and 560 seconds. The Worker still stops on control loss or a heartbeat gap.
+
+For a separate diagnostic run, set `rpc_diagnostics` to `true`. Save the reported failure stage, engine readiness, layer placement, tunnel bytes, first reasoning and visible output, and any engine timings. The trace parser retains aggregate dispatch latency and buffer sizes when the pinned engine emits those fields. Actual GPU synchronization and per-layer execution time require backend instrumentation. A dispatch time, graph-build time or synchronization barrier count does not represent GPU execution time.
+
+The native Rust Worker accepts an explicit `evaluation_model` configuration with a local directory, verified file digest, backend and maximum context. Use an isolated profile, a pinned Coordinator identity and the project's signed evaluation contract. The evaluation Worker rejects a simultaneous training configuration. Admission depends on fresh physical samples and the approved preflight for the assigned model, runtime and context. Work content is limited to the scoped evaluation manifest, holdout shards and applicable adapter. The local Desktop version-evaluation route uses the selected native runtime and performs both candidate and bare passes.
+
+The controller sends a heartbeat every three seconds to each Worker. Eighteen seconds without a heartbeat, a closed control input, or the absolute session limit triggers closure of the native Desktop parent pipe. Successful teardown requires process exit and an empty ownership fence. If teardown cannot be verified, the runner keeps the disposable profile and records the cleanup failure. Use `KVALAH_RUST07_LAN_TRACE=1` for the native stages from endpoint observation to durable connected state.
+
+For a restricted firewall test, set `WorkerCommand -PeerPorts` to the two approved TCP ports on the physical Windows Worker. The first port is used at startup and the second at the next start. Verify the exact lab executable and effective rule with the administrator. Keep the normal firewall policy and use only the approved executable, peer addresses, profile and ports. Start with a control observation before the rule and remove the temporary rule after the lab. `KVALAH_RUST07_RPC_TRACE=1` records elapsed authenticated peer checks, device discovery with tunnel counters, engine startup and engine exit status.
+
+## Windows CUDA memory preflight
+
+Use the verified official model and the installed CUDA Sidecar in a dedicated Desktop profile. Windows samples AC/battery, physical RAM and low-memory notification status. NVML is loaded from System32 and queried by the CUDA device UUID reported by the Sidecar. Supported physical sensors must remain current throughout preflight. Idle and game detection require the active interactive console session when those safeguards are enabled. An SSH-only process may correctly stop on unavailable interactive telemetry.
+
+The same local Fusion memory-preflight route accepts the requested context, expert layers, rank and optimizer. Admission uses the existing Fusion training footprint and preserves RAM and VRAM reserves. The two residency probes use temporary weights, bounded optimizer steps and no dataset. CUDA allocator peaks and sampled device-wide values have separate fields. Local measurements bind the exact device, runtime and model. The coordinator's signed calibration and approval rules are applied independently.
+
+The remote archive includes reports and hashes. It excludes the private source patch, temporary profiles, pairing credentials, engine files and models. `Collect` verifies the received archive SHA-256. To verify individual files, unpack into an empty local directory and check `SHA256SUMS.txt` against the files. Compare the recorded source commit, binary SHA-256 and original checkout integrity across runs.
+
+Use `Bench` for the B09 CPU fixture. It runs 100 paired requests in each of the cold and warm strata with the checked-in confidence thresholds. Run it in a separate interval from builds and hardware tests. Record Desktop startup and request timing together when assessing changes to provider initialization.

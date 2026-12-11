@@ -48,7 +48,7 @@ export async function mockModel(handler){
 }
 export async function startApp({modelUrl,data,workspace,env}){
   const port=await freePort();
-  const child=spawn(process.execPath,[path.join(APP,'server.mjs')],{cwd:APP,env:{...process.env,LOCAL_CODEX_DATA:data,LOCAL_CODEX_PORT:String(port),KVALAH_WORKSPACE:workspace,OLLAMA_URL:modelUrl,KVALAH_DESKTOP:path.join(workspace,'Desktop'),KVALAH_LANG:'ru',...(env||{})},stdio:['ignore','pipe','pipe','ipc']});
+  const child=spawn(process.execPath,[path.join(APP,'server.mjs')],{cwd:APP,env:{...process.env,KVALAH_DATA_DIR:data,KVALAH_PORT:String(port),KVALAH_WORKSPACE:workspace,OLLAMA_URL:modelUrl,KVALAH_DESKTOP:path.join(workspace,'Desktop'),KVALAH_LANG:'ru',...(env||{})},stdio:['ignore','pipe','pipe','ipc']});
   let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);
   const ready=await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('server did not start: '+log)),15000);child.on('message',m=>{if(m?.type==='ready'){clearTimeout(t);resolve(m);}});child.on('exit',c=>reject(Error('server exited '+c+': '+log)));});
   const origin=ready.origin,token=ready.token;

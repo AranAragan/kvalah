@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Adopt the Kvalah Source Available License 1.0 for new first-party distributions, including the bundled skill. Personal and internal commercial use are free within LICENSE; third-party redistribution and hosted offerings require a separate written license. Previous MIT grants and third-party licenses are preserved.
+
 ## 0.4.0 — 2026-11-24 (security, shared compute, honest economics; not published)
 Each item has a regression test `test/v04-*.test.mjs`, logs in `docs/logs/v04-*`; evidence and remaining risks in `docs/V04-REPORT.md`.
 ### P0

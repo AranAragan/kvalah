@@ -1,0 +1,17 @@
+{
+  "rows": [
+    {
+      "id": "diagnostic-ru-en",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Привет мир"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello world"
+        }
+      ]
+    }
+  ]
+}

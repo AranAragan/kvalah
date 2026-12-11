@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createGovernor} from '../compute/governor/governor.mjs';
 import {validatePolicy,DEFAULT_POLICY,nominalMonthlyHours} from '../compute/governor/policy.mjs';
-import {memorySample,parseNvidiaLine,parseNotificationState} from '../compute/governor/sensors.mjs';
+import {memorySample,parseNvidiaLine,parseNotificationState,selectNvidiaSample} from '../compute/governor/sensors.mjs';
 const OK={on_battery:false,idle_s:3600,game:false,fullscreen:false,ram_free_bytes:8*2**30};
 function gov(o={}){let t=Date.parse('2026-11-26T10:00:00+03:00'),m=0;const g=createGovernor({stateDir:o.dir||tmp('kc-gov-'),now:()=>t,mono:()=>m,...o});g.setEnabled(true);g.setSensors(OK);return {g,adv:ms=>{t+=ms;m+=ms;},set:ms=>{t=ms;}};}
 test('defaults are gentle: 10% GPU/CPU, 4 h/day, idle only, mains only, pause for games and local AI; nothing in background',()=>{
@@ -70,6 +70,39 @@ test('sensor parsers: nvidia-smi CSV and Windows notification state',()=>{
   assert.equal(parseNvidiaLine('GPU, [N/A], 1, 2, [N/A], [N/A]').temperature_c,null,'unsupported field → null, never invented');assert.equal(parseNvidiaLine('garbage'),null);
   assert.deepEqual(parseNotificationState(3),{game:true,fullscreen:true,source:'SHQueryUserNotificationState'});
   assert.equal(parseNotificationState(5).game,false);
+});
+
+test('CUDA sensor follows the runtime UUID across enumeration, masking and disappearance',()=>{
+  const a='a0123456-0123-0123-0123-0123456789ab',b='b0123456-0123-0123-0123-0123456789ab';
+  const hot=`GPU-${a}, RTX, 20, 7168, 8192, 85, 75, 1024`;
+  const cold=`GPU-${b}, RTX, 5, 1024, 24576, 35, 20, 23552`;
+  for(const records of [[hot,cold],[cold,hot]]){
+    const csv=records.join('\n');
+    assert.equal(selectNvidiaSample(csv,a).memory_free_bytes,2**30);
+    assert.equal(selectNvidiaSample(csv,a).temperature_c,85);
+    // CUDA enumerates the only visible GPU as ordinal zero.
+    assert.equal(selectNvidiaSample(csv,`GPU-${b}`).memory_free_bytes,23*2**30);
+    assert.equal(selectNvidiaSample(csv),null,'multi-GPU discovery has no implicit selection');
+  }
+  assert.equal(selectNvidiaSample(cold,a),null);
+  assert.equal(selectNvidiaSample([hot,hot].join('\n'),a),null);
+});
+
+test('Fusion continuation checks fresh reserves without applying GPU headroom to transfer',()=>{
+  const {g,adv}=gov();
+  const uuid='a0123456-0123-0123-0123-0123456789ab';
+  const phase={phase:'compute',memoryHeadroom:true,gpuRequired:true,cudaUuid:uuid};
+  const sample={cuda_device_uuid:uuid,memory_free_bytes:1.5*2**30,temperature_c:42,observed_at:g.sensors.at};
+  g.setSensors({ram_available_bytes:8*2**30,gpu:sample});
+  assert.equal(g.decide(phase).run,true);
+  g.setSensors({gpu:{...sample,memory_free_bytes:sample.memory_free_bytes-1}});
+  assert.equal(g.decide(phase).reason,'low_vram');
+  assert.equal(g.decide({phase:'network'}).run,true);
+  g.setSensors({gpu:{...sample,cuda_device_uuid:'b0123456-0123-0123-0123-0123456789ab'}});
+  assert.equal(g.decide(phase).reason,'sensor_unavailable_gpu');
+  adv(21_000);
+  g.setSensors({ram_available_bytes:8*2**30,gpu:sample});
+  assert.equal(g.decide(phase).reason,'sensor_unavailable_gpu');
 });
 
 const MAC_PAGE=16*1024;

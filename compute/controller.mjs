@@ -10,7 +10,7 @@ import path from 'node:path';
 import app from '../package.json' with {type:'json'};
 import {createGovernor} from './governor/governor.mjs';
 import {DEFAULT_POLICY,nominalMonthlyHours} from './governor/policy.mjs';
-import {startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
+import {normalizeCudaUuid,startNvidia,startWindowsGameSensor,memorySample} from './governor/sensors.mjs';
 import {createWorker} from './worker/worker.mjs';
 import {startSidecar as rawSidecar} from './worker/sidecar.mjs';
 import {loadIdentity,createIdentity,fileSecretBox} from './worker/identity.mjs';
@@ -28,6 +28,7 @@ import {parsePairing} from './worker/client.mjs';
 import {buildExpert,detectBase} from './fusion/builder.mjs';
 import {normalizeExpert} from './fusion/registry.mjs';
 import {hashJSON} from './protocol/hash.mjs';
+import {checkedRuntimeProbe,FUSION_SIDECAR_VERSION,runtimeCheck} from './fusion/runtime-evidence.mjs';
 import {CALIBRATION_MAX_AGE_MS,MLX_MEMORY_METHOD,MLX_MEMORY_QUANTIZATION,UNIFIED_MEMORY_VERSION,mlxMemoryProfile,runtimeIdentity,
   unifiedBudgetFromSensors,verifyMlxCalibration} from './fusion/unified-memory.mjs';
 export const CONSENT_REVISION='kc2-consent-2026-11-1';
@@ -35,6 +36,13 @@ export const VERSION='0.3.0';
 const PROD_PROFILE='ministral3b-ffa-r8-v1';
 const DEFAULT_STATE={schema:1,participation:false,consents:[],policy:{...DEFAULT_POLICY},manual_pause:false,profile_id:PROD_PROFILE,
   runtime:null,model:null,preflight:null,link:null,lab:{bind_ip:null,port:DEFAULT_PORT,was_running:false}};
+function activePreset(policy){
+  return Object.keys(participationProfiles).find(id=>{
+    const canonical={...DEFAULT_POLICY,...participationProfiles[id],profile:id==='gentle'?'gentle':'custom'};
+    return Object.keys(canonical).every(key=>key==='revision'||(key==='quiet_hours'?
+      Object.entries(canonical[key]).every(([k,v])=>policy[key]?.[k]===v):canonical[key]===policy[key]));
+  })??null;
+}
 const isPrivate=h=>h==='localhost'||(isIPv4(h)&&/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/.test(h));
 // One GPU job at a time on this computer (worker training, preflight, evaluation, tokenization).
 function createLock(){let tail=Promise.resolve();return ()=>{let release;const p=new Promise(r=>{release=r;});const ready=tail.then(()=>release);tail=tail.then(()=>p);return ready;};}
@@ -52,21 +60,34 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // Sidecar wrapper: waits for the GPU lock before the first command; releases on stop/exit.
   function lockedSidecar(opts){
     const inner=startSidecar(opts);let releaseP=null,released=false;
-    const release=()=>{if(released)return;released=true;releaseP?.then(r=>r());};
-    inner.exit?.then(release);
+    const controller=new AbortController();
+    const release=()=>{
+      if(released)return;
+      released=true;controller.abort();
+      releaseP?.then(r=>r()).catch(e=>log('local resource release: '+(e.code||e.message)));
+    };
+    inner.exit?.then(release,()=>{});
     return {...inner,
       call(cmd,args){
-        releaseP??=lock();
+        releaseP??=lock().then(async unlock=>{
+          if(process.env.KVALAH_DESKTOP_BACKEND!=='rust-lab')return unlock;
+          const kind=/eval|validat/i.test(cmd)?'evaluation':/train|step/i.test(cmd)?'training':'model_loading';
+          try{
+            const {acquireLocalOwnership}=await import('../rust/desktop/ownership.mjs');
+            const owner=await acquireLocalOwnership(kind,{signal:controller.signal});
+            return async()=>{try{await owner.release();}finally{unlock();}};
+          }catch(error){unlock();throw error;}
+        });
         const p=releaseP.then(()=>{
           if(released)throw Object.assign(Error('sidecar operation cancelled while waiting for the resource lock'),{code:'STOPPED'});
           return inner.call(cmd,args).promise;
         });
         return {promise:p};
       },
-      async stop(ms){try{return await inner.stop(ms);}finally{release();}},
-      kill(){inner.kill();release();},send:m=>inner.send(m),get running(){return inner.running;}};
+      async stop(ms){const result=await inner.stop(ms);if(!inner.exit)release();return result;},
+      kill(){inner.kill();},send:m=>inner.send(m),get running(){return inner.running;}};
   }
-  let identity=null,worker=null,workerState=null,stopping=false,service=null,lastError=null;
+  let identity=null,worker=null,workerState=null,workerStarting=null,lastConnection=null,stopping=false,service=null,lastError=null;
   let revision=0,downloadOffer=null;
   let stopSensors=[];
   const lastMemory=async()=>gov.sensors;
@@ -76,7 +97,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- sensors ----------
   function sensorsOn(){
     if(stopSensors.length||!sensorsEnabled)return;
-    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null})));
+    stopSensors.push(startNvidia(s=>gov.setSensors({gpu:s?{...s,observed_at:now()}:null}),{
+      selectedUuid:()=>st.runtime?.backend==='cuda'?st.runtime.probe?.cuda_device_uuid??null:null}));
     stopSensors.push(startWindowsGameSensor(s=>gov.setSensors(s)));
     let active=true,pending;
     refreshMemory=()=>pending??=(async()=>{
@@ -149,31 +171,47 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   async function ensureIdentity(){identity=(await getIdentity())||await createIdentity(path.join(dir,'identity'),secretBox);return identity;}
   function capabilities(){
     const p=st.runtime?.probe||{};
-    const runtime=runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
+    const checked=st.runtime?.verification?.app_version===app.version?runtimeCheck(st.runtime.verification):null;
+    const runtime=checked?.evidence.runtime??runtimeIdentity({os:platform,os_version:p.os_version||os.release(),python:p.python,
       mlx:p.mlx==='?'?null:p.mlx,torch:p.torch,sidecar:p.sidecar,kvalah:app.version});
-    return {backend:st.runtime?.backend,device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
+    const gpu=normalizeCudaUuid(p.cuda_device_uuid);
+    return {backend:st.runtime?.backend,...(gpu?{cuda_device_uuid:gpu}:{}),device_name:p.gpu||(platform==='darwin'?'Apple '+(p.machine||''):p.machine||''),precision:p.precision||null,
       memory_total_bytes:p.memory_total_bytes??(platform==='darwin'?os.totalmem():null),memory_free_bytes:p.memory_free_bytes??null,unified_memory:platform==='darwin',
-      runtime,
+      runtime,runtime_check:checked,app_build:app.kvalahBuild??null,
       preflight_ok:!!st.preflight?.ok,preflight_max_length:st.preflight?.max_length,
       preflight_peak_bytes:st.preflight?.peak_reserved_bytes??st.preflight?.mlx_peak_bytes??null,
       variants:st.model?[{profile_id:st.profile_id,variant_id:st.model.variant_id,files_digest:st.model.files_digest}]:[],
-      runtime_version:[`kvalah-compute/${VERSION}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
+      runtime_version:[`kvalah-compute/${p.sidecar||'?'}`,`python/${p.python||'?'}`,p.torch&&`torch/${p.torch}`,p.mlx&&`mlx/${p.mlx}`].filter(Boolean).join(' ')};
   }
-  async function startWorker(){
+  function startWorker(){
     if(worker)return;
+    workerStarting??=launchWorker().finally(()=>{workerStarting=null;});
+    return workerStarting;
+  }
+  async function launchWorker(){
     const id=await ensureIdentity();
+    if(shuttingDown)return;
     gov.setEnabled(true);sensorsOn();
     const extraEnv=testMode()?{KVALAH_COMPUTE_TEST:'1'}:{};
-    worker=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
-      runtime:{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
+    const active=createWorker({stateDir:path.join(dir,'worker'),identity:id,link:st.link,governor:gov,
+      runtime:{python:st.runtime.python,backend:st.runtime.backend,appVersion:app.version,model_dir:st.model.model_dir,files_digest:st.model.files_digest,profile_id:st.profile_id,variant_id:st.model.variant_id,extraEnv},
       capabilities,startSidecar:lockedSidecar,memoryCalibrations:()=>(st.fusion_calibrations??[]).filter(r=>r.method===MLX_MEMORY_METHOD&&r.expires_at>now()),
+      refreshRuntime:async signal=>await setRuntime(st.runtime,signal,{reconnect:false,stopExisting:false})&&setup().length===0,
       onState:s=>{workerState=s;const ds=worker?.state?.session?.state;if(ds&&st.link&&ds!==st.link.device_state){st.link={...st.link,device_state:ds};save();ev('info','link.state',{state:ds});}},
       onEvent:e=>{if(e.code==='sidecar.log')return;ev(/error|failed|rejected|lost/.test(e.code)?'warn':'info',e.code,e.details||{});
         if(e.code==='session.revoked'){st.link={...st.link,device_state:'revoked'};save();}}});
+    worker=active;lastConnection=null;
     ev('info','worker.started',{endpoint:st.link.endpoint});
-    worker.start().catch(e=>{lastError={code:e.code||'ERROR',message:e.message};ev('error','worker.crashed',lastError);}).finally(()=>{worker=null;workerState=null;});
+    active.start().catch(e=>{lastError={code:e.code||'ERROR',message:e.message};ev('error','worker.crashed',lastError);}).finally(()=>{
+      if(worker!==active)return;
+      const ended=active.state;
+      lastConnection=ended.connection;
+      if(!stopping&&ended.state==='ERROR_RECOVERABLE')lastError={code:ended.reason,at:now()};
+      worker=null;workerState=null;
+    });
   }
   async function stopWorker(){
+    await workerStarting?.catch(()=>{});
     const w=worker;if(!w)return;
     stopping=true;ev('info','worker.stopping',{});
     try{await w.stop();}finally{stopping=false;worker=null;workerState=null;gov.save();ev('info','worker.stopped',{});}
@@ -183,7 +221,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     const want=st.participation&&st.link&&consentFor(st.link)&&setup().length===0&&(!st.setup_requested||st.link.device_state==='active');
     gov.setEnabled(!!want);
     if(want&&!worker){lastError=null;await startWorker();}
-    if(!want&&worker)await stopWorker();
+    if(!want&&(worker||workerStarting))await stopWorker();
     if(!want&&!st.setup_requested&&!service?.info().running&&!inferenceRequests)sensorsOff();
     return snapshot();
   }
@@ -196,25 +234,33 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       return await sc.call(command,args).promise;
     }finally{signal?.removeEventListener('abort',cancel);}
   }
-  async function setRuntime({python,backend},signal){
+  async function setRuntime({python,backend},signal,{reconnect=true,stopExisting=true}={}){
     if(typeof python!=='string'||!path.isAbsolute(python))fail('INVALID_SCHEMA','choose the Python executable of the compute runtime (absolute path)');
     if(!fs.existsSync(python))fail('NOT_FOUND','file not found: '+python);
     const allowed=testMode()?['cuda','mlx','torch-cpu-test','mock']:['cuda','mlx'];
     const b=backend||(platform==='darwin'?'mlx':'cuda');if(!allowed.includes(b))fail('INVALID_SCHEMA','backend must be '+allowed.join(' or '));
-    if(worker)await stopWorker();
+    if(stopExisting&&(worker||workerStarting))await stopWorker();
     const sc=startSidecar({python,threads:1,extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}});
-    let probe;try{probe=await sidecarCall(sc,'probe',{backend:b},signal);}catch(e){probe={backend_ok:false,backend_error:{code:e.code||'SIDECAR_ERROR',message:e.message}};}finally{await sc.stop(5000).catch(()=>sc.kill());}
+    const timeout=AbortSignal.timeout(60000),probeSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+    let probe;try{probe=await sidecarCall(sc,'probe',{backend:b},probeSignal);}catch(e){probe={backend_ok:false,backend_error:{code:e.code||'SIDECAR_ERROR',message:e.message}};}finally{await sc.stop(5000).catch(()=>sc.kill());}
     signal?.throwIfAborted();
+    const checkedAt=now(),evidence=checkedRuntimeProbe(probe,{python,backend:b,appVersion:app.version});
+    const verification=evidence?{app_version:app.version,checked_at:checkedAt,evidence}:null;
+    if(probe.backend_ok&&!verification&&!testMode())probe={...probe,backend_ok:false,backend_error:{code:'RUNTIME_MISMATCH',message:'the configured interpreter did not load the expected compute sidecar'}};
     if(signal&&!probe.backend_ok)return false;
+    const updated={python,backend:b,probe,checked_at:checkedAt,checked_app_version:app.version,verification,
+      ...(b==='cuda'?{cuda_identity_check_version:1}:{})};
     if(st.runtime?.python===python&&st.runtime.backend===b){
-      const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision'];
+      const keys=['python','sidecar','torch','transformers','mlx','mlx_vlm','precision','cuda_device_uuid'];
       if(keys.every(key=>st.runtime.probe?.[key]===probe[key])){
-        st.runtime={python,backend:b,probe,checked_at:now()};save();return signal?true:reconcile();
+        st.runtime=updated;save();return !reconnect?probe.backend_ok:signal?true:reconcile();
       }
     }
-    st.runtime={python,backend:b,probe,checked_at:now()};st.preflight=null;save();
+    const sameBackendModel=st.runtime?.backend===b&&st.runtime?.python===python&&st.runtime.probe?.precision===probe.precision&&
+      ['python','torch','mlx','transformers','mlx_vlm','cuda_device_uuid'].every(key=>st.runtime.probe?.[key]===probe[key]);
+    st.runtime=updated;if(!sameBackendModel)st.preflight=null;save();
     ev(probe.backend_ok?'info':'warn','runtime.checked',{backend:b,ok:!!probe.backend_ok,error:probe.backend_error?.message});
-    return signal?true:reconcile();
+    return !reconnect?probe.backend_ok:signal?true:reconcile();
   }
   function archCheck(a){
     const p=profile(),q=p.targets.q_proj,v=p.targets.v_proj;
@@ -260,7 +306,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     sensorsOn();
     if(worker)await stopWorker();
     await refreshMemory();
-    const decision=()=>gov.decide({phase:'preflight',localAction:true});
+    const gpuRequired=st.runtime.backend==='cuda',cudaUuid=capabilities().cuda_device_uuid;
+    const decision=()=>gov.decide({phase:'preflight',localAction:true,gpuRequired,cudaUuid});
     const p=profile(),d=decision();
     if(!d.run){if(!signal)await reconcile();fail('PAUSED','the resource policy does not allow work now: '+d.reason,{reason:d.reason});}
     ev('info','preflight.started',{});
@@ -270,7 +317,14 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
         sc.send({cmd:g.run?'permit':'stop',id:e.id,reason:g.reason});
       }}});
     let r;
-    try{r=await sidecarCall(sc,'preflight',{model_dir:st.model.model_dir,model_files_digest:st.model.files_digest,backend:st.runtime.backend,vocab_hint:st.model.architecture?.vocab_size,task:{layers:p.layers,targets:p.targets,rank:p.rank,alpha:p.alpha,max_length}},signal);}
+    try{
+      if(gpuRequired){
+        const probe=await sidecarCall(sc,'probe',{backend:'cuda'},signal);
+        if(!probe.backend_ok||normalizeCudaUuid(probe.cuda_device_uuid)!==cudaUuid)
+          fail('RUNTIME_MISMATCH','CUDA runtime selected a different physical GPU');
+      }
+      r=await sidecarCall(sc,'preflight',{model_dir:st.model.model_dir,model_files_digest:st.model.files_digest,backend:st.runtime.backend,vocab_hint:st.model.architecture?.vocab_size,task:{layers:p.layers,targets:p.targets,rank:p.rank,alpha:p.alpha,max_length}},signal);
+    }
     catch(e){
       signal?.throwIfAborted();
       if(signal&&e.code==='STOPPED')fail('PAUSED','preflight paused by resource policy',{reason:decision().reason});
@@ -347,7 +401,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
         max_length:context,memory_limit_bytes:limit,training:expert.training,parameter_mask:mask,expert:{kind:expert.kind,key:expert.key,layers:expert.layers,
           rank:expert.rank,alpha:expert.alpha,intermediate:input.intermediate??256,training_mode:input.training_mode}},signal);
       const c=capabilities(),device=(await getIdentity())?.device_id??null;
-      const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,
+      const profile=mlxMemoryProfile({device,digest:model.id,precision:c.precision,runtime:c.runtime,runtime_fingerprint:c.runtime_check?.evidence?.fingerprint,
         revision:PINNED[st.profile_id]?.['cuda-nf4']?.source_revision,variant:st.model.variant_id,architecture:model.architecture_sha256,
         quantization:MLX_MEMORY_QUANTIZATION,schema:expert.schema_sha256,context,training:expert.training,mask});
       const samples=run.samples.map(s=>{
@@ -456,7 +510,8 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   // ---------- Training Lab (local coordinator) ----------
   function svc(){
     service??=createCoordinatorService({dir:path.join(dir,'coordinator'),startSidecar:lockedSidecar,log:m=>log('[coordinator] '+m),
-      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,runtime:capabilities().runtime,
+      evaluator:()=>st.runtime?.probe?.backend_ok&&st.model?.architecture_ok?{python:st.runtime.python,backend:st.runtime.backend,model_dir:st.model.model_dir,variant_id:st.model.variant_id,files_digest:st.model.files_digest,
+        appVersion:app.version,runtime:capabilities().runtime,runtime_check:capabilities().runtime_check,
         threads:gov.cpuThreads(os.availableParallelism?.()||2),extraEnv:testMode()?{KVALAH_COMPUTE_TEST:'1'}:{}}:null,
       canRunHeavy:(phase='preflight')=>gov.decide({phase,localAction:true}),
       verifiedCalibration:p=>p.device===identity?.device_id?(st.fusion_calibrations??[]).find(r=>
@@ -654,17 +709,17 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
   function snapshot(){
     const d=derived(),w=worker?.state;
     const decision=gov.decide();
-    return {version:VERSION,revision:++revision,test_mode:testMode(),platform,state:d.state,reason:d.reason,missing:d.missing||setup(),participation:st.participation,manual_pause:st.manual_pause,
+    return {version:VERSION,app_version:app.version,app_build:app.kvalahBuild??null,revision:++revision,test_mode:testMode(),platform,state:d.state,reason:d.reason,missing:d.missing||setup(),participation:st.participation,manual_pause:st.manual_pause,
       preparation:preparation.state,download_offer:preparation.state.reason==='DOWNLOAD_APPROVAL'?downloadOffer:null,
       consent:{required:!!st.link&&!consentFor(st.link),current:consentFor(st.link)||null,text:consentText(),history:st.consents.slice(-10)},
-      policy:gov.policy,nominal_monthly_hours:nominalMonthlyHours(gov.policy),budget:gov.budget(),month:gov.month(),measured:gov.measured(),
+      policy:gov.policy,active_preset:activePreset(gov.policy),nominal_monthly_hours:nominalMonthlyHours(gov.policy),budget:gov.budget(),month:gov.month(),measured:gov.measured(),
       governor:{decision,broker:gov.brokerBusy,sensors:redactSensors(gov.sensors)},
       profile:{id:st.profile_id,available:listProfiles().map(p=>p.id),variants:Object.keys(profile().variants),
         runtime_variants:Object.entries(profile().variants).filter(([,v])=>v.backend===st.runtime?.backend).map(([id])=>id)},
-      runtime:st.runtime,model:st.model?(({file_list,...m})=>m)(st.model):null,preflight:st.preflight,
+      runtime:st.runtime?{...st.runtime,installed_sidecar:FUSION_SIDECAR_VERSION,loaded_evidence:w?.runtime_evidence??null}:null,model:st.model?(({file_list,...m})=>m)(st.model):null,preflight:st.preflight,
       link:st.link,identity:identity?{device_id:identity.device_id,key_fingerprint:identity.key_fingerprint,secret_store:identity.secret_store}:null,
       worker:w?{state:w.state,reason:w.reason,task:w.task,metrics:w.metrics,last_accepted:w.last_accepted,outbox:w.outbox,last_rpc_error:w.last_rpc_error,session:w.session}:null,
-      last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
+      connection:w?.connection??lastConnection,last_error:lastError,lab:labView(),lab_addresses:lanAddresses(),legacy:legacyView(),events:events.slice(-80)};
   }
   const memoryDetails=s=>({ram_free_bytes:s.ram_free_bytes??null,ram_available_bytes:s.ram_available_bytes??s.ram_free_bytes??null,
     ram_reclaimable_bytes:s.ram_reclaimable_bytes??null,ram_total_bytes:s.ram_total_bytes??null,ram_observed_at:s.ram_observed_at??null,
@@ -690,20 +745,23 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       preflight:st.preflight?{ok:!!st.preflight.ok,max_length:st.preflight.max_length??null,step_s:st.preflight.step_s??null,model_load_s:st.preflight.model_load_s??null}:null,
       decision:{run:gov.decide().run,reason:gov.decide().reason},budget:gov.budget(),
       sensors:{...memoryDetails(s),at:s.at??null},
+      app_version:app.version,app_build:app.kvalahBuild??null,connection:w?.connection??lastConnection,
       worker:w?{state:w.state,reason:safeId(w.reason),outbox:w.outbox,task:w.task,metrics:w.metrics,last_rpc_error:w.last_rpc_error?eventDetails(w.last_rpc_error):null}:null,
       preparation:preparation.state,
       events:events.slice().reverse().map(e=>({seq:e.seq,ts:e.ts,severity:e.severity,code:e.code,details:eventDetails(e.details)}))};
   }
   async function boot(){
     await getIdentity().catch(e=>ev('error','identity.unreadable',{message:e.message}));
-    if(platform==='darwin'&&st.runtime?.backend==='mlx'&&st.runtime.probe?.backend_ok){
-      const sc=startSidecar({python:st.runtime.python,threads:1});
-      try{
-        const probe=await sc.call('probe',{backend:'mlx'}).promise;
-        st.runtime={...st.runtime,probe};save();
-      }catch(e){ev('warn','runtime.metadata_unavailable',{code:e.code});}
-      finally{await sc.stop(5000).catch(()=>sc.kill());}
+    if(shuttingDown)return;
+    if(st.runtime?.python&&(!st.runtime.verification||st.runtime.checked_app_version!==app.version||
+      st.runtime.backend==='cuda'&&st.runtime.cuda_identity_check_version!==1&&!normalizeCudaUuid(st.runtime.probe?.cuda_device_uuid))){
+      try{await setRuntime(st.runtime,undefined,{reconnect:false});}
+      catch(e){
+        st.runtime={...st.runtime,verification:null,checked_app_version:app.version,checked_at:now(),probe:{backend_ok:false,backend_error:{code:e.code||'RUNTIME_REQUIRED'}}};
+        save();ev('warn','runtime.metadata_unavailable',{code:e.code});
+      }
     }
+    if(shuttingDown)return;
     if(st.lab?.was_running&&st.lab.bind_ip)await labStart({bind_ip:st.lab.bind_ip,port:st.lab.port}).catch(e=>ev('warn','lab.autostart_failed',{message:e.message}));
     // Participation never auto-starts across app restarts without the consent record; with it, it resumes.
     await reconcile().catch(e=>{lastError={code:e.code,message:e.message};});
@@ -722,6 +780,7 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
     if(method==='GET'&&r==='diagnostics')return diagnostics();
     if(method==='GET'&&r==='onboarding/detect')return describeHardware({platform,dir,candidates:discover()});
     if(method==='GET'&&r==='fusion/inputs')return fusionInputs();
+    if(method==='GET'&&r==='fusion/evaluation-runs')return svc().remoteEvaluationState();
     if(method!=='POST')fail('NOT_FOUND','not found');
     switch(r){
       case 'consent/accept':return acceptConsent(b);
@@ -738,6 +797,14 @@ export function createController({dir,secretBox=fileSecretBox,startSidecar=rawSi
       case 'fusion/recommend':return svc().recommendFusion(b,fusionInputs().model);
       case 'fusion/memory-preflight':return fusionMemoryPreflight(b,request?.signal);
       case 'fusion/memory-trust':return svc().trustFusionMemoryCalibration(b);
+      case 'fusion/evaluation-preview':return svc().remoteEvaluationPreview(b);
+      case 'fusion/evaluation-start':return svc().remoteEvaluationStart(b);
+      case 'fusion/evaluation-cancel':return svc().remoteEvaluationCancel(b);
+      case 'fusion/assignment-control':return svc().controlFusionAssignment(b);
+      case 'fusion/training-evidence':return svc().exportFusionTraining(b);
+      case 'fusion/test-evidence':return svc().exportFusionTest(b);
+      case 'fusion/evaluation-export':return svc().remoteEvaluationExport(b);
+      case 'fusion/evaluation-trust':return svc().remoteEvaluationTrust(b);
       case 'fusion/version-evaluate':{
         sensorsOn();
         try{await refreshMemory();return await svc().evaluateExpertVersion(b);}

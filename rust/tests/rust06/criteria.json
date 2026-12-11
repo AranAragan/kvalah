@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "stage": "RUST-06",
+  "baseline": {
+    "source": "07ec2dea08e9d7b15b191ce58381ec1ca3fc7774",
+    "tree": "db98489dc6c2ed064d8594910da682fb972a55a7",
+    "cargo_lock_sha256": "dc174cfaeb13f08e5d25c2d03b25d1d9dd3006e94b8f184fe74c5691ca224bf1",
+    "node_oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+    "rust05_evidence_sha256": "112540d0373a48cc08e2562bf95349be9f3fb0738633fcaaee57403654e6e856"
+  },
+  "pass": "All 32 groups are mandatory. Use one final source for all native targets. Existing experimental availability, hardware NOT RUN and optional performance INCONCLUSIVE must be reported separately.",
+  "blocked": "Missing original historical updates or checkpoint data block the affected gate. Preserve successful independent measurements and never synthesize missing historical evidence.",
+  "groups": [
+    {"id": 1, "test": "expert-registry", "expect": "Node-compatible definition, registration, checkpoint import, fork, promotion, rejected lineage and reopening with exact schema and identity"},
+    {"id": 2, "test": "fusion-protocol", "expect": "Pinned DTOs, signed canonical bytes, immutable manifests, calibration and error parity across compatible training and evaluation contracts"},
+    {"id": 3, "test": "specialized-https", "expect": "Exercise all 18 specialized and 19 common routes including scoped auth, body limits, response parity, lease fencing, nonce and idempotent durable effects"},
+    {"id": 4, "test": "controlled-round-planner", "expect": "Reproduce HETERO-01 and all five HETERO-02 previews with expected slots, local steps, Train indices, supervised tokens and shard hashes"},
+    {"id": 5, "test": "slot-binding", "expect": "Immutable confirmed contract enforces explicit Worker identities, order, runtime fingerprint and admission across reorder, restart and heartbeat refresh"},
+    {"id": 6, "test": "quorum", "expect": "Count only distinct assigned devices and verified supervised tokens from an admissible generation; fail closed for release, expiry or insufficient coverage"},
+    {"id": 7, "test": "dataset-integrity", "expect": "Verify pinned dataset identity, canonical SHA-256, ordered rows, target masks, exact context and supervised tokens before assignment or evaluation"},
+    {"id": 8, "test": "train-cursor", "expect": "Only a successful checkpoint commit advances the accepted head and cursor together; preview, evaluation, refusal, repeated ACK and interruption do not advance them"},
+    {"id": 9, "test": "fedavg-parity", "expect": "Identical absolute B, exact supervised token weights, stable ordering, FP64 then FP32 and output bytes for legacy and Fusion in-memory reducers"},
+    {"id": 10, "test": "file-backed-parity", "expect": "Identical streamed safetensors bytes on full and masked fixtures, per-tensor contributor denominator, finite values and atomic publication"},
+    {"id": 11, "test": "regional-parity", "expect": "Ordered regional and global reductions match Node and reject duplicate groups, unbound contributors and invalid numerators"},
+    {"id": 12, "test": "outer-optimizer-parity", "expect": "FedAvgM, FedAdam, FedYogi, FedProx and DiLoCo preserve immutable algorithm config, first and continued reducers, moments, variance and exact checkpoint bytes"},
+    {"id": 13, "test": "frozen-a", "expect": "Frozen tensor bytes and schema verified across updates, reducers, checkpoint import, export and native stage fixtures"},
+    {"id": 14, "test": "historical-r60-replay", "expect": "Original 10 Pilot and 50 Research commits, exact accepted updates, token weights, Frozen A, aggregated B, format bytes, SHA-256, per-slot row cursor and parent lineage"},
+    {"id": 15, "test": "quality-gate", "expect": "Match immutable thresholds and parent and best baselines. Preserve rejected checkpoints and exclude Test observations from control decisions"},
+    {"id": 16, "test": "signed-training-evidence", "expect": "Verify original assignment and training receipt, key and scope, rows, losses and finite counts, Governor and exact result identity"},
+    {"id": 17, "test": "remote-evaluation", "expect": "Authenticated evaluation-only dispatch, receipt verification, evaluation memory evidence, runtime constraints, and loss/token normalization on historical observations and real mock Worker execution"},
+    {"id": 18, "test": "evaluation-modes", "expect": "Bare, candidate and paired use the matching checkpoint and model, row and token counts, canonical metrics, and distinct receipt expectations"},
+    {"id": 19, "test": "calibration", "expect": "Training and evaluation profiles use backend-specific requirements, valid signed measurements and trusted exact runtime/model keys"},
+    {"id": 20, "test": "held-out-test", "expect": "372 Validation rows and 46231 tokens; 273 held-out Test rows and 31004 tokens; context 256; split group disjointness and no Test use in training, tuning, selection or Quality Gate"},
+    {"id": 21, "test": "composition-orchestration", "expect": "Existing expert, Router, Loop, Engram, mHC, Pipeline, Regional and DiLoCo control contracts preserve stage ordering, publication and experimental availability"},
+    {"id": 22, "test": "storage-peer", "expect": "Node-compatible peer registration, grants, scoped manifest, verified chunks, replication, transfer quotas and refusal of expired or substituted authority"},
+    {"id": 23, "test": "mixed-fusion-matrix", "expect": "Exercise the four Node/Rust Coordinator and Worker pairings for legacy Smoke and applicable Fusion using synthetic CPU/mock and independently checked local history"},
+    {"id": 24, "test": "shared-resource-broker", "expect": "Shared permits arbitrate distinct Training, Evaluation, Inference and Offload policies, with no new owner until confirmed quiescence"},
+    {"id": 25, "test": "fault-injection", "expect": "Exercise every fault in section 23 with no duplicate commit, unsafe permit, leaked artifact or unauthorized cursor advance"},
+    {"id": 26, "test": "security", "expect": "Retain strict canonical Ed25519, TLS pin, nonce, persistent replay, parser bounds, path scope and synthetic-only public sources"},
+    {"id": 27, "test": "historical-integrity", "expect": "Recheck predecessor archive, original checkpoint, Frozen A, datasets and signed artifacts before and after offline use"},
+    {"id": 28, "test": "previous-regressions", "expect": "Run all RUST-01 through RUST-05 gates and existing Desktop, Offload, Node and Python regression suites with the pinned oracle"},
+    {"id": 29, "test": "windows-native", "expect": "Windows x64 MSVC matrix, locked build and test, provenance, SQLite linkage and minimum supported compiler"},
+    {"id": 30, "test": "linux-native", "expect": "Linux x64 GNU matrix, locked build and test, provenance, SQLite linkage and minimum supported compiler"},
+    {"id": 31, "test": "macos-arm64-native", "expect": "Native macOS ARM64 matrix, locked build and test, provenance, SQLite linkage, executable architecture and minimum supported compiler"},
+    {"id": 32, "test": "reproducible-evidence", "expect": "Tie source, lock, fixtures and native reports to the final commit; validate dependency, SBOM, benchmarks, individual archives and combined SHA-256"}
+  ],
+  "benchmarks": {
+    "b07": "Measure Node and Rust wall, CPU, peak RSS, byte I/O, hash verification, validation, reduction and serialization on identical inputs and outputs; report uncertain performance separately.",
+    "scale": "Separate generator queue, connect/handshake, request, SQLite, scheduler, heartbeat lateness and true offline; use bounded CPU and report the load envelope."
+  }
+}

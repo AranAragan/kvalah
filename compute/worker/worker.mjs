@@ -4,13 +4,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createClient} from './client.mjs';
 import {createOutbox} from './outbox.mjs';
 import {createArtifactCache} from './artifacts.mjs';
 import {maintainLease} from './lease.mjs';
 import {startSidecar as defaultSidecar} from './sidecar.mjs';
-import {verifyJSON} from '../protocol/sign.mjs';
+import {signJSON,verifyJSON} from '../protocol/sign.mjs';
 import {hashJSON,sha256} from '../protocol/hash.mjs';
 import {defaultChunkSize,chunkSizes} from '../protocol/transfer.mjs';
 import {decode} from '../protocol/safetensors.mjs';
@@ -19,15 +20,29 @@ import {ComputeError} from '../protocol/errors.mjs';
 import {isPrivateAddress} from '../../lan.mjs';
 import {verifyEnvelope} from '../fusion/registry.mjs';
 import {createStreamStore,indexArtifact,STREAM_CHUNK,checkStreamLayout} from '../fusion/stream.mjs';
-import {availableVram,fitsFusionMemory,validSampleAge} from '../fusion/admission.mjs';
+import {assessTrainingMemory,availableVram,validSampleAge} from '../fusion/admission.mjs';
+import {normalizeCudaUuid} from '../governor/sensors.mjs';
 import {assessUnifiedMemory,unifiedBudgetFromSensors} from '../fusion/unified-memory.mjs';
 import {createStorageDownload} from '../fusion/storage-peer.mjs';
+import {createRemoteEvaluationWorker} from './evaluation.mjs';
+import {assertLoadedRuntime,checkedRuntimeProbe} from '../fusion/runtime-evidence.mjs';
+import {assignmentBoundary,terminalControl} from '../fusion/assignment-control.mjs';
+import {createStepOutbox,measuredTrainingMetrics} from '../fusion/training-evidence.mjs';
+import {createRenewJournal,createRenewObserver,transientRenew} from '../fusion/renew-diagnostics.mjs';
 const sleep=(ms,signal)=>delay(ms,undefined,{signal}).catch(error=>{if(error.name!=='AbortError')throw error;});
 const jitter=ms=>ms*(0.8+Math.random()*0.4);
-const FINAL=['STALE','CONFLICT','DUPLICATE_DIFFERENT','LEASE_EXPIRED','INVALID_SCHEMA','INVALID_TENSOR','NONFINITE','UPDATE_NORM_LIMIT','TOKEN_MISMATCH','HASH_MISMATCH','NOT_OWNER','FORBIDDEN_SCOPE','UNSUPPORTED_PROTOCOL'];
-export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient,memoryCalibrations=()=>[]}){
+const connectionTerminal=new Set(['REVOKED','SESSION_SUPERSEDED','UNAUTHORIZED','BAD_SIGNATURE','UNSUPPORTED_PROTOCOL']);
+const connectionFailure=error=>connectionTerminal.has(error.code)||['SESSION_REQUIRED','CLOCK_SKEW','RATE_LIMITED','REPLAY'].includes(error.code)||
+  error.network||[500,503].includes(error.httpStatus);
+const FINAL=['STALE','CONFLICT','DUPLICATE_DIFFERENT','LEASE_EXPIRED','INVALID_SCHEMA','INVALID_TENSOR','NONFINITE','UPDATE_NORM_LIMIT','TOKEN_MISMATCH','HASH_MISMATCH','NOT_OWNER','FORBIDDEN_SCOPE','UNSUPPORTED_PROTOCOL','RUNTIME_MISMATCH','BAD_SIGNATURE'];
+export function createWorker({stateDir,identity,link,governor,runtime,capabilities,startSidecar=defaultSidecar,onState=()=>{},onEvent=()=>{},pauseHoldMs=60000,now=Date.now,makeClient=createClient,memoryCalibrations=()=>[],refreshRuntime}){
   fs.mkdirSync(path.join(stateDir,'tasks'),{recursive:true});
   const outbox=createOutbox(path.join(stateDir,'outbox'),{now});
+  const workerInstance=randomUUID();
+  let stepOutbox;
+  const stepStore=()=>stepOutbox??=createStepOutbox(path.join(stateDir,'fusion-step-outbox.sqlite'));
+  const renewJournal=createRenewJournal(path.join(stateDir,'fusion-renew.jsonl'));
+  const watchRenew=createRenewObserver(renewJournal,ev,now);
   const scope=hashJSON([link.project_id,link.endpoint,link.fingerprint,identity.device_id]);
   const address=new URL(link.endpoint).hostname.replace(/^\[|\]$/g,'');
   const trafficScope=isPrivateAddress(address)||address==='localhost'?'lan':'wan';
@@ -39,17 +54,32 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   const cache=createArtifactCache(path.join(stateDir,'cache-v1',scope),{limitBytes:()=>governor.policy.cache_limit_gib*2**30,onEvent:(code,details)=>ev(code,details)});
   const serverNow=()=>now()+(client.offset||0);
   const nativeMlx=runtime?.backend==='mlx';
+  const cuda=runtime?.backend==='cuda';
+  const cudaUuid=()=>normalizeCudaUuid(capabilities().cuda_device_uuid);
+  const computePolicy=options=>governor.decide({...options,gpuRequired:cuda,cudaUuid:cuda?cudaUuid():null});
+  let runtimeMismatch=false,refreshingRuntime=null,runtimeRefreshNeeded=false;
+  const advertisedCapabilities=()=>({...capabilities(),...(runtimeMismatch||refreshingRuntime||runtimeRefreshNeeded?{runtime_check:null}:{}),
+    fusion_evaluation_v1:['cuda','mlx'].includes(runtime?.backend),fusion_reliable_v1:true});
   const entries=()=>outbox.pending().filter(e=>e.scope===scope);
   const fusionScope='fusion:'+scope;
   const fusionEntries=()=>outbox.pending().filter(e=>e.scope===fusionScope);
   let fusionWaiting=null;
-  let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null,heartbeatRunning=false;
-  let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null;
+  const interrupted=new Set();
+  let state='CONNECTING',reason=null,session=null,stopping=false,loop=null,hb=null,current=null,sidecar=null,abort=new AbortController(),lastAccepted=null,lastRpcError=null;
+  let lastHeartbeat=null,heartbeatInFlight=null,maintenance=null,linkError=null,failures=0,retryAt=null,retryDelay=10000;
+  let sidecarEvents=null,idleWatch=null,sidecarClosing=null,sidecarThreads=null,sidecarLane=null,lastEvaluation=false;
+  let loadedEvidence=null,residentAllocation=null;
   const runtimeMode=()=>governor.policy.runtime_mode??(governor.policy.keep_warm?'warm':'cold');
   const metrics={tasks_accepted:0,tasks_rejected:0,accepted_tokens:0,supervised_tokens:0,optimizer_steps:0,busy_ms:0,bytes_in:0,bytes_out:0,last_loss:null,tokens_per_s:null,model_load_s:null,peak_allocated_bytes:null,peak_reserved_bytes:null,mlx_peak_bytes:null,cpu_fraction:null};
   const acceptedIds=new Set();
   const submittedCalibrations=new Set();
   const residentDigest=()=>sidecar?.running&&metrics.resident_model===1?runtime.files_digest:null;
+  const cudaResident=()=>cuda&&sidecar?.running&&residentAllocation?.owner===sidecar&&residentAllocation.uuid===cudaUuid()&&
+    residentAllocation.fingerprint===capabilities().runtime_check?.evidence?.fingerprint?residentAllocation:null;
+  const evaluationResident=()=>sidecarLane==='fusion'&&(!cuda||cudaResident())?residentDigest():null;
+  const remoteEvaluation=createRemoteEvaluationWorker({stateDir,scope:'fusion-evaluation:'+scope,client,outbox,identity,runtime,governor,
+    capabilities,now,serverNow,networkDecision,trafficRemaining,ev,watchRenew,checkRuntime:verifyAssignmentRuntime,
+    residentDigest:evaluationResident,residentBytes:()=>metrics.fusion_resident_bytes??0});
   for(const entry of outbox.all().filter(e=>e.scope===scope&&['accepted','committed','acked'].includes(e.state)).sort((a,b)=>a.closed_at-b.closed_at)){
     const id=entry.result?.update_id;
     if(!id||acceptedIds.has(id))continue;
@@ -64,15 +94,64 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   }
   outbox.gc();
   function setState(s,r=null,extra){if(s!==state||r!==reason){state=s;reason=r;onState({state:s,reason:r,task:current?publicTask(current):null,...extra});}}
-  const publicTask=t=>({task_id:t.manifest.task_id,round:t.manifest.round,experiment_id:t.manifest.experiment_id,run_id:t.manifest.run_id,step:t.step||0,steps:t.manifest.local_steps,expected_tokens:t.manifest.expected_supervised_tokens,lease:t.lease?.snapshot??null});
-  const ev=(code,details)=>onEvent({ts:now(),code,details});
-  async function connect(){
-    setState('CONNECTING');
-    await client.syncTime();governor.setServerOffset(client.offset);
-    session=await client.post('/v2/devices/session',{});
-    if(session.state==='pending'){setState('CONNECTING','pending_approval');}
-    clearInterval(hb);hb=setInterval(()=>heartbeat().catch(()=>{}),10000);hb.unref?.();
-    await heartbeat();
+  const publicTask=t=>({task_id:t.manifest.task_id,round:t.manifest.round,experiment_id:t.manifest.experiment_id,run_id:t.manifest.run_id,step:t.step||0,steps:t.manifest.local_steps,expected_tokens:t.manifest.expected_supervised_tokens,lease:t.lease?.snapshot??null,
+    ...(t.evaluation?{kind:'evaluation-only'}:{})});
+  function ev(code,details){onEvent({ts:now(),code,details});}
+  function scheduleHeartbeat(ms){
+    clearTimeout(hb);
+    if(!stopping)hb=setTimeout(()=>void heartbeat(),ms).unref?.();
+  }
+  function failedConnection(error){
+    if(stopping)return;
+    linkError={at:now(),code:error.code??'UNAVAILABLE',...error.rpc};
+    recordRpcError('heartbeat.error',error);
+    if(connectionTerminal.has(error.code)){
+      ev('session.'+error.code.toLowerCase(),{code:error.code});
+      halt(error.code==='REVOKED'?'revoked':error.code==='SESSION_SUPERSEDED'?'session_superseded':error.code);
+      return;
+    }
+    if(error.code==='SESSION_REQUIRED')session=null;
+    failures++;
+    const backoff=failures>5?60000:Math.min(30000,jitter(2000*2**(failures-1)));
+    retryDelay=Math.round(Math.max(backoff,Math.min(60000,(error.retryAfter??0)*1000)));
+    retryAt=now()+retryDelay;
+    if(!current)setState('ERROR_RECOVERABLE',linkError.code);
+    if(!heartbeatInFlight)scheduleHeartbeat(retryDelay);
+  }
+  function checkRecoveredRuntime(){
+    if(!runtimeRefreshNeeded||!refreshRuntime||current||refreshingRuntime||stopping||!governor.decide({phase:'preflight'}).run)return;
+    // Keep control heartbeats alive while Python verifies the configured runtime in the background.
+    refreshingRuntime=Promise.resolve().then(()=>refreshRuntime(abort.signal)).then(ok=>{
+      runtimeMismatch=!ok;
+      if(!ok&&!stopping)ev('runtime.refresh_failed',{code:'RUNTIME_MISMATCH'});
+    },error=>{
+      runtimeMismatch=true;
+      if(!stopping)ev('runtime.refresh_failed',{code:error.code??'RUNTIME_MISMATCH'});
+    }).finally(()=>{runtimeRefreshNeeded=false;refreshingRuntime=null;});
+  }
+  function heartbeat(){
+    if(stopping)return;
+    if(heartbeatInFlight)return heartbeatInFlight;
+    heartbeatInFlight=exchangeHeartbeat().finally(()=>{
+      heartbeatInFlight=null;scheduleHeartbeat(retryDelay);
+    });
+    return heartbeatInFlight;
+  }
+  async function exchangeHeartbeat(){
+    try{
+      if(!session||linkError){
+        await client.syncTime({signal:abort.signal});governor.setServerOffset(client.offset);
+        if(!session)session=await client.post('/v2/devices/session',{},{signal:abort.signal});
+      }
+      if(linkError&&refreshRuntime)runtimeRefreshNeeded=true;
+      await sendHeartbeat();
+      lastHeartbeat=now();
+      if(linkError)ev('connection.recovered',{attempt:failures,code:linkError.code});
+      linkError=null;failures=0;retryAt=null;retryDelay=10000;
+      checkRecoveredRuntime();
+    }catch(error){failedConnection(error);return;}
+    if(!current&&session?.state==='active'&&!stopping&&!maintenance)
+      maintenance=maintainWorkerRecords().catch(error=>recordRpcError('heartbeat.maintenance_error',error)).finally(()=>{maintenance=null;});
   }
   async function reconcileAccepted(){
     const entries=[...outbox.awaitingAck(),...outbox.accepted()].filter(e=>e.scope===scope&&(e.result?.update_id||e.update_id)&&
@@ -89,53 +168,52 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         ...(st.round_state==='COMMITTED'?{state:'committed',closed_at:now()}:null)});
     }
   }
-  async function heartbeat(){
-    if(!session||heartbeatRunning||stopping)return;
-    heartbeatRunning=true;
+  async function sendHeartbeat(){
     const b=client.bytes;metrics.bytes_in=b.in;metrics.bytes_out=b.out;
-    const caps=capabilities();
-    try{
-      const admission=governor.decide({phase:'admission'}),network=networkDecision();
+    const caps=advertisedCapabilities();
+      const admission=computePolicy({phase:'admission'}),network=networkDecision();
       const disk=fs.statfsSync(stateDir);
       const sensors=governor.sensors,gpu=sensors?.gpu;
       const age=at=>Number.isFinite(at)?now()-at:null;
       const unified=nativeMlx?unifiedBudgetFromSensors(sensors,governor.policy):null;
       const r=await client.post('/v2/devices/heartbeat',{session_id:session.session_id,status:{state,pause_reason:reason,
-        eligible:admission.run&&network.run&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
+        eligible:admission.run&&network.run&&!runtimeMismatch&&!runtimeRefreshNeeded&&state!=='BLOCKED_BY_TRAFFIC_POLICY',blocking_reason:admission.reason||network.reason||
+          (runtimeMismatch||runtimeRefreshNeeded?'runtime_identity':null)||
           (state==='BLOCKED_BY_TRAFFIC_POLICY'?'traffic_cap':null)},
         metrics:{...metrics,traffic_remaining:trafficRemaining(),temperature_c:governor.sensors?.gpu?.temperature_c??null,
           ram_available_bytes:sensors?.ram_available_bytes??sensors?.ram_free_bytes??null,
           ...(sensors?.ram_source?{ram_free_bytes:sensors.ram_free_bytes??null}:{}),
-          ...(nativeMlx?{unified_memory:unified,resident_model_digest:residentDigest(),
+          ...(nativeMlx||cuda?{resident_model_digest:cuda?cudaResident()?.digest??null:residentDigest()}:{}),
+          ...(cuda?{cuda_device_uuid:gpu?.cuda_device_uuid??null,resident_runtime_fingerprint:cudaResident()?.fingerprint??null}:{}),
+          evaluation_resident_digest:evaluationResident(),
+          ...(nativeMlx?{unified_memory:unified,
             swap_in_bytes_per_sec:sensors.swap_in_bytes_per_sec??null,swap_out_bytes_per_sec:sensors.swap_out_bytes_per_sec??null}:{}),
           vram_used_bytes:gpu?.memory_used_bytes??null,vram_free_bytes:gpu?.memory_free_bytes??null,vram_total_bytes:gpu?.memory_total_bytes??null,
           ...(runtime?.backend==='cuda'?{gpu_sample_age_ms:age(gpu?.observed_at)}:{}),ram_sample_age_ms:age(sensors?.ram_observed_at),
           gpu_utilization_pct:gpu?.utilization_pct??null,power_w:gpu?.power_w??null,disk_free_bytes:disk.bavail*disk.bsize,
           fusion_worker_limit_bytes:governor.policy.max_worker_mem_gib==null?null:Math.floor(governor.policy.max_worker_mem_gib*2**30),
+          fusion_ram_reserve_bytes:Math.ceil(governor.policy.min_free_ram_gib*2**30),fusion_vram_reserve_bytes:Math.ceil(governor.policy.min_free_vram_gib*2**30),
           fusion_opt_in:Number(governor.policy.fusion_training===true),fusion_duty_pct:governor.policy.gpu_target_pct,
           fusion_masked_training:1,fusion_telemetry_version:1,
           fusion_temp_limit:governor.policy.temp_limit_c,fusion_cache_bytes:Math.min(governor.policy.cache_limit_gib*2**30,disk.bavail*disk.bsize)},
         capabilities:caps,runtime_version:caps.runtime_version},{signal:abort.signal});
       session.state=r.state;
-      if(!current&&session.state==='active'){
+  }
+  async function maintainWorkerRecords(){
+        const caps=advertisedCapabilities();
         await reconcileAccepted();
         if(client.features?.includes('fusion-work-v2'))await reconcileFusion();
         if(nativeMlx&&client.features?.includes('fusion-unified-memory-v1')&&governor.policy.fusion_training){
           const record=memoryCalibrations().find(x=>x.id&&!submittedCalibrations.has(x.id)&&x.profile?.digest===runtime.files_digest&&
-            hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null));
+            hashJSON(x.profile.runtime)===hashJSON(caps.runtime??null)&&
+            (x.profile.runtime_fingerprint??null)===(caps.runtime_check?.evidence?.fingerprint??null));
           if(record)try{
-            await client.post('/v2/fusion/work/calibration',{session_id:session.session_id,record},{signal:abort.signal});
+            await client.post('/v2/fusion/work/calibration',{session_id:session.session_id,record,envelope:{record,signature:signJSON(identity.private_key,record)}},{signal:abort.signal});
             submittedCalibrations.add(record.id);
           }catch(error){ev('fusion.calibration_retry',{code:error.code??'UNAVAILABLE'});}
         }
-      }
-    }catch(e){
-      if(e.code==='SESSION_SUPERSEDED'||e.code==='REVOKED'){ev('session.'+e.code.toLowerCase(),{message:e.message});await halt(e.code==='REVOKED'?'revoked':'session_superseded');}
-      if(!stopping)recordRpcError('heartbeat.error',e);
-      throw e;
-    }finally{heartbeatRunning=false;}
   }
-  async function halt(why){stopping=true;abort.abort();setState('ERROR_RECOVERABLE',why);}
+  function halt(why){stopping=true;clearTimeout(hb);abort.abort();setState('ERROR_RECOVERABLE',why);}
   function recordRpcError(code,error,details={}){
     if(error.rpc)lastRpcError={at:now(),...error.rpc,...details};
     ev(code,{code:error.code,...error.rpc,...details});
@@ -361,10 +439,58 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   async function closeSidecar(){
     clearInterval(idleWatch);idleWatch=null;
     if(sidecar){
-      const sc=sidecar;sidecar=null;metrics.resident_model=0;metrics.fusion_resident_bytes=0;governor.setSensors?.({worker_memory_bytes:null});
+      const sc=sidecar;sidecar=null;sidecarLane=null;lastEvaluation=false;
+      loadedEvidence=null;residentAllocation=null;
+      metrics.resident_model=0;metrics.fusion_resident_bytes=0;governor.setSensors?.({worker_memory_bytes:null});
       sidecarClosing=sc.stop(10000).catch(()=>{});
     }
     await sidecarClosing;
+  }
+  async function probeLoaded(sc,expected){
+    const timer=setTimeout(()=>sc.kill(),60000);
+    try{
+      const probe=await sc.call('probe',{backend:runtime.backend}).promise;
+      if(cuda&&(!cudaUuid()||normalizeCudaUuid(probe.cuda_device_uuid)!==cudaUuid()))
+        throw new ComputeError('RUNTIME_MISMATCH','loaded CUDA runtime selected a different physical GPU');
+      const evidence=checkedRuntimeProbe(probe,runtime);
+      return expected?assertLoadedRuntime(evidence,expected):evidence;
+    }catch(error){
+      runtimeMismatch=error.code==='RUNTIME_MISMATCH';
+      if(runtimeMismatch&&refreshRuntime)runtimeRefreshNeeded=true;
+      throw error;
+    }
+    finally{clearTimeout(timer);}
+  }
+  async function verifyAssignmentRuntime(expected,signal){
+    if(!expected&&!cuda)return null;
+    const decision=computePolicy({phase:'preflight'});
+    if(!decision.run)throw new ComputeError('STOPPED','local resource policy blocked runtime verification');
+    clearInterval(idleWatch);idleWatch=null;
+    await sidecarClosing;
+    if(sidecar?.running){
+      try{return loadedEvidence=await probeLoaded(sidecar,expected);}
+      finally{monitorResident();}
+    }
+    const probe=startSidecar({python:runtime.python,threads:1,extraEnv:runtime.extraEnv});
+    const kill=()=>probe.kill();
+    signal?.addEventListener('abort',kill,{once:true});
+    try{signal?.throwIfAborted();return await probeLoaded(probe,expected);}
+    finally{signal?.removeEventListener('abort',kill);await probe.stop(3000).catch(()=>probe.kill());}
+  }
+
+  async function renewFusion(m,progress,{signal,delivery=false}={}){
+    const sent=m.reliable?stepStore().batch(m.task_id):[];
+    const reply=await watchRenew(m.task_id,()=>client.post(`/v2/fusion/work/${m.task_id}/renew`,
+      {...progress,...(sent.length?{step_events:sent}:{}),...(delivery?{delivery:true}:{})},{signal}));
+    if(sent.length&&!signal?.aborted)stepStore().ack(m.task_id,sent,reply.step_ack);
+    return reply;
+  }
+
+  function observeControl(job,next){
+    if(!job||!next)return;
+    const old=job.control;
+    if(!old||next.revision>old.revision||next.revision===old.revision&&
+      !(old.state==='PAUSED'&&next.state==='PAUSE_REQUESTED'||old.state==='RUNNING'&&next.state==='RESUME_REQUESTED'))job.control=next;
   }
   function monitorResident(){
     const since=performance.now();
@@ -379,24 +505,41 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
   }
   async function train(m,p,dir,lease,fusionArgs=null,recheck=null){
     const logical=os.availableParallelism?.()||os.cpus().length,threads=governor.cpuThreads(logical);
-    let lastAcc=performance.now(),pausedSince=null,stopSent=false,watchdog;
+    let lastAcc=performance.now(),pausedSince=null,pausedReason=null,stopSent=false,watchdog;
     const signal=AbortSignal.any([abort.signal,lease.signal]);
     const accountNow=(gpuMs=0)=>{const t=performance.now();governor.account({wallMs:t-lastAcc,gpuMs});lastAcc=t;};
-    const retain=runtimeMode()!=='cold';
+    const evaluation=current.evaluation;
+    const doingWork=evaluation?'EVALUATING':'TRAINING';
+    const lane=fusionArgs?'fusion':'compute';
+    const retain=runtimeMode()!=='cold'&&evaluation?.operation!=='preflight';
     let finished=false;
     try{
       setState('PREPARING','loading_model');
       if(fusionArgs)current.phase='LOADING_MODEL';
       clearInterval(idleWatch);idleWatch=null;
       await sidecarClosing;
-      if(sidecar&&(!sidecar.running||sidecarThreads!==threads||!retain))await closeSidecar();
+      if(sidecar&&(!sidecar.running||sidecarThreads!==threads||!retain||((evaluation||lastEvaluation)&&sidecarLane!==lane)))await closeSidecar();
       sidecarEvents=async e=>{
         if(e.type==='loaded'){
           metrics.model_load_s=e.model_load_s??null;metrics.model_cache_hits=(metrics.model_cache_hits||0)+(e.cache_hit?1:0);
           metrics.resident_model=retain?1:0;
           metrics.fusion_resident_bytes=fusionArgs&&retain&&Number.isSafeInteger(e.resident_bytes)?e.resident_bytes:0;
-          if(fusionArgs){current.phase='TRAINING';current.telemetry.model_load_ms=Number.isFinite(e.model_load_s)?e.model_load_s*1000:null;}
-          setState('TRAINING');
+          residentAllocation=cuda&&metrics.fusion_resident_bytes&&loadedEvidence?.fingerprint?
+            {owner:sidecar,uuid:cudaUuid(),fingerprint:loadedEvidence.fingerprint,digest:runtime.files_digest,bytes:metrics.fusion_resident_bytes}:null;
+          if(fusionArgs){current.phase=doingWork;current.telemetry.model_load_ms=Number.isFinite(e.model_load_s)?e.model_load_s*1000:null;}
+          setState(doingWork);
+        }
+        if(evaluation&&e.type==='evaluation_sample'){
+          try{evaluation.sample(e.residency);}
+          catch{stopSent=true;sidecar.kill();}
+        }
+        if(evaluation&&e.type==='evaluation_progress'){
+          evaluation.progress(e);
+          const memory=nativeMlx?(e.process_footprint_bytes??e.allocator_peak_bytes):e.allocator_peak_bytes;
+          if(Number.isFinite(memory))governor.setSensors?.({worker_memory_bytes:memory});
+          accountNow(e.compute_ms||0);
+          current.sleepMs=governor.afterStep(e.compute_ms||0);
+          onState({state,reason,task:publicTask(current),metrics:{...metrics}});
         }
         if(e.type==='step'){
           current.step=e.step;metrics.last_loss=e.loss;metrics.optimizer_steps++;metrics.busy_ms+=e.compute_ms||0;
@@ -409,19 +552,32 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           current.sleepMs=governor.afterStep(e.compute_ms||0);
           if(fusionArgs){
             current.telemetry.compute_ms+=(e.compute_ms??0);
-            void client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:e.step,loss:e.loss,bytes:metrics.bytes_in},{signal}).catch(()=>{});
+            if(m.reliable){
+              try{if(!stepStore().add(m.task_id,e))ev('fusion.step_telemetry_incomplete',{task_id:m.task_id,step:e.step});}
+              catch{ev('fusion.step_telemetry_incomplete',{task_id:m.task_id,step:e.step});}
+            }else void renewFusion(m,{phase:current.phase,step:e.step,loss:e.loss,bytes:metrics.bytes_in},{signal}).catch(()=>{});
           }
           else client.post(`/v2/tasks/${m.task_id}/progress`,{lease_id:m.lease_id,session_id:session.session_id,step:e.step,steps:m.local_steps,supervised_tokens:e.supervised_tokens_total,loss:e.loss,state:'TRAINING'},{signal}).catch(()=>{});
           onState({state,reason,task:publicTask(current),metrics:{...metrics}});
         }
-        if(e.type==='permit_request')permitLoop(e).catch(err=>ev('permit.error',{message:err.message}));
+        if(e.type==='permit_request')permitLoop(e).catch(err=>{
+          ev('permit.error',{code:err.code??'INTERNAL'});sidecar?.kill();
+        });
       };
       if(!sidecar){
         sidecarThreads=threads;
         sidecar=startSidecar({python:runtime.python,threads,extraEnv:runtime.extraEnv,onLog:l=>ev('sidecar.log',{line:l}),
           onEvent:e=>sidecarEvents?.(e)});
       }
-      if(fusionArgs&&runtime.backend==='mlx'){
+      sidecarLane=lane;
+      lastEvaluation=!!evaluation;
+      if(current.runtimeExpected||cuda){
+        const verify=()=>sidecar.kill();
+        signal.addEventListener('abort',verify,{once:true});
+        try{signal.throwIfAborted();current.runtimeLoaded=loadedEvidence=await probeLoaded(sidecar,current.runtimeExpected);}
+        finally{signal.removeEventListener('abort',verify);}
+      }
+      if(fusionArgs){
         const owned=sidecar;
         watchdog=setInterval(()=>{
           if(governor.sensors.memory_pressure==='critical'&&sidecar===owned&&!stopSent){
@@ -431,10 +587,14 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         watchdog.unref?.();
       }
       async function permitLoop(e){
-        if(current.sleepMs>0){setState('TRAINING','throttle');await sleep(Math.min(current.sleepMs,2147483647),signal);accountNow();}
+        const throttleUntil=performance.now()+current.sleepMs;
+        if(current.sleepMs>0){
+          evaluation?.governor('throttled','time_share');
+          current.sleepMs=0;
+        }
         let cacheReleased=false;
         const stepDecision=()=>{
-          const d=governor.decide({phase:e.step===0?'preflight':'compute'});
+          const d=computePolicy({phase:e.step===0||evaluation&&cuda?'preflight':'compute',memoryHeadroom:!!fusionArgs});
           if(d.run&&fusionArgs&&nativeMlx){
             const s=governor.sensors,budget=unifiedBudgetFromSensors(s,governor.policy);
             if(!budget||!validSampleAge(now()-(s.ram_observed_at??NaN)))return {run:false,reason:'sensor_unavailable_memory'};
@@ -447,30 +607,64 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           if(stopping||lease.signal.aborted){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:stopping?'stopping':'lease_lost'});return;}
           if(fusionArgs&&!governor.policy.fusion_training){stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:'policy:fusion_disabled'});return;}
           let d=stepDecision();
-          if(d.run&&fusionArgs){
-            try{await client.post(`/v2/fusion/work/${m.task_id}/renew`,{phase:current.phase,step:current.step,bytes:metrics.bytes_in},{signal});}
+          if(fusionArgs&&(d.run||current.control&&current.control.state!=='RUNNING')){
+            try{
+              let localReady=d.run;
+              if(localReady&&current.control?.state==='RESUME_REQUESTED'&&recheck)try{recheck();}catch{localReady=false;}
+              const boundary=assignmentBoundary(current.control,{localReady});
+              const reply=evaluation?await evaluation.permit(boundary):await renewFusion(m,
+                {phase:current.phase,step:current.step,bytes:metrics.bytes_in,boundary},{signal});
+              observeControl(current,reply?.control);
+              if(terminalControl(current.control?.state)){
+                stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:current.control.state});return;
+              }
+            }
             catch(error){
               if(stopSent||signal.aborted)continue;
-              if(!['UNAVAILABLE','RATE_LIMITED'].includes(error.code)){
+              if(!transientRenew(error.renewCategory)||!['UNAVAILABLE','RATE_LIMITED'].includes(error.code)){
                 stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:error.code||'fusion_lease'});return;
               }
-              d={run:false,reason:'coordinator_offline'};
+              d={run:false,reason:'renew_'+error.renewCategory.toLowerCase()};
             }
             if(stopSent||stopping||lease.signal.aborted||!governor.policy.fusion_training)continue;
             if(d.run)d=stepDecision();
+          }
+          if(d.run&&current.control&&current.control.state!=='RUNNING')d={run:false,reason:'admin_pause'};
+          if(d.run&&performance.now()<throttleUntil){
+            setState(doingWork,'throttle');await sleep(Math.min(1000,Math.max(0,throttleUntil-performance.now())),signal);accountNow();continue;
           }
           if(d.run){
             if(e.step===0&&recheck)try{recheck();}catch(error){
               stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:current.releaseReason??error.code});return;
             }
-            pausedSince=null;setState('TRAINING');sidecar.send({cmd:'permit',id:e.id});return;
+            if(evaluation){
+              if(pausedSince!==null)evaluation.governor('resumed',evaluation.reason??'policy');
+              evaluation.reason=null;
+              current.phase=e.step===0?'LOADING_MODEL':doingWork;
+            }
+            if(pausedSince!==null){
+              const observed={event:'governor.resumed',assignment_id:m.task_id,at:now(),reason:pausedReason,paused_ms:performance.now()-pausedSince};
+              if(fusionArgs)renewJournal(observed);
+              current.governorEvent?.('resumed',pausedReason);
+            }
+            pausedSince=null;pausedReason=null;setState(doingWork);sidecar.send({cmd:'permit',id:e.id});return;
+          }
+          if(evaluation){
+            evaluation.governor('paused',d.reason);
+            current.phase='PAUSED';evaluation.reason=d.reason;
+          }
+          if(pausedReason!==d.reason){
+            pausedReason=d.reason;
+            if(fusionArgs)renewJournal({event:'governor.paused',assignment_id:m.task_id,at:now(),reason:d.reason});
+            current.governorEvent?.('paused',d.reason);
           }
           pausedSince??=performance.now();setState('PAUSED',d.reason);
           if(!cacheReleased&&fusionArgs&&runtime.backend==='mlx'&&d.reason==='memory_warning'){
             cacheReleased=true;sidecar.send({cmd:'release_mlx_cache',id:e.id});
           }
-          const hardBlock=['disabled','temperature','thermal_state','memory_pressure','low_memory','low_vram','worker_memory_limit','strict_operation_unbounded','cpu_zero','gpu_zero'].includes(d.reason);
-          if(hardBlock||performance.now()-pausedSince>pauseHoldMs){
+          const hardBlock=['disabled','temperature','thermal_state','memory_pressure','low_memory','low_vram','sensor_unavailable_gpu','sensor_unavailable_memory','worker_memory_limit','strict_operation_unbounded','cpu_zero','gpu_zero'].includes(d.reason);
+          if(hardBlock||d.reason!=='admin_pause'&&performance.now()-pausedSince>pauseHoldMs||
+            current.control?.hold_until!=null&&current.control.hold_until<=serverNow()){
             if(fusionArgs)current.releaseReason=d.reason==='low_memory'?'INSUFFICIENT_RAM':d.reason==='low_vram'?'INSUFFICIENT_VRAM':'RESOURCE_POLICY_BLOCKED';
             stopSent=true;sidecar.send({cmd:'stop',id:e.id,reason:'policy:'+d.reason});return;
           }
@@ -478,13 +672,13 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
           lastAcc=performance.now();   // paused time is not budget time
         }
       }
-      const call=fusionArgs?sidecar.call('fusion_train',{...fusionArgs,retain_model:retain}):sidecar.call('train',{task:{task_id:m.task_id,lease_id:m.lease_id,run_id:m.run_id,round:m.round,round_attempt:m.round_attempt,dataset_shard_hash:m.dataset_shard_hash,mask_checksum:m.mask_checksum,model_files_digest:m.model_files_digest,
+      const call=fusionArgs?sidecar.call(evaluation?'fusion_evaluate':'fusion_train',{...fusionArgs,retain_model:retain}):sidecar.call('train',{task:{task_id:m.task_id,lease_id:m.lease_id,run_id:m.run_id,round:m.round,round_attempt:m.round_attempt,dataset_shard_hash:m.dataset_shard_hash,mask_checksum:m.mask_checksum,model_files_digest:m.model_files_digest,
         local_steps:m.local_steps,grad_accum:m.grad_accum,max_length:m.max_length,optimizer:m.optimizer,rank:m.rank,alpha:m.alpha,
         profile:p.id,targets:p.targets,layers:p.layers,expected_supervised_tokens:m.expected_supervised_tokens,base_adapter_hash:m.base_adapter_hash,frozen_A_hash:m.frozen_A_hash},
         paths:{task_dir:dir,model_dir:runtime.model_dir},backend:runtime.backend,retain_model:retain});
       const result=await call.promise;
       finished=true;
-      return result;
+      return {...result,loaded_runtime:current.runtimeLoaded??null};
     }finally{
       clearInterval(watchdog);
       accountNow();
@@ -515,7 +709,18 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
     const uploadStarted=performance.now();
     const base=`/v2/fusion/work/${entry.task.task_id}`;
     const status=await client.get(base+'/status',{signal});
-    if(status.status!=='pending'){recordFusionReceipt(entry,status);return;}
+    if(status.status!=='pending'){recordFusionReceipt(entry,status);if(entry.task.reliable)stepStore().forget(entry.task.task_id);return;}
+    if(entry.task.reliable){
+      const store=stepStore();
+      let batch=store.batch(entry.task.task_id);
+      while(batch.length){
+        const reply=await renewFusion(entry.task,{step:entry.task.local_steps,phase:'UPLOADING'},{signal,delivery:true});
+        if(terminalControl(reply.control?.state))throw new ComputeError('STALE','Fusion assignment was terminated');
+        const remaining=store.batch(entry.task.task_id);
+        if(remaining[0]?.step===batch[0].step)break;
+        batch=remaining;
+      }
+    }
     const route=base+'/upload';
     const source=outbox.file(entry.key);
     const artifact=await indexArtifact(source,{chunk:STREAM_CHUNK,expectedHash:entry.payload_sha256,signal});
@@ -532,9 +737,11 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       }});
       const elapsed=performance.now()-uploadStarted;
       const telemetry=entry.meta.telemetry;
-      confirmed=await client.post(route+'/complete',{...(telemetry?{telemetry:{...telemetry,upload_ms:elapsed,wall_ms:telemetry.wall_ms+elapsed}}:{})}, {signal});
+      confirmed=await client.post(route+'/complete',{receipt:entry.meta.worker_receipt,
+        ...(telemetry?{telemetry:{...telemetry,upload_ms:elapsed,wall_ms:telemetry.wall_ms+elapsed}}:{})}, {signal});
     }
     recordFusionReceipt(entry,confirmed);
+    if(entry.task.reliable)stepStore().forget(entry.task.task_id);
   }
   async function claimFusion(){
     const pending=fusionEntries()[0];
@@ -544,13 +751,15 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         if(['LEASE_EXPIRED','STALE','NOT_OWNER','DUPLICATE_DIFFERENT'].includes(error.code))outbox.update(pending.key,{state:'expired',closed_at:now()});
         else if(['HASH_MISMATCH','TOKEN_MISMATCH'].includes(error.code)){
           outbox.update(pending.key,{state:'quarantined',last_error:{code:error.code},closed_at:now()});
+          if(pending.task.reliable)stepStore().forget(pending.task.task_id);
           ev('fusion.result_quarantined',{code:error.code,task_id:pending.task.task_id});
         }
         else throw error;
       }
       return true;
     }
-    const r=await client.post('/v2/fusion/work/claim',{consent:true,backend:runtime.backend,model_sha256:runtime.files_digest,available_bytes:trafficRemaining(),
+    if(runtimeMismatch)return false;
+    const r=await client.post('/v2/fusion/work/claim',{consent:true,backend:runtime.backend,model_sha256:runtime.files_digest,available_bytes:trafficRemaining(),worker_instance:workerInstance,
       storage_downloads:governor.policy.fusion_peer_downloads},{signal:abort.signal});
     fusionWaiting=!r.task&&r.decision?.run_id?r.decision:null;
     if(!r.task)return false;
@@ -563,14 +772,17 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         !Number.isSafeInteger(f.result_bytes)||f.result_bytes<4||f.parameter_mask.some(t=>typeof t!=='string')))||
       f.artifacts.find(a=>a.kind==='expert')?.sha256!==f.parent||!f.artifacts.some(a=>a.kind==='train'))
       throw new ComputeError('INVALID_SCHEMA','Fusion assignment does not match this worker');
+    if(interrupted.has(f.id)){
+      await client.post(`/v2/fusion/work/${f.id}/release`,{reason:'RESTART_REQUIRED'},{signal:abort.signal});
+      interrupted.delete(f.id);stepStore().forget(f.id);return true;
+    }
     const checkMemory=()=>{
       const s=governor.sensors,g=s?.gpu??{},ram=s?.ram_available_bytes??s?.ram_free_bytes;
       const vram=availableVram({free:g.memory_free_bytes,used:g.memory_used_bytes,total:g.memory_total_bytes}).bytes;
       const local=governor.policy.max_worker_mem_gib;
-      const measured=runtime.backend==='cuda'?f.requirements.vram:f.requirements.ram;
       const at=now();
       if(!validSampleAge(at-(s?.ram_observed_at??NaN))||
-        (runtime.backend==='cuda'&&(!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
+        (cuda&&(!cudaUuid()||g.cuda_device_uuid!==cudaUuid()||!validSampleAge(at-(g.observed_at??NaN))||!Number.isFinite(g.temperature_c)))){
         current.releaseReason='TELEMETRY_STALE';throw new ComputeError('STOPPED','Fusion assignment needs fresh resource telemetry');
       }
       if(runtime.backend==='mlx'){
@@ -579,32 +791,39 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
         if(result.code){current.releaseReason=result.code;throw new ComputeError('STOPPED','Fusion assignment exceeds local unified memory budget',result);}
         return;
       }
-      const resident=metrics.fusion_resident_bytes??0;
-      if(!fitsFusionMemory(f.requirements,ram,vram,resident,runtime.backend)||
-        (Number.isFinite(local)&&measured>local*2**30)){
-        current.releaseReason=runtime.backend==='cuda'&&!(vram>=f.requirements.vram-Math.min(f.requirements.backbone,resident))?
-          'INSUFFICIENT_VRAM':'INSUFFICIENT_RAM';
-        throw new ComputeError('STOPPED','Fusion assignment exceeds current local memory limits');
+      const allocation=cudaResident();
+      const result=assessTrainingMemory(f.requirements,{ram,vram,backend:runtime.backend,
+        ramReserve:Math.ceil(governor.policy.min_free_ram_gib*2**30),vramReserve:Math.ceil(governor.policy.min_free_vram_gib*2**30),
+        workerLimit:local==null?null:Math.floor(local*2**30),resident:allocation?.digest===f.model_sha256?allocation.bytes:0});
+      if(result.code){
+        current.releaseReason=result.code;
+        throw new ComputeError('STOPPED','Fusion assignment exceeds current local memory limits',result);
       }
     };
     const m={task_id:f.id,lease_id:f.id,experiment_id:f.run,run_id:f.run,round:f.round??1,local_steps:f.training.local_steps,expected_supervised_tokens:f.expected_tokens,
-      lease_expires_at:f.expires,round_deadline_at:f.expires+24*3600000};
+      lease_expires_at:f.expires,round_deadline_at:f.round_deadline_at??f.expires+24*3600000,reliable:!!f.runtime_evidence};
     const lease=maintainLease({task:m,renew:async signal=>{
-      const reply=await client.post(`/v2/fusion/work/${f.id}/renew`,{phase:current?.phase,step:current?.step??0,bytes:metrics.bytes_in},{signal});
+      const reply=await renewFusion(m,{phase:current?.phase,step:current?.step??0,bytes:metrics.bytes_in},{signal});
+      if(current?.manifest===m)observeControl(current,reply.control);
+      if(terminalControl(reply.control?.state))throw new ComputeError('STALE','Fusion assignment was terminated');
       return {lease_expires_at:reply.expires};
     },serverNow,onEvent:ev});
-    current={manifest:m,lease,step:0,sleepMs:0,phase:'DOWNLOADING',telemetry:{compute_ms:0}};
     const started=performance.now();
+    const governorEvents=[];
+    current={manifest:m,lease,step:0,sleepMs:0,phase:'DOWNLOADING',telemetry:{compute_ms:0},runtimeExpected:f.runtime_evidence,
+      requestRestart:signal=>client.post(`/v2/fusion/work/${f.id}/release`,{reason:'RESTART_REQUIRED'},{signal}),
+      governorEvent:(kind,reason)=>{if(governorEvents.length<128)governorEvents.push({kind,reason,at_ms:performance.now()-started});}};
     const signal=AbortSignal.any([abort.signal,lease.signal]);
     const working=path.join(stateDir,'tasks','fusion-'+f.id);
     fs.mkdirSync(working,{recursive:true,mode:0o700});
-    let persisted=false;
+    let persisted=false,computing=false;
     try{
       checkMemory();
+      await verifyAssignmentRuntime(f.runtime_evidence,signal);
       const disk=createStreamStore(path.join(stateDir,'fusion-cache'),{quotaBytes:governor.policy.cache_limit_gib*2**30,onEvent:progress=>ev('fusion.download',progress)});
       const files={};
       setState('PREPARING','fetching_artifacts');
-      await client.post(`/v2/fusion/work/${f.id}/renew`,{phase:current.phase},{signal});
+      observeControl(current,(await renewFusion(m,{phase:current.phase},{signal})).control);
       for(const artifact of f.artifacts){
         checkStreamLayout(artifact);
         const peer=artifact.kind==='expert'&&governor.policy.fusion_peer_downloads?createStorageDownload(r.storage,{
@@ -631,6 +850,7 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       checkMemory();
       current.telemetry.download_ms=performance.now()-started;
       const resultPath=path.join(working,'result.safetensors');
+      computing=true;
       const trained=await train(m,null,working,lease,{backend:runtime.backend,model_files_digest:runtime.files_digest,expert:f.spec,
         checkpoint_sha256:f.parent,rows_sha256:files.train.hash,max_length:f.max_length,training:f.training,expected_supervised_tokens:f.expected_tokens,
         ...(f.parameter_mask?{parameter_mask:f.parameter_mask}:{}),
@@ -641,69 +861,96 @@ export function createWorker({stateDir,identity,link,governor,runtime,capabiliti
       }
       if(trained.steps!==m.local_steps||trained.supervised_tokens!==f.expected_tokens||trained.frozen_unchanged!==true)
         throw new ComputeError('TOKEN_MISMATCH','Fusion result differs from its supervised budget');
-      const saved=outbox.putFile(m,resultPath,trained.sha256,{tokens:trained.supervised_tokens,telemetry:{...current.telemetry,
+      const telemetry={...current.telemetry,
         wall_ms:performance.now()-started,peak_allocated_bytes:trained.peak_allocated_bytes,peak_reserved_bytes:trained.peak_reserved_bytes,
-        mlx_peak_bytes:trained.mlx_peak_bytes}},{scope:fusionScope});
+        mlx_peak_bytes:trained.mlx_peak_bytes,physical_footprint_bytes:trained.physical_footprint_bytes};
+      const record=m.reliable?{format:'kvalah-fusion-training-receipt/1',assignment_id:f.id,device_id:identity.device_id,
+        round_contract_sha256:f.round_contract_sha256??null,parent_sha256:f.parent,train_sha256:files.train.hash,runtime:trained.loaded_runtime,
+        steps:trained.steps,supervised_tokens:trained.supervised_tokens,update_sha256:trained.sha256,metrics:measuredTrainingMetrics(telemetry),
+        governor_events:governorEvents,frozen_unchanged:true,status:'UPDATE_READY'}:null;
+      const workerReceipt=record?{record,signature:signJSON(identity.private_key,record)}:undefined;
+      const saved=outbox.putFile(m,resultPath,trained.sha256,{tokens:trained.supervised_tokens,telemetry,worker_receipt:workerReceipt},{scope:fusionScope});
       persisted=true;
+      current.updateStaged=true;
       current.phase='UPLOADING';
-      void client.post(`/v2/fusion/work/${f.id}/renew`,{phase:current.phase,step:current.step},{signal}).catch(()=>{});
       setState('UPLOADING');
       await deliverFusion(saved,abort.signal);
       return true;
+    }catch(error){
+      if(error.code==='RUNTIME_MISMATCH')current.releaseReason='RUNTIME_MISMATCH';
+      else if(m.reliable&&computing&&!persisted&&!terminalControl(current.control?.state)){
+        current.releaseReason??='RESTART_REQUIRED';interrupted.add(f.id);
+      }
+      throw error;
     }finally{
       if(!persisted&&current?.releaseReason&&!stopping)await client.post(`/v2/fusion/work/${f.id}/release`,{reason:current.releaseReason},
-        {signal:abort.signal}).catch(()=>{});
+        {signal:abort.signal}).then(()=>{interrupted.delete(f.id);if(m.reliable)stepStore().forget(f.id);}).catch(()=>{});
       lease.stop();current=null;
       if(fs.existsSync(working))fs.rmSync(working,{recursive:true,force:true});
     }
   }
   async function main(){
     let backoff=2000;
+    await heartbeat();
     while(!stopping){
       try{
-        if(!session)await connect();
-        if(session.state==='pending'){setState('CONNECTING','pending_approval');await sleep(5000,abort.signal);await heartbeat().catch(()=>{});continue;}
+        if(!session||linkError){await sleep(1000,abort.signal);continue;}
+        if(session.state==='pending'){setState('CONNECTING','pending_approval');await sleep(2000,abort.signal);continue;}
+        if(networkDecision().run&&await remoteEvaluation.reconcile(session.session_id,abort.signal)){backoff=2000;continue;}
         const pending=entries()[0];
         if(pending){await deliver(pending);continue;}
         const d=governor.decide({phase:'admission'});
         const network=networkDecision();
         if(d.run&&!network.run){if(network.reason==='traffic_cap')blockedByTraffic();else setState('PAUSED',network.reason);await sleep(2000,abort.signal);continue;}
         if(!d.run){setState('PAUSED',d.reason);await sleep(2000,abort.signal);continue;}
+        if(runtimeMismatch||runtimeRefreshNeeded){
+          setState('PAUSED',runtimeMismatch?'RUNTIME_MISMATCH':'runtime_checking');
+          await sleep(1000,abort.signal);continue;
+        }
+        if(await remoteEvaluation.claim({session:session.session_id,signal:abort.signal,onJob:job=>{current=job;},
+          execute:(m,lease,args,check)=>train(m,null,null,lease,args,check),onPreparing:()=>setState('PREPARING','fetching_artifacts')})){backoff=2000;continue;}
         if(governor.policy.fusion_training&&client.features?.includes('fusion-work-v2')&&await claimFusion()){backoff=2000;continue;}
         if(runtime.profile_id&&trafficRemaining()<trainableCount(getProfile(runtime.profile_id))*4+64*1024){
           blockedByTraffic();await sleep(3000,abort.signal);continue;
         }
-        const r=await client.post('/v2/tasks/claim',{session_id:session.session_id,capabilities:capabilities(),available_payload_bytes:trafficRemaining()},{signal:abort.signal});
+        const r=await client.post('/v2/tasks/claim',{session_id:session.session_id,capabilities:advertisedCapabilities(),available_payload_bytes:trafficRemaining()},{signal:abort.signal});
         if(r.reason==='insufficient_traffic_budget'){
           blockedByTraffic();await sleep(10000,abort.signal);continue;
         }
         if(!r.task){
           const waiting=governor.policy.fusion_training&&r.reason==='no_running_experiment'?fusionWaiting:null;
           setState(waiting||r.reason==='waiting_round'?'WAITING_ROUND':'IDLE',waiting?.code??r.reason);
+          backoff=2000;
           await sleep(jitter(Math.min(30,r.retry_after_s||5)*1000),abort.signal);continue;
         }
         await runTask(r.task,r.signature);
         backoff=2000;
       }catch(e){
         if(stopping)break;
-        if(['REVOKED','SESSION_SUPERSEDED'].includes(e.code)){await halt(e.code==='REVOKED'?'revoked':'session_superseded');break;}
+        if(connectionFailure(e)){failedConnection(e);continue;}
         setState('ERROR_RECOVERABLE',e.code||'error',{message:e.message});ev('worker.error',{code:e.code,message:e.message});
-        if(e.code==='CLOCK_SKEW')await client.syncTime().catch(err=>recordRpcError('clock.error',err));
         if(e.rpc)recordRpcError('rpc.error',e);
         await sleep(jitter(backoff),abort.signal);backoff=Math.min(30000,backoff*2);
       }
     }
   }
   return {
-    start(){if(!loop){stopping=false;abort=new AbortController();loop=main().finally(async()=>{await closeSidecar();loop=null;});}return loop;},
+    start(){if(!loop){stopping=false;abort=new AbortController();
+      loop=main().finally(async()=>{await closeSidecar();await Promise.allSettled([refreshingRuntime,maintenance,heartbeatInFlight]);stepOutbox?.close();stepOutbox=null;client.close?.();loop=null;});}return loop;},
     async stop(){
-      stopping=true;setState('STOPPING',current?'safe_boundary':null);abort.abort();
+      stopping=true;setState('STOPPING',current?'safe_boundary':null);
+      const job=current;
+      if(job?.runtimeExpected&&!job.updateStaged)void job.requestRestart?.(AbortSignal.timeout(1500)).catch(()=>{});
+      abort.abort();
       try{sidecar?.send({cmd:'stop',id:'*',reason:'stopping'});}catch{}
       const grace=setTimeout(()=>sidecar?.kill(),12000);
-      await loop?.catch(()=>{});clearTimeout(grace);clearInterval(hb);client.close?.();governor.save();
+      await loop?.catch(()=>{});clearTimeout(grace);clearTimeout(hb);client.close?.();governor.save();
       setState('STOPPED');
     },
-    get state(){return {state,reason,task:current?publicTask(current):null,metrics:{...metrics},last_accepted:lastAccepted,outbox:entries().length,last_rpc_error:lastRpcError,session:session?{state:session.state}:null};},
+    get state(){return {state,reason,task:current?publicTask(current):null,metrics:{...metrics},last_accepted:lastAccepted,outbox:entries().length,last_rpc_error:lastRpcError,session:session?{state:session.state}:null,runtime_evidence:loadedEvidence,
+      connection:{state:linkError?(stopping?'BLOCKED':'RETRY_WAIT'):lastHeartbeat?'CONNECTED':'CONNECTING',
+        last_heartbeat_at:lastHeartbeat,error:linkError,retry_at:retryAt,attempt:failures,
+        protocol_version:client.protocolVersion??null,runtime_checking:runtimeRefreshNeeded||!!refreshingRuntime}};},
     outbox,client
   };
 }

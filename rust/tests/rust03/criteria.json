@@ -1,0 +1,268 @@
+{
+  "schema": 1,
+  "stage": "RUST-03",
+  "candidate_base": "51f3f62322eaf0483218617e274af781995ed1a3",
+  "candidate_base_tree": "086ac0f89abdd1a834c8a5bb61f3dfe00d2700a8",
+  "oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+  "oracle_tree": "ce65870b3d735241bd2ef9b6e5e643fa17ec0221",
+  "baseline_lock": "ae31c92036ca4e0cfb1a9a88d8bef61becf39dabfbf1f4e6a5723b83e9bb95fb",
+  "baseline_evidence": "77617f3ec2abbf4aed7671afde740fe6d73b80af830e1895d774e611e48d36f2",
+  "rules": [
+    "Each required criterion must be shown by an executable test and its persisted observations. Unavailable required evidence blocks RUST-04.",
+    "Historical inputs are read locally and never included in public CI. Missing historical originals are NOT RUN and are disclosed.",
+    "Stage model is local filesystem, process crash and simulated I/O. OS crash and physical power loss require different evidence."
+  ],
+  "gates": [
+    {
+      "n": 1,
+      "id": "storage-core",
+      "criterion": "Dedicated bounded SQLite writer, real read-only, rollback/commit and savepoint, BUSY deadline and diagnostics. Verify no callback runs on async dispatch thread and no replay of a started transaction."
+    },
+    {
+      "n": 2,
+      "id": "four-stores",
+      "criterion": "Node and Rust open Coordinator, Fusion, Step Outbox and Storage Peer. Compare catalogs, indexed reads, writes and constraints."
+    },
+    {
+      "n": 3,
+      "id": "schema",
+      "criterion": "Coordinator v0/v1/v2/v3 and Fusion dev.7/dev.8. Compare full tables, columns, PK, FK, indexes, predicates and normalized DDL. Prove lazy feature initialization."
+    },
+    {
+      "n": 4,
+      "id": "rows",
+      "criterion": "Match logical typed rows and composite identities, including repeated content and migration backfill."
+    },
+    {
+      "n": 5,
+      "id": "signed-bytes",
+      "criterion": "Exact signed envelopes and binary payload, including chunk BLOB, after both-engine reopen and rollback. Verify signature."
+    },
+    {
+      "n": 6,
+      "id": "reopen",
+      "criterion": "Node-created fixture reopened by Rust and current Rust-written generation reopened by Node with latest committed records."
+    },
+    {
+      "n": 7,
+      "id": "migration-idempotent",
+      "criterion": "Reapplying each migration leaves catalog, data and ledger unchanged. Reject newer and malformed schema versions. Record DDL digest, outcome, counts/digests, backup and watermark."
+    },
+    {
+      "n": 8,
+      "id": "migration-recovery",
+      "criterion": "Interrupt each version transition mid-transaction. Preserve preimage or complete version after restart. Online preimage backup must include WAL."
+    },
+    {
+      "n": 9,
+      "id": "replay",
+      "criterion": "Global atomic nonce, context, inclusive expiry at 241000 ms, fail-closed disk/full/busy/clock rollback, actual reopens both ways and lost response after commit."
+    },
+    {
+      "n": 10,
+      "id": "cas",
+      "criterion": "Verify strict SHA, length, immutable no-clobber publication, streaming and reference durability on each native OS. Check corruption, traversal, links and I/O failures."
+    },
+    {
+      "n": 11,
+      "id": "resume",
+      "criterion": "Contiguous verified chunks, idempotent duplicate, conflicts, cross-process resume, bounded transfer and repair of damaged chunks."
+    },
+    {
+      "n": 12,
+      "id": "outbox",
+      "criterion": "Compatible legacy meta/previous/update and steps; preserve idempotency bytes on lost ACK, retry, duplicate and out-of-order steps; verify limits."
+    },
+    {
+      "n": 13,
+      "id": "ack",
+      "criterion": "Compare accepted vs committed. Remove only sent steps with matching durable receipt. Check before/after ACK interruption and duplicate delivery."
+    },
+    {
+      "n": 14,
+      "id": "fencing",
+      "criterion": "Cross-process Node/Rust and Rust/Rust exclusion, old unfenced writer cannot write while other writer owns SQLite, read-only lab access, generation/marker/crash restart."
+    },
+    {
+      "n": 15,
+      "id": "backup",
+      "criterion": "One quiescent watermark; complete independent SQLite backups with WAL, CAS, outbox, checkpoint cursor receipts and calibration. Verify manifest/hash and restore rehearsal."
+    },
+    {
+      "n": 16,
+      "id": "rollback",
+      "criterion": "Clone created by Node; Rust confirms new update/receipt, quiesces, reconciles and hands the latest watermark to Node. Repeat at critical aborts and measure RTO."
+    },
+    {
+      "n": 17,
+      "id": "rpo",
+      "criterion": "Zero confirmed effects lost, duplicated, detached from payload or rolled back to a previous snapshot in synthetic process-crash and simulated I/O model."
+    },
+    {
+      "n": 18,
+      "id": "frozen-a",
+      "criterion": "Verify historical Frozen A and parent/candidate bytes where available, and synthetic two-backend reopen. Refuse a changed Frozen A."
+    },
+    {
+      "n": 19,
+      "id": "cursor",
+      "criterion": "Accepted cursor identical to the last committed checkpoint and never advanced by retry, duplicate or incomplete update."
+    },
+    {
+      "n": 20,
+      "id": "history",
+      "criterion": "Verify available original archives before/after and verify named checkpoint blobs or report NOT RUN where source is genuinely unavailable. Match original Validation/Test identifiers where present."
+    },
+    {
+      "n": 21,
+      "id": "security",
+      "criterion": "Reject invalid/untrusted metadata and paths, ensure no live profile use, process-bound writes and good SQLite build provenance."
+    },
+    {
+      "n": 22,
+      "id": "faults",
+      "criterion": "Record expected and observed phases in the predeclared matrix, include real termination of owned child, actual SQLITE_BUSY/FULL and injected I/O. Integrity and foreign keys clean after recovery."
+    },
+    {
+      "n": 23,
+      "id": "windows",
+      "criterion": "Native x86_64-pc-windows-msvc on final SHA, full Rust and Node storage matrix. Confirm actual SQLite and filesystem behavior."
+    },
+    {
+      "n": 24,
+      "id": "linux",
+      "criterion": "Native x86_64-unknown-linux-gnu on final SHA, full Rust and Node storage matrix. Confirm actual SQLite."
+    },
+    {
+      "n": 25,
+      "id": "macos",
+      "criterion": "Native aarch64-apple-darwin on final SHA, full Rust and Node storage matrix. Confirm actual SQLite and filesystem behavior."
+    },
+    {
+      "n": 26,
+      "id": "regression",
+      "criterion": "Frozen RUST-01 debug and release, all 91 examples each platform, and accepted RUST-02 integration/security/regression suite and fuzz. Preserve Node oracle and Python."
+    },
+    {
+      "n": 27,
+      "id": "dependencies",
+      "criterion": "Locked graph, licenses, RustSec, features, MSRV 1.89.0, SBOM, effective bundled SQLite source ID with confirmed WAL-reset fix."
+    },
+    {
+      "n": 28,
+      "id": "evidence",
+      "criterion": "Separate self-contained reports/JSON and verified archive with Git SHA/tree, CI and checksums. Functionality is reported independently of wider performance thresholds."
+    }
+  ],
+  "fault_reports": {
+    "fields": [
+      "injection_point",
+      "fault_kind",
+      "expected",
+      "observed",
+      "row_digest",
+      "payload_digest",
+      "cursor",
+      "effect_count",
+      "integrity_check",
+      "foreign_key_check"
+    ],
+    "expected": {
+      "before-transaction": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "after-insert": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "before-commit": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "after-commit": {
+        "state": "next",
+        "object": "next"
+      },
+      "before-file-sync": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "after-file-sync": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "before-publication": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "after-publication": {
+        "state": "prior",
+        "object": "orphan"
+      },
+      "before-reference-commit": {
+        "state": "prior",
+        "object": "orphan"
+      },
+      "after-reference-commit": {
+        "state": "next",
+        "object": "referenced"
+      },
+      "before-durable-ack": {
+        "state": "next",
+        "object": "referenced"
+      },
+      "after-durable-ack": {
+        "state": "next",
+        "object": "referenced"
+      },
+      "before-writer-marker": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "after-writer-marker": {
+        "state": "next",
+        "object": "next"
+      },
+      "during-backup": {
+        "state": "prior",
+        "object": "incomplete"
+      },
+      "during-migration": {
+        "state": "prior",
+        "object": "prior"
+      },
+      "during-rollback": {
+        "state": "next",
+        "object": "referenced"
+      }
+    }
+  },
+  "bench": {
+    "source": "docs/rust-migration/RUST-BENCHMARK-PLAN.md",
+    "groups": [
+      "B02",
+      "B03"
+    ],
+    "micro_pairs": 5,
+    "micro_min_ops": 1000,
+    "e2e_pairs": 20,
+    "stats": "Per-run and paired 95% intervals on matched inputs. Report journal, fsync, linked SQLite, snapshots, CPU/RSS and coverage. Undefined or crossing bounds are INCONCLUSIVE.",
+    "thresholds": {
+      "p95_max_ratio": 1.1,
+      "p99_max_ratio": 1.15,
+      "short_floor_ms": 1,
+      "minimum_transfer_ratio": 0.95,
+      "cpu_memory_max_ratio": 1.1,
+      "confirmed_RPO": 0
+    },
+    "cas_sizes_bytes": [
+      4096,
+      2097152,
+      8388608,
+      67108864,
+      536870912,
+      2147483648
+    ]
+  }
+}

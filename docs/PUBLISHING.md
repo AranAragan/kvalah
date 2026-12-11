@@ -11,7 +11,7 @@ git push -u origin main
 git push origin v0.7.0          # тег запускает .github/workflows/release.yml
 ```
 
-Репозиторий должен быть **публичным** (иначе автообновление не увидит релизы, а SignPath и winget не примут проект).
+Текущая схема автообновления использует публичные GitHub Releases. Публичность исходников сама по себе не означает открытую лицензию: новые версии собственного кода используют [Kvalah Source Available License 1.0](../LICENSE). Условия подписи описаны в [SIGNING.md](SIGNING.md).
 
 После первого push в настройках репозитория на GitHub:
 
@@ -36,16 +36,18 @@ git push origin v0.7.0          # тег запускает .github/workflows/re
 
 Файлы `latest*.yml` — это каналы автообновления: без них установленные копии не увидят новую версию. Не удаляйте их из релиза.
 
-Повторить сборку для существующего тега: **Actions → Release → Run workflow**, поле `tag`.
+Повторить сборку для тега, у которого ещё нет опубликованного релиза, можно через **Actions → Release → Run workflow** и поле `tag`. Задание публикации останавливается, если релиз с этим тегом уже существует.
 
 ## 3. Выпуск следующей версии
+
+Следующее исправление должно включать коммит перехода на собственную лицензию до публикации новых исходников. Проверьте [границу лицензирования](LICENSING.md), одинаковый текст трёх копий LICENSE и объявление перехода в release notes. Старые MIT-теги и файлы опубликованных релизов сохраняют свои условия.
 
 ```bash
 # 1) версия
 npm version 0.7.1 --no-git-tag-version
 # 2) CHANGELOG.md: перенести пункты из [Unreleased] в "## [0.7.1] - ГГГГ-ММ-ДД"
 # 3) заготовки манифестов для новой версии (хэши заполнит CI после релиза)
-node scripts/package-managers.mjs --version 0.7.1
+node scripts/package-managers.mjs --version 0.7.1 --preview
 npm test
 git commit -am "Release 0.7.1" && git tag v0.7.1 && git push && git push origin v0.7.1
 ```
@@ -62,9 +64,11 @@ git commit -am "Release 0.7.1" && git tag v0.7.1 && git push && git push origin 
 2. Scope: **`public_repo`**. Срок — год (поставьте напоминание продлить).
 3. Репозиторий kvalah → Settings → Secrets and variables → Actions → **New repository secret** `WINGET_TOKEN`.
 
+При публикации стабильного выпуска job `package-managers` сверяет тег с SHA собранного выпуска. Генератор читает LICENSE и `package.json` из этого SHA, а файлы bucket обновляет в отдельном checkout основной ветки.
+
 С токеном job `package-managers` после каждого релиза:
-- первый раз — отправляет готовые манифесты (`wingetcreate submit`);
-- дальше — `wingetcreate update AranAragan.Kvalah --version … --urls … --submit` (новая версия на основе текущей в winget-pkgs).
+- отправляет локально сгенерированные манифесты новой версии через `wingetcreate submit`;
+- передаёт новую лицензию и ссылку на LICENSE в соответствующем теге вместе с версией, URL и хэшами. Это исключает наследование MIT из старой записи в winget-pkgs.
 
 `wingetcreate` делает форк `microsoft/winget-pkgs` в вашем аккаунте и открывает PR от вашего имени.
 
@@ -108,4 +112,4 @@ scoop update kvalah
 - Reddit [r/LocalLLaMA](https://www.reddit.com/r/LocalLLaMA/) — видео/GIF работы агента и честно: какие модели и видеокарты проверены.
 - PR в список интеграций [README Ollama](https://github.com/ollama/ollama#community-integrations) (раздел Desktop).
 - Show HN, Product Hunt, Хабр, Discord-сообщества Ollama и llama.cpp.
-- Звёзды и обсуждения нужны и для заявки в SignPath Foundation (требуется «проверяемая репутация»).
+- В описании новых версий используйте термин source-available и ссылку на LICENSE. Собственная ограничительная лицензия не подходит для бесплатной OSS-программы SignPath Foundation.

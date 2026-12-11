@@ -22,12 +22,14 @@ export async function accessPath(run,input,mode,kind,approve){
   const root=await fs.realpath(run.conf.workspace);
   run.grants??=[];
   const allowed=()=>contains(root,target)||run.grants.some(g=>(g.path===target||(g.kind==='directory'&&contains(g.path,target)))&&(g.mode==='write'||mode==='read'));
-  if(!allowed()){
+  const check=()=>run.pathGrant?run.pathGrant({root,target,mode,grants:run.grants}):allowed();
+  if(!await check()){
     const grant={path:target,mode,kind};
     if(!await approve(grant))return null;
     if(run.controller.signal.aborted)throw Error('Действие остановлено');
     // Permissions are scoped to this task, never to subsequent conversations.
     run.grants.push(grant);
+    if(!await check())return null;
   }
   // Re-resolve after the human approval to detect changed junctions/symlinks.
   if(await canonicalPath(path.resolve(run.conf.workspace,input))!==target)throw Error('Путь изменился во время подтверждения. Запросите доступ заново.');

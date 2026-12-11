@@ -8,5 +8,5 @@ if(start<0){console.error(`CHANGELOG.md has no section for ${version}`);process.
 const rest=text.slice(start).split('\n').slice(1);
 const end=rest.findIndex(line=>/^## \[/.test(line));
 const body=(end<0?rest:rest.slice(0,end)).join('\n').replace(/\n\[[^\]]+\]: .*$/gm,'').trim();
-// SignPath Foundation asks for a "Code signing policy" link on every download/release page.
+// Keep signing and privacy policies linked from every download/release page.
 process.stdout.write(body+`\n\n---\n**Checksums:** \`SHA256SUMS.txt\` in the release assets · [Code signing policy](https://github.com/AranAragan/kvalah#code-signing-policy) · [Privacy policy](https://github.com/AranAragan/kvalah#privacy-policy)\n`);

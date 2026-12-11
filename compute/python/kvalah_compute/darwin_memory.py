@@ -40,10 +40,11 @@ def physical_footprint():
 class FootprintTrace:
     """Sample during synchronous Metal calls and at explicit phase boundaries."""
 
-    def __init__(self):
+    def __init__(self, reader=physical_footprint):
         self.stopped = Event()
         self.lock = Lock()
-        self.baseline = physical_footprint()
+        self.reader = reader
+        self.baseline = reader()
         self.peak = self.baseline
         self.error = None
         self.thread = Thread(target=self._poll, daemon=True)
@@ -56,7 +57,7 @@ class FootprintTrace:
             self.error = error
 
     def mark(self):
-        value = physical_footprint()
+        value = self.reader()
         with self.lock:
             self.peak = max(self.peak, value)
         return value

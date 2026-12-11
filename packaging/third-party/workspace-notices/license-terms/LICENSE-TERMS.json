@@ -1,0 +1,14 @@
+{
+  "Apache-2.0.txt": {
+    "git_blob_sha1": "137069b823873b8bcf42979bcf8e9371052d26a2",
+    "origin": "https://github.com/spdx/license-list-data/blob/d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5/text/Apache-2.0.txt"
+  },
+  "MIT.txt": {
+    "git_blob_sha1": "2071b23b0e08594ea6bc99ac71129ef992abf498",
+    "origin": "https://github.com/spdx/license-list-data/blob/d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5/text/MIT.txt"
+  },
+  "Zlib.txt": {
+    "git_blob_sha1": "e0e3605ba4269a62d38ef0a510d5e96c0ae009cc",
+    "origin": "https://github.com/spdx/license-list-data/blob/d685a936bed3dbdd9b668c51f5e0f467ed5d1bd5/text/Zlib.txt"
+  }
+}

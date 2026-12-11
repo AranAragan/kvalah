@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -102,11 +103,11 @@ def _training(spec):
 
 
 class TorchFusion:
-    def __init__(self,model_dir,digest,device):
+    def __init__(self,model_dir,digest,device,*,stage=None,permit_load=None):
         from .fusion_ministral import attach_to_mistral, load_verified_model
         self.device=device
         if device=="cuda":
-            self.model,self.layers=load_verified_model(model_dir,digest)
+            self.model,self.layers=load_verified_model(model_dir,digest,stage=stage,permit_load=permit_load)
         else:
             from transformers import AutoModelForCausalLM
             self.model=AutoModelForCausalLM.from_pretrained(model_dir,local_files_only=True,use_safetensors=True,trust_remote_code=False)
@@ -170,8 +171,14 @@ class TorchFusion:
                 raise SidecarError("NONFINITE","invalid Fusion loss")
             (loss/total).backward()
             nll+=float(loss.detach())
-        torch.nn.utils.clip_grad_norm_(self.trainable,self.clip,error_if_nonfinite=True)
+        before=torch.nn.utils.clip_grad_norm_(self.trainable,self.clip,error_if_nonfinite=True)
+        clipped=[torch.linalg.vector_norm(p.grad.detach()) for p in self.trainable if p.grad is not None]
+        after=torch.linalg.vector_norm(torch.stack(clipped)) if clipped else None
         self.opt.step()
+        self.step_metrics={"grad_norm_before_clip":float(before),
+                           "optimizer_state_bytes":sum(v.numel()*v.element_size() for state in self.opt.state.values()
+                                                       for v in state.values() if isinstance(v,torch.Tensor))}
+        if after is not None:self.step_metrics["grad_norm_after_clip"]=float(after)
         if not all(torch.isfinite(p).all() for p in self.trainable):
             raise SidecarError("NONFINITE","invalid Fusion optimizer result")
         if self.device=="cuda":torch.cuda.synchronize()
@@ -218,29 +225,50 @@ class TorchFusion:
             gc.collect();torch.cuda.empty_cache()
 
 
-def acquire(msg,permit,emit):
+def acquire(msg,permit,emit,*,stage=None,cuda_memory_probe=False):
     global _resident
     from .sidecar import verify_model
     cid=msg["id"]
     paths=msg["paths"]
+    stage = stage or (lambda _name: nullcontext())
     mode=msg.get("backend")
     if mode not in ("cuda","mlx") and not (mode=="torch-cpu-test" and os.getenv("KVALAH_COMPUTE_TEST")=="1"):
         raise SidecarError("INVALID_SCHEMA","unsupported Fusion backend")
     model=checked_path(paths["model_dir"])
     signature=(mode,str(model.resolve()),msg["model_files_digest"])
-    permit(cid,0)
     warm=_resident is not None and _resident[0]==signature
+    observed_evaluation = msg.get("evaluation_phase_telemetry") == 1
+    # In a cold CUDA memory probe the loader always checks the full digest.
+    # Charge the GPU permit from placement onward. CPU hashing has already
+    # acquired Desktop ownership, and sampling/cancellation stay active.
+    defer_permit = cuda_memory_probe and mode == "cuda" and _resident is None and not msg.get("evaluation_mode")
+    if not defer_permit:
+        permit(cid,0)
     t0=time.perf_counter()
     if not warm:
         release()
-        manifest=verify_model({"model_dir":str(model)})
+    if not defer_permit and (not warm or msg.get("evaluation_mode")):
+        with stage("authority_model_digest"):
+            manifest=verify_model({"model_dir":str(model)})
         if manifest["files_digest"]!=msg["model_files_digest"]:
             raise SidecarError("MODEL_UNVERIFIED","Fusion model digest mismatch")
+        if msg.get("evaluation_mode") and mode=="mlx":
+            q=manifest.get("quantization") or {}
+            if q.get("bits")!=4 or q.get("group_size")!=64 or q.get("mode","affine")!="affine":
+                raise SidecarError("MODEL_UNVERIFIED","evaluation requires affine MLX 4-bit g64")
+    if not warm:
+        if msg.get("evaluation_mode") and not observed_evaluation:
+            permit(cid,0)
         if mode=="mlx":
             from .fusion_mlx import MLXFusion
-            backend=MLXFusion(model)
+            if observed_evaluation:
+                permit(cid,0)
+            with stage("load_weights_and_device_placement"):
+                backend=MLXFusion(model)
         else:
-            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu")
+            before_load = (lambda: permit(cid,0)) if defer_permit or observed_evaluation else None
+            backend=TorchFusion(model,msg["model_files_digest"],"cuda" if mode=="cuda" else "cpu",
+                                stage=stage,permit_load=before_load)
         _resident=(signature,backend)
     backend=_resident[1]
     resident_bytes=0
@@ -266,15 +294,22 @@ def run(msg,*,permit,emit,evaluation=False):
         mx.set_cache_limit(previous)
 
 
-def _run(msg,*,permit,emit,evaluation):
-    cid=msg["id"]
-    paths=msg["paths"]
-    if msg.get("backend")=="cuda":
+def reset_allocator_peak(mode):
+    if mode=="cuda":
         import torch
         if torch.cuda.is_initialized():torch.cuda.reset_peak_memory_stats()
-    if msg.get("backend")=="mlx":
+    if mode=="mlx":
         import mlx.core as mx
         if hasattr(mx,"reset_peak_memory"):mx.reset_peak_memory()
+
+
+def _run(msg,*,permit,emit,evaluation):
+    if evaluation and "evaluation_mode" in msg:
+        from .fusion_remote_eval import run_remote
+        return run_remote(msg,permit,emit)
+    cid=msg["id"]
+    paths=msg["paths"]
+    reset_allocator_peak(msg.get("backend"))
     backend,warm=acquire(msg,permit,emit)
     spec=msg["expert"]
     schema=schema_for(spec,backend.width,len(backend.layers))
@@ -286,7 +321,9 @@ def _run(msg,*,permit,emit,evaluation):
         schema={k:(shape,k in selected) for k,(shape,_) in schema.items()}
     src=checked_path(paths["checkpoint"])
     inspect_checkpoint(src,msg["checkpoint_sha256"],schema)
-    split="validation" if evaluation else "train"
+    split=msg.get("split","validation") if evaluation else "train"
+    if evaluation and split not in ("validation", "test"):
+        raise SidecarError("INVALID_SCHEMA", "invalid Fusion evaluation split")
     rows=read_rows(checked_path(paths["rows"]),msg["rows_sha256"],msg["max_length"],backend.vocab,split)
     backend.install(spec,src,schema)
     try:
@@ -316,7 +353,7 @@ def _run(msg,*,permit,emit,evaluation):
             start=time.perf_counter()
             nll,n=backend.step(rows[step*accum:(step+1)*accum]);seen+=n
             emit({"type":"step","id":cid,"step":step+1,"loss":nll/n,"supervised_tokens":n,"supervised_tokens_total":seen,
-                  "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics()})
+                  "compute_ms":(time.perf_counter()-start)*1000,**backend.metrics(),**backend.step_metrics})
         permit(cid,steps+1)
         arrays=backend.arrays()
         from safetensors import safe_open

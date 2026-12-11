@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 
 const meta=[{id:'big',category:'ci-log',eligible:true},{id:'mid',category:'search',eligible:true}];
 const pricing={inputPerM:3,outputPerM:15,configured:true};
-const cond={agent:'codex',agentVersion:'1.0',model:'gpt-x',config:'cfg1',snapshot:'abc123'};
+const cond={agent:'synthetic-agent',agentVersion:'1.0',model:'gpt-x',config:'cfg1',snapshot:'abc123'};
 const rec=(scenario,arm,rep,input,output,extra={})=>({scenario,arm,rep,cacheMode:'warm',usage:{input,output},usageSource:'agent-usage',durationMs:1000,assertionsPassed:1,critical:false,...cond,kvalahOutcome:arm==='hybrid'?'accepted':undefined,...extra});
 const full=()=>{const r=[];for(const rep of [0,1,2])for(const id of ['big','mid'])r.push(rec(id,'baseline',rep,100000,1000),rec(id,'hybrid',rep,20000,1000));return r;};
 

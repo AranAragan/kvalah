@@ -1,0 +1,150 @@
+[package]
+name = "kvalah-protocol-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints]
+workspace = true
+
+[features]
+fuzzing = ["dep:libfuzzer-sys"]
+
+[dependencies]
+kvalah-coordinator = { path = "../crates/kvalah-coordinator" }
+kvalah-scheduler = { path = "../crates/kvalah-scheduler" }
+kvalah-daemon = { path = "../apps/kvalah-daemon" }
+kvalah-transport = { path = "../crates/kvalah-transport" }
+kvalah-python = { path = "../crates/kvalah-python" }
+kvalah-security = { path = "../crates/kvalah-security" }
+kvalah-storage = { path = "../crates/kvalah-storage" }
+kvalah-worker = { path = "../crates/kvalah-worker", features = ["fuzzing"] }
+kvalah-protocol.workspace = true
+libfuzzer-sys = { version = "0.4", optional = true }
+http = "1"
+serde_json.workspace = true
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "tensors"
+path = "fuzz_targets/tensors.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "kc2"
+path = "fuzz_targets/kc2.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "der_base64"
+path = "fuzz_targets/der_base64.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "jsonl_stream"
+path = "fuzz_targets/jsonl_stream.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "transport_response"
+path = "fuzz_targets/transport_response.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_manifest"
+path = "fuzz_targets/storage_manifest.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_outbox"
+path = "fuzz_targets/storage_outbox.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "storage_chunk"
+path = "fuzz_targets/storage_chunk.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "coordinator_target"
+path = "fuzz_targets/coordinator_target.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "round_contract"
+path = "fuzz_targets/round_contract.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "worker_pairing"
+path = "fuzz_targets/worker_pairing.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]

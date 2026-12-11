@@ -1,0 +1,68 @@
+{
+  "schema": "kvalah-rust07-final-closure/1",
+  "baseline": {
+    "commit": "d4300bc0857b8a217b3a9219243bf0d74e950f0e",
+    "tree": "e8a4f1998feba13327d80201dedf0603a362c5b0",
+    "cargo_lock_sha256": "3cb871b9b53e3df87dc77b5daef47895388463acf9372e32438338d9ce0f0842",
+    "oracle": "6bf57cad12c1d6c706d7967d25963472eb0afad6",
+    "original_criteria_commit": "d205e18cb32bfdf963b807a2030a65ed7da6405c",
+    "original_criteria_sha256": "6c60211614a4fdbfac55e4cb7981638f96908a982cf4311269d1db48c3e31321",
+    "previous_evidence_sha256": "3836a4a38b7b5d08d29baac0d3e0b65e3d8d371852498f5fae79b2cb75fa449e"
+  },
+  "independent_verdicts": ["implementation", "functional_parity", "node_independence", "performance", "platform_compatibility", "physical_acceptance", "release_readiness"],
+  "required_before_rust08": [
+    "original_17_criteria_all_pass",
+    "original_rust07_29_cases_repeated",
+    "eight_registered_defect_regressions",
+    "19_timeout_regressions",
+    "native_routes_54_of_54_and_operations_47_of_47",
+    "desktop_http_and_electron_ipc_parity",
+    "agent_end_to_end_and_context_boundaries",
+    "lan_pairing_and_authenticated_address_rebind",
+    "physical_lan_acceptance_when_required",
+    "functional_parity_and_node_independence",
+    "first_meaningful_event_and_completion_performance",
+    "macos_arm64_native_cpu_rpc",
+    "windows_linux_macos_native_matrices_and_storage_inventory",
+    "explicit_node_fallback",
+    "historical_integrity_and_reproducible_evidence"
+  ],
+  "routes": {
+    "baseline_http_records": 54,
+    "canonical_operations": 47,
+    "method_counts": {"POST": 52, "GET": 2},
+    "surface_counts": {"desktop-compute-v2": 37, "desktop-fusion": 17},
+    "accepted_status": "IMPLEMENTED_AND_VERIFIED",
+    "required_each": ["request_and_response_contract", "authorization", "persistent_effects", "positive_and_negative_regression", "applicable_cancellation_and_recovery", "oracle_comparison_or_intentional_contract_change"],
+    "allowed_legacy_application_delegations": 0
+  },
+  "lan": {
+    "required": ["ip_change", "port_change", "interface_change", "multiple_interfaces", "ethernet", "wifi", "vpn_or_virtual_adapter", "peer_restart", "desktop_restart", "stale_discovery", "duplicate_discovery", "unreachable_endpoint", "identity_mismatch", "revoked_registration", "connection_loss_in_flight", "peer_return"],
+    "invariants": ["preserve_device_id_and_registration", "prove_peer_identity_and_authority_before_commit", "atomic_endpoint_update", "no_duplicate_registration", "no_reusable_token_to_unverified_candidate", "preserve_resource_ownership"],
+    "physical_authorization": "SEPARATE",
+    "simulation_counts_as_physical": false
+  },
+  "performance": {
+    "required_windows_x64_control": "B09 deterministic provider with identical approved Git, file mutation, and undo effects",
+    "minimum_total_pairs": 100,
+    "planned_pairs": {"cold": 100, "warm": 100},
+    "minimum_independent_process_restarts": 3,
+    "order": "Alternate Node/Rust and Rust/Node paired order. Measure separate cold and warm process strata without mixing their samples.",
+    "node_baseline": "Fresh Node measurement in the same paired fixture, machine and stratum with equivalent instrumentation",
+    "timing_origin": "Client monotonic time immediately before issuing POST /api/chat for each established lab profile",
+    "metric_endpoints": {
+      "ttfb": "First non-empty response-body bytes delivered to the client. Record HTTP response headers separately.",
+      "first_meaningful_event": "First complete native NDJSON start event naming the accepted user message, selected model and cancellable run ID. Ignore heartbeats, empty frames and transport availability events.",
+      "ttft": "First non-empty model text delta. Tool metadata is measured separately.",
+      "completion": "Complete terminal done frame after successful durable turn finalization and end of response body. Validate subsequent file and Git effects outside the timed interval."
+    },
+    "ratios_rust_to_node": {"first_meaningful_event_p95": 1.10, "completion_p95": 1.10, "completion_p99": 1.15},
+    "quantile": "nearest rank",
+    "confidence": "Two-sided percentile 95% paired bootstrap over 10000 resamples with a fixed seed. Ratios use the same resampled pair indices in both backends.",
+    "decision": "PASS if upper confidence bound is at or below the limit. FAIL if lower bound is above the limit. Otherwise INCONCLUSIVE.",
+    "phase_absence": "Mark unmeasured phases and inapplicable operations explicitly. Do not substitute inferred duration or treat overlapping phases as additive."
+  },
+  "separate_nonblocking_release_requirements": ["developer_id", "hardened_production_signing_and_entitlements", "notarization", "stapling_and_gatekeeper", "physical_gpu_acceptance", "production_install_upgrade_rollback"],
+  "historical_exception": {"rust06_criterion": 16, "verdict": "BLOCKED", "acceptance_dependency": false},
+  "transition": "Start RUST-08 only when every mandatory item is PASS. Preserve FAIL, BLOCKED, INCONCLUSIVE and NOT_RUN separately."
+}
