@@ -704,5 +704,19 @@
   "ustar.unknown": "Исследование идёт, прогресс неизвестен",
   "ustar.disconnected": "Связь прервана",
   "ustar.failed": "Исследование завершилось с ошибкой",
-  "ustar.cancelled": "Исследование отменено"
+  "ustar.cancelled": "Исследование отменено",
+  "desktop.handoffAllow": "Разрешить",
+  "desktop.handoffDiscard": "Отменить незавершённую подготовку профиля?",
+  "desktop.handoffNativeConfirm": "Разрешить Rust Workspace использовать сохранённую регистрацию?",
+  "desktop.handoffNativeDetail": "Ключ останется в системном хранилище. Rust Workspace откроет существующий профиль.",
+  "desktop.handoffDiscarded": "Незавершённая подготовка снята.",
+  "desktop.handoffNativeComplete": "Квитанция сохранена. Проверьте системный ключ в настройках Rust Workspace.",
+  "desktop.handoffPlanStale": "Профиль изменился после просмотра. Откройте актуальный план в Rust Workspace.",
+  "desktop.handoffReturn": "Вернуть профиль",
+  "desktop.handoffMove": "Перенести профиль",
+  "desktop.handoffReturnConfirm": "Вернуть регистрацию исходному Node Compute?",
+  "desktop.handoffMoveConfirm": "Перенести регистрацию Node Compute в Rust Workspace?",
+  "desktop.handoffNodeDetail": "Будет использован тот же системный ключ. Устройства, задания и история согласий в исходных данных сохранятся. Для передачи данных потребуется отдельное согласие.",
+  "desktop.handoffReturned": "Регистрация возвращена Node Compute.",
+  "desktop.handoffMoved": "Регистрация перенесена. В Rust Workspace выберите профиль Native Storage и проверьте системный ключ."
 }

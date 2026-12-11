@@ -330,6 +330,35 @@ fn migration_preserves_messages_archives_and_attachments_across_reopen() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_lock_releases_ownership_with_an_inherited_descriptor() {
+    let f = Fixture::new();
+    let (location, _) = f.plan(Limits::default());
+    let first = MigrationLock::acquire(&location).unwrap();
+    let duplicate = first.0.try_clone().unwrap();
+    assert!(matches!(
+        MigrationLock::acquire(&location),
+        Err(Error {
+            code: "MIGRATION_BUSY",
+            ..
+        })
+    ));
+
+    drop(first);
+    let second = MigrationLock::acquire(&location).unwrap();
+    drop(duplicate);
+    assert!(matches!(
+        MigrationLock::acquire(&location),
+        Err(Error {
+            code: "MIGRATION_BUSY",
+            ..
+        })
+    ));
+    drop(second);
+    assert!(MigrationLock::acquire(&location).is_ok());
+}
+
 #[test]
 fn cancellation_resume_and_pre_publish_interruption_keep_source_and_stage() {
     let f = Fixture::new();

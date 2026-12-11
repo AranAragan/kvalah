@@ -241,17 +241,12 @@ async function handoffWorkspace(){
     ||!(/^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i).test(plan.pin)){
     throw Error('The Rust runtime did not return a valid Workspace profile plan');
   }
-  const russian=uiLanguage==='ru';
   if(discardWorkspacePreparation&&!plan.preparation_pending){app.quit();return;}
   const answer=await dialog.showMessageBox({
     type:'question',title:'Kvalah',defaultId:1,cancelId:1,
-    buttons:russian?['Разрешить','Отмена']:['Allow','Cancel'],
-    message:discardWorkspacePreparation
-      ?(russian?'Отменить незавершённую подготовку профиля?':'Discard the unfinished profile preparation?')
-      :(russian?'Разрешить Rust Workspace использовать сохранённую регистрацию?':'Allow Rust Workspace to use the saved registration?'),
-    detail:[plan.device,plan.project,plan.endpoint,plan.pin,
-      russian?'Ключ останется в системном хранилище. Rust Workspace откроет существующий профиль.'
-        :'The key stays under system protection. Rust Workspace will open the existing profile.'].join('\n')
+    buttons:[L('desktop.handoffAllow'),L('common.cancel')],
+    message:L(discardWorkspacePreparation?'desktop.handoffDiscard':'desktop.handoffNativeConfirm'),
+    detail:[plan.device,plan.project,plan.endpoint,plan.pin,L('desktop.handoffNativeDetail')].join('\n')
   });
   if(answer.response!==0){app.quit();return;}
   const identity=await nativeStorageIdentity(profile,true);
@@ -259,10 +254,7 @@ async function handoffWorkspace(){
   await handoffCommand(executable,[operation,profile,mode,plan.plan],identity);
   await dialog.showMessageBox({
     type:'info',title:'Kvalah',
-    message:discardWorkspacePreparation
-      ?(russian?'Незавершённая подготовка снята.':'The unfinished preparation was cleared.')
-      :(russian?'Квитанция сохранена. Проверьте системный ключ в настройках Rust Workspace.'
-        :'The receipt was saved. Check the system key in Rust Workspace Settings.')
+    message:L(discardWorkspacePreparation?'desktop.handoffDiscarded':'desktop.handoffNativeComplete')
   });
   app.quit();
 }
@@ -277,31 +269,20 @@ async function handoffNodeCompute(){
   }
   const approvedPlan=app.commandLine.getSwitchValue('node-compute-plan');
   if(app.commandLine.hasSwitch('node-compute-plan') && approvedPlan!==plan.plan){
-    throw Error(uiLanguage==='ru'
-      ?'Профиль изменился после просмотра. Откройте актуальный план в Rust Workspace.'
-      :'The profile changed after review. Open the current plan in Rust Workspace.');
+    throw Error(L('desktop.handoffPlanStale'));
   }
-  const russian=uiLanguage==='ru';
   const answer=await dialog.showMessageBox({
     type:'question',title:'Kvalah',defaultId:1,cancelId:1,
-    buttons:rollbackNodeWorkspace?(russian?['Вернуть профиль','Отмена']:['Return profile','Cancel'])
-      :(russian?['Перенести профиль','Отмена']:['Move profile','Cancel']),
-    message:rollbackNodeWorkspace
-      ?(russian?'Вернуть регистрацию исходному Node Compute?':'Return the registration to Node Compute?')
-      :(russian?'Перенести регистрацию Node Compute в Rust Workspace?':'Move the Node Compute registration to Rust Workspace?'),
-    detail:[plan.device,plan.project,plan.endpoint,plan.pin,
-      russian?'Будет использован тот же системный ключ. Устройства, задания и история согласий в исходных данных сохранятся. Для передачи данных потребуется отдельное согласие.'
-        :'The existing system key will be reused. Device records, assignments and consent history stay in the original data. Storage requires separate consent.'].join('\n')
+    buttons:[L(rollbackNodeWorkspace?'desktop.handoffReturn':'desktop.handoffMove'),L('common.cancel')],
+    message:L(rollbackNodeWorkspace?'desktop.handoffReturnConfirm':'desktop.handoffMoveConfirm'),
+    detail:[plan.device,plan.project,plan.endpoint,plan.pin,L('desktop.handoffNodeDetail')].join('\n')
   });
   if(answer.response!==0){app.quit();return;}
   const identity=await sealedIdentity(path.join(profileRoot,'data','compute-v2','identity'),true);
   const operation=rollbackNodeWorkspace?'--rollback-node-compute-profile':'--import-node-compute-profile';
   await handoffCommand(executable,[operation,profileRoot,plan.plan],identity);
   await dialog.showMessageBox({
-    type:'info',title:'Kvalah',message:rollbackNodeWorkspace
-      ?(russian?'Регистрация возвращена Node Compute.':'Registration returned to Node Compute.')
-      :russian?'Регистрация перенесена. В Rust Workspace выберите профиль Native Storage и проверьте системный ключ.'
-      :'Registration moved. Select the Native Storage profile in Rust Workspace and check the system key.'
+    type:'info',title:'Kvalah',message:L(rollbackNodeWorkspace?'desktop.handoffReturned':'desktop.handoffMoved')
   });
   app.quit();
 }

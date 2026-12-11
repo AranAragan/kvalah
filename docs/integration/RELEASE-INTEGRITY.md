@@ -15,3 +15,7 @@
 1. Получить `refs/tags/v0.10.0` через `git ls-remote --refs` и сравнить с точным release commit.
 2. Скачать файлы с публичной страницы версии и проверить размер и SHA-256. Для ZIP подходит `shasum -a 256 -c SHA256SUMS.txt`.
 3. Проверить ID релиза, ID файлов и `/releases/latest`. Старый updater использует `v0.9.1`. Новый SHA интеграции имеет отдельные доказательства и историю. [Действующий Electron Latest](https://github.com/AranAragan/kvalah/releases/tag/v0.9.1)
+
+## Сверка после создания черновика PR
+
+После создания [Draft PR №6](https://github.com/AranAragan/kvalah/pull/6) повторно скачаны все три публичных файла. Совпали release ID, дата публикации, ID и SHA-256 каждого файла, commit тега, Latest и три манифеста старого обновлятора. Выпуски обслуживаются по прежним адресам.

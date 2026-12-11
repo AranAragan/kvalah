@@ -621,6 +621,24 @@ impl Read for Cancellable<'_> {
     }
 }
 
+struct MigrationLock(File);
+
+impl MigrationLock {
+    fn acquire(location: &Location) -> Result<Self> {
+        let file = location.parent.lock_file(&location.lock)?;
+        file.try_lock()
+            .map_err(|_| fail("MIGRATION_BUSY", "another importer owns this destination"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        // A Unix subprocess can temporarily inherit the descriptor during startup.
+        let _ = self.0.unlock();
+    }
+}
+
 fn apply(
     location: &Location,
     limits: Limits,
@@ -628,9 +646,7 @@ fn apply(
     resume: bool,
     mut checkpoint: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
-    let lock = location.parent.lock_file(&location.lock)?;
-    lock.try_lock()
-        .map_err(|_| fail("MIGRATION_BUSY", "another importer owns this destination"))?;
+    let _lock = MigrationLock::acquire(location)?;
     if location.ready(expected)? {
         return Ok(
             json!({"status":"ALREADY_APPLIED","plan_id":expected,"destination":display(&location.destination)}),
@@ -824,9 +840,7 @@ fn manage(location: &Location, operation: &str, expected: Sha256Digest) -> Resul
         )?;
         return Ok(json!({"status":"CANCEL_REQUESTED","plan_id":expected}));
     }
-    let lock = location.parent.lock_file(&location.lock)?;
-    lock.try_lock()
-        .map_err(|_| fail("MIGRATION_BUSY", "another importer owns this destination"))?;
+    let _lock = MigrationLock::acquire(location)?;
     {
         let stage = location.parent.child(&location.staging, false)?;
         if read_transaction(&stage)? != location.transaction(expected) {

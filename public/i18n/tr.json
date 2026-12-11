@@ -694,5 +694,19 @@
   "ustar.unknown": "Araştırma sürüyor, ilerleme bilinmiyor",
   "ustar.disconnected": "Bağlantı kesildi",
   "ustar.failed": "Araştırma başarısız oldu",
-  "ustar.cancelled": "Araştırma iptal edildi"
+  "ustar.cancelled": "Araştırma iptal edildi",
+  "desktop.handoffAllow": "Allow",
+  "desktop.handoffDiscard": "Discard the unfinished profile preparation?",
+  "desktop.handoffNativeConfirm": "Allow Rust Workspace to use the saved registration?",
+  "desktop.handoffNativeDetail": "The key stays under system protection. Rust Workspace will open the existing profile.",
+  "desktop.handoffDiscarded": "The unfinished preparation was cleared.",
+  "desktop.handoffNativeComplete": "The receipt was saved. Check the system key in Rust Workspace Settings.",
+  "desktop.handoffPlanStale": "The profile changed after review. Open the current plan in Rust Workspace.",
+  "desktop.handoffReturn": "Return profile",
+  "desktop.handoffMove": "Move profile",
+  "desktop.handoffReturnConfirm": "Return the registration to Node Compute?",
+  "desktop.handoffMoveConfirm": "Move the Node Compute registration to Rust Workspace?",
+  "desktop.handoffNodeDetail": "The existing system key will be reused. Device records, assignments and consent history stay in the original data. Storage requires separate consent.",
+  "desktop.handoffReturned": "Registration returned to Node Compute.",
+  "desktop.handoffMoved": "Registration moved. Select the Native Storage profile in Rust Workspace and check the system key."
 }
