@@ -1,0 +1,72 @@
+name: Native Compute HTTP diagnosis
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/compute-http-diagnosis.yml'
+      - 'rust/tests/rust07final/implementation-a.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    if: github.event.pull_request.head.ref == 'feature/rust-offload-mcp-01' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      HTTP_CANDIDATE: ${{ github.event.pull_request.head.sha }}
+      CUDA_VISIBLE_DEVICES: '-1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HTTP_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.20.0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare the isolated fixture
+        run: |
+          test "$(git rev-parse HEAD)" = "$HTTP_CANDIDATE"
+          mkdir -p rust/target/http-diagnosis
+          git rev-parse HEAD > rust/target/http-diagnosis/source-sha.txt
+          python -m pip install --disable-pip-version-check numpy==2.3.5 safetensors==0.8.0 transformers==5.24.1 tokenizers==0.23.3 Jinja2==3.1.6 MarkupSafe==3.0.3
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install --disable-pip-version-check torch==2.11.0
+          else
+            python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.11.0
+          fi
+          python -c 'import torch; assert torch.version.cuda is None'
+          npm ci --ignore-scripts --no-audit --no-fund
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --release --manifest-path rust/Cargo.toml -p kvalah-desktop
+      - name: Record two independent setup traces
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          python_path="$(python -c 'import sys; print(sys.executable)')"
+          status=0
+          for trial in 1 2; do
+            node rust/tests/rust07final/implementation-a.mjs "rust/target/release/kvalah-desktop$ext" "rust/target/http-diagnosis/run-$trial.json" "$python_path" || status=1
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-http-diagnosis-${{ runner.os }}-${{ env.HTTP_CANDIDATE }}
+          path: rust/target/http-diagnosis/
+          if-no-files-found: warn
