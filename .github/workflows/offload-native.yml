@@ -82,7 +82,7 @@ jobs:
           python -X utf8 -B rust/tests/offload/benchmark.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/benchmark.json"
           python -X utf8 -B rust/tests/offload/verify_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --output "$evidence/ast-verification.json"
           flags=()
-          if [ "$RUNNER_OS" = Linux ]; then flags+=(--real); fi
+          if [ "$RUNNER_OS" = Linux ]; then flags+=(--real --coverage-output "$evidence/typescript-coverage.json"); fi
           python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "${flags[@]}" --output "$evidence/ast-benchmark.json"
           git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
       - uses: actions/upload-artifact@v7

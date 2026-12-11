@@ -1,6 +1,6 @@
 use super::{
-    AST_NODE_LIMIT, DIAGNOSTIC_LIMIT, Diagnostic, Import, Outline, Positions, Range, Symbol,
-    admitted,
+    AST_ITEM_LIMIT, AST_NODE_LIMIT, DIAGNOSTIC_LIMIT, Diagnostic, Import, Outline, Positions,
+    Range, Symbol, Truncation, admitted,
 };
 use crate::{Control, Result, filter::SecretFilter};
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ pub(super) fn extract(
         positions,
         filter,
         outline,
+        remaining_specifiers: AST_ITEM_LIMIT,
     };
     let mut cursor = root.walk();
     for visited in 0..AST_NODE_LIMIT {
@@ -35,7 +36,7 @@ pub(super) fn extract(
             break;
         }
         if visited + 1 == AST_NODE_LIMIT {
-            extract.outline.truncated = true;
+            extract.outline.truncate(Truncation::NodeLimit);
         }
     }
 
@@ -73,6 +74,7 @@ struct Extract<'a> {
     positions: &'a Positions,
     filter: &'a SecretFilter,
     outline: &'a mut Outline,
+    remaining_specifiers: usize,
 }
 
 impl Extract<'_> {
@@ -135,7 +137,7 @@ impl Extract<'_> {
         // An escaped spelling can decode to a value caught by the secret policy.
         // Check both the source file and the value before exposing it.
         let Some(value) = literal::decode(payload) else {
-            self.outline.truncated = true;
+            self.outline.truncate(Truncation::InvalidEscape);
             return None;
         };
         admitted(&value, self.filter, self.outline).then_some(value)
@@ -192,7 +194,7 @@ impl Extract<'_> {
         while let Some(binding) = todo.pop() {
             total += 1;
             if total > BINDING_LIMIT {
-                self.outline.truncated = true;
+                self.outline.truncate(Truncation::BindingLimit);
                 break;
             }
             match binding.kind() {
@@ -236,7 +238,7 @@ impl Extract<'_> {
                 .filter(|item| item.kind() != "comment")
             {
                 if params.len() == PARAMETER_LIMIT {
-                    self.outline.truncated = true;
+                    self.outline.truncate(Truncation::ParameterLimit);
                     break;
                 }
                 params.push(self.parameter(item));
@@ -380,6 +382,15 @@ impl Extract<'_> {
         });
     }
 
+    fn take_specifier(&mut self) -> bool {
+        if self.remaining_specifiers == 0 {
+            self.outline.truncate(Truncation::SpecifierLimit);
+            return false;
+        }
+        self.remaining_specifiers -= 1;
+        true
+    }
+
     fn specifier_names(&mut self, node: Node<'_>, kind: &str) -> Vec<Option<String>> {
         let mut cursor = node.walk();
         let mut names = Vec::new();
@@ -387,8 +398,7 @@ impl Extract<'_> {
             .named_children(&mut cursor)
             .filter(|node| node.kind() == kind)
         {
-            if names.len() == BINDING_LIMIT {
-                self.outline.truncated = true;
+            if !self.take_specifier() {
                 break;
             }
             names.push(
@@ -420,8 +430,7 @@ impl Extract<'_> {
                 .named_children(&mut cursor)
                 .filter(|item| item.kind() == "export_specifier")
             {
-                if names.len() == BINDING_LIMIT {
-                    self.outline.truncated = true;
+                if !self.take_specifier() {
                     break;
                 }
                 let local = spec

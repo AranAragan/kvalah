@@ -1,10 +1,12 @@
 mod approximate;
 mod javascript;
+#[cfg(test)]
+mod tests;
 
 use crate::{Control, Error, Result, filter::SecretFilter};
 use serde::Serialize;
 use std::{ops::ControlFlow, path::Path};
-use tree_sitter::{Language as Grammar, ParseOptions, Parser};
+use tree_sitter::{Language as Grammar, ParseOptions, Parser, Tree};
 
 pub(crate) const JS_GLOB: &str = "**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}";
 pub const AST_FILE_BYTES: u64 = 1_000_000;
@@ -198,6 +200,18 @@ struct Diagnostic {
     range: Range,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Truncation {
+    NodeLimit,
+    BindingLimit,
+    ParameterLimit,
+    SpecifierLimit,
+    CollectionLimit,
+    TokenLimit,
+    InvalidEscape,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Outline {
@@ -210,6 +224,8 @@ pub(crate) struct Outline {
     pub(crate) parse_errors: usize,
     pub(crate) dynamic_non_literal: usize,
     pub(crate) truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    truncation_reasons: Vec<Truncation>,
     pub(crate) withheld: usize,
     pub(crate) complete: bool,
     pub(crate) symbols: Vec<Symbol>,
@@ -232,6 +248,7 @@ impl Outline {
             parse_errors: 0,
             dynamic_non_literal: 0,
             truncated: false,
+            truncation_reasons: Vec::new(),
             withheld: 0,
             complete: false,
             symbols: Vec::new(),
@@ -241,16 +258,29 @@ impl Outline {
         }
     }
 
+    fn truncate(&mut self, reason: Truncation) {
+        self.truncated = true;
+        if !self.truncation_reasons.contains(&reason) {
+            self.truncation_reasons.push(reason);
+        }
+    }
+
     fn symbol(&mut self, symbol: Symbol) {
-        self.truncated |= !keep(&mut self.symbols, symbol);
+        if !keep(&mut self.symbols, symbol) {
+            self.truncate(Truncation::CollectionLimit);
+        }
     }
 
     fn import(&mut self, import: Import) {
-        self.truncated |= !keep(&mut self.imports, import);
+        if !keep(&mut self.imports, import) {
+            self.truncate(Truncation::CollectionLimit);
+        }
     }
 
     fn export(&mut self, export: serde_json::Value) {
-        self.truncated |= !keep(&mut self.exports, export);
+        if !keep(&mut self.exports, export) {
+            self.truncate(Truncation::CollectionLimit);
+        }
     }
 }
 
@@ -292,23 +322,7 @@ impl Analyzer {
                     .map_err(|_| Error::ParseFailed)?;
                 self.current = Some(language);
             }
-            let mut progress = |_: &tree_sitter::ParseState| {
-                if control.check().is_ok() {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                }
-            };
-            let tree = parser.parse_with_options(
-                &mut |offset, _| text.as_bytes().get(offset..).unwrap_or_default(),
-                None,
-                Some(ParseOptions::new().progress_callback(&mut progress)),
-            );
-            let Some(tree) = tree else {
-                parser.reset();
-                control.check()?;
-                return Err(Error::ParseFailed);
-            };
+            let tree = parse_tree(parser, text, || control.check())?;
             javascript::extract(
                 tree.root_node(),
                 text,
@@ -329,9 +343,31 @@ impl Analyzer {
     }
 }
 
+fn parse_tree(
+    parser: &mut Parser,
+    text: &str,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Tree> {
+    let mut progress = |_: &tree_sitter::ParseState| match check() {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(_) => ControlFlow::Break(()),
+    };
+    if let Some(tree) = parser.parse_with_options(
+        &mut |offset, _| text.as_bytes().get(offset..).unwrap_or_default(),
+        None,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    ) {
+        return Ok(tree);
+    }
+    // Tree-sitter can retain an interrupted parse for resumption. A later request owns new input.
+    parser.reset();
+    check()?;
+    Err(Error::ParseFailed)
+}
+
 fn admitted(value: &str, filter: &SecretFilter, outline: &mut Outline) -> bool {
     if value.len() > TOKEN_BYTES {
-        outline.truncated = true;
+        outline.truncate(Truncation::TokenLimit);
         return false;
     }
     if filter.contains_secret(value) {

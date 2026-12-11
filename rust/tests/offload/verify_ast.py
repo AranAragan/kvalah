@@ -212,6 +212,11 @@ def safety(client, root, sandbox):
     write(root, "paths/tsconfig.json", '{ // JSONC without visible resolution keys\n "compilerOptions": {}\n}')
     unknown_config = client.operation(op="deps", glob="paths/*.ts")
     assert unknown_config["incomplete"]["configProblems"] == 1 and not unknown_config["complete"]
+    for config in ('{"compilerOptions":{"baseUrl":"./src"}}', '{"extends":"./base.json"}'):
+        write(root, "paths/tsconfig.json", config)
+        graph = client.operation(op="deps", glob="paths/*.ts")
+        assert graph["incomplete"]["aliasConfigs"] == 1 and not graph["complete"]
+        assert graph["incomplete"]["configProblems"] == 0
     write(root, "paths/absolute.ts", 'import "file:///outside.ts"; import "C:/outside.ts"; import "../../outside.ts";\n')
     absolute = client.operation(op="deps", glob="paths/absolute.ts")
     assert absolute["incomplete"]["unresolved"] == 3 and not absolute["externals"] and not absolute["complete"]
@@ -221,7 +226,45 @@ def safety(client, root, sandbox):
 
     return {"link_kind":"junction" if WINDOWS else "symlink","directory_replacement":True,
             "hardlink":True,"decoded_secret_redacted":True,"oversize_file":True,
-            "scope_unchanged":True,"config_alias_and_dynamic":True,"escaped_and_unknown_config":True,"text_line_limit":True}
+            "scope_unchanged":True,"config_alias_and_dynamic":True,"escaped_and_unknown_config":True,
+            "base_url_and_extends":True,"text_line_limit":True}
+
+
+def syntax_coverage(native, oracle, root):
+    fixtures = {
+        "dialects/source.js": "export const π = 3;\n",
+        "dialects/view.jsx": 'const marker = "🙂"; export const café = <div />;\r\n',
+        "dialects/assertion.ts": "const value: unknown = 1;\r\nexport const amount = <number>value;\r\n",
+        "dialects/widget.tsx": (
+            "export function Widget(): JSX.Element {\r\n"
+            "  async function follow() { return import('./source.js'); }\r\n"
+            "  return <div onClick={follow}>🙂</div>;\r\n}\r\n"
+        ),
+    }
+    for name, source in fixtures.items():
+        write(root, name, source)
+        actual = native.operation(op="outline", path=name)
+        expected = oracle.operation(op="outline", path=name)
+        assert actual["complete"] and expected["parseErrors"] == 0, (name, actual, expected)
+        assert actual["language"] == expected["language"]
+        check_positions(actual, fixtures)
+        if name.endswith(".tsx"):
+            assert {"Widget", "follow"} <= {row["name"] for row in actual["symbols"]}
+            assert actual["imports"] == [{"source":"./source.js","line":2,"kind":"dynamic","names":[]}]
+
+    names = ", ".join(f"binding_{index:04}" for index in range(321))
+    wide = "wide/main.ts"
+    write(root, wide, f"import {{ {names} }} from './source.js';\nexport {{ {names} }} from './source.js';\n")
+    write(root, "wide/source.ts", "export const fixture = 1;\n")
+    actual = native.operation(op="outline", path=wide)
+    expected = oracle.operation(op="outline", path=wide)
+    assert actual["complete"] and not actual["truncated"]
+    assert [len(row["names"]) for row in actual["imports"]] == [321, 321]
+    assert actual["imports"] == expected["imports"] and actual["exports"] == expected["exports"]
+    graph = native.operation(op="deps", glob="wide/*.ts", full=True)
+    assert graph["complete"] and graph["graph"] == {wide:["wide/source.ts"],"wide/source.ts":[]}
+    return {"dialects":len(fixtures),"utf16_crlf_and_astral":True,"nested_definition_and_import":True,
+            "named_imports":321,"named_reexports":321,"resolved_edges":graph["edges"]}
 
 
 def limits_and_cancel(native, root):
@@ -287,6 +330,7 @@ def main():
                     old = oracle.request("tools/call", {"name":"kvalah_compute","arguments":req})
                     assert row["isError"] == bool("error" in old or old["result"].get("isError"))
                     reject(native, **req)
+                receipt["syntax_coverage"] = syntax_coverage(native, oracle, root)
             receipt["security"] = safety(native, root, work)
             receipt["limits_and_cancellation"] = limits_and_cancel(native, root)
             before = native.resources()

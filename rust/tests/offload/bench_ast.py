@@ -1,17 +1,18 @@
 """Paired L2 MCP benchmarks on identical, versioned source corpora."""
 import argparse
-from collections import Counter
 import hashlib
 import json
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import threading
 import time
 from urllib.request import Request, urlopen
 
+from audit_ast import corpus_audit, matched_subset, outline_evidence, summarize_outlines
 from benchmark import cpu, summarize
 from protocol import Client, file_sha256, result_without_elapsed
 
@@ -139,8 +140,15 @@ def session(executable, root, scratch, name):
     return Client(executable, root, scratch, native=name == "rust", flags={"KVALAH_MCP_MAX_CHARS":"1000000"})
 
 
+def inspect_corpus(executables, root, scratch, paths):
+    with session(executables["rust"], root, scratch/"rust", "rust") as rust, \
+         session(executables["node"], root, scratch/"node", "node") as node:
+        return corpus_audit({"rust":rust,"node":node}, root, paths)
+
+
 def cold(executables, root, scratch, requests, pairs):
-    cold_times = {name:{operation:{"initialize":[], "first":[]} for operation in OPS} for name in executables}
+    measurements = {name:{op:{"initialize":[], "first":[], "cpu_seconds":[], "rss_bytes":[]}
+                          for op in OPS} for name in executables}
     for operation, request in requests.items():
         for index in range(pairs):
             order = ["rust","node"] if index % 2 == 0 else ["node","rust"]
@@ -151,14 +159,32 @@ def cold(executables, root, scratch, requests, pairs):
                     tools = client.request("tools/list")["result"]["tools"]
                     assert any(tool["name"] == "kvalah_compute" for tool in tools)
                     ready = time.perf_counter_ns()
-                    client.operation(**request)
-                    end = time.perf_counter_ns()
-                    cold_times[name][operation]["initialize"].append((ready-start)/1_000_000)
-                    cold_times[name][operation]["first"].append((end-ready)/1_000_000)
+                    stop = threading.Event()
+                    peak = [client.proc.memory_info().rss]
+
+                    def observe():
+                        while not stop.wait(0.005):
+                            peak[0] = max(peak[0], client.proc.memory_info().rss)
+
+                    observer = threading.Thread(target=observe, daemon=True)
+                    observer.start()
+                    try:
+                        first = time.perf_counter_ns()
+                        client.operation(**request)
+                        end = time.perf_counter_ns()
+                    finally:
+                        stop.set()
+                        observer.join()
+                    row = measurements[name][operation]
+                    row["initialize"].append((ready-start)/1_000_000)
+                    row["first"].append((end-first)/1_000_000)
+                    row["cpu_seconds"].append(round(cpu(client.proc), 5))
+                    row["rss_bytes"].append(max(peak[0], client.proc.memory_info().rss))
     return {
-        name:{operation:{k:summarize(series) for k,series in phases.items()}
-              for operation,phases in results.items()}
-        for name,results in cold_times.items()
+        name:{op:{"initialize":summarize(row["initialize"]), "first":summarize(row["first"]),
+                  "cpu_seconds":round(sum(row["cpu_seconds"]),5), "peak_sampled_rss_bytes":max(row["rss_bytes"]),
+                  "samples":row} for op,row in results.items()}
+        for name,results in measurements.items()
     }
 
 
@@ -174,22 +200,6 @@ def workload(result):
     else:
         common["result_count"] = result.get("totalMatches",result.get("total"))
     return common
-
-
-def audit_parse(client, paths):
-    states = Counter()
-    for path in paths:
-        outcome = client.tool("kvalah_compute", {"op":"outline","path":path})
-        value = outcome.get("structuredContent",{})
-        if outcome.get("isError") or value.get("skipped"):
-            states["skipped"] += 1
-        elif (value.get("parseErrors",0) or value.get("parseError") or value.get("approximate")
-              or value.get("truncated") or value.get("withheld")):
-            states["partial"] += 1
-        else:
-            states["parsed"] += 1
-    return {"parsed":states["parsed"],"partial":states["partial"],"skipped":states["skipped"],
-            "total":len(paths),"parsed_fraction":round(states["parsed"] / len(paths),6)}
 
 
 def steady(executables, root, scratch, requests, paths, pairs, synthetic):
@@ -255,18 +265,36 @@ def steady(executables, root, scratch, requests, paths, pairs, synthetic):
             stop.set()
             observer.join()
 
-        coverage = {name:audit_parse(client, paths) for name, client in clients.items()}
+        coverage = {name:summarize_outlines([outline_evidence(client, path) for path in paths])
+                    for name, client in clients.items()}
         stats = {}
         for name, series in records.items():
             assert not clients[name].proc.children(recursive=True)
             stats[name] = {
                 op:{**summarize(row["latency"]),"cpu_seconds":round(row["cpu_seconds"],5),
-                    "peak_sampled_rss_bytes":row["peak_rss"],"workload":row["workload"]}
+                    "peak_sampled_rss_bytes":row["peak_rss"],"workload":row["workload"],
+                    "samples_ms":row["latency"]}
                 for op,row in series.items()
             }
 
     return {"implementations":stats,"coverage":coverage,"comparability":result_policy,
             "cache_hits":{"rust":0,"node":None}}
+
+
+def measure(executables, root, scratch, provenance, preferred, needle, args):
+    paths, counts = manifest(root)
+    anchor, rejected = preferred, []
+    if provenance["kind"] != "synthetic":
+        anchor, rejected = select_outline_input(executables, root, scratch/"select", preferred, paths)
+    requests = operations(anchor, needle)
+    first = cold(executables, root, scratch/"cold", requests, args.cold_pairs)
+    warm = steady(executables, root, scratch/"warm", requests, paths, args.pairs,
+                  provenance["kind"] == "synthetic")
+    return {
+        "provenance":provenance,"manifest":counts,"outline_input":anchor,
+        "preferred_outline_input":preferred,"rejected_outline_inputs":rejected,
+        "cold_start":first,**warm,
+    }
 
 
 def main():
@@ -277,14 +305,20 @@ def main():
     parser.add_argument("--cold-pairs", type=int, default=4, choices=range(1,13))
     parser.add_argument("--real",action="store_true")
     parser.add_argument("--output",type=Path)
+    parser.add_argument("--coverage-output",type=Path,help="Write the per-file TypeScript audit separately")
     args = parser.parse_args()
+    if args.coverage_output and not args.real:
+        parser.error("--coverage-output requires --real")
     node = shutil.which("node")
     assert node
     executables = {"rust":args.binary,"node":node}
     result = {"status":"PASS","source_sha":args.source_sha,"binary_sha256":file_sha256(args.binary),
               "platform":platform.system(),"machine":platform.machine(),
+              "node_version":subprocess.check_output([node, "--version"],text=True).strip(),
+              "oracle_lock_sha256":file_sha256(Path(__file__).resolve().parents[3] / "offload/package-lock.json"),
               "warm_pairs_per_operation":args.pairs,"cold_pairs_per_operation":args.cold_pairs,
-              "rss_sampling_ms":5,"corpora":{}}
+              "rss_sampling_ms":5,"cold_scope":"fresh MCP process, no filesystem cache flush","corpora":{}}
+    per_file = None
 
     with tempfile.TemporaryDirectory(prefix="kvalah-offload-ast-bench-") as directory:
         base = Path(directory)
@@ -293,26 +327,41 @@ def main():
         ):
             root = base / name
             provenance = dense(root) if repo is None else prepare_public(root,base,repo,sha,prefix)
-            paths, counts = manifest(root)
-            assert anchor in paths, (name,anchor)
-            preferred = anchor
-            rejected = []
-            if repo is not None:
-                anchor,rejected = select_outline_input(executables,root,base/(name+"-select"),anchor,paths)
-            requests = operations(anchor,needle)
-            data = steady(executables,root,base/(name+"-warm"),requests,paths,args.pairs,repo is None)
-            if repo is None:
-                result["cold_start"] = cold(executables,root,base/"cold",requests,args.cold_pairs)
-            result["corpora"][name] = {
-                "provenance":provenance,"manifest":counts,"outline_input":anchor,
-                "preferred_outline_input":preferred,"rejected_outline_inputs":rejected,**data
-            }
+            data = measure(executables,root,base/(name+"-profiles"),provenance,anchor,needle,args)
+            result["corpora"][name] = data
+            counts = data["manifest"]
             print(f"measured {name}: {counts['files']} files, {counts['bytes']} bytes",flush=True)
+
+            if name == "typescript_compiler":
+                paths, _ = manifest(root)
+                per_file = inspect_corpus(executables,root,base/"compiler-audit",paths)
+                assert data["coverage"] == per_file["coverage"]
+                matched_name = "typescript_compiler_matched"
+                target = base / matched_name
+                names = matched_subset(per_file,root,target)
+                matched = measure(executables,target,base/"matched-profiles",{
+                    **provenance, "kind":"matched_public_source", "parent_manifest_sha256":counts["sha256"],
+                    "selection":"fully parsed by both MCP implementations under their ordinary policy",
+                },data["outline_input"] if data["outline_input"] in names else names[0],needle,args)
+                assert all(row["parsed"] == len(names) for row in matched["coverage"].values())
+                result["corpora"][matched_name] = matched
+                per_file["matched_paths"] = names
+                per_file["manifest"] = counts
+                per_file["matched_manifest"] = matched["manifest"]
+                per_file["provenance"] = provenance
+                print(f"measured {matched_name}: {len(names)} files, {matched['manifest']['bytes']} bytes",flush=True)
+            if name == "dense":
+                result["cold_start"] = data["cold_start"]
+
+    if args.coverage_output:
+        header = {key:result[key] for key in ("source_sha","binary_sha256","platform","machine","node_version","oracle_lock_sha256")}
+        args.coverage_output.write_text(json.dumps({**header,**per_file},indent=2) + "\n",encoding="utf-8",newline="\n")
 
     payload = json.dumps(result,indent=2) + "\n"
     if args.output:
         args.output.write_text(payload,encoding="utf-8",newline="\n")
-    print(payload,end="")
+    else:
+        print(payload,end="")
 
 
 if __name__ == "__main__":
