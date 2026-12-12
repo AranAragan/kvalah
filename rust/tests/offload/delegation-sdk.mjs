@@ -18,7 +18,7 @@ import {createOffload} from '../../../offload/compute/offload.mjs';
 import {createFileReader} from '../../../offload/compute/files.mjs';
 import {createPolicy} from '../../../offload/compute/policy.mjs';
 
-const [desktop,mcp,report] = process.argv.slice(2);
+const [desktop,mcp,report] = process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop && mcp && report);
 const systemTemp=await fs.realpath(os.tmpdir());
 const root=await fs.mkdtemp(path.join(systemTemp,'kvalah-native-delegation-'));

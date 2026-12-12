@@ -63,3 +63,8 @@ Post-merge Electron/Compute CI и Native Offload MCP на трёх ОС прош
 - The stricter L3 checkpoint dd988b9 completed 9/9 physical Qwen checks on MSI and 9/9 on MacBook ARM64. Each run verified the expected fact, exact source line and path and excluded the contradictory log status. The model and the 192-token per-call cap matched the original baseline.
 - The L4 foundation d74d07b was merged into the separate recovery branch at bb7f1d1, preserving both histories. The conflicts in MCP dispatch and workspace modules were resolved by retaining delegation and the bounded analysis cache.
 - The Windows working-tree SDK run passed authenticated named-pipe scope, CLI lease exclusion, shared IPC/HTTP subscribers, cancellation, restart fencing and scoped memory-cache tests. Exact revision and cross-platform results belong in the acceptance evidence.
+
+## 2026-12-12 · Shared runtime acceptance and hosted fixture fix
+
+- Exact candidate dcea966 ran real Qwen through Windows named pipe and macOS ARM64 Unix-domain socket. Both platforms passed 9/9 strict checks and both synthetic SDK transports. The MSI Rust workspace passed 283 tests on 1.89.0 with one ignored. The workspace strict Clippy passed on 1.100.1.
+- Hosted Native Offload run 48949791138 failed the added shared SDK step on all three OSes after the legacy SDK passed. The workflow supplied a relative Desktop binary path and the shared test passed it unchanged to acquireLocalOwnership, which deliberately requires an absolute binary path. The fixture now resolves CLI paths before invoking the existing authority. The product and ownership requirements are unchanged, and original job logs are retained.
