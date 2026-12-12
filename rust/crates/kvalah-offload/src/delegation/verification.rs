@@ -45,6 +45,7 @@ struct ProviderDraft {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
+    #[serde(default)]
     text: String,
     quote: String,
     path: Option<String>,
@@ -88,7 +89,7 @@ fn strip_fence(text: &str) -> &str {
     trimmed
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Note {
     pub(super) note: String,
@@ -219,7 +220,11 @@ fn check(claim: Claim, fragments: &[Fragment<'_>]) -> Finding {
         (None, None)
     };
     Finding {
-        text: claim.text,
+        text: if claim.text.trim().is_empty() {
+            quote.into()
+        } else {
+            claim.text
+        },
         quote: quote.into(),
         path,
         line,
