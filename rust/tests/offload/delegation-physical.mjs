@@ -5,6 +5,7 @@ import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import net from 'node:net';
+import {createServer,request} from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -60,7 +61,7 @@ const data=path.join(root,'data');
 const alias='offload-qwen-lab';
 const context=4096;
 const output=192;
-let child, childExit, app, client, ready;
+let child, childExit, app, client, ready, proxy, active;
 let engineLog='';
 
 async function port(){
@@ -72,6 +73,78 @@ async function port(){
   return port;
 }
 
+async function observeProvider(endpoint){
+  const paths=new Set(['/v1/models','/props','/apply-template','/tokenize','/v1/chat/completions']);
+  const limit=256*1024;
+  proxy=createServer(async (incoming,outgoing)=>{
+    if(!paths.has(incoming.url)){
+      outgoing.writeHead(404).end();
+      return;
+    }
+    const body=[];
+    let size=0;
+    try{
+      for await(const block of incoming){
+        size+=block.length;
+        if(size>limit){
+          outgoing.writeHead(413).end();
+          return;
+        }
+        body.push(block);
+      }
+    }catch{
+      outgoing.destroy();
+      return;
+    }
+    const bytes=Buffer.concat(body);
+    const destination=new URL(incoming.url,endpoint);
+    const upstream=request(destination,{method:incoming.method,headers:{
+      ...(incoming.headers['content-type']?{'content-type':incoming.headers['content-type']} : {}),
+      'content-length':size,
+    }},response=>{
+      const trace=active;
+      const recorded=[];
+      let recordedLength=0;
+      const observe=trace&&incoming.url==='/v1/chat/completions';
+      if(observe){
+        response.on('data',block=>{
+          if(recordedLength+block.length<=limit)recorded.push(block);
+          recordedLength+=block.length;
+        });
+        response.on('end',()=>{
+          const sent=JSON.parse(bytes.toString('utf8'));
+          const content=[];
+          let reason=null, completionTokens=null;
+          const wire=Buffer.concat(recorded).toString('utf8');
+          for(const line of wire.split('\n')){
+            if(!line.startsWith('data:')||line.slice(5).trim()==='[DONE]')continue;
+            try{
+              const chunk=JSON.parse(line.slice(5));
+              const choice=chunk.choices?.[0];
+              if(choice?.delta?.content)content.push(choice.delta.content);
+              reason=choice?.finish_reason??reason;
+              completionTokens=chunk.usage?.completion_tokens??completionTokens;
+            }catch{ /* The original stream is forwarded unmodified. */ }
+          }
+          let json=null;
+          const generated=content.join('');
+          try{json=JSON.parse(generated);}catch{ /* Map calls can return free text. */ }
+          trace.push({status:response.statusCode,maxTokens:sent.max_tokens,responseFormat:sent.response_format?.type??null,
+            finishReason:reason,completionTokens,jsonValid:json!==null,output:generated,
+            wireTruncated:recordedLength>limit});
+        });
+      }
+      outgoing.writeHead(response.statusCode,{'content-type':response.headers['content-type']??'application/octet-stream'});
+      response.pipe(outgoing);
+    });
+    outgoing.on('close',()=>upstream.destroy());
+    upstream.on('error',()=>{if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end();});
+    upstream.end(bytes);
+  });
+  proxy.listen(0,'127.0.0.1');
+  await once(proxy,'listening');
+  return 'http://127.0.0.1:'+proxy.address().port;
+}
 const cases=[
   {id:'short',strategy:'direct',path:'short.txt',fact:'violet',expected:'Record K-17 points to the colour violet.',padding:3,
     instruction:'Which colour is associated with record K-17? Provide one finding quoting an intact source line with its path.'},
@@ -87,6 +160,7 @@ async function invoke(which, test, oracle, perf) {
   const text=await fs.readFile(path.join(ws,test.path),'utf8');
   const start=performance.now();
   const samples=[];
+  active=[];
   perf.current=samples;
   const attempt={case:test.id,implementation:which,order:record.attempts.length+1,
     sourceSha:createHash('sha256').update(text).digest('hex'),sourceBytes:Buffer.byteLength(text),
@@ -110,6 +184,8 @@ async function invoke(which, test, oracle, perf) {
   }catch(error){
     Object.assign(attempt,{status:'failed',code:error.code??error.name,wallMs:Math.round((performance.now()-start)*100)/100});
   }finally{
+    attempt.wire=active;
+    active=null;
     record.attempts.push(attempt);
     await fs.writeFile(report,JSON.stringify(record,null,2)+'\n');
   }
@@ -148,8 +224,9 @@ try{
       await sleep(150);
     }
     assert.ok(healthy,'Pinned CPU server did not become healthy');
+    const providerEndpoint=await observeProvider(endpoint);
     await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
-      provider:'openai',baseUrl:endpoint+'/v1',model:alias,context,
+      provider:'openai',baseUrl:providerEndpoint+'/v1',model:alias,context,
     }));
     app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
       KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
@@ -160,7 +237,7 @@ try{
       env:{PATH:'',KVALAH_NATIVE_OFFLOAD:'1',KVALAH_OFFLOAD_ENDPOINT:ready.origin,
         KVALAH_OFFLOAD_TOKEN:ready.token,KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'115000',KVALAH_SECRET_DENY:''},
       stderr:'pipe'}));
-    const upstream=openaiProvider(endpoint+'/v1','',{localOnly:true});
+    const upstream=openaiProvider(providerEndpoint+'/v1','',{localOnly:true});
     const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,
       KVALAH_RUST_DESKTOP_BINARY:desktop};
     const provider={...upstream,async *chat(request){
@@ -204,6 +281,10 @@ try{
     });
   }
   await app?.stop().catch(error=>{record.desktopShutdownError=error.name;});
+  if(proxy){
+    proxy.closeAllConnections();
+    await new Promise(resolve=>proxy.close(resolve));
+  }
   if(child&&child.exitCode===null){
     child.kill();
     await childExit.catch(()=>{});

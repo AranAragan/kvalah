@@ -46,3 +46,11 @@ Post-merge Electron/Compute CI и Native Offload MCP на трёх ОС прош
 Коммит ядра `acea585576412d0ae7a192582fdbb79f44aaf20c` собран и протестирован. Для новой связки используются явный `KVALAH_NATIVE_OFFLOAD=1`, авторизованный loopback Desktop API и fingerprint открытого workspace. Desktop вызывает действующий Provider и связывает запрос с текущими Governor и ресурсным lease. Неустановленный статус завершения приводит к отказу дальнейших запросов. Точный preflight llama.cpp обрабатывает его chat template и токенизацию. [Контракт llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#post-apply-template-apply-chat-template-to-a-conversation)
 
 Собранные MSI Native Desktop и MCP прошли SDK-тест с 23 вызовами синтетического провайдера. Проверены Direct, Retrieve, Map-Reduce, batch, auto, точный и оценочный бюджет, SecretFilter, чужой workspace, недостаток памяти и отмена с карантином. Первый SDK-тест остановился при смене провайдера из-за неполных параметров существующего Settings API. Повтор на тех же бинарниках с `context` и `workspace` прошёл. Доказательство относится к протоколу и ресурсному владению. Оценка качества реального ответа и экономия облачных токенов остаются отдельными проверками.
+
+## 2026-12-12 · L3 recovery · Reproduced on MSI
+
+- Starting points were main 301b011, Draft PR #9 at 1042e7c and Draft PR #10 at d74d07b.
+- Reused the MSI Desktop and MCP binaries whose SHA-256 values matched the previous 1042e7c evidence. The fixture used CPU llama.cpp b12651 and the pinned Qwen2.5-0.5B-Instruct Q4_K_M GGUF with the normal Governor and an isolated profile.
+- Direct passed. Retrieve produced a literal quote with "focused.txt:49" in the model-provided path field. The exact path check correctly withheld verification.
+- Map-Reduce failed at the fourth Map call. The first three finished with stop at 39 tokens each. The fourth used all 192 configured output tokens, ended with finish_reason=length, and contained incomplete nested JSON. Reduce was never called. The collector reported INVALID_MODEL_RESPONSE.
+- The raw synthetic wire trace is off-repository. Its SHA-256 is b73abd1639b27c7c88c623f235bd31e688a3719bad3ad6c63a8554d20ba922ea.
