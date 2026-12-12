@@ -194,3 +194,9 @@ Next step is replay the unchanged corpus and version the verification response. 
 A03 SDK replay retained 28/30 with the original scorer. V2 evidence and omission regressions passed 38 library and two MCP tests. Strict Clippy passed. Physical and CI tests remain separate.
 
 Next step is enforce Desktop and IPC receipts on every relevant branch. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A05 · ci(offload): require branch-independent desktop IPC and exact revision receipts
+
+Static trigger audit passed for main, PR, NS and dispatch. The final step validates revision, binary identity, provider cancellation and all 80 load outcomes. Cross-user on Windows still requires a separate OS account.
+
+Next step is run local rehearsal including the unchanged historical quality scorer. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
