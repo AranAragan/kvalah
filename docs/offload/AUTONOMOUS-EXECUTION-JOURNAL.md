@@ -212,3 +212,9 @@ Next step is run the development subset before independent claims. The private c
 On d698251 all three native CI receipts passed integrity checks. Real GPU tests confirmed release and recovery when warm. Both cold CUDA observations failed, and a primary Windows loading request timed out. Default policy paused all three training preparations. Paired accounting tests passed without provider usage.
 
 Next step is exact-revision hosted checks and isolated downstream experiments. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### B00 · docs(intelligence): freeze scope and zero unsafe acceptance gate
+
+Bounded Rust library evaluation, no live integration. PR 11 physical acceptance remains open. No downstream test is claimed.
+
+Next step is implement the typed compiler and evaluate the fixed cases. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
