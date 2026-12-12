@@ -232,7 +232,7 @@ try{
   const ownedLoader=await fence();
   assert.equal(ownedLoader.owner,'model_loading');
   assert.equal(ownedLoader.generation,loading.generation);
-  const queued=offload(undefined,client,{...task,context:'Loading probe.\\nRack P-55 material: steel.'});
+  const queued=offload(undefined,client,{...task,context:'Loading probe.\nRack P-55 material: steel.'});
   queued.catch(()=>{});
   record('offload-submitted-while-loading',{generation:loading.generation,gpuAllocated:true});
   await waitFor(()=>fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false),

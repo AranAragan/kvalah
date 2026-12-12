@@ -93,6 +93,7 @@ jobs:
           mcp=rust/target/debug/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi
           evidence=rust/target/offload-l2-evidence
+          node --test rust/tests/offload/pr11-gpu-selection.test.mjs
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json"

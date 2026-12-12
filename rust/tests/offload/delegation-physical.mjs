@@ -21,6 +21,8 @@ import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {judgeAttempt,judgeSeries,materializeCorpus} from './pr11-quality.mjs';
 import {traceLine,waitForProductAdmission} from './pr11-physical-support.mjs';
 
+import {checkDeviceList,inspectPlacement,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
+
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
 async function sha(file){
@@ -64,8 +66,39 @@ function observeProcess(child) {
 let finishObservation;
 const comparison=process.env.KVALAH_OFFLOAD_COMPARISON==='1';
 const series=process.env.KVALAH_OFFLOAD_QA_CORPUS;
-const larger=process.env.KVALAH_OFFLOAD_QA_MODEL==='1.5B';
-const modelSha=larger?'6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e':'74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
+const qaModel=process.env.KVALAH_OFFLOAD_QA_MODEL??'0.5B';
+const pins=new Map([
+  ['0.5B',['74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db']],
+  ['1.5B',['6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e']],
+  ['3B',['626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d']],
+  ['7B',['dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db',
+    '539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a']],
+]);
+assert.ok(pins.has(qaModel),'Unknown model. No implicit benchmark fallback.');
+const gpu=process.env.KVALAH_OFFLOAD_QA_DEVICE;
+if(gpu)assert.ok(comparison&&((gpu==='CUDA0'&&process.platform==='win32')||
+  (gpu==='MTL0'&&process.platform==='darwin')));
+async function validateWeights(){
+  const expected=pins.get(qaModel);
+  if(expected.length>1)assert.ok(weights.endsWith('-00001-of-00002.gguf'));
+  const verified=[];
+  for(const [index,digest] of expected.entries()){
+    const file=index===0?weights:weights.replace('-00001-of-00002.gguf','-00002-of-00002.gguf');
+    const actual=await sha(file);
+    assert.equal(actual,digest,'The official model digest differs');
+    verified.push({part:index+1,sha256:actual,bytes:(await fs.stat(file)).size});
+  }
+  return verified;
+}
+function readCuda(){
+  const data=execFileSync('nvidia-smi',['--query-gpu='+queryFields,'--format=csv,noheader,nounits'],
+    {encoding:'utf8',timeout:3000,windowsHide:true});
+  return selectCuda(data,process.env.KVALAH_QA_CUDA_UUID);
+}
+function blocked(reason){
+  record.status='BLOCKED';
+  throw Error(reason);
+}
 function hostMemory(){
   if(process.platform!=='darwin')return {source:'os.freemem',availableBytes:os.freemem()};
   const pressure=()=>Number(execFileSync('/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level'],{encoding:'utf8',timeout:2000}).trim());
@@ -94,10 +127,10 @@ if (comparison) assert.ok(corpus && process.env.KVALAH_OFFLOAD_TEST_IPC==='1');
 const memory=hostMemory();
 const free=memory.availableBytes;
 const record={
-  status:'FAIL',source:process.env.KVALAH_TEST_SHA??null,platform:process.platform,arch:process.arch,
-  kind:'physical CPU llama.cpp with a synthetic information extraction corpus',
-  modelId:larger?'Qwen2.5-1.5B-Instruct':'Qwen2.5-0.5B-Instruct', quantization:'Q4_K_M',
-  placement:'CPU', comparison, modes,
+  status:'FAIL',startedAt:new Date().toISOString(),cpu:os.cpus()[0]?.model,totalRam:os.totalmem(),source:process.env.KVALAH_TEST_SHA??null,platform:process.platform,arch:process.arch,
+  kind:'physical llama.cpp with a synthetic information extraction corpus',
+  modelId:'Qwen2.5-'+qaModel+'-Instruct', quantization:'Q4_K_M',
+  requestedPlacement:gpu??'CPU',placement:gpu?'unproven':'CPU',comparison,modes,
   cloudTelemetry:'NOT_MEASURED',energy:'NOT_MEASURED',processPeakRss:'NOT_MEASURED',
   memoryBeforeBytes:free,hostMemoryBefore:memory,attempts:[],
   baseline:'Unmodified Node Offload with the same local model, task, corpus and configured budget.',
@@ -120,7 +153,7 @@ if(corpus){
     minimumPerStrategy:corpus.minimumPerStrategy,context,outputTokens:output,pairOrdering:'alternate-by-manifest-index'};
 }
 assert.ok(Number.isInteger(repeats)&&repeats>=1&&repeats<=5);
-let child, childExit, app, client, ready, proxy, active;
+let child, childExit, app, client, ready, proxy, active, loading;
 let engineLog='';
 
 async function port(){
@@ -292,17 +325,16 @@ async function invoke(which, test, oracle, perf, trial) {
 try{
   if(memory.normal===false||free < 2.5*1024**3){
     record.status='BLOCKED';
-    record.blocker='The CPU lab requires normal memory pressure and at least 2.5 GiB of available memory.';
+    record.blocker='The model lab requires normal memory pressure and at least 2.5 GiB of available memory.';
   }else{
-    const actualModel=await sha(weights);
-    const modelSize=(await fs.stat(weights)).size;
-    record.preflight={modelSize,requiredBytes:modelSize+2*1024**3+768*1024**2};
+    record.modelParts=await validateWeights();
+    const modelSize=record.modelParts.reduce((t,v)=>t+v.bytes,0);
+    record.preflight={modelSize,requiredBytes:modelSize+2*1024**3+(gpu?2048:768)*1024**2};
     if(free<record.preflight.requiredBytes){
       record.status='BLOCKED';
       throw Error('Insufficient memory for the model plus KV, provider and system reserve');
     }
-    assert.equal(actualModel,modelSha,'The official model digest differs');
-    record.modelSha256=actualModel;
+    if(record.modelParts.length===1)record.modelSha256=record.modelParts[0].sha256;
     record.engineSha256=await sha(engine);
     record.desktopSha256=await sha(desktop);
     record.mcpSha256=await sha(mcp);
@@ -317,16 +349,50 @@ try{
       }
     }
     const endpoint='http://127.0.0.1:'+await port();
+    const providerEndpoint=await observeProvider(endpoint);
+    await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
+      provider:'openai',baseUrl:providerEndpoint+'/v1',model:alias,context,
+    }));
+    app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
+      KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_OFFLOAD_IPC:shared?'1':'0',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
+      KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',KVALAH_ADMISSION_TRACE:'1',
+    }});
+    const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,
+      KVALAH_RUST_DESKTOP_BINARY:desktop};
+    let childEnv={...process.env,CUDA_VISIBLE_DEVICES:'-1'};
+    const providerLog=path.join(root,'model-placement.log');
+    if(comparison){
+      record.admissionPoll=[];
+      if(!await waitForProductAdmission(app,ready,record.admissionPoll)){
+        blocked('Product admission refused before loading: '+JSON.stringify(record.admissionPoll.at(-1)));
+      }
+      const now=hostMemory();
+      if(now.normal===false||now.availableBytes<record.preflight.requiredBytes)blocked('Insufficient memory at load time');
+      loading=await acquireLocalOwnership('model_loading',{signal:AbortSignal.timeout(8000),env});
+      record.loadingGeneration=loading.generation;
+      if(gpu==='CUDA0'){
+        const selected=readCuda();
+        record.beforeCuda=selected;
+        record.requiredVramMiB=Math.ceil(modelSize/1024**2)+2048;
+        if(selected.freeVramMiB<record.requiredVramMiB||selected.temperatureC>=80||selected.utilPct>30)
+          blocked('Insufficient device headroom before placement');
+        childEnv={...process.env,CUDA_VISIBLE_DEVICES:selected.uuid};
+        const listing=execFileSync(engine,['--list-devices'],{env:childEnv,encoding:'utf8',
+          windowsHide:true,timeout:8000,stdio:['ignore','pipe','pipe']});
+        record.deviceMapping=checkDeviceList(listing,selected);
+      }
+    }
     child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
-      '-c',String(context),'-ngl','0','-np','1','-t','2','--alias',alias,'--jinja'],
-      {env:{...process.env,CUDA_VISIBLE_DEVICES:'-1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+      '-c',String(context),'-ngl',gpu?'99':'0','-np','1','-t','2','--alias',alias,'--jinja',
+      ...(gpu?['--device',gpu,'--offline','--log-file',providerLog]:[])],
+      {env:childEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
     childExit=once(child,'exit');
     if(comparison)finishObservation=observeProcess(child);
     childExit.catch(()=>{});
     const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
     child.stderr.on('data',retain);
     child.stdout.on('data',retain);
-    const version=spawnSync(engine,['--version'],{encoding:'utf8',timeout:5000});
+    const version=spawnSync(engine,['--version'],{env:childEnv,encoding:'utf8',timeout:5000});
     assert.equal(version.status,0,'Could not identify the pinned engine');
     record.engineVersion=(version.stdout+version.stderr).trim();
     if(comparison)assert.match(record.engineVersion,/\b12651\b/);
@@ -338,21 +404,22 @@ try{
       if(healthy)break;
       await sleep(150);
     }
-    assert.ok(healthy,'Pinned CPU server did not become healthy');
-    const providerEndpoint=await observeProvider(endpoint);
-    await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
-      provider:'openai',baseUrl:providerEndpoint+'/v1',model:alias,context,
-    }));
-    app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
-      KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_OFFLOAD_IPC:shared?'1':'0',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
-      KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',KVALAH_ADMISSION_TRACE:'1',
-    }});
+    assert.ok(healthy,'Pinned server did not become healthy');
+    if(gpu){
+      const placement=inspectPlacement(await fs.readFile(providerLog,'utf8'),gpu);
+      assert.ok(placement,'Missing resident device allocation');
+      assert.equal(placement.layers,placement.totalLayers,'Partial offload is a different benchmark');
+      record.placement=gpu;
+      record.layers=placement;
+      if(gpu==='CUDA0')record.residentCuda=readCuda();
+    }
+    if(loading){await loading.release();loading=null;}
     if(corpus&&shared){
-      record.admissionPoll=[];
-      const admitted=await waitForProductAdmission(app,ready,record.admissionPoll);
+      record.residentAdmissionPoll=[];
+      const admitted=await waitForProductAdmission(app,ready,record.residentAdmissionPoll,comparison?0:360000);
       if(!admitted){
         record.status='BLOCKED';
-        throw Error('No admission under the unchanged host policy: '+ JSON.stringify(record.admissionPoll.at(-1)));
+        throw Error('No admission under the unchanged host policy: '+ JSON.stringify(record.residentAdmissionPoll.at(-1)));
       }
     }
     client=new Client({name:'physical-offload-lab',version:'1.0.0'});
@@ -364,8 +431,6 @@ try{
       },
       stderr:'pipe'}));
     const upstream=openaiProvider(providerEndpoint+'/v1','',{localOnly:true});
-    const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,
-      KVALAH_RUST_DESKTOP_BINARY:desktop};
     const provider={...upstream,async *chat(request){
       const lease=await acquireLocalOwnership('offload',{signal:request.signal,env});
       let terminal=false;
@@ -388,6 +453,11 @@ try{
     for(let trial=1;trial<=repeats;trial++){
       for(const [index,test] of cases.entries()){
         const pair=(index+trial)%2===1?['rust','node']:['node','rust'];
+        if(gpu==='CUDA0'){
+          const sample=readCuda();
+          (record.cudaSamples??=[]).push(sample);
+          if(sample.temperatureC>=80||sample.pci!==record.beforeCuda.pci)blocked('Device mapping or temperature changed');
+        }
         for(const which of [...pair,...modes.slice(2)]){
           await invoke(which,test,oracle,perf,trial);
           if(['RESOURCE_DENIED','RESOURCE_QUIESCENCE_UNCONFIRMED','LOCAL_MODEL_INTERRUPTED'].includes(record.attempts.at(-1).code)){
@@ -414,7 +484,10 @@ try{
           precision:accepted?correct/accepted:null,safelyDelegated:correct/cases.length};
       }
     }
-    const passed=corpus?record.independentQuality[comparison?'safe':'rust'].thresholdPassed:record.quality.rust===record.quality.expected;
+    const passed=comparison ? record.independentQuality.safe.thresholdPassed &&
+      record.independentQuality.safe.secondary.unsafe===0 &&
+      record.independentQuality.safe.secondary.correct>=corpus.minimumOverall
+      :corpus?record.independentQuality.rust.thresholdPassed:record.quality.rust===record.quality.expected;
     record.status=passed?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
       ?'PARTIAL':'BLOCKED';
   }
@@ -434,8 +507,15 @@ try{
     child.kill();
     await childExit.catch(()=>{});
   }
+  if(loading)await loading.release();
   await finishObservation?.();
-  record.engineLog=engineLog.replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]');
+  record.engineLog=engineLog.replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]')
+    .replaceAll(path.dirname(weights),'[model-directory]');
+  if(record.cudaSamples?.length){
+    record.peakDeviceUsedMiB=Math.max(...record.cudaSamples.map(s=>s.totalVramMiB-s.freeVramMiB));
+    record.gpuSampling='whole device at case boundaries, not process attribution';
+  }
+  record.finishedAt=new Date().toISOString();
   await fs.writeFile(report,JSON.stringify(record,null,2)+'\n');
   const resolved=await fs.realpath(root);
   assert.equal(path.dirname(resolved),temp);
