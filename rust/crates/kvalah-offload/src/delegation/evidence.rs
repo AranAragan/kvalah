@@ -42,6 +42,25 @@ fn normalized(word: &str) -> &str {
         }
         "made" | "composition" => "material",
         "colour" => "color",
+        // Normalize role labels independently from verbs that merely mention a user.
+        "assignee"
+        | "responsible"
+        | "ответственный"
+        | "ответственная"
+        | "ответственные"
+        | "исполнитель"
+        | "владелец"
+        | "владельца"
+        | "владелица" => "owner",
+        "приоритет" | "приоритета" => "priority",
+        "формат" | "формата" => "format",
+        "валюта" | "валюты" => "currency",
+        "версия" | "версии" => "version",
+        "ёмкость" | "вместимость" => "capacity",
+        "маршрут" | "маршрута" => "route",
+        "гарантия" | "гарантии" => "warranty",
+        "широта" | "широты" => "latitude",
+        "долгота" | "долготы" => "longitude",
         "placed" | "placement" | "location" => "room",
         "depart" | "departure" => "departed",
         "starts" | "start" | "begins" => "begin",
@@ -109,7 +128,7 @@ struct Review<'a> {
 impl<'a> Review<'a> {
     fn scan(task: &'a PreparedTask, control: &Control) -> Result<Self> {
         let question = task.instruction.split('?').next().unwrap_or_default();
-        let ids: BTreeSet<_> = identifiers(question).collect();
+        let ids: BTreeSet<_> = identifiers(&task.instruction).collect();
         let entity = ids.first().copied().filter(|_| ids.len() == 1);
         let mut review = Self {
             entity,
@@ -208,6 +227,7 @@ impl<'a> Review<'a> {
                     return Ok(review);
                 }
                 if verification::warnings(text).next().is_some() {
+                    review.searched_field = None;
                     excluded = true;
                     continue;
                 }
@@ -278,6 +298,7 @@ impl<'a> Review<'a> {
                 let all_terms = terms(text);
                 if let Some(field) = &review.searched_field
                     && (all_terms.contains(field)
+                        || pair.is_some_and(|(_, value)| !value.trim().is_empty())
                         || text.replace(entity, "").chars().any(|c| c.is_ascii_digit()))
                 {
                     review.searched_field = None;
@@ -381,6 +402,9 @@ impl<'a> Review<'a> {
                 "Field '{field}' not found in the supplied exact-identifier records."
             ));
             reply["checks"]["outputAssessment"] = json!("bounded-field-search");
+            reply["checks"]["absenceScope"] = json!({"entity":self.entity, "field":field,
+                "recordsExamined":self.rows.len(), "domain":"normalized-record-fields",
+                "exhaustiveOver":"supplied-snapshot-only"});
         } else if let (None, Some(row)) = (reason, choice) {
             let source = &task.sources[row.source];
             let level = if deterministic { 1 } else { 2 };
