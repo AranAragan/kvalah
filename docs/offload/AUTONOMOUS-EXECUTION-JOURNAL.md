@@ -142,3 +142,7 @@ After 595179a, normalized and deduplicated unseen source bytes are counted only 
 ### 03.3 · fix(offload): distinguish explicit clock records from membership without times
 
 After 530274f. Event lookup separates clock values from list membership under complete coverage. Preserve both partial-history refusals. A failing positive clock test exposed time truncation at the colon. The revised extractor uses the original suffix. 28 library tests, one MCP test, strict Clippy passed on MSI. Next verify against the unchanged judge.
+
+### 03.3 · test(offload): freeze semantic selection corpus and scoring before inference
+
+Three development and 30 new synthetic cases. Answer locations are SHA-256 permuted. Exact single-source selection and lexical comparator fixed before hardware inference. No result from these cases yet. Next collect Desktop integration and physical results.
