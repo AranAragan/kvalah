@@ -259,7 +259,7 @@ pub(super) async fn run_task(
         .zip(limits.catalog_digest.as_deref())
         .map(|(input, digest)| {
             let mut hash = Sha256::new();
-            hash.update(b"kvalah-offload-draft/1");
+            hash.update(b"kvalah-offload-draft/2");
             hash.update(offload.binding.as_bytes());
             hash.update(digest.as_bytes());
             hash.update(budget.context_tokens.to_le_bytes());

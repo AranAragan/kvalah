@@ -192,7 +192,7 @@ try{
   }});
   record('model-loading-owned',{generation:loading.generation});
   server=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',String(port),'-c','4096',
-    '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots'],
+    '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots','--log-verbosity','3'],
     {windowsHide:true,stdio:['ignore','pipe','pipe']});
   serverExit=once(server,'exit');
   serverExit.catch(()=>{});
@@ -201,6 +201,8 @@ try{
   server.stderr.on('data',retain);
   await waitFor(()=>fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false),
     'GPU model residency',25000);
+  const placement=/offloaded [1-9]\d*\/\d+ layers to GPU/i;
+  await waitFor(()=>placement.test(log),'GPU layer placement in the provider log',2500);
   result.providerPlacement=log.split('\n').filter(line=>/offload|model buffer size|KV.*buffer|using device/i.test(line))
     .map(line=>line.replaceAll(weights,'[model-file]'));
   assert.match(result.providerPlacement.join('\n'),/offloaded [1-9]\d*\/\d+ layers to GPU/i);

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
@@ -223,6 +226,34 @@ async function rawPeer({scope='workspace',token,workspace,protocol=1,allowed=tru
   }
 }
 
+async function crossUserCheck(endpoint){
+  if(process.env.KVALAH_OFFLOAD_TEST_CROSS_USER!=='1'||
+    process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'){
+    return {status:'NOT_RUN',reason:'requires an isolated standard OS principal'};
+  }
+  const exec=promisify(execFile);
+  const probe=fileURLToPath(new URL('./pr11-ipc-os-probe.mjs',import.meta.url));
+  let out;
+  try{
+    if(process.platform==='win32'){
+      const script=fileURLToPath(new URL('./pr11-ipc-os-probe.ps1',import.meta.url));
+      ({stdout:out}=await exec('pwsh',['-NoProfile','-NonInteractive','-File',script,
+        '-NodePath',process.execPath,'-ProbePath',probe,'-Endpoint',endpoint],{timeout:16000,windowsHide:true}));
+    }else{
+      ({stdout:out}=await exec('sudo',['-n','-u','nobody','--',process.execPath,probe,endpoint],{timeout:8000}));
+    }
+  }catch(error){
+    if(process.platform==='win32')throw error;
+    return {status:'NOT_RUN',stage:'isolated-principal-bootstrap',exit:error.code};
+  }
+  const peer=JSON.parse(out);
+  if(peer.status==='NOT_RUN')return peer;
+  const distinctPrincipal=process.platform==='win32'?peer.distinctPrincipal:peer.uid!==process.getuid();
+  assert.ok(distinctPrincipal,'Cross-user IPC probe started under the owner identity');
+  assert.equal(peer.code,'EACCES','The other standard OS principal must be denied by the operating system');
+  return {status:'PASS',code:peer.code,distinctPrincipal};
+}
+
 async function initialFrameChecks(endpoint, healthy){
   const socket=net.createConnection(endpoint);
   const closed=once(socket,'close');
@@ -283,6 +314,7 @@ async function sharedChecks(){
     assert.equal((await other.call('delegate',input)).error.code,'PATH_DENIED');
     assert.equal((await device.call('status')).result.operations,undefined);
     evidence.checks.ipcAuthenticationAndScope=true;
+    evidence.checks.ipcCrossUser=await crossUserCheck(ipc.endpoint);
 
     const lease=await device.call('lease',{ttlMs:5000});
     assert.ok(lease.ok,lease.error?.code);

@@ -11,6 +11,7 @@ struct Fixture {
     reply: &'static str,
     note: &'static str,
     seen: Vec<Value>,
+    response_format: Option<(u32, Value)>,
     cancel: Option<Control>,
 }
 
@@ -21,6 +22,7 @@ impl Fixture {
             reply,
             note: r#"{"note":"preserved source facts","quote":""}"#,
             seen: Vec::new(),
+            response_format: None,
             cancel: None,
         }
     }
@@ -38,7 +40,10 @@ impl Model for Fixture {
     fn complete(&mut self, call: Call) -> impl Future<Output = Result<CallReply>> + Send {
         let prompt: Value = serde_json::from_str(&call.user).unwrap();
         let is_final = prompt["phase"] == "final";
-        assert!(call.schema.is_some());
+        self.response_format = Some((
+            call.max_tokens,
+            serde_json::from_str(call.schema.unwrap()).unwrap(),
+        ));
         self.seen.push(prompt);
         if let Some(control) = &self.cancel {
             control.cancel();
@@ -103,6 +108,38 @@ fn direct_and_exact_claims_use_path_line_and_unicode() {
     assert_eq!(output["findings"][1]["pathMismatch"], true);
     assert_eq!(output["localTokens"]["input"], 91);
     assert_eq!(output["cost"]["cloudTelemetry"], "NOT_MEASURED");
+}
+
+#[test]
+fn short_evidence_replies_bound_findings_without_changing_response_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let w = Workspace::open(temp.path(), &[]).unwrap();
+    let mut model = Fixture::model(
+        r#"{"summary":"Silver","findings":[{"text":"Source value","quote":"Seal Ω uses silver."},{"text":"Source value","quote":"Seal Ω uses silver."}]}"#,
+    );
+    for (kind, cap, bounded) in [
+        ("review", 192, true),
+        ("review", 384, false),
+        ("documentation", 192, false),
+    ] {
+        let result = run(
+            &w,
+            json!({"kind":kind,"instruction":"Find the seal material","context":"Seal Ω uses silver.","strategy":"direct"}),
+            &mut model,
+            Budget::new(4096, cap).unwrap(),
+            &Control::for_delegation(CONTROL),
+        )
+        .unwrap();
+        let (max_tokens, schema) = model.response_format.take().unwrap();
+        assert_eq!(max_tokens, cap);
+        assert_eq!(
+            schema["properties"]["findings"]["maxItems"].as_u64(),
+            bounded.then_some(2)
+        );
+        assert_eq!(result["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(result["findings"][0]["quoteVerified"], true);
+        assert_eq!(result["findings"][0]["line"], 1);
+    }
 }
 
 #[test]

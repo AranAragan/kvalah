@@ -13,3 +13,7 @@ The earlier standalone L4 checkpoint d74d07b remains the reference for the indep
 | Live accelerator contention | Separate hardware evidence is required for active Training, Fusion or Worker competition. Synthetic provider fixtures verify the execution fence paths. |
 
 The integration is a draft candidate. Physical reports distinguish real CPU inference from synthetic transport and admission checks. The recovery report records results against a specific commit and lists outstanding gates.
+
+## PR #11 follow-up
+
+The Windows and macOS lab suites include forced Desktop exit and retained generation, replay, timed partial hello, malformed/partial requests, process EOF and duplicate release. The raw records report synthetic provider authority, independently measured CPU quality, and GPU contention separately. [Acceptance matrix](RUST-OFFLOAD-34-ACCEPTANCE-MATRIX.md)

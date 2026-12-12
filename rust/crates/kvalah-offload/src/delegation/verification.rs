@@ -52,7 +52,7 @@ struct Claim {
     line: Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Finding {
     text: String,
@@ -155,7 +155,10 @@ pub(super) fn validate(
         {
             workspace.require_delegation_text(text)?;
         }
-        findings.push(check(claim, fragments));
+        let finding = check(claim, fragments);
+        if !findings.contains(&finding) {
+            findings.push(finding);
+        }
     }
     Ok(Draft {
         summary: parsed.summary,

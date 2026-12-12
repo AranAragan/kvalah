@@ -5,3 +5,7 @@ Native IPC authenticates before admitting work. The workspace binding identifies
 Every source read uses Workspace checks and each model reply stays an unverified draft. Literal quotes are checked against the source actually admitted for the operation. Unknown provider termination retains the Desktop's durable execution fence. The model lane remains fenced on that process, and a re-launched service uses the existing proof-based owner recovery path. CPU operations still have their separate bounded lane.
 
 MCP authentication credentials must be passed through the private launcher channel. Keep the ready record out of logs and artifacts. Raw local test evidence uses only the synthetic fixtures and published model bytes.
+
+## Identity isolation and retained ownership
+
+Hosted identity probes receive only the socket or named-pipe address. A live owner connection first establishes that the endpoint is listening. The probe must observe operating system access denial under a distinct standard account. Fixture results record the refusal or the reason the second identity could not be run. [Acceptance matrix](RUST-OFFLOAD-34-ACCEPTANCE-MATRIX.md)
