@@ -61,6 +61,8 @@ const data=path.join(root,'data');
 const alias='offload-qwen-lab';
 const context=4096;
 const output=192;
+const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
+assert.ok(Number.isInteger(repeats)&&repeats>=1&&repeats<=5);
 let child, childExit, app, client, ready, proxy, active;
 let engineLog='';
 
@@ -154,7 +156,7 @@ const cases=[
     instruction:'Report the final status of batch Z-73. Include a finding with the exact source line and its path.'},
 ];
 
-async function invoke(which, test, oracle, perf) {
+async function invoke(which, test, oracle, perf, trial) {
   const input={kind:test.id==='ordered-log'?'logs':'review',instruction:test.instruction,
     paths:[test.path],strategy:test.strategy,...(test.query?{query:test.query}:{})};
   const text=await fs.readFile(path.join(ws,test.path),'utf8');
@@ -164,7 +166,7 @@ async function invoke(which, test, oracle, perf) {
   perf.current=samples;
   const attempt={case:test.id,implementation:which,order:record.attempts.length+1,
     sourceSha:createHash('sha256').update(text).digest('hex'),sourceBytes:Buffer.byteLength(text),
-    configuredContext:context,configuredOutputTokens:output};
+    configuredContext:context,configuredOutputTokens:output,trial};
   try{
     const result=which==='rust'
       ? await client.callTool({name:'kvalah_delegate',arguments:input},undefined,{timeout:120000})
@@ -173,10 +175,11 @@ async function invoke(which, test, oracle, perf) {
     const value=which==='rust'?result.structuredContent:result;
     assert.ok(value?.summary);
     const checks=value.findings??[];
-    const quote=checks.some(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
+    const citation=checks.find(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
+    const quote=Boolean(citation&&citation.line===test.padding+1);
     const fact=value.summary.toLowerCase().includes(test.fact)||checks.some(item=>item.text.toLowerCase().includes(test.fact));
     const onWire=JSON.stringify(which==='rust'?result:value);
-    Object.assign(attempt,{status:'completed',fact,quote,passed:fact&&quote,wallMs:Math.round((performance.now()-start)*100)/100,
+    Object.assign(attempt,{status:'completed',fact,quote,citationLine:citation?.line??null,passed:fact&&quote,wallMs:Math.round((performance.now()-start)*100)/100,
       coverage:value.coverage?.sourceCoverage,tokens:value.localTokens,
       providerTimings:which==='rust'?value.providerCalls:samples,
       estimated:{rawSourceInput:heuristicTokens(text),mcpArguments:heuristicTokens(JSON.stringify(input)),
@@ -257,15 +260,17 @@ try{
     const oracle=createOffload({provider,model:alias,ctxTokens:context,maxTokens:output,
       readFiles:createFileReader({root:ws}),policy:createPolicy({mode:'block'}),perf,temperature:0,
       scheduler:{async run(call){return {value:await call(provider,alias,{id:'physical-cpu'})};}}});
-    for(const [index,test] of cases.entries()){
-      for(const which of index%2===0?['rust','node']:['node','rust']){
-        await invoke(which,test,oracle,perf);
+    for(let trial=1;trial<=repeats;trial++){
+      for(const [index,test] of cases.entries()){
+        for(const which of (index+trial)%2===1?['rust','node']:['node','rust']){
+          await invoke(which,test,oracle,perf,trial);
+        }
       }
     }
     record.quality={rust:record.attempts.filter(a=>a.implementation==='rust'&&a.passed).length,
       node:record.attempts.filter(a=>a.implementation==='node'&&a.passed).length,
-      expected:cases.length};
-    record.status=record.quality.rust===cases.length?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
+      expected:cases.length*repeats};
+    record.status=record.quality.rust===record.quality.expected?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
       ?'PARTIAL':'BLOCKED';
   }
 }catch(error){

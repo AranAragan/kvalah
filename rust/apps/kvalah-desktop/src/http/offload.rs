@@ -210,7 +210,7 @@ fn map_provider(error: ProviderFailure) -> Failure {
         ProviderFailure::ModelCancelled => Error::Cancelled.into(),
         ProviderFailure::ModelTimeout => Failure::ModelTimeout,
         ProviderFailure::ModelStreamInterrupted => Failure::ModelInterrupted,
-        ProviderFailure::ModelOutputLimit => Failure::ModelResponse,
+        ProviderFailure::ModelOutputLimit => Failure::ModelOutputLimit,
         _ => Failure::ModelUnavailable,
     }
 }
@@ -361,7 +361,7 @@ impl LocalModel {
             return Err(reason);
         }
         match response {
-            Err(error @ Failure::ModelResponse) => Err(error),
+            Err(error @ (Failure::ModelResponse | Failure::ModelOutputLimit)) => Err(error),
             other => {
                 result.map_err(map_provider)?;
                 other
@@ -392,8 +392,11 @@ async fn collect(mut rx: mpsc::Receiver<Value>, started: Instant) -> Result<Call
         match event["type"].as_str() {
             Some("content") => {
                 let text = event["text"].as_str().unwrap_or_default();
-                if terminal.is_some() || output.len().saturating_add(text.len()) > OUTPUT_LIMIT {
+                if terminal.is_some() {
                     return Err(Failure::ModelResponse);
+                }
+                if output.len().saturating_add(text.len()) > OUTPUT_LIMIT {
+                    return Err(Failure::ModelOutputLimit);
                 }
                 if !text.is_empty() {
                     ttft.get_or_insert_with(|| started.elapsed().as_millis() as u64);
@@ -407,6 +410,9 @@ async fn collect(mut rx: mpsc::Receiver<Value>, started: Instant) -> Result<Call
         }
     }
     let done = terminal.ok_or(Failure::ModelInterrupted)?;
+    if done["reason"] == "length" {
+        return Err(Failure::ModelOutputLimit);
+    }
     if done["reason"] != "stop" || output.trim().is_empty() {
         return Err(Failure::ModelResponse);
     }

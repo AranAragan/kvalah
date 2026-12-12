@@ -163,6 +163,7 @@ fn wire_failure(code: &str) -> Failure {
         "CONTEXT_OVERFLOW" => Failure::ContextOverflow,
         "TOKENIZER_ERROR" => Failure::Tokenizer,
         "INVALID_MODEL_RESPONSE" => Failure::ModelResponse,
+        "MODEL_OUTPUT_LIMIT" => Failure::ModelOutputLimit,
         "LOCAL_MODEL_TIMEOUT" => Failure::ModelTimeout,
         "LOCAL_MODEL_INTERRUPTED" => Failure::ModelInterrupted,
         "RESOURCE_BUSY" => Failure::ResourceBusy,

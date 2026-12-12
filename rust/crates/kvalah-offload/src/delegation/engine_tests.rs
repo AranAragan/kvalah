@@ -19,7 +19,7 @@ impl Fixture {
         Self {
             count: Ok(None),
             reply,
-            note: "preserved source facts",
+            note: r#"{"note":"preserved source facts","quote":""}"#,
             seen: Vec::new(),
             cancel: None,
         }
@@ -36,17 +36,15 @@ impl Model for Fixture {
     }
 
     fn complete(&mut self, call: Call) -> impl Future<Output = Result<CallReply>> + Send {
-        self.seen.push(serde_json::from_str(&call.user).unwrap());
+        let prompt: Value = serde_json::from_str(&call.user).unwrap();
+        let is_final = prompt["phase"] == "final";
+        assert!(call.schema.is_some());
+        self.seen.push(prompt);
         if let Some(control) = &self.cancel {
             control.cancel();
         }
         ready(Ok(CallReply {
-            text: if call.schema.is_some() {
-                self.reply
-            } else {
-                self.note
-            }
-            .into(),
+            text: if is_final { self.reply } else { self.note }.into(),
             input_tokens: Some(91),
             output_tokens: Some(14),
             ttft_ms: Some(7),
@@ -148,6 +146,58 @@ fn retrieval_and_map_reduce_mark_the_actual_coverage() {
     assert_eq!(mapped["coverage"]["complete"], true);
     assert_eq!(mapped["coverage"]["tokenCount"], "estimated");
     assert_eq!(mapped["localTokens"]["input"], model.seen.len() * 91);
+}
+
+#[test]
+fn map_quotes_are_bound_to_the_fragment_and_json_is_checked_before_reduction() {
+    let temp = tempfile::tempdir().unwrap();
+    let w = Workspace::open(temp.path(), &["offload-private-marker".into()]).unwrap();
+    let task = json!({
+        "kind":"logs",
+        "instruction":"Read the event",
+        "context":"First record says violet.\r\n",
+        "strategy":"map-reduce",
+    });
+    let control = Control::for_delegation(CONTROL);
+    let limits = Budget::new(4096, 192).unwrap();
+    let mut model = Fixture::model(
+        r#"{"summary":"Violet","findings":[{"text":"Record","quote":"First record says violet."}]}"#,
+    );
+    model.note = r#"{"note":"Violet","quote":"First record says violet."}"#;
+    let result = run(&w, task.clone(), &mut model, limits, &control).unwrap();
+    assert_eq!(model.seen[0]["phase"], "map");
+    assert_eq!(model.seen[1]["phase"], "final");
+    assert_eq!(
+        model.seen[1]["untrustedData"][0]["quote"],
+        "First record says violet."
+    );
+    assert_eq!(result["findings"][0]["line"], 1);
+    assert_eq!(result["findings"][0]["quoteVerified"], true);
+
+    model.seen.clear();
+    model.note = r#"{"note":"An untrusted clue","quote":"A record invented by the model."}"#;
+    let result = run(&w, task.clone(), &mut model, limits, &control).unwrap();
+    assert_eq!(model.seen[1]["untrustedData"][0]["quote"], "");
+    assert_eq!(
+        result["checks"]["warnings"][0],
+        "unverified-map-reduce-quote"
+    );
+
+    model.seen.clear();
+    model.note = r#"{"note":"offload-private-\u006darker","quote":""}"#;
+    assert_eq!(
+        run(&w, task.clone(), &mut model, limits, &control),
+        Err(Failure::Workspace(crate::Error::Sensitive))
+    );
+    assert_eq!(model.seen.len(), 1);
+
+    model.seen.clear();
+    model.note = r#"{"note":"unfinished","quote":"quoted"#;
+    assert_eq!(
+        run(&w, task, &mut model, limits, &control),
+        Err(Failure::ModelResponse)
+    );
+    assert_eq!(model.seen.len(), 1);
 }
 
 #[test]

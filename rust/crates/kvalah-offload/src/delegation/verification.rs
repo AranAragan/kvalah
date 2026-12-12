@@ -88,6 +88,35 @@ fn strip_fence(text: &str) -> &str {
     trimmed
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Note {
+    pub(super) note: String,
+    pub(super) quote: String,
+}
+
+pub(super) fn parse_note(workspace: &Workspace, raw: &str) -> Result<Note> {
+    let mut parsed: Note =
+        serde_json::from_str(strip_fence(raw)).map_err(|_| Failure::ModelResponse)?;
+    if parsed.note.contains('\0')
+        || parsed.quote.contains('\0')
+        || parsed.note.chars().count() > 160
+        || parsed.quote.chars().count() > 240
+    {
+        return Err(Failure::ModelResponse);
+    }
+    for text in [&parsed.note, &parsed.quote] {
+        workspace.require_delegation_text(text)?;
+    }
+    parsed.note = parsed.note.trim().to_owned();
+    parsed.quote = parsed.quote.trim().to_owned();
+    Ok(parsed)
+}
+
+pub(super) fn quote_in_fragment(quote: &str, fragment: &Fragment<'_>) -> bool {
+    quote.chars().count() >= 4 && fragment.text.contains(quote)
+}
+
 pub(super) fn validate(
     workspace: &Workspace,
     raw: &str,

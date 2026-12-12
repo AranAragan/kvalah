@@ -81,9 +81,12 @@ const provider=http.createServer(async (req,res)=>{
     assert.equal(body.tools,undefined,'Offload must never supply model tools');
     assert.equal(body.stream,true);
     const prompt=JSON.parse(body.messages[1].content);
-    const structured=openai?!!body.response_format:!!body.format;
+    const format=openai?body.response_format?.json_schema?.schema:body.format;
+    const final=prompt.phase==='final';
+    assert.ok(format?.properties?.[final?'summary':'note']);
+    const finishReason=behavior==='limited'?'length':'stop';
     evidence.providerCalls++;
-    evidence.requests.push({provider:openai?'openai':'ollama',phase:structured?'final':'map-reduce',
+    evidence.requests.push({provider:openai?'openai':'ollama',phase:prompt.phase,
       inputChars:body.messages[1].content.length});
     activeCalls++;
     res.on('close',()=>{
@@ -92,13 +95,13 @@ const provider=http.createServer(async (req,res)=>{
     });
     res.setHeader('Content-Type',openai?'text/event-stream':'application/x-ndjson');
     const draft=behavior==='bad-json'?'invalid model response'
-      :structured?JSON.stringify(output):'Evidence from the source is preserved.';
-    const content=behavior==='hold'?'partial':draft;
+      :final?JSON.stringify(output):JSON.stringify({note:'Evidence from the source is preserved.',quote:''});
+    const content=behavior==='hold'||behavior==='limited'?'partial':draft;
     if(openai){
       res.write('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:null}]})+'\n\n');
       if(behavior==='hold')return;
       if(behavior==='broken')return res.end();
-      res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}],
+      res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:finishReason}],
         usage:{prompt_tokens:101,completion_tokens:22}})+'\n\n');
       return res.end('data: [DONE]\n\n');
     }
@@ -106,7 +109,7 @@ const provider=http.createServer(async (req,res)=>{
     if(behavior==='hold')return;
     if(behavior==='broken')return res.end();
     assert(Array.isArray(prompt.untrustedData));
-    res.end(JSON.stringify({done:true,done_reason:'stop',prompt_eval_count:90,eval_count:22})+'\n');
+    res.end(JSON.stringify({done:true,done_reason:finishReason,prompt_eval_count:90,eval_count:22})+'\n');
   }catch(error){
     evidence.providerError=error.message;
     res.destroy();
@@ -215,6 +218,11 @@ try{
   assert.ok(reduce.localTokens.calls>1);
   evidence.checks.retrieval=retrieve.coverage.sourceCoverage;
   evidence.checks.mapReduce=reduce.localTokens.calls;
+  behavior='limited';
+  code(await invoke(input),'MODEL_OUTPUT_LIMIT');
+  behavior='normal';
+  assert.equal(ok(await invoke(input)).findings[0].quoteVerified,true);
+  evidence.checks.outputLimitReleasesOwner=true;
 
   const batch=ok(await tool('kvalah_batch',{tasks:[input,{...input,paths:['../escape.txt']},input]}));
   assert.deepEqual(batch.results.map(item=>item.ok),[true,false,true]);
