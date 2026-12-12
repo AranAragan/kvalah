@@ -117,22 +117,24 @@ provider.listen(0,'127.0.0.1');
 await listening;
 const providerUrl='http://127.0.0.1:'+provider.address().port;
 
-async function start({lowMemory=false,enabled=true}={}){
+async function start({lowMemory=false,enabled=true,fixture=true}={}){
   const state={...sensors(),idle_s:1000};
   if(lowMemory)state.ram_available_bytes=1;
-  const identity=testIdentity();
-  await fs.writeFile(path.join(data,'compute-rust-fixture.json'),JSON.stringify({
-    format:'kvalah-desktop-cpu-fixture/1',...keys(),
-    worker:{device:identity.device,signer:identity.pkcs8,python:process.execPath,sensors:state},
-  }));
-  await fs.writeFile(path.join(data,'compute-rust-desktop.json'),JSON.stringify({
-    setup:{profile_id:'tiny-test-ffa-r4'},
-  }));
+  if(fixture){
+    const identity=testIdentity();
+    await fs.writeFile(path.join(data,'compute-rust-fixture.json'),JSON.stringify({
+      format:'kvalah-desktop-cpu-fixture/1',...keys(),
+      worker:{device:identity.device,signer:identity.pkcs8,python:process.execPath,sensors:state},
+    }));
+    await fs.writeFile(path.join(data,'compute-rust-desktop.json'),JSON.stringify({
+      setup:{profile_id:'tiny-test-ffa-r4'},
+    }));
+  }
   await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
     provider:'ollama',ollamaUrl:providerUrl,model,
   }));
   app=await startNative(desktop,{data,env:{
-    KVALAH_NATIVE_COMPUTE_FIXTURE:'1',
+    KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',
     KVALAH_NATIVE_OFFLOAD:enabled?'1':'0',
     KVALAH_OFFLOAD_CONTEXT_TOKENS:'2048',
     KVALAH_OFFLOAD_MAX_TOKENS:'192',
@@ -302,6 +304,19 @@ try{
   code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
   assert.equal(evidence.providerCalls,interrupted);
   evidence.checks.incompleteStreamRetainsOwnership=true;
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  data=path.join(root,'profile-offload-only');
+  await fs.mkdir(data);
+  await start({fixture:false});
+  activeClient=await connect(workspace);
+  const ordinary=await invoke();
+  if(ordinary.isError)code(ordinary,'RESOURCE_DENIED');
+  else ok(ordinary);
+  const source={win32:'windows_host_ram',darwin:'apple_unified_memory'}[process.platform]??'platform_unavailable';
+  assert.ok(app.log().includes('"source":"'+source+'"'), 'Clean Offload profile did not reach the native sensor path');
+  evidence.checks.cleanProfileHostAdmission={source,admitted:!ordinary.isError};
   assert.equal(evidence.providerError,undefined);
   evidence.status='PASS';
 }catch(error){

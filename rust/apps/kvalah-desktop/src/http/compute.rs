@@ -551,28 +551,8 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 
 impl DesktopCompute {
     pub(super) async fn check_offload_admission(&self, app: &App) -> ApiResult<()> {
-        let ctx = {
-            let state = self.inner.lock().await;
-            preparation::LocalContext::new(self, app, &state.preferences)?
-        };
-        if ctx.policy.strict_activity
-            || ctx.policy.gpu_target_pct == 0
-            || ctx.policy.cpu_target_pct == 0
-        {
-            return Err(ApiError::blocked("RESOURCE_DENIED"));
-        }
-        ctx.check_activity_support()?;
-        let mut governor = preparation::local_governor(
-            &ctx.path,
-            ctx.policy.clone(),
-            kvalah_governor::Sensors::default(),
-            ctx.paused,
-        )?;
-        ctx.admit(
-            &mut governor,
-            std::time::Instant::now(),
-            kvalah_governor::Phase::Preflight,
-        )
+        let prefs = self.inner.lock().await.preferences.clone();
+        preparation::offload_admission(self, app, &prefs)
     }
 
     pub(super) async fn research_view(&self, app: &App) -> Value {
