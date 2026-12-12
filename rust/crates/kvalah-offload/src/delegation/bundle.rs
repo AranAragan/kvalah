@@ -15,22 +15,11 @@ pub(super) fn seal(
     control: &Control,
 ) -> Result<Value> {
     control.check()?;
-    let binding = work.delegation_scope();
-    let sources: Vec<_> = task
-        .sources
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            json!({
-               "sourceId":i+1,"workspace":binding,"path":s.path,"sha256":s.digest,
-               "originalBytes":s.original_bytes,"offset":s.offset_bytes,"searchedBytes":s.text.len()
-            })
-        })
-        .collect();
-    let manifest = serde_json::to_vec(&("kvalah-offload-snapshot/2", &binding, &sources))
-        .map_err(|_| Failure::InvalidTask)?;
-    let snapshot = digest(&manifest);
-    reply["sources"] = json!(sources);
+    let (snapshot, sources, binding) = manifest(work, task)?;
+    reply["sources"] = Value::Array(sources);
+    reply["inputAccounting"] = json!({"fileBytesRead":task.sources.iter().filter(|s|s.path.is_some()).map(|s|s.original_bytes).sum::<usize>(),
+      "authorizedBytes":task.sources.iter().map(|s|s.original_bytes).sum::<usize>(),
+      "selectedInputBytes":task.sources.iter().map(|s|s.text.len()).sum::<usize>()});
     reply["verificationContract"] = json!("kvalah/evidence/2");
     reply["snapshotDigest"] = json!(snapshot);
     reply["claimVerified"] = json!(false);
@@ -130,4 +119,26 @@ pub(super) fn seal(
         );
     }
     Ok(reply)
+}
+
+pub(super) fn manifest(
+    work: &Workspace,
+    task: &PreparedTask,
+) -> Result<(String, Vec<Value>, String)> {
+    let binding = work.delegation_scope();
+    let sources: Vec<_> = task
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+               "sourceId":i+1,"workspace":binding,"path":s.path,"sha256":s.digest,
+               "originalBytes":s.original_bytes,"offset":s.offset_bytes,"searchedBytes":s.text.len()
+            })
+        })
+        .collect();
+    let manifest = serde_json::to_vec(&("kvalah-offload-snapshot/2", &binding, &sources))
+        .map_err(|_| Failure::InvalidTask)?;
+    let snapshot = digest(&manifest);
+    Ok((snapshot, sources, binding))
 }

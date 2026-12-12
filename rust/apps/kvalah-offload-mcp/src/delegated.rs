@@ -427,11 +427,12 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
             task[field] = value;
         }
     }
-    let (bytes, files, lookup) =
+    let (bytes, files, lookup, preview, read) =
         work.routing_inputs(Task::parse(task.clone())?, &args.already_read, control)?;
     let annotate = |mut result: Value| {
         result["route"]["unreadBytes"] = json!(bytes);
         result["route"]["unreadFiles"] = json!(files);
+        result["route"]["previewFileBytesRead"] = json!(read);
         result
     };
     if !prefer_local && bytes == 0 {
@@ -456,6 +457,14 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
     // preflight data is returned as a substitute for its workspace grant.
     let answer = match bridge.request(work, task, control) {
         Ok(mut result) => {
+            if result["verificationContract"] == "kvalah/evidence/2"
+                && result["code"] != "RESULT_TOO_LARGE"
+                && result["snapshotDigest"] != preview
+            {
+                return Ok(annotate(declined(
+                    "Source changed during routing. Review the current snapshot.",
+                )));
+            }
             let assessment = result["checks"]["outputAssessment"]
                 .as_str()
                 .unwrap_or_default();

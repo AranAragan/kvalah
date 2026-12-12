@@ -117,9 +117,11 @@ function hostMemory(){
   const normal=before===1&&after===1;
   return {source:'mach-vm-stat',before,after,normal,availableBytes:page*(free+(normal?Math.max(0,filePages-speculative):0))};
 }
-const semantic=['selection-dev','selection'].includes(series);
-const experiment=semantic ? await import('./pr11-semantic.mjs'):null;
-const selection=semantic ? experiment.semanticCases(series==='selection-dev'):null;
+const claims=['claims-dev','claims'].includes(series);
+const semantic=claims||['selection-dev','selection'].includes(series);
+const studyPath=claims?'./claim-study.mjs':'./pr11-semantic.mjs';
+const experiment=semantic ? await import(studyPath):null;
+const selection=semantic ? experiment.semanticCases(series.endsWith('-dev')):null;
 const records=series==='records';
 const cold=process.env.KVALAH_OFFLOAD_COLD_CUDA==='1';
 if(cold)assert.ok(comparison && gpu==='CUDA0');
@@ -155,7 +157,7 @@ const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
 if(corpus){
   assert.equal(repeats,1);
   record.protocol={id:corpus.id,corpusSha256:selection?createHash("sha256").update(JSON.stringify(selection)).digest("hex"):challengeSha??await sha(corpusFile),
-    judgeSha256:await sha(new URL(semantic?'./pr11-semantic.mjs':'./pr11-quality.mjs',import.meta.url)),
+    judgeSha256:await sha(new URL(semantic?studyPath:'./pr11-quality.mjs',import.meta.url)),
     harnessSha256:await sha(new URL(import.meta.url)),minimumOverall:corpus.minimumOverall,
     minimumPerStrategy:corpus.minimumPerStrategy,context,outputTokens:output,pairOrdering:'alternate-by-manifest-index'};
 }
@@ -490,6 +492,10 @@ try{
     const oracle=createOffload({provider,model:alias,ctxTokens:context,maxTokens:output,
       readFiles:createFileReader({root:ws}),policy:createPolicy({mode:'block'}),perf,temperature:0,
       scheduler:{async run(call){return {value:await call(provider,alias,{id:'physical-cpu'})};}}});
+    if(claims){
+      record.baselines=[];
+      for (const test of cases)record.baselines.push(await experiment.astRank(client,test));
+    }
     const sampleStart=performance.now();
     const usageStart=process.cpuUsage();
     for(let trial=1;trial<=repeats;trial++){

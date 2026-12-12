@@ -346,7 +346,7 @@ impl Workspace {
         task: Task,
         seen: &[String],
         control: &Control,
-    ) -> Result<(usize, usize, bool)> {
+    ) -> Result<(usize, usize, bool, String, usize)> {
         let key = |p: &str| -> Result<String> {
             let name = self.scope.normalize(p, &self.filter)?;
             Ok(if cfg!(any(windows, target_os = "macos")) {
@@ -371,7 +371,20 @@ impl Workspace {
                 fresh += source.original_bytes;
             }
         }
-        Ok((fresh, files, context::evidence::lookup(&prepared)))
+        let (snapshot, _, _) = bundle::manifest(self, &prepared)?;
+        let read = prepared
+            .sources
+            .iter()
+            .filter(|s| s.path.is_some())
+            .map(|s| s.original_bytes)
+            .sum();
+        Ok((
+            fresh,
+            files,
+            context::evidence::lookup(&prepared),
+            snapshot,
+            read,
+        ))
     }
 
     pub fn extract_records(&self, task: Task, control: &Control) -> Result<Value> {

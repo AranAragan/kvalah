@@ -200,3 +200,9 @@ Next step is enforce Desktop and IPC receipts on every relevant branch. The priv
 Static trigger audit passed for main, PR, NS and dispatch. The final step validates revision, binary identity, provider cancellation and all 80 load outcomes. Cross-user on Windows still requires a separate OS account.
 
 Next step is run local rehearsal including the unchanged historical quality scorer. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A06 · test(offload): freeze claim comparison and fence preview snapshots across Desktop
+
+The preceding v2 rehearsal passed all mandatory software receipts and 80/80 IPC calls. Preview measures eligible files separately from authorized input. Changed v2 snapshots are handed back. The new blind set is separate from the old selection tasks.
+
+Next step is run the development subset before independent claims. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
