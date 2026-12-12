@@ -29,6 +29,8 @@ pub(crate) struct Budget {
 pub(crate) struct Text {
     pub(crate) text: String,
     pub(crate) bytes: u64,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 impl Scope {
@@ -290,7 +292,12 @@ impl Scope {
             return Err(Error::Sensitive);
         }
         control.check()?;
-        Ok(Text { text, bytes })
+        Ok(Text {
+            text,
+            bytes,
+            device: checked.dev(),
+            inode: checked.ino(),
+        })
     }
 }
 

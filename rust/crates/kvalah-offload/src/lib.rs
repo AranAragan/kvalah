@@ -1,10 +1,14 @@
 //! Workspace-scoped deterministic operations and read-only local delegation.
 
+mod analysis_cache;
+#[cfg(test)]
+mod analysis_cache_tests;
 pub mod delegation;
 mod dependency_graph;
 mod filter;
 mod intelligence;
 mod operations;
+pub mod queue;
 mod scope;
 mod syntax;
 
@@ -20,6 +24,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub use analysis_cache::{AnalysisCacheStats, CacheStats};
 pub use dependency_graph::MAX_GRAPH_IMPORTS;
 pub use intelligence::MAX_INDEXED_FILES;
 pub use syntax::{AST_FILE_BYTES, AST_ITEM_LIMIT, AST_NODE_LIMIT};
@@ -263,6 +268,7 @@ impl Request {
 pub struct Workspace {
     scope: Scope,
     filter: SecretFilter,
+    analysis_cache: Option<analysis_cache::AnalysisCache>,
 }
 
 impl Workspace {
@@ -271,7 +277,25 @@ impl Workspace {
         Ok(Self {
             scope: Scope::open(root)?,
             filter: SecretFilter::new(deny_patterns)?,
+            analysis_cache: None,
         })
+    }
+
+    /// Enable the memory-only AST and graph cache for this immutable grant.
+    pub fn open_with_analysis_cache(root: &Path, deny_patterns: &[String]) -> Result<Self> {
+        let mut workspace = Self::open(root, deny_patterns)?;
+        workspace.analysis_cache = Some(analysis_cache::AnalysisCache::new());
+        Ok(workspace)
+    }
+
+    pub fn analysis_cache_stats(&self) -> Option<AnalysisCacheStats> {
+        self.analysis_cache.as_ref().map(|cache| cache.stats())
+    }
+
+    pub fn clear_analysis_cache(&self) {
+        if let Some(cache) = &self.analysis_cache {
+            cache.clear();
+        }
     }
 
     pub fn execute(&self, request: Request, control: &Control) -> Result<Value> {

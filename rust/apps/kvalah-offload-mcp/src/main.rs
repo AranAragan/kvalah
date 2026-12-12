@@ -59,7 +59,11 @@ impl Settings {
             .unwrap_or(DEFAULT_TIMEOUT_MS as usize)
             .clamp(100, DEFAULT_TIMEOUT_MS as usize);
         Ok(Self {
-            workspace: Workspace::open(&root, &deny)?,
+            workspace: if env::var("KVALAH_NATIVE_ANALYSIS_CACHE").as_deref() == Ok("1") {
+                Workspace::open_with_analysis_cache(&root, &deny)?
+            } else {
+                Workspace::open(&root, &deny)?
+            },
             payload,
             max_chars,
             timeout: Duration::from_millis(timeout_ms as u64),

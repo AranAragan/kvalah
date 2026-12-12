@@ -74,7 +74,7 @@ impl Incomplete {
 }
 
 impl DependencyGraph {
-    pub(crate) fn add(&mut self, path: &str, outline: Outline) {
+    pub(crate) fn add(&mut self, path: &str, outline: &Outline) {
         self.dynamic += outline.dynamic_non_literal
             + outline
                 .imports
@@ -85,10 +85,10 @@ impl DependencyGraph {
         self.capped |= outline.imports.len() > remaining;
         let imports: Vec<_> = outline
             .imports
-            .into_iter()
+            .iter()
             .take(remaining)
             .map(|import| Specifier {
-                source: import.source,
+                source: import.source.clone(),
                 line: import.line,
             })
             .collect();

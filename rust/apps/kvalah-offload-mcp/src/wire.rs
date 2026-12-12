@@ -1,10 +1,11 @@
 use crate::{Settings, delegated, payload};
 use kvalah_offload::delegation::Failure;
-use kvalah_offload::{Control, Error, OPERATIONS, Request};
+use kvalah_offload::{Control, Error, OPERATIONS, Request, Workspace};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Duration;
@@ -79,6 +80,7 @@ enum Event {
 }
 
 struct Session {
+    workspace: Arc<Workspace>,
     protocol: Option<&'static str>,
     pending: HashMap<Id, Control>,
     timeout: Duration,
@@ -100,18 +102,20 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
     let (events, incoming) = mpsc::sync_channel(8);
     let (jobs, work) = mpsc::sync_channel::<Job>(MAX_PENDING);
     let results = events.clone();
+    let workspace = Arc::new(workspace);
+    let worker_workspace = workspace.clone();
     let worker = thread::Builder::new()
         .name("offload-cpu".into())
         .spawn(move || {
             while let Ok(job) = work.recv() {
                 let result = match job.request {
-                    Work::Compute(request) => workspace
+                    Work::Compute(request) => worker_workspace
                         .execute(request, &job.control)
                         .map_err(Failure::from),
                     Work::Delegated(kind, args) => delegated
                         .as_ref()
                         .ok_or(Failure::ModelUnavailable)
-                        .and_then(|bridge| kind.run(bridge, &workspace, args, &job.control)),
+                        .and_then(|bridge| kind.run(bridge, &worker_workspace, args, &job.control)),
                 };
                 let value = match result
                     .and_then(|value| job.control.check().map(|()| value).map_err(Failure::from))
@@ -144,6 +148,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         })?;
 
     let mut session = Session {
+        workspace,
         protocol: None,
         pending: HashMap::new(),
         timeout,
@@ -349,7 +354,7 @@ impl Session {
     }
 
     fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "version":env!("CARGO_PKG_VERSION"),
             "backend":"rust",
             "protocolVersion":self.protocol,
@@ -376,7 +381,11 @@ impl Session {
                       "astItemsPerKind":kvalah_offload::AST_ITEM_LIMIT,
                       "indexFiles":kvalah_offload::MAX_INDEXED_FILES,
                       "graphImportSpecifiers":kvalah_offload::MAX_GRAPH_IMPORTS}
-        })
+        });
+        if let Some(cache) = self.workspace.analysis_cache_stats() {
+            status["analysisCache"] = json!(cache);
+        }
+        status
     }
 }
 
