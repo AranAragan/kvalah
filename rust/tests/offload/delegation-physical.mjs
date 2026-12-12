@@ -152,7 +152,7 @@ const cases=[
     instruction:'Which colour is associated with record K-17? Provide one finding quoting an intact source line with its path.'},
   {id:'focused',strategy:'retrieve',path:'focused.txt',fact:'copper',expected:'Inventory item F-21 is made of copper.',padding:48,
     query:'F-21 inventory item material',instruction:'Identify the material of item F-21 and cite one exact source line.'},
-  {id:'ordered-log',strategy:'map-reduce',path:'events.txt',fact:'accepted',expected:'Batch Z-73 finished with status accepted.',padding:55,
+  {id:'ordered-log',strategy:'map-reduce',path:'events.txt',fact:'accepted',incorrect:'pending',expected:'Batch Z-73 finished with status accepted.',padding:55,
     instruction:'Report the final status of batch Z-73. Include a finding with the exact source line and its path.'},
 ];
 
@@ -178,8 +178,9 @@ async function invoke(which, test, oracle, perf, trial) {
     const citation=checks.find(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
     const quote=Boolean(citation&&citation.line===test.padding+1);
     const fact=value.summary.toLowerCase().includes(test.fact)||checks.some(item=>item.text.toLowerCase().includes(test.fact));
+    const contradictory=Boolean(test.incorrect&&value.summary.toLowerCase().includes(test.incorrect));
     const onWire=JSON.stringify(which==='rust'?result:value);
-    Object.assign(attempt,{status:'completed',fact,quote,citationLine:citation?.line??null,passed:fact&&quote,wallMs:Math.round((performance.now()-start)*100)/100,
+    Object.assign(attempt,{status:'completed',fact,quote,contradictory,citationLine:citation?.line??null,passed:fact&&quote&&!contradictory,wallMs:Math.round((performance.now()-start)*100)/100,
       coverage:value.coverage?.sourceCoverage,tokens:value.localTokens,
       providerTimings:which==='rust'?value.providerCalls:samples,
       estimated:{rawSourceInput:heuristicTokens(text),mcpArguments:heuristicTokens(JSON.stringify(input)),

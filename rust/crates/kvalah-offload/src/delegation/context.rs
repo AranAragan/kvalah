@@ -345,6 +345,48 @@ fn append_note(notes: &mut Vec<EvidenceNote>, note: Option<verification::Note>) 
     }
 }
 
+fn explicit_log_ids(instruction: &str) -> BTreeSet<String> {
+    log_terms(instruction)
+        .filter(|term| {
+            term.len() >= 3
+                && term.bytes().any(|b| b.is_ascii_digit())
+                && term.bytes().any(|b| b.is_ascii_alphabetic())
+                && term.contains(['-', '_'])
+        })
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn log_terms(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|term| !term.is_empty())
+}
+
+/// Select by exact identifiers present in verified quotes. Broad log and summary
+/// tasks still see all notes, as do requests with an unmatched identifier.
+fn focus_log_notes(task: &PreparedTask, notes: &mut Vec<EvidenceNote>) -> Option<Value> {
+    if !matches!(task.kind, TaskKind::Logs) {
+        return None;
+    }
+    let owners = explicit_log_ids(&task.instruction);
+    if owners.is_empty() {
+        return None;
+    }
+    let matched = |item: &EvidenceNote, id: &str| {
+        log_terms(&item.content.quote).any(|term| term.eq_ignore_ascii_case(id))
+    };
+    if !owners
+        .iter()
+        .all(|id| notes.iter().any(|item| matched(item, id)))
+    {
+        return None;
+    }
+    let before = notes.iter().map(|item| item.repetitions).sum::<usize>();
+    notes.retain(|item| owners.iter().any(|id| matched(item, id)));
+    let used = notes.iter().map(|item| item.repetitions).sum::<usize>();
+    Some(json!({"mapNotes": before, "mapNotesUsed": used, "method": "exact-log-identifier"}))
+}
+
 struct Run<'a, M> {
     work: &'a Workspace,
     model: &'a mut M,
@@ -352,6 +394,7 @@ struct Run<'a, M> {
     control: &'a Control,
     usage: Usage,
     warnings: BTreeSet<&'static str>,
+    reduction_scope: Option<Value>,
 }
 
 impl<M: Model> Run<'_, M> {
@@ -404,6 +447,7 @@ impl<M: Model> Run<'_, M> {
             })?;
             append_note(&mut notes, note);
         }
+        self.reduction_scope = focus_log_notes(task, &mut notes);
         let synthesis = match task.kind {
             TaskKind::Documentation | TaskKind::Tests | TaskKind::Transform => Phase::Final,
             _ => Phase::Synthesis,
@@ -557,6 +601,7 @@ pub(super) async fn execute(
         control,
         usage: Usage::default(),
         warnings: BTreeSet::new(),
+        reduction_scope: None,
     };
     for source in &whole {
         run.warnings.extend(verification::warnings(source.text));
@@ -620,6 +665,9 @@ pub(super) async fn execute(
         "exact"
     });
     coverage["ctxTokens"] = json!(budget.context_tokens);
+    if let Some(scope) = run.reduction_scope {
+        coverage["reductionNotes"] = scope;
+    }
     let confirmed = draft
         .findings
         .iter()
