@@ -209,7 +209,16 @@ fn line_breaks(text: &str) -> usize {
 impl Workspace {
     /// Local workspace identity. Transport authentication remains required.
     pub fn delegation_scope(&self) -> String {
-        self.scope.binding()
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(b"kvalah-delegation-authority/2");
+        hash.update(self.scope.binding().as_bytes());
+        for pattern in self.filter.patterns() {
+            hash.update((pattern.len() as u64).to_le_bytes());
+            hash.update(pattern.as_bytes());
+        }
+        crate::operations::hex_digest(&hash.finalize())
     }
 
     pub fn check_delegation_input(&self, task: &Task) -> Result<()> {

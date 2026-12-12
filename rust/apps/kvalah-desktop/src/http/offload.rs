@@ -216,6 +216,19 @@ fn map_provider(error: ProviderFailure) -> Failure {
 }
 
 fn map_authority(error: ApiError) -> Failure {
+    if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
+        let reason = error.detail.as_deref().and_then(|detail| {
+            let reason = detail.strip_prefix("Governor: Some(")?.strip_suffix(')')?;
+            reason
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic())
+                .then_some(reason)
+        });
+        eprintln!(
+            "{}",
+            json!({"event":"offload_authority","code":error.code,"reason":reason})
+        );
+    }
     match error.code {
         Some("RESOURCE_BUSY") => Failure::ResourceBusy,
         Some("RESOURCE_QUIESCENCE_UNCONFIRMED") => Failure::QuiescenceUnconfirmed,
@@ -294,13 +307,22 @@ impl LocalModel {
         result
     }
 
+    async fn wait_for_revoked_admission(&self) -> Failure {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Err(error) = self.app.compute.check_offload_admission(&self.app).await {
+                return map_authority(error);
+            }
+        }
+    }
+
     async fn generate(&self, call: Call) -> Result<CallReply> {
         let input = self.input(call)?;
         let mut lease = self.permit().await?;
         let child = self.stop.child_token();
         let (tx, rx) = mpsc::channel(8);
         let started = Instant::now();
-        let mut timed_out = false;
+        let mut stopped = None;
         let (dispatch, response) = {
             let mut work = std::pin::pin!(async {
                 tokio::join!(
@@ -317,7 +339,12 @@ impl LocalModel {
             tokio::select! {
                 result = &mut work => result,
                 () = tokio::time::sleep(MODEL_LIMIT) => {
-                    timed_out = true;
+                    stopped = Some(Failure::ModelTimeout);
+                    child.cancel();
+                    work.await
+                }
+                denied = self.wait_for_revoked_admission() => {
+                    stopped = Some(denied);
                     child.cancel();
                     work.await
                 }
@@ -330,8 +357,8 @@ impl LocalModel {
         {
             return Err(Failure::QuiescenceUnconfirmed);
         }
-        if timed_out {
-            return Err(Failure::ModelTimeout);
+        if let Some(reason) = stopped {
+            return Err(reason);
         }
         match response {
             Err(error @ Failure::ModelResponse) => Err(error),

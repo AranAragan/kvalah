@@ -21,7 +21,7 @@ const systemTemp=await fs.realpath(os.tmpdir());
 const root=await fs.mkdtemp(path.join(systemTemp,'kvalah-native-delegation-'));
 const workspace=path.join(root,'workspace');
 const unrelated=path.join(root,'unrelated');
-const data=path.join(root,'profile');
+let data=path.join(root,'profile');
 const model='offload-synthetic-fixture';
 const evidence={status:'FAIL',platform:process.platform,kind:'native Desktop and MCP with synthetic provider',
   source:process.env.KVALAH_TEST_SHA??null,checks:{},requests:[],providerCalls:0};
@@ -140,12 +140,12 @@ async function start({lowMemory=false,enabled=true}={}){
   },onReady:ready=>authorization=ready});
 }
 
-async function connect(rootDir,enable='1'){
+async function connect(rootDir,enable='1',deny='["offload-private-marker"]'){
   const client=new Client({name:'native-offload-llm-fixture',version:'1.0.0'});
   const transport=new StdioClientTransport({command:path.resolve(mcp),args:['--workspace',rootDir],
     env:{PATH:'',KVALAH_NATIVE_OFFLOAD:enable,
       KVALAH_OFFLOAD_ENDPOINT:authorization.origin,KVALAH_OFFLOAD_TOKEN:authorization.token,
-      KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:'["offload-private-marker"]'},
+      KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:deny},
     stderr:'pipe'});
   await client.connect(transport);
   return client;
@@ -231,7 +231,11 @@ try{
   code(reply,'PATH_DENIED');
   assert.equal(evidence.providerCalls,before);
   await otherClient.close();otherClient=null;
-  evidence.checks.workspaceAndSecretFilter=true;
+  otherClient=await connect(workspace,'1','["offload-private-marker","additional-local-policy"]');
+  code(await otherClient.callTool({name:'kvalah_delegate',arguments:input}),'PATH_DENIED');
+  assert.equal(evidence.providerCalls,before);
+  await otherClient.close();otherClient=null;
+  evidence.checks.workspaceAndSecretFilter={workspace:true,matchingPolicyRequired:true};
   behavior='cloud-model';
   code(await invoke(),'LOCAL_MODEL_UNAVAILABLE');
   assert.equal(evidence.providerCalls,before);
@@ -284,6 +288,20 @@ try{
   code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
   assert.equal(evidence.providerCalls,hold);
   evidence.checks.cancellation={providerDisconnected:true,unknownOwnerFenced:true};
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  data=path.join(root,'profile-stream-interruption');
+  await fs.mkdir(data);
+  await start();
+  activeClient=await connect(workspace);
+  behavior='broken';
+  code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  const interrupted=evidence.providerCalls;
+  behavior='normal';
+  code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  assert.equal(evidence.providerCalls,interrupted);
+  evidence.checks.incompleteStreamRetainsOwnership=true;
   assert.equal(evidence.providerError,undefined);
   evidence.status='PASS';
 }catch(error){

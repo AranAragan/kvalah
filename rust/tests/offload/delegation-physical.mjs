@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
@@ -26,12 +26,31 @@ async function sha(file){
   return hash.digest('hex');
 }
 const modelSha='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
-const free=os.freemem();
+function hostMemory(){
+  if(process.platform!=='darwin')return {source:'os.freemem',availableBytes:os.freemem()};
+  const pressure=()=>Number(execFileSync('/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level'],{encoding:'utf8',timeout:2000}).trim());
+  const before=pressure();
+  const vm=execFileSync('/usr/bin/vm_stat',[],{encoding:'utf8',timeout:2000});
+  const after=pressure();
+  const page=Number(vm.match(/page size of (\d+) bytes/)?.[1]);
+  const pages=label=>Number(vm.match(new RegExp('^'+label+':\\s+(\\d+)\\.', 'm'))?.[1]);
+  const free=pages('Pages free');
+  const filePages=pages('File-backed pages');
+  const speculative=pages('Pages speculative');
+  assert.ok([4096,16384].includes(page)&&[free,filePages,speculative].every(Number.isSafeInteger));
+  assert.ok([before,after].every(value=>[1,2,4].includes(value)));
+  // As in kvalah_platform::unified_memory, reclaimable file-backed pages
+  // count only when both pressure readings are normal. Free already includes speculative.
+  const normal=before===1&&after===1;
+  return {source:'mach-vm-stat',before,after,normal,availableBytes:page*(free+(normal?Math.max(0,filePages-speculative):0))};
+}
+const memory=hostMemory();
+const free=memory.availableBytes;
 const record={
   status:'FAIL',source:process.env.KVALAH_TEST_SHA??null,platform:process.platform,arch:process.arch,
   kind:'physical CPU llama.cpp and Qwen2.5 0.5B with a synthetic information extraction corpus',
   cloudTelemetry:'NOT_MEASURED',energy:'NOT_MEASURED',processPeakRss:'NOT_MEASURED',
-  memoryBeforeBytes:free,attempts:[],
+  memoryBeforeBytes:free,hostMemoryBefore:memory,attempts:[],
   baseline:'Unmodified Node Offload with the same local model, task, corpus and configured budget.',
 };
 const temp=await fs.realpath(os.tmpdir());
@@ -97,9 +116,9 @@ async function invoke(which, test, oracle, perf) {
 }
 
 try{
-  if(free < 2.5*1024**3){
+  if(memory.normal===false||free < 2.5*1024**3){
     record.status='BLOCKED';
-    record.blocker='Initial free-memory check is below the isolated CPU lab minimum of 2.5 GiB.';
+    record.blocker='The CPU lab requires normal memory pressure and at least 2.5 GiB of available memory.';
   }else{
     const actualModel=await sha(weights);
     assert.equal(actualModel,modelSha,'The official model digest differs');
@@ -134,7 +153,7 @@ try{
     }));
     app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
       KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
-      KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',
+      KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',KVALAH_ADMISSION_TRACE:'1',
     }});
     client=new Client({name:'physical-offload-lab',version:'1.0.0'});
     await client.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],
@@ -176,7 +195,15 @@ try{
   record.blocker=error.message;
 }finally{
   await client?.close().catch(()=>{});
-  await app?.stop().catch(error=>{record.desktopShutdownError=error.message;});
+  if(app){
+    record.admission=app.log().split('\n').flatMap(line=>{
+      try{
+        const event=JSON.parse(line);
+        return ['offload_authority','preparation_admission'].includes(event.event)?[event]:[];
+      }catch{return [];}
+    });
+  }
+  await app?.stop().catch(error=>{record.desktopShutdownError=error.name;});
   if(child&&child.exitCode===null){
     child.kill();
     await childExit.catch(()=>{});
@@ -189,6 +216,7 @@ try{
   await fs.rm(resolved,{recursive:true,force:true,maxRetries:5});
 }
 console.log(JSON.stringify({status:record.status,quality:record.quality??null,blocker:record.blocker??null,
+  denials:record.admission?.filter(event=>event.event==='offload_authority'),
   attempts:record.attempts.map(({case:id,implementation,status,code,wallMs,fact,quote,tokens})=>
     ({id,implementation,status,code,wallMs,fact,quote,tokens}))}));
 if(record.status!=='PASS')process.exitCode=1;
