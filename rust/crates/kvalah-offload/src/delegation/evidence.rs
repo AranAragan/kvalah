@@ -102,6 +102,72 @@ fn reference_value(after: &str, request: &BTreeSet<String>) -> bool {
         && identifiers(value).eq([value])
 }
 
+// Positive evidence needs a field at the boundary of a record, or an
+// explicit predicate with a typed value. Incidental words in prose and
+// words inside the value cannot identify an attribute.
+fn record_field(before: &str, body: &str, request: &BTreeSet<String>) -> bool {
+    let prefix = before.trim().to_lowercase();
+    let pre: Vec<_> = prefix.split_whitespace().collect();
+    if pre.len() > 3 || !pre.iter().all(|s| s.chars().all(char::is_alphabetic)) {
+        return false;
+    }
+    let value = body.trim().trim_end_matches('.').to_lowercase();
+    let words: Vec<_> = value.split_whitespace().collect();
+    let asked = |s: &str| request.contains(normalized(s));
+    let atom = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match words.as_slice() {
+        ["is", "made", "of", material] => return asked("material") && atom(material),
+        ["assigned", "to", field, item] => return asked(field) && atom(item),
+        ["produced", qty, unit] => return asked(unit) && number(qty),
+        [verb, date] if normalized(verb) == "begin" && asked(verb) => {
+            let mut parts = date.split('-');
+            return [4, 2, 2]
+                .into_iter()
+                .all(|size| parts.next().is_some_and(|v| v.len() == size && number(v)))
+                && parts.next().is_none();
+        }
+        [verb, "at" | "в", time] | [verb, "at" | "в", time, "utc"] => {
+            return asked(verb)
+                && time.split_once(':').is_some_and(|(h, m)| {
+                    (1..=2).contains(&h.len())
+                        && m.len() == 2
+                        && number(h)
+                        && number(m)
+                        && h.parse::<u8>().is_ok_and(|v| v < 24)
+                        && m.parse::<u8>().is_ok_and(|v| v < 60)
+                });
+        }
+        _ => {}
+    }
+    let Some((key, data)) = value.split_once([':', '=']) else {
+        return false;
+    };
+    if data.trim().is_empty() || data.contains([':', '=', ';', '?']) {
+        return false;
+    }
+    let labelled = |field: &str| field.chars().all(char::is_alphabetic) && asked(field);
+    let fields: Vec<_> = key.split_whitespace().collect();
+    match fields.as_slice() {
+        [] => pre.len() >= 2 && labelled(pre[0]),
+        [field] => labelled(field),
+        [qualifier, field] => {
+            labelled(field)
+                && (asked(qualifier)
+                    || matches!(
+                        *qualifier,
+                        "assigned" | "recorded" | "official" | "approved" | "current"
+                    ))
+        }
+        ["recorded", qualifier, field] => asked(qualifier) && labelled(field),
+        _ => false,
+    }
+}
+
 fn attribute(request: &BTreeSet<String>) -> Option<String> {
     let mut attributes = request.iter().filter(|term| {
         matches!(
@@ -428,6 +494,8 @@ impl<'a> Review<'a> {
                         || !before.trim_end().to_lowercase().ends_with(t.as_str())
                             && before.split_whitespace().count() > 1)
                 });
+                let field_form =
+                    record_field(before, &text[before.len() + entity.len()..], &request);
                 let final_match = labels.contains("final");
                 let all_terms = terms(text);
                 if let Some(field) = &review.searched_field
@@ -484,10 +552,23 @@ impl<'a> Review<'a> {
                 } else if reference {
                     !final_only
                 } else if final_only {
-                    final_match && (has_field || text.to_lowercase().starts_with("итог "))
+                    field_form
+                        && final_match
+                        && (has_field || text.to_lowercase().starts_with("итог "))
                 } else {
-                    has_field
+                    field_form && has_field
                 };
+                // A matching unparsed assertion may contradict another
+                // record. Never ignore it to obtain a unique guarded answer.
+                if !field_form
+                    && !reference
+                    && has_field
+                    && event.is_none()
+                    && task.grounding != Grounding::Evidence
+                    && !(final_only && labels.contains("initial"))
+                {
+                    review.issue = Some("unsupported-record-form");
+                }
                 if supports
                     && (labels.contains("initial")
                         || text.contains('?')

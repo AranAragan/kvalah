@@ -653,6 +653,34 @@ try{
   }
   assert.equal(evidence.providerCalls-current,6);
   evidence.checks.syntheticLookupPairs=lookups;
+  if(process.env.KVALAH_RECORD_REGRESSION==='1'){
+    const {materializeCorpus,judgeAttempt,judgeSeries}=await import('./pr11-quality.mjs');
+    const {semanticCases}=await import('./pr11-semantic.mjs');
+    const baseline=materializeCorpus(JSON.parse(await fs.readFile(new URL('./pr11-corpus.json',import.meta.url),'utf8')));
+    const attempts=[];
+    const initialCalls=evidence.providerCalls;
+    for(const set of [baseline,semanticCases()]){
+      for(const test of set.cases){
+        for(const file of test.files){
+          const dest=path.join(workspace,file.path);
+          assert.ok(dest.startsWith(workspace+path.sep));
+          await fs.mkdir(path.dirname(dest),{recursive:true});
+          await fs.writeFile(dest,file.text,{flag:'wx'});
+        }
+        const {instruction,query,kind,tailBytes,strategy}=test;
+        const value=ok(await invoke({instruction,query,kind,tailBytes,strategy,
+          paths:test.files.map(f=>f.path),grounding:'extract'}));
+        attempts.push({case:test.id,implementation:'extract',set:set.id,level:value.level,
+          assessment:value.checks.outputAssessment,reason:value.route?.reason,
+          ...(set===baseline?judgeAttempt(test,value):{handoff:value.code==='LOCAL_DELEGATION_UNVERIFIED'})});
+      }
+    }
+    const gate=judgeSeries(baseline,attempts,'extract');
+    evidence.checks.proofRegression={gate,attempts,providerCalls:evidence.providerCalls-initialCalls};
+    assert.equal(evidence.providerCalls,initialCalls);
+    assert.equal(gate.thresholdPassed,true);
+    assert.equal(attempts.filter(t=>t.handoff).length,30);
+  }
   const before=evidence.providerCalls;
   code(await invoke({...input,paths:['private.txt']}),'SENSITIVE_CONTENT');
   code(await invoke({...input,instruction:'offload-private-marker'}),'SENSITIVE_CONTENT');

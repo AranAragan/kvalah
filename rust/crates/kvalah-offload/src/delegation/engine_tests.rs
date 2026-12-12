@@ -549,3 +549,34 @@ fn event_times_are_not_inferred_from_other_ids_or_unparsed_language() {
         3
     );
 }
+
+#[test]
+fn prose_overlap_does_not_establish_a_record_even_if_the_quote_is_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = Workspace::open(dir.path(), &[]).unwrap();
+    let budget = Budget::new(4096, 192).unwrap();
+    for line in [
+        "RF-77 Disk usage increased during the export.",
+        "RF-77 a disk failed before a backup: check later.",
+        "RF-77 disk was listed by a different person.",
+        "RF-77 the disk was described as: unusable.",
+    ] {
+        for mode in ["extract", "safe", "evidence"] {
+            let task = json!({"kind":"review","grounding":mode,"instruction":"Which disk caused the failure of RF-77?", "context":line});
+            let mut model = Fixture::model(r#"{"id":1}"#);
+            let control = Control::new(CONTROL);
+            let reply = if mode == "extract" {
+                w.extract_records(Task::parse(task).unwrap(), &control)
+                    .unwrap()
+            } else {
+                run(&w, task, &mut model, budget, &control).unwrap()
+            };
+            assert_eq!(reply["checks"]["verifiedFindings"], 0, "{line} {mode}");
+            if mode == "evidence" {
+                assert_eq!(reply["checks"]["quoteVerifiedFindings"], 1);
+            } else {
+                assert_eq!(reply["code"], "LOCAL_DELEGATION_UNVERIFIED");
+            }
+        }
+    }
+}

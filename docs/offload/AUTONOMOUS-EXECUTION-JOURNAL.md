@@ -158,3 +158,7 @@ MSI dcc5e88 release: first graph times 17.266 and 12.765 s serial, 7.857 and 7.6
 ### 03.3 · fix(offload): bound implicit file drafts and trace admission through completion
 
 A 7700-byte paths-only request passed routing but could exhaust the map budget on a small context. The implicit file router may now select a marked partial draft before calling the provider. Explicit strategies keep their bounds. HTTP and IPC SDK checks passed, including six exact lookups with zero model calls. Redacted contention diagnostics distinguish owner kind, generation and completion when observed. Prior hosted failures remain open.
+
+### 03.3 · fix(offload): reject prose overlap as record evidence and pin proof regressions
+
+An independent predicate regression failed before the correction. The frozen selection study exposed six unwarranted Extract claims. Typed predicates and labelled records now separate literal evidence from interpreted facts. The real Desktop extract regression scores 28/30 (10, 8, 10) and hands off all 30 semantic selections without provider calls. Previously seen cases remain regressions.
