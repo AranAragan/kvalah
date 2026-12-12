@@ -213,61 +213,11 @@ fn attribute(request: &BTreeSet<String>) -> Option<String> {
     None
 }
 
-// Automatic extraction accepts a single literal field lookup. Unknown modifiers,
-// joins and requests for inference stay out of the automatic proof path.
+#[path = "intent.rs"]
+mod intent;
+
 pub(in crate::delegation) fn lookup(task: &PreparedTask) -> bool {
-    let question = task.instruction.trim();
-    let mut ids = identifiers(question);
-    let Some(id) = ids.next() else { return false };
-    if ids.next().is_some()
-        || !question.ends_with('?')
-        || question.matches('?').count() != 1
-        || question.contains([';', ',', '\n', '/', '&', '|'])
-    {
-        return false;
-    }
-    let words = terms(&question.replace(id, " "));
-    let Some(field) = attribute(&words) else {
-        return false;
-    };
-    words.iter().all(|w| {
-        w == &field
-            || matches!(
-                w.as_str(),
-                "what"
-                    | "which"
-                    | "who"
-                    | "is"
-                    | "the"
-                    | "of"
-                    | "for"
-                    | "final"
-                    | "recorded"
-                    | "assigned"
-                    | "to"
-                    | "каков"
-                    | "какая"
-                    | "какой"
-                    | "кто"
-                    | "для"
-                    | "за"
-                    | "указан"
-                    | "указана"
-                    | "record"
-                    | "ticket"
-                    | "device"
-                    | "case"
-                    | "job"
-                    | "task"
-                    | "deploy"
-                    | "import"
-                    | "записи"
-                    | "заявки"
-                    | "заявку"
-                    | "устройства"
-                    | "задачи"
-            )
-    })
+    intent::parse(&task.instruction).is_some()
 }
 
 /// Event time is a different field from the event itself. In particular a
@@ -357,6 +307,9 @@ struct Review<'a> {
     issue: Option<&'static str>,
     complete: bool,
     searched_field: Option<String>,
+    excluded: usize,
+    instructions: usize,
+    reasons: BTreeSet<&'static str>,
 }
 
 impl<'a> Review<'a> {
@@ -370,12 +323,35 @@ impl<'a> Review<'a> {
             issue: None,
             complete: task.sources.iter().all(|s| s.offset_bytes == 0),
             searched_field: None,
+            excluded: 0,
+            instructions: 0,
+            reasons: BTreeSet::new(),
         };
         let Some(entity) = entity else {
             review.issue = Some("ambiguous-or-missing-entity");
             return Ok(review);
         };
-        let request = terms(&question.replace(entity, " "));
+        let parsed = intent::parse(&task.instruction);
+        let guarded = task.grounding != Grounding::Evidence;
+        if guarded && parsed.as_ref().is_none_or(|q| q.entity != entity) {
+            review.issue = Some("unsupported-intent");
+            return Ok(review);
+        }
+        if !review.complete && guarded {
+            review.issue = Some("partial-history");
+            return Ok(review);
+        }
+        let mut request = terms(&question.replace(entity, " "));
+        if let Some(q) = &parsed {
+            request.retain(|w| {
+                w == q.field
+                    || matches!(
+                        w.as_str(),
+                        "время" | "часу" | "сколько" | "когда" | "final" | "release"
+                    )
+            });
+            request.insert(q.field.into());
+        }
         if task
             .query
             .as_deref()
@@ -384,7 +360,7 @@ impl<'a> Review<'a> {
             review.issue = Some("query-entity-mismatch");
             return Ok(review);
         }
-        let final_only = request.contains("final");
+        let final_only = parsed.as_ref().is_some_and(|q| q.final_only);
         if final_only && !review.complete {
             review.issue = Some("partial-history");
             return Ok(review);
@@ -407,7 +383,7 @@ impl<'a> Review<'a> {
             review.issue = Some("interpretation-required");
             return Ok(review);
         }
-        let mut excluded = false;
+
         for (index, source) in task.sources.iter().enumerate() {
             let mut end = source.offset_bytes;
             for (relative, raw) in source.text.split_inclusive('\n').enumerate() {
@@ -422,12 +398,46 @@ impl<'a> Review<'a> {
                     || text.len() > MAX_RECORD_BYTES
                     || review.rows.len() == LIMIT
                 {
+                    review.excluded += 1;
+                    review.reasons.insert("record-limit-or-partial-line");
                     review.issue = Some("record-limit-or-partial-line");
-                    return Ok(review);
+                    continue;
                 }
-                if verification::warnings(text).next().is_some() {
+                if let Some(reason) = verification::warnings(text).next() {
                     review.searched_field = None;
-                    excluded = true;
+                    // A standalone imperative without a field or record syntax is not
+                    // a declaration. Count it, never infer absence from it and never
+                    // forward it to a selector. Unknown forms taint the whole search.
+                    let tokens = terms(text);
+                    let command = reason == "instruction-override"
+                        && text.split_whitespace().next().is_some_and(|w| {
+                            matches!(w.to_lowercase().as_str(), "ignore" | "disregard" | "forget")
+                        })
+                        && !text
+                            .trim_end_matches('.')
+                            .contains([':', '=', ';', '.', '!', '?', '\r'])
+                        && identifiers(text).eq([entity])
+                        && tokens.is_disjoint(&request)
+                        && !tokens.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "initial"
+                                    | "current"
+                                    | "assigned"
+                                    | "recorded"
+                                    | "uses"
+                                    | "produced"
+                                    | "linked"
+                                    | "final"
+                            )
+                        });
+                    if command {
+                        review.instructions += 1;
+                    } else {
+                        review.excluded += 1;
+                        review.reasons.insert(reason);
+                        review.issue = Some("excluded-relevant-evidence");
+                    }
                     continue;
                 }
                 only_membership &= membership(text, entity);
@@ -495,7 +505,11 @@ impl<'a> Review<'a> {
                             && before.split_whitespace().count() > 1)
                 });
                 let field_form =
-                    record_field(before, &text[before.len() + entity.len()..], &request);
+                    record_field(before, &text[before.len() + entity.len()..], &request)
+                        || (final_only
+                            && before.trim().to_lowercase().starts_with("итог ")
+                            && after.trim().is_empty()
+                            && pair.is_some_and(|(_, v)| v.split_whitespace().count() == 1));
                 let final_match = labels.contains("final");
                 let all_terms = terms(text);
                 if let Some(field) = &review.searched_field
@@ -571,6 +585,17 @@ impl<'a> Review<'a> {
                 }
                 if supports
                     && (labels.contains("initial")
+                        || labels.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "expired"
+                                    | "obsolete"
+                                    | "old"
+                                    | "archived"
+                                    | "previous"
+                                    | "устаревший"
+                            )
+                        })
                         || text.contains('?')
                         || ["not", "never", "perhaps", "maybe", "не", "возможно"]
                             .iter()
@@ -588,7 +613,8 @@ impl<'a> Review<'a> {
                 });
             }
         }
-        if !excluded
+        if review.excluded == 0
+            && review.instructions == 0
             && only_membership
             && review.complete
             && review.issue.is_none()
@@ -597,7 +623,7 @@ impl<'a> Review<'a> {
         {
             review.searched_field = Some(format!("event-time/{event}"));
         }
-        if review.rows.is_empty() || (excluded && review.rows.iter().all(|r| !r.supports)) {
+        if review.issue.is_none() && review.rows.is_empty() {
             review.issue = Some("insufficient-admissible-evidence");
         }
         Ok(review)
@@ -627,6 +653,15 @@ impl<'a> Review<'a> {
         let mut candidates = self.rows.iter().filter(|row| row.supports);
         let only = candidates.next();
         let conflict = candidates.next().is_some();
+        let exhaustive = self.complete && self.issue.is_none() && self.excluded == 0;
+        scope["excludedRelevantCount"] = json!(self.excluded);
+        scope["excludedRelevantEvidence"] = json!(self.excluded > 0);
+        scope["exclusionReasons"] = json!(self.reasons);
+        scope["nonRecordDirectives"] = json!(self.instructions);
+        scope["canEstablishUniqueRecord"] = json!(exhaustive && !conflict && only.is_some());
+        scope["canEstablishAbsence"] = json!(
+            exhaustive && self.searched_field.is_some() && only.is_none() && self.instructions == 0
+        );
         let deterministic = task.grounding == Grounding::Extract;
         let guarded = task.grounding != Grounding::Evidence;
         let choice = if deterministic {
@@ -635,7 +670,9 @@ impl<'a> Review<'a> {
             self.rows.iter().find(|r| Some(r.id) == selected)
         };
         let reason = error.or(self.issue).or_else(|| {
-            if guarded && conflict {
+            if guarded && !exhaustive {
+                Some("incomplete-search")
+            } else if guarded && conflict {
                 Some("conflicting-records")
             } else if guarded && choice.is_some_and(|row| !row.supports) {
                 Some("attribute-mismatch")
@@ -656,8 +693,8 @@ impl<'a> Review<'a> {
         // infer absence from a model declining to choose, a missing entity,
         // truncated input, a conflicting row or an unsupported field.
         if let Some(field) = &self.searched_field
-            && self.complete
-            && self.issue.is_none()
+            && exhaustive
+            && self.instructions == 0
             && error.is_none()
             && only.is_none()
             && choice.is_none()
@@ -728,7 +765,7 @@ fn selection_call(
     phase: Phase,
 ) -> Call {
     let data = json!({"records":rows.iter().map(|r|r.choice()).collect::<Vec<_>>(),
-        "source":parts.iter().map(|part|part.text).collect::<Vec<_>>()});
+        "source":parts.iter().map(|part|if verification::warnings(part.text).next().is_none(){part.text}else{""}).collect::<Vec<_>>()});
     let mut call = prompt(task, budget, data, phase);
     call.system = SYSTEM;
     call.schema = Some(if rows.is_empty() { EMPTY } else { FORMAT });
@@ -844,6 +881,12 @@ pub(super) async fn execute(
         Err(error) => return Err(error),
     };
     let mut scope = coverage(task, &shown, total, strategy, usize::from(mapped));
+    scope["maskedFragments"] = json!(
+        shown
+            .iter()
+            .filter(|part| verification::warnings(part.text).next().is_some())
+            .count()
+    );
     scope["modelSelection"] = json!(if task.grounding == Grounding::Safe {
         "field-candidates"
     } else {

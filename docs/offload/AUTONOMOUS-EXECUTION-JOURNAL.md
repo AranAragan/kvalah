@@ -176,3 +176,9 @@ Private evidence retains separate initial failures, product fixes, conditional d
 At a38465b, 29 prior unit checks passed and four new safety assertions failed. The trigger check also failed. Historical integrity passed for 165 files. No physical claims.
 
 Next step is a single conservative record intent and independent finding validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A02 · fix(offload): bind a single record question and fail closed on excluded assertions
+
+AUD-01 and AUD-03 reproduced locally. The intent and tainted evidence cases now pass. Of 35 unit checks the pre-existing draft defect is the only remaining red case. No hardware gate promoted.
+
+Next step is separate literal source bindings from trusted claims. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
