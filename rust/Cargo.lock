@@ -1311,6 +1311,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvalah-remote-offload"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "kvalah-core",
+ "kvalah-governor",
+ "kvalah-offload",
+ "kvalah-protocol",
+ "kvalah-scheduler",
+ "kvalah-security",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "kvalah-scheduler"
 version = "0.1.0"
 dependencies = [
