@@ -7,6 +7,7 @@ pub mod delegation;
 mod dependency_graph;
 mod filter;
 mod intelligence;
+pub mod ipc;
 mod operations;
 pub mod queue;
 mod scope;

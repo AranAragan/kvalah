@@ -1228,6 +1228,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-typescript",
@@ -1238,10 +1239,12 @@ name = "kvalah-offload-mcp"
 version = "0.1.0"
 dependencies = [
  "kvalah-offload",
+ "kvalah-platform",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1252,6 +1255,7 @@ dependencies = [
  "libc",
  "process-wrap",
  "tempfile",
+ "tokio",
  "windows",
  "windows-sys 0.61.2",
  "zeroize",

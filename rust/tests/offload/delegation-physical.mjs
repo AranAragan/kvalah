@@ -61,6 +61,8 @@ const data=path.join(root,'data');
 const alias='offload-qwen-lab';
 const context=4096;
 const output=192;
+const shared=process.env.KVALAH_OFFLOAD_TEST_IPC==='1';
+record.transport=shared?'native-ipc':'native-http';
 const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
 assert.ok(Number.isInteger(repeats)&&repeats>=1&&repeats<=5);
 let child, childExit, app, client, ready, proxy, active;
@@ -233,13 +235,16 @@ try{
       provider:'openai',baseUrl:providerEndpoint+'/v1',model:alias,context,
     }));
     app=await startNative(desktop,{data,onReady:value=>ready=value,env:{
-      KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
+      KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_OFFLOAD_IPC:shared?'1':'0',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
       KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',KVALAH_ADMISSION_TRACE:'1',
     }});
     client=new Client({name:'physical-offload-lab',version:'1.0.0'});
     await client.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],
       env:{PATH:'',KVALAH_NATIVE_OFFLOAD:'1',KVALAH_OFFLOAD_ENDPOINT:ready.origin,
-        KVALAH_OFFLOAD_TOKEN:ready.token,KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'115000',KVALAH_SECRET_DENY:''},
+        KVALAH_OFFLOAD_TOKEN:ready.token,KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'115000',KVALAH_SECRET_DENY:'',
+        ...shared?{KVALAH_NATIVE_OFFLOAD_IPC:'1',KVALAH_OFFLOAD_IPC_ENDPOINT:ready.offloadIpc.endpoint,
+          KVALAH_OFFLOAD_IPC_TOKEN:ready.offloadIpc.workspaceToken}:{},
+      },
       stderr:'pipe'}));
     const upstream=openaiProvider(providerEndpoint+'/v1','',{localOnly:true});
     const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,

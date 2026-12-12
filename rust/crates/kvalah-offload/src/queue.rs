@@ -25,13 +25,13 @@ pub enum Priority {
     Interactive,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Subscriber {
     pub client: u64,
     pub request: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WorkId(u64);
 
 /// Only the service may create this key after checking authority and that the

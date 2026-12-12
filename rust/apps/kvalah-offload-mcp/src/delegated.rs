@@ -1,6 +1,8 @@
+use crate::ipc_client::LocalClient;
 use kvalah_offload::{
     Control, Error, Request, Workspace,
     delegation::{Failure, Result, Task},
+    ipc::Method,
 };
 use reqwest::{
     Client,
@@ -18,12 +20,21 @@ const RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TASKS: usize = 4;
 
 pub(crate) struct Bridge {
+    transport: Transport,
+    runtime: tokio::runtime::Runtime,
+    pub(crate) timeout: Duration,
+}
+
+enum Transport {
+    Http(Http),
+    Ipc(LocalClient),
+}
+
+struct Http {
     url: String,
     origin: String,
     token: HeaderValue,
     http: Client,
-    runtime: tokio::runtime::Runtime,
-    pub(crate) timeout: Duration,
 }
 
 impl Bridge {
@@ -31,6 +42,84 @@ impl Bridge {
         if env::var("KVALAH_NATIVE_OFFLOAD").ok().as_deref() != Some("1") {
             return Ok(None);
         }
+        let timeout = Duration::from_millis(match env::var("KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS") {
+            Ok(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| (100..=600_000).contains(ms))
+                .ok_or(Error::InvalidArguments)?,
+            Err(env::VarError::NotPresent) => 180_000,
+            Err(_) => return Err(Error::InvalidArguments),
+        });
+        let transport = if env::var("KVALAH_NATIVE_OFFLOAD_IPC").ok().as_deref() == Some("1") {
+            Transport::Ipc(LocalClient::load()?)
+        } else {
+            Transport::Http(Http::load()?)
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|_| Error::InvalidArguments)?;
+        Ok(Some(Self {
+            transport,
+            runtime,
+            timeout,
+        }))
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self.transport, Transport::Ipc(_))
+    }
+
+    fn request(&self, workspace: &Workspace, task: Value, control: &Control) -> Result<Value> {
+        control.check()?;
+        let validated = Task::parse(task.clone())?;
+        workspace.check_delegation_input(&validated)?;
+        self.call(workspace, Method::Delegate, task, control)
+    }
+
+    pub(crate) fn call(
+        &self,
+        workspace: &Workspace,
+        method: Method,
+        args: Value,
+        control: &Control,
+    ) -> Result<Value> {
+        let timeout = control.remaining().as_millis().min(600_000) as u64;
+        if timeout < 100 {
+            return Err(Error::Deadline.into());
+        }
+        self.runtime.block_on(async {
+            let interrupted = async {
+                loop {
+                    if let Err(error) = control.check() {
+                        break Err(error.into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let exchange = async {
+                match &self.transport {
+                    Transport::Ipc(ipc) => ipc.call(workspace, method, args, timeout).await,
+                    Transport::Http(http) if method == Method::Delegate => http.exchange(
+                        json!({"workspace":workspace.delegation_scope(),"task":args,"timeoutMs":timeout})
+                    ).await,
+                    Transport::Http(_) => Err(Failure::ModelUnavailable),
+                }
+            };
+            tokio::select! {
+                biased;
+                stopped = interrupted => stopped,
+                result = exchange => result,
+            }
+        })
+    }
+}
+
+impl Http {
+    fn load() -> kvalah_offload::Result<Self> {
         let origin = env::var("KVALAH_OFFLOAD_ENDPOINT").map_err(|_| Error::InvalidArguments)?;
         let address: SocketAddrV4 = origin
             .strip_prefix("http://")
@@ -48,15 +137,6 @@ impl Bridge {
         }
         token.set_sensitive(true);
         let origin = format!("http://{address}");
-        let timeout = Duration::from_millis(match env::var("KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS") {
-            Ok(value) => value
-                .parse::<u64>()
-                .ok()
-                .filter(|ms| (100..=600_000).contains(ms))
-                .ok_or(Error::InvalidArguments)?,
-            Err(env::VarError::NotPresent) => 180_000,
-            Err(_) => return Err(Error::InvalidArguments),
-        });
         let http = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -64,46 +144,11 @@ impl Bridge {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|_| Error::InvalidArguments)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|_| Error::InvalidArguments)?;
-        Ok(Some(Self {
+        Ok(Self {
             url: format!("{origin}/api/offload/v1/delegate"),
             origin,
             token,
             http,
-            runtime,
-            timeout,
-        }))
-    }
-
-    fn request(&self, workspace: &Workspace, task: Value, control: &Control) -> Result<Value> {
-        control.check()?;
-        let validated = Task::parse(task.clone())?;
-        workspace.check_delegation_input(&validated)?;
-        let timeout = control.remaining().as_millis().min(600_000) as u64;
-        if timeout < 100 {
-            return Err(Error::Deadline.into());
-        }
-        let args =
-            json!({"workspace":workspace.delegation_scope(),"task":task,"timeoutMs":timeout});
-        self.runtime.block_on(async {
-            let interrupted = async {
-                loop {
-                    if let Err(error) = control.check() {
-                        break Err(error.into());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            tokio::select! {
-                biased;
-                stopped = interrupted => stopped,
-                result = self.exchange(args) => result,
-            }
         })
     }
 
@@ -157,7 +202,7 @@ impl Bridge {
     }
 }
 
-fn wire_failure(code: &str) -> Failure {
+pub(crate) fn wire_failure(code: &str) -> Failure {
     match code {
         "INVALID_DELEGATION_TASK" => Failure::InvalidTask,
         "CONTEXT_OVERFLOW" => Failure::ContextOverflow,
@@ -172,6 +217,11 @@ fn wire_failure(code: &str) -> Failure {
         "CANCELLED" => Error::Cancelled.into(),
         "DEADLINE_EXCEEDED" => Error::Deadline.into(),
         "PATH_DENIED" => Error::DeniedPath.into(),
+        "INVALID_ARGUMENTS" => Error::InvalidArguments.into(),
+        "INVALID_PATTERN" => Error::InvalidPattern.into(),
+        "PARSE_FAILED" => Error::ParseFailed.into(),
+        "INVALID_WORKSPACE" => Error::InvalidWorkspace.into(),
+        "INVALID_SECRET_POLICY" => Error::InvalidSecretPolicy.into(),
         "INVALID_PATH" => Error::InvalidPath.into(),
         "LINK_DENIED" => Error::Link.into(),
         "NOT_FOUND" => Error::NotFound.into(),
@@ -326,7 +376,11 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
     }
     if !prefer_local && let Some(operation) = deterministic(&goal, args.paths.as_deref()) {
         let op = operation["op"].clone();
-        let mut answer = work.execute(Request::parse(operation)?, control)?;
+        let mut answer = if bridge.is_shared() {
+            bridge.call(work, Method::Compute, operation, control)?
+        } else {
+            work.execute(Request::parse(operation)?, control)?
+        };
         answer["route"] =
             json!({"level":1,"op":op,"reason":"A deterministic operation answers this request."});
         return Ok(answer);

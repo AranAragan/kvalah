@@ -2,10 +2,11 @@ use super::{Kind, Provider, payload};
 use crate::Failure;
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalModelLimits {
     pub context_tokens: Option<u32>,
     pub llama_tokenizer: bool,
+    pub catalog_digest: Option<String>,
 }
 
 fn positive_tokens(value: &Value) -> Option<u32> {
@@ -62,6 +63,13 @@ impl Provider {
             return Ok(LocalModelLimits {
                 context_tokens,
                 llama_tokenizer: false,
+                catalog_digest: local_entry["digest"]
+                    .as_str()
+                    .map(|digest| digest.strip_prefix("sha256:").unwrap_or(digest))
+                    .filter(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_ascii_lowercase),
             });
         }
 
@@ -75,6 +83,7 @@ impl Provider {
                     return Ok(LocalModelLimits {
                         context_tokens: Some(tokens),
                         llama_tokenizer: true,
+                        catalog_digest: None,
                     });
                 }
             }
@@ -91,6 +100,7 @@ impl Provider {
         Ok(LocalModelLimits {
             context_tokens,
             llama_tokenizer: false,
+            catalog_digest: None,
         })
     }
 

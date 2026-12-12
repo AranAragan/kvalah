@@ -1,6 +1,6 @@
 use crate::{Settings, delegated, payload};
 use kvalah_offload::delegation::Failure;
-use kvalah_offload::{Control, Error, OPERATIONS, Request, Workspace};
+use kvalah_offload::{Control, Error, OPERATIONS, Request, Workspace, ipc::Method};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -59,6 +59,8 @@ struct ToolCall {
 
 enum Work {
     Compute(Request),
+    Shared(Method, Value),
+    SharedStatus(Value),
     Delegated(delegated::RequestKind, Value),
 }
 
@@ -88,6 +90,7 @@ struct Session {
     max_chars: usize,
     jobs: SyncSender<Job>,
     delegation_timeout: Option<Duration>,
+    uses_service: bool,
 }
 
 pub(crate) fn serve(settings: Settings) -> io::Result<()> {
@@ -99,6 +102,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         delegated,
     } = settings;
     let delegation_timeout = delegated.as_ref().map(|bridge| bridge.timeout);
+    let uses_service = delegated.as_ref().is_some_and(delegated::Bridge::is_shared);
     let (events, incoming) = mpsc::sync_channel(8);
     let (jobs, work) = mpsc::sync_channel::<Job>(MAX_PENDING);
     let results = events.clone();
@@ -112,6 +116,24 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
                     Work::Compute(request) => worker_workspace
                         .execute(request, &job.control)
                         .map_err(Failure::from),
+                    Work::SharedStatus(mut local) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| {
+                            bridge.call(&worker_workspace, Method::Status, json!({}), &job.control)
+                        })
+                        .map(|service| {
+                            local["capabilities"]["computeService"] = json!(true);
+                            local["analysisCache"] = service["analysisCache"].clone();
+                            local["service"] = service["service"].clone();
+                            local
+                        }),
+                    Work::Shared(method, args) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| {
+                            bridge.call(&worker_workspace, method, args, &job.control)
+                        }),
                     Work::Delegated(kind, args) => delegated
                         .as_ref()
                         .ok_or(Failure::ModelUnavailable)
@@ -156,6 +178,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         max_chars,
         jobs,
         delegation_timeout,
+        uses_service,
     };
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
@@ -308,7 +331,7 @@ impl Session {
             None => return Some(rpc_error(Some(id), -32602, "Invalid tool parameters.")),
         };
         let arguments = call.arguments.unwrap_or_default();
-        if call.name == "kvalah_status" {
+        if call.name == "kvalah_status" && (!self.uses_service || !arguments.is_empty()) {
             let result = if arguments.is_empty() {
                 payload::success(self.status(), self.mode, self.max_chars)
             } else {
@@ -316,12 +339,22 @@ impl Session {
             };
             return Some(success(id, result));
         }
-        let (request, control) = if call.name == "kvalah_compute" {
-            let request = match Request::parse(Value::Object(arguments)) {
-                Ok(request) => request,
-                Err(err) => return Some(success(id, tool_error(err))),
+        let (request, control) = if call.name == "kvalah_status" {
+            (
+                Work::SharedStatus(self.status()),
+                Control::new(self.timeout),
+            )
+        } else if call.name == "kvalah_compute" {
+            let input = Value::Object(arguments);
+            let request = if self.uses_service {
+                Work::Shared(Method::Compute, input)
+            } else {
+                match Request::parse(input) {
+                    Ok(request) => Work::Compute(request),
+                    Err(err) => return Some(success(id, tool_error(err))),
+                }
             };
-            (Work::Compute(request), Control::new(self.timeout))
+            (request, Control::new(self.timeout))
         } else {
             let (Some(timeout), Some(kind)) = (
                 self.delegation_timeout,

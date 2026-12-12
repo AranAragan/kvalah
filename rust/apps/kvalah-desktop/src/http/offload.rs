@@ -1,7 +1,9 @@
 use super::{ApiError, ApiResult, App, Body, generation, settings};
+use super::{offload_cache::DraftCache, offload_executor::Work};
 use http_body_util::{BodyExt, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming};
 use kvalah_inference::{Failure as ProviderFailure, provider::Provider};
+use kvalah_offload::queue::Subscriber;
 use kvalah_offload::{
     Control, Error,
     delegation::{Budget, Call, CallReply, Failure, Model, Result, Task},
@@ -9,11 +11,13 @@ use kvalah_offload::{
 use kvalah_scheduler::Workload;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     io,
     path::Path,
-    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc};
@@ -24,12 +28,14 @@ const REQUEST_LIMIT: usize = 256 * 1024;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
 const MODEL_LIMIT: Duration = Duration::from_secs(90);
 const OUTPUT_LIMIT: usize = 32 * 1024;
+static HTTP_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct Offload {
-    workspace: kvalah_offload::Workspace,
-    binding: String,
+    pub(super) workspace: kvalah_offload::Workspace,
+    pub(super) binding: String,
     budget: Budget,
     pending: Arc<Semaphore>,
+    cache: Option<Mutex<DraftCache>>,
 }
 
 impl Offload {
@@ -67,13 +73,21 @@ impl Offload {
             configured("KVALAH_OFFLOAD_MAX_TOKENS", 512)?,
         )
         .map_err(|_| invalid())?;
-        let workspace = kvalah_offload::Workspace::open(root, &deny).map_err(|_| invalid())?;
+        let workspace = if super::offload_service::enabled() {
+            kvalah_offload::Workspace::open_with_analysis_cache(root, &deny)
+        } else {
+            kvalah_offload::Workspace::open(root, &deny)
+        }
+        .map_err(|_| invalid())?;
         let binding = workspace.delegation_scope();
         Ok(Some(Self {
             workspace,
             binding,
             budget,
             pending: Arc::new(Semaphore::new(4)),
+            cache: (super::offload_service::enabled()
+                && std::env::var("KVALAH_OFFLOAD_CACHE_DRAFTS").ok().as_deref() == Some("1"))
+            .then(Mutex::default),
         }))
     }
 }
@@ -139,7 +153,23 @@ pub(super) async fn delegate(
     let request_stop = stop.clone();
     tokio::spawn(async move {
         let _slot = slot;
-        let result = run(app, offload, input.task, &control, request_stop).await;
+        let result = if let Some(executor) = &app.offload_executor {
+            let subscriber = Subscriber {
+                client: 0,
+                request: HTTP_REQUEST.fetch_add(1, Ordering::Relaxed),
+            };
+            match Work::model(&app, input.task)
+                .and_then(|(work, key)| executor.submit(subscriber, work, key, timeout, false))
+            {
+                Ok(ticket) => tokio::select! {
+                    () = request_stop.cancelled() => Err(Error::Cancelled.into()),
+                    result = ticket.result() => result,
+                },
+                Err(error) => Err(error),
+            }
+        } else {
+            run(app, offload, input.task, &control, request_stop).await
+        };
         cancellation.abort();
         let message = match result {
             Ok(result) => json!({"type":"result","result":result}),
@@ -158,6 +188,53 @@ async fn run(
     stop: CancellationToken,
 ) -> Result<Value> {
     let task = Task::parse(input)?;
+    let stored = settings_snapshot(&app)?;
+    run_task(app, offload, task, stored, control, stop).await
+}
+
+pub(super) fn settings_snapshot(app: &App) -> Result<Value> {
+    let runtime = app.runtime.lock().map_err(|_| Failure::ModelUnavailable)?;
+    let fields = [
+        "model",
+        "provider",
+        "baseUrl",
+        "ollamaUrl",
+        "apiKey",
+        "_runtimePeer",
+    ];
+    let values: serde_json::Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|name| {
+            runtime
+                .settings
+                .get(name)
+                .map(|value| (name.to_owned(), value.clone()))
+        })
+        .collect();
+    let value = Value::Object(values);
+    if serde_json::to_vec(&value)
+        .map_err(|_| Failure::ModelUnavailable)?
+        .len()
+        > 16 * 1024
+    {
+        return Err(Failure::ModelUnavailable);
+    }
+    Ok(value)
+}
+
+pub(super) async fn run_task(
+    app: Arc<App>,
+    offload: Arc<Offload>,
+    task: Task,
+    stored: Value,
+    control: &Control,
+    stop: CancellationToken,
+) -> Result<Value> {
+    let cache_input = if offload.cache.is_some() && task.inline_only() {
+        Some(serde_json::to_vec(&(&task, &stored)).map_err(|_| Failure::InvalidTask)?)
+    } else {
+        None
+    };
     let prepared = {
         let offload = Arc::clone(&offload);
         let control = control.clone();
@@ -166,12 +243,70 @@ async fn run(
             .map_err(|_| Error::ReadFailed)??
     };
     control.check()?;
-    let stored = app
-        .runtime
-        .lock()
-        .map_err(|_| Failure::ModelUnavailable)?
-        .settings
-        .clone();
+    let mut model = local_model(app, stored, stop)?;
+    let limits = tokio::select! {
+        () = model.stop.cancelled() => return Err(Error::Cancelled.into()),
+        result = model.provider.local_model_limits(&model.name) => result.map_err(map_provider)?,
+    };
+    let context = offload.budget.context_tokens.min(
+        limits
+            .context_tokens
+            .unwrap_or(offload.budget.context_tokens),
+    );
+    let budget = Budget::new(context, offload.budget.output_tokens)?;
+    model.exact = limits.llama_tokenizer;
+    let cache_key = cache_input
+        .zip(limits.catalog_digest.as_deref())
+        .map(|(input, digest)| {
+            let mut hash = Sha256::new();
+            hash.update(b"kvalah-offload-draft/1");
+            hash.update(offload.binding.as_bytes());
+            hash.update(digest.as_bytes());
+            hash.update(budget.context_tokens.to_le_bytes());
+            hash.update(budget.output_tokens.to_le_bytes());
+            hash.update(input);
+            hash.finalize().into()
+        });
+    if let (Some(cache), Some(key)) = (&offload.cache, cache_key) {
+        control.check()?;
+        if let Some(result) = cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(key, Instant::now()))
+        {
+            return Ok(result);
+        }
+    }
+    let result = offload
+        .workspace
+        .execute_delegation(prepared, &mut model, budget, control)
+        .await?;
+    if let (Some(cache), Some(key)) = (&offload.cache, cache_key) {
+        let usable_identity = tokio::select! {
+            () = model.stop.cancelled() => return Err(Error::Cancelled.into()),
+            result = model.provider.local_model_limits(&model.name) => result.is_ok_and(|value|
+                value.catalog_digest == limits.catalog_digest && value.context_tokens == limits.context_tokens
+            ),
+        };
+        control.check()?;
+        if usable_identity && let Ok(mut cache) = cache.lock() {
+            cache.put(key, &result, Instant::now());
+        }
+    }
+    Ok(result)
+}
+
+pub(super) async fn reserve(
+    app: Arc<App>,
+    stop: CancellationToken,
+) -> Result<crate::ownership::Lease> {
+    let provider = local_model(app.clone(), settings_snapshot(&app)?, stop)?;
+    // The reservation can never dispatch work. Actual generation still goes
+    // through the normal provider ownership and durable lifecycle.
+    provider.permit().await
+}
+
+fn local_model(app: Arc<App>, stored: Value, stop: CancellationToken) -> Result<LocalModel> {
     let name = stored["model"]
         .as_str()
         .filter(|m| !m.is_empty() && m.len() <= 400 && !m.starts_with("fusion:"))
@@ -181,28 +316,14 @@ async fn run(
     endpoint.local_only = true;
     let base = endpoint.base.clone();
     let provider = Provider::open(endpoint).map_err(|_| Failure::ModelUnavailable)?;
-    let limits = tokio::select! {
-        () = stop.cancelled() => return Err(Error::Cancelled.into()),
-        result = provider.local_model_limits(&name) => result.map_err(map_provider)?,
-    };
-    let context = offload.budget.context_tokens.min(
-        limits
-            .context_tokens
-            .unwrap_or(offload.budget.context_tokens),
-    );
-    let budget = Budget::new(context, offload.budget.output_tokens)?;
-    let mut model = LocalModel {
+    Ok(LocalModel {
         app,
         base,
         provider,
         name,
         stop,
-        exact: limits.llama_tokenizer,
-    };
-    offload
-        .workspace
-        .execute_delegation(prepared, &mut model, budget, control)
-        .await
+        exact: false,
+    })
 }
 
 fn map_provider(error: ProviderFailure) -> Failure {
@@ -215,7 +336,7 @@ fn map_provider(error: ProviderFailure) -> Failure {
     }
 }
 
-fn map_authority(error: ApiError) -> Failure {
+pub(super) fn map_authority(error: ApiError) -> Failure {
     if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
         let reason = error.detail.as_deref().and_then(|detail| {
             let reason = detail.strip_prefix("Governor: Some(")?.strip_suffix(')')?;
@@ -353,7 +474,7 @@ impl LocalModel {
         let (result, state) = dispatch.map_err(map_authority)?;
         if !generation::settle_provider(Some(lease), &self.provider, state)
             .await
-            .map_err(map_authority)?
+            .map_err(|_| Failure::QuiescenceUnconfirmed)?
         {
             return Err(Failure::QuiescenceUnconfirmed);
         }

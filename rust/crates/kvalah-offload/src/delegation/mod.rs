@@ -8,7 +8,7 @@ mod verification;
 pub use context::{Budget, Call, CallReply, Model, Strategy};
 
 use crate::{Control, Error, Workspace, scope};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, fmt, time::Duration};
 
@@ -100,7 +100,7 @@ impl Control {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskKind {
     Summarize,
@@ -124,7 +124,7 @@ impl TaskKind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Task {
     kind: TaskKind,
@@ -139,6 +139,10 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn inline_only(&self) -> bool {
+        self.paths.is_none()
+    }
+
     pub fn parse(value: Value) -> Result<Self> {
         if value
             .as_object()

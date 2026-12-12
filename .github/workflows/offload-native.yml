@@ -85,6 +85,16 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then flags+=(--real --coverage-output "$evidence/typescript-coverage.json"); fi
           python -X utf8 -B rust/tests/offload/bench_ast.py --binary "$binary" --source-sha "$OFFLOAD_SHA" --pairs 12 --cold-pairs 4 "${flags[@]}" --output "$evidence/ast-benchmark.json"
           git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
+      - name: Native Desktop Offload contracts and shared IPC
+        if: startsWith(github.head_ref, 'codex/rust-offload-l3-l4-') || startsWith(github.ref_name, 'codex/rust-offload-l3-l4-')
+        run: |
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-offload-mcp
+          desktop=rust/target/debug/kvalah-desktop
+          mcp=rust/target/debug/kvalah-offload-mcp
+          if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi
+          evidence=rust/target/offload-l2-evidence
+          KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
+          KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

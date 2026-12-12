@@ -1,4 +1,5 @@
 mod delegated;
+mod ipc_client;
 mod payload;
 mod wire;
 

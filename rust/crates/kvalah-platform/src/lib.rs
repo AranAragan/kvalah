@@ -7,7 +7,9 @@ use std::{
 };
 
 mod endpoint;
-pub use endpoint::PrivateListener;
+pub use endpoint::{
+    PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,
+};
 pub mod credentials;
 mod filesystem;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};

@@ -1,14 +1,15 @@
-# RUST-NEXT-04 — acceptance
+# RUST-NEXT-04 — recovery acceptance
 
-**RUST_OFFLOAD_L4_PARTIAL**
+The earlier standalone L4 checkpoint d74d07b remains the reference for the independent queue and cache. The recovery integration branch tests a different executable and uses separate evidence.
 
-| Criterion | Status | Evidence |
-|---|---|---|
-| Workspace-scoped opt-in AST/Graph cache | Implemented | Rust regression tests and native stdio integration |
-| Independent bounded scheduling and subscriber cancellation | Implemented | Queue unit tests with ten clients and terminal acknowledgments |
-| Native IPC service, device lease and secure handoff | Open | Depends on a shared service authenticated to the existing resource authority |
-| Real Chat, Training, Fusion and Worker contention and recovery | Open | Standalone queue cannot prove GPU lifecycle |
-| LLM result cache and approved persistent mode | Open | Requires stable Stage B model/tokenizer/verification identity |
-| Merge and post-merge CI | Pending acceptance | Required device and service criteria remain open |
+| Criterion | Verification |
+|---|---|
+| Same native L3 quality gate | Real local Qwen on MSI and MacBook with three complete trials per strategy and exact path and line checks |
+| IPC scope and ownership | Official MCP SDK with an empty PATH, raw local peers, mismatched tokens and workspaces, a competing Desktop ownership client |
+| Shared scheduling | Two IPC clients and an HTTP client share one inline generation. A cancelling subscriber leaves the other subscribers active. Deterministic work runs during generation. |
+| Restart and unknown termination | Quit and restart an isolated Desktop profile after an ambiguous provider stop. Verify rotated credentials and retained ownership. |
+| Caching | AST and graph cache regressions. Opt-in inline draft cache and TTL, LRU, catalog digest changes and denied remote alias. |
+| Exact source and binary provenance | SHA-256 and separate SDK and physical reports for each device |
+| Live accelerator contention | Separate hardware evidence is required for active Training, Fusion or Worker competition. Synthetic provider fixtures verify the execution fence paths. |
 
-No service capabilities are advertised by the MCP on this Stage C branch. Keep the branch separate until Stage B's integration and the end-to-end service gates are complete.
+The integration is a draft candidate. Physical reports distinguish real CPU inference from synthetic transport and admission checks. The recovery report records results against a specific commit and lists outstanding gates.

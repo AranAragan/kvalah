@@ -10,6 +10,9 @@ mod history;
 mod hybrid;
 mod i18n;
 mod offload;
+mod offload_cache;
+mod offload_executor;
+mod offload_service;
 mod project_scope;
 pub(super) mod settings;
 mod turn_profile;
@@ -175,6 +178,7 @@ struct App {
     devices: OnceLock<devices::Devices>,
     compute: compute::DesktopCompute,
     offload: Option<Arc<offload::Offload>>,
+    offload_executor: Option<Arc<offload_executor::Executor>>,
     upload_jobs: Arc<tokio::sync::Semaphore>,
     history_slots: Arc<tokio::sync::Semaphore>,
     data: Directory,
@@ -859,6 +863,8 @@ async fn serve_mode(
     let server = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = server.local_addr()?;
     let offload = offload::Offload::open(&workspace)?.map(Arc::new);
+    let ipc = offload_service::Server::bind(offload.is_some())?;
+    let offload_executor = ipc.as_ref().map(|server| server.executor.clone());
     let app = Arc::new(App {
         // Blocking tasks hold App until they finish. In particular EOF or
         // a slow publication cannot let another owner race their writes.
@@ -882,6 +888,7 @@ async fn serve_mode(
         devices: OnceLock::new(),
         compute,
         offload,
+        offload_executor,
         upload_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         history_slots: Arc::new(tokio::sync::Semaphore::new(history::HISTORY_SLOTS)),
         data,
@@ -921,13 +928,19 @@ async fn serve_mode(
     }
     {
         let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "{}",
-            json!({"type":"ready","origin":app.origin,"token":app.token,"pid":std::process::id(),"backend":"rust"})
-        )?;
+        let mut ready = json!({"type":"ready","origin":app.origin,"token":app.token,"pid":std::process::id(),"backend":"rust"});
+        if let Some(server) = &ipc {
+            let binding = &app
+                .offload
+                .as_ref()
+                .expect("enabled Offload has a workspace")
+                .binding;
+            ready["offloadIpc"] = server.connection_details(binding);
+        }
+        writeln!(stdout, "{ready}")?;
         stdout.flush()?;
     }
+    let ipc_task = ipc.map(|server| tokio::spawn(server.run(app.clone())));
     if parent_owned {
         // A closed parent pipe cancels the current turn before dropping the profile lock.
         let (closed, parent) = tokio::sync::oneshot::channel();
@@ -973,6 +986,9 @@ async fn serve_mode(
         }
     }
     jobs.shutdown().await;
+    if let Some(task) = ipc_task {
+        task.await.map_err(io::Error::other)??;
+    }
     let _ = catalogue_task.await;
     let recoverable = {
         let mut runtime = app.runtime.lock().expect("Desktop state");

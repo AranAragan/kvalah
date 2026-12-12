@@ -56,3 +56,10 @@ Post-merge Electron/Compute CI и Native Offload MCP на трёх ОС прош
 - The raw synthetic wire trace is off-repository. Its SHA-256 is b73abd1639b27c7c88c623f235bd31e688a3719bad3ad6c63a8554d20ba922ea.
 - Checkpoint 917ae99 fixed the four Map completions and the Retrieve citation. MSI then reached the Final call and exhausted the same 192-token limit while repeating the three identical Map observations as full findings. The MCP response correctly identified MODEL_OUTPUT_LIMIT. The final fact schema now uses literal quotes without duplicate claim text, and the reducer counts adjacent repeated notes without discarding their occurrences.
 - For 3a2d7ad, the changed final prompt also shifted chunk packing. MSI exposed repetitive output in Direct and Retrieve and unrelated quotes at synthesis. Checkpoint 2c97047 restored the working Direct and Retrieve prompts and confined bounded synthesis to Map-Reduce. MSI completed 9/9 fact-and-quote checks at the unchanged 192-token cap. Review of the raw outputs showed an unrelated pending status misattributed in all three summaries, so this series did not establish correct Map-Reduce answers. The tightened test now checks for that contradiction.
+
+
+## 2026-12-12 · L3/L4 recovery integration
+
+- The stricter L3 checkpoint dd988b9 completed 9/9 physical Qwen checks on MSI and 9/9 on MacBook ARM64. Each run verified the expected fact, exact source line and path and excluded the contradictory log status. The model and the 192-token per-call cap matched the original baseline.
+- The L4 foundation d74d07b was merged into the separate recovery branch at bb7f1d1, preserving both histories. The conflicts in MCP dispatch and workspace modules were resolved by retaining delegation and the bounded analysis cache.
+- The Windows working-tree SDK run passed authenticated named-pipe scope, CLI lease exclusion, shared IPC/HTTP subscribers, cancellation, restart fencing and scoped memory-cache tests. Exact revision and cross-platform results belong in the acceptance evidence.

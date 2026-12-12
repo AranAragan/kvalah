@@ -1,5 +1,7 @@
 # RUST-NEXT-04 — security
 
-Cache hits never confer access. A reader still runs within the same workspace grant, path limits, link checks, cancellation budgets and secret policy on every request. A different grant or secret policy creates a fresh cache. Only checked AST results and bounded graph JSON are retained in process memory. Status returns aggregate counters. The caller must supply a validated content identity before opting a request into in-flight sharing.
+Native IPC authenticates before admitting work. The workspace binding identifies the held directory and active SecretFilter. The separately keyed device scope exposes counts and short resource reservations. A device request cannot access workspace files or release a reservation from another connection. Only the owner can release a lease before its TTL ends. A reservation cannot dispatch inference.
 
-Cancelled or expired model work still owns its lane until authoritative terminal proof. Process-external GPU ownership continues to live in Rust Desktop. Hosted and physical acceptance still need an authenticated native service, cross-account ACL verification and recovery tests using that existing authority.
+Every source read uses Workspace checks and each model reply stays an unverified draft. Literal quotes are checked against the source actually admitted for the operation. Unknown provider termination retains the Desktop's durable execution fence. The model lane remains fenced on that process, and a re-launched service uses the existing proof-based owner recovery path. CPU operations still have their separate bounded lane.
+
+MCP authentication credentials must be passed through the private launcher channel. Keep the ready record out of logs and artifacts. Raw local test evidence uses only the synthetic fixtures and published model bytes.

@@ -3,6 +3,9 @@ import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
+import {createInterface} from 'node:readline';
+import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
@@ -21,7 +24,7 @@ const systemTemp=await fs.realpath(os.tmpdir());
 const root=await fs.mkdtemp(path.join(systemTemp,'kvalah-native-delegation-'));
 const workspace=path.join(root,'workspace');
 const unrelated=path.join(root,'unrelated');
-let data=path.join(root,'profile');
+let data=path.join(root,'data');
 const model='offload-synthetic-fixture';
 const evidence={status:'FAIL',platform:process.platform,kind:'native Desktop and MCP with synthetic provider',
   source:process.env.KVALAH_TEST_SHA??null,checks:{},requests:[],providerCalls:0};
@@ -31,6 +34,10 @@ let abortCalls=0;
 let templateCalls=0;
 let tokenizeCalls=0;
 let activeCalls=0;
+const useIpc=process.env.KVALAH_OFFLOAD_TEST_IPC==='1';
+let releaseFixture;
+let catalogDigest='1'.repeat(64);
+
 
 const output={
   summary:'Draft',uncertainty:'Independent checking is required.',
@@ -49,7 +56,7 @@ const provider=http.createServer(async (req,res)=>{
       res.end(JSON.stringify(value));
     };
     if(req.url==='/api/tags'){
-      return send({models:[{name:model,...(behavior==='cloud-model'?{remote_host:'https://example.invalid'}:{})}]});
+      return send({models:[{name:model,digest:catalogDigest,...(behavior==='cloud-model'?{remote_host:'https://example.invalid'}:{})}]});
     }
     if(req.url==='/api/show'){
       assert.equal(body.model,model);
@@ -85,6 +92,10 @@ const provider=http.createServer(async (req,res)=>{
     const final=prompt.phase==='final';
     assert.ok(format?.properties?.[final?'summary':'note']);
     const finishReason=behavior==='limited'?'length':'stop';
+    const waitForBarrier=async()=>{
+      if(behavior==='barrier')await new Promise(resolve=>{releaseFixture=resolve;res.once('close',resolve);});
+      return !res.destroyed;
+    };
     evidence.providerCalls++;
     evidence.requests.push({provider:openai?'openai':'ollama',phase:prompt.phase,
       inputChars:body.messages[1].content.length});
@@ -95,18 +106,19 @@ const provider=http.createServer(async (req,res)=>{
     });
     res.setHeader('Content-Type',openai?'text/event-stream':'application/x-ndjson');
     const draft=behavior==='bad-json'?'invalid model response'
+      :behavior==='cache-fixture'?JSON.stringify({summary:'Grounded inline answer',findings:[{quote:'Cache source Ω'}]})
       :final?JSON.stringify(output):JSON.stringify({note:'Evidence from the source is preserved.',quote:''});
     const content=behavior==='hold'||behavior==='limited'?'partial':draft;
     if(openai){
       res.write('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:null}]})+'\n\n');
-      if(behavior==='hold')return;
+      if(behavior==='hold'||!await waitForBarrier())return;
       if(behavior==='broken')return res.end();
       res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:finishReason}],
         usage:{prompt_tokens:101,completion_tokens:22}})+'\n\n');
       return res.end('data: [DONE]\n\n');
     }
     res.write(JSON.stringify({message:{role:'assistant',content},done:false})+'\n');
-    if(behavior==='hold')return;
+    if(behavior==='hold'||!await waitForBarrier())return;
     if(behavior==='broken')return res.end();
     assert(Array.isArray(prompt.untrustedData));
     res.end(JSON.stringify({done:true,done_reason:finishReason,prompt_eval_count:90,eval_count:22})+'\n');
@@ -138,9 +150,9 @@ async function start({lowMemory=false,enabled=true,fixture=true}={}){
   }));
   app=await startNative(desktop,{data,env:{
     KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',
-    KVALAH_NATIVE_OFFLOAD:enabled?'1':'0',
+    KVALAH_NATIVE_OFFLOAD:enabled?'1':'0',KVALAH_NATIVE_OFFLOAD_IPC:useIpc&&enabled?'1':'0',
     KVALAH_OFFLOAD_CONTEXT_TOKENS:'2048',
-    KVALAH_OFFLOAD_MAX_TOKENS:'192',
+    KVALAH_OFFLOAD_MAX_TOKENS:'192',KVALAH_OFFLOAD_CACHE_DRAFTS:useIpc?'1':'0',
     KVALAH_SECRET_DENY:'["offload-private-marker"]',
   },onReady:ready=>authorization=ready});
 }
@@ -150,10 +162,175 @@ async function connect(rootDir,enable='1',deny='["offload-private-marker"]'){
   const transport=new StdioClientTransport({command:path.resolve(mcp),args:['--workspace',rootDir],
     env:{PATH:'',KVALAH_NATIVE_OFFLOAD:enable,
       KVALAH_OFFLOAD_ENDPOINT:authorization.origin,KVALAH_OFFLOAD_TOKEN:authorization.token,
-      KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:deny},
+      KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:deny,
+      ...useIpc&&enable==='1'?{
+        KVALAH_NATIVE_OFFLOAD_IPC:'1',
+        KVALAH_OFFLOAD_IPC_ENDPOINT:authorization.offloadIpc.endpoint,
+        KVALAH_OFFLOAD_IPC_TOKEN:authorization.offloadIpc.workspaceToken,
+      }:{},
+    },
     stderr:'pipe'});
   await client.connect(transport);
   return client;
+}
+
+
+async function rawPeer({scope='workspace',token,workspace,protocol=1,allowed=true}={}){
+  const ipc=authorization.offloadIpc;
+  const socket=net.createConnection(ipc.endpoint);
+  const lines=createInterface({input:socket,crlfDelay:Infinity});
+  const iterator=lines[Symbol.asyncIterator]();
+  const receive=async()=>{
+    const timer=setTimeout(()=>socket.destroy(),5000);
+    try{
+      const frame=await iterator.next();
+      return frame.done?null:JSON.parse(frame.value);
+    }finally{clearTimeout(timer);}
+  };
+  try{
+    await once(socket,'connect');
+    const send=message=>socket.write(JSON.stringify(message)+'\n');
+    send({type:'hello',protocol,scope,token:token??ipc[scope+'Token'],
+      ...(scope==='workspace'?{workspace:workspace??ipc.workspaceBinding}:{})});
+    const welcome=await receive();
+    if(!allowed){
+      assert.equal(welcome,null);
+      socket.destroy();
+      return;
+    }
+    assert.equal(welcome?.type,'welcome');
+    assert.equal(welcome.scope,scope);
+    let id=0;
+    const queue=(method,args={},timeoutMs=5000)=>{
+      send({type:'call',id:++id,method,args,timeoutMs});
+      return id;
+    };
+    const call=async(method,args,timeout)=>{
+      const id=queue(method,args,timeout);
+      const result=await receive();
+      assert.equal(result?.id,id);
+      return result;
+    };
+    return {call,queue,receive,send,close:()=>socket.destroy()};
+  }catch(error){
+    socket.destroy();
+    throw error;
+  }
+}
+
+async function sharedChecks(){
+  const ipc=authorization.offloadIpc;
+  assert.notEqual(ipc.deviceToken,ipc.workspaceToken);
+  if(process.platform==='win32')assert.ok(ipc.endpoint.startsWith('\\\\.\\pipe\\kvalah-rust-'));
+  else {
+    assert.equal((await fs.lstat(ipc.endpoint)).isSocket(),true);
+    assert.equal((await fs.stat(path.dirname(ipc.endpoint))).mode&0o777,0o700);
+  }
+  await rawPeer({protocol:2,allowed:false});
+  await rawPeer({workspace:'0'.repeat(64),allowed:false});
+  await rawPeer({token:ipc.deviceToken,allowed:false});
+  await rawPeer({scope:'device',token:ipc.workspaceToken,allowed:false});
+
+  const peers=[];
+  try{
+    const a=await rawPeer();peers.push(a);
+    const b=await rawPeer();peers.push(b);
+    const device=await rawPeer({scope:'device'});peers.push(device);
+    const other=await rawPeer({scope:'device'});peers.push(other);
+    const method=(name,args)=>tool(name,args);
+    const status=ok(await method('kvalah_status',{}));
+    assert.equal(status.capabilities.computeService,true);
+    assert.equal(status.deterministic.ops.length,8);
+    const lookup={op:'search',pattern:'зелёный',glob:'факты.txt'};
+    const first=ok(await method('kvalah_compute',lookup));
+    const second=await a.call('compute',lookup);
+    assert.equal(second.ok,true);
+    const {ms: firstTime,...mcpResult}=first;
+    const {ms: secondTime,...ipcResult}=second.result;
+    assert.ok(Number.isFinite(firstTime)&&Number.isFinite(secondTime));
+    assert.deepEqual(ipcResult,mcpResult);
+
+    const privateData=await a.call('compute',{op:'hash',paths:['private.txt']});
+    assert.equal(privateData.result.files[0].error,'sensitive');
+    assert.equal(privateData.result.files[0].sha256,undefined);
+    assert.equal((await device.call('compute',lookup)).error.code,'PATH_DENIED');
+    assert.equal((await other.call('delegate',input)).error.code,'PATH_DENIED');
+    assert.equal((await device.call('status')).result.operations,undefined);
+    evidence.checks.ipcAuthenticationAndScope=true;
+
+    const lease=await device.call('lease',{ttlMs:5000});
+    assert.ok(lease.ok,lease.error?.code);
+    const leaseId=lease.result.lease;
+    assert.equal((await other.call('release',{lease:leaseId})).error.code,'PATH_DENIED');
+    // Existing CLI ownership takes the same lock as the Desktop.
+    const env={...process.env,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_TEST_ROOT:root,
+      KVALAH_RUST_DESKTOP_BINARY:desktop};
+    const held=JSON.parse(await fs.readFile(path.join(data,'resource-ownership.json'),'utf8'));
+    const rival=acquireLocalOwnership('offload',{env,signal:AbortSignal.timeout(8000)});
+    rival.catch(()=>{});
+    const blocked=await Promise.race([rival,sleep(250).then(()=>null)]);
+    if(blocked)await blocked.release();
+    assert.equal(blocked,null);
+    const release=await device.call('release',{lease:leaseId});
+    assert.equal(release.result.end,'released');
+    const next=await rival;
+    try{assert.ok(next.generation>held.generation);}finally{await next.release();}
+    evidence.checks.ipcDeviceLeaseOwnership=true;
+
+    const before=(await device.call('metrics')).result;
+    behavior='barrier';
+    const task={kind:'review',instruction:'Find the recorded fact',context:'世界 says зелёный'};
+    const aId=a.queue('delegate',task,10000);
+    await eventually(()=>releaseFixture,'provider reached the streaming barrier',5000);
+    const bId=b.queue('delegate',task,10000);
+    const httpSubscriber=app.turn({workspace:ipc.workspaceBinding,task,timeoutMs:10000},()=>{},'/api/offload/v1/delegate');
+    httpSubscriber.catch(()=>{});
+    await eventually(async()=> (await device.call('metrics')).result.deduplicated===before.deduplicated+2,'IPC and HTTP subscribers joined',5000);
+    assert.equal((await device.call('metrics')).result.activeJobs,1);
+    const cpu=await other.call('metrics');
+    assert.equal(cpu.ok,true);
+    assert.equal((await method('kvalah_compute',lookup)).isError??false,false);
+    a.send({type:'cancel',id:aId});
+    const cancelled=await a.receive();
+    assert.equal(cancelled.id,aId);
+    assert.equal(cancelled.error.code,'CANCELLED');
+    evidence.sharedCancellation={activeProviderCalls:activeCalls,metrics:(await device.call('metrics')).result};
+    assert.equal(activeCalls,1);
+    releaseFixture();
+    const completed=await b.receive();
+    assert.equal(completed.id,bId);
+    assert.equal(completed.result.summary,'Draft');
+    assert.equal((await httpSubscriber)[0].result.summary,'Draft');
+    assert.equal((await device.call('metrics')).result.deduplicated,before.deduplicated+2);
+    evidence.checks.ipcDeduplicationAndIndependentCancel=true;
+
+    const oversized=await rawPeer();peers.push(oversized);
+    oversized.send({type:'call',id:1,method:'compute',args:{text:'x'.repeat(262144)},timeoutMs:500});
+    assert.equal(await oversized.receive(),null);
+    evidence.checks.ipcOverlongFrameRejected=true;
+
+    const cachedTask={kind:'review',instruction:'Quote the inline source',context:'Cache source Ω'};
+    behavior='cache-fixture';
+    const fresh=ok(await invoke(cachedTask));
+    const generated=evidence.providerCalls;
+    const hit=ok(await invoke(cachedTask));
+    assert.equal(fresh.checks.quoteVerifiedFindings,1);
+    assert.equal(hit.cache.hit,true);
+    assert.deepEqual(hit.localTokens,{input:0,output:0,calls:0});
+    assert.equal(evidence.providerCalls,generated);
+    catalogDigest='2'.repeat(64);
+    const changed=ok(await invoke(cachedTask));
+    assert.equal(changed.cache,undefined);
+    assert.equal(evidence.providerCalls,generated+1);
+    behavior='cloud-model';
+    code(await invoke(cachedTask),'LOCAL_MODEL_UNAVAILABLE');
+    evidence.checks.ipcSafeDraftCache=true;
+  }finally{
+    releaseFixture?.();
+    releaseFixture=undefined;
+    behavior='normal';
+    for(const p of peers)p.close();
+  }
 }
 
 const tool=(name,args,options)=>activeClient.callTool({name,arguments:args},undefined,options);
@@ -223,6 +400,7 @@ try{
   behavior='normal';
   assert.equal(ok(await invoke(input)).findings[0].quoteVerified,true);
   evidence.checks.outputLimitReleasesOwner=true;
+  if(useIpc)await sharedChecks();
 
   const batch=ok(await tool('kvalah_batch',{tasks:[input,{...input,paths:['../escape.txt']},input]}));
   assert.deepEqual(batch.results.map(item=>item.ok),[true,false,true]);
@@ -299,8 +477,20 @@ try{
   assert.equal(evidence.providerCalls,hold);
   evidence.checks.cancellation={providerDisconnected:true,unknownOwnerFenced:true};
 
+  const previousIpc=authorization.offloadIpc;
   await activeClient.close();activeClient=null;
   await app.stop();app=null;
+  if(useIpc){
+    await start();
+    assert.notEqual(authorization.offloadIpc.endpoint,previousIpc.endpoint);
+    await rawPeer({token:previousIpc.workspaceToken,allowed:false});
+    activeClient=await connect(workspace);
+    code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+    assert.equal(evidence.providerCalls,hold);
+    await activeClient.close();activeClient=null;
+    await app.stop();app=null;
+    evidence.checks.ipcRestartRetainsFenceAndRotatesAuthority=true;
+  }
   data=path.join(root,'profile-stream-interruption');
   await fs.mkdir(data);
   await start();
