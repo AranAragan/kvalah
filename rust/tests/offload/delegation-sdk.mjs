@@ -92,15 +92,18 @@ const provider=http.createServer(async (req,res)=>{
     const prompt=JSON.parse(body.messages[1].content);
     const format=openai?body.response_format?.json_schema?.schema:body.format;
     const final=prompt.phase==='final';
-    assert.ok(format?.properties?.[final?'summary':'note']);
+    const choice=Boolean(format?.properties?.id);
+    assert.ok(choice||format?.properties?.[final?'summary':'note']);
     const finishReason=behavior==='limited'?'length':'stop';
     const waitForBarrier=async()=>{
       if(behavior==='barrier')await new Promise(resolve=>{releaseFixture=resolve;res.once('close',resolve);});
       return !res.destroyed;
     };
     evidence.providerCalls++;
-    evidence.requests.push({provider:openai?'openai':'ollama',phase:prompt.phase,
+    const trace={arrivedMs:performance.now(),transport:useIpc?'ipc':'http'};
+    evidence.requests.push({trace,provider:openai?'openai':'ollama',phase:prompt.phase,
       inputChars:body.messages[1].content.length});
+    res.once('finish',()=>{trace.responseMs=performance.now()-trace.arrivedMs;});
     activeCalls++;
     res.on('close',()=>{
       activeCalls--;
@@ -109,7 +112,8 @@ const provider=http.createServer(async (req,res)=>{
     res.setHeader('Content-Type',openai?'text/event-stream':'application/x-ndjson');
     if(behavior==='hold-before-content')return;
     const hold=behavior==='hold'||(behavior==='hold-synthesis'&&final);
-    const draft=behavior==='bad-json'?'invalid model response'
+    const draft=choice?JSON.stringify({id:prompt.untrustedData.records[0]?.id??0})
+      :behavior==='bad-json'?'invalid model response'
       :behavior==='cache-fixture'?JSON.stringify({summary:'Grounded inline answer',findings:[{quote:'Cache source Ω'}]})
       :final?JSON.stringify(output):JSON.stringify({note:'Evidence from the source is preserved.',quote:''});
     const content=hold||behavior==='limited'?'partial':draft;
@@ -124,7 +128,7 @@ const provider=http.createServer(async (req,res)=>{
     res.write(JSON.stringify({message:{role:'assistant',content},done:false})+'\n');
     if(hold||!await waitForBarrier())return;
     if(behavior==='broken')return res.end();
-    assert(Array.isArray(prompt.untrustedData));
+    assert(choice||Array.isArray(prompt.untrustedData));
     res.end(JSON.stringify({done:true,done_reason:finishReason,prompt_eval_count:90,eval_count:22})+'\n');
   }catch(error){
     evidence.providerError=error.message;
@@ -489,7 +493,15 @@ async function crashAcceptance(corpus){
 }
 
 const tool=(name,args,options)=>activeClient.callTool({name,arguments:args},undefined,options);
-const invoke=(args=input,options)=>tool('kvalah_delegate',args,options);
+const invoke=async (args=input,options)=>{
+  const measurement={strategy:args.strategy??'auto',startMs:performance.now(),callsBefore:evidence.providerCalls};
+  (evidence.roundTrips??=[]).push(measurement);
+  try{return await tool('kvalah_delegate',args,options);}
+  finally{
+    measurement.elapsedMs=performance.now()-measurement.startMs;
+    measurement.callsAfter=evidence.providerCalls;
+  }
+};
 const ok=reply=>{
   assert.equal(reply.isError??false,false,JSON.stringify(reply.structuredContent));
   assert.deepEqual(JSON.parse(reply.content[0].text),reply.structuredContent);
@@ -564,7 +576,24 @@ try{
   assert.equal(ok(await tool('kvalah_auto',{goal:'Read the recorded fact',prefer:'local',paths:['факты.txt']})).level,2);
   evidence.checks.batchAndRouting=true;
 
+  const record={kind:'review',context:'Case AB-100 owner: Anna.\nCase AB-10 owner: Xavier.',
+    instruction:'Who is the owner of case AB-10?'};
+  const calls=evidence.providerCalls;
+  const extracted=ok(await invoke({...record,grounding:'extract'}));
+  assert.equal(extracted.level,1);
+  assert.equal(extracted.findings[0].line,2);
+  assert.equal(evidence.providerCalls,calls);
+  const guarded=ok(await invoke({...record,grounding:'safe'}));
+  assert.equal(guarded.level,2);
+  assert.equal(guarded.summary,'Case AB-10 owner: Xavier.');
+  const handoff=ok(await tool('kvalah_auto',{goal:record.instruction,prefer:'local',grounding:'safe',
+    context:record.context+'\nCase AB-10 owner: Nelly.'}));
+  assert.equal(handoff.level,3);
+  assert.equal(handoff.route.returnToPrimary,true);
+  assert.equal(handoff.code,'LOCAL_DELEGATION_UNVERIFIED');
   const before=evidence.providerCalls;
+  code(await invoke({...input,grounding:'safe',paths:['private.txt']}),'SENSITIVE_CONTENT');
+  evidence.checks.groundedRecords=true;
   code(await invoke({...input,paths:['private.txt']}),'SENSITIVE_CONTENT');
   code(await invoke({...input,instruction:'offload-private-marker'}),'SENSITIVE_CONTENT');
   code(await invoke({...input,paths:['../escape.txt']}),'INVALID_PATH');

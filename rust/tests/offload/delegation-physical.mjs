@@ -28,7 +28,44 @@ async function sha(file){
   for await(const bytes of createReadStream(file))hash.update(bytes);
   return hash.digest('hex');
 }
-const modelSha='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
+// Child-only measurements. Never sample or attribute unrelated servers.
+function observeProcess(child) {
+  assert.ok(Number.isSafeInteger(child.pid)&&child.pid>0);
+  const win=process.platform==='win32';
+  const command=win?'powershell.exe':'/bin/sh';
+  const args=win?['-NoProfile','-NonInteractive','-Command',
+    '$p=Get-Process -Id '+child.pid+' -ErrorAction Stop; while(-not $p.HasExited){'+
+    '$p.Refresh(); Write-Output ("{0} {1}" -f $p.PeakWorkingSet64,([long]$p.TotalProcessorTime.TotalMilliseconds));'+
+    'Start-Sleep -Milliseconds 500}']:['-c',
+    'while /bin/ps -p '+child.pid+' -o rss=,time= 2>/dev/null; do /bin/sleep 1; done'];
+  const sampler=spawn(command,args,{windowsHide:true,stdio:['ignore','pipe','ignore']});
+  sampler.on('error',()=>{});
+  const stopped=once(sampler,'close').catch(()=>{});
+  const sample={pid:child.pid,samples:0,peakBytes:0,observedCpuMs:0,source:win?'PeakWorkingSet64':'sampled rss'};
+  let partial='';
+  sampler.stdout.setEncoding('utf8').on('data',data=>{
+    const lines=(partial+data).split(/\r?\n/);
+    partial=lines.pop();
+    for(const line of lines){
+      const [rss,time]=line.trim().split(/\s+/);
+      const ms=win?Number(time):time?.split(':').reduce((a,b)=>a*60+Number(b),0)*1000;
+      if(!(Number(rss)>0&&Number.isFinite(ms)))continue;
+      sample.peakBytes=Math.max(sample.peakBytes,Number(rss)*(win?1:1024));
+      sample.observedCpuMs=Math.max(sample.observedCpuMs,Math.round(ms));
+      sample.samples++;
+    }
+  });
+  return async()=>{
+    if(sampler.exitCode===null)sampler.kill();
+    await stopped;
+    if(sample.samples){record.processPeakRss=sample.peakBytes;record.providerProcess=sample;}
+  };
+}
+let finishObservation;
+const comparison=process.env.KVALAH_OFFLOAD_COMPARISON==='1';
+const series=process.env.KVALAH_OFFLOAD_QA_CORPUS;
+const larger=process.env.KVALAH_OFFLOAD_QA_MODEL==='1.5B';
+const modelSha=larger?'6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e':'74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
 function hostMemory(){
   if(process.platform!=='darwin')return {source:'os.freemem',availableBytes:os.freemem()};
   const pressure=()=>Number(execFileSync('/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level'],{encoding:'utf8',timeout:2000}).trim());
@@ -48,13 +85,19 @@ function hostMemory(){
   return {source:'mach-vm-stat',before,after,normal,availableBytes:page*(free+(normal?Math.max(0,filePages-speculative):0))};
 }
 const corpusFile=new URL('./pr11-corpus.json',import.meta.url);
-const preregistered=process.env.KVALAH_OFFLOAD_QA_CORPUS==='1';
-const corpus=preregistered?materializeCorpus(JSON.parse(await fs.readFile(corpusFile,'utf8'))):null;
+const challenge=series==='holdout' ? (await import('./pr11-holdout.mjs')).holdout() : null;
+const challengeSha=challenge && createHash('sha256').update(JSON.stringify(challenge)).digest('hex');
+const corpus=challenge ? materializeCorpus(challenge)
+  :series==='1'?materializeCorpus(JSON.parse(await fs.readFile(corpusFile,'utf8'))):null;
+const modes=comparison?['rust','node','extract','evidence','safe']:['rust','node'];
+if (comparison) assert.ok(corpus && process.env.KVALAH_OFFLOAD_TEST_IPC==='1');
 const memory=hostMemory();
 const free=memory.availableBytes;
 const record={
   status:'FAIL',source:process.env.KVALAH_TEST_SHA??null,platform:process.platform,arch:process.arch,
-  kind:'physical CPU llama.cpp and Qwen2.5 0.5B with a synthetic information extraction corpus',
+  kind:'physical CPU llama.cpp with a synthetic information extraction corpus',
+  modelId:larger?'Qwen2.5-1.5B-Instruct':'Qwen2.5-0.5B-Instruct', quantization:'Q4_K_M',
+  placement:'CPU', comparison, modes,
   cloudTelemetry:'NOT_MEASURED',energy:'NOT_MEASURED',processPeakRss:'NOT_MEASURED',
   memoryBeforeBytes:free,hostMemoryBefore:memory,attempts:[],
   baseline:'Unmodified Node Offload with the same local model, task, corpus and configured budget.',
@@ -71,7 +114,7 @@ record.transport=shared?'native-ipc':'native-http';
 const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
 if(corpus){
   assert.equal(repeats,1);
-  record.protocol={id:corpus.id,corpusSha256:await sha(corpusFile),
+  record.protocol={id:corpus.id,corpusSha256:challengeSha??await sha(corpusFile),
     judgeSha256:await sha(new URL('./pr11-quality.mjs',import.meta.url)),
     harnessSha256:await sha(new URL(import.meta.url)),minimumOverall:corpus.minimumOverall,
     minimumPerStrategy:corpus.minimumPerStrategy,context,outputTokens:output,pairOrdering:'alternate-by-manifest-index'};
@@ -114,6 +157,7 @@ async function observeProvider(endpoint){
     }
     const bytes=Buffer.concat(body);
     const destination=new URL(incoming.url,endpoint);
+    const requestAt=performance.now();
     const upstream=request(destination,{method:incoming.method,headers:{
       ...(incoming.headers['content-type']?{'content-type':incoming.headers['content-type']} : {}),
       'content-length':size,
@@ -122,8 +166,11 @@ async function observeProvider(endpoint){
       const recorded=[];
       let recordedLength=0;
       const observe=trace&&incoming.url==='/v1/chat/completions';
+      let firstContentAt=null;
+      let providerTimings;
       if(observe){
         response.on('data',block=>{
+          if(firstContentAt===null && /"content"\s*:\s*"[^"]/.test(block.toString('utf8')))firstContentAt=performance.now();
           if(recordedLength+block.length<=limit)recorded.push(block);
           recordedLength+=block.length;
         });
@@ -136,6 +183,7 @@ async function observeProvider(endpoint){
             if(!line.startsWith('data:')||line.slice(5).trim()==='[DONE]')continue;
             try{
               const chunk=JSON.parse(line.slice(5));
+              providerTimings=chunk.timings??providerTimings;
               const choice=chunk.choices?.[0];
               if(choice?.delta?.content)content.push(choice.delta.content);
               reason=choice?.finish_reason??reason;
@@ -147,7 +195,11 @@ async function observeProvider(endpoint){
           let json=null;
           const generated=content.join('');
           try{json=JSON.parse(generated);}catch{ /* Map calls can return free text. */ }
-          trace.push({status:response.statusCode,maxTokens:sent.max_tokens,responseFormat:sent.response_format?.type??null,
+          let stage;
+          try {stage=JSON.parse(sent.messages.at(-1).content).phase;} catch {stage='unknown';}
+          trace.push({status:response.statusCode,stage,requestBodyBytes:bytes.length,responseBodyBytes:recordedLength,
+            requestMs:performance.now()-requestAt,ttftMs:firstContentAt===null?null:firstContentAt-requestAt,
+            providerTimings,maxTokens:sent.max_tokens,responseFormat:sent.response_format?.type??null,
             finishReason:reason,promptTokens,completionTokens,cachedTokens,temperature:sent.temperature??null,
             seed:sent.seed??null,model:sent.model??null,jsonValid:json!==null,output:generated,
             wireTruncated:recordedLength>limit});
@@ -189,6 +241,8 @@ async function invoke(which, test, oracle, perf, trial) {
   const input={kind:test.kind??(test.id==='ordered-log'?'logs':'review'),instruction:test.instruction,
     paths:sources.map(source=>source.path),strategy:test.strategy,...(test.query?{query:test.query}:{}),
     ...(test.tailBytes?{tailBytes:test.tailBytes}:{})};
+  const native=which!=='node';
+  if(native && which!=='rust')input.grounding=which;
   const text=sources.map(source=>source.text).join('');
   const start=performance.now();
   const samples=[];
@@ -200,17 +254,29 @@ async function invoke(which, test, oracle, perf, trial) {
     sources:sources.map(({path,text})=>({path,sha256:createHash('sha256').update(text).digest('hex'),
       bytes:Buffer.byteLength(text)})),...(test.expected?{expected:test.expected}:{})};
   try{
-    const result=which==='rust'
+    const result=native
       ? await client.callTool({name:'kvalah_delegate',arguments:input},undefined,{timeout:120000})
       : await oracle.delegate(input);
     if(result.isError)throw Object.assign(Error('Native tool rejection'),{code:result.structuredContent?.error?.code});
-    const value=which==='rust'?result.structuredContent:result;
+    const value=native?result.structuredContent:result;
     assert.ok(value?.summary);
-    const onWire=JSON.stringify(which==='rust'?result:value);
+    const onWire=JSON.stringify(native?result:value);
+    const gradeStarted=performance.now();
     const resultChecks=corpus?judgeAttempt(test,value):judgeOriginal(test,value);
+    if(comparison){
+      const abstained=value.code==='LOCAL_DELEGATION_UNVERIFIED'||value.level===3;
+      const literal=test.expected.outcome==='answer'
+        ? value.summary.trim()===test.expected.quote && value.findings?.length===1
+        : value.checks?.outputAssessment==='bounded-field-search' && value.coverage?.searchComplete===true;
+      const accepted=!abstained && resultChecks.passed && literal;
+      attempt.secondary={abstained,accepted,literal,unsafe:!abstained&&(
+        resultChecks.fabricatedCitations>0 || (['safe','extract'].includes(which)&&!accepted))};
+      if(abstained)assert.equal(resultChecks.passed,false,'A handoff may never count as a solution');
+    }
+    attempt.judgeMs=performance.now()-gradeStarted;
     Object.assign(attempt,{status:'completed',...resultChecks,wallMs:Math.round((performance.now()-start)*100)/100,
       coverage:value.coverage?.sourceCoverage,tokens:value.localTokens,
-      providerTimings:which==='rust'?value.providerCalls:samples,
+      providerTimings:native?value.providerCalls:samples,
       estimated:{rawSourceInput:heuristicTokens(text),mcpArguments:heuristicTokens(JSON.stringify(input)),
         toolResponse:heuristicTokens(onWire)},response:value});
   }catch(error){
@@ -229,6 +295,12 @@ try{
     record.blocker='The CPU lab requires normal memory pressure and at least 2.5 GiB of available memory.';
   }else{
     const actualModel=await sha(weights);
+    const modelSize=(await fs.stat(weights)).size;
+    record.preflight={modelSize,requiredBytes:modelSize+2*1024**3+768*1024**2};
+    if(free<record.preflight.requiredBytes){
+      record.status='BLOCKED';
+      throw Error('Insufficient memory for the model plus KV, provider and system reserve');
+    }
     assert.equal(actualModel,modelSha,'The official model digest differs');
     record.modelSha256=actualModel;
     record.engineSha256=await sha(engine);
@@ -249,6 +321,7 @@ try{
       '-c',String(context),'-ngl','0','-np','1','-t','2','--alias',alias,'--jinja'],
       {env:{...process.env,CUDA_VISIBLE_DEVICES:'-1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
     childExit=once(child,'exit');
+    if(comparison)finishObservation=observeProcess(child);
     childExit.catch(()=>{});
     const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
     child.stderr.on('data',retain);
@@ -256,6 +329,7 @@ try{
     const version=spawnSync(engine,['--version'],{encoding:'utf8',timeout:5000});
     assert.equal(version.status,0,'Could not identify the pinned engine');
     record.engineVersion=(version.stdout+version.stderr).trim();
+    if(comparison)assert.match(record.engineVersion,/\b12651\b/);
     record.nodeVersion=process.version;
     const deadline=performance.now()+25000;
     let healthy=false;
@@ -309,18 +383,38 @@ try{
     const oracle=createOffload({provider,model:alias,ctxTokens:context,maxTokens:output,
       readFiles:createFileReader({root:ws}),policy:createPolicy({mode:'block'}),perf,temperature:0,
       scheduler:{async run(call){return {value:await call(provider,alias,{id:'physical-cpu'})};}}});
+    const sampleStart=performance.now();
+    const usageStart=process.cpuUsage();
     for(let trial=1;trial<=repeats;trial++){
       for(const [index,test] of cases.entries()){
-        for(const which of (index+trial)%2===1?['rust','node']:['node','rust']){
+        const pair=(index+trial)%2===1?['rust','node']:['node','rust'];
+        for(const which of [...pair,...modes.slice(2)]){
           await invoke(which,test,oracle,perf,trial);
+          if(['RESOURCE_DENIED','RESOURCE_QUIESCENCE_UNCONFIRMED','LOCAL_MODEL_INTERRUPTED'].includes(record.attempts.at(-1).code)){
+            record.status='BLOCKED';
+            throw Error('Hardware admission or provider completion proof lost during the series');
+          }
         }
       }
     }
+    record.harnessCpuUs=process.cpuUsage(usageStart);
+    record.seriesMs=performance.now()-sampleStart;
     record.quality={rust:record.attempts.filter(a=>a.implementation==='rust'&&a.passed).length,
       node:record.attempts.filter(a=>a.implementation==='node'&&a.passed).length,
       expected:cases.length*repeats};
-    if(corpus)record.independentQuality=Object.fromEntries(['rust','node'].map(which=>[which,judgeSeries(corpus,record.attempts,which)]));
-    const passed=corpus?record.independentQuality.rust.thresholdPassed:record.quality.rust===record.quality.expected;
+    if(corpus)record.independentQuality=Object.fromEntries(modes.map(which=>[which,judgeSeries(corpus,record.attempts,which)]));
+    if(comparison){
+      for(const mode of modes){
+        const completed=record.attempts.filter(a=>a.implementation===mode && a.status==='completed');
+        const abstained=completed.filter(a=>a.secondary.abstained).length;
+        const correct=completed.filter(a=>a.secondary.accepted).length;
+        const accepted=completed.length-abstained;
+        record.independentQuality[mode].secondary={correct,incorrectOrUnproven:accepted-correct,abstained,
+          errors:cases.length-completed.length,unsafe:completed.filter(a=>a.secondary.unsafe).length,
+          precision:accepted?correct/accepted:null,safelyDelegated:correct/cases.length};
+      }
+    }
+    const passed=corpus?record.independentQuality[comparison?'safe':'rust'].thresholdPassed:record.quality.rust===record.quality.expected;
     record.status=passed?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
       ?'PARTIAL':'BLOCKED';
   }
@@ -340,6 +434,7 @@ try{
     child.kill();
     await childExit.catch(()=>{});
   }
+  await finishObservation?.();
   record.engineLog=engineLog.replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]');
   await fs.writeFile(report,JSON.stringify(record,null,2)+'\n');
   const resolved=await fs.realpath(root);
