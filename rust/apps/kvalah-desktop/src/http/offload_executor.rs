@@ -135,6 +135,7 @@ impl Work {
 }
 
 struct Pending {
+    submitted: Instant,
     job: WorkId,
     lane: Lane,
     result: oneshot::Sender<Result<Value>>,
@@ -285,6 +286,7 @@ impl Executor {
         state.pending.insert(
             subscriber,
             Pending {
+                submitted: now,
                 job: id,
                 lane,
                 result,
@@ -349,6 +351,16 @@ impl Executor {
                     state.events(events);
                     if let Some(work) = work {
                         let stop = app.shutdown.child_token();
+                        if std::env::var("KVALAH_OWNERSHIP_TRACE").as_deref() == Ok("1")
+                            && let Some(start) = state
+                                .pending
+                                .values()
+                                .filter(|p| p.job == work.id)
+                                .map(|p| p.submitted)
+                                .min()
+                        {
+                            offload::elapsed("oldest_pending_wait", start);
+                        }
                         state.running.insert(work.id, stop.clone());
                         let app = app.clone();
                         jobs.spawn(async move { (work.id, work.input.run(app, stop).await) });

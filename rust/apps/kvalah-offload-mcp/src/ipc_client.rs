@@ -41,6 +41,7 @@ impl LocalClient {
     }
 
     async fn open(&self, workspace: &Workspace) -> Result<Session> {
+        let start = std::time::Instant::now();
         let stream = connect_shared(&self.endpoint)
             .await
             .map_err(|_| Failure::ModelUnavailable)?;
@@ -67,6 +68,7 @@ impl LocalClient {
                 && reply["clientId"].is_u64()
         })
         .ok_or(Error::DeniedPath)?;
+        crate::delegated::elapsed("ipc_connect_and_hello", start);
         Ok(Session { stream, next: 0 })
     }
 

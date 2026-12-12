@@ -154,3 +154,7 @@ Since 875cbb8 both MSI Desktop transports passed the SDK suite. Large Windows in
 ### 03.3 · test(offload): instrument cold CUDA startup and bounded new study modes
 
 MSI dcc5e88 release: first graph times 17.266 and 12.765 s serial, 7.857 and 7.635 s with bounded reads. Path and identity checks dominate. The 5k stress exceeds the AST capacity. A separate 640-file test gave 640 warm hits and a graph hit. Cold CUDA telemetry keeps the same 25 s gate. Next run the frozen development selection study and compare ROG.
+
+### 03.3 · fix(offload): bound implicit file drafts and trace admission through completion
+
+A 7700-byte paths-only request passed routing but could exhaust the map budget on a small context. The implicit file router may now select a marked partial draft before calling the provider. Explicit strategies keep their bounds. HTTP and IPC SDK checks passed, including six exact lookups with zero model calls. Redacted contention diagnostics distinguish owner kind, generation and completion when observed. Prior hosted failures remain open.

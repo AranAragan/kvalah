@@ -19,6 +19,15 @@ use std::{
 const RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TASKS: usize = 4;
 
+pub(crate) fn elapsed(stage: &'static str, start: std::time::Instant) {
+    if env::var("KVALAH_OFFLOAD_STAGE_TIMES").as_deref() == Ok("1") {
+        eprintln!(
+            "bridge_ns {}",
+            json!({"stage":stage,"ns":start.elapsed().as_nanos()})
+        );
+    }
+}
+
 pub(crate) struct Bridge {
     transport: Transport,
     runtime: tokio::runtime::Runtime,
@@ -153,6 +162,7 @@ impl Http {
     }
 
     async fn exchange(&self, input: Value) -> Result<Value> {
+        let sending = std::time::Instant::now();
         let mut response = self
             .http
             .post(&self.url)
@@ -162,6 +172,8 @@ impl Http {
             .send()
             .await
             .map_err(|_| Failure::ModelUnavailable)?;
+        elapsed("http_headers", sending);
+        let headers = std::time::Instant::now();
         if response.status().is_client_error() || response.status().is_server_error() {
             let status = response.status().as_u16();
             return match status {
@@ -190,6 +202,7 @@ impl Http {
             }
             body.extend_from_slice(&bytes);
         }
+        elapsed("http_body", headers);
         let terminal: Value =
             serde_json::from_slice(&body).map_err(|_| Failure::ModelInterrupted)?;
         if terminal["type"] == "error" {
@@ -436,6 +449,9 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
             "Less than 6000 unread UTF-8 bytes for local generation.",
         )));
     }
+    if !extract && explicit.is_none() && files > 0 && !prefer_local {
+        task["strategy"] = json!("auto-files");
+    }
     // Submit even CPU-only record work through the authenticated Desktop. No
     // preflight data is returned as a substitute for its workspace grant.
     let answer = match bridge.request(work, task, control) {
@@ -455,6 +471,11 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
                 }else{"Unread input meets the local generation budget."}});
             }
             if outcome == "unverified-draft" || outcome == "literal-quote" {
+                if result["coverage"]["complete"] == false {
+                    result["route"]["partial"] = json!(true);
+                    result["route"]["reason"] =
+                        json!("Partial source coverage. Verify against the omitted ranges.");
+                }
                 result["code"] = json!("LOCAL_DELEGATION_UNVERIFIED");
                 result["requiresVerification"] = json!(true);
                 result["route"]["returnToPrimary"] = json!(true);

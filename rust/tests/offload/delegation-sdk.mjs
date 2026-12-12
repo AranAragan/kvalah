@@ -157,7 +157,7 @@ async function start({lowMemory=false,enabled=true,fixture=true}={}){
     provider:'ollama',ollamaUrl:providerUrl,model,
   }));
   app=await startNative(desktop,{data,env:{
-    KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',
+    KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',KVALAH_OWNERSHIP_TRACE:'1',
     KVALAH_NATIVE_OFFLOAD:enabled?'1':'0',KVALAH_NATIVE_OFFLOAD_IPC:useIpc&&enabled?'1':'0',
     KVALAH_OFFLOAD_CONTEXT_TOKENS:'2048',
     KVALAH_OFFLOAD_MAX_TOKENS:'192',KVALAH_OFFLOAD_CACHE_DRAFTS:useIpc?'1':'0',
@@ -168,7 +168,7 @@ async function start({lowMemory=false,enabled=true,fixture=true}={}){
 async function connect(rootDir,enable='1',deny='["offload-private-marker"]'){
   const client=new Client({name:'native-offload-llm-fixture',version:'1.0.0'});
   const transport=new StdioClientTransport({command:path.resolve(mcp),args:['--workspace',rootDir],
-    env:{PATH:'',KVALAH_NATIVE_OFFLOAD:enable,
+    env:{PATH:'',KVALAH_NATIVE_OFFLOAD:enable,KVALAH_OFFLOAD_STAGE_TIMES:'1',
       KVALAH_OFFLOAD_ENDPOINT:authorization.origin,KVALAH_OFFLOAD_TOKEN:authorization.token,
       KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:deny,
       ...useIpc&&enable==='1'?{
@@ -178,6 +178,16 @@ async function connect(rootDir,enable='1',deny='["offload-private-marker"]'){
       }:{},
     },
     stderr:'pipe'});
+  let pending='';
+  transport.stderr.on('data',chunk=>{
+    const lines=(pending+chunk).split('\n');
+    pending=lines.pop().slice(-4096);
+    for(const line of lines)if(line.startsWith('bridge_ns ')){
+      const {stage,ns}=JSON.parse(line.slice(10));
+      if(Number.isFinite(ns)&&['http_headers','http_body','ipc_connect_and_hello'].includes(stage))
+        (evidence.transportNs??=[]).push({stage,ns});
+    }
+  });
   await client.connect(transport);
   return client;
 }
@@ -492,6 +502,16 @@ async function crashAcceptance(corpus){
   await app.stop();app=null;
 }
 
+function stageLog(){
+  const rows=[];
+  for(const line of app?.log()?.split('\n')??[]){
+    try{
+      const row=JSON.parse(line);
+      if(['ownership_observation','offload_stage'].includes(row.event))rows.push(row);
+    }catch{/* partial diagnostic */}
+  }
+  return rows;
+}
 const tool=(name,args,options)=>activeClient.callTool({name,arguments:args},undefined,options);
 const invoke=async (args=input,options)=>{
   const measurement={strategy:args.strategy??'auto',startMs:performance.now(),callsBefore:evidence.providerCalls};
@@ -500,6 +520,7 @@ const invoke=async (args=input,options)=>{
   finally{
     measurement.elapsedMs=performance.now()-measurement.startMs;
     measurement.callsAfter=evidence.providerCalls;
+    evidence.stages=stageLog();
   }
 };
 const ok=reply=>{
@@ -596,9 +617,43 @@ try{
   assert.equal(handoff.level,3);
   assert.equal(handoff.route.returnToPrimary,true);
   assert.equal(handoff.code,'LOCAL_DELEGATION_UNVERIFIED');
-  const before=evidence.providerCalls;
+  const beforeSensitive=evidence.providerCalls;
   code(await invoke({...input,grounding:'safe',paths:['private.txt']}),'SENSITIVE_CONTENT');
+  assert.equal(evidence.providerCalls,beforeSensitive);
   evidence.checks.groundedRecords=true;
+  const logs='Routine event with no new details.\n'.repeat(220);
+  await fs.writeFile(path.join(workspace,'fresh.log'),logs);
+  const readyCalls=evidence.providerCalls;
+  const pathsOnly=ok(await tool('kvalah_auto',{goal:'Summarize the logs',paths:['fresh.log']}));
+  assert.equal(pathsOnly.route.outcome,'unverified-draft');
+  assert.equal(pathsOnly.code,'LOCAL_DELEGATION_UNVERIFIED');
+  assert.equal(pathsOnly.route.unreadBytes,Buffer.byteLength(logs));
+  assert.equal(pathsOnly.coverage.complete,false);
+  assert.equal(pathsOnly.route.partial,true);
+  assert.ok(evidence.providerCalls>readyCalls);
+  evidence.checks.pathsOnly={bytes:pathsOnly.route.unreadBytes,calls:evidence.providerCalls-readyCalls};
+  const current=evidence.providerCalls;
+  const known=ok(await tool('kvalah_auto',{goal:'Summarize the logs',paths:['fresh.log'],alreadyRead:['./fresh.log']}));
+  assert.equal(known.level,3);
+  const count=ok(await tool('kvalah_auto',{goal:'hash',prefer:'local',paths:['fresh.log']}));
+  assert.equal(count.route.level,1);
+  const lookups=[];
+  for(const field of ['owner','priority','capacity','material','color','version']){
+    const filename='entry-'+field+'.txt';
+    await fs.writeFile(path.join(workspace,filename),'Record AL-119 '+field+': example.\n');
+    const goal='What is the '+field+' of record AL-119?';
+    const called=evidence.providerCalls;
+    const result=ok(await tool('kvalah_auto',{goal,paths:[filename]}));
+    assert.equal(result.route.execution,'deterministic');
+    assert.equal(result.level,1);
+    assert.equal(evidence.providerCalls,called);
+    const model=ok(await invoke({kind:'review',instruction:goal,paths:[filename],grounding:'safe'}));
+    assert.equal(model.summary,result.summary);
+    lookups.push({field,autoCalls:0,explicitSafeCalls:evidence.providerCalls-called});
+  }
+  assert.equal(evidence.providerCalls-current,6);
+  evidence.checks.syntheticLookupPairs=lookups;
+  const before=evidence.providerCalls;
   code(await invoke({...input,paths:['private.txt']}),'SENSITIVE_CONTENT');
   code(await invoke({...input,instruction:'offload-private-marker'}),'SENSITIVE_CONTENT');
   code(await invoke({...input,paths:['../escape.txt']}),'INVALID_PATH');
@@ -709,6 +764,7 @@ try{
   evidence.status='PASS';
 }catch(error){
   evidence.failure=error.message;
+  evidence.failureStages=stageLog();
   throw error;
 }finally{
   await activeClient?.close();

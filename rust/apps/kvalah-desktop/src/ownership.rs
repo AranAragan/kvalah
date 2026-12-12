@@ -90,6 +90,22 @@ impl RetainedExecution {
     }
 }
 
+// Diagnostics never grant ownership. A contended read is explicitly a
+// post-failure observation: the owner may have changed while we sampled it.
+fn fence_event(phase: &str, request: Option<Workload>, fence: Option<&Fence>) -> Value {
+    let terminal = fence
+        .and_then(|f| f.provider_dispatch)
+        .map(|d| matches!(d, DispatchEvidence::Terminal));
+    json!({"event":"ownership_observation","phase":phase,"request":request,
+       "generation":fence.map(|f|f.generation),"owner":fence.and_then(|f|f.owner),
+       "workerLanes":fence.and_then(|f|f.worker_lanes),"providerTerminal":terminal,
+       "unixMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|v|v.as_millis())})
+}
+
+fn observing() -> bool {
+    std::env::var("KVALAH_OWNERSHIP_TRACE").as_deref() == Ok("1")
+}
+
 pub struct Lease {
     directory: Directory,
     _lock: std::fs::File,
@@ -130,10 +146,25 @@ impl Lease {
         let lock = directory
             .lock_file(".resource-lock")
             .map_err(io::Error::other)?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "RESOURCE_BUSY"),
-            TryLockError::Error(error) => error,
-        })?;
+        if let Err(error) = lock.try_lock() {
+            if observing() {
+                let phase = if matches!(error, TryLockError::WouldBlock) {
+                    "busy_snapshot"
+                } else {
+                    "lock_error"
+                };
+                eprintln!(
+                    "{}",
+                    fence_event(phase, Some(workload), load(&directory).ok().as_ref())
+                );
+            }
+            return Err(match error {
+                TryLockError::WouldBlock => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "RESOURCE_BUSY")
+                }
+                TryLockError::Error(error) => error,
+            });
+        }
         let mut fence = load(&directory)?;
         if let Some(previous) = reconciled {
             if retained(&fence) != Some(previous) {
@@ -141,7 +172,14 @@ impl Lease {
             }
             fence.recovered_generation = Some(previous.generation);
         } else {
-            reconcile_local_transfer(&mut fence)?;
+            reconcile_local_transfer(&mut fence).inspect_err(|_| {
+                if observing() {
+                    eprintln!(
+                        "{}",
+                        fence_event("reconciliation_failed", Some(workload), Some(&fence))
+                    );
+                }
+            })?;
         }
         fence.generation = fence
             .generation
@@ -457,7 +495,16 @@ fn load(dir: &Directory) -> io::Result<Fence> {
 
 fn write(dir: &Directory, fence: &Fence) -> io::Result<()> {
     dir.replace("resource-ownership.json", &serde_json::to_vec(fence)?)
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    if observing() {
+        let phase = if fence.owner.is_none() {
+            "quiescent_persisted"
+        } else {
+            "fence_persisted"
+        };
+        eprintln!("{}", fence_event(phase, None, Some(fence)));
+    }
+    Ok(())
 }
 
 fn send(value: Value) -> io::Result<()> {
@@ -652,4 +699,26 @@ mod tests {
             "RESOURCE_QUIESCENCE_UNCONFIRMED"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn evaluation_contention_keeps_the_live_generation_and_distinguishes_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Lease::take(dir.path(), Workload::RuntimeProbe).unwrap();
+    let first = owner.fence.generation;
+    let conflict = Lease::take(dir.path(), Workload::Evaluation).err().unwrap();
+    assert_eq!(conflict.kind(), io::ErrorKind::WouldBlock);
+    let observed = load(&owner.directory).unwrap();
+    let event = fence_event("busy_snapshot", Some(Workload::Evaluation), Some(&observed));
+    assert_eq!(event["owner"], json!(Workload::RuntimeProbe));
+    assert_eq!(event["generation"], first);
+    assert_eq!(event["providerTerminal"], Value::Null);
+    assert!(!event.to_string().contains("pid"));
+    owner.quiesced().unwrap();
+    let second = Lease::take(dir.path(), Workload::Evaluation).unwrap();
+    assert!(second.fence.generation > first);
+    drop(second);
+    let denied = Lease::take(dir.path(), Workload::Evaluation).err().unwrap();
+    assert_eq!(denied.to_string(), "RESOURCE_QUIESCENCE_UNCONFIRMED");
 }

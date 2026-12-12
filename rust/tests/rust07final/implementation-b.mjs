@@ -52,8 +52,17 @@ function runPython(args, input) {
   return result.stdout;
 }
 
+function captureOwnership(){
+  for(const line of app?.log()?.split('\n')??[]){
+    if(!line.includes('ownership_observation'))continue;
+    try{
+      const row=JSON.parse(line);
+      if(row.event==='ownership_observation')(evidence.ownership??=[]).push(row);
+    }catch{ /* ignore partial lines */ }
+  }
+}
 async function start() {
-  app = await startNative(desktop, {data, env: {KVALAH_NATIVE_COMPUTE_FIXTURE:'1', CUDA_VISIBLE_DEVICES:'-1'}});
+  app = await startNative(desktop, {data, env: {KVALAH_NATIVE_COMPUTE_FIXTURE:'1', CUDA_VISIBLE_DEVICES:'-1',KVALAH_OWNERSHIP_TRACE:'1'}});
 }
 
 function legacyArchive() {
@@ -266,6 +275,7 @@ try {
   await post('legacy/import',{file:'relative.zip'},{code:'INVALID_SCHEMA'});
   await Promise.all(workers.map(worker => worker.stop()));
   workers.length = 0;
+  captureOwnership();
   await app.stop();
   app = null;
   await start();
@@ -280,7 +290,7 @@ try {
   delete evidence.last_experiment;
 } catch (error) {
   evidence.error = String(error.stack || error);
-  evidence.desktop_log = app?.log();
+  captureOwnership();
   throw error;
 } finally {
   await fs.writeFile(evidencePath,JSON.stringify(evidence,null,2)+'\n');

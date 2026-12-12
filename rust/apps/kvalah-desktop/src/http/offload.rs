@@ -23,6 +23,15 @@ use std::{
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn elapsed(stage: &'static str, start: Instant) {
+    if std::env::var("KVALAH_OWNERSHIP_TRACE").as_deref() == Ok("1") {
+        eprintln!(
+            "{}",
+            json!({"event":"offload_stage","stage":stage,"micros":start.elapsed().as_micros()})
+        );
+    }
+}
+
 const ENABLED: &str = "KVALAH_NATIVE_OFFLOAD";
 const REQUEST_LIMIT: usize = 256 * 1024;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
@@ -152,6 +161,7 @@ pub(super) async fn delegate(
     let (sender, events) = mpsc::channel(2);
     let request_stop = stop.clone();
     tokio::spawn(async move {
+        let started = Instant::now();
         let _slot = slot;
         let result = if let Some(executor) = &app.offload_executor {
             let subscriber = Subscriber {
@@ -176,6 +186,7 @@ pub(super) async fn delegate(
             Err(error) => json!({"type":"error","code":error.code(),"message":error.message()}),
         };
         generation::send_terminal(&sender, message).await;
+        elapsed("http_terminal_enqueued", started);
     });
     Ok(generation::stream_response(events, stop))
 }
@@ -391,6 +402,20 @@ impl LocalModel {
     }
 
     async fn permit(&self) -> Result<crate::ownership::Lease> {
+        let start = Instant::now();
+        let result = self.admitted_permit().await;
+        elapsed(
+            if result.is_ok() {
+                "permit"
+            } else {
+                "permit_denied"
+            },
+            start,
+        );
+        result
+    }
+
+    async fn admitted_permit(&self) -> Result<crate::ownership::Lease> {
         self.app
             .compute
             .check_offload_admission(&self.app)
@@ -480,13 +505,16 @@ impl LocalModel {
                 }
             }
         };
+        elapsed("provider_collect", started);
         let (result, state) = dispatch.map_err(map_authority)?;
+        let settlement = Instant::now();
         if !generation::settle_provider(Some(lease), &self.provider, state)
             .await
             .map_err(|_| Failure::QuiescenceUnconfirmed)?
         {
             return Err(Failure::QuiescenceUnconfirmed);
         }
+        elapsed("settle_confirmed", settlement);
         if let Some(reason) = stopped {
             return Err(reason);
         }

@@ -45,6 +45,8 @@ enum Phase {
 pub enum Strategy {
     #[default]
     Auto,
+    // Only the automatic file router opts into a bounded partial draft.
+    AutoFiles,
     Direct,
     MapReduce,
     Retrieve,
@@ -633,7 +635,12 @@ pub(super) async fn execute(
         .collect();
     let direct = prompt(&task, budget, &whole, Phase::Final);
     let focus = task.query.as_deref().filter(|q| !q.trim().is_empty());
-    let strategy = match task.strategy {
+    let automatic_files = task.strategy == Strategy::AutoFiles;
+    let mut strategy = match if automatic_files {
+        Strategy::Auto
+    } else {
+        task.strategy
+    } {
         Strategy::Auto if budget.fits_estimate(&direct) => Strategy::Direct,
         Strategy::Auto if focus.is_some() => Strategy::Retrieve,
         Strategy::Auto if matches!(task.kind, TaskKind::Summarize | TaskKind::Logs) => {
@@ -667,6 +674,12 @@ pub(super) async fn execute(
     } else {
         let fragments = chunks(&task, budget, control)?;
         let total = fragments.len();
+        // Keep explicit MapReduce exhaustive. Choose the partial path before
+        // the first provider call, with no additional retry or token allowance.
+        if automatic_files && strategy == Strategy::MapReduce && total > MAX_SELECTED {
+            strategy = Strategy::Retrieve;
+            run.warnings.insert("partial-auto-retrieval");
+        }
         let selected = if strategy == Strategy::MapReduce && total <= MAX_SELECTED {
             fragments
         } else if strategy == Strategy::MapReduce && focus.is_none() {
