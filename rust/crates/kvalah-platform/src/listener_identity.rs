@@ -6,7 +6,7 @@ pub struct ListenerProcess {
     pub executable: String,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn local_listener(_address: SocketAddrV4) -> io::Result<Option<ListenerProcess>> {
     Ok(None)
 }
@@ -26,12 +26,81 @@ pub fn local_connection(
     local_endpoint(server, Some(client))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn local_connection(
     _server: SocketAddrV4,
     _client: SocketAddrV4,
 ) -> io::Result<Option<ListenerProcess>> {
     Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn local_listener(address: SocketAddrV4) -> io::Result<Option<ListenerProcess>> {
+    apple_endpoint(address, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn local_connection(
+    server: SocketAddrV4,
+    client: SocketAddrV4,
+) -> io::Result<Option<ListenerProcess>> {
+    apple_endpoint(server, Some(client))
+}
+
+#[cfg(target_os = "macos")]
+fn apple_endpoint(
+    server: SocketAddrV4,
+    client: Option<SocketAddrV4>,
+) -> io::Result<Option<ListenerProcess>> {
+    use std::ffi::{CStr, c_char};
+
+    unsafe extern "C" {
+        fn kvalah_macos_loopback_owner(
+            address: u32,
+            port: u16,
+            peer_address: u32,
+            peer_port: u16,
+            pid: *mut u32,
+            created: *mut u64,
+            executable: *mut c_char,
+            executable_capacity: usize,
+        ) -> std::ffi::c_int;
+    }
+
+    if !server.ip().is_loopback() || client.is_some_and(|peer| !peer.ip().is_loopback()) {
+        return Ok(None);
+    }
+    let (peer_ip, peer_port) = client.map_or((0, 0), |peer| ((*peer.ip()).into(), peer.port()));
+    let mut executable = [0u8; 1024];
+    let mut pid = 0;
+    let mut created = 0;
+    // SAFETY: the shim receives only scalar addresses and writable outputs of
+    // their declared sizes. It uses the platform SDK to inspect local socket records.
+    let status = unsafe {
+        kvalah_macos_loopback_owner(
+            (*server.ip()).into(),
+            server.port(),
+            peer_ip,
+            peer_port,
+            &mut pid,
+            &mut created,
+            executable.as_mut_ptr().cast(),
+            executable.len(),
+        )
+    };
+    if status != 1 || pid == 0 || created == 0 {
+        return Ok(None);
+    }
+    let name = CStr::from_bytes_until_nul(&executable)
+        .ok()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| io::Error::other("loopback process has no valid executable name"))?;
+    Ok(Some(ListenerProcess {
+        pid,
+        created,
+        executable: name.to_owned(),
+    }))
 }
 
 #[cfg(windows)]
@@ -168,7 +237,7 @@ pub fn windows_process_generation(pid: u32) -> io::Result<u64> {
     process_identity(pid).map(|process| process.created)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 #[test]
 fn loopback_listener_is_bound_to_the_actual_process() {
     use std::net::{SocketAddr, TcpListener};

@@ -101,7 +101,7 @@ impl Provider {
         }
         let mut headers = HeaderMap::new();
         let peer = !config.peer_token.is_empty();
-        let local_address = if cfg!(windows) && !peer {
+        let local_address = if cfg!(any(windows, target_os = "macos")) && !peer {
             local_address(&url, config.kind)
         } else {
             None

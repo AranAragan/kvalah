@@ -28,6 +28,8 @@ const data=path.join(root,'data');
 const ws=path.join(root,'workspace');
 const fencePath=path.join(data,'resource-ownership.json');
 const alias='pr11-resident-qwen';
+const device=platform==='darwin'?'MTL0':'CUDA0';
+const providerLog=path.join(root,'provider.log');
 const start=performance.now();
 const events=[];
 let desktopApp, authorization, client, server, serverExit, endpoint, loading;
@@ -126,10 +128,18 @@ async function closeDesktop(){
 async function chat(text){
   const {status,body}=await desktopApp.api('/api/chats',{});
   assert.equal(status,200);
-  const observed={first:null,finished:false};
+  const observed={first:null,runId:null,terminal:null,finished:false};
   const completion=desktopApp.turn({chatId:body.id,text,agent:false},event=>{
-    if(event.type==='content'&&!observed.first)observed.first={runId:event.runId,ms:since()};
-  },'/api/chat',{timeout:40000}).finally(()=>{observed.finished=true;});
+    if(event.type==='start')observed.runId=event.runId;
+    if(event.type==='delta'&&!observed.first){
+      observed.first={ms:since()};
+      record('chat-first-token');
+    }
+    if(event.type==='error'||event.type==='done')observed.terminal=event.code??event.reason;
+  },'/api/chat',{timeout:40000}).catch(error=>{
+    observed.terminal=error.code??error.name;
+    throw error;
+  }).finally(()=>{observed.finished=true;});
   completion.catch(()=>{});
   return {observed,completion};
 }
@@ -192,7 +202,8 @@ try{
   }});
   record('model-loading-owned',{generation:loading.generation});
   server=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',String(port),'-c','4096',
-    '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots','--log-verbosity','3'],
+    '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots','--offline',
+    '--device',device,'--verbose','--log-file',providerLog],
     {windowsHide:true,stdio:['ignore','pipe','pipe']});
   serverExit=once(server,'exit');
   serverExit.catch(()=>{});
@@ -202,11 +213,15 @@ try{
   await waitFor(()=>fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false),
     'GPU model residency',25000);
   const placement=/offloaded [1-9]\d*\/\d+ layers to GPU/i;
-  await waitFor(()=>placement.test(log),'GPU layer placement in the provider log',2500);
-  result.providerPlacement=log.split('\n').filter(line=>/offload|model buffer size|KV.*buffer|using device/i.test(line))
+  const residency=new RegExp('\\b'+device+'(?:_Mapped)?\\s+model buffer size\\s*=\\s*(\\d+(?:\\.\\d+)?)\\s+MiB','g');
+  const loaded=await waitFor(async()=>{
+    const current=await fs.readFile(providerLog,'utf8').catch(()=> '');
+    const allocations=[...current.matchAll(residency)].map(match=>Number(match[1])).filter(value=>value>0);
+    return placement.test(current)&&allocations.length?{current,allocations}:null;
+  },'GPU layer placement and nonzero model buffer in the provider log',2500);
+  result.deviceBufferMiB=loaded.allocations.reduce((total,value)=>total+value,0);
+  result.providerPlacement=loaded.current.split('\n').filter(line=>/offload|model buffer size|KV.*buffer|using device/i.test(line))
     .map(line=>line.replaceAll(weights,'[model-file]'));
-  assert.match(result.providerPlacement.join('\n'),/offloaded [1-9]\d*\/\d+ layers to GPU/i);
-  assert.match(result.providerPlacement.join('\n'),platform==='darwin'?/metal/i:/cuda/i);
   result.hostResident=sensors();
   assert.equal(await slots(),false);
   await loading.release();
@@ -219,13 +234,19 @@ try{
   }
   const listing='Generate a numbered list of 150 distinct laboratory objects, one object per line. Continue until you have listed all 150.';
   const first=await chat(listing);
-  await waitFor(()=>first.observed.first,'first Chat token');
+  await waitFor(()=>{
+    if(!first.observed.first&&first.observed.finished){
+      throw Error('Chat ended before token one: '+first.observed.terminal);
+    }
+    return first.observed.first;
+  },'first Chat token');
   const chatOwner=await owned('inference');
   const waiting=offload();
   waiting.catch(()=>{});
   assert.equal(first.observed.finished,false);
   record('offload-submitted-during-chat',{generation:chatOwner.generation});
-  const cancel=await desktopApp.api('/api/cancel',{id:first.observed.first.runId});
+  assert.ok(first.observed.runId);
+  const cancel=await desktopApp.api('/api/cancel',{id:first.observed.runId});
   assert.equal(cancel.body?.ok,true);
   const stream=await first.completion;
   assert.ok(stream.some(event=>event.reason==='cancelled'||event.code==='MODEL_CANCELLED'));
@@ -248,7 +269,7 @@ try{
   cancellation.abort(Error('Stop after observed GPU dispatch'));
   await assert.rejects(active);
   const nextStream=await next.completion;
-  assert.ok(nextStream.some(event=>event.type==='content'));
+  assert.ok(nextStream.some(event=>event.type==='delta'));
   assert.ok(nextStream.some(event=>event.type==='done'));
   const afterOffload=await idle('offload-then-chat');
   assert.ok(afterOffload.generation>offloadOwner.generation);
@@ -266,6 +287,7 @@ try{
   if(loading){
     try{await loading.release();}catch(error){result.cleanup=error.name;result.status='FAIL';}
   }
+  log += await fs.readFile(providerLog,'utf8').catch(()=> '');
   result.admission=events;
   result.engineTail=log.split('\n').filter(line=>/offload|model buffer|slot.*(idle|release|cancel)|loaded model/i.test(line))
     .slice(-45).join('\n').replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]');

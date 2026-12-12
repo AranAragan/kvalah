@@ -1251,6 +1251,7 @@ dependencies = [
 name = "kvalah-platform"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "getrandom 0.4.3",
  "libc",
  "process-wrap",
