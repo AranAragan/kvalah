@@ -162,3 +162,7 @@ A 7700-byte paths-only request passed routing but could exhaust the map budget o
 ### 03.3 · fix(offload): reject prose overlap as record evidence and pin proof regressions
 
 An independent predicate regression failed before the correction. The frozen selection study exposed six unwarranted Extract claims. Typed predicates and labelled records now separate literal evidence from interpreted facts. The real Desktop extract regression scores 28/30 (10, 8, 10) and hands off all 30 semantic selections without provider calls. Previously seen cases remain regressions.
+
+### 03.3 · test(offload): add isolated IPC observers and offline paired usage accounting
+
+No billed calls. Synthetic counter reconciliation and tamper cases passed. Local Windows owner control connected to a fresh native pipe. A separate principal remains mandatory for physical cross-user acceptance.
