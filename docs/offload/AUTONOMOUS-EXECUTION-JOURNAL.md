@@ -170,3 +170,9 @@ No billed calls. Synthetic counter reconciliation and tamper cases passed. Local
 ### 03.3 · docs(offload): record acceptance boundaries, cost protocol and future remote trust model
 
 Private evidence retains separate initial failures, product fixes, conditional device checks and final CI. No release, distributed runtime or user migration.
+
+### A01 · test(offload): reproduce compound claims, tainted rows and branch-only IPC
+
+At a38465b, 29 prior unit checks passed and four new safety assertions failed. The trigger check also failed. Historical integrity passed for 165 files. No physical claims.
+
+Next step is a single conservative record intent and independent finding validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

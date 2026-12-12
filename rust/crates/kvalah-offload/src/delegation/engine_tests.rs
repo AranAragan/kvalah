@@ -580,3 +580,6 @@ fn prose_overlap_does_not_establish_a_record_even_if_the_quote_is_real() {
         }
     }
 }
+
+#[path = "audit_tests.rs"]
+mod audit_tests;
