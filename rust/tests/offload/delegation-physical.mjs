@@ -18,6 +18,7 @@ import {createPolicy} from '../../../offload/compute/policy.mjs';
 import {heuristicTokens} from '../../../offload/compute/tokens.mjs';
 import {startNative} from '../rust07completion/http-client.mjs';
 import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
+import {judgeAttempt,judgeSeries,materializeCorpus} from './pr11-quality.mjs';
 
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
@@ -45,6 +46,9 @@ function hostMemory(){
   const normal=before===1&&after===1;
   return {source:'mach-vm-stat',before,after,normal,availableBytes:page*(free+(normal?Math.max(0,filePages-speculative):0))};
 }
+const corpusFile=new URL('./pr11-corpus.json',import.meta.url);
+const preregistered=process.env.KVALAH_OFFLOAD_QA_CORPUS==='1';
+const corpus=preregistered?materializeCorpus(JSON.parse(await fs.readFile(corpusFile,'utf8'))):null;
 const memory=hostMemory();
 const free=memory.availableBytes;
 const record={
@@ -64,6 +68,13 @@ const output=192;
 const shared=process.env.KVALAH_OFFLOAD_TEST_IPC==='1';
 record.transport=shared?'native-ipc':'native-http';
 const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
+if(corpus){
+  assert.equal(repeats,1);
+  record.protocol={id:corpus.id,corpusSha256:await sha(corpusFile),
+    judgeSha256:await sha(new URL('./pr11-quality.mjs',import.meta.url)),
+    harnessSha256:await sha(new URL(import.meta.url)),minimumOverall:corpus.minimumOverall,
+    minimumPerStrategy:corpus.minimumPerStrategy,context,outputTokens:output,pairOrdering:'alternate-by-manifest-index'};
+}
 assert.ok(Number.isInteger(repeats)&&repeats>=1&&repeats<=5);
 let child, childExit, app, client, ready, proxy, active;
 let engineLog='';
@@ -118,7 +129,7 @@ async function observeProvider(endpoint){
         response.on('end',()=>{
           const sent=JSON.parse(bytes.toString('utf8'));
           const content=[];
-          let reason=null, completionTokens=null;
+          let reason=null, completionTokens=null, promptTokens=null, cachedTokens=null;
           const wire=Buffer.concat(recorded).toString('utf8');
           for(const line of wire.split('\n')){
             if(!line.startsWith('data:')||line.slice(5).trim()==='[DONE]')continue;
@@ -128,13 +139,16 @@ async function observeProvider(endpoint){
               if(choice?.delta?.content)content.push(choice.delta.content);
               reason=choice?.finish_reason??reason;
               completionTokens=chunk.usage?.completion_tokens??completionTokens;
+              promptTokens=chunk.usage?.prompt_tokens??promptTokens;
+              cachedTokens=chunk.usage?.prompt_tokens_details?.cached_tokens??cachedTokens;
             }catch{ /* The original stream is forwarded unmodified. */ }
           }
           let json=null;
           const generated=content.join('');
           try{json=JSON.parse(generated);}catch{ /* Map calls can return free text. */ }
           trace.push({status:response.statusCode,maxTokens:sent.max_tokens,responseFormat:sent.response_format?.type??null,
-            finishReason:reason,completionTokens,jsonValid:json!==null,output:generated,
+            finishReason:reason,promptTokens,completionTokens,cachedTokens,temperature:sent.temperature??null,
+            seed:sent.seed??null,model:sent.model??null,jsonValid:json!==null,output:generated,
             wireTruncated:recordedLength>limit});
         });
       }
@@ -149,7 +163,7 @@ async function observeProvider(endpoint){
   await once(proxy,'listening');
   return 'http://127.0.0.1:'+proxy.address().port;
 }
-const cases=[
+const originalCases=[
   {id:'short',strategy:'direct',path:'short.txt',fact:'violet',expected:'Record K-17 points to the colour violet.',padding:3,
     instruction:'Which colour is associated with record K-17? Provide one finding quoting an intact source line with its path.'},
   {id:'focused',strategy:'retrieve',path:'focused.txt',fact:'copper',expected:'Inventory item F-21 is made of copper.',padding:48,
@@ -158,17 +172,32 @@ const cases=[
     instruction:'Report the final status of batch Z-73. Include a finding with the exact source line and its path.'},
 ];
 
+const cases=corpus?.cases??originalCases;
+
+function judgeOriginal(test,value){
+  const findings=value.findings??[];
+  const citation=findings.find(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
+  const quote=Boolean(citation&&citation.line===test.padding+1);
+  const fact=value.summary.toLowerCase().includes(test.fact)||findings.some(item=>item.text.toLowerCase().includes(test.fact));
+  const contradictory=Boolean(test.incorrect&&value.summary.toLowerCase().includes(test.incorrect));
+  return {fact,quote,contradictory,citationLine:citation?.line??null,passed:fact&&quote&&!contradictory};
+}
+
 async function invoke(which, test, oracle, perf, trial) {
-  const input={kind:test.id==='ordered-log'?'logs':'review',instruction:test.instruction,
-    paths:[test.path],strategy:test.strategy,...(test.query?{query:test.query}:{})};
-  const text=await fs.readFile(path.join(ws,test.path),'utf8');
+  const sources=test.files??[{path:test.path,text:await fs.readFile(path.join(ws,test.path),'utf8')}];
+  const input={kind:test.kind??(test.id==='ordered-log'?'logs':'review'),instruction:test.instruction,
+    paths:sources.map(source=>source.path),strategy:test.strategy,...(test.query?{query:test.query}:{}),
+    ...(test.tailBytes?{tailBytes:test.tailBytes}:{})};
+  const text=sources.map(source=>source.text).join('');
   const start=performance.now();
   const samples=[];
   active=[];
   perf.current=samples;
   const attempt={case:test.id,implementation:which,order:record.attempts.length+1,
     sourceSha:createHash('sha256').update(text).digest('hex'),sourceBytes:Buffer.byteLength(text),
-    configuredContext:context,configuredOutputTokens:output,trial};
+    configuredContext:context,configuredOutputTokens:output,trial,strategy:test.strategy,
+    sources:sources.map(({path,text})=>({path,sha256:createHash('sha256').update(text).digest('hex'),
+      bytes:Buffer.byteLength(text)})),...(test.expected?{expected:test.expected}:{})};
   try{
     const result=which==='rust'
       ? await client.callTool({name:'kvalah_delegate',arguments:input},undefined,{timeout:120000})
@@ -176,13 +205,9 @@ async function invoke(which, test, oracle, perf, trial) {
     if(result.isError)throw Object.assign(Error('Native tool rejection'),{code:result.structuredContent?.error?.code});
     const value=which==='rust'?result.structuredContent:result;
     assert.ok(value?.summary);
-    const checks=value.findings??[];
-    const citation=checks.find(item=>item.quoteVerified&&item.path===test.path&&item.quote.trim()===test.expected);
-    const quote=Boolean(citation&&citation.line===test.padding+1);
-    const fact=value.summary.toLowerCase().includes(test.fact)||checks.some(item=>item.text.toLowerCase().includes(test.fact));
-    const contradictory=Boolean(test.incorrect&&value.summary.toLowerCase().includes(test.incorrect));
     const onWire=JSON.stringify(which==='rust'?result:value);
-    Object.assign(attempt,{status:'completed',fact,quote,contradictory,citationLine:citation?.line??null,passed:fact&&quote&&!contradictory,wallMs:Math.round((performance.now()-start)*100)/100,
+    const resultChecks=corpus?judgeAttempt(test,value):judgeOriginal(test,value);
+    Object.assign(attempt,{status:'completed',...resultChecks,wallMs:Math.round((performance.now()-start)*100)/100,
       coverage:value.coverage?.sourceCoverage,tokens:value.localTokens,
       providerTimings:which==='rust'?value.providerCalls:samples,
       estimated:{rawSourceInput:heuristicTokens(text),mcpArguments:heuristicTokens(JSON.stringify(input)),
@@ -211,7 +236,12 @@ try{
     await Promise.all([fs.mkdir(ws),fs.mkdir(data)]);
     for(const test of cases){
       const line='Routine telemetry with no status change. An unrelated record remains pending.\n';
-      await fs.writeFile(path.join(ws,test.path),line.repeat(test.padding)+test.expected+'\n');
+      const sources=test.files??[{path:test.path,text:line.repeat(test.padding)+test.expected+'\n'}];
+      for(const source of sources){
+        const destination=path.join(ws,source.path);
+        await fs.mkdir(path.dirname(destination),{recursive:true});
+        await fs.writeFile(destination,source.text,{flag:'wx'});
+      }
     }
     const endpoint='http://127.0.0.1:'+await port();
     child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
@@ -222,6 +252,8 @@ try{
     const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
     child.stderr.on('data',retain);
     child.stdout.on('data',retain);
+    record.engineVersion=execFileSync(engine,['--version'],{encoding:'utf8',timeout:5000}).trim();
+    record.nodeVersion=process.version;
     const deadline=performance.now()+25000;
     let healthy=false;
     while(performance.now()<deadline&&child.exitCode===null){
@@ -276,7 +308,9 @@ try{
     record.quality={rust:record.attempts.filter(a=>a.implementation==='rust'&&a.passed).length,
       node:record.attempts.filter(a=>a.implementation==='node'&&a.passed).length,
       expected:cases.length*repeats};
-    record.status=record.quality.rust===record.quality.expected?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
+    if(corpus)record.independentQuality=Object.fromEntries(['rust','node'].map(which=>[which,judgeSeries(corpus,record.attempts,which)]));
+    const passed=corpus?record.independentQuality.rust.thresholdPassed:record.quality.rust===record.quality.expected;
+    record.status=passed?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
       ?'PARTIAL':'BLOCKED';
   }
 }catch(error){
