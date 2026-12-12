@@ -224,3 +224,9 @@ Next step is implement the typed compiler and evaluate the fixed cases. The priv
 Five positive and fifteen negative grammar cases passed. Ten value proofs were independently re-sliced. All 44 local tests, strict Clippy and the MSRV check passed. No provider was invoked. PR 11 hardware gates remain.
 
 Next step is isolated graph experiments and hosted validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### D01 · feat(intelligence): bind bounded graph derivations to scoped facts and replay proofs
+
+Eight bounded graph queries replayed with no model calls. Stale, conflicting and forged data rejected or marked unknown. Local 47 tests and MSRV passed. No graph or rule activation on startup.
+
+Next step is compare independent proof replay on physical hosts. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
