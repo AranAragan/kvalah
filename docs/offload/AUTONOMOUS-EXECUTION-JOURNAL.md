@@ -146,3 +146,7 @@ After 530274f. Event lookup separates clock values from list membership under co
 ### 03.3 · test(offload): freeze semantic selection corpus and scoring before inference
 
 Three development and 30 new synthetic cases. Answer locations are SHA-256 permuted. Exact single-source selection and lexical comparator fixed before hardware inference. No result from these cases yet. Next collect Desktop integration and physical results.
+
+### 03.3 · perf(offload): overlap bounded Windows index reads and time individual stages
+
+Since 875cbb8 both MSI Desktop transports passed the SDK suite. Large Windows indexes can overlap two batches of four reads when all eight fit the remaining scan budget. Retain CPU lane ordering, identity rechecks, cancellation, secret filtering and 20 s deadline. Counters are disabled by default. Strict Clippy and 29 Rust tests passed. Next compare serial and paired reads in ABBA order on both Windows hosts.

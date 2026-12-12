@@ -12,6 +12,7 @@ mod operations;
 pub mod queue;
 mod scope;
 mod syntax;
+mod timings;
 
 use filter::SecretFilter;
 use scope::Scope;
@@ -132,6 +133,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Control {
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
+    timings: Option<Arc<timings::Timings>>,
 }
 
 impl Control {
@@ -143,6 +145,15 @@ impl Control {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + timeout.min(limit),
+            timings: std::env::var("KVALAH_OFFLOAD_STAGE_TIMES")
+                .ok()
+                .filter(|s| matches!(s.as_str(), "1" | "serial"))
+                .map(|s| {
+                    Arc::new(timings::Timings {
+                        sequential: s == "serial",
+                        ..Default::default()
+                    })
+                }),
         }
     }
 

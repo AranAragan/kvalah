@@ -65,6 +65,7 @@ enum Work {
 }
 
 struct Job {
+    submitted: std::time::Instant,
     id: Id,
     request: Work,
     control: Control,
@@ -112,6 +113,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         .name("offload-cpu".into())
         .spawn(move || {
             while let Ok(job) = work.recv() {
+                let queue = job.submitted.elapsed();
                 let result = match job.request {
                     Work::Compute(request) => worker_workspace
                         .execute(request, &job.control)
@@ -139,12 +141,18 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
                         .ok_or(Failure::ModelUnavailable)
                         .and_then(|bridge| kind.run(bridge, &worker_workspace, args, &job.control)),
                 };
+                let encoded = std::time::Instant::now();
                 let value = match result
                     .and_then(|value| job.control.check().map(|()| value).map_err(Failure::from))
                 {
                     Ok(value) => payload::success(value, mode, max_chars),
                     Err(err) => payload::failure(err.code(), err.message()),
                 };
+                if let Some(mut stages) = job.control.stage_nanos() {
+                    stages["queue"] = json!(queue.as_nanos());
+                    stages["payload"] = json!(encoded.elapsed().as_nanos());
+                    eprintln!("offload_ns {stages}");
+                }
                 if results.send(Event::Finished(job.id, value)).is_err() {
                     break;
                 }
@@ -180,6 +188,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         delegation_timeout,
         uses_service,
     };
+    let env_stage = std::env::var("KVALAH_OFFLOAD_STAGE_TIMES").ok();
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
     let outcome = loop {
@@ -194,10 +203,20 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
             Err(_) => break Ok(()),
         };
         if let Some(message) = response {
+            let start = std::time::Instant::now();
+            let serialized = message.to_string();
+            let elapsed = start.elapsed();
+            let writing = std::time::Instant::now();
             let sent = output
-                .write_all(message.to_string().as_bytes())
+                .write_all(serialized.as_bytes())
                 .and_then(|()| output.write_all(b"\n"))
                 .and_then(|()| output.flush());
+            if matches!(env_stage.as_deref(), Some("1" | "serial")) {
+                eprintln!(
+                    "wire_ns {}",
+                    json!({"serialize":elapsed.as_nanos(),"flush":writing.elapsed().as_nanos(),"bytes":serialized.len()+1})
+                );
+            }
             if sent.is_err() {
                 break sent;
             }
@@ -371,6 +390,7 @@ impl Session {
             || self
                 .jobs
                 .try_send(Job {
+                    submitted: std::time::Instant::now(),
                     id: id.clone(),
                     request,
                     control: control.clone(),

@@ -157,10 +157,12 @@ impl Workspace {
         });
         let coverage =
             self.scan_outlines(glob, true, control, snapshot.as_mut(), |path, outline| {
+                let _stage = control.measure(|s| &s.graph);
                 graph.add(path, outline);
                 Ok(())
             })?;
         control.check()?;
+        let _stage = control.measure(|s| &s.graph);
         if let (Some(cache), Some(hash)) = (&self.analysis_cache, snapshot)
             && !coverage.truncated
         {
@@ -191,11 +193,14 @@ impl Workspace {
             if let Some(outline) = cached {
                 return Ok(outline);
             }
+            let _stage = control.measure(|s| &s.parser);
             let outline = Arc::new(analyzer.analyze(&item.text, path, &self.filter, control)?);
             control.check()?;
+            drop(_stage);
             cache.remember_outline(key, outline.clone(), generation);
             return Ok(outline);
         }
+        let _stage = control.measure(|s| &s.parser);
         analyzer
             .analyze(&item.text, path, &self.filter, control)
             .map(Arc::new)
@@ -209,9 +214,11 @@ impl Workspace {
         mut snapshot: Option<&mut Sha256>,
         mut visit: impl FnMut(&str, &Outline) -> Result<()>,
     ) -> Result<Coverage> {
+        let traversal = control.measure(|s| &s.walk);
         let walk = self.selected_with(Some(glob), control, |name| {
             configs && is_analysis_config(name)
         })?;
+        drop(traversal);
         let mut coverage = Coverage {
             truncated: walk.truncated,
             ..Coverage::default()
@@ -220,7 +227,14 @@ impl Workspace {
         let mut analyzer = Analyzer::default();
         let mut code_files = 0;
         let mut config_files = 0;
-        for path in &walk.paths {
+        let mut ready = Vec::new().into_iter();
+        // Large Windows scans spend most of their time waiting for first opens.
+        // Overlap two bounded groups only. Results and cache updates stay ordered.
+        const GROUP: usize = 8;
+        let concurrent = cfg!(windows)
+            && walk.paths.len() >= 512
+            && !control.timings.as_ref().is_some_and(|t| t.sequential);
+        for (position, path) in walk.paths.iter().enumerate() {
             control.check()?;
             let base = path.rsplit('/').next().unwrap_or(path);
             if configs && is_analysis_config(base) {
@@ -264,25 +278,36 @@ impl Workspace {
                 coverage.truncated = true;
                 continue;
             }
-            let item =
-                match self
-                    .scope
+            if concurrent
+                && ready.len() == 0
+                && code_files + GROUP - 1 <= MAX_INDEXED_FILES
+                && budget.fits(GROUP as u64 * AST_FILE_BYTES)
+                && let Some(group) = walk.paths.get(position..position + GROUP)
+                && !group
+                    .iter()
+                    .any(|p| configs && is_analysis_config(p.rsplit('/').next().unwrap_or(p)))
+            {
+                ready = self.read_group(group, control, &mut budget)?.into_iter();
+            }
+            let item = match ready.next().unwrap_or_else(|| {
+                self.scope
                     .read_text(path, AST_FILE_BYTES, &self.filter, control, &mut budget)
-                {
-                    Ok(item) => item,
-                    Err(e @ (Error::Cancelled | Error::Deadline)) => return Err(e),
-                    Err(Error::Budget) => {
-                        coverage.truncated = true;
-                        break;
+            }) {
+                Ok(item) => item,
+                Err(e @ (Error::Cancelled | Error::Deadline)) => return Err(e),
+                Err(Error::Budget) => {
+                    coverage.truncated = true;
+                    break;
+                }
+                Err(e) => {
+                    if let Some(hash) = snapshot.as_deref_mut() {
+                        failed_read(hash, b"outline", path, e);
                     }
-                    Err(e) => {
-                        if let Some(hash) = snapshot.as_deref_mut() {
-                            failed_read(hash, b"outline", path, e);
-                        }
-                        coverage.skipped_files += 1;
-                        continue;
-                    }
-                };
+                    coverage.skipped_files += 1;
+                    continue;
+                }
+            };
+            let hashing = control.measure(|s| &s.digest);
             let key = self
                 .analysis_cache
                 .as_ref()
@@ -290,11 +315,53 @@ impl Workspace {
             if let (Some(hash), Some(key)) = (snapshot.as_deref_mut(), &key) {
                 analysis_cache::field(hash, key);
             }
+            drop(hashing);
             let outline = self.analyzed(&mut analyzer, path, &item, key, control)?;
             coverage.add(&outline, item.bytes);
             visit(path, &outline)?;
         }
         Ok(coverage)
+    }
+
+    // Caller reserves the full per-file limit for every member, including
+    // errors. Never share a seek cursor, skip identity checks, or overlap
+    // batches. Join on cancellation before releasing any request resources.
+    fn read_group(
+        &self,
+        paths: &[String],
+        control: &Control,
+        budget: &mut Budget,
+    ) -> Result<Vec<Result<Text>>> {
+        let read = |paths: &[String]| {
+            let mut spent = Budget::default();
+            let items = paths
+                .iter()
+                .map(|p| {
+                    self.scope
+                        .read_text(p, AST_FILE_BYTES, &self.filter, control, &mut spent)
+                })
+                .collect::<Vec<_>>();
+            (items, spent)
+        };
+        std::thread::scope(|scope| {
+            let (first, second) = paths.split_at(paths.len() / 2);
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || read(second));
+            let (mut items, cost) = read(first);
+            budget.merge(cost);
+            let (rest, cost) = match worker {
+                Ok(join) => {
+                    if let Some(t) = &control.timings {
+                        t.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    join.join().map_err(|_| Error::ReadFailed)?
+                }
+                Err(_) => read(second),
+            };
+            budget.merge(cost);
+            items.extend(rest);
+            control.check()?;
+            Ok(items)
+        })
     }
 }
 
