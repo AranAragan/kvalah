@@ -291,6 +291,7 @@ impl RequestKind {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Auto {
     goal: String,
+    grounding: Option<String>,
     context: Option<String>,
     paths: Option<Vec<String>>,
     query: Option<String>,
@@ -315,7 +316,11 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
         return Err(Failure::InvalidTask);
     }
     let args: Auto = serde_json::from_value(input).map_err(|_| Failure::InvalidTask)?;
-    if args.goal.trim().is_empty()
+    if args
+        .grounding
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "draft" | "extract" | "evidence" | "safe"))
+        || args.goal.trim().is_empty()
         || args.goal.encode_utf16().count() > 4000
         || args
             .context
@@ -374,7 +379,8 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
             "The source is already in the primary agent context.",
         ));
     }
-    if !prefer_local && let Some(operation) = deterministic(&goal, args.paths.as_deref()) {
+    if !prefer_local && let Some(operation) = deterministic(args.goal.trim(), args.paths.as_deref())
+    {
         let op = operation["op"].clone();
         let mut answer = if bridge.is_shared() {
             bridge.call(work, Method::Compute, operation, control)?
@@ -408,12 +414,14 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
         ("paths", json!(args.paths)),
         ("context", json!(args.context)),
         ("query", json!(args.query)),
+        ("grounding", json!(args.grounding)),
     ] {
         if !value.is_null() {
             task[field] = value;
         }
     }
     match bridge.request(work, task, control) {
+        Ok(result) if result.get("route").is_some() => Ok(result),
         Ok(mut result) => {
             result["route"] = json!({"level":2,"kind":kind,"reason":"Local draft within the configured budget.","cloudTelemetry":"NOT_MEASURED"});
             Ok(result)
@@ -426,7 +434,27 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
 }
 
 fn deterministic(goal: &str, paths: Option<&[String]>) -> Option<Value> {
-    let mut call = match goal {
+    // Workspace-wide queries are only routed when the caller supplied no
+    // narrower paths. Keep the case of the requested symbol or literal.
+    if paths.is_none()
+        && let Some((verb, name)) = goal.split_once(' ')
+    {
+        let term = name.trim();
+        if !term.is_empty() && term.len() <= 128 {
+            match verb.to_ascii_lowercase().as_str() {
+                "search" => return Some(json!({"op":"search","pattern":term})),
+                "references" | "symbols"
+                    if term
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')) =>
+                {
+                    return Some(json!({"op":verb.to_ascii_lowercase(),"name":term}));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut call = match goal.to_lowercase().as_str() {
         "sha-256" | "sha256" | "hash" | "контрольная сумма" => json!({"op":"hash"}),
         "calculate sha-256" => json!({"op":"hash"}),
         "todos" | "todo" | "list todos" | "найди todo" => json!({"op":"todo"}),
@@ -459,6 +487,8 @@ pub(crate) fn tools() -> [Value; 3] {
         "tailBytes":{"type":"integer","minimum":1},
         "query":{"type":"string","maxLength":500},
         "strategy":{"type":"string","enum":["auto","direct","map-reduce","retrieve"]},
+        "grounding":{"type":"string","enum":["draft","extract","evidence","safe"],
+          "description":"For record lookups use extract for deterministic scanning, evidence for a local model choice, safe for checked selection with explicit handoff. Default draft."},
     });
     let task = json!({"type":"object","additionalProperties":false,"required":["kind","instruction"],
         "properties":properties});
@@ -471,7 +501,7 @@ pub(crate) fn tools() -> [Value; 3] {
           "properties":{"tasks":{"type":"array","minItems":1,"maxItems":4,"items":task}}}}),
         json!({"name":"kvalah_auto","description":"Choose a deterministic operation, a local draft, or return control to the primary agent.",
           "annotations":annotations,"inputSchema":{"type":"object","additionalProperties":false,"required":["goal"],
-          "properties":{"goal":{"type":"string","minLength":1,"maxLength":4000},"paths":properties["paths"],
+          "properties":{"grounding":properties["grounding"],"goal":{"type":"string","minLength":1,"maxLength":4000},"paths":properties["paths"],
           "context":properties["context"],"query":properties["query"],"kind":properties["kind"],
           "prefer":{"type":"string","enum":["auto","local"]},"contextAlreadyLoaded":{"type":"boolean"},
           "alreadyRead":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096}}}}}),

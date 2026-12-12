@@ -65,6 +65,7 @@ impl Work {
     fn lane(&self) -> Lane {
         match self {
             Self::Compute(_) => Lane::Cpu,
+            Self::Delegate { input, .. } if input.deterministic() => Lane::Cpu,
             Self::Delegate { .. } | Self::Reserve { .. } => Lane::Model,
         }
     }

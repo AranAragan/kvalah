@@ -230,6 +230,14 @@ pub(super) async fn run_task(
     control: &Control,
     stop: CancellationToken,
 ) -> Result<Value> {
+    if task.deterministic() {
+        let control = control.clone();
+        return tokio::task::spawn_blocking(move || {
+            offload.workspace.extract_records(task, &control)
+        })
+        .await
+        .map_err(|_| Error::ReadFailed)?;
+    }
     let cache_input = if offload.cache.is_some() && task.inline_only() {
         Some(serde_json::to_vec(&(&task, &stored)).map_err(|_| Failure::InvalidTask)?)
     } else {
@@ -259,9 +267,10 @@ pub(super) async fn run_task(
         .zip(limits.catalog_digest.as_deref())
         .map(|(input, digest)| {
             let mut hash = Sha256::new();
-            hash.update(b"kvalah-offload-draft/3");
+            hash.update(b"kvalah-offload-draft/4:row-schema-v1");
             hash.update(offload.binding.as_bytes());
             hash.update(digest.as_bytes());
+            hash.update([u8::from(limits.llama_tokenizer)]);
             hash.update(budget.context_tokens.to_le_bytes());
             hash.update(budget.output_tokens.to_le_bytes());
             hash.update(input);

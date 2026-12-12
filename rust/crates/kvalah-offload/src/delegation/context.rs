@@ -1,3 +1,5 @@
+#[path = "evidence.rs"]
+pub(super) mod evidence;
 use super::{
     Control, Failure, PreparedTask, Result, TaskKind, Workspace, line_breaks, verification,
 };
@@ -651,6 +653,13 @@ pub(super) async fn execute(
     };
     for source in &whole {
         run.warnings.extend(verification::warnings(source.text));
+    }
+    match task.grounding {
+        super::Grounding::Draft => {}
+        super::Grounding::Extract => return evidence::extract(work, &task, control),
+        super::Grounding::Evidence | super::Grounding::Safe => {
+            return evidence::execute(&mut run, &task, strategy).await;
+        }
     }
     let (raw, selected, total, levels) = if strategy == Strategy::Direct {
         let length = whole.len();

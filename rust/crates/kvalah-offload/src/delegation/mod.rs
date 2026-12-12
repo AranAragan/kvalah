@@ -124,9 +124,21 @@ impl TaskKind {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Grounding {
+    #[default]
+    Draft,
+    Evidence,
+    Safe,
+    Extract,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Task {
+    #[serde(default)]
+    grounding: Grounding,
     kind: TaskKind,
     instruction: String,
     #[serde(default)]
@@ -139,6 +151,10 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn deterministic(&self) -> bool {
+        self.grounding == Grounding::Extract
+    }
+
     pub fn inline_only(&self) -> bool {
         self.paths.is_none()
     }
@@ -173,6 +189,7 @@ impl Task {
 }
 
 pub struct PreparedTask {
+    grounding: Grounding,
     kind: TaskKind,
     instruction: String,
     query: Option<String>,
@@ -181,6 +198,8 @@ pub struct PreparedTask {
 }
 
 struct Source {
+    digest: String,
+    starts_at_line: bool,
     path: Option<String>,
     text: String,
     original_bytes: usize,
@@ -190,18 +209,23 @@ struct Source {
 
 impl Source {
     fn new(path: Option<String>, mut text: String, tail_bytes: Option<usize>) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = crate::operations::hex_digest(&Sha256::digest(text.as_bytes()));
         let original_bytes = text.len();
         let mut start = original_bytes.saturating_sub(tail_bytes.unwrap_or(original_bytes));
         while !text.is_char_boundary(start) {
             start += 1;
         }
         let first_line = 1 + line_breaks(&text[..start]);
+        let starts_at_line = start == 0 || text.as_bytes()[start - 1] == b'\n';
         if start > 0 {
             text.drain(..start);
         }
         Self {
             path,
             text,
+            digest,
+            starts_at_line,
             original_bytes,
             offset_bytes: start,
             first_line,
@@ -273,6 +297,7 @@ impl Workspace {
             return Err(Failure::InvalidTask);
         }
         Ok(PreparedTask {
+            grounding: task.grounding,
             kind: task.kind,
             instruction: task.instruction,
             query: task.query,
@@ -286,6 +311,14 @@ impl Workspace {
             return Err(Error::Sensitive.into());
         }
         Ok(())
+    }
+
+    pub fn extract_records(&self, task: Task, control: &Control) -> Result<Value> {
+        if !task.deterministic() {
+            return Err(Failure::InvalidTask);
+        }
+        let prepared = self.prepare_delegation(task, control)?;
+        context::evidence::extract(self, &prepared, control)
     }
 
     pub async fn execute_delegation(
