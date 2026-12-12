@@ -218,3 +218,9 @@ Next step is exact-revision hosted checks and isolated downstream experiments. T
 Bounded Rust library evaluation, no live integration. PR 11 physical acceptance remains open. No downstream test is claimed.
 
 Next step is implement the typed compiler and evaluate the fixed cases. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### B01 · feat(offload): compile bounded record lookups and replay typed source proofs
+
+Five positive and fifteen negative grammar cases passed. Ten value proofs were independently re-sliced. All 44 local tests, strict Clippy and the MSRV check passed. No provider was invoked. PR 11 hardware gates remain.
+
+Next step is isolated graph experiments and hosted validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
