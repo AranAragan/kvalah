@@ -86,3 +86,7 @@ The Metal diagnostic measured 25/25 GPU layers and 373.70 MiB of MTL0 model buff
 The native 9bafcb4 MacBook build restored 9/9 original Qwen checks and passed both directions of Chat ↔ Offload on Metal. A separate test killed the isolated Desktop during a live generation, observed a lost final acknowledgement, then confirmed retained generation, real slot idle and successful subsequent admission. The independent CPU corpus scored 5/30 for Rust and 3/30 for Node.
 
 The initial Hosted cross-user probes did not start under the second principal. The Unix probe now runs with the existing standard nobody account and OS Python. It receives only the socket address. Windows cross-user acceptance requires a pre-provisioned standard test identity. The updated suite leaves OS accounts untouched.
+
+## 03.2 — baseline provenance
+
+At `f2bfc5b` the 180 historical SHA-256 entries match. All three labs respond to pinned connections or local access. Rust baseline delegation tests passed 7/7. Mac has limited free disk and the Windows SSH console is session zero. The case-by-case ledger separates wrong conclusions from extra cited entities. Next checkpoint freezes independent tasks and typed evidence selection before model measurements.
