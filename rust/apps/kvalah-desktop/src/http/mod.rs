@@ -9,6 +9,7 @@ mod generation;
 mod history;
 mod hybrid;
 mod i18n;
+mod offload;
 mod project_scope;
 pub(super) mod settings;
 mod turn_profile;
@@ -173,6 +174,7 @@ struct App {
     inventory: Arc<kvalah_agent::inventory::Inventory>,
     devices: OnceLock<devices::Devices>,
     compute: compute::DesktopCompute,
+    offload: Option<Arc<offload::Offload>>,
     upload_jobs: Arc<tokio::sync::Semaphore>,
     history_slots: Arc<tokio::sync::Semaphore>,
     data: Directory,
@@ -371,6 +373,7 @@ async fn route(
         return Err(ApiError::blocked("LOCAL_WORKSPACE_CAPABILITY"));
     }
     match (&method, path.as_str()) {
+        (&Method::POST, "/api/offload/v1/delegate") => offload::delegate(app, req).await,
         (&Method::GET, "/api/workspace/session") => Ok(ok(json!({
             "protocol": 1, "epoch": app.epoch,
             "mode": if app.registered_workspace {"registered_storage"} else if app.local_workspace {"local_chat"} else {"native_preview"},
@@ -855,6 +858,7 @@ async fn serve_mode(
         .map(|provider| (default_endpoint, provider));
     let server = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = server.local_addr()?;
+    let offload = offload::Offload::open(&workspace)?.map(Arc::new);
     let app = Arc::new(App {
         // Blocking tasks hold App until they finish. In particular EOF or
         // a slow publication cannot let another owner race their writes.
@@ -877,6 +881,7 @@ async fn serve_mode(
         )),
         devices: OnceLock::new(),
         compute,
+        offload,
         upload_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         history_slots: Arc::new(tokio::sync::Semaphore::new(history::HISTORY_SLOTS)),
         data,

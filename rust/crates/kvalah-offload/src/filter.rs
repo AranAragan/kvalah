@@ -88,6 +88,10 @@ impl SecretFilter {
             .map_err(|_| Error::InvalidSecretPolicy)
     }
 
+    pub(crate) fn patterns(&self) -> &[String] {
+        self.0.patterns()
+    }
+
     pub(crate) fn contains_secret(&self, text: &str) -> bool {
         if self.0.is_match(text) {
             return true;

@@ -1,0 +1,339 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {once} from 'node:events';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {setTimeout as sleep} from 'node:timers/promises';
+import {Client} from '../../../offload/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
+import {StdioClientTransport} from '../../../offload/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
+import {keys,eventually} from '../rust04/lab.mjs';
+import {testIdentity,sensors} from '../rust05/worker-lab.mjs';
+import {startNative} from '../rust07completion/http-client.mjs';
+import {createOffload} from '../../../offload/compute/offload.mjs';
+import {createFileReader} from '../../../offload/compute/files.mjs';
+import {createPolicy} from '../../../offload/compute/policy.mjs';
+
+const [desktop,mcp,report] = process.argv.slice(2);
+assert.ok(desktop && mcp && report);
+const systemTemp=await fs.realpath(os.tmpdir());
+const root=await fs.mkdtemp(path.join(systemTemp,'kvalah-native-delegation-'));
+const workspace=path.join(root,'workspace');
+const unrelated=path.join(root,'unrelated');
+let data=path.join(root,'profile');
+const model='offload-synthetic-fixture';
+const evidence={status:'FAIL',platform:process.platform,kind:'native Desktop and MCP with synthetic provider',
+  source:process.env.KVALAH_TEST_SHA??null,checks:{},requests:[],providerCalls:0};
+let app, authorization, activeClient, otherClient;
+let behavior='normal';
+let abortCalls=0;
+let templateCalls=0;
+let tokenizeCalls=0;
+let activeCalls=0;
+
+const output={
+  summary:'Draft',uncertainty:'Independent checking is required.',
+  findings:[{text:'One documented fact',quote:'世界 says зелёный',path:'факты.txt',line:2}],
+};
+const requestLine='One log record with fixed ordering and uniquely reproducible context.\n';
+const input={kind:'review',instruction:'Find the recorded fact',paths:['факты.txt']};
+const provider=http.createServer(async (req,res)=>{
+  try {
+    const chunks=[];
+    for await(const chunk of req)chunks.push(chunk);
+    const raw=Buffer.concat(chunks).toString('utf8');
+    const body=raw?JSON.parse(raw):{};
+    const send=value=>{
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify(value));
+    };
+    if(req.url==='/api/tags'){
+      return send({models:[{name:model,...(behavior==='cloud-model'?{remote_host:'https://example.invalid'}:{})}]});
+    }
+    if(req.url==='/api/show'){
+      assert.equal(body.model,model);
+      return send({model_info:{'fixture.context_length':4096}});
+    }
+    if(req.url==='/props')return send({default_generation_settings:{n_ctx:4096},total_slots:1});
+    if(req.url==='/apply-template'){
+      templateCalls++;
+      assert.equal(body.messages[0].role,'system');
+      assert.equal(body.messages[1].role,'user');
+      return send({prompt:body.messages.map(message=>message.content).join('\n')});
+    }
+    if(req.url==='/tokenize'){
+      tokenizeCalls++;
+      assert.equal(body.add_special,true);
+      assert.equal(body.parse_special,true);
+      return send(behavior==='bad-tokenizer'?{tokens:[]}:{
+        tokens:Array(behavior==='overflow'?10_000:101).fill(1),
+      });
+    }
+    if(req.url==='/api/ps')return send({models:[]});
+    if(req.url!=='/api/chat'&&req.url!=='/v1/chat/completions'){
+      res.writeHead(404);
+      return res.end();
+    }
+
+    const openai=req.url==='/v1/chat/completions';
+    assert.equal(body.model,model);
+    assert.equal(body.tools,undefined,'Offload must never supply model tools');
+    assert.equal(body.stream,true);
+    const prompt=JSON.parse(body.messages[1].content);
+    const structured=openai?!!body.response_format:!!body.format;
+    evidence.providerCalls++;
+    evidence.requests.push({provider:openai?'openai':'ollama',phase:structured?'final':'map-reduce',
+      inputChars:body.messages[1].content.length});
+    activeCalls++;
+    res.on('close',()=>{
+      activeCalls--;
+      if(!res.writableEnded)abortCalls++;
+    });
+    res.setHeader('Content-Type',openai?'text/event-stream':'application/x-ndjson');
+    const draft=behavior==='bad-json'?'invalid model response'
+      :structured?JSON.stringify(output):'Evidence from the source is preserved.';
+    const content=behavior==='hold'?'partial':draft;
+    if(openai){
+      res.write('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:null}]})+'\n\n');
+      if(behavior==='hold')return;
+      if(behavior==='broken')return res.end();
+      res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}],
+        usage:{prompt_tokens:101,completion_tokens:22}})+'\n\n');
+      return res.end('data: [DONE]\n\n');
+    }
+    res.write(JSON.stringify({message:{role:'assistant',content},done:false})+'\n');
+    if(behavior==='hold')return;
+    if(behavior==='broken')return res.end();
+    assert(Array.isArray(prompt.untrustedData));
+    res.end(JSON.stringify({done:true,done_reason:'stop',prompt_eval_count:90,eval_count:22})+'\n');
+  }catch(error){
+    evidence.providerError=error.message;
+    res.destroy();
+  }
+});
+const listening=once(provider,'listening');
+provider.listen(0,'127.0.0.1');
+await listening;
+const providerUrl='http://127.0.0.1:'+provider.address().port;
+
+async function start({lowMemory=false,enabled=true,fixture=true}={}){
+  const state={...sensors(),idle_s:1000};
+  if(lowMemory)state.ram_available_bytes=1;
+  if(fixture){
+    const identity=testIdentity();
+    await fs.writeFile(path.join(data,'compute-rust-fixture.json'),JSON.stringify({
+      format:'kvalah-desktop-cpu-fixture/1',...keys(),
+      worker:{device:identity.device,signer:identity.pkcs8,python:process.execPath,sensors:state},
+    }));
+    await fs.writeFile(path.join(data,'compute-rust-desktop.json'),JSON.stringify({
+      setup:{profile_id:'tiny-test-ffa-r4'},
+    }));
+  }
+  await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
+    provider:'ollama',ollamaUrl:providerUrl,model,
+  }));
+  app=await startNative(desktop,{data,env:{
+    KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',
+    KVALAH_NATIVE_OFFLOAD:enabled?'1':'0',
+    KVALAH_OFFLOAD_CONTEXT_TOKENS:'2048',
+    KVALAH_OFFLOAD_MAX_TOKENS:'192',
+    KVALAH_SECRET_DENY:'["offload-private-marker"]',
+  },onReady:ready=>authorization=ready});
+}
+
+async function connect(rootDir,enable='1',deny='["offload-private-marker"]'){
+  const client=new Client({name:'native-offload-llm-fixture',version:'1.0.0'});
+  const transport=new StdioClientTransport({command:path.resolve(mcp),args:['--workspace',rootDir],
+    env:{PATH:'',KVALAH_NATIVE_OFFLOAD:enable,
+      KVALAH_OFFLOAD_ENDPOINT:authorization.origin,KVALAH_OFFLOAD_TOKEN:authorization.token,
+      KVALAH_OFFLOAD_REQUEST_TIMEOUT_MS:'15000',KVALAH_SECRET_DENY:deny},
+    stderr:'pipe'});
+  await client.connect(transport);
+  return client;
+}
+
+const tool=(name,args,options)=>activeClient.callTool({name,arguments:args},undefined,options);
+const invoke=(args=input,options)=>tool('kvalah_delegate',args,options);
+const ok=reply=>{
+  assert.equal(reply.isError??false,false,JSON.stringify(reply.structuredContent));
+  assert.deepEqual(JSON.parse(reply.content[0].text),reply.structuredContent);
+  return reply.structuredContent;
+};
+const code=(reply,expected)=>assert.equal(reply.structuredContent?.error?.code,expected,JSON.stringify(reply.structuredContent));
+
+try{
+  await Promise.all([fs.mkdir(workspace),fs.mkdir(unrelated),fs.mkdir(data)]);
+  await fs.writeFile(path.join(workspace,'факты.txt'),'Intro\n世界 says зелёный\n');
+  await fs.writeFile(path.join(workspace,'private.txt'),'offload-private-marker');
+  await start();
+  const legacy=await connect(workspace,'0');
+  try{
+    assert.deepEqual((await legacy.listTools()).tools.map(tool=>tool.name).sort(),['kvalah_compute','kvalah_status']);
+  }finally{await legacy.close();}
+  activeClient=await connect(workspace);
+  assert.deepEqual((await activeClient.listTools()).tools.map(tool=>tool.name).sort(),
+    ['kvalah_auto','kvalah_batch','kvalah_compute','kvalah_delegate','kvalah_status']);
+  evidence.checks.optIn=true;
+  const direct=ok(await invoke());
+  assert.equal(direct.coverage.strategy,'direct');
+  assert.equal(direct.coverage.tokenCount,'estimated');
+  assert.equal(direct.findings[0].quoteVerified,true);
+  assert.equal(direct.findings[0].line,2);
+  assert.equal(direct.localTokens.input,90);
+  evidence.checks.direct=direct.localTokens;
+
+  const oracleProvider={kind:'ollama',async *chat(){
+    yield {type:'content',text:JSON.stringify(output)};
+    yield {type:'done',reason:'stop',stats:{promptTokens:90,tokens:22}};
+  }};
+  const oracle=createOffload({
+    provider:oracleProvider,model,ctxTokens:2048,maxTokens:192,
+    readFiles:createFileReader({root:workspace}),
+    policy:createPolicy({mode:'block',deny:['offload-private-marker']}),
+    scheduler:{async run(call){return {value:await call(oracleProvider,model,{id:'loopback-fixture'})};}},
+  });
+  const reference=await oracle.delegate({...input,strategy:'direct'});
+  for(const field of ['summary','draft','uncertainty','requiresVerification']){
+    assert.deepEqual(direct[field],reference[field],field);
+  }
+  for(const field of ['text','quote','path','line','quoteVerified']){
+    assert.deepEqual(direct.findings[0][field],reference.findings[0][field],field);
+  }
+  assert.equal(direct.coverage.sourceCoverage,reference.coverage.sourceCoverage);
+  assert.deepEqual(direct.localTokens,reference.localTokens);
+  await assert.rejects(oracle.delegate({...input,paths:['private.txt']}),{name:'SecretBlockedError'});
+  evidence.checks.nodeDifferential={direct:true,quoteFields:true,usage:true,blockMode:true};
+
+  const corpus={...input,context:requestLine.repeat(48)};
+  const retrieve=ok(await invoke({...corpus,query:'世界 зелёный',strategy:'retrieve'}));
+  assert.equal(retrieve.coverage.strategy,'retrieve');
+  assert.equal(retrieve.coverage.complete,false);
+  assert.equal(retrieve.findings[0].quoteVerified,true);
+  const reduce=ok(await invoke({...corpus,strategy:'map-reduce'}));
+  assert.equal(reduce.coverage.complete,true);
+  assert.ok(reduce.localTokens.calls>1);
+  evidence.checks.retrieval=retrieve.coverage.sourceCoverage;
+  evidence.checks.mapReduce=reduce.localTokens.calls;
+
+  const batch=ok(await tool('kvalah_batch',{tasks:[input,{...input,paths:['../escape.txt']},input]}));
+  assert.deepEqual(batch.results.map(item=>item.ok),[true,false,true]);
+  assert.equal(ok(await tool('kvalah_auto',{goal:'sha256',paths:['факты.txt']})).level,1);
+  assert.equal(ok(await tool('kvalah_auto',{goal:'Approve release',prefer:'local',paths:['факты.txt']})).level,3);
+  assert.equal(ok(await tool('kvalah_auto',{goal:'Read the recorded fact',prefer:'local',paths:['факты.txt']})).level,2);
+  evidence.checks.batchAndRouting=true;
+
+  const before=evidence.providerCalls;
+  code(await invoke({...input,paths:['private.txt']}),'SENSITIVE_CONTENT');
+  code(await invoke({...input,instruction:'offload-private-marker'}),'SENSITIVE_CONTENT');
+  code(await invoke({...input,paths:['../escape.txt']}),'INVALID_PATH');
+  assert.equal(evidence.providerCalls,before);
+  otherClient=await connect(unrelated);
+  const reply=await otherClient.callTool({name:'kvalah_delegate',arguments:input});
+  code(reply,'PATH_DENIED');
+  assert.equal(evidence.providerCalls,before);
+  await otherClient.close();otherClient=null;
+  otherClient=await connect(workspace,'1','["offload-private-marker","additional-local-policy"]');
+  code(await otherClient.callTool({name:'kvalah_delegate',arguments:input}),'PATH_DENIED');
+  assert.equal(evidence.providerCalls,before);
+  await otherClient.close();otherClient=null;
+  evidence.checks.workspaceAndSecretFilter={workspace:true,matchingPolicyRequired:true};
+  behavior='cloud-model';
+  code(await invoke(),'LOCAL_MODEL_UNAVAILABLE');
+  assert.equal(evidence.providerCalls,before);
+  behavior='normal';
+  evidence.checks.remoteAliasDenied=true;
+
+  const updated=await app.api('/api/settings',{provider:'openai',baseUrl:providerUrl+'/v1',model,context:4096,workspace});
+  assert.equal(updated.status,200,JSON.stringify(updated.body));
+  const exact=ok(await invoke());
+  assert.equal(exact.coverage.tokenCount,'exact');
+  assert.equal(exact.providerCalls[0].preflightPromptTokens,101);
+  assert.equal(exact.localTokens.input,101);
+  assert.ok(templateCalls>0&&tokenizeCalls>0);
+  const exactCalls=evidence.providerCalls;
+  behavior='overflow';
+  code(await invoke(),'CONTEXT_OVERFLOW');
+  behavior='bad-tokenizer';
+  code(await invoke(),'TOKENIZER_ERROR');
+  assert.equal(evidence.providerCalls,exactCalls);
+  behavior='bad-json';
+  code(await invoke(),'INVALID_MODEL_RESPONSE');
+  behavior='normal';
+  evidence.checks.exactBudget=true;
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  await start({lowMemory:true});
+  activeClient=await connect(workspace);
+  const previous=evidence.providerCalls;
+  code(await invoke(),'RESOURCE_DENIED');
+  assert.equal(evidence.providerCalls,previous);
+  evidence.checks.memoryAdmission=true;
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  await start();
+  activeClient=await connect(workspace);
+  behavior='hold';
+  const abort=new AbortController();
+  const pending=invoke({...corpus,strategy:'map-reduce'},{signal:abort.signal});
+  pending.catch(()=>{});
+  await eventually(()=>activeCalls===1,'local provider started',5000);
+  const hold=evidence.providerCalls;
+  abort.abort(Error('synthetic parent cancellation'));
+  await assert.rejects(pending);
+  await eventually(()=>abortCalls===1,'provider disconnected on MCP cancellation',8000);
+  await sleep(200);
+  assert.equal(evidence.providerCalls,hold,'Cancellation scheduled another map call');
+  behavior='normal';
+  code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  assert.equal(evidence.providerCalls,hold);
+  evidence.checks.cancellation={providerDisconnected:true,unknownOwnerFenced:true};
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  data=path.join(root,'profile-stream-interruption');
+  await fs.mkdir(data);
+  await start();
+  activeClient=await connect(workspace);
+  behavior='broken';
+  code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  const interrupted=evidence.providerCalls;
+  behavior='normal';
+  code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+  assert.equal(evidence.providerCalls,interrupted);
+  evidence.checks.incompleteStreamRetainsOwnership=true;
+
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  data=path.join(root,'profile-offload-only');
+  await fs.mkdir(data);
+  await start({fixture:false});
+  activeClient=await connect(workspace);
+  const ordinary=await invoke();
+  if(ordinary.isError)code(ordinary,'RESOURCE_DENIED');
+  else ok(ordinary);
+  const source={win32:'windows_host_ram',darwin:'apple_unified_memory'}[process.platform]??'platform_unavailable';
+  assert.ok(app.log().includes('"source":"'+source+'"'), 'Clean Offload profile did not reach the native sensor path');
+  evidence.checks.cleanProfileHostAdmission={source,admitted:!ordinary.isError};
+  assert.equal(evidence.providerError,undefined);
+  evidence.status='PASS';
+}catch(error){
+  evidence.failure=error.message;
+  throw error;
+}finally{
+  await activeClient?.close();
+  await otherClient?.close();
+  await app?.stop();
+  provider.closeAllConnections();
+  await new Promise(resolve=>provider.close(resolve));
+  evidence.desktopSha256=createHash('sha256').update(await fs.readFile(desktop)).digest('hex');
+  evidence.mcpSha256=createHash('sha256').update(await fs.readFile(mcp)).digest('hex');
+  await fs.writeFile(report,JSON.stringify(evidence,null,2)+'\n');
+  const resolved=await fs.realpath(root);
+  assert.equal(path.dirname(resolved),systemTemp);
+  assert(path.basename(resolved).startsWith('kvalah-native-delegation-'));
+  await fs.rm(resolved,{recursive:true,force:true,maxRetries:5});
+}
+console.log(JSON.stringify({status:evidence.status,checks:evidence.checks,providerCalls:evidence.providerCalls}));

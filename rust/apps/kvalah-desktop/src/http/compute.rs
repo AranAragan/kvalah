@@ -550,6 +550,11 @@ fn next_policy(policy: &Policy, route: &str, input: &Value) -> ApiResult<Policy>
 }
 
 impl DesktopCompute {
+    pub(super) async fn check_offload_admission(&self, app: &App) -> ApiResult<()> {
+        let prefs = self.inner.lock().await.preferences.clone();
+        preparation::offload_admission(self, app, &prefs)
+    }
+
     pub(super) async fn research_view(&self, app: &App) -> Value {
         let state = self.inner.lock().await;
         let observed = state

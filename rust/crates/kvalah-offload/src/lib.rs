@@ -1,5 +1,6 @@
-//! Workspace-scoped, deterministic Offload operations. No process or model runtime.
+//! Workspace-scoped deterministic operations and read-only local delegation.
 
+pub mod delegation;
 mod dependency_graph;
 mod filter;
 mod intelligence;
@@ -129,9 +130,13 @@ pub struct Control {
 
 impl Control {
     pub fn new(timeout: Duration) -> Self {
+        Self::bounded(timeout, Duration::from_millis(DEFAULT_TIMEOUT_MS))
+    }
+
+    fn bounded(timeout: Duration, limit: Duration) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + timeout.min(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
+            deadline: Instant::now() + timeout.min(limit),
         }
     }
 

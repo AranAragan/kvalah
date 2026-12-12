@@ -103,7 +103,7 @@ impl Positions {
                 utf16_delta.push((next, delta));
             }
             if matches!(ch, '\n' | '\u{2028}' | '\u{2029}')
-                || (ch == '\r' && !chars.peek().is_some_and(|(_, next)| *next == '\n'))
+                || (ch == '\r' && chars.peek().is_none_or(|(_, next)| *next != '\n'))
             {
                 lines.push(next);
             }

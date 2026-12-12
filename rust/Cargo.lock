@@ -1135,6 +1135,7 @@ dependencies = [
  "kvalah-fusion",
  "kvalah-governor",
  "kvalah-inference",
+ "kvalah-offload",
  "kvalah-platform",
  "kvalah-protocol",
  "kvalah-python",
@@ -1237,8 +1238,10 @@ name = "kvalah-offload-mcp"
 version = "0.1.0"
 dependencies = [
  "kvalah-offload",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
