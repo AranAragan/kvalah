@@ -399,6 +399,11 @@ async function sharedChecks(){
     const hit=ok(await invoke(cachedTask));
     assert.equal(fresh.checks.quoteVerifiedFindings,1);
     assert.equal(hit.cache.hit,true);
+    assert.equal(hit.claimVerified,false);
+    assert.equal(hit.findings[0].claimVerified,false);
+    assert.equal(hit.findings[0].sourceBound,true);
+    assert.deepEqual(hit.evidence,fresh.evidence);
+    assert.equal(hit.snapshotDigest,fresh.snapshotDigest);
     assert.deepEqual(hit.localTokens,{input:0,output:0,calls:0});
     assert.equal(evidence.providerCalls,generated);
     catalogDigest='2'.repeat(64);
@@ -548,6 +553,12 @@ try{
   assert.equal(direct.coverage.tokenCount,'estimated');
   assert.equal(direct.findings[0].quoteVerified,true);
   assert.equal(direct.findings[0].line,2);
+  assert.equal(direct.verificationContract,'kvalah/evidence/2');
+  assert.equal(direct.findings[0].verified,false);
+  assert.equal(direct.findings[0].claimVerified,false);
+  assert.equal(direct.findings[0].sourceBound,true);
+  assert.equal(direct.evidence[0].snapshotDigest,direct.snapshotDigest);
+  evidence.checks.verificationV2=true;
   assert.equal(direct.localTokens.input,90);
   evidence.checks.direct=direct.localTokens;
 

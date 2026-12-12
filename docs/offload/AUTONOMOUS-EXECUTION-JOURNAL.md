@@ -188,3 +188,9 @@ Next step is separate literal source bindings from trusted claims. The private c
 The first replay scored 23/30. Guarded scans now detect hidden identifiers before clipping and never transmit omitted bytes. Partial negatives and historical queries remain ineligible. Standalone imperatives are counted without becoming declarations. Targeted tests passed. Draft verification remains unresolved.
 
 Next step is replay the unchanged corpus and version the verification response. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A04 · feat(offload): bind v2 claims and citations to exact UTF-8 ranges atomically
+
+A03 SDK replay retained 28/30 with the original scorer. V2 evidence and omission regressions passed 38 library and two MCP tests. Strict Clippy passed. Physical and CI tests remain separate.
+
+Next step is enforce Desktop and IPC receipts on every relevant branch. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

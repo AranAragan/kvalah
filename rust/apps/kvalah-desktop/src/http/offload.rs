@@ -278,7 +278,7 @@ pub(super) async fn run_task(
         .zip(limits.catalog_digest.as_deref())
         .map(|(input, digest)| {
             let mut hash = Sha256::new();
-            hash.update(b"kvalah-offload-draft/6:row-schema-v3");
+            hash.update(b"kvalah-offload-draft/7:proof-v2");
             hash.update(offload.binding.as_bytes());
             hash.update(digest.as_bytes());
             hash.update([u8::from(limits.llama_tokenizer)]);

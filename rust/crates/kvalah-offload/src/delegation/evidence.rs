@@ -626,16 +626,12 @@ impl<'a> Review<'a> {
         error: Option<&'static str>,
     ) -> Value {
         let binding = work.delegation_scope();
-        let sources:Vec<_>=task.sources.iter().enumerate().map(|(index,s)|json!({
-            "sourceId":index+1,"workspace":binding,"path":s.path,"sha256":s.digest,
-            "originalBytes":s.original_bytes,"offset":s.offset_bytes,"searchedBytes":s.text.len()
-        })).collect();
         let evidence:Vec<_>=self.rows.iter().map(|row|json!({
             "id":row.id,"sourceId":row.source+1,"entity":self.entity,
             "sha256":crate::operations::hex_digest(&Sha256::digest(row.text.as_bytes())),
             "workspace":binding,"snapshotComplete":self.complete && self.issue.is_none(),
             "path":task.sources[row.source].path,"startLine":row.line,"endLine":row.line,
-            "text":row.text,"reason":if row.supports{"entity-and-attribute"}else{"exact-entity"}
+            "startByte":row.offset,"endByte":row.offset+row.text.len(),"text":row.text,"reason":if row.supports{"entity-and-attribute"}else{"exact-entity"}
         })).collect();
         scope["searchComplete"] = json!(self.complete && self.issue.is_none());
         let mut candidates = self.rows.iter().filter(|row| row.supports);
@@ -677,7 +673,7 @@ impl<'a> Review<'a> {
             }
         });
         let mut reply = json!({
-            "level":3, "requiresVerification":true, "coverage":scope, "sources":sources,
+            "level":3, "requiresVerification":true, "coverage":scope,
             "evidence":evidence,"summary":"","draft":"","findings":[],"localTokens":{"calls":0,"input":0,"output":0},
             "providerCalls":[], "cost":{"cloudTelemetry":"NOT_MEASURED"},
             "checks":{"structured":true,"outputAssessment":"unverified","verifiedFindings":0,
@@ -749,7 +745,12 @@ pub(in crate::delegation) fn extract(
     for file in scope["files"].as_array_mut().expect("coverage files") {
         file["modelBytes"] = json!(0);
     }
-    Ok(review.result(work, task, None, scope, None))
+    super::super::bundle::seal(
+        work,
+        task,
+        review.result(work, task, None, scope, None),
+        control,
+    )
 }
 
 fn selection_call(
@@ -903,5 +904,5 @@ pub(super) async fn execute(
             "input":run.usage.complete_input.then_some(run.usage.input),
             "output":run.usage.complete_output.then_some(run.usage.output)});
     }
-    Ok(result)
+    super::super::bundle::seal(run.work, task, result, run.control)
 }

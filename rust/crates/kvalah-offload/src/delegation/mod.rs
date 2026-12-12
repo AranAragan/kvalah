@@ -1,5 +1,6 @@
 //! Read-only local-model delegation. Source access is always mediated by Workspace.
 
+mod bundle;
 mod context;
 #[cfg(test)]
 mod engine_tests;

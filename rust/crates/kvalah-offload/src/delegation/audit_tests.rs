@@ -155,3 +155,61 @@ fn exact_record_grammar_prevents_misplaced_scope_or_unparsed_modifiers() {
         assert_eq!(check(q, "U-73 status: green.", "extract")["level"], 3);
     }
 }
+
+#[test]
+fn ranges_and_literals_distinguish_codepoints_and_duplicate_locations() {
+    let root = tempfile::tempdir().unwrap();
+    let w = Workspace::open(root.path(), &[]).unwrap();
+    let mut m = Fixture::model(
+        r#"{"summary":"the wrong outcome","findings":[{"quote":"real cat"},{"quote":"aaaa"},{"quote":"not here"}]}"#,
+    );
+    let ctx = "π🙂 real cat today\naaaaa";
+    let r = run(
+        &w,
+        json!({"kind":"review","instruction":"Extract notes","context":ctx}),
+        &mut m,
+        Budget::new(4096, 192).unwrap(),
+        &Control::new(CONTROL),
+    )
+    .unwrap();
+    assert_eq!(r["verificationContract"], "kvalah/evidence/2");
+    let first = &r["evidence"][0];
+    assert_eq!(
+        &ctx[first["startByte"].as_u64().unwrap() as usize
+            ..first["endByte"].as_u64().unwrap() as usize],
+        "real cat"
+    );
+    assert_eq!(first["startLine"], 1);
+    assert_eq!(r["findings"][1]["ambiguous"], true);
+    assert_eq!(r["findings"][1]["sourceBound"], false);
+    assert_eq!(r["findings"][2]["quoteVerified"], false);
+    assert_eq!(r["claimVerified"], false);
+    assert_eq!(r["evidence"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn omitted_conflict_is_a_veto_even_when_the_line_crosses_a_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let w = Workspace::open(root.path(), &[]).unwrap();
+    let text = "Z-13 color: hidden.\nZ-13 color: red.";
+    std::fs::write(root.path().join("record"), text).unwrap();
+    for n in [text.len() - 2, 20, 17] {
+        let task=Task::parse(json!({"kind":"review","grounding":"extract","instruction":"What is the color of Z-13?","paths":["record"],"tailBytes":n})).unwrap();
+        let r = w.extract_records(task, &Control::new(CONTROL)).unwrap();
+        assert_eq!(r["claimVerified"], false);
+        assert!(!r.to_string().contains("hidden"));
+    }
+}
+#[test]
+fn compact_proof_is_bound_to_snapshot_scope_and_exact_line() {
+    let q = "Which color for record Q-71?";
+    let r = check(q, "π 😀\r\nQ-71 color: blue.", "extract");
+    assert_eq!(r["claimVerified"], true);
+    assert_eq!(r["evidence"][0]["sourceDigest"], r["sources"][0]["sha256"]);
+    assert_eq!(r["evidence"][0]["snapshotDigest"], r["snapshotDigest"]);
+    assert_eq!(r["evidence"][0]["startByte"], 9);
+    assert_eq!(r["evidence"][0]["endLine"], 2);
+    let literal = check(q, "π 😀\r\nQ-71 color: blue.", "evidence");
+    assert_eq!(literal["findings"][0]["sourceBound"], true);
+    assert_eq!(literal["findings"][0]["claimVerified"], false);
+    assert_eq!(literal["claimVerified"], false);
+}

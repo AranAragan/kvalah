@@ -59,7 +59,10 @@ pub(super) struct Finding {
     quote: String,
     path: Option<String>,
     line: Option<usize>,
-    quote_verified: bool,
+    pub(super) quote_verified: bool,
+    source_id: Option<usize>,
+    start_byte: Option<usize>,
+    end_byte: Option<usize>,
     pub(super) verified: bool,
     ambiguous: bool,
     path_mismatch: bool,
@@ -170,58 +173,54 @@ pub(super) fn validate(
 
 fn check(claim: Claim, fragments: &[Fragment<'_>]) -> Finding {
     let quote = claim.quote.trim();
-    let lines: Vec<_> = quote.lines().collect();
     let mut targets = Vec::new();
     let mut other_path = false;
-    if quote.chars().count() >= 4 && (1..=20).contains(&lines.len()) {
-        'fragments: for fragment in fragments {
-            let possible_path = claim
-                .path
-                .as_deref()
-                .is_none_or(|p| fragment.path == Some(p));
-            let mut byte_at = 0;
-            for (index, line) in fragment.text.split_inclusive('\n').enumerate() {
-                let at = fragment.start_line + index;
-                let from = byte_at;
-                byte_at += line.len();
-                if claim.line.is_some_and(|claimed| claimed != at) {
-                    continue;
-                }
-                let matches = line.match_indices(lines[0]).any(|(column, _)| {
-                    let mut source_lines = fragment.text[from + column..].lines();
-                    lines.iter().enumerate().all(|(i, expected)| {
-                        source_lines.next().is_some_and(|actual| {
-                            if i + 1 == lines.len() {
-                                actual.starts_with(*expected)
-                            } else {
-                                actual == *expected
-                            }
-                        })
-                    })
-                });
-                if matches {
-                    if possible_path {
-                        let target = (fragment.path, at);
+    if quote.chars().count() >= 4 && (1..=20).contains(&quote.lines().count()) {
+        'outer: for fragment in fragments {
+            let mut line = fragment.start_line;
+            let mut from = 0;
+            let mut rest = fragment.text;
+            while let Some(rel) = rest.find(quote) {
+                line += super::line_breaks(&rest[..rel]);
+                let start = fragment.offset + from + rel;
+                if claim.line.is_none_or(|wanted| wanted == line) {
+                    if claim
+                        .path
+                        .as_deref()
+                        .is_none_or(|p| fragment.path == Some(p))
+                    {
+                        let target = (fragment.source, fragment.path, line, start);
                         if !targets.contains(&target) {
                             targets.push(target);
-                            if targets.len() == 2 {
-                                break 'fragments;
-                            }
+                        }
+                        if targets.len() == 2 {
+                            break 'outer;
                         }
                     } else {
                         other_path = true;
                     }
                 }
+                // Advance only one scalar so overlapping occurrences remain ambiguous.
+                let advance = rel + quote.chars().next().expect("nonempty").len_utf8();
+                rest = &rest[advance..];
+                from += advance;
             }
         }
     }
     let verified = !targets.is_empty();
     let ambiguous = targets.len() > 1;
-    let (path, line) = if let [(path, line)] = targets.as_slice() {
-        (path.map(str::to_owned), Some(*line))
-    } else {
-        (None, None)
-    };
+    let (path, line, source_id, start_byte, end_byte) =
+        if let [(index, path, line, start)] = targets.as_slice() {
+            (
+                path.map(str::to_owned),
+                Some(*line),
+                Some(index + 1),
+                Some(*start),
+                Some(*start + quote.len()),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
     Finding {
         text: if claim.text.trim().is_empty() {
             quote.into()
@@ -232,7 +231,10 @@ fn check(claim: Claim, fragments: &[Fragment<'_>]) -> Finding {
         path,
         line,
         quote_verified: verified,
-        verified,
+        verified: false,
+        source_id,
+        start_byte,
+        end_byte,
         ambiguous,
         path_mismatch: !verified && other_path,
     }

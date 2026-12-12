@@ -128,9 +128,9 @@ pub trait Model {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Fragment<'a> {
     #[serde(skip)]
-    source: usize,
+    pub(super) source: usize,
     #[serde(skip)]
-    offset: usize,
+    pub(super) offset: usize,
     pub(super) path: Option<&'a str>,
     pub(super) text: &'a str,
     pub(super) start_line: usize,
@@ -743,7 +743,7 @@ pub(super) async fn execute(
     let confirmed = draft
         .findings
         .iter()
-        .filter(|finding| finding.verified)
+        .filter(|finding| finding.quote_verified)
         .count();
     let unconfirmed = draft.findings.len() - confirmed;
     let unverified = !coverage["complete"].as_bool().unwrap_or(false) || unconfirmed > 0;
@@ -752,16 +752,21 @@ pub(super) async fn execute(
     } else {
         draft.uncertainty
     };
-    Ok(json!({
-        "level":2,"model":run.model.name(),"node":"local","requiresVerification":true,
-        "summary":draft.summary,"draft":draft.draft,"findings":draft.findings,
-        "uncertainty":uncertainty,"coverage":coverage,
-        "checks":{"structured":true,"quoteVerifiedFindings":confirmed,
-          "verifiedFindings":confirmed,"unverifiedFindings":unconfirmed,
-          "warnings":run.warnings,"outputAssessment":"unassessed"},
-        "localTokens":{"input":run.usage.complete_input.then_some(run.usage.input),
-          "output":run.usage.complete_output.then_some(run.usage.output),"calls":run.usage.calls.len()},
-        "providerCalls": run.usage.calls,
-        "cost":{"cloudTelemetry":"NOT_MEASURED"},
-    }))
+    super::bundle::seal(
+        work,
+        &task,
+        json!({
+            "level":2,"model":run.model.name(),"node":"local","requiresVerification":true,
+            "summary":draft.summary,"draft":draft.draft,"findings":draft.findings,
+            "uncertainty":uncertainty,"coverage":coverage,
+            "checks":{"structured":true,"quoteVerifiedFindings":confirmed,
+              "verifiedFindings":0,"unverifiedFindings":confirmed+unconfirmed,
+              "warnings":run.warnings,"outputAssessment":"unassessed"},
+            "localTokens":{"input":run.usage.complete_input.then_some(run.usage.input),
+              "output":run.usage.complete_output.then_some(run.usage.output),"calls":run.usage.calls.len()},
+            "providerCalls": run.usage.calls,
+            "cost":{"cloudTelemetry":"NOT_MEASURED"},
+        }),
+        control,
+    )
 }
