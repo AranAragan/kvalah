@@ -14,7 +14,7 @@ import {startNative} from '../rust07completion/http-client.mjs';
 import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {traceLine,waitForProductAdmission} from './pr11-physical-support.mjs';
 
-import {checkDeviceList,inspectPlacement,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
+import {checkDeviceList,inspectPlacement,placementArgs,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
 
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
@@ -212,9 +212,10 @@ try{
     result.deviceMapping={visible:selected.uuid,ordinal:device,provider:checkDeviceList(listed,selected)};
     assert.equal(sensors().gpu.pci,selected.pci);
   }
+  const providerStart=since();
   server=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',String(port),'-c','4096',
     '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots','--offline',
-    '--device',device,'--verbose','--log-file',providerLog],
+    ...placementArgs(device,providerLog)],
     {env:providerEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
   serverExit=once(server,'exit');
   serverExit.catch(()=>{});
@@ -229,6 +230,7 @@ try{
     return placement?{current,...placement}:null;
   },'GPU layer placement and nonzero model buffer in the provider log',25000);
   result.layers={offloaded:loaded.layers,total:loaded.totalLayers};
+  record('layer-placement-observed',{afterSpawnMs:since()-providerStart});
   const ownedLoader=await fence();
   assert.equal(ownedLoader.owner,'model_loading');
   assert.equal(ownedLoader.generation,loading.generation);
@@ -237,6 +239,7 @@ try{
   record('offload-submitted-while-loading',{generation:loading.generation,gpuAllocated:true});
   await waitFor(()=>fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false),
     'GPU model residency',25000);
+  record('provider-ready',{afterSpawnMs:since()-providerStart});
   await sleep(100);
   assert.equal((await fence()).owner,'model_loading');
   result.deviceBufferMiB=loaded.allocations.reduce((total,value)=>total+value,0);

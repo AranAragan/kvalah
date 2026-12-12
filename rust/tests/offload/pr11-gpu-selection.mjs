@@ -29,6 +29,15 @@ export function checkDeviceList(output,selected){
   return found[0];
 }
 
+// The pinned b12651 server can answer /health at the default verbosity
+// without emitting the per-device buffers. Require the same diagnostic
+// level in both physical harnesses. The log lives in a disposable QA root.
+export function placementArgs(device,logFile) {
+  assert.match(device,/^(?:CUDA|MTL)0$/);
+  assert.ok(logFile);
+  return ['--device',device,'--verbose','--log-file',logFile];
+}
+
 export function inspectPlacement(log,device) {
   assert.match(device,/^(?:CUDA|MTL)0$/);
   const placement=log.match(/offloaded ([1-9]\d*)\/([1-9]\d*) layers to GPU/i);

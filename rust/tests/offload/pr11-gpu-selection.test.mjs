@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {checkDeviceList,inspectPlacement,selectCuda} from './pr11-gpu-selection.mjs';
+import {checkDeviceList,inspectPlacement,placementArgs,selectCuda} from './pr11-gpu-selection.mjs';
 
 const allowed='GPU-00000000-0000-0000-0000-000000000001';
 const row='3,'+allowed+',00000000:03:00.0,NVIDIA Lab Card,555.99,8192,6040,43,5';
@@ -34,4 +34,13 @@ test('CPU generation, wrong ordinal and buffer-only placement are not proof',()=
       assert.equal(inspectPlacement(text,device),null);
     }
   }
+});
+
+test('both QA providers request the b12651 layer and allocation diagnostics',()=>{
+  for(const name of ['CUDA0','MTL0']){
+    assert.deepEqual(placementArgs(name,'lab log'),['--device',name,'--verbose','--log-file','lab log']);
+    assert.equal(inspectPlacement('GET /health 200',name),null);
+  }
+  assert.throws(()=>placementArgs('CPU','lab log'));
+  assert.throws(()=>placementArgs('CUDA0',''));
 });

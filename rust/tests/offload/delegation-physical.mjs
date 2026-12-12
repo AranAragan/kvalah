@@ -21,7 +21,7 @@ import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {judgeAttempt,judgeSeries,materializeCorpus} from './pr11-quality.mjs';
 import {traceLine,waitForProductAdmission} from './pr11-physical-support.mjs';
 
-import {checkDeviceList,inspectPlacement,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
+import {checkDeviceList,inspectPlacement,placementArgs,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
 
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
@@ -382,9 +382,10 @@ try{
         record.deviceMapping=checkDeviceList(listing,selected);
       }
     }
+    const providerStart=performance.now();
     child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
       '-c',String(context),'-ngl',gpu?'99':'0','-np','1','-t','2','--alias',alias,'--jinja',
-      ...(gpu?['--device',gpu,'--offline','--log-file',providerLog]:[])],
+      ...(gpu?['--offline',...placementArgs(gpu,providerLog)]:[])],
       {env:childEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
     childExit=once(child,'exit');
     if(comparison)finishObservation=observeProcess(child);
@@ -404,9 +405,12 @@ try{
       if(healthy)break;
       await sleep(150);
     }
+    record.providerStartup={healthy,elapsedMs:Math.round(performance.now()-providerStart)};
     assert.ok(healthy,'Pinned server did not become healthy');
     if(gpu){
-      const placement=inspectPlacement(await fs.readFile(providerLog,'utf8'),gpu);
+      const lines=(await fs.readFile(providerLog,'utf8')).split(/\r?\n/);
+      record.placementEvidence=lines.filter(line=>/offloaded \d+\/\d+ layers to GPU|(?:CUDA|MTL)0(?:_Mapped)?\s+model buffer size/i.test(line)).slice(-12);
+      const placement=inspectPlacement(record.placementEvidence.join('\n'),gpu);
       assert.ok(placement,'Missing resident device allocation');
       assert.equal(placement.layers,placement.totalLayers,'Partial offload is a different benchmark');
       record.placement=gpu;

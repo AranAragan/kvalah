@@ -29,3 +29,9 @@ KVALAH_OFFLOAD_TEST_IPC=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" 
 ```
 
 The last two commands exercise the product transport with synthetic work. The SDK model is a scripted provider. The hash workload measures integrity and queue drainage separately from generation throughput.
+
+## Later measurements on the same product code
+
+At `0b1ee52`, physical RTX 5070 and Metal tests passed. The measured provider buffer was 373.73 MiB on CUDA and about 373.7 MiB on Metal. The Windows owner retained generation 14 after the interrupted call, with the successor released at 16 after 635 ms. On Mac the generations were 15 and 17, spanning 1411 ms. The same 80-request deterministic IPC load drained on MSI, Mac and ROG. The hosted macOS and Linux jobs independently observed an access denial for a different OS identity. Physical cross-user sessions are still a separate gate.
+
+On RTX 2070 the diagnostic sample at 26.283 s still returned HTTP 503. At 27.286 s the endpoint returned 200. This observation was outside the 25 s residency limit, so it cannot count as a successful run. The dedicated CUDA cache grew during startup. The warm run reached the MCP call but could still time out. Record whether the cache was already populated. An isolated CUDA cache may be selected using the provider process environment. Never delete or seed a user's cache. The GPU comparison now requests the same verbose layer evidence as the contention probe. A successful health response alone gives no credit for placement. All verbose output must remain in the private synthetic lab.
