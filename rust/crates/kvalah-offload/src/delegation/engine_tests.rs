@@ -505,3 +505,47 @@ fn localized_fields_never_infer_missing_facts_from_ambiguous_values() {
         3
     );
 }
+
+#[test]
+fn event_times_are_not_inferred_from_other_ids_or_unparsed_language() {
+    let root = tempfile::tempdir().unwrap();
+    let w = Workspace::open(root.path(), &[]).unwrap();
+    let control = Control::new(CONTROL);
+    let ask = |question: &str, context: &str| {
+        let task = Task::parse(
+            json!({"kind":"logs","instruction":question,"context":context,"grounding":"extract"}),
+        )
+        .unwrap();
+        w.extract_records(task, &control).unwrap()
+    };
+    let q = "Когда отправляется автобус TR-413?";
+    let ok = ask(
+        q,
+        "Автобус TR-4137 отправляется в 17:30.\nАвтобус TR-413 значится в расписании.",
+    );
+    assert_eq!(
+        ok["checks"]["absenceScope"]["field"],
+        "event-time/отправляется"
+    );
+    assert_eq!(ask(q, "Автобус TR-413 отправится в 09:15.")["level"], 1);
+    for line in [
+        "TR-413 отправляется в полдень.",
+        "TR-413 есть в реестре после полудня.",
+        "TR-413 внесён в реестр.\nTR-413 время уточняется.",
+        "TR-413 отправляется в 42:15.",
+        "TR-413 отправляется в 07:12 или в 08:23.",
+        "TR-413 отправляется после 22:15.",
+        "TR-413 прибудет в 09:00.",
+        "TR-413 отправляется в 10:00.\nTR-413 отправляется в 11:00.",
+        "TR-4137 значится в реестре.",
+    ] {
+        assert_eq!(ask(q, line)["level"], 3, "{line}");
+    }
+    assert_eq!(
+        ask(
+            "Сравни время открытия объекта R-009?",
+            "Объект R-009 внесён в реестр."
+        )["level"],
+        3
+    );
+}

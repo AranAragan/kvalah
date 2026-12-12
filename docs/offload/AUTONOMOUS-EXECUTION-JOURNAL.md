@@ -138,3 +138,7 @@ Baseline f02b9dc81bbfa3f6fe88120ccd93393d0a844d3e. Recomputed the four common ha
 ### 03.3 · fix(offload): route bounded unread files and prefer exact CPU operations
 
 After 595179a, normalized and deduplicated unseen source bytes are counted only after workspace and secret checks. Explicitly loaded context stays with the primary agent. A narrow exact lookup uses the existing CPU lane. Desktop repeats scope and source validation before use. On MSI, 20/20 native MCP cases passed with a counting HTTP stub. This is routing evidence only. Next check the real Desktop, the four baseline cases and bounded time lookups.
+
+### 03.3 · fix(offload): distinguish explicit clock records from membership without times
+
+After 530274f. Event lookup separates clock values from list membership under complete coverage. Preserve both partial-history refusals. A failing positive clock test exposed time truncation at the colon. The revised extractor uses the original suffix. 28 library tests, one MCP test, strict Clippy passed on MSI. Next verify against the unchanged judge.

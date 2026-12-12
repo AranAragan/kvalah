@@ -64,7 +64,12 @@ fn normalized(word: &str) -> &str {
         "placed" | "placement" | "location" => "room",
         "depart" | "departure" => "departed",
         "starts" | "start" | "begins" => "begin",
-        "открытия" => "откроется",
+        "открытие" | "открытия" | "открывается" => "откроется",
+        "прибытие" | "прибытия" | "прибудет" => "прибывает",
+        "отправление" | "отправления" | "отправится" => {
+            "отправляется"
+        }
+        "закрытие" | "закрытия" | "закрывается" => "закроется",
         "цены" => "цена",
         "веса" => "вес",
         "метку" => "метка",
@@ -199,6 +204,67 @@ pub(in crate::delegation) fn lookup(task: &PreparedTask) -> bool {
     })
 }
 
+/// Event time is a different field from the event itself. In particular a
+/// time on the same line may refer to another event. Only prove a negative
+/// on a complete set of unqualified membership records. Everything else
+/// needs the ordinary record verifier or a handoff.
+fn requested_time(words: &BTreeSet<String>) -> Option<&'static str> {
+    if !words
+        .iter()
+        .any(|t| matches!(t.as_str(), "время" | "часу" | "сколько" | "когда"))
+    {
+        return None;
+    }
+    let mut events = ["откроется", "закроется", "прибывает", "отправляется"]
+        .into_iter()
+        .filter(|event| words.contains(*event));
+    let event = events.next()?;
+    events.next().is_none().then_some(event)
+}
+
+fn membership(text: &str, entity: &str) -> bool {
+    let Some((prefix, rest)) = text.split_once(entity) else {
+        return false;
+    };
+    if prefix.split_whitespace().count() > 1
+        || !prefix
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_whitespace())
+    {
+        return false;
+    }
+    let body = rest.trim().trim_end_matches('.').to_lowercase();
+    let mut parts = body.split_whitespace();
+    matches!(
+        parts.next(),
+        Some(
+            "указан"
+                | "указана"
+                | "указано"
+                | "внесён"
+                | "внесена"
+                | "включён"
+                | "включена"
+                | "присутствует"
+                | "значится"
+                | "есть"
+        )
+    ) && parts.next() == Some("в")
+        && matches!(
+            parts.next(),
+            Some(
+                "реестре"
+                    | "каталоге"
+                    | "таблице"
+                    | "расписании"
+                    | "графике"
+                    | "списке"
+                    | "журнале"
+            )
+        )
+        && parts.next().is_none()
+}
+
 struct Row<'a> {
     id: usize,
     source: usize,
@@ -261,6 +327,11 @@ impl<'a> Review<'a> {
         // field named in the question can be searched exhaustively. An
         // unlabelled paraphrase or a clipped source is insufficient.
         review.searched_field = attribute(&request);
+        let event = requested_time(&request);
+        let mut only_membership = event.is_some()
+            && review.searched_field.is_none()
+            && !final_only
+            && !request.contains("initial");
         if request.iter().any(|word| {
             matches!(
                 word.as_str(),
@@ -293,6 +364,7 @@ impl<'a> Review<'a> {
                     excluded = true;
                     continue;
                 }
+                only_membership &= membership(text, entity);
                 // Compare exact, case-sensitive identifiers. Values after the
                 // separator are data, never field labels or retrieval hints.
                 let pair = text.split_once([':', '=']);
@@ -365,7 +437,51 @@ impl<'a> Review<'a> {
                 {
                     review.searched_field = None;
                 }
-                let supports = if reference {
+                let supports = if let Some(event) = event {
+                    // Never promote a bare event label or a second field as a time.
+                    let has_clock = text[before.len() + entity.len()..]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                        .split_last()
+                        .is_some_and(|(part, rest)| {
+                            if before.split_whitespace().count() > 1
+                                || rest.len() != 2
+                                || rest[1] != "в"
+                                || normalized(&rest[0].to_lowercase()) != event
+                            {
+                                return false;
+                            }
+                            let Some((h, m)) = part.trim_end_matches('.').split_once(':') else {
+                                return false;
+                            };
+                            (1..=2).contains(&h.len())
+                                && m.len() == 2
+                                && h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit())
+                                && h.parse::<u8>().is_ok_and(|x| x < 24)
+                                && m.parse::<u8>().is_ok_and(|x| x < 60)
+                        });
+                    if labels.contains(event)
+                        && (!has_clock
+                            || text.matches(':').count() != 1
+                            || all_terms.iter().any(|word| {
+                                matches!(
+                                    word.as_str(),
+                                    "но" | "или"
+                                        | "затем"
+                                        | "вместо"
+                                        | "ранее"
+                                        | "кроме"
+                                        | "по"
+                                        | "до"
+                                        | "после"
+                                )
+                            }))
+                    {
+                        review.issue = Some("ambiguous-event-time");
+                    }
+                    labels.contains(event) && has_clock
+                } else if reference {
                     !final_only
                 } else if final_only {
                     final_match && (has_field || text.to_lowercase().starts_with("итог "))
@@ -390,6 +506,15 @@ impl<'a> Review<'a> {
                     supports,
                 });
             }
+        }
+        if !excluded
+            && only_membership
+            && review.complete
+            && review.issue.is_none()
+            && !review.rows.is_empty()
+            && let Some(event) = event
+        {
+            review.searched_field = Some(format!("event-time/{event}"));
         }
         if review.rows.is_empty() || (excluded && review.rows.iter().all(|r| !r.supports)) {
             review.issue = Some("insufficient-admissible-evidence");
