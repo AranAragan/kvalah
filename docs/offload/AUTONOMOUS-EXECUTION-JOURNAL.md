@@ -122,3 +122,7 @@ Parent `82e83af`. On Mac ARM64 25/25 layers resident on Metal. Both Chat directi
 ## 03.2 — model lab and placement controls
 
 Parent `a776d96`. CPU 0.5B stays the control. Added approved Q4_K_M hashes including both 7B pieces. Loading in comparison mode now has a separate real admission and a loader permit before the provider is started. In the opt-in GPU lane require enumeration under one UUID, matching PCI continuity, an admitted memory budget, full layer placement and model buffers. The ABI test checks run on Hosted CI with no GPU claim. MSI HTTP and IPC fixtures and the 80-request load passed. Release 19/19 metadata checks passed with local hashes for seven downloads. The physical run must still prove placement, request results and all activation gates.
+
+## 03.2 — handoff and reproduction record
+
+Parent `b975515`. The committed reports separate the earlier checkpoints, provisional device measurements, residual requirements and the distributed boundary. Deployment stayed on public source from the draft branch. The first ROG build had mixed LLVM and GNU inputs and crashed on MCP initialize with both PATH variants. With the same public tree, Rust 1.89 and a consistent GNU/MSVCRT kit, the two initializations exited zero. The first Mac Qwen run and both MSI admission denials are preserved. MSI passed SDK and L2 on `a776d96`. Next record final physical runs and exact CI independently in the private evidence and the draft description. Keep published releases unchanged.
