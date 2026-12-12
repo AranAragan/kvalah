@@ -27,9 +27,17 @@ fn main() {
                     .refresh(&w, &[&line], Resolution::SameDirectoryExact, &c)
                     .unwrap();
                 assert_eq!(v.snapshot, second.snapshot);
+                let links: Vec<_> = v
+                    .references
+                    .iter()
+                    .filter_map(|r| {
+                        let def = v.definition_at(&r.location.path, r.location.byte)?;
+                        Some([r.location.byte, def.location.byte])
+                    })
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::json!({"partial":v.partial,"unsupported":v.unsupported,"definitions":v.definitions.len(),"references":v.references.len(),"resolved":v.references.iter().filter(|r|r.target.is_some()).count(),"coldUs":micros,"hotUs":t.elapsed().as_micros(),"hits":second.cache_hits,"bytes":serde_json::to_vec(&v).unwrap().len()})
+                    serde_json::json!({"links":links,"partial":v.partial,"unsupported":v.unsupported,"definitions":v.definitions.len(),"references":v.references.len(),"resolved":v.references.iter().filter(|r|r.target.is_some()).count(),"coldUs":micros,"hotUs":t.elapsed().as_micros(),"hits":second.cache_hits,"bytes":serde_json::to_vec(&v).unwrap().len()})
                 );
             }
             Err(e) => println!("{}", serde_json::json!({"error":e.code()})),

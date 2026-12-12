@@ -36,8 +36,8 @@ impl LanguageAdapter for Language {
     }
     fn schema(&self) -> &'static str {
         match self {
-            Self::TypeScript => "lex/1:tree-sitter-0.26.11:ts-0.23.2:no-config",
-            Self::JavaScript => "lex/1:tree-sitter-0.26.11:js-0.25.0:no-config",
+            Self::TypeScript => "lex/2:tree-sitter-0.26.11:ts-0.23.2:no-config",
+            Self::JavaScript => "lex/2:tree-sitter-0.26.11:js-0.25.0:no-config",
             _ => "unsupported",
         }
     }
@@ -418,6 +418,148 @@ impl Walker<'_> {
         Ok(())
     }
 }
+// An unsupported construct invalidates module-level resolution. A simple
+// parameter in a return-only function can still be proven locally. Never
+// infer a global, import, export, property or dynamic binding from this pass.
+impl Walker<'_> {
+    fn tick(&mut self, depth: usize) -> Result<()> {
+        self.control.check()?;
+        self.count += 1;
+        if self.count > MAX_NODES || depth > 64 || self.unit.items() > MAX_ITEMS {
+            return Err(Error::Budget);
+        }
+        Ok(())
+    }
+    fn isolated(&mut self, n: Node<'_>, depth: usize) -> Result<()> {
+        self.tick(depth)?;
+        if n.kind() == "function_declaration" {
+            self.local_return(n)?;
+        } else {
+            for item in n.named_children(&mut n.walk()) {
+                self.isolated(item, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    fn local_return(&mut self, n: Node<'_>) -> Result<()> {
+        let (Some(params), Some(body)) = (
+            n.child_by_field_name("parameters"),
+            n.child_by_field_name("body"),
+        ) else {
+            return Ok(());
+        };
+        if params.named_child_count() > 64 || body.named_child_count() != 1 {
+            return Ok(());
+        }
+        let Some(ret) = body
+            .named_child(0)
+            .filter(|n| n.kind() == "return_statement")
+        else {
+            return Ok(());
+        };
+        let mut args = BTreeMap::new();
+        for p in params.named_children(&mut params.walk()) {
+            let name = match p.kind() {
+                "identifier" => p,
+                "required_parameter" | "optional_parameter"
+                    if p.child_by_field_name("value").is_none() =>
+                {
+                    let Some(id) = p
+                        .child_by_field_name("pattern")
+                        .filter(|n| n.kind() == "identifier")
+                    else {
+                        return Ok(());
+                    };
+                    id
+                }
+                _ => return Ok(()),
+            };
+            let s = text(name, self.src);
+            if !plain(s)
+                || matches!(s, "arguments" | "eval" | "this")
+                || args.insert(s, (name, p)).is_some()
+            {
+                return Ok(());
+            }
+        }
+        if args.is_empty() {
+            return Ok(());
+        }
+        let mut refs = Vec::new();
+        if !self.expression(ret, 0, &mut refs)? {
+            return Ok(());
+        }
+        refs.retain(|u| args.contains_key(u.name.as_str()));
+        if refs.is_empty() {
+            return Ok(());
+        }
+        // Index zero is always the empty, non-exporting module scope.
+        let scope = self.unit.add_scope(None, None);
+        for (_, (name, p)) in args {
+            self.unit
+                .define(scope, name, p, self.src, self.key, false)?;
+        }
+        for mut u in refs {
+            u.scope = scope;
+            self.unit.uses.push(u);
+        }
+        if self.unit.items() > MAX_ITEMS {
+            return Err(Error::Budget);
+        }
+        Ok(())
+    }
+    fn expression(&mut self, n: Node<'_>, depth: usize, refs: &mut Vec<Usage>) -> Result<bool> {
+        self.tick(depth)?;
+        match n.kind() {
+            "identifier" => {
+                let name = text(n, self.src);
+                if !plain(name) || matches!(name, "eval" | "arguments") {
+                    return Ok(false);
+                }
+                let call = n.parent().is_some_and(|p| {
+                    p.kind() == "call_expression" && p.child_by_field_name("function") == Some(n)
+                });
+                refs.push(Usage {
+                    scope: 0,
+                    name: name.to_owned(),
+                    byte: n.start_byte(),
+                    call,
+                });
+                return Ok(true);
+            }
+            "comment"
+            | "property_identifier"
+            | "number"
+            | "string"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "optional_chain"
+            | "this"
+            | "type_arguments" => return Ok(true),
+            "member_expression"
+            | "subscript_expression"
+            | "call_expression"
+            | "arguments"
+            | "return_statement"
+            | "binary_expression"
+            | "parenthesized_expression"
+            | "unary_expression"
+            | "ternary_expression"
+            | "non_null_expression"
+            | "array"
+            | "spread_element" => (),
+            _ => return Ok(false),
+        }
+        for child in n.named_children(&mut n.walk()) {
+            if !self.expression(child, depth + 1, refs)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 fn parse(key: &Key, source: &str, c: &Control) -> Result<Unit> {
     let mut parser = Parser::new();
     let grammar = match language(&key.path)? {
@@ -440,15 +582,17 @@ fn parse(key: &Key, source: &str, c: &Control) -> Result<Unit> {
         unit: Unit::default(),
     };
     w.unit.add_scope(None, None);
-    w.walk(tree.root_node(), 0, 0, false)?;
-    if w.unit.tainted {
-        w.unit.unsupported += 1;
-        w.unit.defs.clear();
-        w.unit.imports.clear();
-        w.unit.uses.clear();
-        w.unit.scopes.clear();
-        w.unit.forwards.clear()
+    match w.walk(tree.root_node(), 0, 0, false) {
+        Ok(()) if !w.unit.tainted => return Ok(w.unit),
+        Ok(()) | Err(Error::ParseFailed) => (),
+        Err(err) => return Err(err),
     }
+    w.unit = Unit {
+        unsupported: w.unit.unsupported + 1,
+        ..Unit::default()
+    };
+    w.unit.add_scope(None, None);
+    w.isolated(tree.root_node(), 0)?;
     Ok(w.unit)
 }
 impl Index {
@@ -763,5 +907,52 @@ mod tests {
         let v = idx.refresh(&w, paths, M, &c).unwrap();
         assert_eq!(v.cache_hits, 2);
         assert!(v.references[0].target.is_none());
+    }
+
+    #[test]
+    fn incomplete_module_cannot_leak_names_into_return_only_scopes() {
+        let d = tempfile::tempdir().unwrap();
+        let code = r#"import { x } from 'outside';
+interface Sample { x: number }
+export function first(x: Sample) { return x.x + other(x); }
+function second(x: number) { return x; }
+function closure(x: number) { return ((x:number) => x)(x); }
+function changed(x: number) { var y=x; return y; }
+function dynamic(x: number) { return eval("x"); }
+function destructured({x}: Sample) { return x; }"#;
+        let consumer = "import { first } from './partial.ts'; first(1);";
+        fs::write(d.path().join("partial.ts"), code).unwrap();
+        fs::write(d.path().join("consumer.ts"), consumer).unwrap();
+        let w = Workspace::open(d.path(), &[]).unwrap();
+        let c = Control::new(Duration::from_secs(4));
+        let v = Index::default()
+            .refresh(&w, &["partial.ts", "consumer.ts"], M, &c)
+            .unwrap();
+        assert!(v.partial && v.unsupported > 0);
+        let edges = v
+            .references
+            .iter()
+            .filter_map(|r| {
+                v.definition_at(&r.location.path, r.location.byte)
+                    .map(|d| (r.location.byte, d.location.byte))
+            })
+            .collect::<Vec<_>>();
+        let x = code.find("x: Sample)").unwrap();
+        assert_eq!(
+            edges,
+            vec![
+                (code.find("x.x").unwrap(), x),
+                (code.find("other(x)").unwrap() + 6, x),
+                (
+                    code.find("return x;").unwrap() + 7,
+                    code.find("second(x").unwrap() + 7
+                )
+            ]
+        );
+        assert!(
+            v.definition_at("consumer.ts", consumer.rfind("first").unwrap())
+                .is_none()
+        );
+        assert!(v.definitions.iter().all(|d| !d.exported));
     }
 }
