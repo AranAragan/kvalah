@@ -579,6 +579,11 @@ try{
   const record={kind:'review',context:'Case AB-100 owner: Anna.\nCase AB-10 owner: Xavier.',
     instruction:'Who is the owner of case AB-10?'};
   const calls=evidence.providerCalls;
+  const literal=ok(await tool('kvalah_auto',{goal:record.instruction,context:record.context,prefer:'local'}));
+  assert.equal(literal.level,1);
+  assert.equal(literal.route.outcome,'record-contract');
+  assert.equal(literal.findings[0].line,2);
+  assert.equal(evidence.providerCalls,calls);
   const extracted=ok(await invoke({...record,grounding:'extract'}));
   assert.equal(extracted.level,1);
   assert.equal(extracted.findings[0].line,2);

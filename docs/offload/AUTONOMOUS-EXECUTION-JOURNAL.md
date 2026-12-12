@@ -134,3 +134,7 @@ Parent `0b1ee52`. MSI and Mac confirmed 25/25 layers and both Chat directions, t
 ### 03.3 · test(offload): reproduce paths-only routing before changing the bridge
 
 Baseline f02b9dc81bbfa3f6fe88120ccd93393d0a844d3e. Recomputed the four common handoffs across 14 original series after verifying 391 files. Safe has additional errors on all three 1.5B profiles. The release MCP sent zero requests for large paths without inline context, also when given a short preface. A counting HTTP fixture exposed 13 missing decisions including swallowed input errors. A fresh 5,003-file run on ROG passed near the original deadline with 19.585 s including setup. Keep the previous failures. Next measure the graph stages and separate routing from model choice.
+
+### 03.3 · fix(offload): route bounded unread files and prefer exact CPU operations
+
+After 595179a, normalized and deduplicated unseen source bytes are counted only after workspace and secret checks. Explicitly loaded context stays with the primary agent. A narrow exact lookup uses the existing CPU lane. Desktop repeats scope and source validation before use. On MSI, 20/20 native MCP cases passed with a counting HTTP stub. This is routing evidence only. Next check the real Desktop, the four baseline cases and bounded time lookups.

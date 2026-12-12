@@ -305,7 +305,9 @@ struct Auto {
 
 fn declined(reason: &'static str) -> Value {
     let advice = "Handle this task using the primary agent and verified workspace information.";
-    json!({"level":3,"route":{"level":3,"reason":reason,"advice":advice},"advice":advice})
+    json!({"level":3,"code":"LOCAL_DELEGATION_UNVERIFIED","requiresVerification":true,
+        "route":{"level":3,"outcome":"handoff","reason":reason,"advice":advice,
+            "returnToPrimary":true,"cloudTelemetry":"NOT_MEASURED"},"advice":advice})
 }
 
 fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> Result<Value> {
@@ -379,26 +381,18 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
             "The source is already in the primary agent context.",
         ));
     }
-    if !prefer_local && let Some(operation) = deterministic(args.goal.trim(), args.paths.as_deref())
-    {
+    if let Some(operation) = deterministic(args.goal.trim(), args.paths.as_deref()) {
         let op = operation["op"].clone();
         let mut answer = if bridge.is_shared() {
             bridge.call(work, Method::Compute, operation, control)?
         } else {
             work.execute(Request::parse(operation)?, control)?
         };
-        answer["route"] =
-            json!({"level":1,"op":op,"reason":"A deterministic operation answers this request."});
+        answer["route"] = json!({"level":1,"op":op,"outcome":"deterministic","modelCalls":0,"reason":"A deterministic operation answers this request."});
         return Ok(answer);
     }
-    let all_read = args
-        .paths
-        .as_ref()
-        .is_some_and(|paths| paths.iter().all(|path| args.already_read.contains(path)));
-    if !prefer_local && (all_read || args.context.as_ref().is_none_or(|s| s.len() < 6000)) {
-        return Ok(declined(
-            "The available evidence does not establish a useful local delegation budget.",
-        ));
+    if args.paths.is_none() && args.context.as_ref().is_none_or(|s| s.trim().is_empty()) {
+        return Ok(declined("No eligible source provided."));
     }
     let kind = args.kind.as_deref().unwrap_or_else(|| {
         if goal.contains("logs") || goal.contains("лог") {
@@ -420,17 +414,66 @@ fn auto(bridge: &Bridge, work: &Workspace, input: Value, control: &Control) -> R
             task[field] = value;
         }
     }
-    match bridge.request(work, task, control) {
-        Ok(result) if result.get("route").is_some() => Ok(result),
-        Ok(mut result) => {
-            result["route"] = json!({"level":2,"kind":kind,"reason":"Local draft within the configured budget.","cloudTelemetry":"NOT_MEASURED"});
-            Ok(result)
-        }
-        Err(Failure::ModelUnavailable | Failure::ResourceBusy | Failure::ContextOverflow) => Ok(
-            declined("The local model is unavailable, busy or cannot fit the requested context."),
-        ),
-        Err(error) => Err(error),
+    let (bytes, files, lookup) =
+        work.routing_inputs(Task::parse(task.clone())?, &args.already_read, control)?;
+    let annotate = |mut result: Value| {
+        result["route"]["unreadBytes"] = json!(bytes);
+        result["route"]["unreadFiles"] = json!(files);
+        result
+    };
+    if !prefer_local && bytes == 0 {
+        return Ok(annotate(declined(
+            "All supplied sources have already been read.",
+        )));
     }
+    let explicit = args.grounding.as_deref();
+    let extract =
+        explicit == Some("extract") || (lookup && matches!(explicit, None | Some("safe")));
+    if extract {
+        task["grounding"] = json!("extract");
+    } else if !prefer_local && bytes < 6000 {
+        return Ok(annotate(declined(
+            "Less than 6000 unread UTF-8 bytes for local generation.",
+        )));
+    }
+    // Submit even CPU-only record work through the authenticated Desktop. No
+    // preflight data is returned as a substitute for its workspace grant.
+    let answer = match bridge.request(work, task, control) {
+        Ok(mut result) => {
+            let assessment = result["checks"]["outputAssessment"]
+                .as_str()
+                .unwrap_or_default();
+            let outcome = match (result["level"].as_u64(), assessment) {
+                (Some(3), _) => "handoff",
+                (_, "literal-only") => "literal-quote",
+                (_, "bounded-field-search" | "extractive-record") => "record-contract",
+                _ => "unverified-draft",
+            };
+            if !result["route"].is_object() {
+                result["route"] = json!({"level":result["level"],"kind":kind,"reason": if prefer_local {
+                    "Explicit local preference."
+                }else{"Unread input meets the local generation budget."}});
+            }
+            if outcome == "unverified-draft" || outcome == "literal-quote" {
+                result["code"] = json!("LOCAL_DELEGATION_UNVERIFIED");
+                result["requiresVerification"] = json!(true);
+                result["route"]["returnToPrimary"] = json!(true);
+            }
+            result["route"]["outcome"] = json!(outcome);
+            result["route"]["execution"] = json!(if extract {
+                "deterministic"
+            } else {
+                "local-model"
+            });
+            result["route"]["cloudTelemetry"] = json!("NOT_MEASURED");
+            result
+        }
+        Err(Failure::ModelUnavailable) => declined("Local service or model unavailable."),
+        Err(Failure::ResourceBusy) => declined("Local queue busy."),
+        Err(Failure::ContextOverflow) => declined("Local context budget exceeded."),
+        Err(error) => return Err(error),
+    };
+    Ok(annotate(answer))
 }
 
 fn deterministic(goal: &str, paths: Option<&[String]>) -> Option<Value> {
@@ -474,6 +517,9 @@ fn deterministic(goal: &str, paths: Option<&[String]>) -> Option<Value> {
         && let Some(paths) = paths
     {
         call["paths"] = json!(paths);
+    }
+    if paths.is_some() && !matches!(call["op"].as_str(), Some("hash" | "outline")) {
+        return None;
     }
     Some(call)
 }

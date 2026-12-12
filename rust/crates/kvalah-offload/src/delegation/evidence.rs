@@ -97,6 +97,108 @@ fn reference_value(after: &str, request: &BTreeSet<String>) -> bool {
         && identifiers(value).eq([value])
 }
 
+fn attribute(request: &BTreeSet<String>) -> Option<String> {
+    let mut attributes = request.iter().filter(|term| {
+        matches!(
+            term.as_str(),
+            "price"
+                | "цена"
+                | "capacity"
+                | "unit"
+                | "latitude"
+                | "longitude"
+                | "weight"
+                | "вес"
+                | "size"
+                | "размер"
+                | "owner"
+                | "vendor"
+                | "building"
+                | "city"
+                | "warranty"
+                | "state"
+                | "status"
+                | "priority"
+                | "voltage"
+                | "port"
+                | "label"
+                | "format"
+                | "operator"
+                | "material"
+                | "color"
+                | "цвет"
+                | "currency"
+                | "route"
+                | "code"
+                | "zone"
+                | "version"
+        )
+    });
+    if let Some(field) = attributes.next()
+        && attributes.next().is_none()
+    {
+        return Some(field.clone());
+    }
+    None
+}
+
+// Automatic extraction accepts a single literal field lookup. Unknown modifiers,
+// joins and requests for inference stay out of the automatic proof path.
+pub(in crate::delegation) fn lookup(task: &PreparedTask) -> bool {
+    let question = task.instruction.trim();
+    let mut ids = identifiers(question);
+    let Some(id) = ids.next() else { return false };
+    if ids.next().is_some()
+        || !question.ends_with('?')
+        || question.matches('?').count() != 1
+        || question.contains([';', ',', '\n', '/', '&', '|'])
+    {
+        return false;
+    }
+    let words = terms(&question.replace(id, " "));
+    let Some(field) = attribute(&words) else {
+        return false;
+    };
+    words.iter().all(|w| {
+        w == &field
+            || matches!(
+                w.as_str(),
+                "what"
+                    | "which"
+                    | "who"
+                    | "is"
+                    | "the"
+                    | "of"
+                    | "for"
+                    | "final"
+                    | "recorded"
+                    | "assigned"
+                    | "to"
+                    | "каков"
+                    | "какая"
+                    | "какой"
+                    | "кто"
+                    | "для"
+                    | "за"
+                    | "указан"
+                    | "указана"
+                    | "record"
+                    | "ticket"
+                    | "device"
+                    | "case"
+                    | "job"
+                    | "task"
+                    | "deploy"
+                    | "import"
+                    | "записи"
+                    | "заявки"
+                    | "заявку"
+                    | "устройства"
+                    | "задачи"
+            )
+    })
+}
+
 struct Row<'a> {
     id: usize,
     source: usize,
@@ -158,47 +260,7 @@ impl<'a> Review<'a> {
         // An absence result has deliberately narrow semantics. Only a literal
         // field named in the question can be searched exhaustively. An
         // unlabelled paraphrase or a clipped source is insufficient.
-        let mut attributes = request.iter().filter(|term| {
-            matches!(
-                term.as_str(),
-                "price"
-                    | "цена"
-                    | "capacity"
-                    | "unit"
-                    | "latitude"
-                    | "longitude"
-                    | "weight"
-                    | "вес"
-                    | "size"
-                    | "размер"
-                    | "owner"
-                    | "vendor"
-                    | "building"
-                    | "city"
-                    | "warranty"
-                    | "state"
-                    | "status"
-                    | "priority"
-                    | "voltage"
-                    | "port"
-                    | "label"
-                    | "format"
-                    | "operator"
-                    | "material"
-                    | "color"
-                    | "цвет"
-                    | "currency"
-                    | "route"
-                    | "code"
-                    | "zone"
-                    | "version"
-            )
-        });
-        if let Some(field) = attributes.next()
-            && attributes.next().is_none()
-        {
-            review.searched_field = Some(field.clone());
-        }
+        review.searched_field = attribute(&request);
         if request.iter().any(|word| {
             matches!(
                 word.as_str(),

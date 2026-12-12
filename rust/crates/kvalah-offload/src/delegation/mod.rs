@@ -313,6 +313,41 @@ impl Workspace {
         Ok(())
     }
 
+    /// Summarize bounded, policy-checked inputs without forwarding their contents.
+    /// The Desktop always re-opens paths under its own grant before execution.
+    pub fn routing_inputs(
+        &self,
+        task: Task,
+        seen: &[String],
+        control: &Control,
+    ) -> Result<(usize, usize, bool)> {
+        let key = |p: &str| -> Result<String> {
+            let name = self.scope.normalize(p, &self.filter)?;
+            Ok(if cfg!(any(windows, target_os = "macos")) {
+                name.to_lowercase()
+            } else {
+                name
+            })
+        };
+        let mut known = seen
+            .iter()
+            .map(|p| key(p))
+            .collect::<Result<HashSet<_>>>()?;
+        let prepared = self.prepare_delegation(task, control)?;
+        let (mut fresh, mut files) = (0, 0);
+        for source in &prepared.sources {
+            if let Some(name) = &source.path {
+                if known.insert(key(name)?) && !source.text.trim().is_empty() {
+                    files += 1;
+                    fresh += source.original_bytes;
+                }
+            } else {
+                fresh += source.original_bytes;
+            }
+        }
+        Ok((fresh, files, context::evidence::lookup(&prepared)))
+    }
+
     pub fn extract_records(&self, task: Task, control: &Control) -> Result<Value> {
         if !task.deterministic() {
             return Err(Failure::InvalidTask);
