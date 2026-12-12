@@ -68,3 +68,9 @@ Post-merge Electron/Compute CI и Native Offload MCP на трёх ОС прош
 
 - Exact candidate dcea966 ran real Qwen through Windows named pipe and macOS ARM64 Unix-domain socket. Both platforms passed 9/9 strict checks and both synthetic SDK transports. The MSI Rust workspace passed 283 tests on 1.89.0 with one ignored. The workspace strict Clippy passed on 1.100.1.
 - Hosted Native Offload run 48949791138 failed the added shared SDK step on all three OSes after the legacy SDK passed. The workflow supplied a relative Desktop binary path and the shared test passed it unchanged to acquireLocalOwnership, which deliberately requires an absolute binary path. The fixture now resolves CLI paths before invoking the existing authority. The product and ownership requirements are unchanged, and original job logs are retained.
+
+## 2026-12-12 · Windows first-connection burst
+
+- A physical 10-client cold-open probe on 4e2f319 reproduced eight LOCAL_MODEL_UNAVAILABLE errors in the first wave. A deterministic Windows regression held the first named-pipe instance and observed ERROR_PIPE_BUSY before a second instance was available.
+- The Windows client now waits briefly for the next instance only on ERROR_PIPE_BUSY and only before obtaining a handle. The wait has a three-second budget, with no post-dispatch retry. The MSI working-tree verification completed 80/80 operations with ten clients and an empty queue afterward.
+- The 4e2f319 hosted Offload matrix itself passed on three OSes after resolving relative test paths. Its separate Windows Workspace cutover job 150557984912 returned HTTP 503 UNAVAILABLE during registered fixture pairing. The equivalent product revision dcea966 passed the same hosted job. Preserve both outcomes.

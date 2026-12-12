@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 zeroize = "1"
-tokio = { version = "1", features = ["net"] }
+tokio = { version = "1", features = ["net", "time"] }
 process-wrap = { version = "=10.0.1", default-features = false, features = ["std","job-object","creation-flags","process-group"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -26,6 +26,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
     "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
 ] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,6 +1,6 @@
 # RUST-NEXT-04 — native IPC
 
-The profile writer owns a randomized local endpoint. Unix uses a socket inside an owner-only 0700 directory. Windows uses a named pipe with the current user SID, a protected DACL and rejection of remote clients. The service admits at most 32 sockets and creates no TCP listener of its own.
+The profile writer owns a randomized local endpoint. Unix uses a socket inside an owner-only 0700 directory. Windows uses a named pipe with the current user SID, a protected DACL and rejection of remote clients. A simultaneous open can see ERROR_PIPE_BUSY while the listener allocates its next instance. The client retries that specific pre-dispatch error for at most three seconds. It never retries a request after writing to the pipe. The service admits at most 32 sockets and creates no TCP listener of its own.
 
 Clients present a strict version 1 JSONL hello with a workspace or device credential. For workspace clients the binding includes the opened directory identity and SecretFilter. Each authenticated connection receives a new client ID. The resulting scope fixes its callable methods. Device connections can call status, metrics, lease and release. Workspace connections can call status, metrics, compute and delegate. The MCP implements batch and auto on those methods.
 

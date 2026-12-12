@@ -95,6 +95,7 @@ jobs:
           evidence=rust/target/offload-l2-evidence
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
+          KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

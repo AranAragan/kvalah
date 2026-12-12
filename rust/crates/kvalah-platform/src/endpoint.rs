@@ -348,9 +348,24 @@ mod native {
         if component.len() != 32 || !component.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        ClientOptions::new()
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(path)
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+        let mut client = ClientOptions::new();
+        client.security_qos_flags(SECURITY_IDENTIFICATION);
+        // Each accepted instance is replaced by the listener. Competing opens
+        // can see a busy pipe while that replacement is in flight. Retry only
+        // before obtaining a handle, so no request can be sent twice.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match client.open(path) {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -364,6 +379,34 @@ pub use native::{
 mod tests {
     use super::PrivateListener;
     use std::io::{Read, Write};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn busy_shared_pipe_accepts_the_next_client_when_an_instance_is_ready() {
+        use super::{SharedListener, connect_shared};
+        use std::time::Duration;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+        let mut listener = SharedListener::bind().unwrap();
+        let path = listener.path.clone();
+        let _first = ClientOptions::new().open(&path).unwrap();
+        // Hold the initial instance until the OS reports the transient error.
+        let error = ClientOptions::new().open(&path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_BUSY as i32));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (client, ()) = tokio::join!(connect_shared(&path), async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _first = listener.accept().await.unwrap();
+                let _second = listener.accept().await.unwrap();
+            });
+            client.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn private_endpoint_round_trip() {
         let endpoint = PrivateListener::bind().unwrap();
