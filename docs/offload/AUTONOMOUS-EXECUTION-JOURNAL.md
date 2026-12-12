@@ -110,3 +110,7 @@ Parent `4c754b5`. MSI passed 25 library tests, strict Clippy and the HTTP and IP
 ## 03.2 — hardware authority
 
 Parent `4cc8ee7`. Two focused Node tests passed on MSI including reordered adapters, ambiguous IDs, missing driver telemetry, wrong mapping, CPU-only results and absent resident buffers. GPU runs require an explicit full UUID on CUDA. Probe the child device list under that mask, look for nonzero named model buffers and offloaded layers, then exercise the real provider slot. Two independent MCP clients and a lost acknowledgment across Desktop termination use the disposable profile. A loading permit with allocated memory only establishes contention during the loader's ownership interval. Worker, Training and Fusion still require independent real hardware dispatch.
+
+## 03.2 — reference-valued records and cache identity
+
+Parent `938723b`. Initial Mac CPU comparison on `4cc8ee7` with the original 0.5B weights returned 5/30 draft, 2/30 Node, 26/30 extract, 23/30 evidence and 26/30 strict. Strict withheld four claims. One was a reference-valued field rejected by the multi-entity filter. Keep those results. Add a directional record grammar with independent sensor/module, reversed, negated, join, and wrong-field fixtures. Reject incomplete final-state histories. Include per-row SHA-256 and recheck tokenizer identity before caching. All 26 library tests and strict Clippy passed. MSI had 24 UserActive denials over 345 s. Mac 1.5B stopped on a real refusal after four requests. Next check a fresh admission and the same frozen cases.

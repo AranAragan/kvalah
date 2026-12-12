@@ -7,6 +7,7 @@ use super::{
 use crate::delegation::Grounding;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const LIMIT: usize = 32;
@@ -57,6 +58,24 @@ fn terms(text: &str) -> BTreeSet<String> {
         .filter(|w| w.chars().count() > 1)
         .map(|w| normalized(&w.to_lowercase()).to_owned())
         .collect()
+}
+
+// A second ID is normally ambiguous. The sole exception is a complete,
+// directional record: <subject> <relation> <requested field> <reference>.
+// Reject joins, reversed references, qualifiers and free-form comparisons.
+fn reference_value(after: &str, request: &BTreeSet<String>) -> bool {
+    let mut parts = after.trim_end_matches('.').split_whitespace();
+    let (Some(verb), Some(field), Some(value), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(
+        verb.to_lowercase().as_str(),
+        "assigned" | "allocated" | "uses" | "received" | "linked"
+    ) && field.chars().all(char::is_alphabetic)
+        && request.contains(normalized(&field.to_lowercase()))
+        && identifiers(value).eq([value])
 }
 
 struct Row<'a> {
@@ -113,6 +132,10 @@ impl<'a> Review<'a> {
             return Ok(review);
         }
         let final_only = request.contains("final");
+        if final_only && !review.complete {
+            review.issue = Some("partial-history");
+            return Ok(review);
+        }
         // An absence result has deliberately narrow semantics. Only a literal
         // field named in the question can be searched exhaustively. An
         // unlabelled paraphrase or a clipped source is insufficient.
@@ -203,9 +226,12 @@ impl<'a> Review<'a> {
                     review.issue = Some("indirect-mention");
                     continue;
                 };
-                if identifiers(head).any(|candidate| candidate != entity)
-                    || head.matches(entity).count() != 1
-                {
+                let other_id = identifiers(head).any(|candidate| candidate != entity);
+                let reference = other_id
+                    && pair.is_none()
+                    && identifiers(before).next().is_none()
+                    && reference_value(after, &request);
+                if (other_id && !reference) || head.matches(entity).count() != 1 {
                     review.issue = Some("multiple-entities-in-record");
                     continue;
                 }
@@ -256,7 +282,9 @@ impl<'a> Review<'a> {
                 {
                     review.searched_field = None;
                 }
-                let supports = if final_only {
+                let supports = if reference {
+                    !final_only
+                } else if final_only {
                     final_match && (has_field || text.to_lowercase().starts_with("итог "))
                 } else {
                     has_field
@@ -301,6 +329,8 @@ impl<'a> Review<'a> {
         })).collect();
         let evidence:Vec<_>=self.rows.iter().map(|row|json!({
             "id":row.id,"sourceId":row.source+1,"entity":self.entity,
+            "sha256":crate::operations::hex_digest(&Sha256::digest(row.text.as_bytes())),
+            "workspace":binding,"snapshotComplete":self.complete && self.issue.is_none(),
             "path":task.sources[row.source].path,"startLine":row.line,"endLine":row.line,
             "text":row.text,"reason":if row.supports{"entity-and-attribute"}else{"exact-entity"}
         })).collect();

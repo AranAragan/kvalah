@@ -436,3 +436,40 @@ fn incomplete_or_conflicting_input_never_proves_absence() {
         3
     );
 }
+
+#[test]
+fn reference_values_preserve_direction_and_field_and_reject_joins() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let w = Workspace::open(temp.path(), &[]).unwrap();
+    let control = Control::new(CONTROL);
+    let extract = |record: &str| {
+        let task = Task::parse(
+            json!({"kind":"logs","instruction":"Which module is linked to sensor U-37?",
+           "grounding":"extract","context":record}),
+        )
+        .unwrap();
+        w.extract_records(task, &control).unwrap()
+    };
+    let line = "Sensor U-37 uses module Z-55.";
+    let result = extract(line);
+    assert_eq!(result["summary"], line);
+    assert_eq!(
+        result["evidence"][0]["sha256"],
+        crate::operations::hex_digest(&Sha256::digest(line.as_bytes()))
+    );
+    for other in [
+        "Sensor Z-55 uses module U-37.",
+        "Sensor U-37 uses rack Z-55.",
+        "Controller B-2 and U-37 linked module Z-55.",
+        "Sensor U-37 uses module Z-55 or X-9.",
+        "Sensor U-37 never uses module Z-55.",
+        "Sensor U-37 uses module Z-55 but was removed.",
+    ] {
+        assert_eq!(
+            extract(other)["code"],
+            "LOCAL_DELEGATION_UNVERIFIED",
+            "{other}"
+        );
+    }
+}

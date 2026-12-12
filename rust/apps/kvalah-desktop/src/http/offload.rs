@@ -267,7 +267,7 @@ pub(super) async fn run_task(
         .zip(limits.catalog_digest.as_deref())
         .map(|(input, digest)| {
             let mut hash = Sha256::new();
-            hash.update(b"kvalah-offload-draft/4:row-schema-v1");
+            hash.update(b"kvalah-offload-draft/5:row-schema-v2");
             hash.update(offload.binding.as_bytes());
             hash.update(digest.as_bytes());
             hash.update([u8::from(limits.llama_tokenizer)]);
@@ -294,7 +294,7 @@ pub(super) async fn run_task(
         let usable_identity = tokio::select! {
             () = model.stop.cancelled() => return Err(Error::Cancelled.into()),
             result = model.provider.local_model_limits(&model.name) => result.is_ok_and(|value|
-                value.catalog_digest == limits.catalog_digest && value.context_tokens == limits.context_tokens
+                value.catalog_digest == limits.catalog_digest && value.context_tokens == limits.context_tokens && value.llama_tokenizer == limits.llama_tokenizer
             ),
         };
         control.check()?;
