@@ -206,3 +206,9 @@ Next step is run local rehearsal including the unchanged historical quality scor
 The preceding v2 rehearsal passed all mandatory software receipts and 80/80 IPC calls. Preview measures eligible files separately from authorized input. Changed v2 snapshots are handed back. The new blind set is separate from the old selection tasks.
 
 Next step is run the development subset before independent claims. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A07 · test(offload): separate startup clocks and audit five paired execution arms
+
+On d698251 all three native CI receipts passed integrity checks. Real GPU tests confirmed release and recovery when warm. Both cold CUDA observations failed, and a primary Windows loading request timed out. Default policy paused all three training preparations. Paired accounting tests passed without provider usage.
+
+Next step is exact-revision hosted checks and isolated downstream experiments. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

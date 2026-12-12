@@ -35,5 +35,26 @@ class Accounting(unittest.TestCase):
                 measure([a, other])
 
 
+    def test_five_arms(self):
+        from paired_study import study
+        rows = []
+        for i, arm in enumerate("ABCDE"):
+            r = fixture("baseline" if i == 0 else "variant")
+            r["turns"][0]["receipt"] = str(i)*64
+            r["local"]["calls"] = int(arm == "D")
+            rows.append(dict(r, arm=arm, order="CABDE", wireBytes=8, textBytes=3,
+                             structuredBytes=4, handoffs=0, retryCount=0, verificationCalls=1))
+        s = study(rows)
+        self.assertEqual(s["status"], "CLOUD_TOKEN_SAVINGS_NOT_MEASURED")
+        self.assertEqual(s["avoidedLocalCallsVsD"]["C"], 1)
+        self.assertEqual(s["comparisonsWithA"]["C"]["results"][0]["order"], "BA")
+        for patch in (dict(turns=rows[2]["turns"]), dict(wireBytes=4), dict(order="EABCD"),
+                      dict(kind="usage"), dict(task="d"*64), dict(arm="X")):
+            with self.assertRaises(ValueError):
+                study(rows[:-1] + [dict(rows[-1], **patch)])
+        with self.assertRaises(ValueError):
+            study(rows[:-1])
+
+
 if __name__ == "__main__":
     unittest.main()

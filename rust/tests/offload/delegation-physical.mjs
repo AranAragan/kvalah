@@ -386,16 +386,29 @@ try{
         if(selected.freeVramMiB<record.requiredVramMiB||selected.temperatureC>=80||selected.utilPct>30)
           blocked('Insufficient device headroom before placement');
         childEnv={...process.env,CUDA_VISIBLE_DEVICES:selected.uuid};
+        const enumerateAt=performance.now();
         const listing=execFileSync(engine,['--list-devices'],{env:childEnv,encoding:'utf8',
           windowsHide:true,timeout:8000,stdio:['ignore','pipe','pipe']});
+        record.enumerationProcessMs=performance.now()-enumerateAt;
         record.deviceMapping=checkDeviceList(listing,selected);
       }
     }
+    // A synchronous version query during spawn used to delay the spawn event
+    // and the start of the health budget. Keep it outside the measured launch.
+    const versionStart=performance.now();
+    const version=spawnSync(engine,['--version'],{env:childEnv,encoding:'utf8',timeout:5000});
+    assert.equal(version.status,0,'Could not identify the pinned engine');
+    record.engineVersion=(version.stdout+version.stderr).trim();
+    if(comparison)assert.match(record.engineVersion,/\b12651\b/);
+    record.nodeVersion=process.version;
+    record.versionProbeMs=performance.now()-versionStart;
+    if(gpu==='CUDA0')record.startupTrace={freshDriverCache:cold,events:[],samples:[],budgetMs:25000,
+      clock:'spawn initiation to received health response',driverInitMs:null,runtimeInitMs:null,jitMs:null};
     if(cold) {
       childEnv.CUDA_CACHE_PATH=path.join(root,'cuda-cache');
       await fs.mkdir(childEnv.CUDA_CACHE_PATH);
       assert.equal((await fs.readdir(childEnv.CUDA_CACHE_PATH)).length,0);
-      record.startupTrace={freshDriverCache:true,events:[],samples:[],budgetMs:25000};
+
     }
     const providerStart=performance.now();
     child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
@@ -407,7 +420,7 @@ try{
     childExit.catch(()=>{});
     const retain=chunk=>{
       engineLog=(engineLog+chunk).slice(-12000);
-      if(!cold||record.providerStartup)return;
+      if(!record.startupTrace||record.providerStartup?.healthy)return;
       for(const [phase,pattern] of Object.entries({
         cuda:/ggml_cuda_init:|CUDA devices/i,model:/loading model|llama_model_loader/i,
         weights:/loading model tensors|load_tensors:/i,placement:/offloaded \d+\/\d+ layers/i,
@@ -416,27 +429,28 @@ try{
       })) if(pattern.test(engineLog)&&!record.startupTrace.events.some(e=>e.phase===phase))
         record.startupTrace.events.push({phase,atMs:Math.round(performance.now()-providerStart)});
     };
-    if(cold)child.once('spawn',()=>record.startupTrace.spawnMs=performance.now()-providerStart);
+    if(record.startupTrace)child.once('spawn',()=>record.startupTrace.spawnMs=performance.now()-providerStart);
     child.stderr.on('data',retain);
     child.stdout.on('data',retain);
-    const version=spawnSync(engine,['--version'],{env:childEnv,encoding:'utf8',timeout:5000});
-    assert.equal(version.status,0,'Could not identify the pinned engine');
-    record.engineVersion=(version.stdout+version.stderr).trim();
-    if(comparison)assert.match(record.engineVersion,/\b12651\b/);
-    record.nodeVersion=process.version;
-    const deadline=performance.now()+25000;
-    if(cold)record.startupTrace.readinessStartMs=performance.now()-providerStart;
+    const deadline=providerStart+25000;
+    if(record.startupTrace)record.startupTrace.readinessStartMs=performance.now()-providerStart;
     let healthy=false;
     while(performance.now()<deadline&&child.exitCode===null){
       healthy=await fetch(endpoint+'/health',{signal:AbortSignal.timeout(1000)}).then(r=>r.ok,()=>false);
-      if(cold)record.startupTrace.samples.push({atMs:Math.round(performance.now()-providerStart),healthy});
+      const received=performance.now();
+      if(record.startupTrace)record.startupTrace.samples.push({atMs:Math.round(received-providerStart),healthy});
+      if(received>deadline){
+        if(healthy&&record.startupTrace)record.startupTrace.lateHealthMs=received-providerStart;
+        healthy=false;
+        break;
+      }
       if(healthy)break;
       await sleep(150);
     }
     record.providerStartup={healthy,elapsedMs:Math.round(performance.now()-providerStart)};
     // A diagnostic observation after the gate may explain a timeout. It
     // cannot make the original run pass or allow generation after a failure.
-    if(cold && !healthy){
+    if(cold && !healthy && !record.startupTrace.lateHealthMs){
       const limit=performance.now()+15000;
       while(performance.now()<limit&&child.exitCode===null) {
         if(await fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false)){
@@ -565,7 +579,7 @@ try{
   }
   if(loading)await loading.release();
   await finishObservation?.();
-  if(record.startupTrace){
+  if(record.startupTrace?.freshDriverCache){
     const dir=path.join(root,'cuda-cache');
     const files=await fs.readdir(dir,{recursive:true,withFileTypes:true});
     record.startupTrace.cacheFiles=files.filter(x=>x.isFile()).length;
