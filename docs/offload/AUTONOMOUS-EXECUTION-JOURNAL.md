@@ -106,3 +106,7 @@ Parent `1e34b95`. New explicit request modes use the admitted source snapshot an
 ## 03.2 — comparative measurements
 
 Parent `4c754b5`. MSI passed 25 library tests, strict Clippy and the HTTP and IPC SDK suites with synthetic model responses. Both SDK runs include high fan-out Map-Reduce and request timing without changing timeouts. Pinned 0.5B and 1.5B model hashes match on all hosts. Compare the original judge and stricter literal support separately, capturing wire body sizes and observed provider usage. Physical GPU authority and real quality remain separate gates.
+
+## 03.2 — hardware authority
+
+Parent `4cc8ee7`. Two focused Node tests passed on MSI including reordered adapters, ambiguous IDs, missing driver telemetry, wrong mapping, CPU-only results and absent resident buffers. GPU runs require an explicit full UUID on CUDA. Probe the child device list under that mask, look for nonzero named model buffers and offloaded layers, then exercise the real provider slot. Two independent MCP clients and a lost acknowledgment across Desktop termination use the disposable profile. A loading permit with allocated memory only establishes contention during the loader's ownership interval. Worker, Training and Fusion still require independent real hardware dispatch.

@@ -14,6 +14,8 @@ import {startNative} from '../rust07completion/http-client.mjs';
 import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {traceLine,waitForProductAdmission} from './pr11-physical-support.mjs';
 
+import {checkDeviceList,inspectPlacement,queryFields,selectCuda} from './pr11-gpu-selection.mjs';
+
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
 const platform=process.platform;
@@ -46,13 +48,8 @@ async function artifactHash(file){
 
 function sensors(){
   if(platform==='win32'){
-    const data=run('nvidia-smi',['--query-gpu=name,memory.total,memory.free,temperature.gpu,utilization.gpu','--format=csv,noheader,nounits']);
-    const rows=data.split('\n').map(line=>{
-      const [name,total,free,temp,util]=line.split(',').map(value=>value.trim());
-      return {name,totalVramMiB:Number(total),freeVramMiB:Number(free),temperatureC:Number(temp),utilPct:Number(util)};
-    });
-    const gpu=rows.find(row=>row.name.includes('RTX 5070'));
-    assert.ok(gpu&&[gpu.totalVramMiB,gpu.freeVramMiB,gpu.temperatureC,gpu.utilPct].every(Number.isFinite));
+    const data=run('nvidia-smi',['--query-gpu='+queryFields,'--format=csv,noheader,nounits']);
+    const gpu=selectCuda(data,process.env.KVALAH_QA_CUDA_UUID);
     return {source:'nvidia-smi',gpu,availableRamBytes:os.freemem()};
   }
   const pressure=Number(run('/usr/sbin/sysctl',['-n','kern.memorystatus_vm_pressure_level']));
@@ -107,12 +104,17 @@ async function startDesktop(){
     KVALAH_OFFLOAD_CONTEXT_TOKENS:'4096',KVALAH_OFFLOAD_MAX_TOKENS:'192',KVALAH_ADMISSION_TRACE:'1',
     KVALAH_SECRET_DENY:'',
   }});
-  client=new Client({name:'physical-offload-authority',version:'1.0.0'});
-  await client.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],stderr:'pipe',env:{
+  client=await connectClient();
+}
+
+async function connectClient(){
+  const connected=new Client({name:'physical-offload-authority',version:'1.0.0'});
+  await connected.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],stderr:'pipe',env:{
     PATH:'',KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_OFFLOAD_IPC:'1',KVALAH_SECRET_DENY:'',
     KVALAH_OFFLOAD_IPC_ENDPOINT:authorization.offloadIpc.endpoint,
     KVALAH_OFFLOAD_IPC_TOKEN:authorization.offloadIpc.workspaceToken,
   }}));
+  return connected;
 }
 
 async function closeDesktop(){
@@ -147,8 +149,8 @@ async function chat(text){
 const task={kind:'review',strategy:'direct',
   instruction:'What material is recorded for rack P-55? Give one exact line that supports your answer.',
   context:'Routine maintenance had no change in availability.\n'.repeat(123)+'Rack P-55 material: steel.\n'};
-function offload(signal){
-  return client.callTool({name:'kvalah_delegate',arguments:task},undefined,{signal,timeout:35000});
+function offload(signal,caller=client,input=task){
+  return caller.callTool({name:'kvalah_delegate',arguments:input},undefined,{signal,timeout:35000});
 }
 
 async function owned(workload){
@@ -201,24 +203,42 @@ try{
     KVALAH_RUST_DESKTOP_BINARY:desktop,
   }});
   record('model-loading-owned',{generation:loading.generation});
+  let providerEnv=process.env;
+  if(platform==='win32'){
+    const selected=result.hostBefore.gpu;
+    providerEnv={...process.env,CUDA_VISIBLE_DEVICES:selected.uuid};
+    const listed=execFileSync(engine,['--list-devices'],{env:providerEnv,encoding:'utf8',
+      windowsHide:true,timeout:8000,stdio:['ignore','pipe','pipe']});
+    result.deviceMapping={visible:selected.uuid,ordinal:device,provider:checkDeviceList(listed,selected)};
+    assert.equal(sensors().gpu.pci,selected.pci);
+  }
   server=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',String(port),'-c','4096',
     '-ngl','99','-np','1','-t','2','--alias',alias,'--jinja','--slots','--offline',
     '--device',device,'--verbose','--log-file',providerLog],
-    {windowsHide:true,stdio:['ignore','pipe','pipe']});
+    {env:providerEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
   serverExit=once(server,'exit');
   serverExit.catch(()=>{});
   const retain=chunk=>{log=(log+chunk).slice(-128000);};
   server.stdout.on('data',retain);
   server.stderr.on('data',retain);
+  result.providerPid=server.pid;
+  const loaded=await waitFor(async()=>{
+    if(server.exitCode!==null)throw Error('GPU provider exited while loading');
+    const current=await fs.readFile(providerLog,'utf8').catch(()=> '');
+    const placement=inspectPlacement(current,device);
+    return placement?{current,...placement}:null;
+  },'GPU layer placement and nonzero model buffer in the provider log',25000);
+  result.layers={offloaded:loaded.layers,total:loaded.totalLayers};
+  const ownedLoader=await fence();
+  assert.equal(ownedLoader.owner,'model_loading');
+  assert.equal(ownedLoader.generation,loading.generation);
+  const queued=offload(undefined,client,{...task,context:'Loading probe.\\nRack P-55 material: steel.'});
+  queued.catch(()=>{});
+  record('offload-submitted-while-loading',{generation:loading.generation,gpuAllocated:true});
   await waitFor(()=>fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false),
     'GPU model residency',25000);
-  const placement=/offloaded [1-9]\d*\/\d+ layers to GPU/i;
-  const residency=new RegExp('\\b'+device+'(?:_Mapped)?\\s+model buffer size\\s*=\\s*(\\d+(?:\\.\\d+)?)\\s+MiB','g');
-  const loaded=await waitFor(async()=>{
-    const current=await fs.readFile(providerLog,'utf8').catch(()=> '');
-    const allocations=[...current.matchAll(residency)].map(match=>Number(match[1])).filter(value=>value>0);
-    return placement.test(current)&&allocations.length?{current,allocations}:null;
-  },'GPU layer placement and nonzero model buffer in the provider log',2500);
+  await sleep(100);
+  assert.equal((await fence()).owner,'model_loading');
   result.deviceBufferMiB=loaded.allocations.reduce((total,value)=>total+value,0);
   result.providerPlacement=loaded.current.split('\n').filter(line=>/offload|model buffer size|KV.*buffer|using device/i.test(line))
     .map(line=>line.replaceAll(weights,'[model-file]'));
@@ -227,6 +247,13 @@ try{
   await loading.release();
   record('model-loading-released',{generation:loading.generation});
   loading=null;
+  const queuedReply=await queued;
+  const loadingDenial=queuedReply.structuredContent?.error?.code;
+  if(queuedReply.isError)assert.ok(['RESOURCE_BUSY','RESOURCE_DENIED','LOCAL_MODEL_BUSY'].includes(loadingDenial),loadingDenial);
+  else assert.ok(queuedReply.structuredContent?.localTokens?.calls>0);
+  const afterLoading=await idle('after-loading');
+  result.checks.modelLoading={loadingGeneration:ownedLoader.generation,after:afterLoading.generation,
+    denied:loadingDenial??null,overlap:'GPU allocated under loading permit, inference slot idle until release'};
   result.residentAdmissionPoll=[];
   if(!await waitForProductAdmission(desktopApp,authorization,result.residentAdmissionPoll,0)){
     result.status='BLOCKED';
@@ -274,6 +301,60 @@ try{
   const afterOffload=await idle('offload-then-chat');
   assert.ok(afterOffload.generation>offloadOwner.generation);
   result.checks.offloadThenChat={offloadGeneration:offloadOwner.generation,settledGeneration:afterOffload.generation};
+  const other=await connectClient();
+  try{
+    const simultaneous={...task,instruction:task.instruction+' Quote only that item.'};
+    const pair=await Promise.all([offload(undefined,client,simultaneous),offload(undefined,other,simultaneous)]);
+    for(const answer of pair){
+      assert.equal(answer.isError??false,false,JSON.stringify(answer.structuredContent));
+      assert.ok(answer.structuredContent.localTokens.calls>0);
+    }
+    const settled=await idle('two-clients');
+    result.checks.twoClients={previousGeneration:afterOffload.generation,generation:settled.generation,
+      calls:pair.map(answer=>answer.structuredContent.localTokens.calls)};
+  }finally{await other.close();}
+  const crashStart=since();
+  const abandoned=offload();
+  const response=abandoned.then(value=>({ok:!value.isError,code:value.structuredContent?.error?.code}),
+    error=>({ok:false,code:error.code??error.name}));
+  const beforeCrash=await owned('agent_task');
+  const previousEndpoint=authorization.offloadIpc.endpoint;
+  const previousToken=authorization.offloadIpc.workspaceToken;
+  const socketBefore=platform==='darwin'?await fs.lstat(previousEndpoint):null;
+  events.push(...desktopApp.log().split('\n').flatMap(traceLine));
+  const killed=await desktopApp.kill();
+  desktopApp=null;
+  record('desktop-killed-before-final-ack',{generation:beforeCrash.generation,exit:killed});
+  const retained=await fence();
+  assert.equal(retained.owner,'agent_task');
+  assert.equal(retained.generation,beforeCrash.generation);
+  assert.equal(retained.providerIdentified,true);
+  const lost=await response;
+  assert.equal(lost.ok,false,'A lost final acknowledgement must not become a success');
+  await client.close();
+  client=null;
+  if(socketBefore){
+    const directory=await fs.realpath(path.dirname(previousEndpoint));
+    const stale=await fs.lstat(previousEndpoint);
+    assert.equal(path.dirname(directory),temp);
+    assert.ok(path.basename(directory).startsWith('kvalah-rust-'));
+    assert.ok(stale.isSocket()&&stale.ino===socketBefore.ino&&stale.uid===process.getuid());
+    await fs.unlink(previousEndpoint);
+    await fs.rmdir(directory);
+  }
+  await startDesktop();
+  assert.notEqual(authorization.offloadIpc.endpoint,previousEndpoint);
+  assert.notEqual(authorization.offloadIpc.workspaceToken,previousToken);
+  await waitFor(async()=>!await slots(),'real provider quiescence after Desktop exit');
+  record('provider-slot-idle-after-crash',{generation:retained.generation});
+  const restartDraft=await offload();
+  assert.equal(restartDraft.isError??false,false,JSON.stringify(restartDraft.structuredContent));
+  assert.ok(restartDraft.structuredContent?.localTokens.calls>0);
+  const restarted=await idle('app-restart');
+  assert.ok(restarted.generation>retained.generation);
+  result.checks.lostAckAndProcessRestart={dispatchGeneration:beforeCrash.generation,
+    retainedGeneration:retained.generation,ackCode:lost.code??null,successorGeneration:restarted.generation,
+    recoveryMs:since()-crashStart,rotatedEndpoint:true,physicalProviderQuiescence:true};
   result.hostAfter=sensors();
   result.status='PASS';
 }catch(error){
