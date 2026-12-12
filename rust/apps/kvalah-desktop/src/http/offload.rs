@@ -259,7 +259,7 @@ pub(super) async fn run_task(
         .zip(limits.catalog_digest.as_deref())
         .map(|(input, digest)| {
             let mut hash = Sha256::new();
-            hash.update(b"kvalah-offload-draft/2");
+            hash.update(b"kvalah-offload-draft/3");
             hash.update(offload.binding.as_bytes());
             hash.update(digest.as_bytes());
             hash.update(budget.context_tokens.to_le_bytes());
@@ -531,10 +531,8 @@ async fn collect(mut rx: mpsc::Receiver<Value>, started: Instant) -> Result<Call
         }
     }
     let done = terminal.ok_or(Failure::ModelInterrupted)?;
-    if done["reason"] == "length" {
-        return Err(Failure::ModelOutputLimit);
-    }
-    if done["reason"] != "stop" || output.trim().is_empty() {
+    let length_limited = done["reason"] == "length";
+    if !length_limited && (done["reason"] != "stop" || output.trim().is_empty()) {
         return Err(Failure::ModelResponse);
     }
     let count = |key| {
@@ -547,5 +545,6 @@ async fn collect(mut rx: mpsc::Receiver<Value>, started: Instant) -> Result<Call
         input_tokens: count("promptTokens"),
         output_tokens: count("tokens"),
         ttft_ms: ttft,
+        length_limited,
     })
 }

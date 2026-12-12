@@ -11,7 +11,8 @@ struct Fixture {
     reply: &'static str,
     note: &'static str,
     seen: Vec<Value>,
-    response_format: Option<(u32, Value)>,
+    response_formats: Vec<(u32, Value)>,
+    length_limited_calls: usize,
     cancel: Option<Control>,
 }
 
@@ -22,7 +23,8 @@ impl Fixture {
             reply,
             note: r#"{"note":"preserved source facts","quote":""}"#,
             seen: Vec::new(),
-            response_format: None,
+            response_formats: Vec::new(),
+            length_limited_calls: 0,
             cancel: None,
         }
     }
@@ -40,7 +42,7 @@ impl Model for Fixture {
     fn complete(&mut self, call: Call) -> impl Future<Output = Result<CallReply>> + Send {
         let prompt: Value = serde_json::from_str(&call.user).unwrap();
         let is_final = prompt["phase"] == "final";
-        self.response_format = Some((
+        self.response_formats.push((
             call.max_tokens,
             serde_json::from_str(call.schema.unwrap()).unwrap(),
         ));
@@ -48,11 +50,20 @@ impl Model for Fixture {
         if let Some(control) = &self.cancel {
             control.cancel();
         }
+        let length_limited = self.seen.len() <= self.length_limited_calls;
         ready(Ok(CallReply {
-            text: if is_final { self.reply } else { self.note }.into(),
+            text: if length_limited {
+                r#"{"findings":["#
+            } else if is_final {
+                self.reply
+            } else {
+                self.note
+            }
+            .into(),
             input_tokens: Some(91),
-            output_tokens: Some(14),
+            output_tokens: Some(if length_limited { call.max_tokens } else { 14 }),
             ttft_ms: Some(7),
+            length_limited,
         }))
     }
 }
@@ -111,35 +122,74 @@ fn direct_and_exact_claims_use_path_line_and_unicode() {
 }
 
 #[test]
-fn short_evidence_replies_bound_findings_without_changing_response_budget() {
+fn a_short_answer_retries_only_terminal_length_and_accounts_for_both_calls() {
     let temp = tempfile::tempdir().unwrap();
     let w = Workspace::open(temp.path(), &[]).unwrap();
+    let input = json!({"kind":"review","instruction":"Find the seal material","context":"Seal Ω uses silver.","strategy":"direct"});
     let mut model = Fixture::model(
         r#"{"summary":"Silver","findings":[{"text":"Source value","quote":"Seal Ω uses silver."},{"text":"Source value","quote":"Seal Ω uses silver."}]}"#,
     );
-    for (kind, cap, bounded) in [
-        ("review", 192, true),
-        ("review", 384, false),
-        ("documentation", 192, false),
+    model.length_limited_calls = 1;
+    let result = run(
+        &w,
+        input.clone(),
+        &mut model,
+        Budget::new(4096, 192).unwrap(),
+        &Control::for_delegation(CONTROL),
+    )
+    .unwrap();
+    assert_eq!(model.response_formats.len(), 2);
+    let (max_tokens, first) = &model.response_formats[0];
+    assert_eq!(*max_tokens, 192);
+    assert!(first["properties"]["findings"]["maxItems"].is_null());
+    let (max_tokens, second) = &model.response_formats[1];
+    assert_eq!(*max_tokens, 192);
+    assert_eq!(second["properties"]["findings"]["maxItems"], 2);
+    assert_eq!(model.seen[0], model.seen[1]);
+    assert_eq!(
+        result["localTokens"],
+        json!({"calls":2,"input":182,"output":206})
+    );
+    assert_eq!(result["providerCalls"][0]["finishReason"], "length");
+    assert_eq!(result["providerCalls"][1]["stage"], "compact-retry");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(result["findings"][0]["quoteVerified"], true);
+    assert_eq!(result["findings"][0]["line"], 1);
+
+    for (kind, cap, limit, expected_calls) in [
+        ("review", 192, 3, 2),
+        ("review", 384, 1, 1),
+        ("documentation", 192, 1, 1),
     ] {
-        let result = run(
-            &w,
-            json!({"kind":kind,"instruction":"Find the seal material","context":"Seal Ω uses silver.","strategy":"direct"}),
-            &mut model,
-            Budget::new(4096, cap).unwrap(),
-            &Control::for_delegation(CONTROL),
-        )
-        .unwrap();
-        let (max_tokens, schema) = model.response_format.take().unwrap();
-        assert_eq!(max_tokens, cap);
+        let mut model = Fixture::model(r#"{"summary":"Silver","findings":[]}"#);
+        model.length_limited_calls = limit;
+        let mut task = input.clone();
+        task["kind"] = json!(kind);
         assert_eq!(
-            schema["properties"]["findings"]["maxItems"].as_u64(),
-            bounded.then_some(2)
+            run(
+                &w,
+                task,
+                &mut model,
+                Budget::new(4096, cap).unwrap(),
+                &Control::for_delegation(CONTROL)
+            ),
+            Err(Failure::ModelOutputLimit)
         );
-        assert_eq!(result["findings"].as_array().unwrap().len(), 1);
-        assert_eq!(result["findings"][0]["quoteVerified"], true);
-        assert_eq!(result["findings"][0]["line"], 1);
+        assert_eq!(model.seen.len(), expected_calls);
     }
+
+    let mut model = Fixture::model(r#"{"summary":"incomplete"#);
+    assert_eq!(
+        run(
+            &w,
+            input,
+            &mut model,
+            Budget::new(4096, 192).unwrap(),
+            &Control::for_delegation(CONTROL)
+        ),
+        Err(Failure::ModelResponse)
+    );
+    assert_eq!(model.seen.len(), 1);
 }
 
 #[test]

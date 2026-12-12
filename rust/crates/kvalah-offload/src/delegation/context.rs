@@ -33,6 +33,8 @@ enum Phase {
     Reduce,
     Final,
     #[serde(rename = "final")]
+    CompactRetry,
+    #[serde(rename = "final")]
     Synthesis,
 }
 
@@ -102,6 +104,8 @@ pub struct CallReply {
     pub input_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub ttft_ms: Option<u64>,
+    /// The provider acknowledged termination after exhausting its per-call token limit.
+    pub length_limited: bool,
 }
 
 /// An admitted local provider. Completion must acknowledge termination or
@@ -156,19 +160,11 @@ impl<'a> Fragment<'a> {
 
 fn prompt(task: &PreparedTask, budget: Budget, data: impl Serialize, phase: Phase) -> Call {
     let (system, schema, max_tokens) = match phase {
-        Phase::Final
-            if budget.output_tokens <= SHORT_ANSWER_BUDGET
-                && matches!(
-                    task.kind,
-                    TaskKind::Logs | TaskKind::Summarize | TaskKind::Review
-                ) =>
-        {
-            (
-                SHORT_ANSWER_SYSTEM,
-                SHORT_ANSWER_FORMAT,
-                budget.output_tokens,
-            )
-        }
+        Phase::CompactRetry => (
+            SHORT_ANSWER_SYSTEM,
+            SHORT_ANSWER_FORMAT,
+            budget.output_tokens,
+        ),
         Phase::Final => (FINAL_SYSTEM, FINAL_FORMAT, budget.output_tokens),
         Phase::Synthesis => (SYNTHESIS_SYSTEM, SYNTHESIS_FORMAT, budget.output_tokens),
         Phase::Map => (
@@ -326,8 +322,9 @@ impl Usage {
         self.output += u64::from(reply.output_tokens.unwrap_or(0));
         self.estimated |= !exact;
         self.calls.push(json!({
-            "phase": if matches!(phase, Phase::Final | Phase::Synthesis) {"final"} else {"map-reduce"},
-            "stage": phase,
+            "phase": if matches!(phase, Phase::Final | Phase::CompactRetry | Phase::Synthesis) {"final"} else {"map-reduce"},
+            "stage": if phase == Phase::CompactRetry {json!("compact-retry")} else {json!(phase)},
+            "finishReason": if reply.length_limited {"length"} else {"stop"},
             "preflightPromptTokens": prompt,
             "preflightCountKind": if exact {"exact"} else {"estimated"},
             "reportedInputTokens": reply.input_tokens,
@@ -414,7 +411,7 @@ struct Run<'a, M> {
 }
 
 impl<M: Model> Run<'_, M> {
-    async fn call(&mut self, call: Call) -> Result<String> {
+    async fn invoke(&mut self, call: Call) -> Result<CallReply> {
         self.control.check()?;
         self.work.require_delegation_text(&call.user)?;
         let reported = self.model.count_prompt(&call).await?;
@@ -426,13 +423,46 @@ impl<M: Model> Run<'_, M> {
         let phase = call.phase;
         let reply = self.model.complete(call).await?;
         self.control.check()?;
-        if reply.text.trim().is_empty() || reply.text.len() > MODEL_TEXT_LIMIT {
+        if reply.text.len() > MODEL_TEXT_LIMIT
+            || (!reply.length_limited && reply.text.trim().is_empty())
+        {
             return Err(Failure::ModelResponse);
         }
         self.work.require_delegation_text(&reply.text)?;
         self.warnings.extend(verification::warnings(&reply.text));
         self.usage.record(&reply, count, reported.is_some(), phase);
+        Ok(reply)
+    }
+
+    async fn call(&mut self, call: Call) -> Result<String> {
+        let reply = self.invoke(call).await?;
+        if reply.length_limited {
+            return Err(Failure::ModelOutputLimit);
+        }
         Ok(reply.text)
+    }
+
+    async fn answer(
+        &mut self,
+        task: &PreparedTask,
+        data: &[Fragment<'_>],
+        initial: Call,
+    ) -> Result<String> {
+        let reply = self.invoke(initial).await?;
+        if !reply.length_limited {
+            return Ok(reply.text);
+        }
+        if self.budget.output_tokens > SHORT_ANSWER_BUDGET
+            || !matches!(
+                task.kind,
+                TaskKind::Logs | TaskKind::Summarize | TaskKind::Review
+            )
+        {
+            return Err(Failure::ModelOutputLimit);
+        }
+        self.warnings.insert("compact-answer-retry");
+        self.call(prompt(task, self.budget, data, Phase::CompactRetry))
+            .await
     }
 
     fn note(
@@ -624,7 +654,7 @@ pub(super) async fn execute(
     }
     let (raw, selected, total, levels) = if strategy == Strategy::Direct {
         let length = whole.len();
-        (run.call(direct).await?, whole, length, 0)
+        (run.answer(&task, &whole, direct).await?, whole, length, 0)
     } else {
         let fragments = chunks(&task, budget, control)?;
         let total = fragments.len();
@@ -661,8 +691,12 @@ pub(super) async fn execute(
             (raw, selected, total, levels)
         } else {
             (
-                run.call(prompt(&task, budget, &selected, Phase::Final))
-                    .await?,
+                run.answer(
+                    &task,
+                    &selected,
+                    prompt(&task, budget, &selected, Phase::Final),
+                )
+                .await?,
                 selected,
                 total,
                 0,
