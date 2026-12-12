@@ -182,3 +182,9 @@ Next step is a single conservative record intent and independent finding validat
 AUD-01 and AUD-03 reproduced locally. The intent and tainted evidence cases now pass. Of 35 unit checks the pre-existing draft defect is the only remaining red case. No hardware gate promoted.
 
 Next step is separate literal source bindings from trusted claims. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### A03 · fix(offload): check omitted entity boundaries before tail-only positive lookups
+
+The first replay scored 23/30. Guarded scans now detect hidden identifiers before clipping and never transmit omitted bytes. Partial negatives and historical queries remain ineligible. Standalone imperatives are counted without becoming declarations. Targeted tests passed. Draft verification remains unresolved.
+
+Next step is replay the unchanged corpus and version the verification response. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

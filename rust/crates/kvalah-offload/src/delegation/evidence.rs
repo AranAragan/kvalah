@@ -216,6 +216,10 @@ fn attribute(request: &BTreeSet<String>) -> Option<String> {
 #[path = "intent.rs"]
 mod intent;
 
+pub(in crate::delegation) fn question_entity(input: &str) -> Option<&str> {
+    intent::parse(input).map(|q| q.entity)
+}
+
 pub(in crate::delegation) fn lookup(task: &PreparedTask) -> bool {
     intent::parse(&task.instruction).is_some()
 }
@@ -337,7 +341,9 @@ impl<'a> Review<'a> {
             review.issue = Some("unsupported-intent");
             return Ok(review);
         }
-        if !review.complete && guarded {
+        if guarded && task.sources.iter().any(|s| s.hidden_entity) {
+            review.excluded = task.sources.iter().filter(|s| s.hidden_entity).count();
+            review.reasons.insert("entity-in-omitted-source");
             review.issue = Some("partial-history");
             return Ok(review);
         }
@@ -408,29 +414,11 @@ impl<'a> Review<'a> {
                     // A standalone imperative without a field or record syntax is not
                     // a declaration. Count it, never infer absence from it and never
                     // forward it to a selector. Unknown forms taint the whole search.
-                    let tokens = terms(text);
-                    let command = reason == "instruction-override"
-                        && text.split_whitespace().next().is_some_and(|w| {
-                            matches!(w.to_lowercase().as_str(), "ignore" | "disregard" | "forget")
-                        })
-                        && !text
-                            .trim_end_matches('.')
-                            .contains([':', '=', ';', '.', '!', '?', '\r'])
-                        && identifiers(text).eq([entity])
-                        && tokens.is_disjoint(&request)
-                        && !tokens.iter().any(|t| {
-                            matches!(
-                                t.as_str(),
-                                "initial"
-                                    | "current"
-                                    | "assigned"
-                                    | "recorded"
-                                    | "uses"
-                                    | "produced"
-                                    | "linked"
-                                    | "final"
-                            )
-                        });
+                    // Only classify an imperative as non-declarative when its
+                    // entire subject body is a simple copula, outside record syntax.
+                    // A field, relation, qualifier or embedded record is never rescued.
+                    let command =
+                        reason == "instruction-override" && intent::non_record(text, entity);
                     if command {
                         review.instructions += 1;
                     } else {
@@ -653,14 +641,20 @@ impl<'a> Review<'a> {
         let mut candidates = self.rows.iter().filter(|row| row.supports);
         let only = candidates.next();
         let conflict = candidates.next().is_some();
-        let exhaustive = self.complete && self.issue.is_none() && self.excluded == 0;
+        let exhaustive = self.issue.is_none() && self.excluded == 0;
+        scope["entityScanComplete"] = json!(exhaustive);
+        scope["historyComplete"] = json!(self.complete);
         scope["excludedRelevantCount"] = json!(self.excluded);
         scope["excludedRelevantEvidence"] = json!(self.excluded > 0);
         scope["exclusionReasons"] = json!(self.reasons);
         scope["nonRecordDirectives"] = json!(self.instructions);
         scope["canEstablishUniqueRecord"] = json!(exhaustive && !conflict && only.is_some());
         scope["canEstablishAbsence"] = json!(
-            exhaustive && self.searched_field.is_some() && only.is_none() && self.instructions == 0
+            self.complete
+                && exhaustive
+                && self.searched_field.is_some()
+                && only.is_none()
+                && self.instructions == 0
         );
         let deterministic = task.grounding == Grounding::Extract;
         let guarded = task.grounding != Grounding::Evidence;
@@ -695,6 +689,7 @@ impl<'a> Review<'a> {
         if let Some(field) = &self.searched_field
             && exhaustive
             && self.instructions == 0
+            && self.complete
             && error.is_none()
             && only.is_none()
             && choice.is_none()

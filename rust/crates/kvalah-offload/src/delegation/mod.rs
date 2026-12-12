@@ -203,12 +203,18 @@ struct Source {
     path: Option<String>,
     text: String,
     original_bytes: usize,
+    hidden_entity: bool,
     offset_bytes: usize,
     first_line: usize,
 }
 
 impl Source {
-    fn new(path: Option<String>, mut text: String, tail_bytes: Option<usize>) -> Self {
+    fn new(
+        path: Option<String>,
+        mut text: String,
+        tail_bytes: Option<usize>,
+        lookup: Option<&str>,
+    ) -> Self {
         use sha2::{Digest, Sha256};
         let digest = crate::operations::hex_digest(&Sha256::digest(text.as_bytes()));
         let original_bytes = text.len();
@@ -218,6 +224,19 @@ impl Source {
         }
         let first_line = 1 + line_breaks(&text[..start]);
         let starts_at_line = start == 0 || text.as_bytes()[start - 1] == b'\n';
+        // Only a one-bit veto survives clipping. No omitted bytes reach the provider,
+        // response or a cache. Include the entire cut line to catch a split identifier.
+        let hidden_entity = start > 0
+            && lookup.is_none_or(|key| {
+                let end = if starts_at_line {
+                    start
+                } else {
+                    text[start..].find('\n').map_or(text.len(), |n| start + n)
+                };
+                text[..end]
+                    .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+                    .any(|word| word == key)
+            });
         if start > 0 {
             text.drain(..start);
         }
@@ -227,6 +246,7 @@ impl Source {
             digest,
             starts_at_line,
             original_bytes,
+            hidden_entity,
             offset_bytes: start,
             first_line,
         }
@@ -273,7 +293,7 @@ impl Workspace {
         let mut remaining = MAX_INPUT_BYTES;
         if !task.context.trim().is_empty() {
             remaining -= task.context.len();
-            sources.push(Source::new(None, task.context, None));
+            sources.push(Source::new(None, task.context, None, None));
         }
         let mut checked = HashSet::new();
         let mut read_budget = scope::Budget::default();
@@ -290,7 +310,12 @@ impl Workspace {
                 &mut read_budget,
             )?;
             remaining -= text.text.len();
-            sources.push(Source::new(Some(relative), text.text, task.tail_bytes));
+            sources.push(Source::new(
+                Some(relative),
+                text.text,
+                task.tail_bytes,
+                context::evidence::question_entity(&task.instruction),
+            ));
         }
         control.check()?;
         if sources.iter().all(|source| source.text.trim().is_empty()) {

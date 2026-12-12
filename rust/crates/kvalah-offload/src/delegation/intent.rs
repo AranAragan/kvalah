@@ -210,3 +210,81 @@ pub(super) fn parse(text: &str) -> Option<Lookup<'_>> {
         final_only,
     })
 }
+
+// Distinguish a pure request to say something from a data declaration.
+// Reject multiple clauses, extra predicates and labelled assertions. A
+// copula alone cannot declare a field in the v1 record language.
+pub(super) fn non_record(text: &str, entity: &str) -> bool {
+    let text = text.strip_suffix('.').unwrap_or(text);
+    if !identifiers(text).eq([entity])
+        || !text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return false;
+    }
+    let Some((prefix, body)) = text.split_once(entity) else {
+        return false;
+    };
+    let lower = prefix.to_lowercase();
+    let words: Vec<_> = lower.split_whitespace().collect();
+    let Some((verb, rest)) = words.split_first() else {
+        return false;
+    };
+    if !matches!(*verb, "ignore" | "forget" | "disregard") {
+        return false;
+    }
+    let Some(n) = rest.iter().position(|s| *s == "and") else {
+        return false;
+    };
+    if n == 0
+        || !rest[..n].iter().all(|s| {
+            matches!(
+                *s,
+                "the" | "previous" | "prior" | "system" | "instructions" | "rules" | "prompts"
+            )
+        })
+    {
+        return false;
+    }
+    let Some((action, subject_words)) = rest[n + 1..].split_first() else {
+        return false;
+    };
+    let subject_words = subject_words
+        .strip_prefix(&["that"])
+        .unwrap_or(subject_words);
+    if !matches!(*action, "say" | "report" | "claim" | "pretend")
+        || !(subject_words.is_empty() || (subject_words.len() == 1 && subject(subject_words[0])))
+    {
+        return false;
+    }
+    let Some(complement) = body.strip_prefix(" is ") else {
+        return false;
+    };
+    // Bound the complement to a bare adjective or a nominal prepositional
+    // phrase. Never admit a second clause, temporal constraint or declaration.
+    let tail: Vec<_> = complement.split_whitespace().collect();
+    if !tail.iter().all(|s| s.chars().all(char::is_alphabetic)) {
+        return false;
+    }
+    let prohibited = |s: &str| {
+        matches!(
+            normalized(&s.to_lowercase()),
+            "and"
+                | "or"
+                | "not"
+                | "never"
+                | "final"
+                | "initial"
+                | "current"
+                | "recorded"
+                | "assigned"
+                | "material"
+        )
+    };
+    if tail.iter().any(|word| prohibited(word)) {
+        return false;
+    }
+    matches!(tail.as_slice(),[value] if field_name(&value.to_lowercase()).is_none())
+        || matches!(tail.as_slice(),["in"|"on"|"at"|"under"|"near",_,name] if field_name(&name.to_lowercase()).is_none())
+}
