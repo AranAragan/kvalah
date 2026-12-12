@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFileSync,spawn} from 'node:child_process';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
@@ -19,6 +19,7 @@ import {heuristicTokens} from '../../../offload/compute/tokens.mjs';
 import {startNative} from '../rust07completion/http-client.mjs';
 import {acquireLocalOwnership} from '../../desktop/ownership.mjs';
 import {judgeAttempt,judgeSeries,materializeCorpus} from './pr11-quality.mjs';
+import {traceLine,waitForProductAdmission} from './pr11-physical-support.mjs';
 
 const [desktop,mcp,engine,weights,report]=process.argv.slice(2).map(arg=>path.resolve(arg));
 assert.ok(desktop&&mcp&&engine&&weights&&report);
@@ -252,7 +253,9 @@ try{
     const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
     child.stderr.on('data',retain);
     child.stdout.on('data',retain);
-    record.engineVersion=execFileSync(engine,['--version'],{encoding:'utf8',timeout:5000}).trim();
+    const version=spawnSync(engine,['--version'],{encoding:'utf8',timeout:5000});
+    assert.equal(version.status,0,'Could not identify the pinned engine');
+    record.engineVersion=(version.stdout+version.stderr).trim();
     record.nodeVersion=process.version;
     const deadline=performance.now()+25000;
     let healthy=false;
@@ -270,6 +273,14 @@ try{
       KVALAH_NATIVE_OFFLOAD:'1',KVALAH_NATIVE_OFFLOAD_IPC:shared?'1':'0',KVALAH_NATIVE_COMPUTE_FIXTURE:'0',KVALAH_OFFLOAD_CONTEXT_TOKENS:String(context),
       KVALAH_OFFLOAD_MAX_TOKENS:String(output),KVALAH_SECRET_DENY:'',KVALAH_ADMISSION_TRACE:'1',
     }});
+    if(corpus&&shared){
+      record.admissionPoll=[];
+      const admitted=await waitForProductAdmission(app,ready,record.admissionPoll);
+      if(!admitted){
+        record.status='BLOCKED';
+        throw Error('No admission under the unchanged host policy: '+ JSON.stringify(record.admissionPoll.at(-1)));
+      }
+    }
     client=new Client({name:'physical-offload-lab',version:'1.0.0'});
     await client.connect(new StdioClientTransport({command:mcp,args:['--workspace',ws],
       env:{PATH:'',KVALAH_NATIVE_OFFLOAD:'1',KVALAH_OFFLOAD_ENDPOINT:ready.origin,
@@ -318,12 +329,7 @@ try{
 }finally{
   await client?.close().catch(()=>{});
   if(app){
-    record.admission=app.log().split('\n').flatMap(line=>{
-      try{
-        const event=JSON.parse(line);
-        return ['offload_authority','preparation_admission'].includes(event.event)?[event]:[];
-      }catch{return [];}
-    });
+    record.admission=app.log().split('\n').flatMap(traceLine);
   }
   await app?.stop().catch(error=>{record.desktopShutdownError=error.name;});
   if(proxy){

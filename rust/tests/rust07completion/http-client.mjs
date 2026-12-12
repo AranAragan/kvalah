@@ -88,7 +88,12 @@ export async function startNative(binary,{data,env={},stderrLimit=50000,signal,o
     assert.equal(buffer,'');
     return events;
   }
-  return {pid:child.pid,api,turn,request,log:()=>log,stop:async()=>{
+  return {pid:child.pid,api,turn,request,log:()=>log,kill:async()=>{
+    assert.ok(child.kill('SIGKILL'),'The isolated child already stopped');
+    const [code,signal]=await exit;
+    assert.ok(code!==0 || signal!==null,'Forced exit was not observed');
+    return {code,signal};
+  },stop:async()=>{
     closeParentPipe();
     const [code]=await exit;
     assert.equal(code,0,log);

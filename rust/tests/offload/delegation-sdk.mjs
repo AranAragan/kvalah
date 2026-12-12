@@ -105,20 +105,22 @@ const provider=http.createServer(async (req,res)=>{
       if(!res.writableEnded)abortCalls++;
     });
     res.setHeader('Content-Type',openai?'text/event-stream':'application/x-ndjson');
+    if(behavior==='hold-before-content')return;
+    const hold=behavior==='hold'||(behavior==='hold-synthesis'&&final);
     const draft=behavior==='bad-json'?'invalid model response'
       :behavior==='cache-fixture'?JSON.stringify({summary:'Grounded inline answer',findings:[{quote:'Cache source Ω'}]})
       :final?JSON.stringify(output):JSON.stringify({note:'Evidence from the source is preserved.',quote:''});
-    const content=behavior==='hold'||behavior==='limited'?'partial':draft;
+    const content=hold||behavior==='limited'?'partial':draft;
     if(openai){
       res.write('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:null}]})+'\n\n');
-      if(behavior==='hold'||!await waitForBarrier())return;
+      if(hold||!await waitForBarrier())return;
       if(behavior==='broken')return res.end();
       res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:finishReason}],
         usage:{prompt_tokens:101,completion_tokens:22}})+'\n\n');
       return res.end('data: [DONE]\n\n');
     }
     res.write(JSON.stringify({message:{role:'assistant',content},done:false})+'\n');
-    if(behavior==='hold'||!await waitForBarrier())return;
+    if(hold||!await waitForBarrier())return;
     if(behavior==='broken')return res.end();
     assert(Array.isArray(prompt.untrustedData));
     res.end(JSON.stringify({done:true,done_reason:finishReason,prompt_eval_count:90,eval_count:22})+'\n');
@@ -181,9 +183,11 @@ async function rawPeer({scope='workspace',token,workspace,protocol=1,allowed=tru
   const lines=createInterface({input:socket,crlfDelay:Infinity});
   const iterator=lines[Symbol.asyncIterator]();
   const receive=async()=>{
-    const timer=setTimeout(()=>socket.destroy(),5000);
+    let timer;
     try{
-      const frame=await iterator.next();
+      const frame=await Promise.race([iterator.next(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('IPC peer did not finish a reply within the lab deadline')),5000);
+      })]);
       return frame.done?null:JSON.parse(frame.value);
     }finally{clearTimeout(timer);}
   };
@@ -211,10 +215,32 @@ async function rawPeer({scope='workspace',token,workspace,protocol=1,allowed=tru
       assert.equal(result?.id,id);
       return result;
     };
-    return {call,queue,receive,send,close:()=>socket.destroy()};
+    return {call,queue,receive,send,writeRaw:bytes=>socket.write(bytes),
+      end:bytes=>socket.end(bytes),close:()=>socket.destroy()};
   }catch(error){
     socket.destroy();
     throw error;
+  }
+}
+
+async function initialFrameChecks(endpoint, healthy){
+  const socket=net.createConnection(endpoint);
+  const closed=once(socket,'close');
+  const start=performance.now();
+  let timeout;
+  try{
+    await once(socket,'connect');
+    socket.write('{"type":"hello",');
+    assert.equal((await healthy.call('status')).ok,true);
+    await Promise.race([closed,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('Server did not expire the partial hello')),5000);
+    })]);
+    const elapsed=Math.round(performance.now()-start);
+    assert.ok(elapsed>=2500,'The peer was closed before the expected hello deadline');
+    evidence.checks.ipcSlowHelloMs=elapsed;
+  }finally{
+    clearTimeout(timeout);
+    socket.destroy();
   }
 }
 
@@ -309,6 +335,23 @@ async function sharedChecks(){
     assert.equal(await oversized.receive(),null);
     evidence.checks.ipcOverlongFrameRejected=true;
 
+    await initialFrameChecks(ipc.endpoint,a);
+    const malformed=await rawPeer();peers.push(malformed);
+    malformed.writeRaw('{"type":"call","id":}\n');
+    assert.equal(await malformed.receive(),null);
+    const incomplete=await rawPeer();peers.push(incomplete);
+    incomplete.end('{"type":"call","id":1');
+    assert.equal(await incomplete.receive(),null);
+    const replay=await rawPeer();peers.push(replay);
+    const completedOnce=await replay.call('compute',lookup);
+    assert.equal(completedOnce.ok,true);
+    replay.send({type:'call',id:completedOnce.id,method:'compute',args:lookup,timeoutMs:5000});
+    assert.equal(await replay.receive(),null);
+    assert.equal((await a.call('status')).ok,true);
+    evidence.checks.ipcRejectedMalformedIncompleteAndReplay=true;
+    assert.equal((await device.call('release',{lease:leaseId})).error.code,'PATH_DENIED');
+    evidence.checks.ipcDoubleReleaseDenied=true;
+
     const cachedTask={kind:'review',instruction:'Quote the inline source',context:'Cache source Ω'};
     behavior='cache-fixture';
     const fresh=ok(await invoke(cachedTask));
@@ -325,12 +368,98 @@ async function sharedChecks(){
     behavior='cloud-model';
     code(await invoke(cachedTask),'LOCAL_MODEL_UNAVAILABLE');
     evidence.checks.ipcSafeDraftCache=true;
+    behavior='cache-fixture';
+    const otherInput=ok(await invoke({...cachedTask,context:'Cache source Ω has changed'}));
+    assert.equal(otherInput.cache,undefined);
+    const otherInstruction=ok(await invoke({...cachedTask,instruction:'Verify the updated source'}));
+    assert.equal(otherInstruction.cache,undefined);
+    const otherStrategy=ok(await invoke({...cachedTask,strategy:'retrieve',query:'source Ω'}));
+    assert.equal(otherStrategy.cache,undefined);
+    const beforeDenied=evidence.providerCalls;
+    code(await invoke({...cachedTask,context:'Cache source Ω offload-private-marker'}),'SENSITIVE_CONTENT');
+    assert.equal(evidence.providerCalls,beforeDenied);
+    evidence.checks.ipcCacheInputAndPolicy=true;
   }finally{
     releaseFixture?.();
     releaseFixture=undefined;
     behavior='normal';
     for(const p of peers)p.close();
   }
+}
+
+async function crashAcceptance(corpus){
+  data=path.join(root,'profile-killed-before-content');
+  await fs.mkdir(data);
+  await start();
+  // The rival runs the same binary against only this scratch profile.
+  await assert.rejects(startNative(desktop,{data}),/profile has an active writer/i);
+  const prior=authorization.offloadIpc;
+  const priorSocket=process.platform==='win32'?null:await fs.lstat(prior.endpoint);
+  const peer=await rawPeer();
+  const before=evidence.providerCalls;
+  const file=path.join(data,'resource-ownership.json');
+  try{
+    behavior='hold-before-content';
+    peer.queue('delegate',input,15000);
+    await eventually(()=>activeCalls===1,'owned upstream open before token one',5000);
+    const owned=JSON.parse(await fs.readFile(file,'utf8'));
+    assert.ok(owned.owner);
+    assert.equal(owned.provider_dispatch.stage,'intent');
+    evidence.checks.ipcKilledDesktop={beforeFirstToken:true,generation:owned.generation,
+      owner:owned.owner,exit:await app.kill()};
+    app=null;
+    await eventually(()=>activeCalls===0,'provider disconnected after Desktop kill',5000);
+    const previousConnection=net.createConnection(prior.endpoint);
+    try{
+      await assert.rejects(once(previousConnection,'connect'),{code:process.platform==='win32'?'ENOENT':'ECONNREFUSED'});
+    }finally{previousConnection.destroy();}
+    if(priorSocket){
+      const namespace=await fs.realpath(path.dirname(prior.endpoint));
+      const stale=await fs.lstat(prior.endpoint);
+      assert.equal(path.dirname(namespace),systemTemp);
+      assert.ok(path.basename(namespace).startsWith('kvalah-rust-'));
+      assert.ok(stale.isSocket()&&stale.ino===priorSocket.ino&&stale.uid===process.getuid());
+      await fs.unlink(prior.endpoint);
+      await fs.rmdir(namespace);
+    }
+    await start();
+    const retained=JSON.parse(await fs.readFile(file,'utf8'));
+    assert.equal(retained.generation,owned.generation);
+    assert.equal(retained.owner,owned.owner);
+    assert.notEqual(authorization.offloadIpc.endpoint,prior.endpoint);
+    await rawPeer({token:prior.workspaceToken,allowed:false});
+    behavior='normal';
+    const successor=await rawPeer();
+    try{
+      assert.equal((await successor.call('delegate',input)).error.code,'RESOURCE_QUIESCENCE_UNCONFIRMED');
+      assert.equal(evidence.providerCalls,before+1);
+    }finally{successor.close();}
+    evidence.checks.ipcKilledDesktop.excludedSecondWriter=true;
+    evidence.checks.ipcKilledDesktop.retainedFenceAndRejectedOldEpoch=true;
+  }finally{peer.close();}
+  await app.stop();app=null;
+
+  data=path.join(root,'profile-disconnected-synthesis');
+  await fs.mkdir(data);
+  await start();
+  const consumer=await rawPeer();
+  try{
+    const before=evidence.providerCalls;
+    behavior='hold-synthesis';
+    consumer.queue('delegate',{...corpus,strategy:'map-reduce'},15000);
+    await eventually(()=>activeCalls===1&&evidence.requests.at(-1)?.phase==='final',
+      'provider reached final synthesis after maps',5000);
+    assert.ok(evidence.requests.slice(before,-1).some(call=>call.phase==='map'));
+    consumer.close();
+    await eventually(()=>activeCalls===0,'provider disconnected after last IPC subscriber exited',8000);
+    behavior='normal';
+    const successor=await rawPeer();
+    try{
+      assert.equal((await successor.call('delegate',input)).error.code,'RESOURCE_QUIESCENCE_UNCONFIRMED');
+    }finally{successor.close();}
+    evidence.checks.ipcLastSubscriberDisconnectRetainsSynthesisFence=true;
+  }finally{consumer.close();}
+  await app.stop();app=null;
 }
 
 const tool=(name,args,options)=>activeClient.callTool({name,arguments:args},undefined,options);
@@ -505,6 +634,7 @@ try{
 
   await activeClient.close();activeClient=null;
   await app.stop();app=null;
+  if(useIpc)await crashAcceptance(corpus);
   data=path.join(root,'profile-offload-only');
   await fs.mkdir(data);
   await start({fixture:false});
