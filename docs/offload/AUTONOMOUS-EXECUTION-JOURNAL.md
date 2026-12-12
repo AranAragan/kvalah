@@ -150,3 +150,7 @@ Three development and 30 new synthetic cases. Answer locations are SHA-256 permu
 ### 03.3 · perf(offload): overlap bounded Windows index reads and time individual stages
 
 Since 875cbb8 both MSI Desktop transports passed the SDK suite. Large Windows indexes can overlap two batches of four reads when all eight fit the remaining scan budget. Retain CPU lane ordering, identity rechecks, cancellation, secret filtering and 20 s deadline. Counters are disabled by default. Strict Clippy and 29 Rust tests passed. Next compare serial and paired reads in ABBA order on both Windows hosts.
+
+### 03.3 · test(offload): instrument cold CUDA startup and bounded new study modes
+
+MSI dcc5e88 release: first graph times 17.266 and 12.765 s serial, 7.857 and 7.635 s with bounded reads. Path and identity checks dominate. The 5k stress exceeds the AST capacity. A separate 640-file test gave 640 warm hits and a graph hit. Cold CUDA telemetry keeps the same 25 s gate. Next run the frozen development selection study and compare ROG.

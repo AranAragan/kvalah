@@ -39,6 +39,27 @@ def measure(binary, root, scratch, mode, requests):
     return result
 
 
+def cache_control(exe):
+    # The stress graph exceeds the 1024-entry AST LRU. Keep a smaller control
+    # so a second request really can hit the whole working set.
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)/'work'
+        root.mkdir()
+        for i in range(640):
+            (root/f'test{i}.ts').write_text(f'export const point{i} = {i};', encoding="utf8")
+        runs = []
+        with Client(exe, root, Path(t)/'home', native=True,
+                    flags={"KVALAH_NATIVE_ANALYSIS_CACHE": "1", "KVALAH_OFFLOAD_STAGE_TIMES": "1"}) as client:
+            for _ in range(2):
+                res = client.operation(op="deps")
+                stats = client.tool("kvalah_status", {})["structuredContent"]["analysisCache"]
+                assert res["files"] == 640
+                runs.append({"ms": res["ms"], "cache": stats})
+            assert runs[1]["cache"]["ast"]["hits"] == 640
+            assert runs[1]["cache"]["graph"]["hits"] == 1
+        return runs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", type=Path)
@@ -61,6 +82,7 @@ def main():
                     (folder/f"node-{i:05}.ts").write_bytes(item.encode())
                 r["runs"].append(measure(exe, root, Path(base)/"a", mode, ["first", "same-process"]))
                 r["runs"].append(measure(exe, root, Path(base)/"b", mode, ["new-process"]))
+        r["cacheControl"] = cache_control(exe)
         digests = {m["digest"] for v in r["runs"] for m in v["results"] if "digest" in m}
         assert len(digests) == 1
         with tempfile.TemporaryDirectory() as base:

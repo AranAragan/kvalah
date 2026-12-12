@@ -117,12 +117,19 @@ function hostMemory(){
   const normal=before===1&&after===1;
   return {source:'mach-vm-stat',before,after,normal,availableBytes:page*(free+(normal?Math.max(0,filePages-speculative):0))};
 }
+const semantic=['selection-dev','selection'].includes(series);
+const experiment=semantic ? await import('./pr11-semantic.mjs'):null;
+const selection=semantic ? experiment.semanticCases(series==='selection-dev'):null;
+const records=series==='records';
+const cold=process.env.KVALAH_OFFLOAD_COLD_CUDA==='1';
+if(cold)assert.ok(comparison && gpu==='CUDA0');
+if(records||selection)assert.ok(comparison);
 const corpusFile=new URL('./pr11-corpus.json',import.meta.url);
 const challenge=series==='holdout' ? (await import('./pr11-holdout.mjs')).holdout() : null;
 const challengeSha=challenge && createHash('sha256').update(JSON.stringify(challenge)).digest('hex');
 const corpus=challenge ? materializeCorpus(challenge)
-  :series==='1'?materializeCorpus(JSON.parse(await fs.readFile(corpusFile,'utf8'))):null;
-const modes=comparison?['rust','node','extract','evidence','safe']:['rust','node'];
+  :selection??((series==='1'||records)?materializeCorpus(JSON.parse(await fs.readFile(corpusFile,'utf8'))):null);
+const modes=selection?['extract','rust','evidence','safe']:records?['extract','safe']:comparison?['rust','node','extract','evidence','safe']:['rust','node'];
 if (comparison) assert.ok(corpus && process.env.KVALAH_OFFLOAD_TEST_IPC==='1');
 const memory=hostMemory();
 const free=memory.availableBytes;
@@ -147,8 +154,8 @@ record.transport=shared?'native-ipc':'native-http';
 const repeats=Number(process.env.KVALAH_OFFLOAD_QA_REPEATS??'1');
 if(corpus){
   assert.equal(repeats,1);
-  record.protocol={id:corpus.id,corpusSha256:challengeSha??await sha(corpusFile),
-    judgeSha256:await sha(new URL('./pr11-quality.mjs',import.meta.url)),
+  record.protocol={id:corpus.id,corpusSha256:selection?createHash("sha256").update(JSON.stringify(selection)).digest("hex"):challengeSha??await sha(corpusFile),
+    judgeSha256:await sha(new URL(semantic?'./pr11-semantic.mjs':'./pr11-quality.mjs',import.meta.url)),
     harnessSha256:await sha(new URL(import.meta.url)),minimumOverall:corpus.minimumOverall,
     minimumPerStrategy:corpus.minimumPerStrategy,context,outputTokens:output,pairOrdering:'alternate-by-manifest-index'};
 }
@@ -295,8 +302,8 @@ async function invoke(which, test, oracle, perf, trial) {
     assert.ok(value?.summary);
     const onWire=JSON.stringify(native?result:value);
     const gradeStarted=performance.now();
-    const resultChecks=corpus?judgeAttempt(test,value):judgeOriginal(test,value);
-    if(comparison){
+    const resultChecks=selection?experiment.judgeSelection(test,value):corpus?judgeAttempt(test,value):judgeOriginal(test,value);
+    if(comparison && !selection){
       const abstained=value.code==='LOCAL_DELEGATION_UNVERIFIED'||value.level===3;
       const literal=test.expected.outcome==='answer'
         ? value.summary.trim()===test.expected.quote && value.findings?.length===1
@@ -382,6 +389,12 @@ try{
         record.deviceMapping=checkDeviceList(listing,selected);
       }
     }
+    if(cold) {
+      childEnv.CUDA_CACHE_PATH=path.join(root,'cuda-cache');
+      await fs.mkdir(childEnv.CUDA_CACHE_PATH);
+      assert.equal((await fs.readdir(childEnv.CUDA_CACHE_PATH)).length,0);
+      record.startupTrace={freshDriverCache:true,events:[],samples:[],budgetMs:25000};
+    }
     const providerStart=performance.now();
     child=spawn(engine,['-m',weights,'--host','127.0.0.1','--port',new URL(endpoint).port,
       '-c',String(context),'-ngl',gpu?'99':'0','-np','1','-t','2','--alias',alias,'--jinja',
@@ -390,7 +403,18 @@ try{
     childExit=once(child,'exit');
     if(comparison)finishObservation=observeProcess(child);
     childExit.catch(()=>{});
-    const retain=chunk=>{engineLog=(engineLog+chunk).slice(-12000);};
+    const retain=chunk=>{
+      engineLog=(engineLog+chunk).slice(-12000);
+      if(!cold||record.providerStartup)return;
+      for(const [phase,pattern] of Object.entries({
+        cuda:/ggml_cuda_init:|CUDA devices/i,model:/loading model|llama_model_loader/i,
+        weights:/loading model tensors|load_tensors:/i,placement:/offloaded \d+\/\d+ layers/i,
+        kv:/kv buffer size|kv_cache_init/i,graph:/graph nodes|compute buffer size/i,
+        warmup:/warming up|warmup run/i,ready:/model loaded|server is listening/i,
+      })) if(pattern.test(engineLog)&&!record.startupTrace.events.some(e=>e.phase===phase))
+        record.startupTrace.events.push({phase,atMs:Math.round(performance.now()-providerStart)});
+    };
+    if(cold)child.once('spawn',()=>record.startupTrace.spawnMs=performance.now()-providerStart);
     child.stderr.on('data',retain);
     child.stdout.on('data',retain);
     const version=spawnSync(engine,['--version'],{env:childEnv,encoding:'utf8',timeout:5000});
@@ -399,13 +423,27 @@ try{
     if(comparison)assert.match(record.engineVersion,/\b12651\b/);
     record.nodeVersion=process.version;
     const deadline=performance.now()+25000;
+    if(cold)record.startupTrace.readinessStartMs=performance.now()-providerStart;
     let healthy=false;
     while(performance.now()<deadline&&child.exitCode===null){
       healthy=await fetch(endpoint+'/health',{signal:AbortSignal.timeout(1000)}).then(r=>r.ok,()=>false);
+      if(cold)record.startupTrace.samples.push({atMs:Math.round(performance.now()-providerStart),healthy});
       if(healthy)break;
       await sleep(150);
     }
     record.providerStartup={healthy,elapsedMs:Math.round(performance.now()-providerStart)};
+    // A diagnostic observation after the gate may explain a timeout. It
+    // cannot make the original run pass or allow generation after a failure.
+    if(cold && !healthy){
+      const limit=performance.now()+15000;
+      while(performance.now()<limit&&child.exitCode===null) {
+        if(await fetch(endpoint+'/health',{signal:AbortSignal.timeout(800)}).then(r=>r.ok,()=>false)){
+          record.startupTrace.lateHealthMs=performance.now()-providerStart;
+          break;
+        }
+        await sleep(200);
+      }
+    }
     assert.ok(healthy,'Pinned server did not become healthy');
     if(gpu){
       const lines=(await fs.readFile(providerLog,'utf8')).split(/\r?\n/);
@@ -462,7 +500,8 @@ try{
           (record.cudaSamples??=[]).push(sample);
           if(sample.temperatureC>=80||sample.pci!==record.beforeCuda.pci)blocked('Device mapping or temperature changed');
         }
-        for(const which of [...pair,...modes.slice(2)]){
+        const order=semantic||records ? (index%2?[...modes].reverse():modes):[...pair,...modes.slice(2)];
+        for(const which of order){
           await invoke(which,test,oracle,perf,trial);
           if(['RESOURCE_DENIED','RESOURCE_QUIESCENCE_UNCONFIRMED','LOCAL_MODEL_INTERRUPTED'].includes(record.attempts.at(-1).code)){
             record.status='BLOCKED';
@@ -476,6 +515,12 @@ try{
     record.quality={rust:record.attempts.filter(a=>a.implementation==='rust'&&a.passed).length,
       node:record.attempts.filter(a=>a.implementation==='node'&&a.passed).length,
       expected:cases.length*repeats};
+    if(semantic){
+      record.study={complete:record.attempts.length===cases.length*modes.length &&
+        record.attempts.every(a=>a.status==='completed'),lexical:cases.filter(t=>t.expected.target===t.expected.lexical).length,
+        hits:Object.fromEntries(modes.map(m=>[m,record.attempts.filter(a=>a.implementation===m&&a.passed).length]))};
+      record.status=record.study.complete?'COMPLETED':'PARTIAL';
+    }else{
     if(corpus)record.independentQuality=Object.fromEntries(modes.map(which=>[which,judgeSeries(corpus,record.attempts,which)]));
     if(comparison){
       for(const mode of modes){
@@ -494,6 +539,7 @@ try{
       :corpus?record.independentQuality.rust.thresholdPassed:record.quality.rust===record.quality.expected;
     record.status=passed?'PASS':record.attempts.some(a=>a.implementation==='rust'&&a.status==='completed')
       ?'PARTIAL':'BLOCKED';
+    }
   }
 }catch(error){
   record.blocker=error.message;
@@ -513,6 +559,13 @@ try{
   }
   if(loading)await loading.release();
   await finishObservation?.();
+  if(record.startupTrace){
+    const dir=path.join(root,'cuda-cache');
+    const files=await fs.readdir(dir,{recursive:true,withFileTypes:true});
+    record.startupTrace.cacheFiles=files.filter(x=>x.isFile()).length;
+    record.startupTrace.cacheBytes=(await Promise.all(files.filter(x=>x.isFile())
+      .map(async x=>(await fs.stat(path.join(x.parentPath,x.name))).size))).reduce((a,b)=>a+b,0);
+  }
   record.engineLog=engineLog.replaceAll(root,'[test-profile]').replaceAll(weights,'[model-file]')
     .replaceAll(path.dirname(weights),'[model-directory]');
   if(record.cudaSamples?.length){
@@ -530,4 +583,4 @@ console.log(JSON.stringify({status:record.status,quality:record.quality??null,bl
   denials:record.admission?.filter(event=>event.event==='offload_authority'),
   attempts:record.attempts.map(({case:id,implementation,status,code,wallMs,fact,quote,tokens})=>
     ({id,implementation,status,code,wallMs,fact,quote,tokens}))}));
-if(record.status!=='PASS')process.exitCode=1;
+if(record.status!=='PASS'&&!(semantic&&record.status==='COMPLETED'))process.exitCode=1;
