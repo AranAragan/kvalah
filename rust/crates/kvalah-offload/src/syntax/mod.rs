@@ -400,7 +400,7 @@ impl Analyzer {
     }
 }
 
-fn parse_tree(
+pub(crate) fn parse_tree(
     parser: &mut Parser,
     text: &str,
     mut check: impl FnMut() -> Result<()>,

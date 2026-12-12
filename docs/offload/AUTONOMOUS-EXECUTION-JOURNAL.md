@@ -212,3 +212,9 @@ Next step is run the development subset before independent claims. The private c
 On d698251 all three native CI receipts passed integrity checks. Real GPU tests confirmed release and recovery when warm. Both cold CUDA observations failed, and a primary Windows loading request timed out. Default policy paused all three training preparations. Paired accounting tests passed without provider usage.
 
 Next step is exact-revision hosted checks and isolated downstream experiments. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### C01 · feat(offload): index lexical definitions and bounded module bindings
+
+Seven bindings and one unresolved use agree with the pinned in-memory compiler. All 43 local tests and MSRV checks passed. Public 77-file run returned zero useful resolved links. Rust semantic resolution remains unsupported.
+
+Next step is a restricted compiler bridge and broader real corpus coverage. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

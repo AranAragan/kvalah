@@ -11,6 +11,7 @@ pub mod ipc;
 mod operations;
 pub mod queue;
 mod scope;
+pub mod semantic;
 mod syntax;
 mod timings;
 
