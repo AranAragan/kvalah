@@ -1,0 +1,88 @@
+# Журнал автономной миграции Rust Offload
+
+## 2026-12-12 · Stage A · PR №8 слит, post-merge CI идёт
+
+- Исходный main: `db8d9134e30e6092578971aeddb91c127f3c1ab1`.
+- Принятый HEAD PR №8: `752f0ff67ea6d756f90a29c53c6d68e6ce8da718`. GitHub подтвердил 18 из 18 заданий на этой ревизии. История включает отмены двух Native macOS jobs и первой попытки PyTorch/MLX. Повторы прошли на том же SHA. [Приёмка PR №8](https://github.com/AranAragan/kvalah/pull/8)
+- GitHub подтвердил обычный merge в `301b0118b708491bee8abf8c5ec4e8cc68eaa001`. Первый родитель — исходный main, второй — принятый HEAD PR №8. Дерево merge-коммита `453343783536e098b1a3336549dcbb122b8e3e6e` совпадает с деревом PR №8. Сохранены L1, L2 и исправления Native Compute HTTP.
+- На точном merge SHA автоматически запущены [CI](https://github.com/AranAragan/kvalah/actions/runs/48888544167) и [Workspace cutover](https://github.com/AranAragan/kvalah/actions/runs/48888544293). GitHub принял два отдельных запуска: [Native Offload MCP L2](https://github.com/AranAragan/kvalah/actions/runs/48888671935) и [Rust native acceptance and parity](https://github.com/AranAragan/kvalah/actions/runs/48888677469).
+- Восемь операций L2: `search`, `hash`, `stats`, `todo`, `outline`, `symbols`, `references`, `deps`. Для TypeScript сохранены 63/77 и 63/64, 12 исключений SecretFilter, одно исключение по размеру и один частичный синтаксический разбор. Полнота по-прежнему `RUST_OFFLOAD_L2_PARTIAL`.
+- До слияния тег `v0.10.0` указывал на `75c391fc7863e7a18d19ade2aeca9edfd0f277ab`, GitHub вернул SHA-256 macOS ZIP `988c7cbe13236c324db358f3ae4b0b63627f26519766e2741501fe1fc38d5ef8`. Electron Latest — `v0.9.1`. Сохранён исходный список контрольных сумм опубликованных файлов, включая updater manifests.
+- В этом коммите изменён только журнал. Stage A получит PASS после post-merge CI и повторной сверки релизов. Ветка Stage B — `feature/rust-offload-llm-03` от принятого merge SHA. Проверка лабораторной копии Mac по SSH подтвердила ARM64, Rust 1.89.0, Node и пять локальных изменений. Для сборок на Mac требуется отдельная лабораторная копия.
+
+Для возобновления сначала прочитать четыре связанных CI прогона. После их успеха создать ветку L3 от проверенного main, перенести журнал и фиксировать реализацию отдельными коммитами.
+
+## 2026-12-12 · Stage A · локальные квитанции и промежуточный статус CI
+
+На точном `301b0118b708491bee8abf8c5ec4e8cc68eaa001` физические MSI Windows AMD64 и MacBook Darwin ARM64 прошли Rust MSRV 1.89.0, сборку, MCP SDK без Node.js в PATH сервера, отмену, изоляцию workspace, обе проверки Node differential, SecretFilter и лимиты. На обоих стендах первая попытка oracle не запустилась из-за отсутствия `psutil`. Установили закреплённый `psutil==7.0.0` в изолированные venv и повторили только oracle. Сборки и SDK smoke не повторяли.
+
+| Стенд | SHA-256 бинарника | SHA-256 verification.json | SHA-256 ast-verification.json |
+| --- | --- | --- | --- |
+| MSI | `fe870b8849ba83c14a33bee3042e2c9efd94d82f0ce853cb1fce2f5d8c1e0910` | `ebec82f43d42a1100b7ea2af520f79ace3b4bdb9fd6d3950d30bf64c6e4ffe2b` | `c694861b552a7462b6bbfc32277a17da6be22d2b413180973c780bef0f74e579` |
+| MacBook | `7635a295b47f24214369a49e2f805d3b36d65568aa347e33b3002520ae60fd9c` | `f739b74a82762112994afb3cab9ae022e8428374445112e4302d265ae7718b97` | `594359d24d126c7cfac50143a0078f324383d9544aeacc54fd00d39cdb04e55b` |
+
+Данные MacBook получены по SSH и сверены по SHA-256 на MSI. Тестовый запуск подтвердил сохранность HEAD, diff и списка untracked исходной рабочей копии Mac. Windows Rust установлен в игнорируемый каталог из официального источника. SHA-256 rustup-init: `38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db`.
+
+Post-merge Electron/Compute CI и Native Offload MCP на трёх ОС прошли. При первом запуске job Darwin ARM64 RPC `150349191393` был отменён до первого шага. API журналов вернул 404 BlobNotFound. Причина отмены runner не доказана. После завершения остальных jobs нужен адресный повтор на том же SHA. [Первичная попытка Darwin ARM64 RPC](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150349191393)
+
+После merge зафиксированы те же теги, Latest `v0.9.1` и идентичные SHA-256 всех 19 GitHub Release assets, включая macOS ZIP `v0.10.0` и все три updater manifests. Первый анонимный запрос после merge упёрся в rate limit GitHub. Сверка прошла через действующую авторизацию GitHub.
+
+## 2026-12-12 · L3 · ядро локального делегирования
+
+- Ветка `feature/rust-offload-llm-03` создана от merge `301b0118b708491bee8abf8c5ec4e8cc68eaa001` в подготовленном автономном клоне. Интеграция и выпуск ждут всех обязательных проверок.
+- Добавлены типизированные задачи, чтение через существующие Scope и SecretFilter, DIRECT, RETRIEVE, MAP-REDUCE и AUTO, покрытие по фактически отправленным байтам, контроль контекста и проверка цитат относительно переданных фрагментов. Зафиксированы отличия: Rust блокирует чувствительный ввод и отклоняет неверный структурированный ответ. Облачная телеметрия `NOT_MEASURED`.
+- На MSI `cargo test -p kvalah-offload` прошёл 10 из 10 тестов с Rust 1.89.0. Строгий Clippy сначала нашёл унаследованное логическое условие в обработке CRLF. После эквивалентного упрощения тесты и `clippy --all-targets -- -D warnings` прошли. Текущие тесты L3 используют имитатор ответа, проверка реального провайдера впереди.
+- Аудит Hosted Linux-артефакта L2 подтвердил 63/77 и 63/64, 12 `SENSITIVE_CONTENT`, один `FILE_TOO_LARGE` и один частичный разбор. SHA-256 ZIP `85fb24e1348334d194f5d898b4084a60ba074673bff852668d6ea75c810a979f`. На MSI адресный повтор Native Compute HTTP `implementation-a` прошёл после установки закреплённых NumPy и safetensors в лабораторный venv. Прямой импорт доказал причину первоначального таймаута heartbeat.
+- Следующий шаг — подключить делегацию к действующему Desktop resource ownership и проверить MCP на идентичном профиле с отключённым и включённым feature flag. CI Stage A продолжает исполняться, первая отмена Darwin RPC сохранена.
+
+## 2026-12-12 · Stage A принят
+
+`RUST_OFFLOAD_L2_MAIN_MERGED_PASS`. На `301b0118b708491bee8abf8c5ec4e8cc68eaa001` успешно завершились 18 из 18 post-merge jobs. Вторая попытка содержит адресный повтор Darwin ARM64 RPC после отмены `150349191393` до первого шага. Новый job `150374516997` прошёл. Повтор принят GitHub через существующую рабочую авторизацию после отказа Actions write у GitHub App. [Первая попытка](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150349191393) · [Адресный повтор](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150374516997)
+
+Шаг Native Compute implementation routes over Desktop HTTP прошёл на Windows x64, macOS ARM64 и Linux x64. Linux evidence ZIP подтвердил исходное TypeScript coverage и причины исключений. Опубликованные релизы и updater-манифесты сверены по SHA-256. [Windows](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150374567550) · [macOS](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150374587318) · [Linux](https://github.com/AranAragan/kvalah/actions/runs/48888677469/job/150374597883)
+
+## 2026-12-12 · L3 · подключение Desktop и MCP
+
+Коммит ядра `acea585576412d0ae7a192582fdbb79f44aaf20c` собран и протестирован. Для новой связки используются явный `KVALAH_NATIVE_OFFLOAD=1`, авторизованный loopback Desktop API и fingerprint открытого workspace. Desktop вызывает действующий Provider и связывает запрос с текущими Governor и ресурсным lease. Неустановленный статус завершения приводит к отказу дальнейших запросов. Точный preflight llama.cpp обрабатывает его chat template и токенизацию. [Контракт llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#post-apply-template-apply-chat-template-to-a-conversation)
+
+Собранные MSI Native Desktop и MCP прошли SDK-тест с 23 вызовами синтетического провайдера. Проверены Direct, Retrieve, Map-Reduce, batch, auto, точный и оценочный бюджет, SecretFilter, чужой workspace, недостаток памяти и отмена с карантином. Первый SDK-тест остановился при смене провайдера из-за неполных параметров существующего Settings API. Повтор на тех же бинарниках с `context` и `workspace` прошёл. Доказательство относится к протоколу и ресурсному владению. Оценка качества реального ответа и экономия облачных токенов остаются отдельными проверками.
+
+## 2026-12-12 · L3 recovery · Reproduced on MSI
+
+- Starting points were main 301b011, Draft PR #9 at 1042e7c and Draft PR #10 at d74d07b.
+- Reused the MSI Desktop and MCP binaries whose SHA-256 values matched the previous 1042e7c evidence. The fixture used CPU llama.cpp b12651 and the pinned Qwen2.5-0.5B-Instruct Q4_K_M GGUF with the normal Governor and an isolated profile.
+- Direct passed. Retrieve produced a literal quote with "focused.txt:49" in the model-provided path field. The exact path check correctly withheld verification.
+- Map-Reduce failed at the fourth Map call. The first three finished with stop at 39 tokens each. The fourth used all 192 configured output tokens, ended with finish_reason=length, and contained incomplete nested JSON. Reduce was never called. The collector reported INVALID_MODEL_RESPONSE.
+- The raw synthetic wire trace is off-repository. Its SHA-256 is b73abd1639b27c7c88c623f235bd31e688a3719bad3ad6c63a8554d20ba922ea.
+- Checkpoint 917ae99 fixed the four Map completions and the Retrieve citation. MSI then reached the Final call and exhausted the same 192-token limit while repeating the three identical Map observations as full findings. The MCP response correctly identified MODEL_OUTPUT_LIMIT. The final fact schema now uses literal quotes without duplicate claim text, and the reducer counts adjacent repeated notes without discarding their occurrences.
+- For 3a2d7ad, the changed final prompt also shifted chunk packing. MSI exposed repetitive output in Direct and Retrieve and unrelated quotes at synthesis. Checkpoint 2c97047 restored the working Direct and Retrieve prompts and confined bounded synthesis to Map-Reduce. MSI completed 9/9 fact-and-quote checks at the unchanged 192-token cap. Review of the raw outputs showed an unrelated pending status misattributed in all three summaries, so this series did not establish correct Map-Reduce answers. The tightened test now checks for that contradiction.
+
+
+## 2026-12-12 · L3/L4 recovery integration
+
+- The stricter L3 checkpoint dd988b9 completed 9/9 physical Qwen checks on MSI and 9/9 on MacBook ARM64. Each run verified the expected fact, exact source line and path and excluded the contradictory log status. The model and the 192-token per-call cap matched the original baseline.
+- The L4 foundation d74d07b was merged into the separate recovery branch at bb7f1d1, preserving both histories. The conflicts in MCP dispatch and workspace modules were resolved by retaining delegation and the bounded analysis cache.
+- The Windows working-tree SDK run passed authenticated named-pipe scope, CLI lease exclusion, shared IPC/HTTP subscribers, cancellation, restart fencing and scoped memory-cache tests. Exact revision and cross-platform results belong in the acceptance evidence.
+
+## 2026-12-12 · Shared runtime acceptance and hosted fixture fix
+
+- Exact candidate dcea966 ran real Qwen through Windows named pipe and macOS ARM64 Unix-domain socket. Both platforms passed 9/9 strict checks and both synthetic SDK transports. The MSI Rust workspace passed 283 tests on 1.89.0 with one ignored. The workspace strict Clippy passed on 1.100.1.
+- Hosted Native Offload run 48949791138 failed the added shared SDK step on all three OSes after the legacy SDK passed. The workflow supplied a relative Desktop binary path and the shared test passed it unchanged to acquireLocalOwnership, which deliberately requires an absolute binary path. The fixture now resolves CLI paths before invoking the existing authority. The product and ownership requirements are unchanged, and original job logs are retained.
+
+## 2026-12-12 · Windows first-connection burst
+
+- A physical 10-client cold-open probe on 4e2f319 reproduced eight LOCAL_MODEL_UNAVAILABLE errors in the first wave. A deterministic Windows regression held the first named-pipe instance and observed ERROR_PIPE_BUSY before a second instance was available.
+- The Windows client now waits briefly for the next instance only on ERROR_PIPE_BUSY and only before obtaining a handle. The wait has a three-second budget, with no post-dispatch retry. The MSI working-tree verification completed 80/80 operations with ten clients and an empty queue afterward.
+- The 4e2f319 hosted Offload matrix itself passed on three OSes after resolving relative test paths. Its separate Windows Workspace cutover job 150557984912 returned HTTP 503 UNAVAILABLE during registered fixture pairing. The equivalent product revision dcea966 passed the same hosted job. Preserve both outcomes.
+
+## PR #11 independent acceptance checkpoint
+
+The archived `1b53449` results and 41-entry evidence manifest verified. `ea7a05b` froze the 30-case protocol before any new provider call. `906b2e3` added bounded real admission polling, IPC framing, forced process exit and recovery evidence. `029b757` added the hardware harness. The physical MacBook primary series obtained 5/30 Rust and 3/30 Node. Raw output contained three short-budget truncations and a duplicate identical final finding. Those findings motivated the scoped response schema and stable duplicate handling. The previously denied Windows trials and Mac battery trial are retained. [Acceptance matrix](RUST-OFFLOAD-34-ACCEPTANCE-MATRIX.md)
+
+The intermediate `7d141d6` compact-first candidate lowered MacBook holdout score from 5/30 to 4/30 and the original smoke from 9/9 to 6/9. The retry-only path restores the original first request. One compact retry is permitted only after an acknowledged provider `length` result on a short Direct/Retrieve task, and both attempts are counted.
+
+The Metal diagnostic measured 25/25 GPU layers and 373.70 MiB of MTL0 model buffers. The subsequent trace established that the local provider binding was Windows-only. The macOS path now obtains the same-user listener identity and confirms the accepted IPv4 loopback socket by the full TCP tuple. It preserves the durable PID and creation identity, profile lock, and existing proof-based release. [Apple socket information structures](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info.h)
+
+The native 9bafcb4 MacBook build restored 9/9 original Qwen checks and passed both directions of Chat ↔ Offload on Metal. A separate test killed the isolated Desktop during a live generation, observed a lost final acknowledgement, then confirmed retained generation, real slot idle and successful subsequent admission. The independent CPU corpus scored 5/30 for Rust and 3/30 for Node.
+
+The initial Hosted cross-user probes did not start under the second principal. The Unix probe now runs with the existing standard nobody account and OS Python. It receives only the socket address. Windows cross-user acceptance requires a pre-provisioned standard test identity. The updated suite leaves OS accounts untouched.

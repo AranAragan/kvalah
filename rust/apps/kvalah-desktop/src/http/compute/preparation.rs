@@ -468,6 +468,48 @@ pub(super) fn local_governor(
     Ok(governor)
 }
 
+pub(super) fn offload_admission(
+    compute: &DesktopCompute,
+    app: &App,
+    prefs: &Preferences,
+) -> ApiResult<()> {
+    let policy = &prefs.policy;
+    if policy.strict_activity || policy.gpu_target_pct == 0 || policy.cpu_target_pct == 0 {
+        return Err(ApiError::blocked("RESOURCE_DENIED"));
+    }
+    // Offload uses a local inference provider. The default or unconfigured
+    // training variant does not select fixture sensors or require Python.
+    let fixture = compute.fixture_mode && prefs.setup.profile_id == TEST_PROFILE;
+    if !fixture {
+        super::host::require_game(policy)?;
+    }
+    let mut governor = local_governor(
+        &app.profile,
+        policy.clone(),
+        Sensors::default(),
+        prefs.participation.paused,
+    )?;
+    let started = Instant::now();
+    let (sample, source) = if fixture {
+        let sensors = compute
+            .fixture(app)?
+            .worker
+            .and_then(|worker| worker.sensors)
+            .unwrap_or_default();
+        (Ok(measured_for_job(sensors)), "fixture")
+    } else {
+        (platform_sensors(), platform_sensor_source())
+    };
+    admission(
+        &mut governor,
+        started,
+        Phase::Preflight,
+        sample,
+        source,
+        policy.ram_reserve_bytes(),
+    )
+}
+
 pub(super) fn save_ledger(app_path: &Path, governor: &Governor) -> ApiResult<()> {
     Directory::open(app_path)
         .map_err(bridge_error)?
@@ -606,23 +648,20 @@ impl LocalContext {
         self
     }
 
-    fn admit(&self, governor: &mut Governor, started: Instant, phase: Phase) -> ApiResult<()> {
-        let sample = self.sample();
-        let (decision, diagnostics) = apply_admission_sample(
+    pub(super) fn admit(
+        &self,
+        governor: &mut Governor,
+        started: Instant,
+        phase: Phase,
+    ) -> ApiResult<()> {
+        admission(
             governor,
-            moment(started),
+            started,
             phase,
-            sample,
+            self.sample(),
             self.sensor_source,
             self.policy.ram_reserve_bytes(),
-        );
-        if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
-            eprintln!(
-                "{}",
-                json!({"event":"preparation_admission","memory":diagnostics})
-            );
-        }
-        decision
+        )
     }
 
     pub fn config(&self, python: PathBuf) -> ApiResult<PythonConfig> {
@@ -711,6 +750,25 @@ fn platform_sensors() -> ApiResult<Sensors> {
         }
         Ok(sensors)
     }
+}
+
+fn admission(
+    governor: &mut Governor,
+    started: Instant,
+    phase: Phase,
+    sample: ApiResult<Sensors>,
+    source: &str,
+    reserve: u64,
+) -> ApiResult<()> {
+    let (decision, diagnostics) =
+        apply_admission_sample(governor, moment(started), phase, sample, source, reserve);
+    if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
+        eprintln!(
+            "{}",
+            json!({"event":"preparation_admission","memory":diagnostics})
+        );
+    }
+    decision
 }
 
 fn apply_admission_sample(

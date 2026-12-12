@@ -1135,6 +1135,7 @@ dependencies = [
  "kvalah-fusion",
  "kvalah-governor",
  "kvalah-inference",
+ "kvalah-offload",
  "kvalah-platform",
  "kvalah-protocol",
  "kvalah-python",
@@ -1227,6 +1228,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-typescript",
@@ -1237,18 +1239,24 @@ name = "kvalah-offload-mcp"
 version = "0.1.0"
 dependencies = [
  "kvalah-offload",
+ "kvalah-platform",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "kvalah-platform"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "getrandom 0.4.3",
  "libc",
  "process-wrap",
  "tempfile",
+ "tokio",
  "windows",
  "windows-sys 0.61.2",
  "zeroize",

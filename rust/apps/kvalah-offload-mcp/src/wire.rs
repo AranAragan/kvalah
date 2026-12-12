@@ -1,9 +1,11 @@
-use crate::{Settings, payload};
-use kvalah_offload::{Control, Error, OPERATIONS, Request};
+use crate::{Settings, delegated, payload};
+use kvalah_offload::delegation::Failure;
+use kvalah_offload::{Control, Error, OPERATIONS, Request, Workspace, ipc::Method};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Duration;
@@ -55,9 +57,16 @@ struct ToolCall {
     _meta: Option<Map<String, Value>>,
 }
 
+enum Work {
+    Compute(Request),
+    Shared(Method, Value),
+    SharedStatus(Value),
+    Delegated(delegated::RequestKind, Value),
+}
+
 struct Job {
     id: Id,
-    request: Request,
+    request: Work,
     control: Control,
 }
 
@@ -73,12 +82,15 @@ enum Event {
 }
 
 struct Session {
+    workspace: Arc<Workspace>,
     protocol: Option<&'static str>,
     pending: HashMap<Id, Control>,
     timeout: Duration,
     mode: payload::Mode,
     max_chars: usize,
     jobs: SyncSender<Job>,
+    delegation_timeout: Option<Duration>,
+    uses_service: bool,
 }
 
 pub(crate) fn serve(settings: Settings) -> io::Result<()> {
@@ -87,20 +99,51 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         payload: mode,
         max_chars,
         timeout,
+        delegated,
     } = settings;
+    let delegation_timeout = delegated.as_ref().map(|bridge| bridge.timeout);
+    let uses_service = delegated.as_ref().is_some_and(delegated::Bridge::is_shared);
     let (events, incoming) = mpsc::sync_channel(8);
     let (jobs, work) = mpsc::sync_channel::<Job>(MAX_PENDING);
     let results = events.clone();
+    let workspace = Arc::new(workspace);
+    let worker_workspace = workspace.clone();
     let worker = thread::Builder::new()
         .name("offload-cpu".into())
         .spawn(move || {
             while let Ok(job) = work.recv() {
-                let result = workspace
-                    .execute(job.request, &job.control)
-                    .map(|value| payload::success(value, mode, max_chars));
-                let value = match result.and_then(|value| job.control.check().map(|()| value)) {
-                    Ok(value) => value,
-                    Err(err) => tool_error(err),
+                let result = match job.request {
+                    Work::Compute(request) => worker_workspace
+                        .execute(request, &job.control)
+                        .map_err(Failure::from),
+                    Work::SharedStatus(mut local) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| {
+                            bridge.call(&worker_workspace, Method::Status, json!({}), &job.control)
+                        })
+                        .map(|service| {
+                            local["capabilities"]["computeService"] = json!(true);
+                            local["analysisCache"] = service["analysisCache"].clone();
+                            local["service"] = service["service"].clone();
+                            local
+                        }),
+                    Work::Shared(method, args) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| {
+                            bridge.call(&worker_workspace, method, args, &job.control)
+                        }),
+                    Work::Delegated(kind, args) => delegated
+                        .as_ref()
+                        .ok_or(Failure::ModelUnavailable)
+                        .and_then(|bridge| kind.run(bridge, &worker_workspace, args, &job.control)),
+                };
+                let value = match result
+                    .and_then(|value| job.control.check().map(|()| value).map_err(Failure::from))
+                {
+                    Ok(value) => payload::success(value, mode, max_chars),
+                    Err(err) => payload::failure(err.code(), err.message()),
                 };
                 if results.send(Event::Finished(job.id, value)).is_err() {
                     break;
@@ -127,12 +170,15 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
         })?;
 
     let mut session = Session {
+        workspace,
         protocol: None,
         pending: HashMap::new(),
         timeout,
         mode,
         max_chars,
         jobs,
+        delegation_timeout,
+        uses_service,
     };
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
@@ -229,7 +275,7 @@ impl Session {
             ));
         }
         match method {
-            "tools/list" => Some(success(id, tools())),
+            "tools/list" => Some(success(id, tools(self.delegation_timeout.is_some()))),
             "tools/call" => self.call(id, params),
             _ => Some(rpc_error(Some(id), -32601, "Unknown MCP method.")),
         }
@@ -264,7 +310,11 @@ impl Session {
                 "capabilities":{"tools":{}},
                 "serverInfo":{"name":"kvalah-offload-mcp","title":"Kvalah Compute Offload (Rust)",
                               "version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Read-only deterministic workspace tools. All eight deterministic operations run locally on the CPU."
+                "instructions":if self.delegation_timeout.is_some() {
+                    "Read-only deterministic tools and opt-in local model drafts. Verify any model draft before acting."
+                } else {
+                    "Read-only deterministic workspace tools. All eight deterministic operations run locally on the CPU."
+                }
             }),
         )
     }
@@ -281,23 +331,42 @@ impl Session {
             None => return Some(rpc_error(Some(id), -32602, "Invalid tool parameters.")),
         };
         let arguments = call.arguments.unwrap_or_default();
-        match call.name.as_str() {
-            "kvalah_status" => {
-                let result = if arguments.is_empty() {
-                    payload::success(self.status(), self.mode, self.max_chars)
-                } else {
-                    tool_error(Error::InvalidArguments)
-                };
-                return Some(success(id, result));
-            }
-            "kvalah_compute" => (),
-            _ => return Some(rpc_error(Some(id), -32602, "Unknown tool.")),
+        if call.name == "kvalah_status" && (!self.uses_service || !arguments.is_empty()) {
+            let result = if arguments.is_empty() {
+                payload::success(self.status(), self.mode, self.max_chars)
+            } else {
+                tool_error(Error::InvalidArguments)
+            };
+            return Some(success(id, result));
         }
-        let request = match Request::parse(Value::Object(arguments)) {
-            Ok(request) => request,
-            Err(err) => return Some(success(id, tool_error(err))),
+        let (request, control) = if call.name == "kvalah_status" {
+            (
+                Work::SharedStatus(self.status()),
+                Control::new(self.timeout),
+            )
+        } else if call.name == "kvalah_compute" {
+            let input = Value::Object(arguments);
+            let request = if self.uses_service {
+                Work::Shared(Method::Compute, input)
+            } else {
+                match Request::parse(input) {
+                    Ok(request) => Work::Compute(request),
+                    Err(err) => return Some(success(id, tool_error(err))),
+                }
+            };
+            (request, Control::new(self.timeout))
+        } else {
+            let (Some(timeout), Some(kind)) = (
+                self.delegation_timeout,
+                delegated::RequestKind::from_name(&call.name),
+            ) else {
+                return Some(rpc_error(Some(id), -32602, "Unknown tool."));
+            };
+            (
+                Work::Delegated(kind, Value::Object(arguments)),
+                Control::for_delegation(timeout),
+            )
         };
-        let control = Control::new(self.timeout);
         if self.pending.len() >= MAX_PENDING
             || self
                 .jobs
@@ -318,7 +387,7 @@ impl Session {
     }
 
     fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "version":env!("CARGO_PKG_VERSION"),
             "backend":"rust",
             "protocolVersion":self.protocol,
@@ -330,7 +399,7 @@ impl Session {
                 "approximate":{"engine":"line-patterns","languages":["python","rust","go","java","kotlin","csharp"]},
                 "references":"textual","typeResolved":false,"graph":"workspace-static"
             },
-            "capabilities":{"stdio":true,"cancellation":true,"localModel":false,
+            "capabilities":{"stdio":true,"cancellation":true,"localModel":self.delegation_timeout.is_some(),
                             "computeService":false,"shell":false},
             "limits":{"activeCpu":1,"pending":MAX_PENDING,"requestBytes":MAX_FRAME_BYTES,
                       "payloadMode":self.mode.name(),"payloadChars":self.max_chars,
@@ -345,7 +414,11 @@ impl Session {
                       "astItemsPerKind":kvalah_offload::AST_ITEM_LIMIT,
                       "indexFiles":kvalah_offload::MAX_INDEXED_FILES,
                       "graphImportSpecifiers":kvalah_offload::MAX_GRAPH_IMPORTS}
-        })
+        });
+        if let Some(cache) = self.workspace.analysis_cache_stats() {
+            status["analysisCache"] = json!(cache);
+        }
+        status
     }
 }
 
@@ -361,11 +434,11 @@ fn rpc_error(id: Option<&Id>, code: i32, message: &'static str) -> Value {
     json!({"jsonrpc":"2.0","id":id.map(Id::value),"error":{"code":code,"message":message}})
 }
 
-fn tools() -> Value {
+fn tools(with_delegation: bool) -> Value {
     let annotations = json!({
         "readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false
     });
-    json!({"tools":[
+    let mut definition = json!({"tools":[
         {"name":"kvalah_status","title":"Kvalah: status",
          "description":"Capabilities and limits of the native read-only workspace server.",
          "annotations":annotations,
@@ -388,7 +461,14 @@ fn tools() -> Value {
                 "paths":{"type":"array","items":{"type":"string"},"maxItems":kvalah_offload::MAX_PATHS},
                 "maxResults":{"type":"integer","minimum":1,"maximum":5000}
              }}}
-    ]})
+    ]});
+    if with_delegation {
+        definition["tools"]
+            .as_array_mut()
+            .expect("tool schema array")
+            .extend(delegated::tools());
+    }
+    definition
 }
 
 fn read_frame(input: &mut impl BufRead) -> io::Result<Option<Frame>> {

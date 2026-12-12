@@ -31,6 +31,47 @@ mod native {
             self.listener.accept().map(|(stream, _)| stream)
         }
     }
+
+    pub type SharedServerStream = tokio::net::UnixStream;
+    pub type SharedClientStream = tokio::net::UnixStream;
+
+    pub struct SharedListener {
+        listener: tokio::net::UnixListener,
+        pub path: PathBuf,
+        _namespace: tempfile::TempDir,
+    }
+
+    impl SharedListener {
+        pub fn bind() -> io::Result<Self> {
+            let PrivateListener {
+                listener,
+                path,
+                _namespace,
+            } = PrivateListener::bind()?;
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                listener: tokio::net::UnixListener::from_std(listener)?,
+                path,
+                _namespace,
+            })
+        }
+
+        pub async fn accept(&mut self) -> io::Result<SharedServerStream> {
+            self.listener.accept().await.map(|(stream, _)| stream)
+        }
+    }
+
+    pub async fn connect_shared(path: &std::path::Path) -> io::Result<SharedClientStream> {
+        use std::os::unix::fs::FileTypeExt;
+        if !path.is_absolute() || !fs::symlink_metadata(path)?.file_type().is_socket() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let parent = fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        if !parent.is_dir() || parent.permissions().mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        tokio::net::UnixStream::connect(path).await
+    }
 }
 
 #[cfg(windows)]
@@ -197,6 +238,16 @@ mod native {
         Ok(PrivateDir { path })
     }
 
+    fn pipe_namespace() -> io::Result<(PathBuf, PrivateDir)> {
+        let namespace = crate::private_tempdir()?;
+        let component = namespace
+            .path()
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let path = PathBuf::from(r"\\.\pipe").join(component);
+        Ok((path, namespace))
+    }
+
     pub struct PrivateListener {
         pipe: OwnedHandle,
         pub path: PathBuf,
@@ -204,12 +255,7 @@ mod native {
     }
     impl PrivateListener {
         pub fn bind() -> io::Result<Self> {
-            let namespace = crate::private_tempdir()?;
-            let component = namespace
-                .path()
-                .file_name()
-                .ok_or(io::ErrorKind::InvalidData)?;
-            let path = PathBuf::from(r"\\.\pipe").join(component);
+            let (path, namespace) = pipe_namespace()?;
             let descriptor = owner_descriptor(false)?;
             let attrs = descriptor.attributes();
             let name = wide(path.as_os_str());
@@ -248,16 +294,119 @@ mod native {
             Ok(self.pipe.into())
         }
     }
+
+    pub type SharedServerStream = tokio::net::windows::named_pipe::NamedPipeServer;
+    pub type SharedClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+    pub struct SharedListener {
+        next: SharedServerStream,
+        pub path: PathBuf,
+        _namespace: PrivateDir,
+    }
+
+    impl SharedListener {
+        pub fn bind() -> io::Result<Self> {
+            let (path, namespace) = pipe_namespace()?;
+            Ok(Self {
+                next: shared_instance(&path, true)?,
+                path,
+                _namespace: namespace,
+            })
+        }
+
+        pub async fn accept(&mut self) -> io::Result<SharedServerStream> {
+            self.next.connect().await?;
+            let next = shared_instance(&self.path, false)?;
+            Ok(mem::replace(&mut self.next, next))
+        }
+    }
+
+    fn shared_instance(path: &std::path::Path, first: bool) -> io::Result<SharedServerStream> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let descriptor = owner_descriptor(false)?;
+        let mut attrs = descriptor.attributes();
+        // SAFETY: the owner-only descriptor and attributes remain live until
+        // CreateNamedPipeW copies them. Tokio owns the resulting overlapped handle.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .max_instances(34)
+                .create_with_security_attributes_raw(path, (&raw mut attrs).cast())
+        }
+    }
+
+    pub async fn connect_shared(path: &std::path::Path) -> io::Result<SharedClientStream> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+        let Some(component) = path
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\.\pipe\kvalah-rust-"))
+        else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if component.len() != 32 || !component.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+        let mut client = ClientOptions::new();
+        client.security_qos_flags(SECURITY_IDENTIFICATION);
+        // Each accepted instance is replaced by the listener. Competing opens
+        // can see a busy pipe while that replacement is in flight. Retry only
+        // before obtaining a handle, so no request can be sent twice.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match client.open(path) {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
-pub use native::PrivateListener;
 #[cfg(windows)]
 pub use native::{PrivateDir, private_tempdir};
+pub use native::{
+    PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,
+};
 
 #[cfg(test)]
 mod tests {
     use super::PrivateListener;
     use std::io::{Read, Write};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn busy_shared_pipe_accepts_the_next_client_when_an_instance_is_ready() {
+        use super::{SharedListener, connect_shared};
+        use std::time::Duration;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+        let mut listener = SharedListener::bind().unwrap();
+        let path = listener.path.clone();
+        let _first = ClientOptions::new().open(&path).unwrap();
+        // Hold the initial instance until the OS reports the transient error.
+        let error = ClientOptions::new().open(&path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_BUSY as i32));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (client, ()) = tokio::join!(connect_shared(&path), async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _first = listener.accept().await.unwrap();
+                let _second = listener.accept().await.unwrap();
+            });
+            client.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn private_endpoint_round_trip() {
         let endpoint = PrivateListener::bind().unwrap();

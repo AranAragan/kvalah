@@ -103,7 +103,7 @@ impl Positions {
                 utf16_delta.push((next, delta));
             }
             if matches!(ch, '\n' | '\u{2028}' | '\u{2029}')
-                || (ch == '\r' && !chars.peek().is_some_and(|(_, next)| *next == '\n'))
+                || (ch == '\r' && chars.peek().is_none_or(|(_, next)| *next != '\n'))
             {
                 lines.push(next);
             }
@@ -235,6 +235,63 @@ pub(crate) struct Outline {
 }
 
 impl Outline {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn entries<T>(items: &Vec<T>) -> usize {
+            items.capacity() * size_of::<T>()
+        }
+
+        fn json_heap(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::String(text) => text.capacity(),
+                serde_json::Value::Array(items) => {
+                    entries(items) + items.iter().map(json_heap).sum::<usize>()
+                }
+                serde_json::Value::Object(fields) => fields
+                    .iter()
+                    .map(|(key, value)| {
+                        key.capacity()
+                            + 8 * size_of::<(String, serde_json::Value)>()
+                            + json_heap(value)
+                    })
+                    .sum(),
+                _ => 0,
+            }
+        }
+
+        size_of::<Self>()
+            + entries(&self.symbols)
+            + self
+                .symbols
+                .iter()
+                .map(|symbol| {
+                    symbol.name.capacity()
+                        + symbol.extends.as_ref().map_or(0, String::capacity)
+                        + symbol.params.as_ref().map_or(0, |params| {
+                            entries(params) + params.iter().map(String::capacity).sum::<usize>()
+                        })
+                })
+                .sum::<usize>()
+            + entries(&self.imports)
+            + self
+                .imports
+                .iter()
+                .map(|import| {
+                    import.source.capacity()
+                        + entries(&import.names)
+                        + import
+                            .names
+                            .iter()
+                            .flatten()
+                            .map(String::capacity)
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+            + entries(&self.exports)
+            + self.exports.iter().map(json_heap).sum::<usize>()
+            + entries(&self.truncation_reasons)
+            + entries(&self.diagnostics)
+    }
+
     fn new(language: Language, syntactic: bool) -> Self {
         Self {
             language: language.label(),
