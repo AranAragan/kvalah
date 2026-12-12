@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs/promises';
@@ -231,27 +230,22 @@ async function crossUserCheck(endpoint){
     process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'){
     return {status:'NOT_RUN',reason:'requires an isolated standard OS principal'};
   }
-  const exec=promisify(execFile);
-  const probe=fileURLToPath(new URL('./pr11-ipc-os-probe.mjs',import.meta.url));
+  if(process.platform==='win32'){
+    return {status:'NOT_RUN',reason:'requires a pre-provisioned standard Windows test principal'};
+  }
+  const code=await fs.readFile(new URL('./pr11-ipc-os-probe.py',import.meta.url),'utf8');
   let out;
   try{
-    if(process.platform==='win32'){
-      const script=fileURLToPath(new URL('./pr11-ipc-os-probe.ps1',import.meta.url));
-      ({stdout:out}=await exec('pwsh',['-NoProfile','-NonInteractive','-File',script,
-        '-NodePath',process.execPath,'-ProbePath',probe,'-Endpoint',endpoint],{timeout:16000,windowsHide:true}));
-    }else{
-      ({stdout:out}=await exec('sudo',['-n','-u','nobody','--',process.execPath,probe,endpoint],{timeout:8000}));
-    }
+    ({stdout:out}=await promisify(execFile)('sudo',['-n','-u','nobody','--','/usr/bin/python3','-c',code,endpoint],
+      {timeout:8000,cwd:'/'}));
   }catch(error){
-    if(process.platform==='win32')throw error;
     return {status:'NOT_RUN',stage:'isolated-principal-bootstrap',exit:error.code};
   }
   const peer=JSON.parse(out);
-  if(peer.status==='NOT_RUN')return peer;
-  const distinctPrincipal=process.platform==='win32'?peer.distinctPrincipal:peer.uid!==process.getuid();
-  assert.ok(distinctPrincipal,'Cross-user IPC probe started under the owner identity');
+  assert.ok(Number.isInteger(peer.uid)&&peer.uid!==process.getuid(),
+    'Cross-user IPC probe started under the owner identity');
   assert.equal(peer.code,'EACCES','The other standard OS principal must be denied by the operating system');
-  return {status:'PASS',code:peer.code,distinctPrincipal};
+  return {status:'PASS',code:peer.code,distinctPrincipal:true};
 }
 
 async function initialFrameChecks(endpoint, healthy){
