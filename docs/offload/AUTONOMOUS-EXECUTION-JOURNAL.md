@@ -166,3 +166,7 @@ An independent predicate regression failed before the correction. The frozen sel
 ### 03.3 · test(offload): add isolated IPC observers and offline paired usage accounting
 
 No billed calls. Synthetic counter reconciliation and tamper cases passed. Local Windows owner control connected to a fresh native pipe. A separate principal remains mandatory for physical cross-user acceptance.
+
+### 03.3 · docs(offload): record acceptance boundaries, cost protocol and future remote trust model
+
+Private evidence retains separate initial failures, product fixes, conditional device checks and final CI. No release, distributed runtime or user migration.
