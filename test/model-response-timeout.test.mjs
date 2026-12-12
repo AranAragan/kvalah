@@ -37,8 +37,12 @@ async function appFixture(t,url){
     Object.assign(env,{KVALAH_TEST_ROOT:root,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(process.env.KVALAH_RUST07_TEST_BINARY)});
   }
   await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({workspace,context:16384,model:'fixture',ollamaUrl:url}));
-  let app=await startApp({data,workspace,modelUrl:url,env});
-  t.after(async()=>{await app.stop();await fs.rm(root,{recursive:true,force:true,maxRetries:3});});
+  let app;
+  t.after(async()=>{
+    try{await app?.stop();}
+    finally{await fs.rm(root,{recursive:true,force:true,maxRetries:3});}
+  });
+  app=await startApp({data,workspace,modelUrl:url,env});
   return {get app(){return app;},base:{workspace,context:16384,model:'fixture'},restart:async()=>{await app.stop();app=await startApp({data,workspace,modelUrl:url,env});}};
 }
 const configApp=t=>appFixture(t,'http://127.0.0.1:1');

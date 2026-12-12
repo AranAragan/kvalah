@@ -50,7 +50,44 @@ export async function startApp({modelUrl,data,workspace,env}){
   const port=await freePort();
   const child=spawn(process.execPath,[path.join(APP,'server.mjs')],{cwd:APP,env:{...process.env,KVALAH_DATA_DIR:data,KVALAH_PORT:String(port),KVALAH_WORKSPACE:workspace,OLLAMA_URL:modelUrl,KVALAH_DESKTOP:path.join(workspace,'Desktop'),KVALAH_LANG:'ru',...(env||{})},stdio:['ignore','pipe','pipe','ipc']});
   let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);
-  const ready=await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('server did not start: '+log)),15000);child.on('message',m=>{if(m?.type==='ready'){clearTimeout(t);resolve(m);}});child.on('exit',c=>reject(Error('server exited '+c+': '+log)));});
+  // A failed start has no app handle for t.after(). Own the child from spawn
+  // and let retries/teardown observe the same close, even if it already fired.
+  const closed=new Promise(resolve=>child.once('close',resolve));
+  let stopping;
+  function stop(){
+    return stopping??=(async()=>{
+      const running=()=>child.pid&&child.exitCode===null&&child.signalCode===null;
+      if(!running())return closed;
+      let forced=false;
+      const force=setTimeout(()=>{if(running())forced=child.kill('SIGKILL');},3000);
+      try{child.kill();await closed;}
+      finally{clearTimeout(force);}
+      if(forced)throw Error('test server failed to stop gracefully');
+    })();
+  }
+  let ready;
+  try{
+    ready=await new Promise((resolve,reject)=>{
+      const finish=(error,message)=>{
+        clearTimeout(timer);
+        child.off('message',onMessage);
+        child.off('error',onError);
+        child.off('exit',onExit);
+        if(error)reject(error);else resolve(message);
+      };
+      const onMessage=m=>{if(m?.type==='ready')finish(null,m);};
+      const onError=error=>finish(error);
+      const onExit=code=>finish(Error('server exited '+code+': '+log));
+      const timer=setTimeout(()=>finish(Error('server did not start: '+log)),15000);
+      child.on('message',onMessage);
+      child.once('error',onError);
+      child.once('exit',onExit);
+    });
+  }catch(error){
+    try{await stop();}
+    catch(cleanup){throw new AggregateError([error,cleanup],'server startup and cleanup failed');}
+    throw error;
+  }
   const origin=ready.origin,token=ready.token;
   async function api(route,data,{method,headers}={}){
     const r=await fetch(origin+route,{method:method||(data===undefined?'GET':'POST'),headers:{'Content-Type':'application/json','X-Local-Token':token,Origin:origin,...headers},body:data===undefined?undefined:JSON.stringify(data)});
@@ -64,5 +101,5 @@ export async function startApp({modelUrl,data,workspace,env}){
     for await(const chunk of r.body){carry+=decoder.decode(chunk,{stream:true});let p;while((p=carry.indexOf('\n'))>=0){const line=carry.slice(0,p);carry=carry.slice(p+1);if(line.trim()){const e=JSON.parse(line);events.push(e);await onEvent(e,api);}}}
     return events;
   }
-  return {origin,token,api,turn,log:()=>log,stop:()=>new Promise(r=>{child.once('exit',r);child.kill();})};
+  return {origin,token,api,turn,log:()=>log,stop};
 }
