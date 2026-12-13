@@ -181,6 +181,9 @@ fn ranges_and_literals_distinguish_codepoints_and_duplicate_locations() {
     );
     assert_eq!(first["startLine"], 1);
     assert_eq!(r["findings"][1]["ambiguous"], true);
+    assert_eq!(r["findings"][1]["quoteVerified"], true);
+    assert_eq!(r["findings"][1]["verified"], false);
+    assert_eq!(r["findings"][1]["claimVerified"], false);
     assert_eq!(r["findings"][1]["sourceBound"], false);
     assert_eq!(r["findings"][2]["quoteVerified"], false);
     assert_eq!(r["claimVerified"], false);

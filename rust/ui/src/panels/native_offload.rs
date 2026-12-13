@@ -128,9 +128,14 @@ pub(super) fn NativeOffload() -> Element {
                 {
                     let label = match v["kind"].as_str() {
                         Some("exact-extraction") => "Точное извлечение",
-                        Some("formal-inference") if v["verifiedClaim"] == true => {
-                            "Проверенный формальный вывод"
+                        Some("formal-inference")
+                            if v["verifiedClaim"] == true
+                                && v["result"]["verificationKind"] == "source-bound-extraction" =>
+                        {
+                            "Запись извлечена из источника и привязана к указанной версии"
                         }
+                        Some("formal-inference") => "Требуется дополнительная проверка",
+                        Some("deterministic") => "Детерминированно вычислено",
                         Some("local-bindings") => "Локальные связи с определениями",
                         _ if v["result"]["handoff"] == true => "Нужна проверка",
                         _ => "Локальная операция",
@@ -138,9 +143,16 @@ pub(super) fn NativeOffload() -> Element {
                     let note = if v["result"]["handoff"] == true {
                         format!(
                             " · Требуется проверка ({})",
-                            v["result"]["reason"]
-                                .as_str()
-                                .unwrap_or("неполный результат")
+                            match v["result"]["explanation"].as_str() {
+                                Some("OPEN_HISTORY_NEEDS_REVISION") =>
+                                    "полнота журнала неизвестна, укажите версию и состояние, например G-2@2=cold",
+                                Some("REVISION_NOT_CONFIRMED") =>
+                                    "для этой версии запись не подтверждена",
+                                Some("CONFLICT") => "у одной версии есть противоречащие записи",
+                                _ => v["result"]["reason"]
+                                    .as_str()
+                                    .unwrap_or("неполный результат"),
+                            }
                         )
                     } else {
                         String::new()

@@ -92,6 +92,7 @@ pub struct Answer {
     pub premises: Vec<Fact>,
 }
 mod adapters;
+mod verify;
 use adapters::Input;
 pub struct Graph {
     input: Input,
@@ -527,7 +528,8 @@ impl Graph {
                 }
             }
         }
-        Ok(fresh.query(expected.clone(), c)? == *answer)
+        // Semantic checks and canonical serialization/order are separate requirements.
+        Ok(verify::check(&fresh, answer, c)? && fresh.query(expected.clone(), c)? == *answer)
     }
 }
 
@@ -689,6 +691,19 @@ mod tests {
                 output.len()
             );
             println!("proof={}", String::from_utf8(output).unwrap());
+            for i in 0..6 {
+                let mut bad = proof.clone();
+                match i {
+                    0 => bad.status = Status::Absent,
+                    1 => bad.derivations[0].value.push('!'),
+                    2 => bad.rule_id = "not_a_rule",
+                    3 => bad.premises[0].source.end = usize::MAX,
+                    4 => bad.rules = 2,
+                    _ => bad.world = World::Open,
+                }
+                // Test semantic checks without the final canonical replay.
+                assert!(!verify::check(&g, &bad, &c).unwrap());
+            }
             proof.derivations[0].premises.push(900);
             assert!(!g.verify(&w, &query, &proof, &c).unwrap());
         }

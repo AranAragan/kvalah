@@ -83,7 +83,7 @@ impl Query {
                 }
                 json!({"kind":"local-bindings","verified":false,"snapshot":v.snapshot,
                  "handoff":incomplete,"reason":incomplete.then_some("INCOMPLETE_BINDINGS"),
-                 "confirmed":edges,"unsupported":v.unsupported,"scope":"single-source"})
+                 "revalidationCacheHits":other.cache_hits,"confirmed":edges,"unsupported":v.unsupported,"scope":"single-source"})
             }
             "event-state" => {
                 let question = if let Some((subject, pair)) = self.term.split_once('@') {
@@ -111,6 +111,13 @@ impl Query {
                     logic::Status::Proven | logic::Status::Extracted
                 );
                 json!({"kind":"formal-inference","verified":conclusive,"handoff":!conclusive,
+                    "verificationKind":if conclusive{"source-bound-extraction"}else{"incomplete"},
+                    "explanation":match proof.status{
+                        logic::Status::Conflict=>Some("CONFLICT"),
+                        logic::Status::Unknown if matches!(question,logic::Query::Current(_))=>Some("OPEN_HISTORY_NEEDS_REVISION"),
+                        logic::Status::Unknown=>Some("REVISION_NOT_CONFIRMED"),
+                        _=>None
+                    },
                     "reason":(!conclusive).then_some(proof.status),"proof":proof})
             }
             _ => return Err(Error::InvalidArguments),
@@ -155,13 +162,20 @@ mod tests {
         let s = run(json!({"op":"semantic-bindings","path":"q.ts","term":""})).unwrap();
         assert!(!s["confirmed"].as_array().unwrap().is_empty());
         assert_eq!(s["verified"], false);
+        assert_eq!(s["revalidationCacheHits"], 1);
         let evt = "state.events.jsonl";
         let line = r#"{"entity":"G-2","state":"cold","revision":2}"#;
         let ev = json!({"op":"event-state","path":evt,"term":"G-2"});
         fs::write(d.path().join(evt), line).unwrap();
         assert_eq!(run(ev.clone()).unwrap()["reason"], "Unknown");
         let explicit = json!({"op":"event-state","path":evt,"term":"G-2@2=cold"});
-        assert_eq!(run(explicit.clone()).unwrap()["verified"], true);
+        let exact = run(explicit.clone()).unwrap();
+        assert_eq!(exact["verified"], true);
+        assert_eq!(exact["verificationKind"], "source-bound-extraction");
+        assert_eq!(
+            run(ev.clone()).unwrap()["explanation"],
+            "OPEN_HISTORY_NEEDS_REVISION"
+        );
         assert!(run(json!({"op":"event-state","path":evt,"term":"G-2@02=cold"})).is_err());
         fs::write(
             d.path().join(evt),
