@@ -438,7 +438,17 @@ async fn main_lab() {
         local: local.clone(),
         store: &mut journal,
     };
-    let pending = w.receive(wire, now()).unwrap();
+    let pending = match w.receive_once(wire,now()).unwrap(){
+        Redelivery::New(p)=>*p,
+        Redelivery::Receipt(r)=>{
+            let ack=peer.deliver(&r).await.unwrap();
+            w.acknowledge(wire,&ack).unwrap();
+            event(json!({"event":"reconciled_without_execution"}));return;
+        }
+        Redelivery::Existing(state)=>{
+            event(json!({"event":"existing","state":state}));return;
+        }
+    };
     if let Some(cancel) = peer.cancellation(wire).await.unwrap() {
         w.cancel(wire, &cancel, now()).unwrap()
     }

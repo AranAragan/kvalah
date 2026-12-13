@@ -258,10 +258,14 @@ impl Slot {
         if revoked {
             return Err(Denied);
         }
-        // No re-dispatch on ambiguous delivery. The durable row is checked
-        // under the same database lock used to claim this exact generation.
+        // Redeliver only this exact immutable assignment after a fresh signed
+        // challenge. Execution is separately fenced by the worker journal.
         match path {
-            CHALLENGE if body.is_empty() && !cancel && !issued => {
+            CHALLENGE
+                if body.is_empty()
+                    && !cancel
+                    && self.journal.state(self.assignment.wire())?.as_deref() == Some("issued") =>
+            {
                 t.validate(now)?;
                 if let Some((nonce, expiry)) = &self.challenge
                     && now < *expiry
@@ -277,7 +281,7 @@ impl Slot {
                 ));
                 Ok(nonce.into_bytes())
             }
-            CLAIM if !cancel && !issued => {
+            CLAIM if !cancel => {
                 t.validate(now)?;
                 let (nonce, expiry) = self.challenge.as_ref().ok_or(Denied)?;
                 if now >= *expiry {
@@ -288,7 +292,7 @@ impl Slot {
                 if t.cap != approved {
                     return Err(Denied);
                 }
-                if self.journal.db.execute("UPDATE http_slot SET issued=1 WHERE digest=?1 AND issued=0 AND cancelled=0 AND revoked=0 AND EXISTS(SELECT 1 FROM job WHERE digest=?1 AND state='issued')",[&digest])?!=1{return Err(Conflict)}
+                if self.journal.db.execute("UPDATE http_slot SET issued=1 WHERE digest=?1 AND cancelled=0 AND revoked=0 AND EXISTS(SELECT 1 FROM job WHERE digest=?1 AND state='issued')",[&digest])?!=1{return Err(Conflict)}
                 self.challenge = None;
                 Ok(binary(&self.assignment))
             }

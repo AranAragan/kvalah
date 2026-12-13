@@ -357,3 +357,7 @@ Separate tokenizer v2 active dependencies from runtime provenance and preserve v
 ### 03.6 · ADD02
 
 Bound edit listener rebind attempts and request shutdown on exhaustion. Next step is to check the locked native build and real loopback reconnect on the frozen review head.
+
+### 03.6 · K05-06
+
+Preserve replay barriers on journal rotation and reissue lost CLAIM safely. Next step is to check direct cancellation across a second connection without waiting for execution.

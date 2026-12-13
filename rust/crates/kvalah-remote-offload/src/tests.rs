@@ -1,6 +1,115 @@
 //! In-process, synthetic identities and sensors. Never a substitute for network acceptance.
 use super::*;
 #[test]
+fn compaction_retains_replay_barriers_and_lost_ack() {
+    let mut l = Lab::new();
+    fs::write(l.dir.path().join("synthetic/input.txt"), "a").unwrap();
+    let mut o = db(&l.dir, "compact-origin");
+    let mut s = db(&l.dir, "compact-worker");
+    o.db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    s.db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let mut lost = None;
+    let mut first = None;
+    for id in 0..CAPACITY + 2 {
+        // Independent deadlines per distinct job, never renewed on a retry.
+        l.ctl = Control::new(Duration::from_secs(20));
+        let job = l.task(Grant {
+            id: format!("{id:032x}"),
+            nonce: format!("{id:032x}"),
+            ..grant()
+        });
+        o.register(&job).unwrap();
+        let p = l.server(&mut s).receive(job.wire(), 100000).unwrap();
+        let wire = l.run(&mut s, p, job.input(), &now).unwrap();
+        let ack = o
+            .commit(&job, l.worker.identity(), &wire, &l.origin, 100000)
+            .unwrap();
+        assert!(ack.fresh);
+        if id == 1 {
+            lost = Some((job, wire));
+        } else {
+            l.server(&mut s).acknowledge(job.wire(), &ack.ack).unwrap();
+            if id == 0 {
+                first = Some((job, wire));
+            }
+        }
+    }
+    drop((o, s));
+    let mut o = db(&l.dir, "compact-origin");
+    let mut s = db(&l.dir, "compact-worker");
+    for store in [&o, &s] {
+        assert!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM job", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+                < CAPACITY
+        );
+    }
+    let (a, wire) = lost.unwrap();
+    assert_eq!(l.server(&mut s).resend(a.wire()).unwrap(), wire);
+    let ack = o
+        .commit(&a, l.worker.identity(), &wire, &l.origin, 110010)
+        .unwrap();
+    assert!(!ack.fresh);
+    l.server(&mut s).acknowledge(a.wire(), &ack.ack).unwrap();
+    let (a, wire) = first.unwrap();
+    l.ctl = Control::new(Duration::from_secs(20));
+    assert_eq!(o.register(&a), Err(Conflict));
+    assert!(matches!(
+        l.server(&mut s).receive(a.wire(), 100000),
+        Err(Conflict)
+    ));
+    let mut g = a.task.grant.clone();
+    g.id = "f".repeat(32);
+    assert_eq!(o.register(&l.task(g)), Err(Conflict));
+    let mut g = a.task.grant.clone();
+    g.nonce = "f".repeat(32);
+    assert_eq!(o.register(&l.task(g)), Err(Conflict));
+    let mut bad: Receipt = verify(&wire, l.worker.identity(), RECEIPT).unwrap();
+    bad.elapsed_ms += 1;
+    assert!(matches!(
+        o.commit(
+            &a,
+            l.worker.identity(),
+            &l.worker.sign(RECEIPT, bad).unwrap(),
+            &l.origin,
+            100000
+        ),
+        Err(Conflict)
+    ));
+    println!(
+        "{} signed commits with one ACK reconciled after restart",
+        CAPACITY + 2
+    );
+}
+
+#[test]
+fn full_and_rollback_do_not_remove_inflight_work() {
+    let l = Lab::new();
+    let mut o = db(&l.dir, "full");
+    o.db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+     INSERT INTO job SELECT 'org',i,1,i,i,'quarantined',NULL FROM n;",
+    )
+    .unwrap();
+    let a = l.task(grant());
+    assert_eq!(o.register(&a), Err(Full));
+    o.db.execute_batch(
+        "UPDATE job SET state='committed',receipt=x'41' WHERE task='1';
+        CREATE TRIGGER no_write BEFORE INSERT ON job BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    )
+    .unwrap();
+    assert_eq!(o.register(&a), Err(Storage));
+    assert_eq!(
+        o.db.query_row("SELECT COUNT(*) FROM job", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        CAPACITY
+    );
+    assert_eq!(o.state(a.wire()).unwrap(), None);
+}
+
+#[test]
 fn challenge_binds_capability_slot_and_revocation() {
     use hyper::{Request, StatusCode};
     let l = Lab::new();
@@ -31,7 +140,14 @@ fn challenge_binds_capability_slot_and_revocation() {
     assert_eq!(post("claim", fake, true).status(), 403);
     let offer = cap.announce(&l.worker, &orig, nonce, 105000).unwrap();
     assert_eq!(post("claim", offer.clone(), true).status(), 200);
+    assert_eq!(post("claim", offer.clone(), true).status(), 403);
+    let second = post("challenge", vec![], true);
+    assert_eq!(second.status(), 200);
+    let second = std::str::from_utf8(second.body()).unwrap();
+    assert_ne!(nonce, second);
     assert_eq!(post("claim", offer, true).status(), 403);
+    let fresh = cap.announce(&l.worker, &orig, second, 105000).unwrap();
+    assert_eq!(post("claim", fresh, true).status(), 200);
     slot.revoke().unwrap();
     assert_eq!(
         slot.handle(
@@ -364,6 +480,13 @@ fn restart_both_lost_ack_replay_stale_nonce_equivocation_and_exact_proof() {
     let mut s = db(&l.dir, "worker");
     assert_eq!(s.after_restart().unwrap(), 0);
     assert_eq!(l.server(&mut s).resend(a.wire()).unwrap(), wire);
+    assert!(
+        matches!(l.server(&mut s).receive_once(a.wire(),100000),Ok(Redelivery::Receipt(v)) if v==wire)
+    );
+    assert!(matches!(
+        l.server(&mut s).receive_once(a.wire(), 110000),
+        Err(Expired)
+    ));
     let k = l.worker.identity();
     let r: Receipt = verify(&wire, k, RECEIPT).unwrap();
     let ack = {

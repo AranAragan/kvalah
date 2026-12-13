@@ -317,7 +317,7 @@ pub struct Journal {
 }
 type Prior = (u32, String, String);
 fn prior(db: &Connection, t: &Task) -> Result<Option<Prior>> {
-    Ok(db.query_row("SELECT gen,digest,state FROM job WHERE origin=?1 AND task=?2 ORDER BY gen DESC LIMIT 1",params![t.origin,t.grant.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+    Ok(db.query_row("SELECT gen,digest,state FROM job WHERE origin=?1 AND task=?2 UNION ALL SELECT gen,digest,state FROM sealed WHERE origin=?1 AND task=?2 ORDER BY gen DESC LIMIT 1",params![t.origin,t.grant.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
 }
 fn transition(db: &Connection, digest: &str, from: &str, to: &str) -> Result<()> {
     if db.execute(
@@ -335,7 +335,10 @@ impl Journal {
             "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS job(origin TEXT NOT NULL,task TEXT NOT NULL,gen INTEGER NOT NULL,
  nonce TEXT NOT NULL,digest TEXT NOT NULL UNIQUE,state TEXT NOT NULL,receipt BLOB,
- PRIMARY KEY(origin,task,gen),UNIQUE(origin,nonce)) WITHOUT ROWID;",
+ PRIMARY KEY(origin,task,gen),UNIQUE(origin,nonce)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS sealed(origin TEXT NOT NULL, task TEXT NOT NULL, gen INTEGER NOT NULL,
+ nonce TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, state TEXT NOT NULL, receipt BLOB NOT NULL,
+ PRIMARY KEY(origin,task,gen), UNIQUE(origin,nonce)) WITHOUT ROWID;",
         )?;
         Ok(Self { db })
     }
@@ -349,8 +352,11 @@ impl Journal {
         {
             return Err(Conflict);
         }
+        if txn.query_row("SELECT EXISTS(SELECT 1 FROM sealed WHERE origin=?1 AND nonce=?2) OR EXISTS(SELECT 1 FROM sealed WHERE digest=?3)",params![t.origin,t.grant.nonce,digest],|r|r.get::<_,bool>(0))?{
+            return Err(Conflict);
+        }
         if txn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get::<_, i64>(0))? >= CAPACITY {
-            return Err(Full);
+            Self::compact(&txn)?;
         }
         if txn.execute("INSERT OR IGNORE INTO job(origin,task,gen,nonce,digest,state) VALUES(?1,?2,?3,?4,?5,?6)",params![t.origin,t.grant.id,t.grant.generation,t.grant.nonce,digest,initial])?!=1{return Err(Conflict)}
         // A concurrently delivered cancellation must see either no row or a verified task.
@@ -358,6 +364,43 @@ impl Journal {
             transition(&txn, digest, initial, "verified")?;
         }
         txn.commit()?;
+        Ok(())
+    }
+    // Pressure, never expiry, initiates rotation. Preserve every origin receipt
+    // (the signed ACK might be lost) and the worker's generation/nonce barrier.
+    // Copy, removal and new job are a single transaction.
+    fn compact(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let room =
+            16_384i64 - tx.query_row("SELECT count(*) FROM sealed", [], |r| r.get::<_, i64>(0))?;
+        if room <= 0 {
+            return Err(Full);
+        }
+        let changed = tx.execute(
+            "INSERT INTO sealed SELECT origin,task,gen,nonce,digest,state,receipt FROM job
+            WHERE state IN ('committed','reconciled') AND receipt IS NOT NULL
+            ORDER BY origin,task,gen LIMIT ?1",
+            [room.min(256)],
+        )?;
+        if changed == 0 {
+            return Err(Full);
+        }
+        // Keep the digest of a fully acknowledged worker receipt for duplicate ACKs.
+        let mut q=tx.prepare("SELECT digest,receipt FROM job WHERE state='reconciled' AND EXISTS(SELECT 1 FROM sealed s WHERE s.digest=job.digest)")?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (d, raw) in rows {
+            tx.execute(
+                "UPDATE sealed SET receipt=?1 WHERE digest=?2",
+                params![h(&raw).as_bytes(), d],
+            )?;
+        }
+        if tx.execute("DELETE FROM job WHERE state IN ('reconciled','committed') AND EXISTS(SELECT 1 FROM sealed s WHERE s.digest=job.digest AND s.state=job.state)",[])?!=changed{
+            return Err(Storage)
+        }
         Ok(())
     }
     /// Persist the origin's exact intent before dispatch.
@@ -374,7 +417,7 @@ impl Journal {
         Ok(self
             .db
             .query_row(
-                "SELECT state FROM job WHERE digest=?1",
+                "SELECT state FROM job WHERE digest=?1 UNION ALL SELECT state FROM sealed WHERE digest=?1",
                 [h(assignment)],
                 |r| r.get(0),
             )
@@ -429,7 +472,7 @@ impl Journal {
             }
             "committed" => {
                 let stored: Vec<u8> = txn.query_row(
-                    "SELECT receipt FROM job WHERE digest=?1",
+                    "SELECT receipt FROM job WHERE digest=?1 UNION ALL SELECT receipt FROM sealed WHERE digest=?1 AND state='committed'",
                     [&digest],
                     |row| row.get(0),
                 )?;
@@ -462,6 +505,12 @@ pub struct Worker<'a> {
     pub local: Capability,
     pub store: &'a mut Journal,
 }
+/// Redelivery can observe an earlier result but cannot grant a second permit.
+pub enum Redelivery {
+    New(Box<Pending>),
+    Receipt(Vec<u8>),
+    Existing(String),
+}
 pub struct Pending {
     task: Task,
     digest: String,
@@ -484,6 +533,22 @@ impl Worker<'_> {
             return Err(Denied);
         }
         Ok(t)
+    }
+    pub fn receive_once(&mut self, wire: &[u8], now: u64) -> Result<Redelivery> {
+        let t = self.authenticate(wire)?;
+        t.validate(now)?;
+        if let Some(state) = self.store.state(wire)? {
+            if prior(&self.store.db, &t)?.is_none_or(|(_, digest, _)| digest != h(wire)) {
+                return Err(Conflict);
+            }
+            return if state == "persisted" {
+                self.resend(wire).map(Redelivery::Receipt)
+            } else {
+                Ok(Redelivery::Existing(state))
+            };
+        }
+        self.receive(wire, now)
+            .map(|p| Redelivery::New(Box::new(p)))
     }
     pub fn receive(&mut self, wire: &[u8], now: u64) -> Result<Pending> {
         let task = self.authenticate(wire)?;
@@ -511,7 +576,29 @@ impl Worker<'_> {
     }
     pub fn acknowledge(&mut self, wire: &[u8], ack: &[u8]) -> Result<()> {
         let (assignment, receipt): (String, String) = verify(ack, self.origin, ACK)?;
-        if assignment != h(wire) || receipt != h(&self.resend(wire)?) {
+        let t = self.authenticate(wire)?;
+        if assignment != h(wire)
+            || prior(&self.store.db, &t)?.is_none_or(|(_, d, _)| d != assignment)
+        {
+            return Err(Denied);
+        }
+        if let Some(saved) = self
+            .store
+            .db
+            .query_row(
+                "SELECT receipt FROM sealed WHERE digest=?1 AND state='reconciled'",
+                [&assignment],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        {
+            return if receipt.as_bytes() == saved {
+                Ok(())
+            } else {
+                Err(Denied)
+            };
+        }
+        if receipt != h(&self.resend(wire)?) {
             return Err(Denied);
         }
         if self.store.state(wire)?.as_deref() == Some("reconciled") {
