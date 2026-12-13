@@ -144,7 +144,47 @@ const providerUrl='http://127.0.0.1:'+provider.address().port;
 
 // A real, disposable Windows listener with a recognizable process image.
 // A live but healthy server cannot prove a pre-stream request was never run.
+// Each independent failure experiment owns a disposable synthetic host.
+// Keep its durable state, including unresolved owners, for the entire case.
+// A restart or second profile within the case must never get a new host.
+async function fixtureHost(name){
+  assert(!app && !activeClient);
+  const host=path.join(root,'host-'+name);
+  await fs.mkdir(host,{mode:0o700});
+  await fs.writeFile(path.join(host,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx'});
+  process.env.KVALAH_LAB_AUTHORITY_DIR=host;
+}
+
+async function policyGaps(){
+  await fixtureHost('revisions');
+  data=path.join(root,'profile-policy');
+  await fs.mkdir(data);
+  behavior='normal';
+  await start();
+  activeClient=await connect(workspace);
+  const base='/api/compute/v2/';
+  assert.equal((await app.api(base+'feature',{enabled:true})).status,200);
+  let revision=0;
+  evidence.checks.policyGaps=[];
+  for(const gap of [0,1,2,3,8,64]){
+    for(let i=0;i<gap;i++){
+      const response=await app.api(base+'policy',{revision,policy:{gpu_target_pct:revision%2===0?20:25}});
+      assert.equal(response.status,200);
+      assert.equal(response.body.policy.revision,++revision);
+    }
+    const before=evidence.providerCalls;
+    const reply=ok(await invoke({...input,instruction:'Find the recorded fact '+revision}));
+    assert.equal(reply.findings[0].quoteVerified,true);
+    assert.equal(evidence.providerCalls,before+1);
+    evidence.checks.policyGaps.push({gap,revision});
+  }
+  assert.equal((await app.api(base+'policy',{revision:0,policy:{gpu_target_pct:30}})).status,409);
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+}
+
 async function unavailableRecovery(){
+  await fixtureHost('503');
   const image=path.join(root,'ollama.exe');
   await fs.copyFile(process.execPath,image,fs.constants.COPYFILE_EXCL);
   const fixture=path.resolve(import.meta.dirname,'provider-unavailable.mjs');
@@ -159,7 +199,7 @@ async function unavailableRecovery(){
     activeClient=await connect(workspace);
     const read=async name=>JSON.parse(await fs.readFile(path.join(data,name+'.json'),'utf8'));
     const owner=()=>read('resource-ownership');
-    const budget=()=>read('compute-budget-v1');
+    const budget=async()=>JSON.parse(await fs.readFile(path.join(process.env.KVALAH_LAB_AUTHORITY_DIR,'compute-budget-v1.json'),'utf8'));
     code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
     const held=await owner();
     const pending=await budget();
@@ -507,6 +547,7 @@ async function sharedChecks(){
 }
 
 async function crashAcceptance(corpus){
+  await fixtureHost('killed');
   data=path.join(root,'profile-killed-before-content');
   await fs.mkdir(data);
   await start();
@@ -558,6 +599,7 @@ async function crashAcceptance(corpus){
   }finally{peer.close();}
   await app.stop();app=null;
 
+  await fixtureHost('disconnected');
   data=path.join(root,'profile-disconnected-synthesis');
   await fs.mkdir(data);
   await start();
@@ -620,6 +662,7 @@ const ok=reply=>{
 const code=(reply,expected)=>assert.equal(reply.structuredContent?.error?.code,expected,JSON.stringify(reply.structuredContent));
 
 try{
+  await fixtureHost('primary');
   await Promise.all([fs.mkdir(workspace),fs.mkdir(unrelated),fs.mkdir(data)]);
   await fs.writeFile(path.join(workspace,'факты.txt'),'Intro\n世界 says зелёный\n');
   await fs.writeFile(path.join(workspace,'private.txt'),'offload-private-marker');
@@ -868,6 +911,22 @@ try{
     await app.stop();app=null;
     evidence.checks.ipcRestartRetainsFenceAndRotatesAuthority=true;
   }
+  // Cross-profile denial must preserve all bytes of the original owner's
+  // record. A second profile cannot reconcile another workspace's provider.
+  const journal=path.join(process.env.KVALAH_LAB_AUTHORITY_DIR,'resource-ownership.json');
+  const previousFence=await fs.readFile(journal);
+  assert.ok(JSON.parse(previousFence).owner);
+  data=path.join(root,'profile-same-host');
+  await fs.mkdir(data);
+  await start();
+  activeClient=await connect(workspace);
+  code(await invoke(),'RESOURCE_DENIED');
+  assert.equal(evidence.providerCalls,hold);
+  assert.deepEqual(await fs.readFile(journal),previousFence);
+  await activeClient.close();activeClient=null;
+  await app.stop();app=null;
+  evidence.checks.crossProfileRetained=true;
+  await fixtureHost('interruption');
   data=path.join(root,'profile-stream-interruption');
   await fs.mkdir(data);
   await start();
@@ -884,6 +943,8 @@ try{
   await app.stop();app=null;
   if(useIpc)await crashAcceptance(corpus);
   if(useIpc && process.platform==='win32')await unavailableRecovery();
+  await policyGaps();
+  await fixtureHost('offload-only');
   data=path.join(root,'profile-offload-only');
   await fs.mkdir(data);
   await start({fixture:false});
