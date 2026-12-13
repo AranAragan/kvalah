@@ -19,6 +19,14 @@ export async function freeDiscoveryPort(){
   }
 }
 
+// Only for a simulated machine inside a disposable test root. Keep this
+// directory for every restart and every workload of the same logical host.
+export async function createFixtureHost(root){
+  const host=await fs.mkdtemp(path.join(root,'authority-'));
+  await fs.writeFile(path.join(host,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx',mode:0o600});
+  return host;
+}
+
 export async function startNative(binary,{data,env={},stderrLimit=50000,signal,onReady}){
   signal?.throwIfAborted();
   await fs.mkdir(data,{recursive:true});
