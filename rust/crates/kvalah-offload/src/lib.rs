@@ -13,6 +13,7 @@ pub mod queue;
 mod scope;
 mod syntax;
 mod timings;
+pub mod typed;
 
 use filter::SecretFilter;
 use scope::Scope;

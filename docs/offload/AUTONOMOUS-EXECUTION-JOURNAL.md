@@ -245,3 +245,15 @@ Two provider metadata GETs in the Worker control were discovery, with no evidenc
 
 ## Offload 03.5 • Independent audit and accounting
 SDK over HTTP and shared IPC passed six grounded cases, ten required handoffs and one import control without a model call in the new scope. A permission refusal occurred before file access and the harness now asserts that fact. Historical extraction still returns 28/30. The authenticated double read is documented with actual logical bytes. Early replies in the cancelled synthesis test now have phase diagnostics at the original deadline. The offline A–E plan has four passing accounting tests, no provider receipts and no measured cloud savings. Next integrate with the lab feature heads and check exact-SHA CI.
+
+### B00 · docs(intelligence): freeze scope and zero unsafe acceptance gate
+
+Bounded Rust library evaluation, no live integration. PR 11 physical acceptance remains open. No downstream test is claimed.
+
+Next step is implement the typed compiler and evaluate the fixed cases. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### B01 · feat(offload): compile bounded record lookups and replay typed source proofs
+
+Five positive and fifteen negative grammar cases passed. Ten value proofs were independently re-sliced. All 44 local tests, strict Clippy and the MSRV check passed. No provider was invoked. PR 11 hardware gates remain.
+
+Next step is isolated graph experiments and hosted validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
