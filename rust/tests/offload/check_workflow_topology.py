@@ -1,10 +1,19 @@
 """Topology invariants for non-publishing verification workflows."""
 from pathlib import Path
 import json
+import re
 ROOT = Path(__file__).resolve().parents[3]
 SHA = "${{ github.event.pull_request.head.sha || github.sha }}"
 def verify():
     items={}
+    expected = {'ci': 5, 'rust01': 4, 'offload-native': 1, 'workspace-cutover': 1}
+    path = ROOT / '.github' / 'workflows'
+    for workflow in path.glob('*.y*ml'):
+        actions = re.findall(r'(?m)^[ \t-]*uses:\s*(\S+)', workflow.read_text(encoding='utf-8'))
+        assert actions, workflow
+        for action in actions:
+            if not action.startswith('./'):
+                assert re.fullmatch(r'[\w./-]+@[a-f0-9]{40}', action), (workflow, action)
     for name,jobs in [('ci',6),('rust01',6),('offload-native',3),('workspace-cutover',3)]:
         p=ROOT/'.github'/'workflows'/(name+'.yml')
         text=p.read_text(encoding='utf-8')
@@ -13,7 +22,9 @@ def verify():
         assert 'main' in triggers.split('push:')[1].split('pull_request:')[0],name
         assert 'branches:' not in triggers.split('pull_request:')[1].split('push:')[0],name
         assert SHA in text, name
-        for checkout in text.split('uses: actions/checkout@v7')[1:]:
+        checkouts = re.split(r'uses: actions/checkout@[0-9a-f]{40}\b', text)[1:]
+        assert len(checkouts) == expected[name], name
+        for checkout in checkouts:
             params=checkout.split('\n      - ')[0]
             assert params.count('ref:') == 1, name
             assert params.count('persist-credentials: false') == 1, name

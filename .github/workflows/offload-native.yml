@@ -43,16 +43,16 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.OFFLOAD_SHA }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.20.0'
           cache: npm
           cache-dependency-path: offload/package-lock.json
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Install test oracle and pinned tools
@@ -102,7 +102,7 @@ jobs:
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json"
           python -B rust/tests/offload/check-gates.py "$evidence" "$OFFLOAD_SHA"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: offload-l2-${{ matrix.os }}-${{ env.OFFLOAD_SHA }}
