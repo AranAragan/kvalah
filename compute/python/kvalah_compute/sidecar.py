@@ -359,8 +359,18 @@ def tokenize(msg):
     wait_permit(msg.get("id"), 0)
     from .tokenize_rows import run
     with open(_safe_dir(msg["rows_path"]), encoding="utf8") as f:
-        rows = json.load(f)["rows"]
+        request = json.load(f)
+        rows = request["rows"]
     kw = {"default_system": str(msg["default_system"])[:2000]} if msg.get("default_system") else {}
+    if "tokenizer_identity" in request:
+        from .token_contract import reject
+        identity = request["tokenizer_identity"]
+        if not isinstance(identity, dict):
+            reject()
+        verified = verify_model(msg)
+        if identity.get("files_digest") != verified["files_digest"]:
+            reject()
+        kw["identity"] = identity
     res = run(_safe_dir(msg["model_dir"]), rows, int(msg["max_length"]), **kw)
     out = _safe_dir(msg["out_path"])
     _atomic(out, json.dumps(res, separators=(",", ":")).encode())

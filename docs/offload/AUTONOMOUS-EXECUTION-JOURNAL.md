@@ -212,3 +212,9 @@ Next step is run the development subset before independent claims. The private c
 On d698251 all three native CI receipts passed integrity checks. Real GPU tests confirmed release and recovery when warm. Both cold CUDA observations failed, and a primary Windows loading request timed out. Default policy paused all three training preparations. Paired accounting tests passed without provider usage.
 
 Next step is exact-revision hosted checks and isolated downstream experiments. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### 03.5 A1 · Central tokenization
+
+Reproduced a change in 33 of 34 raw smoke rows with identical legacy file hashes. The new opt-in encoding record binds the pinned model, byte digests, template options, backend and package versions. The split builder rejects drift. Existing unversioned fixtures remain readable. A local, tokenizer-only CPU run covered 144 synthetic rows including exclusions. The machine-specific evidence and wheel hashes are outside Git.
+
+Next run the offline tokenizer_parity.py harness on the two other platforms and verify the contract through managed training.

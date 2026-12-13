@@ -15,3 +15,6 @@ peft==0.22.0
 bitsandbytes==0.50.2
 sentencepiece==0.2.3
 Jinja2==3.1.6
+# For Coordinator tokenization of native Tekken models.
+mistral-common==1.13.1
+tiktoken==0.14.0
