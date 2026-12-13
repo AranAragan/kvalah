@@ -8,6 +8,7 @@ mod enrollment;
 mod evaluation;
 mod lease;
 mod legacy_fusion;
+pub mod paired;
 pub mod peer;
 mod plan;
 mod profile_boundary;
