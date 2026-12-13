@@ -169,9 +169,26 @@ impl OwnedProcess {
         #[cfg(windows)]
         {
             self.termination_stage = "wait_owned_job";
-            let status = child.wait()?;
-            self.child = None;
-            Ok(Some(status))
+            // The job wrapper's try_wait can consume its last completion packet.
+            // Poll the original process handle and require an empty outer job
+            // instead of waiting for another notification. A deadline is never
+            // evidence of termination. Retain the job on any failed observation.
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = self.try_wait()?
+                    && self.active_members()? == 0
+                {
+                    self.child = None;
+                    return Ok(Some(status));
+                }
+                if start.elapsed() >= std::time::Duration::from_secs(8) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owned job did not terminate",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 
