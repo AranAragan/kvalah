@@ -24,6 +24,7 @@ const EXECUTION_LIMIT: Duration = Duration::from_secs(120);
 
 pub(super) enum Work {
     Compute(Request),
+    Intelligence(kvalah_offload::panel::Query),
     Delegate {
         input: Task,
         settings: Value,
@@ -64,7 +65,7 @@ impl Work {
 
     fn lane(&self) -> Lane {
         match self {
-            Self::Compute(_) => Lane::Cpu,
+            Self::Compute(_) | Self::Intelligence(_) => Lane::Cpu,
             Self::Delegate { input, .. } if input.deterministic() => Lane::Cpu,
             Self::Delegate { .. } | Self::Reserve { .. } => Lane::Model,
         }
@@ -100,6 +101,12 @@ impl Work {
             .ok_or(Failure::ModelUnavailable)?
             .clone();
         match self {
+            Self::Intelligence(query) => {
+                tokio::task::spawn_blocking(move || query.execute(&offload.workspace, &control))
+                    .await
+                    .map_err(|_| Error::ReadFailed)?
+                    .map_err(Failure::from)
+            }
             Self::Compute(request) => {
                 tokio::task::spawn_blocking(move || offload.workspace.execute(request, &control))
                     .await

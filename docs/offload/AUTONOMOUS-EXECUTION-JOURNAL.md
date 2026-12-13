@@ -299,3 +299,6 @@ Publish public enrollment in the secure lab exchange using a fresh temporary nam
 
 ## NEXT-06 • Direct origin connection
 The inbound origin path hit TCP connection failures on two machines. The reverse physical control completed one signed SHA-256 and one duplicate receipt. Direct dispatch preserves the same identities, CPU admission, grant and SQLite journal when only the worker can listen. No execution retry on ambiguous transport. Eight Rust tests, strict Clippy and direct TLS loopback passed on Windows. The earlier formatting failure on the channel was corrected. Next run the two physical directions with the MSI as origin. No remote capability enabled by default.
+
+## Integrated lab • Workspace
+Merged the component histories on the isolated branch. Integration format, strict MSRV workspace Clippy and native build passed. Found a panel race when Research opened before helper initialization. Subscribe to the API identity and discard late responses on epoch changes. A Windows WebView2 test exercised all three optional operations plus hash. The edit listener no longer panics on a failed rebind after Winsock teardown and publishes only successful, fresh endpoints. Next run the bounded admission and protocol checks on the integrated build.

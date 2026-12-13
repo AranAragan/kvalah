@@ -143,17 +143,20 @@ pub(crate) struct ServerLocation {
 
 /// Start a new server on an available port on localhost. Return the server location and the TCP listener that is bound to the port.
 pub(crate) fn start_server() -> (ServerLocation, TcpListener) {
+    bind_server().expect("Failed to bind local TCP listener for edit socket")
+}
+
+fn bind_server() -> std::io::Result<(ServerLocation, TcpListener)> {
     let client_key = create_secure_key();
     let server_key = create_secure_key();
-    let server = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
-        .expect("Failed to bind local TCP listener for edit socket");
-    let port = server.local_addr().unwrap().port();
+    let server = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))?;
+    let port = server.local_addr()?.port();
     let location = ServerLocation {
         port,
         client_key,
         server_key,
     };
-    (location, server)
+    Ok((location, server))
 }
 
 /// The websocket listener that the webview will connect to in order to receive edits and send requests. There
@@ -212,10 +215,18 @@ impl EditWebsocket {
             // For security, it is important that the keys are also regenerated when the server is restarted.
             // The client may try to reconnect to the old port that is now being used by an attacker who steals the client
             // key and uses it to read the edits from the new port.
-            let (location, new_server) = start_server();
-            notify.notify_waiters();
+            // Winsock can already have shut down when the detached accept loop
+            // wakes at process exit. Never publish a missing or stale endpoint.
+            let (location, new_server) = match bind_server() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("UI edit listener could not rebind: {error}");
+                    return;
+                }
+            };
             *current_location.lock().unwrap() = location;
             server = new_server;
+            notify.notify_waiters();
         }
     }
 

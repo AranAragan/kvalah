@@ -3,6 +3,10 @@
 use super::super::ok;
 use super::*;
 
+fn intelligence_enabled() -> bool {
+    std::env::var_os("KVALAH_NATIVE_INTELLIGENCE").is_some_and(|v| v == "1")
+}
+
 pub(in crate::http) async fn status(app: &App) -> ApiResult<Response<Body>> {
     let (Some(service), Some(executor)) = (&app.offload, &app.offload_executor) else {
         return Ok(ok(
@@ -33,7 +37,7 @@ pub(in crate::http) async fn status(app: &App) -> ApiResult<Response<Body>> {
         "analysisCache":service.workspace.analysis_cache_stats(),"panelTask":active,
         "retainedOwner":retained,"providerConfigured":configured,"modelVerified":false,
         "governor":"per_request","workerActive":worker["tasks"].as_array().is_some_and(|v|!v.is_empty()),"workerConnected":worker["connected"],
-        "intelligence":[]
+        "intelligence":if intelligence_enabled(){json!(kvalah_offload::panel::OPERATIONS)}else{json!([])}
     })))
 }
 #[derive(Deserialize)]
@@ -117,12 +121,20 @@ pub(in crate::http) async fn run(
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad("srv.badJson"))?
         .to_string();
-    let task = Work::Compute(
-        service
-            .workspace
-            .panel_request(req.arguments)
-            .map_err(|e| ApiError::blocked(e.code()))?,
-    );
+    let symbolic = kvalah_offload::panel::OPERATIONS.contains(&operation.as_str());
+    let task = if symbolic {
+        Work::Intelligence(
+            kvalah_offload::panel::Query::parse(req.arguments, intelligence_enabled())
+                .map_err(|e| ApiError::blocked(e.code()))?,
+        )
+    } else {
+        Work::Compute(
+            service
+                .workspace
+                .panel_request(req.arguments)
+                .map_err(|e| ApiError::blocked(e.code()))?,
+        )
+    };
     let sub = Subscriber {
         client: 0,
         request: HTTP_REQUEST.fetch_add(1, Ordering::Relaxed),
@@ -158,6 +170,6 @@ pub(in crate::http) async fn run(
     }
     Ok(ok(
         json!({"id":sub.request,"executor":"native-cpu","operation":operation,"llm":false,
-        "kind":"deterministic","verifiedClaim":false,"result":value}),
+        "kind":if symbolic{value["kind"].clone()}else{json!("deterministic")},"verifiedClaim":symbolic && value["verified"]==true,"result":value}),
     ))
 }

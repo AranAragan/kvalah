@@ -11,6 +11,7 @@ mod intelligence;
 pub mod ipc;
 pub mod logic;
 mod operations;
+pub mod panel;
 pub mod queue;
 mod scope;
 pub mod semantic;

@@ -20,3 +20,6 @@ Added bounded state RecordLookup, allowlisted JSONL state events and explicit st
 ### Proposal framing
 
 A local suggestion arrived in a JSON code fence. Strict Proposal::parse still rejects it. The distinct chat boundary accepts only the single complete JSON fence or raw document. Mixed text, a second frame, different language and extra fields are refused. Replaying the original bytes reached owner review and revocation without enabling a rule. Next run cargo test -p kvalah-offload --lib logic:: after integration.
+
+## Opt-in Intelligence panel
+With the local service and IPC enabled, set KVALAH_NATIVE_INTELLIGENCE=1 for the three CPU tools in Research. Only one exact relative file is read per job. No new credentials, model calls or remote access. Windows GUI confirmed exact extraction, lexical bindings and verified state at a specified revision. An open journal without a complete manifest yields Unknown for a current-state request. The first assertion expecting a current-state proof from that journal was incorrect. Keep the handoff. Next validate additional event conflicts and the two other operating systems.

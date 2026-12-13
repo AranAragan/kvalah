@@ -10,6 +10,10 @@ fn arguments(operation: &str, path: &str, term: &str) -> Option<Value> {
         return None;
     }
     match operation {
+        "semantic-bindings" => Some(json!({"op":operation,"path":path,"term":""})),
+        "typed-lookup" | "event-state" if !term.trim().is_empty() => {
+            Some(json!({"op":operation,"path":path,"term":term}))
+        }
         "hash" => Some(json!({"op":"hash","paths":[path]})),
         "outline" | "deps" => Some(json!({"op":operation,"path":path})),
         "stats" | "todo" | "symbols" => Some(json!({"op":operation,"glob":path})),
@@ -37,10 +41,18 @@ pub(super) fn NativeOffload() -> Element {
     let mut operation = use_signal(|| "hash".to_owned());
     let mut path = use_signal(String::new);
     let mut term = use_signal(String::new);
+    let refresh = use_signal(|| 0_u64);
     let load = move || {
+        let current = refresh.peek().wrapping_add(1);
+        let mut tick = refresh;
+        tick.set(current);
         if let Some(api) = state.local() {
             spawn(async move {
-                match api.get::<Value>(ROUTE, &[]).await {
+                let response = api.get::<Value>(ROUTE, &[]).await;
+                if *refresh.peek() != current {
+                    return;
+                }
+                match response {
                     Ok(v) => {
                         if meta.peek()["epoch"] != v["epoch"] {
                             output.set(String::new())
@@ -49,6 +61,7 @@ pub(super) fn NativeOffload() -> Element {
                     }
                     Err(e) => {
                         meta.set(Value::Null);
+                        output.set(String::new());
                         error.set(e.detail);
                     }
                 }
@@ -56,6 +69,12 @@ pub(super) fn NativeOffload() -> Element {
         }
     };
     use_effect(move || {
+        // local() is a nonreactive peek. Subscribe to the helper's identity
+        // even when Research is opened before the first API handshake.
+        let _api = state.api.read();
+        output.set(String::new());
+        error.set(String::new());
+        meta.set(Value::Null);
         load();
     });
     let status = meta.read().clone();
@@ -101,9 +120,37 @@ pub(super) fn NativeOffload() -> Element {
         working.set(true);
         spawn(async move {
             match api.post::<Value>("/api/workspace/offload/run", &data).await {
-                Ok(v) => {
-                    output.set(crate::state::prefix(&v.to_string(), 8192).to_string());
+                Ok(v)
+                    if meta.peek()["epoch"] == data["epoch"]
+                        && meta.peek()["workspace"] == data["workspace"]
+                        && arguments(&operation.peek(), &path.peek(), &term.peek()).as_ref()
+                            == Some(&data["arguments"]) =>
+                {
+                    let label = match v["kind"].as_str() {
+                        Some("exact-extraction") => "Точное извлечение",
+                        Some("formal-inference") if v["verifiedClaim"] == true => {
+                            "Проверенный формальный вывод"
+                        }
+                        Some("local-bindings") => "Локальные связи с определениями",
+                        _ if v["result"]["handoff"] == true => "Нужна проверка",
+                        _ => "Локальная операция",
+                    };
+                    let note = if v["result"]["handoff"] == true {
+                        format!(
+                            " · Требуется проверка ({})",
+                            v["result"]["reason"]
+                                .as_str()
+                                .unwrap_or("неполный результат")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    output.set(format!(
+                        "{label}{note}\n{}",
+                        crate::state::prefix(&v.to_string(), 8192)
+                    ));
                 }
+                Ok(_) => output.set(String::new()),
                 Err(e) => error.set(e.detail),
             }
             working.set(false);
@@ -144,7 +191,7 @@ pub(super) fn NativeOffload() -> Element {
                 if let Some(id)=active{p{"Задание №{id}"}}
                 label{"Операция CPU"
                     select {value:"{operation}",onchange:move|e|{operation.set(e.value());output.set(String::new())},
-                        for name in status["operations"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        for name in status["operations"].as_array().into_iter().flatten().chain(status["intelligence"].as_array().into_iter().flatten()).filter_map(Value::as_str) {
                             option{value:"{name}","{name}"}
                         }
                     }
@@ -152,8 +199,12 @@ pub(super) fn NativeOffload() -> Element {
                 label{"Путь к файлу"
                     input{value:"{path}",placeholder:"src/main.rs",oninput:move|e|{path.set(e.value());output.set(String::new())}}
                 }
-                if matches!(operation.read().as_str(),"references"|"search"){
-                    label{"Текст или имя" input{value:"{term}",oninput:move|e|term.set(e.value())}}
+                if operation.read().as_str()=="typed-lookup" {
+                    label { "Формальный запрос" input{value:"{term}",placeholder:"lookup X-2 color",oninput:move|e|{term.set(e.value());output.set(String::new())}} }
+                } else if operation.read().as_str()=="event-state" {
+                    label { "Запись .events.jsonl и проверяемая версия" input{value:"{term}",placeholder:"G-2@2=cold",oninput:move|e|{term.set(e.value());output.set(String::new())}} }
+                } else if matches!(operation.read().as_str(),"references"|"search"){
+                    label{"Текст или имя" input{value:"{term}",oninput:move|e|{term.set(e.value());output.set(String::new())}}}
                 }
                 div{class:"row-actions",
                     button{class:"secondary",disabled:*working.read()||active.is_some(),onclick:submit,"Выполнить"}
