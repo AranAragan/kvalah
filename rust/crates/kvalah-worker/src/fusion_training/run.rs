@@ -88,8 +88,35 @@ impl Progress {
     }
 }
 
+fn check_encoding(job: &Value, shard: &Value) -> Result<()> {
+    match (
+        job.get("tokenizer_contract_sha256"),
+        shard.get("tokenizer_contract_sha256"),
+    ) {
+        (None, None) if job["backend"] == BACKEND => Ok(()),
+        (Some(a), Some(b)) if a == b && field::<Sha256Digest>(a).is_ok() => Ok(()),
+        _ => Err(failure(
+            ErrorCode::TokenMismatch,
+            "Train encoding does not match assignment",
+        )),
+    }
+}
+#[test]
+fn unversioned_is_cpu_legacy_only() {
+    let mut job = json!({"backend":BACKEND});
+    let h = json!({"tokenizer_contract_sha256":"a".repeat(64)});
+    assert!(check_encoding(&job, &json!({})).is_ok());
+    assert!(check_encoding(&job, &h).is_err());
+    job["backend"] = json!("cuda");
+    assert!(check_encoding(&job, &json!({})).is_err());
+    job["tokenizer_contract_sha256"] = h["tokenizer_contract_sha256"].clone();
+    assert!(check_encoding(&job, &h).is_ok());
+    assert!(check_encoding(&job, &json!({"tokenizer_contract_sha256":"b".repeat(64)})).is_err());
+    assert!(check_encoding(&job, &json!({})).is_err());
+}
 fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
     let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+    check_encoding(&job.value, &v)?;
     let rows = v["rows"].as_array().ok_or_else(invalid)?;
     let accum: usize = field(&job.value["training"]["grad_accum"])?;
     if v["split"] != "train"
@@ -106,7 +133,9 @@ fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
             let mask = row["target_mask"].as_array().ok_or_else(invalid)?;
             if ids.len() != mask.len()
                 || !(2..=usize::from(job.context)).contains(&ids.len())
-                || ids.iter().any(|n| n.as_u64().is_none())
+                || ids
+                    .iter()
+                    .any(|n| n.as_u64().is_none_or(|id| id > u64::from(u32::MAX)))
             {
                 return Err(invalid());
             }
@@ -116,9 +145,10 @@ fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
                     .or_else(|| m.as_bool().map(u64::from))
                     .filter(|b| *b <= 1)
                     .ok_or_else(invalid)?;
-                if i != 0 {
-                    count += bit;
+                if i == 0 && bit != 0 {
+                    return Err(invalid());
                 }
+                count += bit;
             }
         }
         if count == 0 {

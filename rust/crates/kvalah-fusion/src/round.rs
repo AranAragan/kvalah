@@ -133,6 +133,51 @@ pub fn plan(
     train_count: usize,
     read_train: impl FnOnce(usize, usize) -> Result<Vec<TrainRow>>,
 ) -> Result<Option<DataRound>> {
+    plan_encoded(input, train_count, None, read_train)
+}
+
+#[test]
+fn encoding_changes_signed_train_bytes_without_moving_cursor() {
+    let pin = sha256(b"model");
+    let input = Planner {
+        context: 64,
+        quorum: 1,
+        local_steps: 1,
+        grad_accum: 1,
+        budget: CursorBudget {
+            end_epoch: 1,
+            tokens: 0,
+            token_budget: 4096,
+        },
+        position: cursor(0, 0).unwrap(),
+        dataset_sha256: pin,
+        step_caps: None,
+    };
+    let rows = |_: usize, _: usize| {
+        Ok(vec![TrainRow {
+            input_ids: vec![1, 2],
+            target_mask: vec![MaskToken::Numeric(0), MaskToken::Numeric(1)],
+        }])
+    };
+    let legacy = plan(&input, 1, rows).unwrap().unwrap();
+    let current = plan_encoded(&input, 1, Some(pin), rows).unwrap().unwrap();
+    assert_eq!(legacy.next, current.next);
+    assert_eq!(legacy.tokens, current.tokens);
+    assert_ne!(legacy.tasks[0].train.sha256, current.tasks[0].train.sha256);
+    let parsed: Value = serde_json::from_slice(&current.tasks[0].payload).unwrap();
+    assert_eq!(parsed["tokenizer_contract_sha256"], serde_json::json!(pin));
+    assert_eq!(
+        current.tasks[0].train.sha256,
+        sha256(&current.tasks[0].payload)
+    );
+}
+
+pub fn plan_encoded(
+    input: &Planner,
+    train_count: usize,
+    encoding: Option<Sha256Digest>,
+    read_train: impl FnOnce(usize, usize) -> Result<Vec<TrainRow>>,
+) -> Result<Option<DataRound>> {
     let Planner {
         context,
         quorum,
@@ -227,6 +272,8 @@ pub fn plan(
     }
     #[derive(Serialize)]
     struct Train<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokenizer_contract_sha256: Option<Sha256Digest>,
         split: &'static str,
         rows: &'a [TrainRow],
     }
@@ -236,6 +283,7 @@ pub fn plan(
         let end = start + steps * grad_accum;
         let payload = canonical(
             &Train {
+                tokenizer_contract_sha256: encoding,
                 split: "train",
                 rows: &rows[start..end],
             },

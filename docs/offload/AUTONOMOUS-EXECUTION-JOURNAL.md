@@ -224,3 +224,9 @@ Next run the offline tokenizer_parity.py harness on the two other platforms and 
 Verified 144 synthetic inputs with the pinned tokenizer on three lab machines. Kept duration samples separate from wall time. An Evaluation step now publishes an earliest permit hint strictly inside the existing lease, waits interruptibly while the sidecar is blocked on a permit, and samples again before execution. A resident model retains ownership. Subscriber deadlines remain absolute. Corrected the equivalent negative telemetry predicate flagged by MSRV Clippy.
 
 Next run the device-specific preflight with independent recipes, then bind the canonical shard to the signed training manifest.
+
+### 03.5 A2 · Token-bound Train delivery
+
+Verified the manifest and split-level encoding digests, included the identity in the immutable planned payload and signed assignment, then checked masks and encoding before staging Python inputs. CPU-only legacy plans retain their exact bytes. The Worker rejects unbound GPU rows. Thirty-two library tests and strict MSRV Clippy passed locally across Fusion, Coordinator and Worker.
+
+Next use the opt-in calibrated GPU lane to verify runtime and model identity before one local step.

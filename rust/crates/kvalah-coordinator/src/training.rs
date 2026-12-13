@@ -528,6 +528,9 @@ impl Coordinator {
                     "memory_profile":assess.profile,"runtime_evidence":bound["runtime"],"worker_instance":instance,
                     "round_id":round.config["contract"]["id"],"round_contract_sha256":round.config["contract"]["sha256"],
                     "round_deadline_at":round.expires,"artifacts":[round.config["weight"],task["train"]]});
+                if let Some(encoding)=round.config.get("tokenizer_contract_sha256"){
+                    f["tokenizer_contract_sha256"]=encoding.clone();
+                }
                 if f["parameter_mask"].is_null(){
                     f.as_object_mut().expect("training manifest").remove("parameter_mask");
                 }
