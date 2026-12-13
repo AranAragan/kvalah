@@ -35,6 +35,18 @@ pub struct FusionModel {
     pub native: Option<native::Approved>,
 }
 
+impl FusionModel {
+    /// Check a local opt-in before persisting it. Repeated on Worker open.
+    pub fn verify_native_profile(&self) -> Result<()> {
+        if !(2..=256).contains(&self.max_context)
+            || !self.directory.is_absolute()
+            || !self.directory.is_dir()
+        {
+            return Err(invalid());
+        }
+        self.native.as_ref().ok_or_else(invalid)?.validate(self)
+    }
+}
 pub(super) struct Lane {
     pub model: FusionModel,
     instance: String,

@@ -1045,6 +1045,13 @@ impl DesktopCompute {
                     | "policy" | "policy/preset",
                 ) => (),
                 (Method::GET, "onboarding/detect") if self.evaluation_preview() => (),
+                (Method::POST, "fusion/memory-preflight" | "fusion/memory-preflight/cancel")
+                    if self.training_lab()
+                        && input
+                            .get("request")
+                            .unwrap_or(&input)
+                            .get("device_id")
+                            .is_none() => {}
                 (
                     Method::POST,
                     "profile"
@@ -1712,6 +1719,11 @@ impl DesktopCompute {
                 })
         });
         let roles = json!({
+            "native_training_lab":{
+                "supported":self.training_lab(),"consented":self.training_lab() && participation.training_allowed(),
+                "ready":null,
+                "activity":worker["lanes"]["compute"],"reason":worker["compute_blocking_reason"]
+            },
             "storage":{
                 "supported":storage_supported,"configured":!link.is_null(),"consented":participation.storage_allowed(),
                 "activity":worker["lanes"]["storage"],

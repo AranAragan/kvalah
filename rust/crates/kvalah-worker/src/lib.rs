@@ -410,6 +410,11 @@ impl Worker {
         }
         let consent = config.evaluation_model.is_none()
             && !config.evaluation_delivery_opt_in
+            && (config.fusion_opt_in
+                || config
+                    .fusion_model
+                    .as_ref()
+                    .is_none_or(|model| model.native.is_none()))
             && store.fusion_consent(config.fusion_opt_in && config.fusion_model.is_some())?;
         let training_outbox = (consent || config.fusion_model.is_some())
             .then(|| store.training_outbox())
