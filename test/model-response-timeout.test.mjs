@@ -34,7 +34,12 @@ async function appFixture(t,url){
   const env={};
   if(process.env.KVALAH_RUST07_TEST_BINARY){
     await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
-    Object.assign(env,{KVALAH_TEST_ROOT:root,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(process.env.KVALAH_RUST07_TEST_BINARY)});
+    // An interrupted stream can leave this simulated host quarantined.
+    // Reuse it across restarts of this scenario only.
+    const host=path.join(root,'authority');
+    await fs.mkdir(host,{mode:0o700});
+    await fs.writeFile(path.join(host,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx',mode:0o600});
+    Object.assign(env,{KVALAH_LAB_AUTHORITY_DIR:host,KVALAH_TEST_ROOT:root,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(process.env.KVALAH_RUST07_TEST_BINARY)});
   }
   await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({workspace,context:16384,model:'fixture',ollamaUrl:url}));
   let app;
