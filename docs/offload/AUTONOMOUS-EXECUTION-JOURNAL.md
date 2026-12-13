@@ -238,3 +238,7 @@ Added separate, opt-in CUDA and Apple Silicon profiles to Worker and the existin
 Windows MSRV library tests passed with 37 cases and one ignored. Strict Clippy and Desktop compilation passed. Both backend profiles have negative binding tests. Full physical acceptance still requires a provisioned trusted registry, a matching signed assignment, numerical evidence, and the original receipt.
 
 Next run the managed CPU regression and validate the local native Worker opt-in with a newly generated profile.
+
+### Discovery and peer isolation
+
+Two provider metadata GETs in the Worker control were discovery, with no evidence of generation. Gate discovery under the same ownership as model calls. The isolated CLI contender test now proves zero provider trips before the short IPC deadline. Same-session and no-observer controls remain blocked for physical cross-principal acceptance. Next run the paired observer in CROSS-USER-IPC.md from two authorized sessions on each machine.

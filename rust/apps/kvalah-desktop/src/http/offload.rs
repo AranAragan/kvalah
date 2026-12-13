@@ -263,10 +263,7 @@ pub(super) async fn run_task(
     };
     control.check()?;
     let mut model = local_model(app, stored, stop)?;
-    let limits = tokio::select! {
-        () = model.stop.cancelled() => return Err(Error::Cancelled.into()),
-        result = model.provider.local_model_limits(&model.name) => result.map_err(map_provider)?,
-    };
+    let limits = model.guarded_limits().await?;
     let context = offload.budget.context_tokens.min(
         limits
             .context_tokens
@@ -302,11 +299,15 @@ pub(super) async fn run_task(
         .execute_delegation(prepared, &mut model, budget, control)
         .await?;
     if let (Some(cache), Some(key)) = (&offload.cache, cache_key) {
-        let usable_identity = tokio::select! {
-            () = model.stop.cancelled() => return Err(Error::Cancelled.into()),
-            result = model.provider.local_model_limits(&model.name) => result.is_ok_and(|value|
-                value.catalog_digest == limits.catalog_digest && value.context_tokens == limits.context_tokens && value.llama_tokenizer == limits.llama_tokenizer
-            ),
+        let usable_identity = match model.guarded_limits().await {
+            Ok(value) => {
+                value.catalog_digest == limits.catalog_digest
+                    && value.context_tokens == limits.context_tokens
+                    && value.llama_tokenizer == limits.llama_tokenizer
+            }
+            Err(Failure::QuiescenceUnconfirmed) => return Err(Failure::QuiescenceUnconfirmed),
+            Err(_) if model.stop.is_cancelled() => return Err(Error::Cancelled.into()),
+            Err(_) => false,
         };
         control.check()?;
         if usable_identity && let Ok(mut cache) = cache.lock() {
@@ -438,6 +439,21 @@ impl LocalModel {
             return Err(map_authority(error));
         }
         Ok(lease)
+    }
+
+    // Only read-only provider catalog/description endpoints. Gate even
+    // discovery before contacting a local runtime while another lane owns it.
+    async fn guarded_limits(&self) -> Result<kvalah_inference::provider::LocalModelLimits> {
+        let permit = self.permit().await?;
+        let result = tokio::select! {
+            biased;
+            ()=self.stop.cancelled()=>Err(Error::Cancelled.into()),
+            r=self.provider.local_model_limits(&self.name)=>r.map_err(map_provider),
+        };
+        permit
+            .quiesced()
+            .map_err(|_| Failure::QuiescenceUnconfirmed)?;
+        result
     }
 
     async fn counted(&self, call: &Call) -> Result<Option<usize>> {

@@ -34,6 +34,7 @@ let app, authorization, activeClient, otherClient;
 let behavior='normal';
 let abortCalls=0;
 let templateCalls=0;
+let providerTrips=0;
 let tokenizeCalls=0;
 let activeCalls=0;
 const useIpc=process.env.KVALAH_OFFLOAD_TEST_IPC==='1';
@@ -48,6 +49,7 @@ const output={
 const requestLine='One log record with fixed ordering and uniquely reproducible context.\n';
 const input={kind:'review',instruction:'Find the recorded fact',paths:['факты.txt']};
 const provider=http.createServer(async (req,res)=>{
+  providerTrips++;
   try {
     const chunks=[];
     for await(const chunk of req)chunks.push(chunk);
@@ -340,7 +342,14 @@ async function sharedChecks(){
     const release=await device.call('release',{lease:leaseId});
     assert.equal(release.result.end,'released');
     const next=await rival;
-    try{assert.ok(next.generation>held.generation);}finally{await next.release();}
+    try{assert.ok(next.generation>held.generation);
+    const beforeProbe=providerTrips;
+    const deniedProbe=await a.call('delegate',input,500);
+    assert.equal(deniedProbe.ok,false);
+    assert.equal(deniedProbe.error.code,'DEADLINE_EXCEEDED');
+    assert.equal(providerTrips,beforeProbe,'busy provider must not receive even metadata requests');
+    evidence.checks.noProbeDuringForeignOwnership=true;
+    }finally{await next.release();}
     evidence.checks.ipcDeviceLeaseOwnership=true;
 
     const before=(await device.call('metrics')).result;
