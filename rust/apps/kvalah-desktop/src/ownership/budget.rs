@@ -67,13 +67,24 @@ impl State {
         }
     }
     fn observe(&mut self, key: &str, ledger: &Ledger, at: u64) -> io::Result<u64> {
+        self.record(key, ledger, at, 0)
+    }
+    fn record(&mut self, key: &str, ledger: &Ledger, at: u64, delta: u64) -> io::Result<u64> {
         self.roll((at / DAY) as u32);
         if ledger.day > self.day {
             return Err(io::Error::other("future ledger"));
         }
-        if ledger.day == self.day && ledger.wall_ms != 0 {
+        let snapshot = if ledger.day == self.day {
+            ledger.wall_ms
+        } else {
+            0
+        };
+        if snapshot != 0 || delta != 0 {
+            // Two bound contexts may both start with the same cumulative ledger.
+            // Add the new interval under the file lock and keep old snapshots as
+            // a floor only. A subsequent read cannot add this interval again.
             let wall = self.sources.entry(key.into()).or_default();
-            *wall = (*wall).max(ledger.wall_ms);
+            *wall = wall.saturating_add(delta).max(snapshot);
         }
         let mut used = self
             .sources
@@ -118,6 +129,10 @@ pub(super) fn settle(dir: &Directory, generation: u64, elapsed: Option<u64>) -> 
 
 pub(crate) struct Account(pub PathBuf, pub String);
 impl DeviceBudget for Account {
+    fn charge_wall(&self, ledger: &Ledger, delta: u64) -> Option<u64> {
+        let dir = Directory::open(&self.0).ok()?;
+        transaction(&dir, |s| s.record(&self.1, ledger, now()?, delta)).ok()
+    }
     fn wall_used(&self, ledger: &Ledger) -> Option<u64> {
         let dir = Directory::open(&self.0).ok()?;
         transaction(&dir, |s| s.observe(&self.1, ledger, now()?)).ok()
@@ -169,6 +184,91 @@ mod tests {
         dir.replace(FILE, b"broken").unwrap();
         assert_eq!(account.wall_used(&ledger), None);
     }
+    #[test]
+    fn same_source_deltas_survive_parallel_snapshots_and_restart() {
+        use kvalah_governor::{Governor, Moment, Policy};
+        let root = kvalah_platform::private_tempdir().unwrap();
+        let wall_ms = now().unwrap();
+        let day = (wall_ms / DAY) as u32;
+        let stale = Ledger {
+            day,
+            wall_ms: 3_599_940,
+            ..Ledger::default()
+        };
+        let at = Moment {
+            wall_ms,
+            day,
+            minute: 0,
+            monotonic_ms: 120,
+        };
+        let shared = std::sync::Arc::new(Account(root.path().into(), "desktop".into()));
+        let mut left = Governor::new(Policy::default(), stale.clone()).unwrap();
+        let mut right = Governor::new(Policy::default(), stale.clone()).unwrap();
+        left.bind_budget(shared.clone()).unwrap();
+        right.bind_budget(shared.clone()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| left.account(at, 30, 0, 30, 0, None));
+            scope.spawn(|| right.account(at, 30, 0, 30, 0, None));
+        });
+        let reader = Account(root.path().into(), "desktop".into());
+        for snapshot in [left.ledger(), right.ledger(), &stale, &Ledger::default()] {
+            assert_eq!(reader.wall_used(snapshot), Some(3_600_000));
+        }
+    }
+
+    #[test]
+    fn progress_settlement_exhaustion_and_write_failure() {
+        use kvalah_governor::{Governor, Moment, Phase, Policy, Reason, Sensors};
+        let root = kvalah_platform::private_tempdir().unwrap();
+        let wall_ms = now().unwrap();
+        let day = (wall_ms / DAY) as u32;
+        let at = Moment {
+            wall_ms,
+            day,
+            minute: 0,
+            monotonic_ms: 120,
+        };
+        let account = std::sync::Arc::new(Account(root.path().into(), "desktop".into()));
+        let policy = Policy {
+            daily_hours: 1.0,
+            ..Policy::default()
+        };
+        let mut task = Governor::new(
+            policy.clone(),
+            Ledger {
+                day,
+                wall_ms: 3_599_880,
+                ..Ledger::default()
+            },
+        )
+        .unwrap();
+        task.bind_budget(account.clone()).unwrap();
+        task.account(at, 70, 70, 0, 0, None);
+        task.settle_local_elapsed(at);
+        task.settle_local_elapsed(at);
+        assert_eq!(task.ledger().wall_ms, 3_600_000);
+        assert_eq!(task.ledger().gpu_ms, 70);
+        let mut reader = Governor::new(policy, Ledger::default()).unwrap();
+        reader.bind_budget(account.clone()).unwrap();
+        reader.set_sensors(Sensors {
+            on_battery: Some(false),
+            ram_available_bytes: Some(64 << 30),
+            ram_observed_at: Some(wall_ms),
+            ..Sensors::default()
+        });
+        assert_eq!(
+            reader.decide(at, Phase::Preflight, true, None).reason,
+            Some(Reason::DailyBudget)
+        );
+        let dir = Directory::open(root.path()).unwrap();
+        let bytes = dir.read(FILE, LIMIT as u64).unwrap().unwrap();
+        dir.replace(FILE, b"unreadable").unwrap();
+        reader.account(at, 1, 0, 0, 0, None);
+        dir.replace(FILE, &bytes).unwrap();
+        assert!(reader.budget_fault());
+        assert!(!reader.decide(at, Phase::Preflight, true, None).run);
+    }
+
     #[test]
     fn concurrent_sources_and_interrupted_checkpoint() {
         let tmp = kvalah_platform::private_tempdir().unwrap();

@@ -284,10 +284,14 @@ pub struct PermitRequest<'a> {
 /// authority. Unknown usage is a denial, never an empty budget.
 pub trait DeviceBudget: Send + Sync {
     fn wall_used(&self, ledger: &Ledger) -> Option<u64>;
+    /// Called once for a newly elapsed interval, never when loading a snapshot.
+    fn charge_wall(&self, ledger: &Ledger, delta: u64) -> Option<u64>;
 }
 
 pub struct Governor {
     device_budget: Option<std::sync::Arc<dyn DeviceBudget>>,
+    budget_fault: bool,
+    elapsed_accounted: u64,
     policy: Policy,
     ledger: Ledger,
     sensors: Sensors,
@@ -312,6 +316,8 @@ impl Governor {
             policy,
             ledger,
             device_budget: None,
+            budget_fault: false,
+            elapsed_accounted: 0,
             sensors: Sensors::default(),
             broker: Broker::default(),
             state: State::Idle,
@@ -342,7 +348,14 @@ impl Governor {
         Ok(())
     }
 
+    pub fn budget_fault(&self) -> bool {
+        self.budget_fault
+    }
+
     fn effective_wall(&self) -> u64 {
+        if self.budget_fault {
+            return u64::MAX;
+        }
         self.device_budget
             .as_ref()
             .map_or(self.ledger.wall_ms, |device| {
@@ -499,9 +512,25 @@ impl Governor {
             Some(Network::Wan) => day.wan_bytes = day.wan_bytes.saturating_add(bytes),
             None => (),
         }
-        if wall != 0 && self.effective_wall() == u64::MAX {
+        self.elapsed_accounted = self.elapsed_accounted.saturating_add(wall);
+        if wall != 0
+            && self.device_budget.as_ref().is_some_and(|device| {
+                device
+                    .charge_wall(&self.ledger, wall)
+                    .is_none_or(|total| total == u64::MAX)
+            })
+        {
+            // A write failure can be ambiguous. Never replay a delta speculatively.
+            self.budget_fault = true;
             self.revoke(State::RestartRequired);
         }
+    }
+
+    /// Only for a fresh one-operation Governor whose monotonic clock starts
+    /// after the lease handoff. Progress intervals already debited are retained.
+    pub fn settle_local_elapsed(&mut self, at: Moment) {
+        let remaining = at.monotonic_ms.saturating_sub(self.elapsed_accounted);
+        self.account(at, remaining, 0, 0, 0, None);
     }
 
     pub fn traffic_remaining(&self, network: Option<Network>) -> u64 {

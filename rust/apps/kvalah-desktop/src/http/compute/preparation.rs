@@ -387,9 +387,8 @@ pub(super) async fn create_runtime(
         })();
         let elapsed = started.elapsed().as_millis() as u64;
         governor.account(moment(started), elapsed, 0, elapsed, 0, None);
-        let persisted = save_ledger(&context.path, &governor);
+        save_ledger(&context.path, &governor)?;
         ownership.quiesced().map_err(|_| unavailable())?;
-        persisted?;
         result
     })
     .await
@@ -552,13 +551,32 @@ pub(super) fn offload_admission(
 }
 
 pub(super) fn save_ledger(app_path: &Path, governor: &Governor) -> ApiResult<()> {
-    Directory::open(app_path)
-        .map_err(bridge_error)?
-        .replace(
-            LEDGER,
-            &serde_json::to_vec(governor.ledger()).map_err(|_| ApiError::internal())?,
-        )
-        .map_err(bridge_error)
+    if governor.budget_fault() {
+        return Err(unavailable());
+    }
+    let dir = Directory::open(app_path).map_err(bridge_error)?;
+    let lock = dir.lock_file(".local-ledger-lock").map_err(bridge_error)?;
+    lock.lock().map_err(|_| unavailable())?;
+    let mut next = governor.ledger().clone();
+    if let Some(bytes) = dir.read(LEDGER, 4096).map_err(bridge_error)? {
+        let old: Ledger = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if old.day > next.day {
+            return Err(unavailable());
+        }
+        if old.day == next.day {
+            next.wall_ms = next.wall_ms.max(old.wall_ms);
+            next.cpu_ms = next.cpu_ms.max(old.cpu_ms);
+            next.gpu_ms = next.gpu_ms.max(old.gpu_ms);
+            next.bytes = next.bytes.max(old.bytes);
+            next.lan_bytes = next.lan_bytes.max(old.lan_bytes);
+            next.wan_bytes = next.wan_bytes.max(old.wan_bytes);
+        }
+    }
+    dir.replace(
+        LEDGER,
+        &serde_json::to_vec(&next).map_err(|_| ApiError::internal())?,
+    )
+    .map_err(bridge_error)
 }
 
 pub(super) fn verify_policy(governor: &mut Governor, when: Moment, phase: Phase) -> ApiResult<()> {
@@ -932,6 +950,37 @@ fn take_preparation_lease(
 
 #[cfg(test)]
 #[test]
+fn preparation_ledger_stale_checkpoint_never_refunds_or_clears_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("initial"));
+    let mut writer = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("second"));
+    writer.account(moment(Instant::now()), 40, 12, 10, 123, None);
+    save_ledger(dir.path(), &writer).unwrap_or_else(|_| panic!("persist"));
+    // A snapshot from a previous day can be rejected outright.
+    let _ = save_ledger(dir.path(), &initial);
+    let current = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("reopen"));
+    let l = current.ledger();
+    assert_eq!((l.wall_ms, l.cpu_ms, l.gpu_ms, l.bytes), (40, 10, 12, 123));
+    let stale = Governor::new(
+        Policy::default(),
+        Ledger {
+            day: l.day,
+            ..Ledger::default()
+        },
+    )
+    .unwrap();
+    save_ledger(dir.path(), &stale).unwrap_or_else(|_| panic!("same day"));
+    let latest = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("reload"));
+    let l = latest.ledger();
+    assert_eq!((l.wall_ms, l.cpu_ms, l.gpu_ms, l.bytes), (40, 10, 12, 123));
+}
+
+#[cfg(test)]
+#[test]
 fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
     let dir = tempfile::tempdir().unwrap();
     let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
@@ -1123,6 +1172,10 @@ pub(super) async fn run_local<T: Send + 'static>(
         let supervisor = match Supervisor::spawn(config) {
             Ok(s) => s,
             Err(e) => {
+                if governed {
+                    governor.settle_local_elapsed(moment(started));
+                    save_ledger(&context.path, &governor)?;
+                }
                 lease.quiesced().map_err(|_| unavailable())?;
                 return Err(python_error(e));
             }
@@ -1139,18 +1192,12 @@ pub(super) async fn run_local<T: Send + 'static>(
                 json!({"ok":cleanup.is_ok()}),
             );
         }
-        cleanup.map_err(python_error)?;
         if governed {
-            let elapsed = started.elapsed().as_millis() as u64;
-            governor.account(moment(started), elapsed, 0, elapsed, 0, None);
+            governor.settle_local_elapsed(moment(started));
+            save_ledger(&context.path, &governor)?;
         }
-        let persisted = if governed {
-            save_ledger(&context.path, &governor)
-        } else {
-            Ok(())
-        };
+        cleanup.map_err(python_error)?;
         lease.quiesced().map_err(|_| unavailable())?;
-        persisted?;
         result
     })
     .await

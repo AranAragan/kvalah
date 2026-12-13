@@ -237,6 +237,12 @@ pub(super) async fn launch(
         .map_err(|_| unavailable())?
         .clone();
     let mut governor = Governor::new(policy, ledger).map_err(bridge_error)?;
+    governor
+        .bind_budget(Arc::new(crate::ownership::budget::Account(
+            app.profile.clone(),
+            "fusion-generation".into(),
+        )))
+        .map_err(bridge_error)?;
     let mut sensors = source.sensors;
     sensors.ram_observed_at = sensors.ram_available_bytes.map(|_| clock());
     governor.set_sensors(sensors);
@@ -452,6 +458,13 @@ fn execute(work: Work) -> ApiResult<Value> {
         })
     })?;
     let started = Instant::now();
+    if !governor
+        .decide(moment(started), Phase::Preflight, false, None)
+        .run
+    {
+        lease.quiesced().map_err(|_| unavailable())?;
+        return Err(paused());
+    }
     let worker = Supervisor::spawn(config).map_err(python_error)?;
     let result = run(
         &worker,
@@ -462,9 +475,12 @@ fn execute(work: Work) -> ApiResult<Value> {
         &mut governor,
         started,
     );
-    worker
-        .shutdown(Duration::from_secs(2))
-        .map_err(|_| ApiError::blocked("RESOURCE_QUIESCENCE_UNCONFIRMED"))?;
+    let cleanup = worker.shutdown(Duration::from_secs(2));
+    governor.settle_local_elapsed(moment(started));
+    if governor.budget_fault() {
+        return Err(unavailable());
+    }
+    cleanup.map_err(|_| ApiError::blocked("RESOURCE_QUIESCENCE_UNCONFIRMED"))?;
     lease
         .quiesced()
         .map_err(|_| ApiError::blocked("RESOURCE_QUIESCENCE_UNCONFIRMED"))?;

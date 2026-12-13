@@ -377,3 +377,9 @@ In the first Apple Silicon attempt of run 49084315856, job 150986144397, generat
 Two isolated tests first reproduced an immediate conflict. Governed local Evaluation now uses the existing bounded setup handoff only for live lock contention, before dispatch. The worker retains ownership until release. Reload policy inputs and the durable ledger after waiting. Retained owners, storage errors and cancellation still close the path. The HTTP deadline is unchanged.
 
 Windows passed eight preparation checks and all seven implementation B routes on an isolated three-worker fixture. Next step is to check the exact candidate on Apple Silicon and retain the original failed attempt.
+
+### 03.6 · Concurrent accounting
+
+A shared snapshot of 3,599,940 ms with two independent 30 ms charges reproduced 3,599,970 ms. The Desktop serializes new deltas with the existing file lock and keeps cumulative snapshots as lower bounds. New local sidecar work settles only the remaining interval after progress events. A failed charge latches the Governor closed. Preparation retains ownership on uncertain settlement. The local Fusion generation fixture uses the same account authority.
+
+The directed two-writer, daily-limit, reopening, progress, stale write and storage failure checks passed on Windows. Production activation still requires proving every independent host shares policy and accounting. Next step is to verify the Linux lock handoff and the full frozen candidate.
