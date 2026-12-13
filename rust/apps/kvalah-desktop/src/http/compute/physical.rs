@@ -46,12 +46,49 @@ fn frames(r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
 struct Monitor {
     started: Instant,
     governor: Governor,
-    device: NvidiaGpu,
+    uuid: String,
+    device: Option<NvidiaGpu>,
 }
 impl Monitor {
+    /// A power transition can invalidate a device handle. Discard it, then
+    /// require a fresh sample from the same UUID, within one sensor interval.
+    /// No frame is admitted from a cached reading or from another device.
+    fn sample(&mut self) -> io::Result<kvalah_platform::windows_sensors::GpuSample> {
+        let start = Instant::now();
+        for attempt in 0..=2 {
+            let reading = match self.device.as_ref() {
+                Some(device) => device.sample(),
+                None => NvidiaGpu::open(&self.uuid).and_then(|device| {
+                    let value = device.sample()?;
+                    self.device = Some(device);
+                    Ok(value)
+                }),
+            };
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GPU telemetry deadline",
+                ));
+            }
+            match reading {
+                Ok(sample) => return Ok(sample),
+                Err(e)
+                    if e.to_string() == "NVML status 999"
+                        && attempt < 2
+                        && start.elapsed() < Duration::from_millis(180) =>
+                {
+                    self.device = None;
+                    eprintln!("physical stage refreshing unavailable GPU handle");
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(invalid())
+    }
     fn check(&mut self, initial: bool) -> io::Result<()> {
+        let gpu = self.sample()?;
         let mut host = windows_preflight::host_sensors().map_err(|_| invalid())?;
-        let gpu = self.device.sample()?;
         let policy = self.governor.policy();
         let spare = if initial { 3_u64 << 30 } else { 0 };
         if gpu.free_bytes < (policy.min_free_vram_gib * 1073741824.0).ceil() as u64 + spare
@@ -135,7 +172,7 @@ impl Monitor {
             }
             let at = preparation::moment(self.started);
             let wall = at.monotonic_ms.saturating_sub(start.monotonic_ms);
-            let active = res["gpu_ms"].as_u64().ok_or_else(invalid)?.max(1);
+            let active = res["active_ms"].as_u64().ok_or_else(invalid)?.max(1);
             // The dispatch may finish before a zero-duration poll. Never discount the next wait.
             let charged = active.min(wall);
             self.governor.account(at, wall, charged, 0, 0, None);
@@ -149,7 +186,7 @@ impl Monitor {
             rest = Duration::from_millis(
                 (delay.ceil() as u64).max(active.saturating_sub(charged) * 10),
             );
-            let reading = self.device.sample()?;
+            let reading = self.sample()?;
             let receipt = serde_json::to_vec(&json!({"session":session,"payload":res,
                 "temperature_c":reading.temperature_c,"free_bytes":reading.free_bytes,
                 "wall_ms":wall,"rest_ms":rest.as_millis()}))?;
@@ -206,7 +243,8 @@ pub(crate) fn stage(
             false,
         )
         .map_err(|_| invalid())?,
-        device: NvidiaGpu::open(uuid.to_str().ok_or_else(invalid)?)?,
+        uuid: uuid.to_str().ok_or_else(invalid)?.to_owned(),
+        device: None,
     };
     monitor.check(true)?;
     let mut cmd = Command::new(python);
@@ -223,7 +261,9 @@ pub(crate) fn stage(
         .stderr(Stdio::piped());
     permit.before_dispatch()?;
     let mut child = OwnedProcess::spawn(cmd)?;
-    let result = monitor.drive(&mut child, role);
+    // On cancellation, telemetry loss or transport failure, drop the owned
+    // job immediately. Only the retained outer supervisor may settle it.
+    monitor.drive(&mut child, role)?;
     let wait = Instant::now();
     while child.try_wait()?.is_none() {
         if wait.elapsed() > Duration::from_secs(8) {
@@ -236,6 +276,5 @@ pub(crate) fn stage(
         .governor
         .settle_local_elapsed(preparation::moment(monitor.started));
     preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
-    permit.quiesced()?;
-    result
+    permit.quiesced()
 }

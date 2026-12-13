@@ -162,7 +162,12 @@ def init_round(q):
         require(float(b.abs().max()) < 2)
         expert.b.data.copy_(b)
     require(update_hash() == q["parent"])
-    state = dict(round=index, parent=q["parent"], shard=shard, step=0, tokens=0)
+    plan = {"epoch": index, "parent": q["parent"], "dataset": dataset, "model": MODEL,
+            "frozen": digest(raw(expert.a)), "recipe": recipe,
+            "shards": [list(range(k, 48, 2)) for k in (0, 1)], "steps": 12}
+    round_id = digest(canonical(plan))
+    require(q.get("round_id", round_id) == round_id)
+    state = dict(round=index, round_id=round_id, parent=q["parent"], shard=shard, step=0, tokens=0)
     optimizer = torch.optim.AdamW([expert.b], lr=0.003, weight_decay=0.0, foreach=False)
     return dict(**state, frozen=digest(raw(expert.a)), loaded=update_hash())
 
@@ -208,7 +213,7 @@ def resume(q):
         meta = src.metadata()
         require(meta["dataset"] == dataset and meta["base"] == MODEL)
         saved = json.loads(meta["state"])
-        require(all(saved[k] == state[k] for k in ("parent", "round", "shard")))
+        require(all(saved[k] == state[k] for k in ("parent", "round", "round_id", "shard")))
     tensors = load_file(path)
     require(torch.equal(tensors["a"], expert.a.cpu()) and saved["step"] == int(tensors["step"]))
     expert.b.data.copy_(tensors["b"])
@@ -289,7 +294,7 @@ def inference(q):
         require(len(ids)==n and all(isinstance(t,int) and 0<=t<151936 for t in ids))
         args = {"input_ids":torch.tensor([ids],device="cuda")}
     output = model(**args, cache=cache, use_cache=True)
-    cache = output.past_key_values
+    cache = output.cache
     offset += n
     require(cache.get_seq_length()==offset)
     h = output.last_hidden_state
@@ -305,7 +310,7 @@ def inference(q):
 
 def emit(seq, result):
     torch.cuda.synchronize()
-    info = dict(seq=seq, role=ROLE, gpu_ms=max(1,math.ceil((time.monotonic()-started)*1000)),
+    info = dict(seq=seq, role=ROLE, active_ms=max(1,math.ceil((time.monotonic()-started)*1000)),
                 allocated=torch.cuda.memory_allocated(), peak=torch.cuda.max_memory_allocated())
     print(canonical(dict(**info, result=result)).decode(), flush=True)
 
