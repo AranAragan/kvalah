@@ -389,3 +389,7 @@ The directed two-writer, daily-limit, reopening, progress, stale write and stora
 Linux job 150993709244 observed WouldBlock between rejecting a foreign owner and reconciling the recorded generation. The process log does not identify the holder. An independent Linux fork control demonstrates that closing only the parent's descriptor can extend the lifetime of flock. An explicit unlock releases that OS lock while retaining all prior durable state.
 
 The guard now covers acquisition error exits, the CLI bridge and quiescent guards. A duplicate handle regression checks both terminal and unconfirmed release paths, including exclusivity of the subsequent generation. Eleven Windows ownership tests and strict Clippy passed. Next step is exact-head Linux, macOS and Windows acceptance with this regression enabled.
+
+### 03.6 · Corrective freeze
+
+The retained incident set now includes Apple Silicon job 150986144397 and Linux job 150993709244. Never infer the cause of the second from the first. A full rescore must use a new frozen head. The earlier signed CUDA and MLX measurements remain attached solely to their tested revision. Next step is to inspect every workflow receipt for this immutable tree and report code and activation decisions separately.

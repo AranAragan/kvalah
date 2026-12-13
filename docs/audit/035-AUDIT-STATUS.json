@@ -46,7 +46,7 @@
     "dependencies": [
       "ADD-01"
     ],
-    "sourceCheckpoint": "d4d57d530e1e75ac48cd74c7c7cbf2a105d4288b",
+    "sourceCheckpoint": "b1dbfff846feedb3e7dfb8570cf7179abe86866e",
     "audit": "4c492a18c6ed41e2d15e1ffa83994586349c9e10",
     "current": "c528ec993bdaa84c079f695b3b492c4de3cc23d8",
     "location": "rust/apps/kvalah-desktop/src/http/offload.rs:491-505",
@@ -54,10 +54,10 @@
     "activationDependency": "A",
     "codeReviewRequired": true,
     "status": "CONFIRMED",
-    "residualRisk": "Single settlement for local managed provider generations. Standalone hosts and stale concurrent per-source snapshots still require review.",
-    "evidence": "Budget3-0.log",
-    "nextAction": "Check simultaneous overlapping Worker settlements and unclean exits under an exhausted budget",
-    "attemptCount": 3,
+    "residualRisk": "Concurrent intervals are now summed under one file lock. Local sidecar progress is settled once. Unclean exits and independent hosts still require review.",
+    "evidence": "budget-race-green-0.log",
+    "nextAction": "Exercise interrupted persistence and settlement across separate host processes",
+    "attemptCount": 5,
     "priority": "P1"
   },
   {
@@ -234,10 +234,10 @@
     "activationDependency": "A",
     "codeReviewRequired": true,
     "status": "BLOCKED",
-    "residualRisk": "Mutual pinned TLS and application-key binding exercised on loopback. Production enrollment and physical revocation remain closed.",
-    "evidence": "remote036-2.log",
-    "nextAction": "Review expired-leaf behavior and exercise both enrolled physical routes",
-    "attemptCount": 3,
+    "residualRisk": "A mutually pinned direct physical route and negative loopbacks passed. The reverse acceptance matrix, operational enrollment and physical revocation remain open.",
+    "evidence": "net-a-proof.json",
+    "nextAction": "Keep production disabled and verify both routes and peer revocation on a separate lab profile",
+    "attemptCount": 5,
     "priority": "P1"
   },
   {
@@ -293,10 +293,10 @@
     "activationDependency": "B",
     "codeReviewRequired": true,
     "status": "FIXED",
-    "residualRisk": "Reported identity derives from the approved profile and runtime evidence. The coordinator measures age. Readiness is not an allocation permit.",
-    "evidence": "K10-0.log",
-    "nextAction": "Check both signed managed receipts for the qualified profile",
-    "attemptCount": 3,
+    "residualRisk": "Qualified profile and runtime are tied to the heartbeat. Coordinator measures transport age. Two signed managed receipts were checked on the runtime checkpoint.",
+    "evidence": "compare-036.json",
+    "nextAction": "Requalify after material changes to admission or device accounting",
+    "attemptCount": 4,
     "priority": "P1"
   },
   {
@@ -381,10 +381,10 @@
     "activationDependency": "A",
     "codeReviewRequired": true,
     "status": "ACCEPTED_SCOPED_LIMITATION",
-    "residualRisk": "Independent model verifications bridge trust boundaries. No mtime-based reuse is allowed.",
-    "evidence": "compute/python/kvalah_compute/sidecar.py",
-    "nextAction": "Measure full reads separately before considering an immutable inventory",
-    "attemptCount": 1,
+    "residualRisk": "Two full model verification scans are retained across separate trust boundaries. Neither mtime nor a client-supplied digest authorizes reuse.",
+    "evidence": "K13-measure.json",
+    "nextAction": "Only replace repeated reads after proving an immutable inventory",
+    "attemptCount": 2,
     "priority": "P2"
   },
   {
@@ -590,10 +590,10 @@
     "activationDependency": "A",
     "codeReviewRequired": true,
     "status": "CONFIRMED",
-    "residualRisk": "Frozen review commits and exact checkout. The initial failed head remains recorded. A final verdict requires all mandatory workflow receipts.",
-    "evidence": "K20-after.log",
-    "nextAction": "Verify four workflow identities, actual jobs and step outcomes on the final immutable SHA",
-    "attemptCount": 4,
+    "residualRisk": "Frozen heads and four mandatory workflows are in place. Job 150986144397 recorded live Training contention. The holder behind Linux job 150993709244 remains unknown.",
+    "evidence": "409-implementation-b.json",
+    "nextAction": "Retain first failures and require all four exact-revision receipts on the corrective candidate",
+    "attemptCount": 6,
     "priority": "P1"
   },
   {
@@ -643,7 +643,7 @@
       "B3"
     ],
     "dependencies": [],
-    "sourceCheckpoint": "d4d57d530e1e75ac48cd74c7c7cbf2a105d4288b",
+    "sourceCheckpoint": "b1dbfff846feedb3e7dfb8570cf7179abe86866e",
     "audit": "4c492a18c6ed41e2d15e1ffa83994586349c9e10",
     "current": "c528ec993bdaa84c079f695b3b492c4de3cc23d8",
     "location": "rust/crates/kvalah-worker/src/paths.rs:378-392",
@@ -651,10 +651,10 @@
     "activationDependency": "A",
     "codeReviewRequired": true,
     "status": "CONFIRMED",
-    "residualRisk": "The Desktop ledger covers managed providers and mirrored local ledgers. No proven common accounting for all independent processes or remote hosts.",
-    "evidence": "Budget3-0.log",
-    "nextAction": "Verify cross-process daily budget and CPU lane attribution with one policy authority",
-    "attemptCount": 3,
+    "residualRisk": "Desktop providers, preparation, bound Worker and the local generation fixture share the daily account. Separate hosts and remote execution are outside that boundary.",
+    "evidence": "budget-full-0.log",
+    "nextAction": "Check adoption of the same authority before enabling independent hosts",
+    "attemptCount": 4,
     "priority": "P1"
   },
   {
@@ -799,10 +799,10 @@
     "activationDependency": "B",
     "codeReviewRequired": false,
     "status": "BLOCKED",
-    "residualRisk": "The examined device library has sm_75 PTX and lacks native sm_75 code. This does not isolate first-request latency.",
+    "residualRisk": "The examined runtime has sm_75 PTX but no native sm_75 image. No compatible isolated compiler pair is installed. First request attribution is unproven.",
     "evidence": "rog-sass.log",
-    "nextAction": "Build a provenance-matched sm_75 variant and compare cold and first-request traces",
-    "attemptCount": 2,
+    "nextAction": "Compare matched native sm_75 and PTX variants with new per-run caches",
+    "attemptCount": 3,
     "priority": "P2"
   },
   {
@@ -826,11 +826,11 @@
     "reproduction": "Paired accounting and quality at rust/tests/offload/economy_plan.py:16-30",
     "activationDependency": "D",
     "codeReviewRequired": false,
-    "status": "BLOCKED",
-    "residualRisk": "No provider usage or permission for paid calls. Offline token estimates are distinct from billed usage.",
-    "evidence": "rust/tests/offload/economy_plan.py",
-    "nextAction": "Run the offline three-arm protocol and keep cloud savings unmeasured",
-    "attemptCount": 1,
+    "status": "ACCEPTED_SCOPED_LIMITATION",
+    "residualRisk": "Offline paired inputs and response overhead were measured with a local surrogate. Billed provider usage remains NOT_MEASURED.",
+    "evidence": "offline-estimate.json",
+    "nextAction": "Keep the estimate separate from billed usage and require actual receipts for economic claims",
+    "attemptCount": 2,
     "priority": "P2"
   },
   {
