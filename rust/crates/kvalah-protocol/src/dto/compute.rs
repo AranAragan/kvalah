@@ -55,6 +55,8 @@ pub enum Backend {
     TorchCpuTest,
     #[serde(rename = "mock")]
     Mock,
+    #[serde(rename = "native-cpu")]
+    NativeCpu,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

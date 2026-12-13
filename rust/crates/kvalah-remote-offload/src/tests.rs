@@ -1,5 +1,51 @@
 //! In-process, synthetic identities and sensors. Never a substitute for network acceptance.
 use super::*;
+#[test]
+fn challenge_binds_capability_slot_and_revocation() {
+    use hyper::{Request, StatusCode};
+    let l = Lab::new();
+    let grant = grant();
+    let task = l.task(grant);
+    let wrong = key();
+    let worker = l.worker.identity().clone();
+    let orig = l.origin.identity().clone();
+    let cap = l.cap.clone();
+    let mut slot =
+        channel::Slot::open(l.origin, worker, task, db(&l.dir, "channel"), now().wall_ms).unwrap();
+    let mut post = |path: &str, data: Vec<u8>, enrolled| {
+        slot.handle(
+            Request::post(format!("/v2/offload/1/{path}"))
+                .body(data.into())
+                .unwrap(),
+            now().wall_ms,
+            enrolled,
+        )
+    };
+    assert_eq!(
+        post("challenge", vec![], false).status(),
+        StatusCode::FORBIDDEN
+    );
+    let resp = post("challenge", vec![], true);
+    let nonce = std::str::from_utf8(resp.body()).unwrap();
+    let fake = cap.announce(&wrong, &orig, nonce, 105000).unwrap();
+    assert_eq!(post("claim", fake, true).status(), 403);
+    let offer = cap.announce(&l.worker, &orig, nonce, 105000).unwrap();
+    assert_eq!(post("claim", offer.clone(), true).status(), 200);
+    assert_eq!(post("claim", offer, true).status(), 403);
+    slot.revoke().unwrap();
+    assert_eq!(
+        slot.handle(
+            Request::post("/v2/offload/1/challenge")
+                .body(bytes::Bytes::new())
+                .unwrap(),
+            now().wall_ms,
+            true
+        )
+        .status(),
+        403
+    );
+}
+
 use kvalah_governor::{Ledger, Policy, Sensors};
 use kvalah_offload::egress::{TransferConsent, TransferRequest};
 use kvalah_scheduler::MemoryPressure;

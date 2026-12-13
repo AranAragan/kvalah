@@ -1315,19 +1315,25 @@ name = "kvalah-remote-offload"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "hyper",
  "kvalah-core",
  "kvalah-governor",
  "kvalah-offload",
+ "kvalah-platform",
  "kvalah-protocol",
  "kvalah-scheduler",
  "kvalah-security",
+ "kvalah-transport",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

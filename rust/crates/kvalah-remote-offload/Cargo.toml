@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 kvalah-core.workspace = true
+kvalah-transport = { path = "../kvalah-transport" }
+hyper = { version="1", features=["http1"] }
+bytes = "1"
+getrandom = "0.4"
 kvalah-protocol.workspace = true
 kvalah-security = { path = "../kvalah-security" }
 kvalah-governor = { path = "../kvalah-governor" }
@@ -22,7 +26,9 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-getrandom = "0.4"
+kvalah-platform = { path = "../kvalah-platform" }
+tokio = { version = "1", features = ["rt-multi-thread","macros","net","time","sync"] }
+rustls = { version="0.23", default-features=false, features=["std"] }
 
 [lints]
 workspace = true

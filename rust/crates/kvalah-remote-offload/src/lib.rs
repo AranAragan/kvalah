@@ -1,6 +1,7 @@
 //! Isolated CPU-only contract. The host supplies enrolled public identities,
 //! local telemetry, a Governor and a private database. No production listener.
 #![forbid(unsafe_code)]
+pub mod channel;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
 use kvalah_governor::{Governor, Moment, PermitRequest};
