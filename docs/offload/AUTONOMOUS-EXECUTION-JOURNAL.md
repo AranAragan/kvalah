@@ -218,3 +218,9 @@ Next step is exact-revision hosted checks and isolated downstream experiments. T
 Reproduced a change in 33 of 34 raw smoke rows with identical legacy file hashes. The new opt-in encoding record binds the pinned model, byte digests, template options, backend and package versions. The split builder rejects drift. Existing unversioned fixtures remain readable. A local, tokenizer-only CPU run covered 144 synthetic rows including exclusions. The machine-specific evidence and wheel hashes are outside Git.
 
 Next run the offline tokenizer_parity.py harness on the two other platforms and verify the contract through managed training.
+
+### 03.5 A3 · Permit timing
+
+Verified 144 synthetic inputs with the pinned tokenizer on three lab machines. Kept duration samples separate from wall time. An Evaluation step now publishes an earliest permit hint strictly inside the existing lease, waits interruptibly while the sidecar is blocked on a permit, and samples again before execution. A resident model retains ownership. Subscriber deadlines remain absolute. Corrected the equivalent negative telemetry predicate flagged by MSRV Clippy.
+
+Next run the device-specific preflight with independent recipes, then bind the canonical shard to the signed training manifest.

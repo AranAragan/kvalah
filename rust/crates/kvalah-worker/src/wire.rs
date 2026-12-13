@@ -164,9 +164,9 @@ pub async fn verify_profile_boundary(
         || record["key_digest"].as_str() != Some(&link.key_digest.to_string())
         || record["challenge"].as_str() != Some(&challenge.to_string())
         || record["plan"].as_str() != Some(&plan.to_string())
-        || !record["observed_at"]
+        || record["observed_at"]
             .as_u64()
-            .is_some_and(|at| now.abs_diff(at) <= 15_000)
+            .is_none_or(|at| now.abs_diff(at) > 15_000)
     {
         return Err(invalid_proof());
     }

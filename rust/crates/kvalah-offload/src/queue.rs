@@ -384,6 +384,36 @@ mod tests {
     }
 
     #[test]
+    fn dequeue_never_rebases_client_deadline_or_stalls_cpu_lane() {
+        let now = Instant::now();
+        let mut queue = Queue::new(Limits::default());
+        let mut model = request(1, 1, now);
+        model.deadline = now + Duration::from_millis(701);
+        model.lane = Lane::Model;
+        let id = queue.submit(model, now).unwrap();
+        let dispatch = now + Duration::from_millis(700);
+        assert_eq!(queue.dispatch(Lane::Model, dispatch).0.unwrap().id, id);
+        assert!(queue.tick(dispatch).is_empty());
+        let events = queue.tick(dispatch + Duration::from_millis(1));
+        assert!(events.contains(&QueueEvent::StopBackend(id)));
+        let cpu = queue.submit(request(2, 1, dispatch), dispatch).unwrap();
+        assert_eq!(
+            queue
+                .dispatch(Lane::Cpu, dispatch + Duration::from_millis(2))
+                .0
+                .unwrap()
+                .id,
+            cpu
+        );
+        assert!(
+            queue
+                .dispatch(Lane::Model, dispatch + Duration::from_millis(2))
+                .0
+                .is_none()
+        );
+    }
+
+    #[test]
     fn round_robin_keeps_each_of_ten_clients_moving() {
         let now = Instant::now();
         let mut queue = Queue::new(Limits::default());
