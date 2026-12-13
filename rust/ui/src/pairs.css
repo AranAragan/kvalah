@@ -26,3 +26,6 @@
 .pair-back{position:fixed;top:16px;right:24px;z-index:10;background:#f07866;color:#20232d}
 @media(max-width:900px){.app.pair{grid-template-columns:175px minmax(0,1fr)}.pair-grid{grid-template-columns:1fr}.pair h1{font-size:26px}}
 @media(max-width:640px){.app.pair{display:block;overflow:auto}.pair aside{flex-direction:row;padding:8px;overflow:auto}.pair aside button{flex-shrink:0}.pair .pair-brand,.pair-bottom,.pair aside .pair-over{display:none}}
+.pair-prompt{margin-top:12px;display:grid;gap:4px}
+.pair-prompt input{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+.pair-prompt small{color:var(--muted)}

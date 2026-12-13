@@ -82,6 +82,7 @@ async fn proof(index: usize, mode: &str) -> io::Result<Value> {
 }
 #[component]
 pub fn Console() -> Element {
+    let mut draft = use_signal(String::new);
     let mut selected = use_signal(|| 0usize);
     let mut active = use_signal(|| false);
     let mut mode = use_signal(|| true);
@@ -122,7 +123,11 @@ pub fn Console() -> Element {
     } else if value["revoked"] == true {
         "Cancelled".to_owned()
     } else {
-        text(&status["state"])
+        if completed {
+            "Completed".to_owned()
+        } else {
+            text(&status["state"])
+        }
     };
     let training = matches!(
         task.as_str(),
@@ -162,6 +167,52 @@ pub fn Console() -> Element {
     let icon = crate::view::uri("image/svg+xml", include_bytes!("../assets/app-icon.svg"));
     let app_state = use_context::<crate::state::State>();
     let theme = app_state.theme.read().clone();
+    let labels = use_hook(|| {
+        options()
+            .pairs
+            .iter()
+            .map(|p| {
+                let data = read(p, "result.json");
+                let job = if data["job"].is_null() {
+                    read(p, "public-job.json")
+                } else {
+                    data["job"].clone()
+                };
+                match job["task"].as_str() {
+                    Some("generate") => "Model placement",
+                    Some("diagnostic") => "Decode checks",
+                    Some("train") => "Training",
+                    Some("parallel") => "Parallel training",
+                    Some("quality") => "Evaluation",
+                    Some("reason") => "Proof explorer",
+                    Some("bulk") => "Transfers",
+                    Some("single") => "Local training",
+                    Some("local-quality") => "Local evaluation",
+                    _ => "Enrolled profile",
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    let rule = &proof_view["rule"];
+    let conclusion = &proof_view["conclusion"];
+    let answer = if rule == "sum" {
+        text(&conclusion["Sum"])
+    } else if rule == "count" {
+        text(&conclusion["Count"])
+    } else {
+        text(conclusion)
+    };
+    let derivation = if rule == "sum" {
+        let totals = proof_view["derivation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| text(&v["accumulated"]))
+            .collect::<Vec<_>>();
+        format!("Running total  {}", totals.join(" → "))
+    } else {
+        text(&proof_view["derivation"])
+    };
     let label = if mode() {
         "Local workspace"
     } else {
@@ -176,10 +227,10 @@ pub fn Console() -> Element {
        aside{
         div{class:"pair-brand", img{src:icon,width:"34",height:"34"} "Kvalah"}
         div{class:"pair-over","NATIVE PREVIEW"}
-        for (i,p) in options().pairs.iter().enumerate(){
+        for (i,p) in labels.iter().enumerate(){
          button{class:if index==i{"selected"}else{""},disabled:running()||active(),
-          onclick:move |_|{selected.set(i);facts.set(Value::Null);report.set(Value::Null);note.set(String::new());reveal.set(false);},
-          "{i+1:02}   " {p.file_name().unwrap_or_default().to_string_lossy().to_string()}
+          onclick:move |_|{selected.set(i);draft.set(String::new());facts.set(Value::Null);report.set(Value::Null);note.set(String::new());reveal.set(false);},
+          "{i+1:02}   {p}"
          }
         }
         div{class:"pair-bottom",crate::ustar::Mascot{}
@@ -191,17 +242,21 @@ pub fn Console() -> Element {
          div{div{class:"pair-over","KVALAH   /   COMPUTE"} h1{"{title}"}}
          span{class:"pair-state","{state}"}
         }
-        div{class:"pair-row",
+        if task=="generate" && !running(){
+           div{class:"pair-prompt",
+            input{value:draft,placeholder:"Optional prompt for the enrolled GPU pair",maxlength:512,
+              oninput:move |ev|draft.set(ev.value())}
+            small{"Use non-sensitive text. Activations leave this device and the local profile records the conversation."}
+           }
+          }
+          div{class:"pair-row",
          span{if running(){"Live session"}else if completed{"Recorded session"}else{"Isolated profile"}}
          code{{text(&job["experiment"])}}
          span{class:"grow"}
          button{class:"pair-submit",disabled:running()||value["revoked"]==true,
           onclick:move |_|{running.set(true);note.set(String::new());facts.set(Value::Null);
            spawn(async move{
-            let ok=match service(index,"--pair-run"){
-             Ok(mut cmd)=>cmd.status().await.is_ok_and(|v|v.success()),
-             Err(_)=>false
-            };
+            let ok=start(index,draft()).await.unwrap_or(false);
             if !ok{note.set("Interrupted. Reconnect the enrolled worker or review resource admission.".into())}
             running.set(false);
            });},
@@ -230,7 +285,7 @@ pub fn Console() -> Element {
          if value["withdrawn"]==true{article{h2{"UNKNOWN"} p{"Source permission revoked. The previous conclusion has been withdrawn."}}}
          else if !proof_view.is_null(){
           article{
-           div{class:"pair-over","RULE CHECK"} h2{{text(&proof_view["status"])} "   " {text(&proof_view["conclusion"])}}
+           div{class:"pair-over","RULE CHECK"} h2{{text(&proof_view["status"])} "   " "{answer}"}
            if proof_view["status"]=="VERIFIED"{
             p{{text(&proof_view["source"])}" · revision "{text(&proof_view["revision"])}" · "{short(&proof_view["source_sha256"])}}
             for item in proof_view["observed"].as_array().into_iter().flatten(){
@@ -238,7 +293,7 @@ pub fn Console() -> Element {
               if reveal(){span{"line "{text(&item["line"])}" · quote "{short(&item["quote_digest"])}}}
              }
             }
-            p{{text(&proof_view["rule"])}" · "{text(&proof_view["derivation"])}}
+            p{{text(rule)}" · {derivation}"}
             p{{text(&proof_view["verified_by"])}}
            }else{p{{text(&proof_view["reason"])}}}
           }
@@ -246,7 +301,7 @@ pub fn Console() -> Element {
         }else{
          if !training && task!="bulk"{
           article{div{class:"pair-over","DISTRIBUTED CHAT"}p{{text(&job["prompt"])}} h2{"{output}"}
-           div{class:"pair-row",span{"Warm first token  {ttft}"}span{"{speed}"}span{"{count} tokens incl. stop"}}
+           div{class:"pair-row",span{"Second pass TTFT  {ttft}"}span{"{speed}"}span{"{count} tokens"}}
           }
          }
          if training{
@@ -274,7 +329,7 @@ pub fn Console() -> Element {
             {{
              let node=&value["stages"][if training{i+2}else{i}];
              let kind=if i==0{"Coordinator"}else{"Worker"};
-             let layers=format!("{}–{}",text(&node["first"]),node["last"].as_u64().unwrap_or(1)-1);
+             let layers=format!("{}–{}",text(&node["first"]),node["last"].as_u64().unwrap_or(1).saturating_sub(1));
              let kv=last["items"].as_array().and_then(|xs|xs.last()).map(|v|if i==0{mib(&v["prefix_kv"])}else{mib(&v["suffix"]["kv_bytes"])}).unwrap_or_else(||"—".into());
              rsx!{
               if !node["device"].is_null(){
@@ -298,4 +353,21 @@ pub fn Console() -> Element {
       }
      }
     }
+}
+
+async fn start(index: usize, prompt: String) -> io::Result<bool> {
+    use tokio::io::AsyncWriteExt;
+    if prompt.is_empty() {
+        return Ok(service(index, "--pair-run")?.status().await?.success());
+    }
+    let mut child = service(index, "--pair-chat")?
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no prompt channel"))?;
+    input.write_all(prompt.as_bytes()).await?;
+    drop(input);
+    Ok(child.wait().await?.success())
 }

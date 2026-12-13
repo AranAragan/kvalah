@@ -121,7 +121,13 @@ pub fn run(
     } else {
         QWEN
     };
-    let contract = digest(&json!({"job":job,"model":model,"protocol":1}))?;
+    let mut authorized = serde_json::to_value(job)?;
+    // Only the coordinator sees a custom chat prompt. Authorization still binds
+    // the exact enrolled model, generation, task, session limit and placement.
+    if job.task == "generate" {
+        authorized["prompt"] = Value::Null;
+    }
+    let contract = digest(&json!({"job":authorized,"model":model,"protocol":1}))?;
     if job.single() {
         ensure(connection.is_none(), "unexpected peer")?;
         if job.task == "reason" {
@@ -130,7 +136,7 @@ pub fn run(
         return rounds::train(dir, job, local, None, &cap);
     }
     let (pair, coordinator) = connection.ok_or_else(|| reject("missing enrolled peer"))?;
-    let mut link = Link::new(pair, contract, dir)?;
+    let mut link = Link::new(pair, contract, dir, model, job.generation)?;
     let other = link::exchange(&mut link, coordinator, &cap)?;
     ensure(
         cap["identity"] == other["expected"]

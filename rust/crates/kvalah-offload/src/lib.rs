@@ -354,6 +354,16 @@ impl Workspace {
     }
 }
 
+/// Apply the same built-in secret patterns to an explicit paired prompt. These
+/// previews have no workspace grants, tool execution or attachment resolution.
+pub fn preview_prompt_allowed(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 512
+        && !text.contains(['<', '>', '[', ']'])
+        && !text.chars().any(|c| c.is_control() && c != '\n')
+        && SecretFilter::new(&[]).is_ok_and(|filter| !filter.contains_secret(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,6 +17,8 @@ pub(super) struct Link {
     socket: Pair,
     binding: String,
     contract: String,
+    model: String,
+    generation: u64,
     placement: String,
     seq: u64,
     signer: Ed25519KeyPair,
@@ -38,7 +40,13 @@ fn lengths(prefix: [u8; 12]) -> io::Result<(usize, usize)> {
 }
 
 impl Link {
-    pub(super) fn new(socket: Pair, contract: String, dir: &Path) -> io::Result<Self> {
+    pub(super) fn new(
+        socket: Pair,
+        contract: String,
+        dir: &Path,
+        model: &str,
+        generation: u64,
+    ) -> io::Result<Self> {
         let binding = hash(&socket.binding());
         let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(bad)?;
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(bad)?;
@@ -47,6 +55,8 @@ impl Link {
             socket,
             binding,
             contract,
+            model: model.to_owned(),
+            generation,
             placement: String::new(),
             seq: 0,
             signer,
@@ -95,9 +105,11 @@ impl Link {
             "b" => ("fp32", json!([896, 4])),
             _ => ("bytes", json!([body.len()])),
         };
-        let raw = serde_json::to_vec(&json!({"session":self.binding,"contract":self.contract,
+        let raw = serde_json::to_vec(
+            &json!({"session":self.binding,"contract":self.contract,"model":self.model,"generation":self.generation,
     "placement":self.placement,"sequence":self.seq,"operation":self.seq/2,"field":field,
-    "shape":shape,"dtype":dtype,"bytes":body.len(),"hash":hash(&body),"message":msg}))?;
+    "shape":shape,"dtype":dtype,"bytes":body.len(),"hash":hash(&body),"message":msg}),
+        )?;
         ensure(raw.len() <= META && body.len() <= BODY, "frame too large")?;
         let sig = self.signer.sign(&raw);
         let key = self.signer.public_key().as_ref().to_vec();
@@ -129,6 +141,8 @@ impl Link {
         ensure(
             v["session"] == self.binding
                 && v["contract"] == self.contract
+                && v["model"] == self.model
+                && v["generation"] == self.generation
                 && v["sequence"] == self.seq
                 && v["operation"] == self.seq / 2
                 && v["placement"] == self.placement
@@ -195,6 +209,11 @@ impl Link {
             let name = string(&req, "op")?.to_owned();
             let op = name.as_str();
             let done = op == "finish";
+            let commit = if op == "bulk" && req["action"] == "commit" {
+                Some(num(&req, "mib")?)
+            } else {
+                None
+            };
             progress.check(job, &req, dir)?;
             let result = match op {
                 "clock" => Ok(json!({"time_ns":clock_ns()?})),
@@ -231,6 +250,11 @@ impl Link {
                         } else {
                             save(dir, &key, &entry)?;
                         }
+                    }
+                    if let Some(size) = commit
+                        && res["committed"] == true
+                    {
+                        progress.artifacts.insert(size);
                     }
                     progress.applied(op, &res, job)?;
                     self.send(res)?;
@@ -297,6 +321,7 @@ struct Progress {
     initialized: bool,
     updated: bool,
     clocks: u32,
+    artifacts: std::collections::BTreeSet<u64>,
     operation: String,
 }
 impl Progress {
@@ -311,7 +336,10 @@ impl Progress {
             self.operation = id.to_owned();
         }
         if job.task == "bulk" {
-            return ensure(matches!(op, "bulk" | "finish"), "unexpected bulk operation");
+            return ensure(
+                op == "bulk" || (op == "finish" && self.artifacts.len() == 4),
+                "unexpected bulk operation",
+            );
         }
         let training = job.remote_role() == "train";
         let live = self.started && !self.stopped && self.index < 2;
@@ -401,5 +429,76 @@ impl Progress {
             _ => (),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    fn demo() -> Job {
+        Job {
+            task: "generate".into(),
+            seed: 39017,
+            generation: 7,
+            experiment: "profile".into(),
+            prompt: "short request".into(),
+            limit: 2,
+        }
+    }
+    #[test]
+    fn peer_requires_a_complete_enrolled_history() {
+        let mut p = Progress::default();
+        let job = demo();
+        let dir = Path::new(".");
+        let done = json!({"op":"finish"});
+        let first = json!({"op":"decode","width":3072,"offset":0,"diagnostic":false,"count":2});
+        assert!(p.check(&job, &first, dir).is_err());
+        assert!(p.check(&job, &done, dir).is_err());
+        p.applied("start", &Value::Null, &job).unwrap();
+        let mut forbidden = first.clone();
+        forbidden["diagnostic"] = json!(true);
+        assert!(p.check(&job, &forbidden, dir).is_err());
+        p.check(&job, &first, dir).unwrap();
+        p.applied("decode", &json!({"offset":2,"token":8}), &job)
+            .unwrap();
+        assert!(p.check(&job, &first, dir).is_err());
+        assert!(p.check(&job, &json!({"op":"clear"}), dir).is_err());
+        p.applied("decode", &json!({"offset":3,"token":2}), &job)
+            .unwrap();
+        assert!(
+            p.check(
+                &job,
+                &json!({"op":"decode","width":3072,"offset":3,"diagnostic":false,"count":1}),
+                dir
+            )
+            .is_err()
+        );
+        p.check(&job, &json!({"op":"clear"}), dir).unwrap();
+        p.applied("clear", &Value::Null, &job).unwrap();
+        assert!(p.check(&job, &done, dir).is_err());
+    }
+    #[test]
+    fn lost_ack_requires_a_prepared_record() {
+        let mut p = Progress {
+            started: true,
+            ..Default::default()
+        };
+        let job = Job {
+            task: "train".into(),
+            ..demo()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "a".repeat(64);
+        let sub = "b".repeat(64);
+        let q = json!({"op":"ack","operation":id,"submission":sub,"round":0});
+        assert!(p.check(&job, &q, tmp.path()).is_err());
+        save(tmp.path(), &format!("prepared-0-{sub}.json"), &q).unwrap();
+        p.check(&job, &q, tmp.path()).unwrap();
+        p.applied("ack", &q, &job).unwrap();
+        assert!(p.check(&job, &q, tmp.path()).is_err());
+        assert!(
+            p.check(&job, &json!({"op":"step","step":0}), tmp.path())
+                .is_err()
+        );
     }
 }

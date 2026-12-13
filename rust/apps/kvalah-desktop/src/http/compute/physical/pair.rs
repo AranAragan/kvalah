@@ -177,7 +177,7 @@ impl Node for Local<'_> {
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
     enabled(path)?;
     let d = Directory::open(path).map_err(io::Error::other)?;
-    let cfg: Enrollment = serde_json::from_slice(&required(&d, "pair.json")?)?;
+    let mut cfg: Enrollment = serde_json::from_slice(&required(&d, "pair.json")?)?;
     cfg.job.validate()?;
     if mode == "--pair-proof" || mode == "--pair-revoke" {
         if !args.is_empty() || cfg.job.task != "reason" {
@@ -193,7 +193,19 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         println!("{report}");
         return Ok(());
     }
-    if mode != "--pair-run" {
+    if mode == "--pair-chat" {
+        if cfg.job.task != "generate" || !cfg.coordinator {
+            return Err(invalid());
+        }
+        let mut prompt = String::new();
+        io::stdin().take(513).read_to_string(&mut prompt)?;
+        cfg.job.prompt = prompt;
+        cfg.job.validate()?;
+    }
+    if !kvalah_offload::preview_prompt_allowed(&cfg.job.prompt) {
+        return Err(invalid());
+    }
+    if mode != "--pair-run" && mode != "--pair-chat" {
         let [role, cut] = args.as_slice() else {
             return Err(invalid());
         };

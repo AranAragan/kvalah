@@ -281,6 +281,7 @@ async fn main() -> io::Result<()> {
         if mode == "--pair-proof"
             || mode == "--pair-revoke"
             || mode == "--pair-run"
+            || mode == "--pair-chat"
             || mode == "--pair-guardian"
             || mode == "--pair-compute"
         {
