@@ -29,9 +29,13 @@ const read=async(proc,type,check)=>{
 };
 if(local)mkdirSync(dir);
 emit({event:'binary',sha256:createHash('sha256').update(readFileSync(bin)).digest('hex')});
-let ready,reply,workerResult,originResult;
+let ready,reply,workerResult,originResult,denied;
 if(local){
  const w=run(direct?'origin-synthetic':'worker-synthetic',source,file('bootstrap.json'));
+ const pem=execFileSync(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=Kvalah-Client','-keyout','-','-outform','DER','-out',file('client.der')],{timeout:5000,windowsHide:true,stdio:['ignore','pipe','ignore']});
+ const bytes=createPrivateKey(pem).export({format:'der',type:'pkcs8'});
+ const framed=Buffer.concat([frame(readFileSync(file('client.der'))),frame(bytes)]);
+ w.stdin.end(framed,()=>framed.fill(0));pem.fill(0);bytes.fill(0);
  const terminal=once(w,'exit');
  workerResult=Promise.all([terminal,read(w,direct?'origin':'worker',v=>{
     if(v.event===(direct?'issuer':'ready'))ready=v;
@@ -48,9 +52,14 @@ else{
  assert(!existsSync(file('bootstrap.json'))&&!existsSync(file('cert.der')));
  const privatePem=execFileSync(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=Kvalah-Lab','-keyout','-','-outform','DER','-out',file('cert.der')],{timeout:5000,windowsHide:true,stdio:['ignore','pipe','ignore']});
  const der=createPrivateKey(privatePem).export({format:'der',type:'pkcs8'});
- const s=run(direct?'listen-synthetic':'serve-synthetic',source,peer,ready.spki,ready.policy??'');
+ assert.match(ready.clientPin,/^[a-f0-9]{64}$/);
+ const s=run(direct?'listen-synthetic':'serve-synthetic',source,peer,ready.spki,ready.policy??'',ready.clientPin);
  const terminal=once(s,'exit');
  const listen=read(s,direct?'worker':'origin',v=>{
+    if(v.event==='denied'){
+      denied=v.denial;
+      if(local)writeFileSync(file('bootstrap.json'),JSON.stringify({blocked:true}),{flag:'wx'});
+    }
     if(v.event==='enroll'){
       const {pin,spki,endpoint}=v;
       writeFileSync(file('bootstrap.part'),JSON.stringify({pin,spki,endpoint}),{flag:'wx'});
@@ -61,7 +70,8 @@ else{
  s.stdin.end(Buffer.concat([frame(readFileSync(file('cert.der'))),frame(der)]));
  privatePem.fill(0);der.fill(0);
  await Promise.all([terminal,listen,workerResult]);
- if(direct){assert(originResult?.acknowledged); if(local){assert.equal(reply?.commits,1);assert.equal(reply.duplicates,1);}}else{
+ if(denied){emit({status:'BLOCKED',denial:denied});process.exitCode=2;}
+ else if(direct){assert(originResult?.acknowledged); if(local){assert.equal(reply?.commits,1);assert.equal(reply.duplicates,1);}}else{
  assert.equal(originResult?.commits,1);
  assert.equal(originResult.duplicates,1);
  if(local)assert(reply?.released);

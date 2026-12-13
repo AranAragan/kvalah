@@ -109,6 +109,26 @@ fn sample(stamp: u64) -> std::io::Result<Sensors> {
         ..Default::default()
     })
 }
+fn outbound(endpoint: &str, pin: &str, ip: Ipv4Addr, cert: Vec<u8>, key: Vec<u8>) -> Arc<Client> {
+    if ip.is_loopback() {
+        assert!(endpoint.starts_with("https://127.0.0.1:"))
+    }
+    Client::new_mutual(
+        endpoint,
+        pin,
+        opts(),
+        (!ip.is_loopback()).then_some(ip),
+        cert.into(),
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+    )
+    .unwrap()
+}
+fn unavailable() -> hyper::Response<bytes::Bytes> {
+    hyper::Response::builder()
+        .status(503)
+        .body(bytes::Bytes::new())
+        .unwrap()
+}
 async fn main_lab() {
     let args: Vec<_> = std::env::args().collect();
     let key = SignerId::new(SigningKey::from_bytes(&entropy())).unwrap();
@@ -125,13 +145,16 @@ async fn main_lab() {
     let stop = CancellationToken::new();
 
     if args[1] == "origin-synthetic" {
-        event(json!({"event":"issuer","spki":pk}));
+        let (client, client_key) = (frame(), frame());
+        event(json!({"event":"issuer","spki":pk,"clientPin":sha256(&client).to_string()}));
         let path = std::path::Path::new(&args[3]);
         while !path.exists() && at.elapsed() < Duration::from_secs(100) {
             tokio::time::sleep(Duration::from_millis(200)).await
         }
-        let meta = fs::symlink_metadata(path).unwrap();
-        assert!(meta.is_file() && meta.len() < 1024);
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() < 1024) {
+            event(json!({"event":"bootstrap_unavailable"}));
+            return;
+        }
         let Some(config) = fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -139,16 +162,14 @@ async fn main_lab() {
             event(json!({"event":"invalid_enrollment"}));
             return;
         };
+        if config["blocked"] == true {
+            event(json!({"event":"peer_unavailable"}));
+            return;
+        }
         let wk = PublicIdentity::from_spki_b64(config["spki"].as_str().unwrap()).unwrap();
         let endpoint = config["endpoint"].as_str().unwrap();
         let pin = config["pin"].as_str().unwrap();
-        let cl = if ip.is_loopback() {
-            assert!(endpoint.starts_with("https://127.0.0.1:"));
-            Client::new(endpoint, pin, opts())
-        } else {
-            Client::new_private_lan(endpoint, pin, opts(), ip)
-        }
-        .unwrap();
+        let cl = outbound(endpoint, pin, ip, client, client_key);
         let peer = Peer::new(cl, stop);
         let send = Instant::now();
         let cap = peer.direct_offer(key.identity(), &wk, now).await.unwrap();
@@ -226,19 +247,32 @@ async fn main_lab() {
         let cert = frame();
         let pin = sha256(&cert).to_string();
         let key_tls = rustls::pki_types::PrivatePkcs8KeyDer::from(frame()).into();
-        let server = if ip.is_loopback() && peer.is_loopback() {
-            LocalServer::new(bind, cert.into(), key_tls, opts())
-        } else {
-            LocalServer::new_private_lan(bind, cert.into(), key_tls, opts(), vec![peer])
-        }
-        .unwrap();
-        let pair = Arc::new(Mutex::new((governor, journal, false)));
+        let client_pin = kvalah_transport::parse_certificate_pin(&args[6]).unwrap();
+        let binding = Enrollment::new(&origin, client_pin, stop.clone());
+        let server =
+            LocalServer::new_mutual(bind, cert.into(), key_tls, opts(), peer, client_pin).unwrap();
+        let key = Arc::new(key);
+        let workspace = Arc::new(workspace);
+        let control = Arc::new(Mutex::new(
+            Journal::new(Connection::open(&dbfile).unwrap()).unwrap(),
+        ));
+        let pair = Arc::new(Mutex::new(Some((governor, journal))));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
         let cloned = pair.clone();
         let close = stop.clone();
         let run=tokio::spawn(server.serve(move|req|{
+            let (key,origin,local,workspace,control,slot,done,enrollment,dbfile,policy)=(key.clone(),origin.clone(),local.clone(),workspace.clone(),control.clone(),cloned.clone(),done.clone(),binding.clone(),dbfile.clone(),policy.clone());
+            async move {
+            tokio::task::spawn_blocking(move||{
             let begin=Instant::now();
-            let mut lock=cloned.lock().unwrap();
-            let (governor,journal,finished)=&mut *lock;
+            if is_stop(&req){
+                let Ok(mut second)=control.try_lock() else{return unavailable()};
+                let mut w=Worker{signer:&key,origin:&origin,local,store:&mut second};
+                return serve_stop(&mut w,req,&enrollment,now());
+            }
+            let Some(mut active)=slot.lock().unwrap().take() else{return unavailable()};
+            let (governor,journal)=&mut active;
             let measured=now();
             let sensors=sample(measured).unwrap();
             governor.set_sensors(sensors.clone());
@@ -282,14 +316,18 @@ async fn main_lab() {
             let mut host=Host{governor,device:&d,workspace:&workspace,clock:&||moment(at),control:&local_scope};
             let size=req.body().len();
             let stage=match req.uri().path().rsplit('/').next(){Some("offer")=>"offer",Some("execute")=>"execute",Some("reconcile")=>"reconcile",Some("ack")=>"ack",_=>"other"};
-            let resp=serve_direct(&mut worker,req,&mut host,true);
-            if stage=="ack"&&resp.status()==200{*finished=true;}
+            let resp=serve_direct(&mut worker,req,&mut host,&enrollment);
+            if stage=="ack"&&resp.status()==200{done.store(true,std::sync::atomic::Ordering::Release);}
             event(json!({"event":"worker","stage":stage,"ms":now(),"status":resp.status().as_u16(),"idle":sensors.idle_s,"onBattery":sensors.on_battery,"ram":sensors.ram_available_bytes,"admission":decision.run,"reason":decision.reason,"bytes":size,"handlingUs":begin.elapsed().as_micros(),"busy":governor.resources_held()}));
-            async move{resp}
+            // A panic leaves the slot empty and the journal fenced.
+            *slot.lock().unwrap()=Some(active);
+            resp
+            }).await.unwrap_or_else(|_|unavailable())
+            }
         },close));
         event(json!({"event":"enroll","pin":pin,"spki":pk,"endpoint":format!("https://{addr}")}));
         while at.elapsed() < Duration::from_secs(82)
-            && !pair.lock().unwrap().2
+            && !finished.load(std::sync::atomic::Ordering::Acquire)
             && !run.is_finished()
         {
             tokio::time::sleep(Duration::from_millis(180)).await
@@ -297,7 +335,9 @@ async fn main_lab() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         stop.cancel();
         run.await.unwrap().unwrap();
-        event(json!({"event":"worker_done","acknowledged":pair.lock().unwrap().2}));
+        event(
+            json!({"event":"worker_done","acknowledged":finished.load(std::sync::atomic::Ordering::Acquire)}),
+        );
         return;
     }
     if args[1] == "serve-synthetic" {
@@ -310,12 +350,10 @@ async fn main_lab() {
         let cert = frame();
         let pin = sha256(&cert).to_string();
         let key_tls = rustls::pki_types::PrivatePkcs8KeyDer::from(frame()).into();
-        let server = if ip.is_loopback() && peer.is_loopback() {
-            LocalServer::new(bind, cert.into(), key_tls, opts())
-        } else {
-            LocalServer::new_private_lan(bind, cert.into(), key_tls, opts(), vec![peer])
-        }
-        .unwrap();
+        let client_pin = kvalah_transport::parse_certificate_pin(&args[6]).unwrap();
+        let binding = Enrollment::new(&wk, client_pin, stop.clone());
+        let server =
+            LocalServer::new_mutual(bind, cert.into(), key_tls, opts(), peer, client_pin).unwrap();
         let prep = Instant::now();
         let packet = format!("Synthetic QA row {}\n", random()).repeat(256);
         let expected = sha256(packet.as_bytes()).to_string();
@@ -345,11 +383,11 @@ async fn main_lab() {
         let serve = slot.clone();
         let close = stop.clone();
         let run=tokio::spawn(server.serve(move|req|{
-       let slot=serve.clone();async move{
+       let slot=serve.clone();let binding=binding.clone();async move{
            let started=Instant::now();let size=req.body().len();
            let path=req.uri().path().chars().filter(|ch|ch.is_ascii_alphanumeric()||*ch=='/').take(40).collect::<String>();
            let mut guard=slot.lock().unwrap();
-           let resp=guard.handle(req,now(),true);
+           let resp=guard.handle(req,now(),&binding);
            event(json!({"event":"request","path":path,"requestBytes":size,"responseBytes":resp.body().len(),"status":resp.status().as_u16(),"handlingUs":started.elapsed().as_micros(),"commits":guard.commits,"duplicates":guard.duplicates}));
            resp
        }
@@ -371,6 +409,7 @@ async fn main_lab() {
         return;
     }
     assert_eq!(args[1], "worker-synthetic");
+    let (client, client_key) = (frame(), frame());
     let policy = Policy {
         pause_on_games: kvalah_platform::game_supported(),
         ..Policy::default()
@@ -383,7 +422,7 @@ async fn main_lab() {
     governor.set_sensors(before.clone());
     let decision = governor.observe_admission(moment(at));
     event(
-        json!({"event":"ready","spki":pk,"policy":policy_digest,"idle":before.idle_s,"battery":before.on_battery,"memory":before.ram_available_bytes,"admission":decision.run,"denial":decision.reason}),
+        json!({"event":"ready","spki":pk,"clientPin":sha256(&client).to_string(),"policy":policy_digest,"idle":before.idle_s,"battery":before.on_battery,"memory":before.ram_available_bytes,"admission":decision.run,"denial":decision.reason}),
     );
     if !decision.run {
         return;
@@ -392,8 +431,10 @@ async fn main_lab() {
     while !path.exists() && at.elapsed() < Duration::from_secs(100) {
         tokio::time::sleep(Duration::from_millis(200)).await
     }
-    let meta = fs::symlink_metadata(path).unwrap();
-    assert!(meta.is_file() && meta.len() < 1024);
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() < 1024) {
+        event(json!({"event":"bootstrap_unavailable"}));
+        return;
+    }
     let Some(config) = fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -404,13 +445,7 @@ async fn main_lab() {
     let origin = PublicIdentity::from_spki_b64(config["spki"].as_str().unwrap()).unwrap();
     let endpoint = config["endpoint"].as_str().unwrap();
     let pin = config["pin"].as_str().unwrap();
-    let cl = if ip.is_loopback() {
-        assert!(endpoint.starts_with("https://127.0.0.1:"));
-        Client::new(endpoint, pin, opts())
-    } else {
-        Client::new_private_lan(endpoint, pin, opts(), ip)
-    }
-    .unwrap();
+    let cl = outbound(endpoint, pin, ip, client, client_key);
     let peer = Peer::new(cl, stop);
     let send = Instant::now();
     governor.set_sensors(sample(now()).unwrap());
@@ -438,15 +473,17 @@ async fn main_lab() {
         local: local.clone(),
         store: &mut journal,
     };
-    let pending = match w.receive_once(wire,now()).unwrap(){
-        Redelivery::New(p)=>*p,
-        Redelivery::Receipt(r)=>{
-            let ack=peer.deliver(&r).await.unwrap();
-            w.acknowledge(wire,&ack).unwrap();
-            event(json!({"event":"reconciled_without_execution"}));return;
+    let pending = match w.receive_once(wire, now()).unwrap() {
+        Redelivery::New(p) => *p,
+        Redelivery::Receipt(r) => {
+            let ack = peer.deliver(&r).await.unwrap();
+            w.acknowledge(wire, &ack).unwrap();
+            event(json!({"event":"reconciled_without_execution"}));
+            return;
         }
-        Redelivery::Existing(state)=>{
-            event(json!({"event":"existing","state":state}));return;
+        Redelivery::Existing(state) => {
+            event(json!({"event":"existing","state":state}));
+            return;
         }
     };
     if let Some(cancel) = peer.cancellation(wire).await.unwrap() {

@@ -121,8 +121,19 @@ fn challenge_binds_capability_slot_and_revocation() {
     let cap = l.cap.clone();
     let mut slot =
         channel::Slot::open(l.origin, worker, task, db(&l.dir, "channel"), now().wall_ms).unwrap();
+    let binding = channel::Enrollment::new(
+        l.worker.identity(),
+        [1; 32],
+        kvalah_transport::CancellationToken::new(),
+    );
+    for route in ["challenge", "claim", "cancel", "receipt"] {
+        let req = Request::post(format!("/v2/offload/1/{route}"))
+            .body(bytes::Bytes::new())
+            .unwrap();
+        assert_eq!(slot.handle(req, 100000, &binding).status(), 403);
+    }
     let mut post = |path: &str, data: Vec<u8>, enrolled| {
-        slot.handle(
+        slot.dispatch(
             Request::post(format!("/v2/offload/1/{path}"))
                 .body(data.into())
                 .unwrap(),
@@ -150,7 +161,7 @@ fn challenge_binds_capability_slot_and_revocation() {
     assert_eq!(post("claim", fresh, true).status(), 200);
     slot.revoke().unwrap();
     assert_eq!(
-        slot.handle(
+        slot.dispatch(
             Request::post("/v2/offload/1/challenge")
                 .body(bytes::Bytes::new())
                 .unwrap(),
@@ -349,7 +360,7 @@ fn direct_enrollment_snapshot_and_replay() {
         clock: &now,
     };
     let mut send = |route: &str, body: Vec<u8>, approved| {
-        channel::serve_direct(
+        channel::dispatch(
             &mut worker,
             hyper::Request::post(format!("/v2/offload/1/direct/{route}"))
                 .body(body.into())
@@ -604,7 +615,26 @@ fn cancellation_before_and_during_hash_duplicate_cancel_and_wrong_generation() {
                     peer.store.state(a.wire()).unwrap().as_deref(),
                     Some("running")
                 );
-                peer.cancel(a.wire(), &action, 100000).unwrap();
+                let frame = || {
+                    let mut bytes = (a.wire().len() as u32).to_be_bytes().to_vec();
+                    bytes.extend_from_slice(a.wire());
+                    bytes.extend_from_slice(&action);
+                    hyper::Request::post("/v2/offload/1/direct/cancel")
+                        .body(bytes::Bytes::from(bytes))
+                        .unwrap()
+                };
+                assert_eq!(
+                    channel::stop_dispatch(&mut peer, frame(), false, 100000).status(),
+                    403
+                );
+                assert_eq!(
+                    channel::stop_dispatch(&mut peer, frame(), true, 100000).status(),
+                    200
+                );
+                assert_eq!(
+                    peer.store.state(a.wire()).unwrap().as_deref(),
+                    Some("cancelling")
+                );
                 hit.set(true);
             }
             now()

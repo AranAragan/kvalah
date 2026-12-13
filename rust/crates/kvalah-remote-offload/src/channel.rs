@@ -7,6 +7,34 @@ use hyper::{Method, Request, Response};
 use kvalah_transport::{CancellationToken, Channel, Client, RequestBody};
 use std::sync::Arc;
 
+/// Locally enrolled pair. Both pins come from the trusted bootstrap, never
+/// from a request. Stop the listener and revoke this handle before rotation.
+#[derive(Clone)]
+pub struct Enrollment {
+    signer: String,
+    leaf: [u8; 32],
+    revoked: CancellationToken,
+}
+impl Enrollment {
+    pub fn new(identity: &PublicIdentity, leaf: [u8; 32], revoked: CancellationToken) -> Self {
+        Self {
+            signer: key_id(identity),
+            leaf,
+            revoked,
+        }
+    }
+    pub fn revoke(&self) {
+        self.revoked.cancel()
+    }
+    pub fn allows(&self, req: &Request<Bytes>, identity: &PublicIdentity) -> bool {
+        !self.revoked.is_cancelled()
+            && self.signer == key_id(identity)
+            && req
+                .extensions()
+                .get::<kvalah_transport::server::VerifiedClient>()
+                .is_some_and(|p| p.matches(&self.leaf))
+    }
+}
 const CHALLENGE: &str = "/v2/offload/1/challenge";
 const CLAIM: &str = "/v2/offload/1/claim";
 const POLL: &str = "/v2/offload/1/cancel";
@@ -145,6 +173,50 @@ fn direct(
 /// Mount only on an explicitly enabled, peer-restricted TLS listener. The
 /// caller supplies a current enrollment decision and its existing local Host.
 pub fn serve_direct(
+    worker: &mut Worker<'_>,
+    req: Request<Bytes>,
+    host: &mut Host<'_>,
+    binding: &Enrollment,
+) -> Response<Bytes> {
+    let allowed = binding.allows(&req, worker.origin);
+    dispatch(worker, req, host, allowed)
+}
+
+pub fn is_stop(req: &Request<Bytes>) -> bool {
+    req.uri().path() == STOP
+}
+
+pub fn serve_stop(
+    worker: &mut Worker<'_>,
+    req: Request<Bytes>,
+    binding: &Enrollment,
+    now: u64,
+) -> Response<Bytes> {
+    let allowed = binding.allows(&req, worker.origin);
+    stop_dispatch(worker, req, allowed, now)
+}
+pub(super) fn stop_dispatch(
+    worker: &mut Worker<'_>,
+    req: Request<Bytes>,
+    allowed: bool,
+    now: u64,
+) -> Response<Bytes> {
+    let ok = allowed
+        && is_stop(&req)
+        && req.method() == Method::POST
+        && req.uri().authority().is_none()
+        && req.uri().query().is_none()
+        && req.body().len() <= MAX_FRAME * 2 + 4
+        && split(req.body()).is_ok_and(|d| {
+            d.input.len() <= MAX_FRAME && worker.cancel(&d.assignment, &d.input, now).is_ok()
+        });
+    Response::builder()
+        .status(if ok { 200 } else { 403 })
+        .header("cache-control", "no-store")
+        .body(Bytes::new())
+        .unwrap_or_default()
+}
+pub(super) fn dispatch(
     worker: &mut Worker<'_>,
     req: Request<Bytes>,
     host: &mut Host<'_>,
@@ -322,7 +394,21 @@ impl Slot {
             _ => Err(Denied),
         }
     }
-    pub fn handle(&mut self, req: Request<Bytes>, now: u64, enrolled: bool) -> Response<Bytes> {
+    pub fn handle(
+        &mut self,
+        req: Request<Bytes>,
+        now: u64,
+        binding: &Enrollment,
+    ) -> Response<Bytes> {
+        let allowed = binding.allows(&req, &self.worker);
+        self.dispatch(req, now, allowed)
+    }
+    pub(super) fn dispatch(
+        &mut self,
+        req: Request<Bytes>,
+        now: u64,
+        enrolled: bool,
+    ) -> Response<Bytes> {
         let result = if enrolled
             && req.method() == Method::POST
             && req.uri().query().is_none()
@@ -353,6 +439,9 @@ impl Peer {
         Self { client, stop }
     }
     async fn post(&self, path: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        if !self.client.uses_client_identity() {
+            return Err(Denied);
+        }
         if self.stop.is_cancelled() {
             return Err(Cancelled);
         }

@@ -99,15 +99,13 @@ struct CoordinatorIdentity {
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for CoordinatorIdentity {
-    fn verify_server_cert(
+impl CoordinatorIdentity {
+    fn check_leaf(
         &self,
         leaf: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
         now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
+        client: bool,
+    ) -> Result<(), Error> {
         // The enrolled SHA-256 of the actual leaf is Kvalah's endpoint identity,
         // including LAN IP changes. It is never obtained from an unauthenticated request.
         if Sha256::digest(leaf.as_ref()).as_slice() != self.fingerprint {
@@ -152,7 +150,13 @@ impl ServerCertVerifier for CoordinatorIdentity {
         if cert
             .extended_key_usage()
             .map_err(|_| bad())?
-            .is_some_and(|eku| !eku.value.server_auth && !eku.value.any)
+            .is_some_and(|eku| {
+                !(if client {
+                    eku.value.client_auth
+                } else {
+                    eku.value.server_auth
+                }) && !eku.value.any
+            })
             || cert
                 .key_usage()
                 .map_err(|_| bad())?
@@ -164,6 +168,69 @@ impl ServerCertVerifier for CoordinatorIdentity {
         // A public-web end-entity chain verifier rejects that enrolled format.
         cert.verify_signature(None)
             .map_err(|_| Error::InvalidCertificate(CertificateError::BadSignature))?;
+        Ok(())
+    }
+}
+
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+pub(crate) fn enrolled_client(
+    pin: [u8; 32],
+    provider: Arc<CryptoProvider>,
+) -> Arc<dyn ClientCertVerifier> {
+    Arc::new(CoordinatorIdentity {
+        fingerprint: pin,
+        provider,
+    })
+}
+impl ClientCertVerifier for CoordinatorIdentity {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn verify_client_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if !chain.is_empty() {
+            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
+        }
+        self.check_leaf(leaf, now, true)?;
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ServerCertVerifier::verify_tls12_signature(self, msg, cert, sig)
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        sig: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ServerCertVerifier::verify_tls13_signature(self, msg, cert, sig)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ServerCertVerifier::supported_verify_schemes(self)
+    }
+}
+impl ServerCertVerifier for CoordinatorIdentity {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.check_leaf(leaf, now, false)?;
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -220,6 +287,10 @@ pub fn parse_certificate_pin(fingerprint: &str) -> Result<[u8; 32], TransportErr
 pub(crate) fn client_config(
     fingerprint: &str,
     mode: KeyExchange,
+    identity: Option<(
+        CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
 ) -> Result<Arc<ClientConfig>, TransportError> {
     let pin = parse_certificate_pin(fingerprint)?;
     let provider = provider(mode);
@@ -230,7 +301,12 @@ pub(crate) fn client_config(
         .with_custom_certificate_verifier(Arc::new(CoordinatorIdentity {
             fingerprint: pin,
             provider,
-        }))
-        .with_no_client_auth();
+        }));
+    let config = match identity {
+        None => config.with_no_client_auth(),
+        Some((cert, key)) => config
+            .with_client_auth_cert(vec![cert], key)
+            .map_err(|_| TransportError::local(Diagnostic::TlsError))?,
+    };
     Ok(Arc::new(config))
 }

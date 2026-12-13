@@ -281,6 +281,7 @@ pub struct Client {
     authority: String,
     port: u16,
     connector: TlsConnector,
+    mutual: bool,
     key_exchange: crate::tls::KeyExchange,
     limits: Limits,
     control: Pool,
@@ -310,7 +311,7 @@ impl Client {
         limits: Limits,
         traffic: Option<TrafficController>,
     ) -> Result<Arc<Self>, TransportError> {
-        Self::configured(endpoint, pin, limits, traffic, None)
+        Self::configured(endpoint, pin, limits, traffic, None, None)
     }
 
     /// Select the source address of this socket only. No route or interface
@@ -321,15 +322,33 @@ impl Client {
         limits: Limits,
         source: Ipv4Addr,
     ) -> Result<Arc<Self>, TransportError> {
-        Self::configured(endpoint, pin, limits, None, Some(source))
+        Self::configured(endpoint, pin, limits, None, Some(source), None)
     }
 
+    /// A separate client and pool for this local leaf and enrolled server pin.
+    pub fn new_mutual(
+        endpoint: &str,
+        pin: &str,
+        limits: Limits,
+        local: Option<Ipv4Addr>,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::configured(endpoint, pin, limits, None, local, Some((cert, key)))
+    }
+    pub fn uses_client_identity(&self) -> bool {
+        self.mutual
+    }
     fn configured(
         endpoint: &str,
         pin: &str,
         limits: Limits,
         traffic: Option<TrafficController>,
         local: Option<Ipv4Addr>,
+        identity: Option<(
+            rustls::pki_types::CertificateDer<'static>,
+            rustls::pki_types::PrivateKeyDer<'static>,
+        )>,
     ) -> Result<Arc<Self>, TransportError> {
         limits.validate()?;
         let url = url::Url::parse(endpoint).map_err(|_| TransportError::schema())?;
@@ -357,7 +376,8 @@ impl Client {
             port: url
                 .port_or_known_default()
                 .ok_or_else(TransportError::schema)?,
-            connector: TlsConnector::from(client_config(pin, key_exchange)?),
+            mutual: identity.is_some(),
+            connector: TlsConnector::from(client_config(pin, key_exchange, identity)?),
             key_exchange,
             limits,
             control: Pool::new(4, 2),

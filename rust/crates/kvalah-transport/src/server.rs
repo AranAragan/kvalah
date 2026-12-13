@@ -159,7 +159,55 @@ impl Drop for BodyTrace {
     }
 }
 
+/// Only the TLS acceptor inserts this extension, after verifying the pinned
+/// client certificate and handshake signature. No deserialization from headers.
+#[derive(Clone)]
+pub struct VerifiedClient {
+    fingerprint: [u8; 32],
+    validity: (i64, i64),
+}
+impl VerifiedClient {
+    pub fn matches(&self, pin: &[u8; 32]) -> bool {
+        let Ok(now) = i64::try_from(rustls::pki_types::UnixTime::now().as_secs()) else {
+            return false;
+        };
+        &self.fingerprint == pin && (self.validity.0..=self.validity.1).contains(&now)
+    }
+    fn checked(leaf: &CertificateDer<'_>) -> Option<Self> {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        let (_, cert) = X509Certificate::from_der(leaf.as_ref()).ok()?;
+        Some(Self {
+            fingerprint: Sha256::digest(leaf.as_ref()).into(),
+            validity: (
+                cert.validity().not_before.timestamp(),
+                cert.validity().not_after.timestamp(),
+            ),
+        })
+    }
+}
 impl LocalServer {
+    /// Bind one pre-enrolled client certificate to one restricted listener.
+    pub fn new_mutual(
+        listener: TcpListener,
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        limits: Limits,
+        source: Ipv4Addr,
+        client_pin: [u8; 32],
+    ) -> Result<Self, TransportError> {
+        let ip = listener
+            .local_addr()
+            .map_err(|_| TransportError::schema())?
+            .ip();
+        let access = match ip {
+            IpAddr::V4(ip) if ip.is_loopback() && source.is_loopback() => Access::Loopback,
+            IpAddr::V4(ip) if ip.is_private() && source.is_private() && ip != source => {
+                Access::Peers(vec![source])
+            }
+            _ => return Err(TransportError::schema()),
+        };
+        Self::build(listener, cert, key, limits, access, Some(client_pin))
+    }
     pub fn new(
         listener: TcpListener,
         cert: CertificateDer<'static>,
@@ -169,7 +217,7 @@ impl LocalServer {
         if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
             return Err(TransportError::schema());
         }
-        Self::build(listener, cert, key, limits, Access::Loopback)
+        Self::build(listener, cert, key, limits, Access::Loopback, None)
     }
 
     /// Bind a product handler to one private LAN address and an explicit list
@@ -190,7 +238,7 @@ impl LocalServer {
         {
             return Err(TransportError::schema());
         }
-        Self::build(listener, cert, key, limits, Access::Peers(sources))
+        Self::build(listener, cert, key, limits, Access::Peers(sources), None)
     }
 
     /// The Coordinator authenticates device identity independently of source
@@ -207,8 +255,15 @@ impl LocalServer {
         {
             return Err(TransportError::schema());
         }
-        Self::build(listener, cert, key, limits, Access::PrivateCoordinator)
-            .map(|server| server.with_traffic(TrafficController::automatic()))
+        Self::build(
+            listener,
+            cert,
+            key,
+            limits,
+            Access::PrivateCoordinator,
+            None,
+        )
+        .map(|server| server.with_traffic(TrafficController::automatic()))
     }
 
     fn build(
@@ -217,14 +272,22 @@ impl LocalServer {
         key: PrivateKeyDer<'static>,
         limits: Limits,
         access: Access,
+        pin: Option<[u8; 32]>,
     ) -> Result<Self, TransportError> {
         limits.validate()?;
         let certificate_digest = Sha256::digest(cert.as_ref()).into();
         let key_exchange = crate::tls::KeyExchange::configured()?;
         let config = ServerConfig::builder_with_provider(provider(key_exchange))
             .with_protocol_versions(key_exchange.versions())
-            .map_err(|_| TransportError::local(Diagnostic::TlsError))?
-            .with_no_client_auth()
+            .map_err(|_| TransportError::local(Diagnostic::TlsError))?;
+        let config = match pin {
+            None => config.with_no_client_auth(),
+            Some(pin) => config.with_client_cert_verifier(crate::tls::enrolled_client(
+                pin,
+                provider(key_exchange),
+            )),
+        };
+        let config = config
             .with_single_cert(vec![cert], key)
             .map_err(|_| TransportError::local(Diagnostic::TlsError))?;
         Ok(Self {
@@ -355,6 +418,7 @@ impl LocalServer {
                         let start = Instant::now();
                         let Ok(Ok(stream))=timeout(lim.handshake,tls.accept(socket)).await else{return;};
                         if key_exchange.check(stream.get_ref().1,"server",start.elapsed()).is_err() { return; }
+                        let client=stream.get_ref().1.peer_certificates().and_then(|c|c.first()).and_then(VerifiedClient::checked);
                         let last_request = profile.then(|| Arc::new(Mutex::new(None)));
                         let trace = last_request.clone();
                         let mut options=http1::Builder::new();
@@ -364,7 +428,8 @@ impl LocalServer {
                         };
                         let data_grace = timer.after_data.clone();
                         options.max_headers(lim.max_headers).max_buf_size(lim.header_bytes).timer(timer.clone()).header_read_timeout(header_timeout);
-                        let svc=service_fn(move|req:Request<hyper::body::Incoming>| {
+                        let svc=service_fn(move|mut req:Request<hyper::body::Incoming>| {
+                            if let Some(peer)=&client { req.extensions_mut().insert(peer.clone()); }
                             let handler=handler.clone();let limits=lim.clone();let slots=slots.clone();
                             let data_grace = data_grace.clone();
                             data_grace.store(false, Ordering::Relaxed);

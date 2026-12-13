@@ -361,3 +361,7 @@ Bound edit listener rebind attempts and request shutdown on exhaustion. Next ste
 ### 03.6 · K05-06
 
 Preserve replay barriers on journal rotation and reissue lost CLAIM safely. Next step is to check direct cancellation across a second connection without waiting for execution.
+
+### 03.6 · K07-08
+
+Require mutually pinned lab TLS and isolate signed cancellation from hashing. Next step is to run both lab directions on the frozen commit and keep production listener absent.
