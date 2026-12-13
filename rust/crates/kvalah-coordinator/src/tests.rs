@@ -4,7 +4,7 @@ use ed25519_dalek::pkcs8::EncodePrivateKey;
 use http::{Request, StatusCode};
 use kvalah_storage::Backend;
 
-fn identity() -> LabIdentity {
+pub(super) fn identity() -> LabIdentity {
     let pair = SigningKey::from_bytes(&[17; 32]);
     let seed = pair.to_pkcs8_der().unwrap();
     LabIdentity::from_pkcs8(
