@@ -518,7 +518,7 @@ mod tests {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[tokio::test(flavor = "current_thread")]
 async fn client_refuses_each_exposed_endpoint_component() {
     use std::os::unix::fs::PermissionsExt;
