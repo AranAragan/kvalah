@@ -4,6 +4,7 @@ use crate::{Control, Workspace, operations::hex_digest, scope::Budget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+pub mod relations;
 type Result<T> = std::result::Result<T, Rejection>;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize)]
