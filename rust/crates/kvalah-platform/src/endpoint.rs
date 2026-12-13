@@ -57,7 +57,15 @@ mod native {
         }
 
         pub async fn accept(&mut self) -> io::Result<SharedServerStream> {
-            self.listener.accept().await.map(|(stream, _)| stream)
+            loop {
+                let (stream, _) = self.listener.accept().await?;
+                // SAFETY: geteuid has no arguments or preconditions. Check
+                // the connected peer independently of filesystem modes.
+                let uid = unsafe { libc::geteuid() };
+                if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+                    return Ok(stream);
+                }
+            }
         }
     }
 
@@ -508,4 +516,23 @@ mod tests {
             .unwrap();
         assert_eq!(&received, b"state");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn client_refuses_each_exposed_endpoint_component() {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = SharedListener::bind().unwrap();
+    let path = &listener.path;
+    let parent = path.parent().unwrap();
+    for (p, original) in [(parent, 0o700), (path.as_path(), 0o600)] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(original | 0o040)).unwrap();
+        let result = connect_shared(path).await;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(original)).unwrap();
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    connect_shared(path).await.unwrap();
 }

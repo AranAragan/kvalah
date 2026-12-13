@@ -748,3 +748,153 @@ fn expired_queued_task_is_fenced_and_unavailable_peer_is_not_eligible() {
     );
     assert!(Assignment::issue(&l.origin, l.export(), grant(), cap, 100000).is_err());
 }
+
+#[test]
+fn lost_ack_after_new_generation_recovers_without_a_second_effect() {
+    let mut l = Lab::new();
+    fs::write(l.dir.path().join("synthetic/input.txt"), "a").unwrap();
+    let mut origin = db(&l.dir, "receipt-origin");
+    let mut worker = db(&l.dir, "receipt-worker");
+    let first = l.task(grant());
+    origin.register(&first).unwrap();
+    let p = l.server(&mut worker).receive(first.wire(), 100000).unwrap();
+    let wire = l.run(&mut worker, p, first.input(), &now).unwrap();
+    let committed = origin
+        .deliver_receipt(&first, l.worker.identity(), &wire, &l.origin, 100000)
+        .unwrap();
+    assert!(committed.fresh);
+    drop((origin, worker));
+    let mut origin = db(&l.dir, "receipt-origin");
+    let mut worker = db(&l.dir, "receipt-worker");
+    let second = l.task(Grant {
+        generation: 2,
+        nonce: "c".repeat(32),
+        ..grant()
+    });
+    origin.register(&second).unwrap();
+    assert!(
+        l.server(&mut worker)
+            .receive(second.wire(), 100001)
+            .is_err()
+    );
+    let resend = l.server(&mut worker).resend(first.wire()).unwrap();
+    assert_eq!(wire, resend);
+    assert!(
+        origin
+            .commit(&first, l.worker.identity(), &wire, &l.origin, 100002)
+            .is_err()
+    );
+    let mut changed: Receipt = verify(&wire, l.worker.identity(), RECEIPT).unwrap();
+    changed.elapsed_ms += 1;
+    let altered = l.worker.sign(RECEIPT, changed).unwrap();
+    assert!(
+        origin
+            .deliver_receipt(&first, l.worker.identity(), &altered, &l.origin, 100002)
+            .is_err()
+    );
+    assert!(
+        origin
+            .deliver_receipt(&second, l.worker.identity(), &wire, &l.origin, 100002)
+            .is_err()
+    );
+    assert!(
+        origin
+            .deliver_receipt(&first, l.origin.identity(), &wire, &l.origin, 100002)
+            .is_err()
+    );
+    let copy = origin
+        .deliver_receipt(&first, l.worker.identity(), &resend, &l.origin, 110001)
+        .unwrap();
+    assert!(!copy.fresh && copy.output.is_none());
+    assert_eq!(copy.ack, committed.ack);
+    l.server(&mut worker)
+        .acknowledge(first.wire(), &copy.ack)
+        .unwrap();
+    let next = l
+        .server(&mut worker)
+        .receive(second.wire(), 100003)
+        .unwrap();
+    let wire2 = l.run(&mut worker, next, second.input(), &now).unwrap();
+    assert!(
+        origin
+            .deliver_receipt(&second, l.worker.identity(), &wire2, &l.origin, 100004)
+            .unwrap()
+            .fresh
+    );
+    assert!(l.server(&mut worker).receive(first.wire(), 100004).is_err());
+    // Archive the exact g1 receipt, force a full epoch and then restart.
+    origin
+        .db
+        .execute_batch(
+            "INSERT INTO sealed SELECT * FROM job WHERE gen=1;
+        DELETE FROM job WHERE gen=1;
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16383)
+        INSERT INTO sealed SELECT 'other',i,1,i,i,'committed',x'41' FROM n;",
+        )
+        .unwrap();
+    let tx = origin.db.transaction().unwrap();
+    Journal::compact(&tx).unwrap();
+    tx.commit().unwrap();
+    drop(origin);
+    let mut origin = db(&l.dir, "receipt-origin");
+    assert_eq!(
+        origin
+            .deliver_receipt(&first, l.worker.identity(), &wire, &l.origin, 120000)
+            .unwrap()
+            .ack,
+        copy.ack
+    );
+    assert_eq!(
+        origin.register(&l.task(Grant {
+            id: "e".repeat(32),
+            ..grant()
+        })),
+        Err(Conflict)
+    );
+    origin
+        .db
+        .execute(
+            "UPDATE closed_records SET receipt=x'00' WHERE digest=?1",
+            [h(first.wire())],
+        )
+        .unwrap();
+    assert!(
+        origin
+            .deliver_receipt(&first, l.worker.identity(), &wire, &l.origin, 120000)
+            .is_err()
+    );
+}
+
+#[test]
+fn rejected_barriers_rotate_without_a_receipt_and_survive_rollback() {
+    let l = Lab::new();
+    let mut o = db(&l.dir, "denials");
+    o.db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+        INSERT INTO job SELECT 'org',i,1,i,i,'rejected',NULL FROM n;",
+    )
+    .unwrap();
+    let a = l.task(grant());
+    o.db.execute_batch(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON job BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    )
+    .unwrap();
+    assert_eq!(o.register(&a), Err(Storage));
+    assert_eq!(
+        o.db.query_row("SELECT count(*) FROM closed_records", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    o.db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    o.register(&a).unwrap();
+    assert_eq!(
+        o.db.query_row(
+            "SELECT count(*) FROM closed_records WHERE state='rejected' AND receipt IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        256
+    );
+}

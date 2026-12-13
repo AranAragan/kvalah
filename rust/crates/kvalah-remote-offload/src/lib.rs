@@ -317,7 +317,7 @@ pub struct Journal {
 }
 type Prior = (u32, String, String);
 fn prior(db: &Connection, t: &Task) -> Result<Option<Prior>> {
-    Ok(db.query_row("SELECT gen,digest,state FROM job WHERE origin=?1 AND task=?2 UNION ALL SELECT gen,digest,state FROM sealed WHERE origin=?1 AND task=?2 ORDER BY gen DESC LIMIT 1",params![t.origin,t.grant.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+    Ok(db.query_row("SELECT gen,digest,state FROM journal_entries WHERE origin=?1 AND task=?2 ORDER BY gen DESC LIMIT 1",params![t.origin,t.grant.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
 }
 fn transition(db: &Connection, digest: &str, from: &str, to: &str) -> Result<()> {
     if db.execute(
@@ -338,7 +338,21 @@ impl Journal {
  PRIMARY KEY(origin,task,gen),UNIQUE(origin,nonce)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS sealed(origin TEXT NOT NULL, task TEXT NOT NULL, gen INTEGER NOT NULL,
  nonce TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, state TEXT NOT NULL, receipt BLOB NOT NULL,
- PRIMARY KEY(origin,task,gen), UNIQUE(origin,nonce)) WITHOUT ROWID;",
+ PRIMARY KEY(origin,task,gen), UNIQUE(origin,nonce)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS closed_records(
+ seq INTEGER PRIMARY KEY, origin TEXT NOT NULL,task TEXT NOT NULL,gen INTEGER NOT NULL,
+ nonce TEXT NOT NULL,digest TEXT NOT NULL UNIQUE,state TEXT NOT NULL,receipt BLOB,
+ UNIQUE(origin,task,gen), UNIQUE(origin,nonce),
+ CHECK((state='rejected' AND receipt IS NULL) OR
+       (state IN ('committed','reconciled') AND receipt IS NOT NULL)));
+ CREATE VIEW IF NOT EXISTS journal_entries AS
+ SELECT * FROM job UNION ALL SELECT * FROM sealed UNION ALL
+ SELECT origin,task,gen,nonce,digest,state,receipt FROM closed_records;
+ CREATE TRIGGER IF NOT EXISTS closed_replay BEFORE INSERT ON job
+ WHEN EXISTS(SELECT 1 FROM closed_records WHERE origin=NEW.origin AND task=NEW.task AND gen>=NEW.gen)
+ OR EXISTS(SELECT 1 FROM closed_records WHERE origin=NEW.origin AND nonce=NEW.nonce)
+ OR EXISTS(SELECT 1 FROM closed_records WHERE digest=NEW.digest)
+ BEGIN SELECT RAISE(ABORT,'closed operation'); END;",
         )?;
         Ok(Self { db })
     }
@@ -352,7 +366,7 @@ impl Journal {
         {
             return Err(Conflict);
         }
-        if txn.query_row("SELECT EXISTS(SELECT 1 FROM sealed WHERE origin=?1 AND nonce=?2) OR EXISTS(SELECT 1 FROM sealed WHERE digest=?3)",params![t.origin,t.grant.nonce,digest],|r|r.get::<_,bool>(0))?{
+        if txn.query_row("SELECT EXISTS(SELECT 1 FROM journal_entries WHERE origin=?1 AND nonce=?2) OR EXISTS(SELECT 1 FROM journal_entries WHERE digest=?3)",params![t.origin,t.grant.nonce,digest],|r|r.get::<_,bool>(0))?{
             return Err(Conflict);
         }
         if txn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get::<_, i64>(0))? >= CAPACITY {
@@ -370,10 +384,41 @@ impl Journal {
     // (the signed ACK might be lost) and the worker's generation/nonce barrier.
     // Copy, removal and new job are a single transaction.
     fn compact(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        let room =
+        // Denials carry no success receipt. Move their replay keys directly
+        // to cold storage. No inflight or uncertain state is eligible.
+        let denied = tx.execute(
+            "INSERT INTO closed_records(origin,task,gen,nonce,digest,state,receipt)
+             SELECT origin,task,gen,nonce,digest,state,NULL FROM job WHERE state='rejected'
+             AND receipt IS NULL ORDER BY origin,task,gen LIMIT 256",
+            [],
+        )?;
+        if denied > 0 {
+            let removed=tx.execute("DELETE FROM job WHERE state='rejected' AND receipt IS NULL
+                AND EXISTS(SELECT 1 FROM closed_records c WHERE c.digest=job.digest AND c.state='rejected')",[])?;
+            return if denied == removed {
+                Ok(())
+            } else {
+                Err(Storage)
+            };
+        }
+        let mut room =
             16_384i64 - tx.query_row("SELECT count(*) FROM sealed", [], |r| r.get::<_, i64>(0))?;
-        if room <= 0 {
-            return Err(Full);
+        if room < 0 {
+            return Err(Storage);
+        }
+        if room == 0 {
+            // Rotate the entire sealed epoch under the writer transaction.
+            // Its exact receipts and permanent nonce barriers stay queryable.
+            let archived = tx.execute(
+                "INSERT INTO closed_records(origin,task,gen,nonce,digest,state,receipt)
+                SELECT origin,task,gen,nonce,digest,state,receipt FROM sealed
+                WHERE state IN ('committed','reconciled') ORDER BY origin,task,gen",
+                [],
+            )?;
+            if archived != 16_384 || tx.execute("DELETE FROM sealed", [])? != archived {
+                return Err(Storage);
+            }
+            room = 16_384;
         }
         let changed = tx.execute(
             "INSERT INTO sealed SELECT origin,task,gen,nonce,digest,state,receipt FROM job
@@ -417,12 +462,62 @@ impl Journal {
         Ok(self
             .db
             .query_row(
-                "SELECT state FROM job WHERE digest=?1 UNION ALL SELECT state FROM sealed WHERE digest=?1",
+                "SELECT state FROM journal_entries WHERE digest=?1",
                 [h(assignment)],
                 |r| r.get(0),
             )
             .optional()?)
     }
+    /// Transport delivery. Only the current generation can produce a new effect.
+    /// A historical replay can recover an ACK, never an output or a fresh grant.
+    pub fn deliver_receipt(
+        &mut self,
+        assignment: &Assignment,
+        worker: &PublicIdentity,
+        wire: &[u8],
+        origin: &SignerId,
+        now: u64,
+    ) -> Result<Commit> {
+        if self.state(assignment.wire())?.as_deref() != Some("committed") {
+            return self.commit(assignment, worker, wire, origin, now);
+        }
+        let t = &assignment.task;
+        if wire.len() > t.grant.result_limit as usize
+            || t.origin != key_id(origin.identity())
+            || t.worker != key_id(worker)
+            || h(assignment.input()) != t.snapshot
+        {
+            return Err(Denied);
+        }
+        let original: Task = verify(assignment.wire(), origin.identity(), ASSIGN)?;
+        if &original != t {
+            return Err(Invalid);
+        }
+        let digest = h(assignment.wire());
+        let receipt: Receipt = verify(wire, worker, RECEIPT)?;
+        let expected = Receipt::new(
+            t,
+            digest.clone(),
+            (!receipt.cancelled).then(|| h(assignment.input())),
+            receipt.elapsed_ms,
+        );
+        if receipt != expected || receipt.elapsed_ms > t.grant.wall_ms {
+            return Err(Invalid);
+        }
+        let stored:Vec<u8>=self.db.query_row(
+            "SELECT receipt FROM journal_entries WHERE origin=?1 AND task=?2 AND gen=?3 AND nonce=?4 AND digest=?5 AND state='committed'",
+            params![t.origin,t.grant.id,t.grant.generation,t.grant.nonce,digest],|r|r.get(0)
+        ).optional()?.ok_or(Conflict)?;
+        if stored != wire {
+            return Err(Conflict);
+        }
+        Ok(Commit {
+            fresh: false,
+            output: None,
+            ack: origin.sign(ACK, (digest, h(wire)))?,
+        })
+    }
+
     /// The caller must restore the authorized input (or recover it from its own
     /// encrypted store) before it can commit a signed result.
     pub fn commit(
@@ -472,7 +567,7 @@ impl Journal {
             }
             "committed" => {
                 let stored: Vec<u8> = txn.query_row(
-                    "SELECT receipt FROM job WHERE digest=?1 UNION ALL SELECT receipt FROM sealed WHERE digest=?1 AND state='committed'",
+                    "SELECT receipt FROM journal_entries WHERE digest=?1 AND state='committed'",
                     [&digest],
                     |row| row.get(0),
                 )?;
@@ -586,7 +681,7 @@ impl Worker<'_> {
             .store
             .db
             .query_row(
-                "SELECT receipt FROM sealed WHERE digest=?1 AND state='reconciled'",
+                "SELECT receipt FROM sealed WHERE digest=?1 AND state='reconciled' UNION ALL SELECT receipt FROM closed_records WHERE digest=?1 AND state='reconciled'",
                 [&assignment],
                 |r| r.get::<_, Vec<u8>>(0),
             )

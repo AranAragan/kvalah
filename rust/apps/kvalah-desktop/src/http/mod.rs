@@ -969,26 +969,45 @@ async fn serve_mode(
             app.shutdown.cancel();
         });
     }
-    let connections = Arc::new(tokio::sync::Semaphore::new(64));
+    // One task per connection. Stop accepting while all slots are in use.
+    // Reap completed entries first, including aborted or failed connections.
+    const LIMIT_CONNECTIONS: usize = 64;
+    let mut peak = 0usize;
+    let mut accepted_count = 0u64;
+    let mut draining = 0u64;
+    let mut failed = 0u64;
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             biased;
             ()=app.shutdown.cancelled()=>break,
-            Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
-            accepted=server.accept()=>{
+            Some(result)=jobs.join_next(),if !jobs.is_empty()=>{
+                if !matches!(result,Ok(true)){failed+=1;}
+            },
+            accepted=server.accept(),if jobs.len()<LIMIT_CONNECTIONS=>{
                 let (tcp,_)=accepted?;
-                let Ok(permit)=connections.clone().try_acquire_owned() else {continue};
+                accepted_count+=1;
+                peak=peak.max(jobs.len()+1);
+                // Bound idle keep-alive occupancy during a burst. Established
+                // sessions keep their normal lifetime and header deadline.
+                let keep_alive=jobs.len()<LIMIT_CONNECTIONS*3/4;
+                if !keep_alive {draining+=1;}
                 let app=app.clone();
                 jobs.spawn(async move {
-                    let _permit=permit;
                     let handler=hyper::service::service_fn(|request|dispatch(app.clone(),request));
-                    let _=hyper::server::conn::http1::Builder::new().timer(hyper_util::rt::TokioTimer::new())
+                    hyper::server::conn::http1::Builder::new().keep_alive(keep_alive).timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(10))
-                        .serve_connection(TokioIo::new(tcp),handler).await;
+                        .serve_connection(TokioIo::new(tcp),handler).await.is_ok()
                 });
             }
         }
+    }
+    if std::env::var("KVALAH_HTTP_TRACE").as_deref() == Ok("1") {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"http_connections","accepted":accepted_count,
+            "peak":peak,"cap":LIMIT_CONNECTIONS,"draining":draining,"failed":failed,"remaining":jobs.len()})
+        );
     }
     jobs.shutdown().await;
     if let Some(task) = ipc_task {

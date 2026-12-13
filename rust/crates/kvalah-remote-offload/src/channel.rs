@@ -381,9 +381,13 @@ impl Slot {
                 if cancel && !receipt.cancelled {
                     return Err(Conflict);
                 }
-                let result =
-                    self.journal
-                        .commit(&self.assignment, &self.worker, body, &self.origin, now)?;
+                let result = self.journal.deliver_receipt(
+                    &self.assignment,
+                    &self.worker,
+                    body,
+                    &self.origin,
+                    now,
+                )?;
                 if result.fresh {
                     self.commits = self.commits.saturating_add(1)
                 } else {

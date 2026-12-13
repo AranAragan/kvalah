@@ -29,6 +29,10 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 // These recognizers cover the token families in the v0.4 policy. Reject the
 // entire matching file, so even searches and content hashes cannot disclose it.
 const TOKEN_RULES: &[&str] = &[
+    // Conservative whole-file refusal for opaque configuration values.
+    r#"(?im)(?:^|[\s{,])["']?(?:[a-z0-9_.-]*[_-])?(?:key|token|passwd|password|secret|credential|endpoint_value)["']?\s*[:=]\s*["']?[a-z0-9+/=_-]{24,}"#,
+    r"(?m)^[A-Za-z0-9+/]{48,}={1,2}\r?$",
+    r"[sѕ][kκ]-(?:proj-|svcacct-|admin-|ant-)?(?:\r?\n[ \t]*)?[A-Za-z0-9_-]{20,}",
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----",
     r"(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}",
     r"(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})",
@@ -122,6 +126,7 @@ impl SecretFilter {
                 matches!(
                     name,
                     ".env"
+                        | ".envrc"
                         | ".git"
                         | "node_modules"
                         | ".ssh"
@@ -158,5 +163,37 @@ impl SecretFilter {
                         )
                     })
             })
+    }
+}
+
+#[test]
+fn synthetic_config_values_are_denied_but_symbol_access_stays_available() {
+    let filter = SecretFilter::new(&[]).unwrap();
+    let opaque = "aB42".repeat(10);
+    for name in [
+        "MY_SERVICE_KEY",
+        "key",
+        "aws_secret_access_key",
+        "endpoint_value",
+        "password",
+    ] {
+        for text in [
+            format!("{name} = {opaque}"),
+            format!("  {name}: {opaque}"),
+            format!(r#"{{"{name}":"{opaque}"}}"#),
+        ] {
+            assert!(filter.contains_secret(&text), "{name}");
+        }
+    }
+    assert!(filter.contains_secret(&format!("sk-proj-\n{opaque}")));
+    assert!(filter.contains_secret(&format!("ѕk-proj-{opaque}")));
+    assert!(filter.denied_path("config/.envrc"));
+    for text in [
+        "token: SyntaxKind.Identifier,",
+        "key: row.id",
+        "// Numeric iterator",
+        "const result = values.len();",
+    ] {
+        assert!(!filter.contains_secret(text));
     }
 }

@@ -216,7 +216,13 @@ impl Peer {
                     exchange.check(&authority.workspace, ipc::Role::Client, &response.proof)?;
                     Ok::<_, io::Error>(Scope::Workspace)
                 }
-                hello => authority.check(hello, binding).ok_or_else(|| denied.into()),
+                // Legacy bearer clients are confined to the disposable
+                // preview protocol. Local and registered workspaces require
+                // the mutually authenticated nonce exchange above.
+                hello if !self.app.local_workspace && !self.app.registered_workspace => {
+                    authority.check(hello, binding).ok_or_else(|| denied.into())
+                }
+                _ => Err(denied.into()),
             }
         })
         .await??;

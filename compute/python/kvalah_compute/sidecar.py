@@ -46,6 +46,10 @@ def read_cmd(use_pending=True):
         emit({"type": "error", "code": "INVALID_SCHEMA", "message": "command must be a JSON object"})
         return None
 
+class Shutdown(BaseException):
+    """Terminal even when a backend catches ordinary operation errors."""
+
+
 class Stopped(Exception):
     pass
 
@@ -66,7 +70,7 @@ def wait_permit(cid, step):
             mx.clear_cache()
             continue
         if c == "shutdown":
-            raise Stopped("shutdown")
+            raise Shutdown()
         _pending.append(m) if c not in ("permit", "stop", "release_mlx_cache") else None
 
 def _atomic(path, data):
@@ -401,13 +405,22 @@ HANDLERS.update(fusion_compare=composed_operation,fusion_generate=composed_opera
 HANDLERS.update(fusion_memory_preflight=fusion_preflight)
 
 def main():
+    try:
+        _serve()
+    finally:
+        # EOF and shutdown both retire the process. Cleanup failures must
+        # propagate to the supervisor, never resume the pending command queue.
+        _pending.clear()
+        release_model()
+
+
+def _serve():
     while True:
         m = read_cmd()
         if m is None:
             continue
         c, cid = m.get("cmd"), m.get("id")
         if c == "shutdown":
-            release_model()
             return
         if c in ("permit", "stop"):
             continue
@@ -419,6 +432,9 @@ def main():
             if c in ("preflight","train","evaluate") and __package__+".fusion_runtime" in sys.modules:
                 sys.modules[__package__+".fusion_runtime"].release()
             emit({"type": "result", "id": cid, "data": h(m)})
+        except Shutdown:
+            emit({"type": "error", "id": cid, "code": "STOPPED", "message": "shutdown"})
+            return
         except Stopped as e:
             release_model()
             emit({"type": "error", "id": cid, "code": "STOPPED", "message": str(e)})
