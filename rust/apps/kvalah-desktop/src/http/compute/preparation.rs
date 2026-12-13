@@ -663,8 +663,10 @@ impl LocalContext {
         let governor = admit(started)?;
         // A connected Worker fences its claim poll as Training even between rounds.
         // Wait only on the live lock, never on a retained durable owner. This happens
-        // before dispatch, so neither the HTTP request nor the evaluation is retried.
-        let wait = if governed && workload == Workload::Evaluation {
+        // before dispatch, so neither HTTP nor the evaluation, import or PEFT
+        // export is retried. No background Training permit is issued here.
+        let wait = if governed && matches!(workload, Workload::Evaluation | Workload::ModelLoading)
+        {
             self.resource_wait.max(Self::LOCAL_HANDOFF)
         } else {
             self.resource_wait
@@ -1056,6 +1058,12 @@ fn preparation_evaluation_during_worker_poll_rechecks_memory() {
 
 #[cfg(test)]
 #[test]
+fn preparation_peft_export_during_worker_poll_gets_next_generation() {
+    recheck_after_worker_poll(Workload::ModelLoading, true);
+}
+
+#[cfg(test)]
+#[test]
 fn preparation_evaluation_during_worker_poll_gets_next_generation() {
     recheck_after_worker_poll(Workload::Evaluation, true);
 }
@@ -1104,7 +1112,7 @@ fn recheck_after_worker_poll(request: Workload, enough: bool) {
         paused: false,
         resource_wait: Duration::ZERO,
     };
-    let context = if request == Workload::ModelLoading {
+    let context = if request == Workload::ModelLoading && !enough {
         context.for_background_setup()
     } else {
         context
@@ -1121,13 +1129,13 @@ fn recheck_after_worker_poll(request: Workload, enough: bool) {
     });
     if enough {
         let (lease, _, _) =
-            result.unwrap_or_else(|e| panic!("expected evaluation, got {:?}", e.code));
+            result.unwrap_or_else(|e| panic!("expected local lease, got {:?}", e.code));
         let fence: Value = serde_json::from_slice(
             &std::fs::read(dir.path().join("resource-ownership.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(fence["generation"], 2);
-        assert_eq!(fence["owner"], "evaluation");
+        assert_eq!(fence["owner"], serde_json::to_value(request).unwrap());
         lease.quiesced().unwrap();
     } else {
         let error = result

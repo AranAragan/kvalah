@@ -401,3 +401,11 @@ Linux job 151008936535 timed out waiting for COMMITTED after a simulated lost ac
 A separate, controlled mixed Worker experiment delayed sealing until the signed result was accepted and drained new claims. Before the change, the acknowledgement followed the commit by 29,967 ms. A bounded status read now runs once in a long claim backoff, outside Python and resource ownership. It uses the signed outbox, validates the update and cannot send a new claim or repeat a step. The original 30-second deadline and original three cases remain in force.
 
 The new independent drain case and three historical cases passed on Windows, including the Node reducer oracle. Next step is to verify the independent Linux receipt and the complete workflow matrix on a fresh immutable SHA.
+
+### 03.6 · PEFT export after Evaluation
+
+A separate Windows implementation-B failure occurred at PEFT export. Training held generation 38 four milliseconds before the model-loading conflict. The test with the default local context failed with CONFLICT before this change. The prior Evaluation-only handoff did not cover this governed preparation path.
+
+Governed local preparation now applies the same finite live-lock handoff before dispatch. The ledger and sensors are rechecked after waiting. Neither a pending fence nor a failed admission can authorize export. No HTTP retry, change to request deadlines or new training permission is involved. Ten preparation checks and all seven CPU implementation-B routes passed on Windows after the fix.
+
+Next step is to check all four mandatory workflows on the immutable review head, including the independent lost-ACK case. Keep the previous GPU receipts on their exact revision.
