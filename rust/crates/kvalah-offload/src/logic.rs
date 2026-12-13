@@ -83,6 +83,7 @@ pub struct Conclusion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Answer {
     pub rules: u8,
+    pub rule_id: &'static str,
     pub query: Query,
     pub snapshot: String,
     pub world: World,
@@ -90,7 +91,10 @@ pub struct Answer {
     pub derivations: Vec<Conclusion>,
     pub premises: Vec<Fact>,
 }
+mod adapters;
+use adapters::Input;
 pub struct Graph {
+    input: Input,
     facts: Vec<Fact>,
     world: World,
     paths: Vec<String>,
@@ -212,6 +216,7 @@ impl Graph {
         }
         c.check()?;
         Ok(Self {
+            input: Input::Facts,
             facts,
             world,
             paths: paths.iter().map(|x| x.to_string()).collect(),
@@ -429,6 +434,16 @@ impl Graph {
         let premises = ids.into_iter().map(|i| self.facts[i].clone()).collect();
         let answer = Answer {
             rules: 1,
+            rule_id: match &query {
+                Query::Reach(..) => "depends_path",
+                Query::Impact(_) => "reverse_closure",
+                Query::Current(_) => "continuous_state",
+                Query::CountDependencies(_) => "distinct_dependencies",
+                Query::JoinOwner(_) => "join_owner",
+                Query::Equals(_) => "equality",
+                Query::And(..) => "conjunction",
+                Query::Or(..) => "disjunction",
+            },
             query,
             snapshot: self.digest.clone(),
             world: self.world,
@@ -466,7 +481,12 @@ impl Graph {
             return Ok(false);
         }
         let paths = self.paths.iter().map(String::as_str).collect::<Vec<_>>();
-        let fresh = Self::read(w, &paths, self.world, c)?;
+        let fresh = match &self.input {
+            Input::Facts => Self::read(w, &paths, self.world, c),
+            Input::Events => Self::read_events(w, &paths, c),
+            Input::Imports => Self::read_imports(w, &paths, c),
+            Input::Records(q) => Self::read_records(w, &paths, q, c),
+        }?;
         if fresh.digest != self.digest
             || answer
                 .premises
@@ -538,12 +558,16 @@ impl Proposal {
             return Err(Error::Budget);
         }
         let x: Candidate = serde_json::from_slice(data).map_err(|_| Error::InvalidArguments)?;
-        if x.version != 1 || x.rule != "depends_path" || !token(&x.source) || !token(&x.target) {
+        if x.version != 1 || !token(&x.source) || !token(&x.target) {
             return Err(Error::InvalidArguments);
         }
         Ok(Self {
             stage: Lifecycle::Proposed,
-            query: Query::Reach(x.source, x.target),
+            query: match x.rule.as_str() {
+                "depends_path" => Query::Reach(x.source, x.target),
+                "reverse_closure" if x.target == "ALL" => Query::Impact(x.source),
+                _ => return Err(Error::InvalidArguments),
+            },
         })
     }
     pub fn stage(&self) -> Lifecycle {
