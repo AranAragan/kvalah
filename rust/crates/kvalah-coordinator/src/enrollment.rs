@@ -554,7 +554,21 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
             .ok();
     let context = value["preflight_max_length"]
         .as_u64()
-        .filter(|n| matches!(n, 256 | 512));
+        // Preserve a measured short Fusion window, without increasing it to
+        // the 256-token minimum of the legacy assignment path.
+        .filter(|n| {
+            matches!(n, 256 | 512)
+                || (matches!(n, 64 | 128)
+                    && value["fusion_reliable_v1"] == true
+                    && value["preflight_ok"] == true
+                    && variants.iter().any(|v| {
+                        v["files_digest"].is_string()
+                            && matches!(
+                                (value["backend"].as_str(), v["variant_id"].as_str()),
+                                (Some("cuda"), Some("cuda-nf4")) | (Some("mlx"), Some("mlx-4bit"))
+                            )
+                    }))
+        });
     let mut out = json!({"backend":text(&value["backend"],20),"device_name":text(&value["device_name"],60),
         "precision":text(&value["precision"],60),"runtime":rt,"runtime_version":value["runtime_version"].as_str().map(|_|text(&value["runtime_version"],160)),
         "memory_total_bytes":value["memory_total_bytes"].as_f64(),"memory_free_bytes":value["memory_free_bytes"].as_f64(),
@@ -590,4 +604,33 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
 
 pub(crate) fn backend(value: &Value) -> Option<Backend> {
     serde_json::from_value(value["backend"].clone()).ok()
+}
+
+#[cfg(test)]
+mod short_context_regression {
+    use super::*;
+    #[test]
+    fn preserve_measured_short_context_without_promotion() {
+        for (backend, variant_id) in [("cuda", "cuda-nf4"), ("mlx", "mlx-4bit")] {
+            let mut caps = json!({"backend":backend,"preflight_max_length":64,
+                "fusion_reliable_v1":true,"preflight_ok":true,
+                "variants":[{"variant_id":variant_id,"files_digest":"a".repeat(64)}]});
+            for n in [64, 128, 256, 512] {
+                caps["preflight_max_length"] = json!(n);
+                assert_eq!(sanitize_capabilities(&caps)["preflight_max_length"], n);
+            }
+            for n in [0, 32, 63, 65, 129, 513] {
+                caps["preflight_max_length"] = json!(n);
+                assert!(sanitize_capabilities(&caps)["preflight_max_length"].is_null());
+            }
+            caps["preflight_max_length"] = json!(64);
+            for field in ["preflight_ok", "fusion_reliable_v1", "variants", "backend"] {
+                let mut invalid = caps.clone();
+                invalid[field] = Value::Null;
+                assert!(sanitize_capabilities(&invalid)["preflight_max_length"].is_null());
+            }
+            caps["variants"][0]["files_digest"] = json!("bad");
+            assert!(sanitize_capabilities(&caps)["preflight_max_length"].is_null());
+        }
+    }
 }

@@ -311,3 +311,6 @@ A full local model check reached the caller deadline. Fetching the pinned invent
 
 ## Worker-only activation
 The twelve-file pinned model verified within 6.3 seconds after the streaming hash fix. Local preflight then returned DISABLED. The old activation assumed a co-located Coordinator. Provide an explicit local-training-only option exclusively for a consenting paired isolated debug lab, reject registered profiles and refuse deactivation until revocation. The Worker cannot reconfigure a Coordinator. Next exercise the unchanged preflight and enrollment checks.
+
+### Short Fusion heartbeat
+The worker-only CUDA lab reached a measured 64-token context, but enrollment discarded it. Keep 64/128 only for a successful native Fusion preflight with a matching variant and digest. No legacy assignment or evaluation minimum changed. Next run `cargo test --locked -p kvalah-coordinator --lib short_context_regression` and check the paired worker's consent revocation.
