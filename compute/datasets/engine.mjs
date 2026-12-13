@@ -157,7 +157,7 @@ export async function buildDataset({rows,datasetId,revision,profileId,maxLength,
     if(list.length){
       const {tokenizer_contract:contract,tokenizer_contract_sha256:hash}=tok;
       if(contract!==undefined||hash!==undefined){
-        if(!isHex64(hash)||contract?.version!=='kvalah-tokenization/1'||hashJSON(contract)!==hash||
+        if(!isHex64(hash)||!['kvalah-tokenization/1','kvalah-tokenization/2'].includes(contract?.version)||hashJSON(contract)!==hash||
            contract.max_length!==maxLength||contract.tokenizer_hash!==tok.tokenizer_hash||
            contract.chat_template_hash!==tok.chat_template_hash||!tok.tokenizer_options||
            hashJSON(contract.options??null)!==hashJSON(tok.tokenizer_options)){

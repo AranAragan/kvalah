@@ -289,11 +289,13 @@ export function createCoordinatorService({dir,startSidecar=defaultSidecar,evalua
     try{
       const pin=PINNED[p.id]?.[rt.variant_id??(rt.backend==='mlx'?'mlx-4bit':'cuda-nf4')];
       const identity=pin&&await verifyModel(rt);
-      const encoding=pin?{tokenizer_identity:{revision:pin.source_revision,files_digest:identity.files_digest,
+      const encoding=pin?{tokenizer_identity:{version:'kvalah-tokenization/2',revision:pin.source_revision,files_digest:identity.files_digest,
         backend:identity.files.some(f=>f.path==='tekken.json')?'mistral_common':'transformers_fast'}}:{};
       const built=await withSidecar(rt,async sc=>buildDataset({rows,datasetId:dataset_id,revision,profileId:p.id,maxLength:max_length,seed,source:fixture?'Kvalah synthetic smoke fixture (CC0-1.0)':source,provenance:fixture?'bundled synthetic fixture compute/fixtures/smoke-sft-v1.jsonl':provenance,
         tokenizer:async(list,ml)=>{const inp=path.join(d,'in.json'),out=path.join(d,'out.json');fs.writeFileSync(inp,JSON.stringify({rows:list,...encoding}));
-          await sc.call('tokenize',{rows_path:inp,out_path:out,model_dir:rt.model_dir,max_length:ml}).promise;return JSON.parse(fs.readFileSync(out,'utf8'));}}),{heavy:true});
+          await sc.call('tokenize',{rows_path:inp,out_path:out,model_dir:rt.model_dir,max_length:ml}).promise;const tokens=JSON.parse(fs.readFileSync(out,'utf8'));
+          if(pin && tokens.tokenizer_contract?.version!==encoding.tokenizer_identity.version)fail('TOKENIZER_MISMATCH','wrong encoder version');
+          return tokens;}}),{heavy:true});
       const reg=coord.registerDataset(built.manifest,built.shards);
       return {id:reg.id,manifest:built.manifest,rejected_lines:rejected,excluded:built.excluded.slice(0,200)};
     }finally{fs.rmSync(d,{recursive:true,force:true});}

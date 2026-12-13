@@ -81,6 +81,7 @@ def main():
     args=parser.parse_args()
     regression()
     identity=check(args.model,json.loads(args.manifest.read_text('utf-8-sig')))
+    identity["version"]="kvalah-tokenization/2"
     rows=corpus()
     out=run(args.model,rows,256,identity=identity)
     good=out['rows']

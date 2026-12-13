@@ -45,7 +45,34 @@ pub fn encoding(manifest: &Value) -> Result<Option<Sha256Digest>> {
     }
     let c = &manifest["tokenizer_contract"];
     let digest = sha256(&canonical(c, MAX_PAYLOAD)?);
-    if c["version"] != "kvalah-tokenization/1"
+    let supported = match c["version"].as_str() {
+        Some("kvalah-tokenization/1") => c["python"].is_object(),
+        Some("kvalah-tokenization/2") => {
+            let expected = match c["backend"].as_str() {
+                Some("mistral_common") if c["artifacts"]["tekken.json"].is_string() => {
+                    json!({"transformers":"5.24.1","mistral-common":"1.13.1","tiktoken":"0.14.0"})
+                }
+                Some("transformers_fast")
+                    if c["artifacts"]["tokenizer.json"].is_string()
+                        && c["artifacts"].as_object().is_some_and(|a| {
+                            !a.keys()
+                                .any(|k| k.ends_with(".model") || k == "tekken.json")
+                        }) =>
+                {
+                    json!({"transformers":"5.24.1","tokenizers":"0.23.3","Jinja2":"3.1.6"})
+                }
+                _ => return Err(invalid()),
+            };
+            c["packages"] == expected
+                && c.get("python").is_none()
+                && c["mask"] == "verified-assistant-prefix-v1"
+                && c["attention"] == "causal-unpadded"
+                && c["truncation"] == "reject-entire-row"
+                && c["bos_eos"] == "template-only"
+        }
+        _ => false,
+    };
+    if !supported
         || manifest["tokenizer_contract_sha256"] != json!(digest)
         || !matches!(
             c["backend"].as_str(),
@@ -66,7 +93,6 @@ pub fn encoding(manifest: &Value) -> Result<Option<Sha256Digest>> {
         })
         || !c["options"].is_object()
         || !c["packages"].is_object()
-        || !c["python"].is_object()
     {
         return Err(invalid());
     }

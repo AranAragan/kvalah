@@ -66,6 +66,26 @@ def packages():
     return values
 
 
+SEMANTIC = "kvalah-tokenization/2"
+# V2 covers only the two reviewed paths. In particular a tokenizer.json
+# fast encoder must not silently construct a tokenizer from SentencePiece.
+PINS = {"transformers": "5.24.1", "tokenizers": "0.23.3", "Jinja2": "3.1.6",
+        "mistral-common": "1.13.1", "tiktoken": "0.14.0"}
+
+
+def active_packages(backend, files, installed):
+    if backend == "mistral_common" and "tekken.json" in files:
+        names = ("transformers", "mistral-common", "tiktoken")
+    elif backend == "transformers_fast" and "tokenizer.json" in files and not any(
+            name.endswith(".model") or name == "tekken.json" for name in files):
+        names = ("transformers", "tokenizers", "Jinja2")
+    else:
+        reject()
+    if any(installed.get(k) != PINS[k] for k in names):
+        reject()
+    return {k: installed[k] for k in names}
+
+
 def contract(identity, files, tok, options, legacy_hash, template_hash, maximum):
     if not isinstance(identity, dict) or not re.fullmatch("[a-f0-9]{40}", str(identity.get("revision", ""))) or not re.fullmatch("[a-f0-9]{64}", str(identity.get("files_digest", ""))):
         reject()
@@ -96,9 +116,16 @@ def contract(identity, files, tok, options, legacy_hash, template_hash, maximum)
         "bos_eos": "template-only", "truncation": "reject-entire-row",
         "attention": "causal-unpadded", "mask": "verified-assistant-prefix-v1",
     }
+    requested = identity.get("version", FORMAT)
+    if requested == SEMANTIC:
+        config["version"] = SEMANTIC
+        config["packages"] = active_packages(backend, files, versions)
+        del config["python"]
+    elif requested != FORMAT:
+        reject()
     value = digest(config)
     if identity.get("expected_sha256", value) != value:
         reject()
     return {"tokenizer_contract": config, "tokenizer_contract_sha256": value,
-            "tokenizer_runtime": {"python": platform.python_version(), "os": sys.platform,
+            "tokenizer_runtime": {"implementation": sys.implementation.name, "python": platform.python_version(), "os": sys.platform,
                                   "machine": platform.machine(), "packages": versions}}

@@ -349,3 +349,7 @@ Scope interactive consent to a local session and retain thermal state across pol
 ### 03.6 · K10-11
 
 Check approved profile demand before staging and report measured native runtime identity. Next step is to preserve signed v1 encodings while scoping new tokenizer identities.
+
+### 03.6 · K12
+
+Separate tokenizer v2 active dependencies from runtime provenance and preserve v1. Next step is to compare the canonical rows and masks against physical Windows and Apple runs.

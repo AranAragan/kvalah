@@ -468,7 +468,15 @@ fn validated_encoding(
     }
     let hash = digest_json(contract)?;
     if binding.is_null()
-        || contract["version"] != "kvalah-tokenization/1"
+        || contract["version"]
+            != binding
+                .get("version")
+                .cloned()
+                .unwrap_or_else(|| json!("kvalah-tokenization/1"))
+        || !matches!(
+            contract["version"].as_str(),
+            Some("kvalah-tokenization/1" | "kvalah-tokenization/2")
+        )
         || contract["backend"] != binding["backend"]
         || contract["model"]["revision"] != binding["revision"]
         || contract["model"]["files_digest"] != binding["files_digest"]
@@ -698,7 +706,7 @@ pub(super) async fn import(
     let context = LocalContext::new(&app.compute, app, prefs)?;
     let config = context.config(runtime.python.clone())?;
     let encoding = if let Some(revision) = model.pinned["source_revision"].as_str() {
-        let identity = json!({"revision":revision,"files_digest":model.files_digest,
+        let identity = json!({"version":"kvalah-tokenization/2","revision":revision,"files_digest":model.files_digest,
             "backend":if model.file_list.iter().any(|f|f["path"]=="tekken.json"){"mistral_common"}else{"transformers_fast"}});
         input["tokenizer_identity"] = identity.clone();
         identity
