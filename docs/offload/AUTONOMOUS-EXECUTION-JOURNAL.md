@@ -242,3 +242,7 @@ Next run the managed CPU regression and validate the local native Worker opt-in 
 ### Discovery and peer isolation
 
 Two provider metadata GETs in the Worker control were discovery, with no evidence of generation. Gate discovery under the same ownership as model calls. The isolated CLI contender test now proves zero provider trips before the short IPC deadline. Same-session and no-observer controls remain blocked for physical cross-principal acceptance. Next run the paired observer in CROSS-USER-IPC.md from two authorized sessions on each machine.
+
+### NEXT-05 Native Offload panel
+
+Research now reports Native Offload, IPC, model configuration, lanes, queue, cache, retained ownership and panel activity. Operations require the current workspace binding and epoch. Each submission uses the existing bounded CPU lane. No model is declared ready based only on configuration. Windows debug Dioxus produced the correct file digest from an actual WebView2 interaction. The SDK covers disabled, no-IPC, denied, stale and restarted cases. Next invoke node rust/tests/offload/workspace-panel.mjs <desktop-binary> and wire the optional typed adapters on the integrated candidate. Physical remote scheduling is not enabled.

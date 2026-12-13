@@ -1,4 +1,5 @@
 mod managed_gguf;
+mod native_offload;
 mod peer_connections;
 
 use crate::state::{Page, State};
@@ -550,6 +551,7 @@ fn Research() -> Element {
     };
     rsx! {
         div {class:"cards",
+            native_offload::NativeOffload {}
             if caps.enrollment {
                 RegisteredWorker { show_controls: false }
             } else {

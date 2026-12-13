@@ -39,7 +39,9 @@ const MODEL_LIMIT: Duration = Duration::from_secs(90);
 const OUTPUT_LIMIT: usize = 32 * 1024;
 static HTTP_REQUEST: AtomicU64 = AtomicU64::new(0);
 
+pub(super) mod workspace;
 pub(super) struct Offload {
+    panel: Mutex<Option<Subscriber>>,
     pub(super) workspace: kvalah_offload::Workspace,
     pub(super) binding: String,
     budget: Budget,
@@ -93,6 +95,7 @@ impl Offload {
             workspace,
             binding,
             budget,
+            panel: Mutex::new(None),
             pending: Arc::new(Semaphore::new(4)),
             cache: (super::offload_service::enabled()
                 && std::env::var("KVALAH_OFFLOAD_CACHE_DRAFTS").ok().as_deref() == Some("1"))

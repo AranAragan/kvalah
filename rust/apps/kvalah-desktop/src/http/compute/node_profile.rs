@@ -229,9 +229,9 @@ impl Source {
                 let record = required(&entry, "meta.json", 1 << 20)?;
                 let meta: Value = serde_json::from_slice(&record)?;
                 if meta["key"] != key
-                    || !meta["payload_sha256"]
+                    || meta["payload_sha256"]
                         .as_str()
-                        .is_some_and(|s| s.parse::<Sha256Digest>().is_ok())
+                        .is_none_or(|s| s.parse::<Sha256Digest>().is_err())
                     || !matches!(
                         meta["state"].as_str(),
                         Some(

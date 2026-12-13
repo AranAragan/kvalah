@@ -310,6 +310,32 @@ impl Workspace {
         }
     }
 
+    /// The interactive panel always supplies a single explicit selector.
+    /// Never silently substitute an all-workspace walk for missing input.
+    pub fn panel_request(&self, args: Value) -> Result<Request> {
+        let r = Request::parse(args)?;
+        let path = match r.op {
+            Operation::Hash => r
+                .paths
+                .as_ref()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0].as_str()),
+            Operation::Outline | Operation::Deps => r.path.as_deref(),
+            _ => r.glob.as_deref(),
+        }
+        .ok_or(Error::InvalidArguments)?;
+        if path.is_empty()
+            || path.len() > 256
+            || path
+                .chars()
+                .any(|ch| ch.is_control() || "*?[]{}!\\".contains(ch))
+            || self.scope.normalize(path, &self.filter)? != path
+        {
+            return Err(Error::InvalidPath);
+        }
+        Ok(r)
+    }
+
     pub fn execute(&self, request: Request, control: &Control) -> Result<Value> {
         let start = Instant::now();
         control.check()?;
