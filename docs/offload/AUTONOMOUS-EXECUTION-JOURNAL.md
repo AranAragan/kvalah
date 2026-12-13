@@ -365,3 +365,7 @@ Preserve replay barriers on journal rotation and reissue lost CLAIM safely. Next
 ### 03.6 · K07-08
 
 Require mutually pinned lab TLS and isolate signed cancellation from hashing. Next step is to run both lab directions on the frozen commit and keep production listener absent.
+
+### 03.6 · REG036
+
+Record audit dispositions and freeze stabilization candidate. Next step is to collect all eighteen hosted jobs on this exact commit and preserve first attempts.
