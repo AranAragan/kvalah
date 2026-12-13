@@ -107,10 +107,20 @@ fn observing() -> bool {
     std::env::var("KVALAH_OWNERSHIP_TRACE").as_deref() == Ok("1")
 }
 
+/// Owns an acquired OS lock, never the durable fence. On Unix closing one
+/// copy does not release flock while another thread's fork still holds the
+/// same open file description. Explicit unlock also covers early error exits.
+pub struct ResourceLock(std::fs::File);
+impl Drop for ResourceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Lease {
     metered: Option<Instant>,
     directory: Directory,
-    _lock: std::fs::File,
+    _lock: ResourceLock,
     fence: Fence,
 }
 
@@ -167,6 +177,7 @@ impl Lease {
                 TryLockError::Error(error) => error,
             });
         }
+        let lock = ResourceLock(lock);
         let mut fence = load(&directory)?;
         if let Some(previous) = reconciled {
             if retained(&fence) != Some(previous) {
@@ -486,9 +497,10 @@ fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
     Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"))
 }
 
-pub fn lock_quiescent(dir: &Directory) -> io::Result<std::fs::File> {
+pub fn lock_quiescent(dir: &Directory) -> io::Result<ResourceLock> {
     let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
     lock.try_lock().map_err(|_| resource_busy())?;
+    let lock = ResourceLock(lock);
     let fence = load(dir)?;
     if fence.owner.is_some()
         || fence
@@ -555,6 +567,7 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
             Err(TryLockError::Error(e)) => return Err(e),
         }
     }
+    let _lock = ResourceLock(lock);
     let mut fence = load(&dir)?;
     if reconcile_local_transfer(&mut fence).is_err() {
         send(json!({"error":"RESOURCE_QUIESCENCE_UNCONFIRMED","generation":fence.generation}))?;
@@ -628,6 +641,30 @@ mod tests {
         drop(authority);
         assert!(contender.take(Workload::ModelTransfer).is_err());
         assert_eq!(load(&directory).unwrap().owner, Some(Workload::Evaluation));
+    }
+
+    #[test]
+    fn duplicate_handle_does_not_extend_a_released_resource_lock() {
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let first = Lease::take(dir.path(), Workload::Training).unwrap();
+        let duplicate = first._lock.0.try_clone().unwrap();
+        assert_eq!(
+            Lease::take(dir.path(), Workload::Evaluation)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        first.quiesced().unwrap();
+        let next = Lease::take(dir.path(), Workload::Evaluation).unwrap();
+        assert_eq!(next.fence.generation, 2);
+        drop(duplicate);
+        assert!(Lease::take(dir.path(), Workload::Training).is_err());
+        let inherited = next._lock.0.try_clone().unwrap();
+        drop(next);
+        let error = Lease::take(dir.path(), Workload::Training).err().unwrap();
+        assert_eq!(error.to_string(), "RESOURCE_QUIESCENCE_UNCONFIRMED");
+        drop(inherited);
     }
 
     #[test]
