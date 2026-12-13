@@ -8,7 +8,7 @@ def verify():
     items={}
     expected = {'ci': 5, 'rust01': 4, 'offload-native': 1, 'workspace-cutover': 1}
     path = ROOT / '.github' / 'workflows'
-    for workflow in path.glob('*.y*ml'):
+    for workflow in [*path.glob('*.y*ml'), *(ROOT/'offload'/'.github'/'workflows').glob('*.y*ml')]:
         actions = re.findall(r'(?m)^[ \t-]*uses:\s*(\S+)', workflow.read_text(encoding='utf-8'))
         assert actions, workflow
         for action in actions:
