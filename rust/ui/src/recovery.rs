@@ -220,13 +220,18 @@ async fn settle_active_work(mut state: State, api: &Api) -> Option<bool> {
                 Some(live.request.clone())
             });
             if let Some(request) = request {
-                let _ = api
+                let result = api
                     .post_with_timeout::<Value>(
                         "/api/cancel",
                         &json!({"requestId": request}),
                         CANCEL_TIMEOUT.min(deadline.saturating_duration_since(now)),
                     )
                     .await;
+                if result.is_err()
+                    && let Some(live) = state.live.write().as_mut()
+                {
+                    live.cancel_failed(&request);
+                }
                 cancel_attempts += 1;
                 next_cancel = Instant::now() + Duration::from_secs(1);
             }
