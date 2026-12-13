@@ -5,6 +5,7 @@ mod analysis_cache;
 mod analysis_cache_tests;
 pub mod delegation;
 mod dependency_graph;
+pub mod egress;
 mod filter;
 mod intelligence;
 pub mod ipc;

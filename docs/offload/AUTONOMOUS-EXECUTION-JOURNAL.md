@@ -282,3 +282,20 @@ Research now reports Native Offload, IPC, model configuration, lanes, queue, cac
 
 ## NEXT-05 • Native interaction
 On the initial panel revision, a native Windows Dioxus WebView2 session opened Research, selected an input, ran the CPU operation and displayed its expected digest with eight capabilities. The process exited cleanly. This did not exercise other operating systems. Hosted formatting failed on two route arms. Corrected those and verified workspace formatting before a fresh check. Next verify the opt-in intelligence tools on the integrated branch.
+
+### F01 · feat(remote): verify bounded CPU assignments and reconcile signed results
+
+Six isolated contract tests passed with locked checks, strict Clippy and 40 existing Offload and MCP tests on Windows. Peer identity, independent consent, replay, durable commit, cancel and local admission are exercised. No product listener or physical dispatch.
+
+Next step is to validate independent receipt replays and gated transport after upstream review. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### NEXT-06 bounded HTTPS slot
+
+One local CPU SHA-256 capability. Kvalah HTTPS v2, exact pin, pre-enrolled public keys, single-use signed offer challenge and durable dispatch. The origin may reject enrollment or revoke a slot. The Worker obtains a local Governor permit, checks cancellation before hashing and reuses a durable signed result after a lost ACK. This is not general remote MCP. No default listener. Automated loopback used a fresh synthetic snapshot, one commit and one duplicate. Next build cargo build --locked -p kvalah-remote-offload --example peer_lab in rust/, then run rust/tests/offload/remote-cpu.mjs with the exact lab binary, OpenSSL path, fresh directory and two authorized private addresses. Physical enrollment is distinct from product profile migration.
+
+### Handoff instrumentation
+
+Publish public enrollment in the secure lab exchange using a fresh temporary name and atomic rename once complete. Windows observed sharing violation and macOS an incomplete JSON read without this publication step. An uncertain claim remains quarantined. Report the transport category and phase without endpoint secrets, input bytes or credential contents. Next inspect the exact phase on the authorized LAN and keep the original expiry budget.
+
+## NEXT-06 • Direct origin connection
+The inbound origin path hit TCP connection failures on two machines. The reverse physical control completed one signed SHA-256 and one duplicate receipt. Direct dispatch preserves the same identities, CPU admission, grant and SQLite journal when only the worker can listen. No execution retry on ambiguous transport. Eight Rust tests, strict Clippy and direct TLS loopback passed on Windows. The earlier formatting failure on the channel was corrected. Next run the two physical directions with the MSI as origin. No remote capability enabled by default.
