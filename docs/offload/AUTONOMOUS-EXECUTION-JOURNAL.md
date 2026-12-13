@@ -226,3 +226,6 @@ One local CPU SHA-256 capability. Kvalah HTTPS v2, exact pin, pre-enrolled publi
 ### Handoff instrumentation
 
 Publish public enrollment in the secure lab exchange using a fresh temporary name and atomic rename once complete. Windows observed sharing violation and macOS an incomplete JSON read without this publication step. An uncertain claim remains quarantined. Report the transport category and phase without endpoint secrets, input bytes or credential contents. Next inspect the exact phase on the authorized LAN and keep the original expiry budget.
+
+## NEXT-06 • Direct origin connection
+The inbound origin path hit TCP connection failures on two machines. The reverse physical control completed one signed SHA-256 and one duplicate receipt. Direct dispatch preserves the same identities, CPU admission, grant and SQLite journal when only the worker can listen. No execution retry on ambiguous transport. Eight Rust tests, strict Clippy and direct TLS loopback passed on Windows. The earlier formatting failure on the channel was corrected. Next run the two physical directions with the MSI as origin. No remote capability enabled by default.

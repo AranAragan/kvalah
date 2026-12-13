@@ -18,6 +18,159 @@ fn binary(assignment: &Assignment) -> Vec<u8> {
     out.extend_from_slice(assignment.input());
     out
 }
+
+// Optional direct origin connection. Only the five typed messages below may
+// traverse it. Both directions retain the exact v1 job, grant and receipt.
+const OFFER: &str = "/v2/offload/1/direct/offer";
+const SEND: &str = "/v2/offload/1/direct/execute";
+const RECONCILE: &str = "/v2/offload/1/direct/reconcile";
+const STOP: &str = "/v2/offload/1/direct/cancel";
+const ACCEPT: &str = "/v2/offload/1/direct/ack";
+const QUERY: &str = "kvalah/offload/reconcile/1";
+
+fn pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut b = (first.len() as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(first);
+    b.extend_from_slice(second);
+    b
+}
+impl Peer {
+    pub async fn direct_offer(
+        &self,
+        origin: &PublicIdentity,
+        worker: &PublicIdentity,
+        now: impl Fn() -> u64,
+    ) -> Result<Capability> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| Storage)?;
+        let nonce = h(&bytes)[..32].to_owned();
+        let response = self.post(OFFER, nonce.as_bytes().to_vec()).await?;
+        Capability::negotiate(&response, worker, origin, &nonce, now())
+    }
+    /// Register before the first send. An ambiguous response can only initiate
+    /// reconciliation. Neither this method nor the client retries execution.
+    pub async fn direct_send(
+        &self,
+        job: &Assignment,
+        store: &mut Journal,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        job.task.validate(now)?;
+        store.register(job)?;
+        self.post(SEND, binary(job)).await
+    }
+    pub async fn direct_reconcile(
+        &self,
+        job: &Assignment,
+        origin: &SignerId,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        job.task.validate(now)?;
+        let challenge = origin.sign(
+            QUERY,
+            (
+                h(job.wire()),
+                job.task.grant.expires,
+                job.task.grant.generation,
+            ),
+        )?;
+        self.post(RECONCILE, pair(job.wire(), &challenge)).await
+    }
+    pub async fn direct_ack(&self, job: &Assignment, ack: &[u8]) -> Result<()> {
+        let reply = self.post(ACCEPT, pair(job.wire(), ack)).await?;
+        if !reply.is_empty() {
+            return Err(Invalid);
+        }
+        Ok(())
+    }
+    pub async fn direct_cancel(
+        &self,
+        job: &Assignment,
+        origin: &SignerId,
+        expires: u64,
+    ) -> Result<()> {
+        self.post(STOP, pair(job.wire(), &job.cancel(origin, expires)?))
+            .await
+            .map(|_| ())
+    }
+}
+fn direct(
+    worker: &mut Worker<'_>,
+    route: &str,
+    body: &[u8],
+    host: &mut Host<'_>,
+) -> Result<Vec<u8>> {
+    let now = (host.clock)().wall_ms;
+    if route == OFFER {
+        if !worker.local.allowed() {
+            return Err(Denied);
+        }
+        return worker.local.announce(
+            worker.signer,
+            worker.origin,
+            std::str::from_utf8(body).map_err(|_| Invalid)?,
+            now.saturating_add(15000),
+        );
+    }
+    let d = split(body)?;
+    let wire = &d.assignment;
+    if route != SEND && d.input.len() > MAX_FRAME {
+        return Err(Invalid);
+    }
+    let task = worker.authenticate(wire)?;
+    match route {
+        SEND => {
+            if d.input.len() != task.bytes as usize
+                || h(&d.input) != task.snapshot
+                || host.device.backend != Some(kvalah_protocol::dto::Backend::NativeCpu)
+            {
+                return Err(Invalid);
+            }
+            let pending = worker.receive(wire, now)?;
+            worker.execute(pending, &d.input, host)
+        }
+        RECONCILE => {
+            task.validate(now)?;
+            let signed: (String, u64, u32) = verify(&d.input, worker.origin, QUERY)?;
+            if signed != (h(wire), task.grant.expires, task.grant.generation) {
+                return Err(Denied);
+            }
+            worker.resend(wire)
+        }
+        STOP => worker.cancel(wire, &d.input, now).map(|_| vec![]),
+        ACCEPT => worker.acknowledge(wire, &d.input).map(|_| vec![]),
+        _ => Err(Denied),
+    }
+}
+/// Mount only on an explicitly enabled, peer-restricted TLS listener. The
+/// caller supplies a current enrollment decision and its existing local Host.
+pub fn serve_direct(
+    worker: &mut Worker<'_>,
+    req: Request<Bytes>,
+    host: &mut Host<'_>,
+    enrolled: bool,
+) -> Response<Bytes> {
+    let result = if enrolled
+        && req.method() == Method::POST
+        && req.uri().authority().is_none()
+        && req.uri().query().is_none()
+        && req.body().len() <= BODY_LIMIT
+    {
+        direct(worker, req.uri().path(), req.body(), host)
+    } else {
+        Err(Denied)
+    };
+    let (status, b) = match result {
+        Ok(v) => (200, v),
+        Err(_) => (403, vec![]),
+    };
+    Response::builder()
+        .status(status)
+        .header("cache-control", "no-store")
+        .body(Bytes::from(b))
+        .unwrap_or_default()
+}
+
 pub struct Delivery {
     pub assignment: Vec<u8>,
     pub input: Vec<u8>,
@@ -86,7 +239,7 @@ impl Slot {
     }
     pub fn request_cancel(&mut self) -> Result<()> {
         self.journal.db.execute(
-            "UPDATE http_slot SET cancelled=1 WHERE digest=?1",
+            "UPDATE http_slot SET cancelled=1 WHERE digest=?1 AND EXISTS(SELECT 1 FROM job WHERE digest=?1 AND state='issued')",
             [h(self.assignment.wire())],
         )?;
         Ok(())
@@ -199,14 +352,20 @@ impl Peer {
         if self.stop.is_cancelled() {
             return Err(Cancelled);
         }
-        if data.len() > MAX_FRAME {
+        if data.len()
+            > if path == SEND {
+                BODY_LIMIT
+            } else {
+                MAX_FRAME * 2 + 4
+            }
+        {
             return Err(Invalid);
         }
         let request = Request::post(path)
             .body(RequestBody::bytes(data))
             .map_err(|_| Invalid)?;
         let mut out = vec![];
-        let lane = if path == CLAIM {
+        let lane = if path == CLAIM || path == SEND {
             Channel::Data
         } else {
             Channel::Control
@@ -216,12 +375,15 @@ impl Peer {
             .request(lane, request, &mut out, &self.stop)
             .await
             .map_err(|error| {
-                eprintln!("{}",serde_json::json!({
-                    "event":"offload_transport_error","route":path,
-                    "category":format!("{:?}",error.category),
-                    "phase":error.phase.map(|v|format!("{v:?}")),
-                    "status":error.http_status
-                }));
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event":"offload_transport_error","route":path,
+                        "category":format!("{:?}",error.category),
+                        "phase":error.phase.map(|v|format!("{v:?}")),
+                        "status":error.http_status
+                    })
+                );
                 if self.stop.is_cancelled() {
                     Cancelled
                 } else {

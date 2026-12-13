@@ -123,6 +123,183 @@ async fn main_lab() {
     let mut journal = Journal::new(Connection::open(&dbfile).unwrap()).unwrap();
     let ip: Ipv4Addr = args[2].parse().unwrap();
     let stop = CancellationToken::new();
+
+    if args[1] == "origin-synthetic" {
+        event(json!({"event":"issuer","spki":pk}));
+        let path = std::path::Path::new(&args[3]);
+        while !path.exists() && at.elapsed() < Duration::from_secs(100) {
+            tokio::time::sleep(Duration::from_millis(200)).await
+        }
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(meta.is_file() && meta.len() < 1024);
+        let Some(config) = fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            event(json!({"event":"invalid_enrollment"}));
+            return;
+        };
+        let wk = PublicIdentity::from_spki_b64(config["spki"].as_str().unwrap()).unwrap();
+        let endpoint = config["endpoint"].as_str().unwrap();
+        let pin = config["pin"].as_str().unwrap();
+        let cl = if ip.is_loopback() {
+            assert!(endpoint.starts_with("https://127.0.0.1:"));
+            Client::new(endpoint, pin, opts())
+        } else {
+            Client::new_private_lan(endpoint, pin, opts(), ip)
+        }
+        .unwrap();
+        let peer = Peer::new(cl, stop);
+        let send = Instant::now();
+        let cap = peer.direct_offer(key.identity(), &wk, now).await.unwrap();
+        let offer_us = send.elapsed().as_micros();
+        let wid = wk.digest().to_string();
+        let prep = Instant::now();
+        let packet = format!("Synthetic QA row {}\n", random()).repeat(256);
+        let expected = sha256(packet.as_bytes()).to_string();
+        fs::write(scope.join("packet.txt"), &packet).unwrap();
+        let ctl = Control::new(Duration::from_secs(5));
+        let export = workspace
+            .export_text("packet.txt", &wid, &Permit(&wid, &expected), &ctl)
+            .unwrap();
+        let prep_us = prep.elapsed().as_micros();
+        let start = Instant::now();
+        let digest = sha256(export.as_bytes()).to_string();
+        let local_us = start.elapsed().as_micros();
+        assert_eq!(expected, digest);
+        let g = Grant {
+            id: random(),
+            generation: 1,
+            nonce: random(),
+            expires: now() + 90000,
+            result_limit: 4096,
+            wall_ms: 10000,
+        };
+        let assign = Assignment::issue(&key, export, g, cap, now()).unwrap();
+        let task = sha256(assign.wire()).to_string();
+        let delivery = Instant::now();
+        let receipt = peer
+            .direct_send(&assign, &mut journal, now())
+            .await
+            .unwrap();
+        let first_us = delivery.elapsed().as_micros();
+        let verification = Instant::now();
+        let first = journal.commit(&assign, &wk, &receipt, &key, now()).unwrap();
+        assert!(first.fresh);
+        assert_eq!(first.output.as_deref(), Some(digest.as_str()));
+        let commit_us = verification.elapsed().as_micros();
+        // ACK deliberately withheld. Reopen the original durable journal.
+        drop(journal);
+        let mut saved = Journal::new(Connection::open(&dbfile).unwrap()).unwrap();
+        let retry = Instant::now();
+        let prior = peer.direct_reconcile(&assign, &key, now()).await.unwrap();
+        assert_eq!(receipt, prior);
+        let again = saved.commit(&assign, &wk, &prior, &key, now()).unwrap();
+        assert!(!again.fresh);
+        assert_eq!(again.ack, first.ack);
+        peer.direct_ack(&assign, &again.ack).await.unwrap();
+        event(
+            json!({"event":"committed","task":task,"localUs":local_us,"prepareUs":prep_us,"offerUs":offer_us,"remoteUs":first_us,"verifyCommitUs":commit_us,"recoveryUs":retry.elapsed().as_micros(),"elapsedUs":send.elapsed().as_micros(),"digest":digest,"bytes":packet.len(),"commits":1,"duplicates":1,"receipt":serde_json::from_slice::<serde_json::Value>(&receipt).unwrap(),"ack":serde_json::from_slice::<serde_json::Value>(&again.ack).unwrap(),"assignment":serde_json::from_slice::<serde_json::Value>(assign.wire()).unwrap()}),
+        );
+        return;
+    }
+    if args[1] == "listen-synthetic" {
+        let peer: Ipv4Addr = args[3].parse().unwrap();
+        let origin = PublicIdentity::from_spki_b64(&args[4]).unwrap();
+        let policy = Policy {
+            pause_on_games: kvalah_platform::game_supported(),
+            ..Policy::default()
+        };
+        let policy_digest = sha256(&serde_json::to_vec(&policy).unwrap()).to_string();
+        let local = Capability::cpu(policy_digest.clone(), true);
+        let mut governor = Governor::new(policy.clone(), Ledger::default()).unwrap();
+        governor.enable_locally(true);
+        let before = sample(now()).unwrap();
+        governor.set_sensors(before.clone());
+        let decision = governor.observe_admission(moment(at));
+        if !decision.run {
+            event(json!({"event":"denied","denial":decision.reason}));
+            return;
+        }
+        let bind = TcpListener::bind((ip, 0)).await.unwrap();
+        let addr = bind.local_addr().unwrap();
+        let cert = frame();
+        let pin = sha256(&cert).to_string();
+        let key_tls = rustls::pki_types::PrivatePkcs8KeyDer::from(frame()).into();
+        let server = if ip.is_loopback() && peer.is_loopback() {
+            LocalServer::new(bind, cert.into(), key_tls, opts())
+        } else {
+            LocalServer::new_private_lan(bind, cert.into(), key_tls, opts(), vec![peer])
+        }
+        .unwrap();
+        let pair = Arc::new(Mutex::new((governor, journal, false)));
+        let cloned = pair.clone();
+        let close = stop.clone();
+        let run=tokio::spawn(server.serve(move|req|{
+            let begin=Instant::now();
+            let mut lock=cloned.lock().unwrap();
+            let (governor,journal,finished)=&mut *lock;
+            let measured=now();
+            let sensors=sample(measured).unwrap();
+            governor.set_sensors(sensors.clone());
+            let decision=governor.observe_admission(moment(at));
+                let space = kvalah_platform::volume_space(&fs::File::open(&dbfile).unwrap())
+        .unwrap()
+        .available;
+    let d = DeviceSnapshot {
+        approved: true,
+        drained: false,
+        consent: true,
+        allowed_workloads: vec![Workload::Offload],
+        heartbeat_at: Some(measured),
+        transport_age_ms: Some(now().saturating_sub(measured)),
+        backend: Some(Backend::NativeCpu),
+        runtime: None,
+        runtime_observed_at: None,
+        model: None,
+        calibration_key: None,
+        preflight_ok: decision.run,
+        preflight_context: None,
+        ram_sample_age_ms: Some(now().saturating_sub(measured)),
+        gpu_sample_age_ms: None,
+        ram_available: sensors.ram_available_bytes,
+        ram_reserve: Some(policy.ram_reserve_bytes()),
+        vram_free: None,
+        vram_reserve: None,
+        worker_limit: None,
+        memory_pressure: sensors.memory_pressure.unwrap(),
+        temperature_c: None,
+        temperature_limit_c: None,
+        disk_available: Some(space.try_into().unwrap()),
+        traffic_remaining: Some(governor.traffic_remaining(Some(Network::Lan))),
+        cpu_budget_pct: Some(policy.cpu_target_pct),
+        gpu_duty_pct: None,
+        governor_allowed: decision.run,
+        busy: governor.resources_held(),
+    };
+            let local_scope=Control::new(Duration::from_secs(10));
+            let mut worker=Worker{signer:&key,origin:&origin,local:local.clone(),store:journal};
+            let mut host=Host{governor,device:&d,workspace:&workspace,clock:&||moment(at),control:&local_scope};
+            let size=req.body().len();
+            let stage=match req.uri().path().rsplit('/').next(){Some("offer")=>"offer",Some("execute")=>"execute",Some("reconcile")=>"reconcile",Some("ack")=>"ack",_=>"other"};
+            let resp=serve_direct(&mut worker,req,&mut host,true);
+            if stage=="ack"&&resp.status()==200{*finished=true;}
+            event(json!({"event":"worker","stage":stage,"ms":now(),"status":resp.status().as_u16(),"idle":sensors.idle_s,"onBattery":sensors.on_battery,"ram":sensors.ram_available_bytes,"admission":decision.run,"reason":decision.reason,"bytes":size,"handlingUs":begin.elapsed().as_micros(),"busy":governor.resources_held()}));
+            async move{resp}
+        },close));
+        event(json!({"event":"enroll","pin":pin,"spki":pk,"endpoint":format!("https://{addr}")}));
+        while at.elapsed() < Duration::from_secs(82)
+            && !pair.lock().unwrap().2
+            && !run.is_finished()
+        {
+            tokio::time::sleep(Duration::from_millis(180)).await
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.cancel();
+        run.await.unwrap().unwrap();
+        event(json!({"event":"worker_done","acknowledged":pair.lock().unwrap().2}));
+        return;
+    }
     if args[1] == "serve-synthetic" {
         let peer: Ipv4Addr = args[3].parse().unwrap();
         let wk = PublicIdentity::from_spki_b64(&args[4]).unwrap();

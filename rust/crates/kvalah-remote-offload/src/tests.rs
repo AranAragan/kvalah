@@ -214,6 +214,54 @@ impl Lab {
     }
 }
 #[test]
+fn direct_enrollment_snapshot_and_replay() {
+    let mut l = Lab::new();
+    let a = l.task(grant());
+    l.dev.backend = Some(kvalah_protocol::dto::Backend::NativeCpu);
+    let mut s = db(&l.dir, "direct");
+    let mut worker = Worker {
+        signer: &l.worker,
+        origin: l.origin.identity(),
+        local: l.cap.clone(),
+        store: &mut s,
+    };
+    let mut host = Host {
+        governor: &mut l.gov,
+        workspace: &l.ws,
+        control: &l.ctl,
+        device: &l.dev,
+        clock: &now,
+    };
+    let mut send = |route: &str, body: Vec<u8>, approved| {
+        channel::serve_direct(
+            &mut worker,
+            hyper::Request::post(format!("/v2/offload/1/direct/{route}"))
+                .body(body.into())
+                .unwrap(),
+            &mut host,
+            approved,
+        )
+    };
+    let mut frame = (a.wire().len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(a.wire());
+    frame.extend_from_slice(a.input());
+    assert_eq!(send("execute", frame.clone(), false).status(), 403);
+    assert_eq!(send("execute?alt=2", frame.clone(), true).status(), 403);
+    let mut other = frame.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert_eq!(send("execute", other, true).status(), 403);
+    assert_eq!(
+        send("execute", vec![5; channel::BODY_LIMIT + 1], true).status(),
+        403
+    );
+    let good = send("execute", frame.clone(), true);
+    assert_eq!(good.status(), 200);
+    assert_eq!(send("execute", frame.clone(), true).status(), 403);
+    frame.truncate(a.wire().len() + 4);
+    frame.extend_from_slice(b"unsigned");
+    assert_eq!(send("reconcile", frame, true).status(), 403);
+}
+#[test]
 fn separate_consent_paths_secrets_and_snapshot() {
     let l = Lab::new();
     let k = key_id(l.worker.identity());
