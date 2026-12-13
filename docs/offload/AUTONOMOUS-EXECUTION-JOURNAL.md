@@ -369,3 +369,11 @@ Require mutually pinned lab TLS and isolate signed cancellation from hashing. Ne
 ### 03.6 · REG036
 
 Record audit dispositions and freeze stabilization candidate. Next step is to collect all eighteen hosted jobs on this exact commit and preserve first attempts.
+
+### 03.6 · Evaluation handoff
+
+In the first Apple Silicon attempt of run 49084315856, job 150986144397, generation 16 reached quiescence. The Worker acquired generation 17 under Training before the Evaluation request encountered a busy lock 10 ms later. This establishes contention in that run only. It cannot identify the owner of older HTTP failures.
+
+Two isolated tests first reproduced an immediate conflict. Governed local Evaluation now uses the existing bounded setup handoff only for live lock contention, before dispatch. The worker retains ownership until release. Reload policy inputs and the durable ledger after waiting. Retained owners, storage errors and cancellation still close the path. The HTTP deadline is unchanged.
+
+Windows passed eight preparation checks and all seven implementation B routes on an isolated three-worker fixture. Next step is to check the exact candidate on Apple Silicon and retain the original failed attempt.

@@ -617,9 +617,11 @@ impl LocalContext {
 
     pub(super) fn for_background_setup(mut self) -> Self {
         // The connected Worker may briefly own the same lease for its runtime probe.
-        self.resource_wait = Duration::from_secs(5);
+        self.resource_wait = Self::LOCAL_HANDOFF;
         self
     }
+
+    const LOCAL_HANDOFF: Duration = Duration::from_secs(5);
 
     fn begin_local_work(
         &self,
@@ -641,8 +643,15 @@ impl LocalContext {
         };
         let started = Instant::now();
         let governor = admit(started)?;
-        let (lease, waited) =
-            take_preparation_lease(&self.path, workload, cancel, self.resource_wait)?;
+        // A connected Worker fences its claim poll as Training even between rounds.
+        // Wait only on the live lock, never on a retained durable owner. This happens
+        // before dispatch, so neither the HTTP request nor the evaluation is retried.
+        let wait = if governed && workload == Workload::Evaluation {
+            self.resource_wait.max(Self::LOCAL_HANDOFF)
+        } else {
+            self.resource_wait
+        };
+        let (lease, waited) = take_preparation_lease(&self.path, workload, cancel, wait)?;
         let (governor, started) = if waited && !cancel.is_cancelled() {
             // Load the latest ledger and sample again after the previous owner released.
             // Waiting for the resource does not count as active compute time.
@@ -961,11 +970,54 @@ fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
 #[cfg(test)]
 #[test]
 fn preparation_rechecks_governor_after_waiting_for_ownership() {
+    recheck_after_worker_poll(Workload::ModelLoading, false);
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_cancel_keeps_worker_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Lease::take(dir.path(), Workload::Training).unwrap();
+    let fence = dir.path().join("resource-ownership.json");
+    let saved = std::fs::read(&fence).unwrap();
+    let token = CancellationToken::new();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            take_preparation_lease(
+                dir.path(),
+                Workload::Evaluation,
+                &token,
+                LocalContext::LOCAL_HANDOFF,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        token.cancel();
+        let error = waiter.join().unwrap().err().unwrap();
+        assert_eq!(error.code, Some("STOPPED"));
+    });
+    assert_eq!(std::fs::read(fence).unwrap(), saved);
+    owner.quiesced().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_during_worker_poll_rechecks_memory() {
+    recheck_after_worker_poll(Workload::Evaluation, false);
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_during_worker_poll_gets_next_generation() {
+    recheck_after_worker_poll(Workload::Evaluation, true);
+}
+
+#[cfg(test)]
+fn recheck_after_worker_poll(request: Workload, enough: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
-    let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
+    let owner = Lease::take(dir.path(), Workload::Training).unwrap();
     let (sampled, initial_sample) = mpsc::channel();
     let samples = Arc::new(AtomicUsize::new(0));
     let sampler_calls = samples.clone();
@@ -988,7 +1040,11 @@ fn preparation_rechecks_governor_after_waiting_for_ownership() {
                 sampled.send(()).unwrap();
             }
             Ok(Sensors {
-                ram_available_bytes: Some(if first { reserve + 1 } else { reserve - 1 }),
+                ram_available_bytes: Some(if first || enough {
+                    reserve + 1
+                } else {
+                    reserve - 1
+                }),
                 ram_observed_at: Some(moment(Instant::now()).wall_ms),
                 on_battery: Some(false),
                 ..Sensors::default()
@@ -998,23 +1054,45 @@ fn preparation_rechecks_governor_after_waiting_for_ownership() {
         test: true,
         paused: false,
         resource_wait: Duration::ZERO,
-    }
-    .for_background_setup();
+    };
+    let context = if request == Workload::ModelLoading {
+        context.for_background_setup()
+    } else {
+        context
+    };
 
     let result = std::thread::scope(|scope| {
-        let preparation = scope.spawn(|| {
-            context.begin_local_work(Workload::ModelLoading, true, &CancellationToken::new())
-        });
+        let preparation =
+            scope.spawn(|| context.begin_local_work(request, true, &CancellationToken::new()));
         initial_sample.recv_timeout(Duration::from_secs(3)).unwrap();
         // Keep ownership through the first polling interval after admission.
         std::thread::sleep(Duration::from_millis(125));
         owner.quiesced().unwrap();
         preparation.join().unwrap()
     });
-    let error = result
-        .err()
-        .expect("the changed memory sample must deny the work");
-    assert!(error.detail.unwrap().contains("LowMemory"));
+    if enough {
+        let (lease, _, _) =
+            result.unwrap_or_else(|e| panic!("expected evaluation, got {:?}", e.code));
+        let fence: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("resource-ownership.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fence["generation"], 2);
+        assert_eq!(fence["owner"], "evaluation");
+        lease.quiesced().unwrap();
+    } else {
+        let error = result
+            .err()
+            .expect("the changed memory sample must deny the work");
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("LowMemory")),
+            "wrong rejection {:?}",
+            error.code
+        );
+    }
     assert_eq!(samples.load(Ordering::SeqCst), 2);
     // Admission denial after acquisition must return the lease normally.
     Lease::take(dir.path(), Workload::ModelLoading)
