@@ -217,7 +217,13 @@ async fn main_lab() {
     }
     let meta = fs::symlink_metadata(path).unwrap();
     assert!(meta.is_file() && meta.len() < 1024);
-    let config: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let Some(config) = fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        event(json!({"event":"invalid_enrollment"}));
+        return;
+    };
     let origin = PublicIdentity::from_spki_b64(config["spki"].as_str().unwrap()).unwrap();
     let endpoint = config["endpoint"].as_str().unwrap();
     let pin = config["pin"].as_str().unwrap();
@@ -236,7 +242,15 @@ async fn main_lab() {
             .transfer_decision(moment(at), BODY_LIMIT as u64)
             .run
     );
-    let delivery = peer.claim(&key, &origin, &local, now).await.unwrap();
+    let delivery = match peer.claim(&key, &origin, &local, now).await {
+        Ok(delivery) => delivery,
+        Err(refusal) => {
+            event(
+                json!({"event":"claim_rejected","reason":format!("{refusal:?}"),"elapsedMs":send.elapsed().as_millis()}),
+            );
+            return;
+        }
+    };
     let claim_us = send.elapsed().as_micros();
     let wire = &delivery.assignment;
     let input = &delivery.input;

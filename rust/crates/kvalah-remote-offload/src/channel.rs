@@ -215,7 +215,13 @@ impl Peer {
             .client
             .request(lane, request, &mut out, &self.stop)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                eprintln!("{}",serde_json::json!({
+                    "event":"offload_transport_error","route":path,
+                    "category":format!("{:?}",error.category),
+                    "phase":error.phase.map(|v|format!("{v:?}")),
+                    "status":error.http_status
+                }));
                 if self.stop.is_cancelled() {
                     Cancelled
                 } else {

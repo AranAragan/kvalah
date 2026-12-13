@@ -222,3 +222,7 @@ Next step is to validate independent receipt replays and gated transport after u
 ### NEXT-06 bounded HTTPS slot
 
 One local CPU SHA-256 capability. Kvalah HTTPS v2, exact pin, pre-enrolled public keys, single-use signed offer challenge and durable dispatch. The origin may reject enrollment or revoke a slot. The Worker obtains a local Governor permit, checks cancellation before hashing and reuses a durable signed result after a lost ACK. This is not general remote MCP. No default listener. Automated loopback used a fresh synthetic snapshot, one commit and one duplicate. Next build cargo build --locked -p kvalah-remote-offload --example peer_lab in rust/, then run rust/tests/offload/remote-cpu.mjs with the exact lab binary, OpenSSL path, fresh directory and two authorized private addresses. Physical enrollment is distinct from product profile migration.
+
+### Handoff instrumentation
+
+Publish public enrollment in the secure lab exchange using a fresh temporary name and atomic rename once complete. Windows observed sharing violation and macOS an incomplete JSON read without this publication step. An uncertain claim remains quarantined. Report the transport category and phase without endpoint secrets, input bytes or credential contents. Next inspect the exact phase on the authorized LAN and keep the original expiry budget.
