@@ -305,3 +305,6 @@ Merged the component histories on the isolated branch. Integration format, stric
 
 ## Managed Worker • Native profile binding in the desktop lab
 An isolated debug Worker can select its own device via KVALAH_LAB_TRAINING_DEVICE. Requires a reviewed, separate native_training scope on its current enrollment with matching device, token contract, full local record digest and reviewed profile digest. Requires verified model provenance and a fresh matching local profile. No inheritance from Storage or Evaluation, no activation in release builds, no restoration of a revoked grant. Local preflight only. Employment of the existing execution fence, sensor loop and original policy is mandatory. Consent test and 19 Worker tests passed on Windows with one ignored. Next check the actual registered lab heartbeat and run the Coordinator's admission before issuing a synthetic assignment.
+
+## Lab • Provenance verification cost
+A full local model check reached the caller deadline. Fetching the pinned inventory separately took 2.18 s. Two 32 MiB probes in the MSRV debug profile took 749–771 ms for sha2 and 13.4 ms for the existing ring dependency. Switched the streaming digest to ring. Differential tests retain the Git blob hash and SHA-256, size checks and cancellation. No timeout or trust changes. Next repeat the real pinned model check under the same budget.

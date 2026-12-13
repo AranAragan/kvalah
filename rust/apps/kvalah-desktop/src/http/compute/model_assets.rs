@@ -232,7 +232,7 @@ fn file_hashes(
                 .ok_or_else(invalid)?,
         )
         .map_err(bridge_error)?;
-    let mut sha = Sha256::new();
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
     let mut oid = git.then(|| ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY));
     if let Some(oid) = &mut oid {
         oid.update(format!("blob {size}\0").as_bytes());
@@ -266,7 +266,8 @@ fn file_hashes(
         ));
     }
     Ok((
-        Sha256Digest::from_bytes(sha.finalize().into()).to_string(),
+        Sha256Digest::from_bytes(sha.finish().as_ref().try_into().map_err(|_| invalid())?)
+            .to_string(),
         oid.map(|o| {
             o.finish()
                 .as_ref()
@@ -788,4 +789,36 @@ pub(super) async fn obtain(
         .await
         .map_err(|_| unavailable())?;
     Ok(target)
+}
+
+#[cfg(test)]
+mod asset_digest_tests {
+    use super::*;
+    #[test]
+    fn streamed_lfs_and_git_sha_are_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.txt");
+        let stop = CancellationToken::new();
+        for n in [3, 131071, 131072, 131073, 261000] {
+            let buf = vec![b'a'; n];
+            std::fs::write(&path, &buf).unwrap();
+            let sha = Sha256Digest::from_bytes(Sha256::digest(&buf).into()).to_string();
+            let mut blob = format!("blob {n}\0").into_bytes();
+            blob.extend_from_slice(&buf);
+            let oid = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &blob)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let result = file_hashes(&path, n as u64, true, &stop).unwrap();
+            assert_eq!(result, (sha.clone(), Some(oid)));
+            assert_eq!(
+                file_hashes(&path, n as u64, false, &stop).unwrap(),
+                (sha, None)
+            );
+            assert!(file_hashes(&path, n as u64 + 1, false, &stop).is_err());
+        }
+        stop.cancel();
+        assert!(file_hashes(&path, 261000, true, &stop).is_err());
+    }
 }
