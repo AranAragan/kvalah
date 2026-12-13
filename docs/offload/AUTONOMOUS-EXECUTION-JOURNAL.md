@@ -325,3 +325,7 @@ Pin workflow checkout and separate candidate cancellation groups. Next step is t
 ### 03.6 · K09
 
 Bind native IPC workspace sessions to an OS peer and mutual nonce proofs. Next step is to isolate queue faults and exercise subscriber cancellation.
+
+### 03.6 · K18-19
+
+Keep control responsive and fence unconfirmed model jobs after a panic. Next step is to run the real Desktop IPC fixture and audit daily accounting.

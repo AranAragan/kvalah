@@ -13,12 +13,77 @@ use zeroize::Zeroizing;
 pub(crate) struct LocalClient {
     endpoint: PathBuf,
     token: Zeroizing<String>,
-    session: Mutex<Option<Session>>,
+    sessions: Box<[Mutex<Option<Session>>; 3]>,
 }
 
 struct Session {
     stream: BufStream<SharedClientStream>,
     next: u64,
+}
+
+// One outstanding call per lane. A dropped, fully flushed request owns
+// its stream until a best-effort Cancel is sent. A partial frame is only
+// closed. Disconnect remains the server's independent cleanup path.
+struct InFlight(Option<Session>);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        static DRAIN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let Some(mut session) = self.0.take() else {
+            return;
+        };
+        let Ok(slot) = DRAIN.try_acquire() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _slot = slot;
+            let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                ipc::write(
+                    &mut session.stream,
+                    &Message::Cancel { id: session.next },
+                    4096,
+                )
+                .await?;
+                session.stream.flush().await
+            })
+            .await;
+        });
+    }
+}
+
+fn lane(method: Method) -> usize {
+    match method {
+        Method::Status | Method::Metrics => 0,
+        Method::Compute => 1,
+        Method::Delegate | Method::Lease | Method::Release => 2,
+    }
+}
+
+#[tokio::test]
+async fn cancellation_targets_the_inflight_id_and_control_is_independent() {
+    let sessions: [Mutex<Option<Session>>; 3] = Default::default();
+    let _busy = sessions[lane(Method::Delegate)].lock().await;
+    assert!(sessions[lane(Method::Status)].try_lock().is_ok());
+    assert!(sessions[lane(Method::Compute)].try_lock().is_ok());
+    let mut listener = kvalah_platform::SharedListener::bind().unwrap();
+    let path = listener.path.clone();
+    let (stream, peer) = tokio::join!(connect_shared(&path), listener.accept());
+    let mut peer = tokio::io::BufReader::new(peer.unwrap());
+    drop(InFlight(Some(Session {
+        stream: BufStream::new(stream.unwrap()),
+        next: 42,
+    })));
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        ipc::read::<Message>(&mut peer, 4096),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(frame, Some(Message::Cancel { id: 42 })));
 }
 
 impl LocalClient {
@@ -36,7 +101,7 @@ impl LocalClient {
         Ok(Self {
             endpoint,
             token,
-            session: Mutex::new(None),
+            sessions: Default::default(),
         })
     }
 
@@ -104,13 +169,18 @@ impl LocalClient {
         timeout_ms: u64,
     ) -> Result<Value> {
         use tokio::io::AsyncWriteExt;
-        let mut shared = self.session.lock().await;
+        let started = std::time::Instant::now();
+        let mut shared = self.sessions[lane(method)].lock().await;
         // Moving the channel out makes cancellation close it. A disconnected
         // call is never replayed, even if the server's outcome is ambiguous.
         let mut session = match shared.take() {
             Some(session) => session,
             None => self.open(workspace).await?,
         };
+        let timeout_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if timeout_ms < 100 {
+            return Err(Error::Deadline.into());
+        }
         session.next += 1;
         let id = session.next;
         ipc::write(
@@ -131,6 +201,8 @@ impl LocalClient {
             .flush()
             .await
             .map_err(|_| Failure::ModelInterrupted)?;
+        let mut active = InFlight(Some(session));
+        let session = active.0.as_mut().ok_or(Failure::ModelInterrupted)?;
         let reply: Value = ipc::read(&mut session.stream, ipc::RESPONSE_BYTES)
             .await
             .map_err(|_| Failure::ModelInterrupted)?
@@ -145,7 +217,7 @@ impl LocalClient {
             )),
             _ => return Err(Failure::ModelInterrupted),
         };
-        *shared = Some(session);
+        *shared = active.0.take();
         result
     }
 }
@@ -161,7 +233,7 @@ mod tests {
         let client = LocalClient {
             endpoint: fake.path.clone(),
             token: Zeroizing::new("ac".repeat(24)),
-            session: Mutex::new(None),
+            sessions: Default::default(),
         };
         let (result, frame) = tokio::join!(client.open(&workspace), async {
             let mut peer = tokio::io::BufReader::new(fake.accept().await.unwrap());

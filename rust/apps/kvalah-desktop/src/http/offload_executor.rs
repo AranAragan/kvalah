@@ -22,6 +22,56 @@ use tokio_util::sync::CancellationToken;
 
 const EXECUTION_LIMIT: Duration = Duration::from_secs(120);
 
+// Index by Tokio task id outside the work future. Even unwinding jobs
+// can then be attributed without trusting a damaged return value.
+struct Watcher(tokio::task::JoinHandle<()>);
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn outcome<T>(
+    owners: &mut HashMap<tokio::task::Id, (T, Lane)>,
+    joined: std::result::Result<(tokio::task::Id, Result<Value>), tokio::task::JoinError>,
+) -> std::io::Result<(T, Result<Value>)> {
+    let key = match &joined {
+        Ok((id, _)) => *id,
+        Err(e) => e.id(),
+    };
+    let (id, lane) = owners
+        .remove(&key)
+        .ok_or_else(|| std::io::Error::other("lost Offload task owner"))?;
+    let value = match joined {
+        Ok((_, result)) => result,
+        Err(_) if lane == Lane::Cpu => Err(Error::ReadFailed.into()),
+        Err(_) => Err(Failure::QuiescenceUnconfirmed),
+    };
+    Ok((id, value))
+}
+
+#[tokio::test]
+async fn isolated_panic_preserves_other_jobs_and_fences_unknown_model() {
+    let mut jobs = JoinSet::new();
+    let mut owners = HashMap::new();
+    for (id, lane) in [(1, Lane::Cpu), (2, Lane::Model), (3, Lane::Cpu)] {
+        let handle = jobs.spawn(async move {
+            assert_eq!(id, 3, "isolated lab panic");
+            Ok(json!(3))
+        });
+        owners.insert(handle.id(), (id, lane));
+    }
+    let mut observed = HashMap::new();
+    while let Some(joined) = jobs.join_next_with_id().await {
+        let (id, value) = outcome(&mut owners, joined).unwrap();
+        observed.insert(id, value);
+    }
+    assert!(owners.is_empty());
+    assert_eq!(observed[&1], Err(Error::ReadFailed.into()));
+    assert_eq!(observed[&2], Err(Failure::QuiescenceUnconfirmed));
+    assert_eq!(observed[&3], Ok(json!(3)));
+}
+
 pub(super) enum Work {
     Compute(Request),
     Intelligence(kvalah_offload::panel::Query),
@@ -84,9 +134,8 @@ impl Work {
                 control.cancel();
             })
         };
-        let result = self.execute(app, control, stop).await;
-        cancellation.abort();
-        result
+        let _watcher = Watcher(cancellation);
+        self.execute(app, control, stop).await
     }
 
     async fn execute(
@@ -346,6 +395,7 @@ impl Executor {
 
     pub(super) async fn run(&self, app: Arc<App>) -> std::io::Result<()> {
         let mut jobs = JoinSet::new();
+        let mut owners = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         while !app.shutdown.is_cancelled() {
             {
@@ -370,7 +420,8 @@ impl Executor {
                         }
                         state.running.insert(work.id, stop.clone());
                         let app = app.clone();
-                        jobs.spawn(async move { (work.id, work.input.run(app, stop).await) });
+                        let handle = jobs.spawn(work.input.run(app, stop));
+                        owners.insert(handle.id(), (work.id, lane));
                     }
                 }
             }
@@ -378,15 +429,11 @@ impl Executor {
                 () = app.shutdown.cancelled() => break,
                 () = self.wake.notified() => {},
                 _ = tick.tick() => {},
-                Some(outcome) = jobs.join_next(), if !jobs.is_empty() => {
-                    match outcome {
-                        Ok((id, value)) => self.state.lock()
-                            .map_err(|_| std::io::Error::other("Offload queue poisoned"))?.finish(id, value),
-                        Err(_) => {
-                            app.shutdown.cancel();
-                            break;
-                        }
-                    }
+                Some(joined) = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                    let (id,value)=outcome(&mut owners,joined)?;
+                    let mut state=self.state.lock().map_err(|_|std::io::Error::other("Offload queue poisoned"))?;
+                    if !state.running.contains_key(&id){return Err(std::io::Error::other("Offload authority mismatch"))}
+                    state.finish(id,value);
                 }
             }
         }
