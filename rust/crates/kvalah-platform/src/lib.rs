@@ -9,6 +9,7 @@ use std::{
 mod endpoint;
 pub use endpoint::{
     PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,
+    peer_pid,
 };
 pub mod credentials;
 mod filesystem;

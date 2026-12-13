@@ -321,3 +321,7 @@ The initial paired MLX preview had a matching model and a sufficient unified mem
 ### 03.6 · K20
 
 Pin workflow checkout and separate candidate cancellation groups. Next step is to verify the local IPC peer before credential disclosure.
+
+### 03.6 · K09
+
+Bind native IPC workspace sessions to an OS peer and mutual nonce proofs. Next step is to isolate queue faults and exercise subscriber cancellation.

@@ -1224,6 +1224,7 @@ dependencies = [
  "cap-std",
  "libc",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

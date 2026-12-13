@@ -62,15 +62,40 @@ mod native {
     }
 
     pub async fn connect_shared(path: &std::path::Path) -> io::Result<SharedClientStream> {
-        use std::os::unix::fs::FileTypeExt;
-        if !path.is_absolute() || !fs::symlink_metadata(path)?.file_type().is_socket() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let parent = fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        if !parent.is_dir() || parent.permissions().mode() & 0o077 != 0 {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let identity = || {
+            let dir = fs::symlink_metadata(parent)?;
+            let sock = fs::symlink_metadata(path)?;
+            // SAFETY: geteuid has no arguments or preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if !path.is_absolute()
+                || !dir.is_dir()
+                || !sock.file_type().is_socket()
+                || dir.uid() != uid
+                || sock.uid() != uid
+                || (dir.mode() | sock.mode()) & 0o077 != 0
+            {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok((dir.dev(), dir.ino(), sock.dev(), sock.ino(), uid))
+        };
+        let before = identity()?;
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        if stream.peer_cred()?.uid() != before.4 || identity()? != before {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        tokio::net::UnixStream::connect(path).await
+        peer_pid(&stream)?;
+        Ok(stream)
+    }
+
+    pub fn peer_pid(stream: &SharedClientStream) -> io::Result<u32> {
+        stream
+            .peer_cred()?
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&pid| pid != 0)
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
     }
 }
 
@@ -122,9 +147,14 @@ mod native {
     }
 
     fn current_sid() -> io::Result<OsString> {
+        // SAFETY: GetCurrentProcess returns a non-owning pseudo handle.
+        sid_for(unsafe { GetCurrentProcess() })
+    }
+
+    fn sid_for(process: *mut c_void) -> io::Result<OsString> {
         let mut raw = ptr::null_mut();
-        // SAFETY: the pseudo-handle is current; raw is writable and TOKEN_QUERY is read-only.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        // SAFETY: the caller holds a live process handle; raw is writable and TOKEN_QUERY is read-only.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: OpenProcessToken gave us sole ownership of a valid token handle.
@@ -173,6 +203,35 @@ mod native {
             }
             Ok(OsString::from_wide(std::slice::from_raw_parts(text, len)))
         }
+    }
+
+    pub fn peer_pid(stream: &SharedClientStream) -> io::Result<u32> {
+        use windows_sys::Win32::System::{
+            Pipes::GetNamedPipeServerProcessId,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        let query = || {
+            let mut pid = 0;
+            // SAFETY: borrow a connected local pipe and writable process id.
+            if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0
+                || pid == 0
+            {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(pid)
+        };
+        let pid = query()?;
+        // SAFETY: query-only handle, not inherited.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful OpenProcess transferred a new handle to us.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if sid_for(process.as_raw_handle())? != current_sid()? || query()? != pid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(pid)
     }
 
     fn owner_descriptor(inherit: bool) -> io::Result<LocalAllocation> {
@@ -363,7 +422,11 @@ mod native {
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                result => return result,
+                Ok(stream) => {
+                    peer_pid(&stream)?;
+                    return Ok(stream);
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -373,6 +436,7 @@ mod native {
 pub use native::{PrivateDir, private_tempdir};
 pub use native::{
     PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,
+    peer_pid,
 };
 
 #[cfg(test)]

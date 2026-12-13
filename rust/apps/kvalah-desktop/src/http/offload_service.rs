@@ -49,7 +49,10 @@ impl Authority {
             token,
             scope,
             workspace,
-        } = hello;
+        } = hello
+        else {
+            return None;
+        };
         let token = Zeroizing::new(token);
         let expected = match scope {
             Scope::Workspace if workspace.as_deref() == Some(binding) => &self.workspace,
@@ -190,10 +193,33 @@ impl Peer {
             .as_ref()
             .ok_or(io::ErrorKind::PermissionDenied)?
             .binding;
-        let scope = tokio::time::timeout(HELLO_TIMEOUT, ipc::read(&mut input, 4096))
-            .await??
-            .and_then(|hello| authority.check(hello, binding))
-            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let scope = tokio::time::timeout(HELLO_TIMEOUT, async {
+            let denied = io::ErrorKind::PermissionDenied;
+            match ipc::read(&mut input, 4096).await?.ok_or(denied)? {
+                First::Challenge { protocol, nonce } if protocol == ipc::PROTOCOL => {
+                    let exchange = ipc::Exchange {
+                        workspace: binding,
+                        pid: std::process::id(),
+                        client: self.client,
+                        request: nonce,
+                        reply: ipc::nonce()?,
+                    };
+                    let reply = ipc::ChallengeReply {
+                        nonce: exchange.reply,
+                        client: self.client,
+                        proof: exchange.sign(&authority.workspace, ipc::Role::Server),
+                    };
+                    ipc::write(&mut output, &reply, 4096).await?;
+                    let response = ipc::read::<ipc::Response>(&mut input, 4096)
+                        .await?
+                        .ok_or(denied)?;
+                    exchange.check(&authority.workspace, ipc::Role::Client, &response.proof)?;
+                    Ok::<_, io::Error>(Scope::Workspace)
+                }
+                hello => authority.check(hello, binding).ok_or_else(|| denied.into()),
+            }
+        })
+        .await??;
         write(&mut output, &json!({"type":"welcome","protocol":ipc::PROTOCOL,
             "clientId":self.client,"scope":scope,"limits":{"frameBytes":ipc::REQUEST_BYTES,"connections":ipc::CONNECTION_LIMIT}})).await?;
         let (send, mut receive) = mpsc::channel(4);

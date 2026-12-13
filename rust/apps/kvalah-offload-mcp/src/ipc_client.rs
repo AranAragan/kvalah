@@ -2,7 +2,7 @@ use crate::delegated::wire_failure;
 use kvalah_offload::{
     Error, Workspace,
     delegation::{Failure, Result},
-    ipc::{self, First, Message, Method, Scope},
+    ipc::{self, First, Message, Method},
 };
 use kvalah_platform::{SharedClientStream, connect_shared};
 use serde_json::Value;
@@ -45,29 +45,53 @@ impl LocalClient {
         let stream = connect_shared(&self.endpoint)
             .await
             .map_err(|_| Failure::ModelUnavailable)?;
+        let pid = kvalah_platform::peer_pid(&stream).map_err(|_| Error::DeniedPath)?;
         let mut stream = BufStream::new(stream);
-        let hello = First::Hello {
-            protocol: ipc::PROTOCOL,
-            token: self.token.to_string(),
-            scope: Scope::Workspace,
-            workspace: Some(workspace.delegation_scope()),
-        };
+        let binding = workspace.delegation_scope();
         tokio::time::timeout(Duration::from_secs(3), async {
+            use std::io;
             use tokio::io::AsyncWriteExt;
-            ipc::write(&mut stream, &hello, 4096).await?;
+            let denied = io::ErrorKind::PermissionDenied;
+            let nonce = ipc::nonce()?;
+            ipc::write(
+                &mut stream,
+                &First::Challenge {
+                    protocol: ipc::PROTOCOL,
+                    nonce,
+                },
+                4096,
+            )
+            .await?;
             stream.flush().await?;
-            ipc::read::<Value>(&mut stream, 4096).await
+            let reply = ipc::read::<ipc::ChallengeReply>(&mut stream, 4096)
+                .await?
+                .ok_or(denied)?;
+            let exchange = ipc::Exchange {
+                workspace: &binding,
+                pid,
+                client: reply.client,
+                request: nonce,
+                reply: reply.nonce,
+            };
+            exchange.check(&self.token, ipc::Role::Server, &reply.proof)?;
+            let response = ipc::Response {
+                proof: exchange.sign(&self.token, ipc::Role::Client),
+            };
+            ipc::write(&mut stream, &response, 4096).await?;
+            stream.flush().await?;
+            let welcome = ipc::read::<Value>(&mut stream, 4096).await?.ok_or(denied)?;
+            if welcome["type"] != "welcome"
+                || welcome["protocol"] != ipc::PROTOCOL
+                || welcome["scope"] != "workspace"
+                || welcome["clientId"] != exchange.client
+            {
+                return Err(io::Error::from(denied));
+            }
+            Ok(())
         })
         .await
         .map_err(|_| Failure::ModelUnavailable)?
-        .map_err(|_| Error::DeniedPath)?
-        .filter(|reply| {
-            reply["type"] == "welcome"
-                && reply["protocol"] == ipc::PROTOCOL
-                && reply["scope"] == "workspace"
-                && reply["clientId"].is_u64()
-        })
-        .ok_or(Error::DeniedPath)?;
+        .map_err(|_| Error::DeniedPath)?;
         crate::delegated::elapsed("ipc_connect_and_hello", start);
         Ok(Session { stream, next: 0 })
     }
@@ -123,5 +147,29 @@ impl LocalClient {
         };
         *shared = Some(session);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn impostor_never_receives_bearer_or_workspace() {
+        let mut fake = kvalah_platform::SharedListener::bind().unwrap();
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let workspace = Workspace::open(dir.path(), &[]).unwrap();
+        let client = LocalClient {
+            endpoint: fake.path.clone(),
+            token: Zeroizing::new("ac".repeat(24)),
+            session: Mutex::new(None),
+        };
+        let (result, frame) = tokio::join!(client.open(&workspace), async {
+            let mut peer = tokio::io::BufReader::new(fake.accept().await.unwrap());
+            ipc::read::<Value>(&mut peer, 4096).await.unwrap().unwrap()
+        });
+        assert!(result.is_err());
+        assert!(!frame.to_string().contains(client.token.as_str()));
+        assert!(!frame.to_string().contains(&workspace.delegation_scope()));
+        assert_eq!(frame["type"], "challenge");
     }
 }
