@@ -246,3 +246,6 @@ Two provider metadata GETs in the Worker control were discovery, with no evidenc
 ### NEXT-05 Native Offload panel
 
 Research now reports Native Offload, IPC, model configuration, lanes, queue, cache, retained ownership and panel activity. Operations require the current workspace binding and epoch. Each submission uses the existing bounded CPU lane. No model is declared ready based only on configuration. Windows debug Dioxus produced the correct file digest from an actual WebView2 interaction. The SDK covers disabled, no-IPC, denied, stale and restarted cases. Next invoke node rust/tests/offload/workspace-panel.mjs <desktop-binary> and wire the optional typed adapters on the integrated candidate. Physical remote scheduling is not enabled.
+
+## NEXT-05 • Native interaction
+On the initial panel revision, a native Windows Dioxus WebView2 session opened Research, selected an input, ran the CPU operation and displayed its expected digest with eight capabilities. The process exited cleanly. This did not exercise other operating systems. Hosted formatting failed on two route arms. Corrected those and verified workspace formatting before a fresh check. Next verify the opt-in intelligence tools on the integrated branch.

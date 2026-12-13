@@ -378,8 +378,10 @@ async fn route(
     }
     match (&method, path.as_str()) {
         (&Method::GET, "/api/workspace/offload") => offload::workspace::status(&app).await,
-        (&Method::POST,"/api/workspace/offload/run")=>offload::workspace::run(app,req).await,
-        (&Method::POST,"/api/workspace/offload/cancel")=>offload::workspace::cancel(app,req).await,
+        (&Method::POST, "/api/workspace/offload/run") => offload::workspace::run(app, req).await,
+        (&Method::POST, "/api/workspace/offload/cancel") => {
+            offload::workspace::cancel(app, req).await
+        }
         (&Method::POST, "/api/offload/v1/delegate") => offload::delegate(app, req).await,
         (&Method::GET, "/api/workspace/session") => Ok(ok(json!({
             "protocol": 1, "epoch": app.epoch,
