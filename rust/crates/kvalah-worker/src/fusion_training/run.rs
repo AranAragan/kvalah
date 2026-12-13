@@ -326,7 +326,13 @@ impl Worker {
             remaining_ms: p.remaining(self, job)?,
         };
         // Network staging uses the same authority but no compute slot.
-        let prefetched = if native.is_some() {
+        let prefetched = if let Some(n) = native {
+            self.training_allowed()?;
+            n.validate_job(&job.value)?;
+            let (need_ram, need_vram) = n.required(ram, field(&req["vram"])?)?;
+            self.fresh_training_sample(n)?
+                .admit(&self.config.policy, need_ram, need_vram)?;
+            demand.ram = need_ram;
             let staging = self.staging_memory_permit(TrainingDemand {
                 job: job.id.as_str(),
                 backend: Backend::Mock,
@@ -351,7 +357,8 @@ impl Worker {
             self.training_allowed()?;
             n.validate_job(&job.value)?;
             demand.remaining_ms = p.remaining(self, job)?;
-            self.native_training_permit(demand, field(&req["vram"])?)?
+            let (_, need_vram) = n.required(ram, field(&req["vram"])?)?;
+            self.native_training_permit(demand, need_vram)?
         } else {
             self.training_permit(demand)?
         };
@@ -706,11 +713,9 @@ impl Worker {
                                 let s = self.fresh_training_sample(n)?;
                                 if step == 0 {
                                     let req = &job.value["requirements"];
-                                    s.admit(
-                                        &self.config.policy,
-                                        field(&req["ram"])?,
-                                        field(&req["vram"])?,
-                                    )?;
+                                    let (ram, vram) =
+                                        n.required(field(&req["ram"])?, field(&req["vram"])?)?;
+                                    s.admit(&self.config.policy, ram, vram)?;
                                 } else if !loaded {
                                     return Err(invalid());
                                 }

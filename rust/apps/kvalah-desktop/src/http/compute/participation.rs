@@ -134,7 +134,7 @@ impl DesktopCompute {
         let approved: kvalah_worker::FusionModel = decode(json!({
              "directory":model.directory,"files_digest":model.files_digest,
              "max_context":rec["profile"]["context"],"native":{
-               "backend":model.backend,"tokenizer_contract_sha256":approval.tokenizer_contract_sha256,
+               "profile_id":prefs.setup.profile_id,"backend":model.backend,"tokenizer_contract_sha256":approval.tokenizer_contract_sha256,
                "reviewed_profile_sha256":approval.reviewed_profile_sha256,"preflight":rec
              }
         }))?;

@@ -1118,9 +1118,12 @@ impl Worker {
             .map(|lane| self.evaluation_sample(lane));
         let native = self.native_plan();
         let evaluation = evaluation.or_else(|| native.map(|plan| self.fresh_training_sample(plan)));
+        let (heartbeat_ram, heartbeat_vram) = native
+            .map_or(Ok((0, 0)), |n| n.demand())
+            .unwrap_or((u64::MAX, u64::MAX));
         let sensor_reason = evaluation.as_ref().and_then(|sample| match sample {
             Ok(sample) => sample
-                .admit(&self.config.policy, 0, 0)
+                .admit(&self.config.policy, heartbeat_ram, heartbeat_vram)
                 .err()
                 .map(|error| error.code.name().to_owned()),
             Err(error) => Some(error.code().to_owned()),

@@ -575,6 +575,15 @@ pub(crate) fn sanitize_capabilities(value: &Value) -> Value {
         "unified_memory":value["unified_memory"]==true,"fusion_evaluation_v1":value["fusion_evaluation_v1"]==true,
         "runtime_check":check,"fusion_reliable_v1":value["fusion_reliable_v1"]==true,"preflight_ok":value["preflight_ok"]==true,
         "preflight_max_length":context,"preflight_peak_bytes":value["preflight_peak_bytes"].as_u64().filter(|n| (1..=kvalah_core::MAX_SAFE_INTEGER).contains(n)),"variants":variants});
+    if value["preflight_ok"] == true
+        && value["fusion_reliable_v1"] == true
+        && let Some(recorded) = value["preflight_recorded_at"]
+            .as_u64()
+            .filter(|n| (1..=kvalah_core::MAX_SAFE_INTEGER).contains(n))
+    {
+        out["preflight_sha256"] = json!(read_hash(&value["preflight_sha256"]));
+        out["preflight_recorded_at"] = json!(recorded);
+    }
     if value["storage_delivery_v1"] == true {
         out["storage_delivery_v1"] = json!(true);
     }

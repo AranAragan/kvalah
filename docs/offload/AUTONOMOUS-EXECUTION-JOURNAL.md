@@ -345,3 +345,7 @@ Reconcile an interrupted model lane only after identity-bound quiescence. Next s
 ### 03.6 · K01-03
 
 Scope interactive consent to a local session and retain thermal state across polls. Next step is to measure qualified native readiness and early admission before staging.
+
+### 03.6 · K10-11
+
+Check approved profile demand before staging and report measured native runtime identity. Next step is to preserve signed v1 encodings while scoping new tokenizer identities.

@@ -114,6 +114,7 @@ impl Lane {
         fenced: bool,
     ) {
         if let Some(native) = &self.model.native {
+            report["runtime_version"] = Value::Null;
             let runtime = state
                 .runtime
                 .as_ref()
@@ -123,14 +124,25 @@ impl Lane {
             let (Some(r), Some(s)) = (runtime, sample) else {
                 return;
             };
-            if s.admit(&config.policy, 0, 0).is_err() {
+            let Ok((ram, vram)) = native.demand() else {
+                return;
+            };
+            let Some(version) = r.evidence["runtime"]["sidecar"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+            else {
+                return;
+            };
+            report["runtime_version"] = json!(format!("kvalah-compute-sidecar/{version}"));
+            if s.admit(&config.policy, ram, vram).is_err() {
                 return;
             }
             let profile = &native.preflight["profile"];
             report["capabilities"] = json!({"backend":native.backend,"preflight_ok":true,"fusion_reliable_v1":true,
-              "runtime":r.evidence["runtime"],"preflight_max_length":self.model.max_context,"runtime_version":"kvalah-compute-sidecar/0.4.0",
+              "runtime":r.evidence["runtime"],"preflight_max_length":self.model.max_context,"runtime_version":report["runtime_version"],
+              "preflight_sha256":native.reviewed_profile_sha256,"preflight_recorded_at":native.preflight["recorded_at"],
               "runtime_check":{"evidence":r.evidence,"app_version":config.app_version,"checked_at":r.checked_ms},
-              "variants":[{"profile_id":"ministral3b-ffa-r8-v1","variant_id":profile["variant_id"],"files_digest":self.model.files_digest}],
+              "variants":[{"profile_id":native.profile_id,"variant_id":profile["variant_id"],"files_digest":self.model.files_digest}],
               "unified_memory":native.backend==Backend::Mlx});
             if native.backend == Backend::Mlx {
                 report["capabilities"]["precision"] = json!(r.mlx_training_precision);
@@ -147,7 +159,8 @@ impl Lane {
             m["fusion_masked_training"] = json!(1);
             m["fusion_cache_bytes"] = json!(config.disk_available_bytes);
             m["fusion_temp_limit"] = json!(config.policy.temp_limit_c);
-            m["fusion_transport_age_ms"] = json!(0);
+            // The Coordinator measures transit from the signed timestamp.
+            // The sender cannot observe the future receive time.
             return;
         }
         let runtime = state
@@ -399,7 +412,9 @@ impl Worker {
                     .ok_or_else(invalid)?,
                 &self.config,
             )?;
-            self.fresh_training_sample(n)?;
+            let (ram, vram) = n.demand()?;
+            self.fresh_training_sample(n)?
+                .admit(&self.config.policy, ram, vram)?;
             claim["native_training"] = n.binding();
         }
         let reply = self

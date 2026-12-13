@@ -6,6 +6,7 @@ use crate::{EvaluationSample, Runtime, wall_ms};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approved {
+    pub profile_id: String,
     pub backend: Backend,
     pub tokenizer_contract_sha256: Sha256Digest,
     pub preflight: Value,
@@ -18,6 +19,28 @@ fn mismatch() -> crate::WorkerError {
     )
 }
 impl Approved {
+    pub(crate) fn demand(&self) -> Result<(u64, u64)> {
+        let a = &self.preflight["admission"];
+        let positive = |key: &str| {
+            a[key]
+                .as_u64()
+                .filter(|v| (1..=kvalah_core::MAX_SAFE_INTEGER).contains(v))
+                .ok_or_else(mismatch)
+        };
+        match self.backend {
+            Backend::Cuda => Ok((
+                positive("estimated_ram_bytes")?,
+                positive("estimated_vram_bytes")?,
+            )),
+            Backend::Mlx => Ok((positive("required_bytes")?, 0)),
+            _ => Err(mismatch()),
+        }
+    }
+    pub(crate) fn required(&self, ram: u64, vram: u64) -> Result<(u64, u64)> {
+        let (local_ram, local_vram) = self.demand()?;
+        Ok((ram.max(local_ram), vram.max(local_vram)))
+    }
+
     pub(super) fn validate(&self, m: &FusionModel) -> Result<()> {
         let r = &self.preflight;
         let p = &r["profile"];
@@ -35,7 +58,9 @@ impl Approved {
             }
             _ => false,
         };
+        self.demand()?;
         if !platform
+            || self.profile_id != "ministral3b-ffa-r8-v1"
             || r["ok"] != true
             || r["source"] != "rust_desktop_local_fusion_preflight"
             || p["model_files_digest"] != json!(m.files_digest)
@@ -156,7 +181,8 @@ fn binding_rejects_changed_owner_recipe_runtime_and_memory_class() {
         let p = json!({"model_files_digest":h,"runtime_fingerprint":h,"backend":backend,"context":64,
             "expert":{"kind":"ffa-lora","rank":4,"alpha":8,"layers":[25],"training_mode":"full"},
             "training":{"optimizer":"adamw","local_steps":4,"lr":0.001,"grad_accum":1,"clip":1}});
-        let n = Approved {
+        let mut n = Approved {
+            profile_id: "ministral3b-ffa-r8-v1".into(),
             backend: backend.clone(),
             tokenizer_contract_sha256: h,
             reviewed_profile_sha256: sha256(&canonical(&p).unwrap()),
@@ -166,6 +192,18 @@ fn binding_rejects_changed_owner_recipe_runtime_and_memory_class() {
             "training":p["training"],"max_length":64,"tokenizer_contract_sha256":h,"native_training":n.binding(),
             "requirements":{"ram":1,"vram":u8::from(backend==Backend::Cuda)}});
         n.validate_job(&job).unwrap();
+        assert!(n.demand().is_err());
+        n.preflight["admission"] =
+            json!({"estimated_ram_bytes":4,"estimated_vram_bytes":10,"required_bytes":8});
+        assert_eq!(
+            n.required(1, 0).unwrap(),
+            if backend == Backend::Cuda {
+                (4, 10)
+            } else {
+                (8, 0)
+            }
+        );
+        assert_eq!(n.required(15, 13).unwrap(), (15, 13));
         for path in [
             "/training/lr",
             "/training/optimizer",
