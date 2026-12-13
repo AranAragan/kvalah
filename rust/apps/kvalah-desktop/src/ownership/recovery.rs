@@ -199,6 +199,13 @@ pub(crate) mod windows {
         })
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn physical(path: &Path, args: &[std::ffi::OsString]) -> io::Result<bool> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(path).arg("--owned-physical-stage").args(args);
+        supervise(path, cmd)
+    }
+
     pub(super) fn supervise(path: &Path, mut cmd: Command) -> io::Result<bool> {
         let supervisor = (std::process::id(), current_process_birth()?);
         let session = nonce()?;

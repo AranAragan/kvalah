@@ -14,6 +14,8 @@ mod native_holdout;
 pub(super) mod node_profile;
 mod onboarding;
 mod participation;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) mod physical;
 mod preparation;
 pub(super) mod profile_plan;
 pub(super) mod registered;

@@ -740,6 +740,8 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
 }
 
 pub(crate) use compute::TransferIdentity;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use compute::physical::stage as physical_stage;
 
 pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Result<()> {
     serve_mode(profile, transfer, false, false).await
