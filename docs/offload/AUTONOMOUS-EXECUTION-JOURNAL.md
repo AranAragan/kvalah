@@ -353,3 +353,7 @@ Check approved profile demand before staging and report measured native runtime 
 ### 03.6 · K12
 
 Separate tokenizer v2 active dependencies from runtime provenance and preserve v1. Next step is to compare the canonical rows and masks against physical Windows and Apple runs.
+
+### 03.6 · ADD02
+
+Bound edit listener rebind attempts and request shutdown on exhaustion. Next step is to check the locked native build and real loopback reconnect on the frozen review head.

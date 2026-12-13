@@ -83,7 +83,13 @@ impl App {
                 shortcut_manager: ShortcutRegistry::new(),
                 proxy: event_loop.create_proxy(),
                 target: event_loop.clone(),
-                websocket: EditWebsocket::start(),
+                websocket: {
+                    let proxy = event_loop.create_proxy();
+                    EditWebsocket::start(move || {
+                        // The one edit server is shared by every window.
+                        let _ = proxy.send_event(UserWindowEvent::Shutdown);
+                    })
+                },
             }),
         };
 
