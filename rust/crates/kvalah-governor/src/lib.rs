@@ -384,6 +384,22 @@ impl Governor {
         next.revision = revision
             .checked_add(1)
             .ok_or_else(|| KvalahError::new(ErrorCode::Conflict, "policy revision exhausted"))?;
+        self.synchronize_policy(next)
+    }
+
+    /// Import a validated snapshot from the local policy store. Unlike editing,
+    /// this never manufactures an intermediate revision or resets sensor history.
+    pub fn synchronize_policy(&mut self, next: Policy) -> Result<()> {
+        next.validate()?;
+        if self.policy == next {
+            return Ok(());
+        }
+        if next.revision <= self.policy.revision {
+            return Err(KvalahError::new(
+                ErrorCode::Conflict,
+                "stale or divergent local policy",
+            ));
+        }
         if self.throttle_until == u64::MAX && next.gpu_target_pct > 0 {
             self.throttle_until = 0;
         }
@@ -673,6 +689,9 @@ impl Governor {
         use Reason::*;
         let p = &self.policy;
         let s = &self.sensors;
+        if at.minute >= 1440 {
+            return Some(QuietHours);
+        }
         let online_compute = phase != Phase::Network;
         if !self.enabled && !local {
             return Some(Disabled);
@@ -1034,5 +1053,32 @@ impl Governor {
             State::Running
         };
         Ok(rest)
+    }
+}
+
+#[test]
+fn snapshot_gap_is_not_an_edit_and_cannot_roll_back() {
+    for gap in [0, 1, 2, 3, 8, 64, 1_000_000] {
+        let initial = Policy::default();
+        let mut observer = Governor::new(initial.clone(), Ledger::default()).unwrap();
+        let mut latest = initial.clone();
+        latest.revision += gap;
+        observer.synchronize_policy(latest.clone()).unwrap();
+        assert_eq!(observer.policy(), &latest);
+        observer.synchronize_policy(latest.clone()).unwrap();
+        let mut forged = latest.clone();
+        forged.only_idle = !latest.only_idle;
+        assert!(observer.synchronize_policy(forged).is_err());
+        if gap > 0 {
+            assert!(observer.synchronize_policy(initial.clone()).is_err());
+            assert!(
+                observer
+                    .set_policy(initial.clone(), initial.revision)
+                    .is_err()
+            );
+        }
+        assert_eq!(observer.policy(), &latest);
+        observer.set_policy(initial, latest.revision).unwrap();
+        assert_eq!(observer.policy().revision, latest.revision + 1);
     }
 }

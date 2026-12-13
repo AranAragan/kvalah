@@ -344,11 +344,12 @@ pub(super) async fn start(
 
 fn moment(started: Instant) -> Moment {
     let now = clock();
+    let (day, minute) = kvalah_platform::calendar::local(now).unwrap_or((0, u16::MAX));
     Moment {
         wall_ms: now,
         monotonic_ms: started.elapsed().as_millis() as u64,
-        day: (now / 86_400_000) as u32,
-        minute: 0,
+        day,
+        minute,
     }
 }
 

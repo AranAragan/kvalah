@@ -439,11 +439,12 @@ pub(super) fn python_error(e: kvalah_python::Error) -> ApiError {
 
 pub(super) fn moment(monotonic: Instant) -> Moment {
     let wall_ms = clock();
+    let (day, minute) = kvalah_platform::calendar::local(wall_ms).unwrap_or((0, u16::MAX));
     Moment {
         wall_ms,
         monotonic_ms: monotonic.elapsed().as_millis() as u64,
-        day: (wall_ms / 86_400_000) as u32,
-        minute: ((wall_ms / 60_000) % 1440) as u16,
+        day,
+        minute,
     }
 }
 
@@ -504,15 +505,9 @@ pub(super) fn offload_admission(
         ));
     }
     let (started, governor) = observer.as_mut().ok_or_else(ApiError::internal)?;
-    if governor.policy() != policy {
-        let rev = governor.policy().revision;
-        governor
-            .set_policy(policy.clone(), rev)
-            .map_err(bridge_error)?;
-        if governor.policy() != policy {
-            return Err(ApiError::blocked("RESOURCE_DENIED"));
-        }
-    }
+    governor
+        .synchronize_policy(policy.clone())
+        .map_err(bridge_error)?;
     governor.pause_locally(prefs.participation.paused);
     let (sample, source) = if fixture {
         let sensors = compute

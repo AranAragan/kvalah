@@ -732,8 +732,9 @@ async fn seed_budget(profile: Profile, directory: &Directory, old: NodeBudget) -
     }
     let store = Storage::open(profile, "node-profile-handoff", 8).map_err(io::Error::other)?;
     let at = super::clock();
+    let (day, _) = kvalah_platform::calendar::local(at)
+        .ok_or_else(|| io::Error::other("local calendar unavailable"))?;
     let ledger=store.transaction(Store::StoragePeer,move |tx|{
-        let day=(at/86_400_000) as u32;
         // Node accounts by local calendar day. A UTC day can overlap two local
         // buckets. Charge every possibly overlapping bucket, including a future
         // maximum retained across a backwards clock, so handoff cannot refill it.

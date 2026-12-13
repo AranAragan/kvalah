@@ -6,6 +6,7 @@ use std::{
     process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
 };
 
+pub mod calendar;
 mod endpoint;
 pub use endpoint::{
     PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,

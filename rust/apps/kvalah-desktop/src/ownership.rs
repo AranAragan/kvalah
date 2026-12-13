@@ -1,6 +1,8 @@
 //! Host-wide execution exclusion underneath the existing workload admission.
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
 pub(crate) mod budget;
+mod domain;
+use domain::Domain;
 use kvalah_inference::provider::{DispatchEvidence, LocalExecution};
 use kvalah_scheduler::Workload;
 use kvalah_storage::Directory;
@@ -15,6 +17,8 @@ use std::time::{Duration, Instant};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Fence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<domain::Identity>,
     generation: u64,
     owner: Option<Workload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +123,7 @@ impl Drop for ResourceLock {
 
 pub struct Lease {
     metered: Option<Instant>,
-    directory: Directory,
+    directory: Domain,
     _lock: ResourceLock,
     fence: Fence,
 }
@@ -154,7 +158,7 @@ impl Lease {
         reconciled: Option<RetainedExecution>,
         provider: bool,
     ) -> io::Result<Self> {
-        let directory = Directory::open(path).map_err(io::Error::other)?;
+        let directory = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
         let lock = directory
             .lock_file(".resource-lock")
             .map_err(io::Error::other)?;
@@ -179,6 +183,7 @@ impl Lease {
         }
         let lock = ResourceLock(lock);
         let mut fence = load(&directory)?;
+        directory.verify_source(&fence)?;
         if let Some(previous) = reconciled {
             if retained(&fence) != Some(previous) {
                 return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
@@ -195,10 +200,12 @@ impl Lease {
                 }
             })?;
         }
+        budget::check_free(&directory, fence.generation)?;
         fence.generation = fence
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("ownership generation exhausted"))?;
+        fence.profile = Some(directory.id);
         fence.owner = Some(workload);
         // This in-process lane does not launch a child. The CLI ownership
         // bridge intentionally never writes a recoverable local process.
@@ -298,8 +305,10 @@ impl Lease {
 }
 
 pub fn retained_execution(path: &Path) -> io::Result<Option<RetainedExecution>> {
-    let directory = Directory::open(path).map_err(io::Error::other)?;
-    Ok(retained(&load(&directory)?))
+    let directory = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
+    let record = load(&directory)?;
+    directory.verify_source(&record)?;
+    Ok(retained(&record))
 }
 
 /// A single enrolled Worker may share the profile fence between Evaluation
@@ -497,11 +506,12 @@ fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
     Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"))
 }
 
-pub fn lock_quiescent(dir: &Directory) -> io::Result<ResourceLock> {
+pub fn lock_quiescent(profile: &Directory) -> io::Result<ResourceLock> {
+    let dir = Domain::open(profile.try_clone().map_err(io::Error::other)?)?;
     let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
     lock.try_lock().map_err(|_| resource_busy())?;
     let lock = ResourceLock(lock);
-    let fence = load(dir)?;
+    let fence = load(&dir)?;
     if fence.owner.is_some()
         || fence
             .worker_lanes
@@ -517,14 +527,16 @@ fn load(dir: &Directory) -> io::Result<Fence> {
         .read("resource-ownership.json", 4096)
         .map_err(io::Error::other)?
     {
-        None => Ok(Fence::default()),
+        None => Err(io::Error::other("authority fence missing")),
         Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
     }
 }
 
-fn write(dir: &Directory, fence: &Fence) -> io::Result<()> {
-    dir.replace("resource-ownership.json", &serde_json::to_vec(fence)?)
+fn write(dir: &Domain, fence: &Fence) -> io::Result<()> {
+    let bytes = serde_json::to_vec(fence)?;
+    dir.replace("resource-ownership.json", &bytes)
         .map_err(io::Error::other)?;
+    dir.mirror("resource-ownership.json", &bytes)?;
     if observing() {
         let phase = if fence.owner.is_none() {
             "quiescent_persisted"
@@ -551,7 +563,7 @@ fn command(input: &mut impl BufRead) -> io::Result<Value> {
     serde_json::from_str(&line).map_err(io::Error::other)
 }
 pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
-    let dir = Directory::open(path).map_err(io::Error::other)?;
+    let dir = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
     let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
     let start = Instant::now();
     loop {
@@ -569,15 +581,25 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     }
     let _lock = ResourceLock(lock);
     let mut fence = load(&dir)?;
-    if reconcile_local_transfer(&mut fence).is_err() {
+    if dir.verify_source(&fence).is_err() || reconcile_local_transfer(&mut fence).is_err() {
         send(json!({"error":"RESOURCE_QUIESCENCE_UNCONFIRMED","generation":fence.generation}))?;
         return Ok(());
     }
+    budget::check_free(&dir, fence.generation)?;
     fence.generation = fence
         .generation
         .checked_add(1)
         .ok_or_else(|| io::Error::other("ownership generation exhausted"))?;
     let generation = fence.generation;
+    // Persist a consumed offer before the first byte reaches the peer.
+    // This lock alone authorizes acceptance. EOF cannot resubmit the offer.
+    fence = Fence {
+        generation,
+        profile: Some(dir.id),
+        recovered_generation: fence.recovered_generation,
+        ..Fence::default()
+    };
+    write(&dir, &fence)?;
     let mut input = io::stdin().lock();
     send(json!({"state":"offered","generation":generation}))?;
     if command(&mut input)? != json!({"op":"accept","generation":generation}) {

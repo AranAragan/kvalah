@@ -838,11 +838,12 @@ impl Worker {
 
     fn moment(&self) -> Moment {
         let now = wall_ms();
+        let (day, minute) = kvalah_platform::calendar::local(now).unwrap_or((0, u16::MAX));
         Moment {
             wall_ms: now,
             monotonic_ms: self.clock.elapsed().as_millis() as u64,
-            day: (now / 86_400_000) as u32,
-            minute: ((now / 60_000) % 1440) as u16,
+            day,
+            minute,
         }
     }
 

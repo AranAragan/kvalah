@@ -1,5 +1,6 @@
 //! Desktop accounting checkpoint, serialized separately from the resource
 //! lock so a running owner can still observe budget changes. No allocator.
+use super::Domain;
 use kvalah_governor::{DeviceBudget, Ledger};
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,11 @@ use std::{
 
 const FILE: &str = "compute-budget-v1.json";
 const LIMIT: usize = 65536;
-const DAY: u64 = 86_400_000;
+fn local_day(at: u64) -> io::Result<u32> {
+    kvalah_platform::calendar::local(at)
+        .map(|v| v.0)
+        .ok_or_else(|| io::Error::other("local calendar unavailable"))
+}
 
 fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
@@ -33,6 +38,11 @@ struct State {
     provider_ms: u64,
 }
 
+pub(super) fn initialize(dir: &Directory) -> io::Result<()> {
+    dir.create(FILE, &serde_json::to_vec(&State::default())?)
+        .map_err(io::Error::other)
+}
+
 fn transaction<T>(dir: &Directory, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
     let lock = dir
         .lock_file(".compute-budget-lock")
@@ -40,7 +50,7 @@ fn transaction<T>(dir: &Directory, f: impl FnOnce(&mut State) -> io::Result<T>) 
     lock.lock()?;
     let mut state: State = match dir.read(FILE, LIMIT as u64).map_err(io::Error::other)? {
         Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => State::default(),
+        None => return Err(io::Error::other("authority ledger missing")),
     };
     let before = serde_json::to_vec(&state)?;
     let result = f(&mut state)?;
@@ -66,11 +76,12 @@ impl State {
             self.provider_ms = 0;
         }
     }
+    #[cfg(test)]
     fn observe(&mut self, key: &str, ledger: &Ledger, at: u64) -> io::Result<u64> {
         self.record(key, ledger, at, 0)
     }
     fn record(&mut self, key: &str, ledger: &Ledger, at: u64, delta: u64) -> io::Result<u64> {
-        self.roll((at / DAY) as u32);
+        self.roll(local_day(at)?);
         if ledger.day > self.day {
             return Err(io::Error::other("future ledger"));
         }
@@ -101,7 +112,7 @@ impl State {
             if generation != owner {
                 return Err(io::Error::other("pending budget owner mismatch"));
             }
-            self.roll((at / DAY) as u32);
+            self.roll(local_day(at)?);
             // On crash, bill conservatively until terminal proof. Health is not proof.
             let charge = elapsed
                 .unwrap_or_else(|| at.checked_sub(started).unwrap_or(u64::MAX))
@@ -112,6 +123,15 @@ impl State {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_free(dir: &Directory, generation: u64) -> io::Result<()> {
+    transaction(dir, |s| {
+        if s.pending.is_some() || s.settled > generation {
+            return Err(io::Error::other("unresolved budget owner"));
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn begin(dir: &Directory, generation: u64) -> io::Result<()> {
@@ -128,14 +148,19 @@ pub(super) fn settle(dir: &Directory, generation: u64, elapsed: Option<u64>) -> 
 }
 
 pub(crate) struct Account(pub PathBuf, pub String);
+fn charge(dir: &Domain, source: &str, ledger: &Ledger, delta: u64) -> Option<u64> {
+    let key = format!("{}:{}:{}", dir.id.0, dir.id.1, source);
+    transaction(dir, |s| s.record(&key, ledger, now()?, delta)).ok()
+}
+
 impl DeviceBudget for Account {
     fn charge_wall(&self, ledger: &Ledger, delta: u64) -> Option<u64> {
-        let dir = Directory::open(&self.0).ok()?;
-        transaction(&dir, |s| s.record(&self.1, ledger, now()?, delta)).ok()
+        let dir = Domain::open(Directory::open(&self.0).ok()?).ok()?;
+        charge(&dir, &self.1, ledger, delta)
     }
     fn wall_used(&self, ledger: &Ledger) -> Option<u64> {
-        let dir = Directory::open(&self.0).ok()?;
-        transaction(&dir, |s| s.observe(&self.1, ledger, now()?)).ok()
+        let dir = Domain::open(Directory::open(&self.0).ok()?).ok()?;
+        charge(&dir, &self.1, ledger, 0)
     }
 }
 
@@ -146,7 +171,7 @@ mod tests {
     fn stale_writes_restart_cancel_and_rollback_do_not_refund() {
         let tmp = kvalah_platform::private_tempdir().unwrap();
         let dir = Directory::open(tmp.path()).unwrap();
-        let day = (now().unwrap() / DAY) as u32;
+        let day = local_day(now().unwrap()).unwrap();
         let account = Account(tmp.path().into(), "prep".into());
         let mut ledger = Ledger {
             day,
@@ -174,10 +199,10 @@ mod tests {
         settle(&dir, 16, None).unwrap();
         assert!(account.wall_used(&ledger).unwrap() > 951);
         transaction(&dir, |s| {
-            assert_eq!(s.observe("prep", &ledger, (day as u64 + 1) * DAY)?, 0);
+            assert_eq!(s.observe("prep", &ledger, now()? + 86_400_000)?, 0);
             assert_eq!(s.day, day + 1);
             s.provider_ms = 321;
-            assert_eq!(s.observe("prep", &ledger, day as u64 * DAY)?, 321);
+            assert_eq!(s.observe("prep", &ledger, now()?)?, 321);
             Ok(())
         })
         .unwrap();
@@ -189,7 +214,7 @@ mod tests {
         use kvalah_governor::{Governor, Moment, Policy};
         let root = kvalah_platform::private_tempdir().unwrap();
         let wall_ms = now().unwrap();
-        let day = (wall_ms / DAY) as u32;
+        let day = local_day(wall_ms).unwrap();
         let stale = Ledger {
             day,
             wall_ms: 3_599_940,
@@ -221,7 +246,7 @@ mod tests {
         use kvalah_governor::{Governor, Moment, Phase, Policy, Reason, Sensors};
         let root = kvalah_platform::private_tempdir().unwrap();
         let wall_ms = now().unwrap();
-        let day = (wall_ms / DAY) as u32;
+        let day = local_day(wall_ms).unwrap();
         let at = Moment {
             wall_ms,
             day,
@@ -272,7 +297,7 @@ mod tests {
     #[test]
     fn concurrent_sources_and_interrupted_checkpoint() {
         let tmp = kvalah_platform::private_tempdir().unwrap();
-        let day = (now().unwrap() / DAY) as u32;
+        let day = local_day(now().unwrap()).unwrap();
         std::thread::scope(|scope| {
             for id in 0..8 {
                 let account = Account(tmp.path().into(), format!("worker-{id}"));
@@ -298,4 +323,46 @@ mod tests {
             Some(200)
         );
     }
+}
+
+#[test]
+fn two_profiles_share_high_water_and_crash_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let reopen = |path: &std::path::Path| {
+        Domain::bind(
+            Directory::open(path).unwrap(),
+            Directory::open(root.path()).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = reopen(a.path());
+    let second = reopen(b.path());
+    let snapshot = Ledger {
+        day: local_day(now().unwrap()).unwrap(),
+        wall_ms: 24,
+        ..Ledger::default()
+    };
+    assert_eq!(charge(&first, "worker", &snapshot, 0), Some(24));
+    assert_eq!(charge(&second, "worker", &snapshot, 0), Some(48));
+    assert_eq!(charge(&first, "worker", &snapshot, 1), Some(49));
+    check_free(&first, 0).unwrap();
+    begin(&first, 1).unwrap();
+    drop(first);
+    let restart = reopen(a.path());
+    assert!(check_free(&second, 1).is_err());
+    assert!(settle(&restart, 2, Some(4)).is_err());
+    settle(&restart, 1, None).unwrap();
+    let used = charge(&second, "worker", &snapshot, 0).unwrap();
+    assert!(used >= 50);
+    drop(restart);
+    let restart = reopen(a.path());
+    settle(&restart, 1, Some(9999)).unwrap();
+    assert_eq!(charge(&restart, "worker", &snapshot, 0), Some(used));
+    assert!(check_free(&second, 0).is_err());
+    check_free(&second, 1).unwrap();
+    restart.remove(FILE).unwrap();
+    assert!(check_free(&second, 1).is_err());
+    assert_eq!(charge(&restart, "worker", &snapshot, 0), None);
 }
