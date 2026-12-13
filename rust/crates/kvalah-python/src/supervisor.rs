@@ -82,6 +82,8 @@ pub struct Config {
     pub fusion_model_dir: Option<PathBuf>,
     /// Trusted local paths. The evaluation contract cannot choose files or a backend.
     pub native_evaluation: Option<NativeEvaluation>,
+    /// Separate, locally selected training capability. Never inferred from a request.
+    pub native_training: Option<NativeEvaluation>,
     /// Trusted executable that hosts the application-owned Unix sidecar guard.
     pub test_unix_guard: Option<PathBuf>,
 }
@@ -96,6 +98,7 @@ impl Config {
             test_worker_dir: None,
             fusion_model_dir: None,
             native_evaluation: None,
+            native_training: None,
             test_unix_guard: None,
         }
     }
@@ -109,7 +112,9 @@ impl Config {
         }
         let mut cmd = if let Some(guard) = &self.test_unix_guard {
             if !cfg!(unix)
-                || !(self.test_backend || self.native_evaluation.is_some())
+                || !(self.test_backend
+                    || self.native_evaluation.is_some()
+                    || self.native_training.is_some())
                 || !guard.is_absolute()
                 || !guard.is_file()
             {
@@ -473,11 +478,37 @@ pub struct Supervisor {
     worker_tree: Option<PathBuf>,
     fusion_model: Option<PathBuf>,
     native_evaluation: Option<NativeEvaluation>,
+    native_training: Option<NativeEvaluation>,
     test_backend: bool,
     pid: u32,
 }
 impl Supervisor {
     pub fn spawn(config: Config) -> Result<Self, Error> {
+        let native_training = config
+            .native_training
+            .as_ref()
+            .map(|setup| {
+                if config.test_backend
+                    || config.native_evaluation.is_some()
+                    || config.test_worker_dir.is_some()
+                    || config.fusion_model_dir.is_some()
+                    || config.test_tokenizer_dir.is_some()
+                    || !matches!(setup.backend, Backend::Cuda | Backend::Mlx)
+                    || !setup.scratch.is_absolute()
+                    || !setup.scratch.symlink_metadata().is_ok_and(|m| m.is_dir())
+                {
+                    return Err(Error::new("SETUP_REQUIRED"));
+                }
+                Ok(NativeEvaluation {
+                    backend: setup.backend.clone(),
+                    model: local_model_directory(&setup.model)?,
+                    scratch: setup
+                        .scratch
+                        .canonicalize()
+                        .map_err(|_| Error::new("SETUP_REQUIRED"))?,
+                })
+            })
+            .transpose()?;
         let native_evaluation = config
             .native_evaluation
             .as_ref()
@@ -595,6 +626,7 @@ impl Supervisor {
             worker_tree,
             fusion_model,
             native_evaluation,
+            native_training,
             pid,
             test_backend: config.test_backend,
         })
@@ -706,6 +738,7 @@ impl Supervisor {
             .fusion_model
             .as_ref()
             .or_else(|| self.native_evaluation.as_ref().map(|plan| &plan.model))
+            .or_else(|| self.native_training.as_ref().map(|plan| &plan.model))
             .ok_or(Error::new("FORBIDDEN"))?;
         self.begin_frame("verify_model", json!({"model_dir":model}), PermitMode::None)
     }
@@ -1132,8 +1165,17 @@ impl Supervisor {
 
     /// Only the application-owned job and model directories can reach the Sidecar.
     pub fn begin_fusion_train(&self, directory: &Path, mut args: Value) -> Result<Request, Error> {
-        let model = self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?;
-        let root = self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?;
+        let (model, root, backend) = match &self.native_training {
+            Some(lane) => (&lane.model, &lane.scratch, json!(lane.backend)),
+            None => (
+                self.fusion_model.as_ref().ok_or(Error::new("FORBIDDEN"))?,
+                self.worker_tree.as_ref().ok_or(Error::new("FORBIDDEN"))?,
+                json!("torch-cpu-test"),
+            ),
+        };
+        if !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(Error::new("FORBIDDEN"));
+        }
         let dir = directory
             .canonicalize()
             .map_err(|_| Error::new("FORBIDDEN"))?;
@@ -1168,7 +1210,7 @@ impl Supervisor {
         {
             return Err(Error::new("FORBIDDEN"));
         }
-        obj.insert("backend".into(), json!("torch-cpu-test"));
+        obj.insert("backend".into(), backend);
         obj.insert("retain_model".into(), json!(false));
         obj.insert(
             "paths".into(),

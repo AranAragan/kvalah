@@ -535,6 +535,15 @@ impl Worker {
     }
 
     fn checked_context(&self, evidence: Option<&Value>) -> Option<u16> {
+        if let Some(n) = self.native_plan() {
+            let expected = &n.preflight["profile"];
+            return evidence
+                .filter(|r| {
+                    r["backend"] == expected["backend"]
+                        && r["fingerprint"] == expected["runtime_fingerprint"]
+                })
+                .and_then(|_| expected["context"].as_u64()?.try_into().ok());
+        }
         if let Some(lane) = &self.evaluation {
             return evidence
                 .filter(|value| value["backend"] == json!(lane.model.backend))
@@ -1089,6 +1098,8 @@ impl Worker {
             .evaluation
             .as_ref()
             .map(|lane| self.evaluation_sample(lane));
+        let native = self.native_plan();
+        let evaluation = evaluation.or_else(|| native.map(|plan| self.fresh_training_sample(plan)));
         let sensor_reason = evaluation.as_ref().and_then(|sample| match sample {
             Ok(sample) => sample
                 .admit(&self.config.policy, 0, 0)
@@ -1097,7 +1108,7 @@ impl Worker {
             Err(error) => Some(error.code().to_owned()),
         });
         let evaluation = evaluation.and_then(|sample| sample.ok());
-        if self.config.evaluation_model.is_some() {
+        if self.config.evaluation_model.is_some() || native.is_some() {
             self.install_sensors(evaluation.as_ref().map_or_else(
                 || evaluation_sensors::transfer_sensors(wall_ms()).unwrap_or_default(),
                 |sample| sample.sensors.clone(),
@@ -1140,7 +1151,14 @@ impl Worker {
                 fixture.heartbeat(&mut report, &state.sensors, probed);
             }
             if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
-                lane.heartbeat(&mut report, &state, &self.config, probed);
+                lane.heartbeat(
+                    &mut report,
+                    &state,
+                    &self.config,
+                    probed,
+                    evaluation.as_ref(),
+                    self.execution_fence.get().is_some(),
+                );
             }
             if let Some(model) = &self.config.evaluation_model {
                 if let Some((sample, runtime, lane)) = evaluation

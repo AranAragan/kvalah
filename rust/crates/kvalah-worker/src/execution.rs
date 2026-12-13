@@ -267,7 +267,8 @@ impl Worker {
                         && !state.runtime_fresh(wall_ms())
                 };
                 if refresh
-                    && let Err(error) = if self.evaluation.is_some() {
+                    && let Err(error) = if self.evaluation.is_some() || self.native_plan().is_some()
+                    {
                         self.fenced(Workload::RuntimeProbe, self.admitted_probe())
                             .await
                     } else {
@@ -675,6 +676,26 @@ impl Worker {
         }
         let mut cfg =
             PythonConfig::new(self.config.python.clone(), self.config.python_root.clone());
+        if let Some(plan) = self.native_plan() {
+            if self.execution_fence.get().is_none() {
+                return Err(failure(
+                    ErrorCode::SetupRequired,
+                    "Native training needs Desktop ownership",
+                ));
+            }
+            cfg.native_training = Some(kvalah_python::NativeEvaluation {
+                model: self
+                    .training
+                    .as_ref()
+                    .ok_or_else(crate::invalid)?
+                    .model
+                    .directory
+                    .clone(),
+                backend: plan.backend.clone(),
+                scratch: self.store.tasks.clone(),
+            });
+            return self.spawn_supervisor(cfg).await;
+        }
         cfg.test_backend = true;
         cfg.test_worker_dir = Some(self.store.tasks.clone());
         cfg.fusion_model_dir = self
@@ -743,8 +764,8 @@ impl Worker {
         let fusion = self.training.as_ref().filter(|_| self.has_fusion_consent());
         let backend = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
-        } else if fusion.is_some() {
-            "torch-cpu-test"
+        } else if let Some(lane) = fusion {
+            lane.backend_name()
         } else {
             "mock"
         };
@@ -864,7 +885,10 @@ impl Worker {
         let selected = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
         } else if self.has_fusion_consent() {
-            "torch-cpu-test"
+            self.training
+                .as_ref()
+                .ok_or_else(crate::invalid)?
+                .backend_name()
         } else {
             "mock"
         };
@@ -904,15 +928,39 @@ impl Worker {
         req: TrainingDemand<'_>,
         workload: Workload,
     ) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, workload, false, workload == Workload::ModelTransfer)
+        self.workload_permit_scoped(
+            req,
+            workload,
+            false,
+            workload == Workload::ModelTransfer,
+            None,
+        )
     }
 
     pub(super) fn signed_storage_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, Workload::ModelTransfer, true, false)
+        self.workload_permit_scoped(req, Workload::ModelTransfer, true, false, None)
     }
 
     pub(super) fn staging_memory_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, Workload::ModelTransfer, false, false)
+        self.workload_permit_scoped(req, Workload::ModelTransfer, false, false, None)
+    }
+
+    pub(super) fn native_training_permit(
+        &self,
+        req: TrainingDemand<'_>,
+        vram: u64,
+    ) -> Result<ResourcePermit> {
+        let plan = self.native_plan().ok_or_else(crate::invalid)?;
+        if plan.backend != req.backend || self.execution_fence.get().is_none() {
+            return Err(failure(
+                ErrorCode::ForbiddenScope,
+                "GPU training requires a matching Desktop fence",
+            ));
+        }
+        let sample = self.fresh_training_sample(plan)?;
+        sample.admit(&self.config.policy, req.ram, vram)?;
+        self.install_sensors(sample.sensors);
+        self.workload_permit_scoped(req, Workload::Training, false, false, Some(vram))
     }
 
     fn workload_permit_scoped(
@@ -921,6 +969,7 @@ impl Worker {
         workload: Workload,
         signed_storage: bool,
         data_owner: bool,
+        native_vram: Option<u64>,
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
@@ -961,7 +1010,7 @@ impl Worker {
             model: req.model,
             context: req.context,
             ram_bytes,
-            vram_bytes: 0,
+            vram_bytes: native_vram.unwrap_or(0),
             disk_bytes: req.disk,
             traffic_bytes: req.traffic,
             calibration: None,
@@ -995,11 +1044,17 @@ impl Worker {
                 .sensors
                 .ram_observed_at
                 .and_then(|t| at.wall_ms.checked_sub(t)),
-            gpu_sample_age_ms: None,
+            gpu_sample_age_ms: native_vram
+                .and(state.sensors.ram_observed_at)
+                .and_then(|t| at.wall_ms.checked_sub(t)),
             ram_available: available,
             ram_reserve: Some(reserve_ram),
-            vram_free: None,
-            vram_reserve: None,
+            vram_free: native_vram
+                .and(state.sensors.vram_total_bytes)
+                .zip(state.sensors.vram_used_bytes)
+                .and_then(|(t, v)| t.checked_sub(v)),
+            vram_reserve: native_vram
+                .map(|_| (policy.min_free_vram_gib * (1u64 << 30) as f64).ceil() as u64),
             worker_limit: self
                 .config
                 .policy
@@ -1043,6 +1098,8 @@ impl Worker {
             resources: Resources {
                 cpu_millicores: cpu,
                 ram_bytes,
+                gpu_slots: u64::from(native_vram.is_some()),
+                vram_bytes: native_vram.unwrap_or(0),
                 // Signed Storage holds its RAM allowance through durable part
                 // publication. Network slots are acquired per HTTP attempt.
                 transfers: u64::from(data_owner),

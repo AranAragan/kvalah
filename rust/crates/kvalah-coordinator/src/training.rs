@@ -528,6 +528,17 @@ impl Coordinator {
                     "memory_profile":assess.profile,"runtime_evidence":bound["runtime"],"worker_instance":instance,
                     "round_id":round.config["contract"]["id"],"round_contract_sha256":round.config["contract"]["sha256"],
                     "round_deadline_at":round.expires,"artifacts":[round.config["weight"],task["train"]]});
+                if let Some(binding)=body.get("native_training"){
+                    if !matches!(bound["backend"].as_str(),Some("cuda"|"mlx")) ||
+                        binding["backend"]!=bound["backend"] || binding["tokenizer_contract_sha256"]!=round.config["tokenizer_contract_sha256"]
+                        || binding["runtime"]!=bound["runtime"]["fingerprint"] ||
+                        binding["model"]!=bound["model_sha256"] || binding["version"]!="native-training/1" ||
+                        serde_json::from_value::<Sha256Digest>(binding["preflight_sha256"].clone()).is_err() ||
+                        serde_json::from_value::<Sha256Digest>(binding["tokenizer_contract_sha256"].clone()).is_err(){
+                        return Err(err(ErrorCode::RuntimeMismatch,"native training profile not bound to this slot"));
+                    }
+                    f["native_training"]=binding.clone();
+                }
                 if let Some(encoding)=round.config.get("tokenizer_contract_sha256"){
                     f["tokenizer_contract_sha256"]=encoding.clone();
                 }

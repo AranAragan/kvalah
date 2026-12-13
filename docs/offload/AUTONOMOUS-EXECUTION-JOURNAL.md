@@ -230,3 +230,11 @@ Next run the device-specific preflight with independent recipes, then bind the c
 Verified the manifest and split-level encoding digests, included the identity in the immutable planned payload and signed assignment, then checked masks and encoding before staging Python inputs. CPU-only legacy plans retain their exact bytes. The Worker rejects unbound GPU rows. Thirty-two library tests and strict MSRV Clippy passed locally across Fusion, Coordinator and Worker.
 
 Next use the opt-in calibrated GPU lane to verify runtime and model identity before one local step.
+
+### 03.5 B1 · Managed native training path
+
+Added separate, opt-in CUDA and Apple Silicon profiles to Worker and the existing Python supervisor. A training profile requires the exact reviewed preflight and token contract, pinned runtime, matching model, active consent, telemetry and an installed Desktop ownership fence. The Worker checks the signed recipe before download, acquires a separate compute permit after staging and rechecks before placement. The original CPU-only contract remains. No native training mode is enabled by default.
+
+Windows MSRV library tests passed with 37 cases and one ignored. Strict Clippy and Desktop compilation passed. Both backend profiles have negative binding tests. Full physical acceptance still requires a provisioned trusted registry, a matching signed assignment, numerical evidence, and the original receipt.
+
+Next run the managed CPU regression and validate the local native Worker opt-in with a newly generated profile.
