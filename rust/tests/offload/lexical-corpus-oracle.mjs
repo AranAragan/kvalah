@@ -26,6 +26,11 @@ const entries=names.map(n=>{
  return [n,sha(buf),buf];
 });
 assert.equal(sha('['+entries.map(([n,h])=>'['+JSON.stringify(n)+', '+JSON.stringify(h)+']').join(', ')+']'),manifest);
+// Fixed reference extracted independently from the historical TypeScript
+// compiler oracle. New verified links are welcome, lost links are not.
+const baseline=JSON.parse(fs.readFileSync(new URL('./ns02-required-links.json',import.meta.url),'utf8'));
+assert.equal(sha(JSON.stringify(baseline)),"f0514773edb35520be20b8e864bc6fbcdbedeba797f864d11aaad14b981144d9");
+assert.equal(baseline.length,names.length);
 const out={manifest,typescript:ts.version,compilerSha256:pin,verified:0,incorrect:0,filesWithLinks:0,admittedFiles:0,parameterReferenceSites:0,parameterSitesFound:0,links:[]};
 for(const [i,row] of rows.entries()){
  if(!row.links)continue;
@@ -79,6 +84,15 @@ for(const [i,row] of rows.entries()){
    if(want===to) out.verified++;else out.incorrect++;
  }
 }
+const verified=new Set(out.links.filter(x=>x.actual===x.oracle)
+ .map(x=>[x.fileIndex,x.use,x.actual].join('/')));
+const required=baseline.flatMap((links,index)=>links.map(([use,to])=>[index,use,to].join('/')));
+assert.equal(new Set(required).size,14573);
+out.missingRequired=required.filter(key=>!verified.has(key)).length;
+out.abstainedFiles=rows.length-out.admittedFiles;
+out.precision=out.verified/(out.verified+out.incorrect||1);
+out.parameterRecall=out.parameterSitesFound/(out.parameterReferenceSites||1);
 console.log(JSON.stringify(out,null,2));
+assert.equal(out.missingRequired,0,'previously verified links disappeared');
 assert(out.verified>0);
 assert.equal(out.incorrect,0);

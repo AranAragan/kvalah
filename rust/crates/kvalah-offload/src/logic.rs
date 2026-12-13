@@ -742,6 +742,37 @@ mod tests {
         assert_eq!(proof.premises.len(), 2);
     }
     #[test]
+    fn a_path_proof_requires_its_exact_origins_rule_and_scope() {
+        let (dir, w, c) = setup();
+        let graph = facts(&w, &c, World::Open);
+        let query = Query::Reach("A".into(), "C".into());
+        let proof = graph.query(query.clone(), &c).unwrap();
+        assert!(graph.verify(&w, &query, &proof, &c).unwrap());
+        for case in 0..11 {
+            let mut altered = proof.clone();
+            match case {
+                0 => altered.premises[0].source.quote_digest.clear(),
+                1 => altered.premises[0].source.line += 1,
+                2 => altered.rule_id = "unknown",
+                3 => altered.premises[0].revision += 1,
+                4 => altered.premises[0].scope.clear(),
+                5 => altered.world = CLOSED,
+                6 => altered.snapshot.clear(),
+                7 => altered.derivations[0].premises.reverse(),
+                8 => altered.premises[0].source.end += 1,
+                9 => altered.premises[0].source.file = "right.facts".into(),
+                _ => altered.premises.clear(),
+            }
+            assert!(
+                !graph.verify(&w, &query, &altered, &c).unwrap(),
+                "accepted variant {case}"
+            );
+        }
+        fs::write(dir.path().join("right.facts"), "D depends E @0\n").unwrap();
+        assert!(!graph.verify(&w, &query, &proof, &c).unwrap());
+    }
+
+    #[test]
     fn revocation_scope_and_limits() {
         let (d, w, c) = setup();
         let g = facts(&w, &c, CLOSED);
