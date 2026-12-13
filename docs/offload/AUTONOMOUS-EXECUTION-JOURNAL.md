@@ -269,3 +269,9 @@ Next step is a restricted compiler bridge and broader real corpus coverage. The 
 The first corpus run produced zero links. TypeScript 5.9.3 independently verified all 753 new parameter links, covering 753 of 20335 parameter reference sites in admitted files. All 44 local checks passed. No additional trusted exports or workspace authority.
 
 Next step is to check platform parity and extend coverage only with compiler evidence. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### D01 · feat(intelligence): bind bounded graph derivations to scoped facts and replay proofs
+
+Eight bounded graph queries replayed with no model calls. Stale, conflicting and forged data rejected or marked unknown. Local 47 tests and MSRV passed. No graph or rule activation on startup.
+
+Next step is compare independent proof replay on physical hosts. The private checkpoint index binds the commit to SHA-256 evidence outside Git.

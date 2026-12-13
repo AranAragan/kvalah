@@ -12,3 +12,11 @@ Next add a disjoint bounded Rust adapter and compare generated cases with rustc 
 ### Rust scope adapter
 
 The explicit .rs category accepts only complete modules of single-parameter scalar identity functions. No macros, traits, associated types, build scripts, conditional compilation or mixed modules. Every result is partial. Rustc is used only by the independent oracle, never by the product. The oracle removes 96 bindings and compares compiler diagnostics at the use bytes. Re-run cargo build --release -p kvalah-offload --example lexical_probe under rust/, then python -I rust/tests/offload/rust_scalar_oracle.py <absolute-probe>. Next qualify an independent category without treating unsupported modules as empty.
+
+### Provenance adapters
+
+Added bounded state RecordLookup, allowlisted JSONL state events and explicit static same-directory JS dependency edges from the parser. All adapters are open world. They cannot establish absence. Replay reopens the same sources and binds rule ID, version, premises and status. Compared reverse dependencies, reachability and cycle answers with Boolean transitive closure across 64 graphs. The isolated rule_oracle sample permits validation and testing only. Next verify the proposal wire with a local model, then cross-check confirmed lexical bindings in the integration branch.
+
+### Proposal framing
+
+A local suggestion arrived in a JSON code fence. Strict Proposal::parse still rejects it. The distinct chat boundary accepts only the single complete JSON fence or raw document. Mixed text, a second frame, different language and extra fields are refused. Replaying the original bytes reached owner review and revocation without enabling a rule. Next run cargo test -p kvalah-offload --lib logic:: after integration.

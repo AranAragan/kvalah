@@ -8,6 +8,7 @@ mod dependency_graph;
 mod filter;
 mod intelligence;
 pub mod ipc;
+pub mod logic;
 mod operations;
 pub mod queue;
 mod scope;
