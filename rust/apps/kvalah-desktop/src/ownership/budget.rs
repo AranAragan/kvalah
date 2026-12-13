@@ -19,7 +19,7 @@ fn local_day(at: u64) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("local calendar unavailable"))
 }
 
-fn now() -> io::Result<u64> {
+pub(super) fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
@@ -36,6 +36,8 @@ struct State {
     // an older snapshot or duplicate a charge on reopening the same profile.
     sources: BTreeMap<String, u64>,
     provider_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_receipt: Option<(u64, [u8; 16])>,
 }
 
 pub(super) fn initialize(dir: &Directory) -> io::Result<()> {
@@ -145,6 +147,44 @@ pub(super) fn begin(dir: &Directory, generation: u64) -> io::Result<()> {
 }
 pub(super) fn settle(dir: &Directory, generation: u64, elapsed: Option<u64>) -> io::Result<()> {
     transaction(dir, |s| s.finish(generation, elapsed, now()?))
+}
+
+/// Capture the source counter without modifying the running Governor's admission policy.
+pub(super) fn mark(dir: &Domain, source: &str) -> io::Result<(u32, u64)> {
+    let key = format!("{}:{}:{}", dir.id.0, dir.id.1, source);
+    transaction(dir, |s| {
+        Ok((s.day, s.sources.get(&key).copied().unwrap_or_default()))
+    })
+}
+
+/// Existing source deltas remain authoritative on normal completion. Only a
+/// supervised crash can require a conservative charge for an unreported tail.
+pub(super) fn receipt(dir: &Directory, op: &super::recovery::Operation) -> io::Result<()> {
+    transaction(dir, |s| {
+        let id = (op.generation, op.operation);
+        if s.worker_receipt == Some(id) {
+            return Ok(());
+        }
+        if s.pending.is_some() || s.worker_receipt.is_some_and(|(g, _)| g >= op.generation) {
+            return Err(io::Error::other("worker settlement conflict"));
+        }
+        if let Some(duration) = op.crash_ms {
+            s.roll(local_day(now()?)?);
+            let old = if op.mark.0 == s.day { op.mark.1 } else { 0 };
+            let key = format!("{}:{}:{}", op.resource.0, op.resource.1, op.source);
+            let credited = s
+                .sources
+                .get(&key)
+                .copied()
+                .unwrap_or_default()
+                .saturating_sub(old);
+            s.provider_ms = s
+                .provider_ms
+                .saturating_add(duration.saturating_sub(credited));
+        }
+        s.worker_receipt = Some(id);
+        Ok(())
+    })
 }
 
 pub(crate) struct Account(pub PathBuf, pub String);

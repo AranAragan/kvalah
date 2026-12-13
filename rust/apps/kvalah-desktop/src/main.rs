@@ -248,10 +248,11 @@ async fn main() -> io::Result<()> {
         return kvalah_platform::guard_sidecar(&program, owner);
     }
     let mode = args.next();
-    if mode
-        .as_deref()
-        .is_some_and(|value| value == "--storage-http" || value == "--preview-http")
-    {
+    if mode.as_deref().is_some_and(|value| {
+        value == "--storage-http"
+            || value == "--preview-http"
+            || (cfg!(windows) && value == "--supervised-preview-http")
+    }) {
         let path = PathBuf::from(first);
         if !path.is_absolute()
             || args.next().is_some()
@@ -261,6 +262,13 @@ async fn main() -> io::Result<()> {
             return Err(io::Error::other("isolated Native Storage profile required"));
         }
         let path = path.canonicalize()?;
+        #[cfg(windows)]
+        if mode
+            .as_deref()
+            .is_some_and(|m| m == "--supervised-preview-http")
+        {
+            return ownership::recovery::windows::preview(&path);
+        }
         let credentials = http::TransferIdentity::read_from_parent(
             mode.as_deref().is_some_and(|m| m == "--preview-http"),
         )?;

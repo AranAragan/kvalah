@@ -647,10 +647,11 @@ impl DesktopCompute {
         runtime
             .bind_device_budget(Arc::new(crate::ownership::budget::Account(
                 app.profile.clone(),
-                source,
+                source.clone(),
             )))
             .map_err(worker_error)?;
-        let ownership = crate::ownership::WorkerOwnership::new(app.profile.clone());
+        let ownership =
+            crate::ownership::WorkerOwnership::with_source(app.profile.clone(), Some(source));
         runtime
             .fence_execution(Arc::new(move |workload| {
                 Ok(Box::new(ownership.take(workload)?))

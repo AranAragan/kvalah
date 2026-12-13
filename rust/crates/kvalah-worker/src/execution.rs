@@ -447,14 +447,18 @@ impl Worker {
             return execute.await.map(Some);
         };
         let fence = fence.clone();
-        let permit = match tokio::task::spawn_blocking(move || fence(workload))
-            .await
-            .map_err(|_| {
-                failure(
-                    ErrorCode::Unavailable,
-                    "Desktop ownership acquisition stopped",
-                )
-            })? {
+        let permit = match tokio::task::spawn_blocking(move || {
+            let mut permit = fence(workload)?;
+            permit.before_dispatch()?;
+            Ok::<_, std::io::Error>(permit)
+        })
+        .await
+        .map_err(|_| {
+            failure(
+                ErrorCode::Unavailable,
+                "Desktop ownership acquisition stopped",
+            )
+        })? {
             Ok(permit) => permit,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(_) => {

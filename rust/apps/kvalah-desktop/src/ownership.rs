@@ -2,6 +2,7 @@
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
 pub(crate) mod budget;
 mod domain;
+pub(crate) mod recovery;
 use domain::Domain;
 use kvalah_inference::provider::{DispatchEvidence, LocalExecution};
 use kvalah_scheduler::Workload;
@@ -31,6 +32,8 @@ struct Fence {
     provider_dispatch: Option<DispatchEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_lanes: Option<WorkerLanes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Operation>,
 }
 
 /// Both slots are owned by one live Worker under the original profile lock.
@@ -103,7 +106,7 @@ fn fence_event(phase: &str, request: Option<Workload>, fence: Option<&Fence>) ->
         .map(|d| matches!(d, DispatchEvidence::Terminal));
     json!({"event":"ownership_observation","phase":phase,"request":request,
        "generation":fence.map(|f|f.generation),"owner":fence.and_then(|f|f.owner),
-       "workerLanes":fence.and_then(|f|f.worker_lanes),"providerTerminal":terminal,
+       "workerPhase":fence.and_then(|f| f.recovery.as_ref().map(|op|op.phase)),"workerLanes":fence.and_then(|f|f.worker_lanes),"providerTerminal":terminal,
        "unixMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|v|v.as_millis())})
 }
 
@@ -184,6 +187,7 @@ impl Lease {
         let lock = ResourceLock(lock);
         let mut fence = load(&directory)?;
         directory.verify_source(&fence)?;
+        recovery::resume(&directory, &mut fence)?;
         if let Some(previous) = reconciled {
             if retained(&fence) != Some(previous) {
                 return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
@@ -278,6 +282,7 @@ impl Lease {
             &self.directory,
             &Fence {
                 provider_dispatch: Some(proof),
+                recovery: self.fence.recovery.clone(),
                 ..self.fence
             },
         )?;
@@ -316,6 +321,7 @@ pub fn retained_execution(path: &Path) -> io::Result<Option<RetainedExecution>> 
 pub struct WorkerOwnership {
     path: PathBuf,
     active: Mutex<Option<WorkerOwner>>,
+    source: Option<String>,
 }
 
 struct WorkerOwner {
@@ -336,10 +342,16 @@ fn resource_busy() -> io::Error {
 }
 
 impl WorkerOwnership {
+    #[cfg(test)]
     pub fn new(path: PathBuf) -> Arc<Self> {
+        Self::with_source(path, None)
+    }
+
+    pub fn with_source(path: PathBuf, source: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             path,
             active: Mutex::new(None),
+            source,
         })
     }
 
@@ -370,7 +382,7 @@ impl WorkerOwnership {
                 .ok_or_else(|| io::Error::other("ownership generation exhausted"))?;
             let mut lanes = owner.lanes;
             lanes.assign(workload, generation);
-            owner.publish(lanes, generation)?;
+            owner.reserve(lanes, generation, self.source.as_deref())?;
             generation
         } else {
             let lease = Lease::take(&self.path, workload)?;
@@ -385,7 +397,7 @@ impl WorkerOwnership {
             };
             let mut lanes = owner.lanes;
             lanes.assign(workload, generation);
-            owner.publish(lanes, generation)?;
+            owner.reserve(lanes, generation, self.source.as_deref())?;
             *active = Some(owner);
             generation
         };
@@ -409,6 +421,30 @@ impl WorkerLanes {
 }
 
 impl WorkerOwner {
+    fn reserve(
+        &mut self,
+        lanes: WorkerLanes,
+        generation: u64,
+        source: Option<&str>,
+    ) -> io::Result<()> {
+        if let Some(source) = source
+            && let Some((workload, g)) = lanes.compute
+            && g == generation
+            && matches!(workload, Workload::Training | Workload::Evaluation)
+        {
+            self.lease.fence.recovery = Some(recovery::Operation::reserve(
+                &self.lease.directory,
+                source,
+                g,
+                workload,
+            )?);
+        }
+        if let Err(err) = self.publish(lanes, generation) {
+            self.unconfirmed = true;
+            return Err(err);
+        }
+        Ok(())
+    }
     fn publish(&mut self, lanes: WorkerLanes, generation: u64) -> io::Result<()> {
         let owner = lanes
             .compute
@@ -419,6 +455,12 @@ impl WorkerOwner {
             generation,
             local_transfer_pid: (owner == Some(Workload::ModelTransfer)).then(std::process::id),
             worker_lanes: owner.map(|_| lanes),
+            recovery: self
+                .lease
+                .fence
+                .recovery
+                .clone()
+                .filter(|op| lanes.compute == Some((op.workload, op.generation))),
             ..self.lease.fence
         };
         write(&self.lease.directory, &record)?;
@@ -429,6 +471,25 @@ impl WorkerOwner {
 }
 
 impl kvalah_worker::ExecutionPermit for WorkerPermit {
+    fn before_dispatch(&mut self) -> io::Result<()> {
+        let mut active = self.owner.active.lock().map_err(|_| resource_busy())?;
+        let owner = active.as_mut().ok_or_else(resource_busy)?;
+        if self.workload == Workload::ModelTransfer && owner.lanes.transfer == Some(self.generation)
+        {
+            return Ok(());
+        }
+        if owner.lanes.compute != Some((self.workload, self.generation)) {
+            return Err(resource_busy());
+        }
+        if owner.lease.fence.recovery.is_some() {
+            recovery::dispatch(
+                &owner.lease.directory,
+                &mut owner.lease.fence,
+                self.generation,
+            )?;
+        }
+        Ok(())
+    }
     fn quiesced(mut self: Box<Self>) -> io::Result<()> {
         {
             let mut active = self
@@ -441,6 +502,13 @@ impl kvalah_worker::ExecutionPermit for WorkerPermit {
             if self.workload == Workload::ModelTransfer && lanes.transfer == Some(self.generation) {
                 lanes.transfer = None;
             } else if lanes.compute == Some((self.workload, self.generation)) {
+                if owner.lease.fence.recovery.is_some() {
+                    recovery::complete(
+                        &owner.lease.directory,
+                        &mut owner.lease.fence,
+                        self.generation,
+                    )?;
+                }
                 lanes.compute = None;
             } else {
                 return Err(io::Error::other("ownership generation changed"));
@@ -581,7 +649,10 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
     }
     let _lock = ResourceLock(lock);
     let mut fence = load(&dir)?;
-    if dir.verify_source(&fence).is_err() || reconcile_local_transfer(&mut fence).is_err() {
+    if dir.verify_source(&fence).is_err()
+        || recovery::resume(&dir, &mut fence).is_err()
+        || reconcile_local_transfer(&mut fence).is_err()
+    {
         send(json!({"error":"RESOURCE_QUIESCENCE_UNCONFIRMED","generation":fence.generation}))?;
         return Ok(());
     }

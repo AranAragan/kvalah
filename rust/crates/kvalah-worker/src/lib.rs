@@ -334,6 +334,10 @@ pub struct Worker {
 
 /// Optional Desktop-wide exclusion in addition to the Worker Governor's permits.
 pub trait ExecutionPermit: Send {
+    /// Called once inside the blocking grant task, before the execution future can be polled.
+    fn before_dispatch(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
     fn quiesced(self: Box<Self>) -> std::io::Result<()>;
 }
 

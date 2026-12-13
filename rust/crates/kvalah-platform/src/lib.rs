@@ -23,6 +23,8 @@ pub use activity::{HostActivity, Observation, game_supported, host_activity};
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]
 mod job_guard;
+#[cfg(windows)]
+pub use job_guard::current_process_birth;
 mod listener_identity;
 #[cfg(windows)]
 pub use listener_identity::windows_process_generation;
