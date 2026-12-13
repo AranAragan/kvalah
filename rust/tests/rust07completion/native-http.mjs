@@ -112,9 +112,17 @@ provider.listen(0,'127.0.0.1');
 await once(provider,'listening');
 const upstream='http://127.0.0.1:'+provider.address().port;
 
+// Each independent cancellation case deliberately quarantines its host.
+// Reopens of the same case must keep both the host and its durable fence.
+const authorities=new Map();
 async function native(profile=data){
+  if(!authorities.has(profile)){
+    const host=await fs.mkdtemp(path.join(root,'authority-'));
+    await fs.writeFile(path.join(host,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx',mode:0o600});
+    authorities.set(profile,host);
+  }
   const child=spawn(binary,[profile,'--http'],{
-    env:{...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
+    env:{...process.env,KVALAH_LAB_AUTHORITY_DIR:authorities.get(profile),KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
       KVALAH_LANG:'ru',OLLAMA_URL:upstream},
     windowsHide:true,stdio:['pipe','pipe','pipe']
   });
@@ -265,6 +273,12 @@ try{
   assert.ok(!noToken.some(e=>e.type==='delta'));
   for(let i=0;i<100&&counts.cancelled<2;i++)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(counts.cancelled,2);
+  assert.equal(new Set(authorities.values()).size,3);
+  for(const [fixture,host] of authorities){
+    const fence=JSON.parse(await fs.readFile(path.join(host,'resource-ownership.json')));
+    if(fixture===data)assert.equal(fence.owner,null);
+    else assert.ok(fence.owner);
+  }
   assert.deepEqual((await app.api('/api/state')).active,[]);
   await app.api('/api/settings',{workspace,context:16384,provider:'openai',model:'fixture-openai',baseUrl:upstream+'/v1'});
   assert.equal((await app.api('/api/models')).models[0].name,'fixture-openai');

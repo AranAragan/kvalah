@@ -21,7 +21,7 @@ const LIMIT: usize = 2 << 20;
 fn invalid() -> io::Error {
     io::Error::other("invalid lab stage")
 }
-fn frames(r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(r);
@@ -34,8 +34,15 @@ fn frames(r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
                 .is_err()
                 || line.len() > LIMIT
                 || !line.ends_with(b"\n")
-                || tx.send(line).is_err()
             {
+                break;
+            }
+            // The caller can keep its input pipe open until the supervisor exits.
+            // Do not block a detached stdin reader on another frame after close.
+            // The monitor still validates sequence and session on this last frame.
+            let close = commands
+                && serde_json::from_slice::<Value>(&line).is_ok_and(|msg| msg["op"] == "close");
+            if tx.send(line).is_err() || close {
                 break;
             }
         }
@@ -138,8 +145,8 @@ impl Monitor {
         std::thread::spawn(move || {
             let _ = io::copy(&mut errors.take(32768), &mut io::stderr());
         });
-        let peer = frames(io::stdin());
-        let messages = frames(output);
+        let peer = frames(io::stdin(), true);
+        let messages = frames(output, false);
         let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
             .map_err(|_| invalid())?;
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| invalid())?;
@@ -277,4 +284,22 @@ pub(crate) fn stage(
         .settle_local_elapsed(preparation::moment(monitor.started));
     preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
     permit.quiesced()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn close_is_delivered_once_without_waiting_for_more_input() {
+        let data = b"{\"op\":\"close\"}\n{\"op\":\"step\"}\n";
+        let reader = frames(&data[..], true);
+        let last = reader.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(last, b"{\"op\":\"close\"}\n");
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        // A message from the stage cannot close the command side.
+        assert_eq!(frames(&data[..], false).iter().count(), 2);
+    }
 }
