@@ -72,7 +72,9 @@ async function run(engine,faults,label){
   fs.mkdirSync(home);
   const reference=createCoordinatorService({dir:path.join(home,'node')});
   const versions=[];
-  let rust,node,worker;
+  let rust,node,worker,stateDir;
+  const drainAck=label==='accepted-while-drained';
+  let aggregateAt;
   const checkpoints=[];
   try{
     const ds=await buildDataset({rows:parseJSONL(fs.readFileSync(FIXTURE,'utf8')).rows,
@@ -111,7 +113,8 @@ async function run(engine,faults,label){
       approve=id=>reference.coord.approveDevice(id);
     }
     node=await nodeWorker(path.join(home,'node-worker'),await pair(),approve);
-    const keys=testIdentity(), stateDir=path.join(home,'rust-worker-Юникод');
+    const keys=testIdentity();
+    stateDir=path.join(home,'rust-worker-Юникод');
     const cfg=workerConfig(python,engine==='node'?'legacy':'auto');
     const started=performance.now();
     worker=await rustWorker(path.resolve(workerBinary),stateDir,
@@ -144,6 +147,11 @@ async function run(engine,faults,label){
         checkpoints.push({point,key:artifacts[0].record.key,sha256:artifacts[0].record.payload_sha256,state:artifacts[0].record.state});
       }
       await worker.stop();
+      if(drainAck && point==='after_commit'){
+        // A drain rejects new claims with a 30 s backoff. The already accepted
+        // contribution must still obtain its independent terminal status.
+        await rust.command({op:'drain',device:keys.device,on:true});
+      }
       worker=await rustWorker(path.resolve(workerBinary),stateDir,{keys,config:cfg,fault:faults[i+1]});
     }
     let final;
@@ -160,7 +168,14 @@ async function run(engine,faults,label){
         const updates=accepted.round.accepted.map(u=>({id:u.task_id,weight:u.weight,tensors:decode(cas(u.payload_sha)).tensors}));
         const node=fedavg(decode(cas(parent)).tensors,updates,getProfile(profile));
         const expected=encode(node.tensors,{kind:'kvalah-ffa-adapter',profile,round:'1'});
+        if(drainAck){
+          await eventually(async()=>{
+            const s=await worker.sample();
+            return s.ready && s.phase==='IDLE' && outbox(stateDir)[0]?.record.state==='accepted';
+          },'pending terminal proof before aggregate',30000);
+        }
         final=await rust.command({op:'aggregate',id:e.id});
+        aggregateAt=performance.now();
         assert.equal(final.round.checkpoint_hash,sha256(expected));
         assert.deepEqual(cas(final.round.checkpoint_hash),expected);
         assert.deepEqual(await rust.command({op:'aggregate',id:e.id}),final);
@@ -182,6 +197,8 @@ async function run(engine,faults,label){
       const state=await worker.sample();
       return state.committed===1?state:null;
     },'reopened Worker received COMMITTED',30000);
+    const ackMs=aggregateAt===undefined?null:performance.now()-aggregateAt;
+    if(drainAck)assert.ok(ackMs!==null&&ackMs<15000,'accepted status must not wait for the 30s claim timer');
     versions.push(recovered);
     const stored=outbox(stateDir);
     assert.equal(stored.length,1);
@@ -200,7 +217,7 @@ async function run(engine,faults,label){
     assert.ok(checkpoints.every(point=>point.key===stored[0].record.key&&point.sha256===digest));
     const stock=await eventually(()=>node.w.state.metrics.tasks_accepted===1?node.w.state.metrics:null,'stock Node Worker accepted');
     assert.equal(stock.optimizer_steps,2);
-    const observation={engine,label,status:'PASS',local_pause_precedence:preflightPause,node:{training_steps:stock.optimizer_steps,
+    const observation={engine,label,ackMs,status:'PASS',local_pause_precedence:preflightPause,node:{training_steps:stock.optimizer_steps,
       accepted:stock.tasks_accepted,reconcile:node.w.state.outbox,timings:node.timings,metrics:stock},
       rust:{process_startup_ms:processStartup,versions,continuity:checkpoints,payload_sha256:digest,
         trained_steps:2,publish_state:stored[0].record.state},
@@ -211,7 +228,9 @@ async function run(engine,faults,label){
   }catch(error){
     let last;
     try{last=worker&&await worker.sample();}catch{}
-    return {engine,label,status:'FAIL',error:error.stack,versions,last};
+    let durable;
+    try{durable=outbox(stateDir).map(({record:r})=>({state:r.state,steps:r.meta.steps,hasUpdate:!!r.update_id}));}catch{}
+    return {engine,label,status:'FAIL',error:error.stack,versions,last,durable};
   }finally{
     if(worker)await worker.stop().catch(()=>{});
     if(node)await node.stop().catch(()=>{});
@@ -220,6 +239,7 @@ async function run(engine,faults,label){
   }
 }
 
+let drained;
 try{
   for(const [engine,faults,label] of [
     ['node',['after_journal'],'legacy-after-journal'],
@@ -230,11 +250,15 @@ try{
     results.push(item);
     if(item.status!=='PASS'){console.error(item.error);break;}
   }
+  if(actualReducer&&results.every(r=>r.status==='PASS')){
+    drained=await run('rust',['after_part','after_commit'],'accepted-while-drained');
+    if(drained.status!=='PASS')console.error(drained.error);
+  }
 }finally{
-  const ok=results.length===3&&results.every(r=>r.status==='PASS');
+  const ok=results.length===3&&results.every(r=>r.status==='PASS')&&(!actualReducer||drained?.status==='PASS');
   fs.writeFileSync(output,JSON.stringify({source:process.env.KVALAH_CANDIDATE_SHA??null,
     status:ok?'PASS':'FAIL',platform:process.platform,arch:process.arch,
-    scope:'pinned Node and native Rust Worker, Python mock backend, isolated HTTPS',results},null,2)+'\n');
+    scope:'pinned Node and native Rust Worker, Python mock backend, isolated HTTPS',results,drained},null,2)+'\n');
   if(path.dirname(root)===base&&fs.realpathSync.native(root)===root)
     fs.rmSync(root,{recursive:true,force:true,maxRetries:4});
   if(!ok)process.exitCode=1;

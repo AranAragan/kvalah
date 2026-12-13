@@ -281,6 +281,8 @@ struct State {
     snapshot: Snapshot,
     governor: Governor,
     shared_ram_epoch: u64,
+    // A scheduling hint only. The signed outbox remains authoritative.
+    pending_round_ack: Option<kvalah_core::Sha256Digest>,
     sensors: Sensors,
     runtime: Option<Runtime>,
 }
@@ -477,6 +479,7 @@ impl Worker {
                 },
                 governor,
                 shared_ram_epoch: 0,
+                pending_round_ack: None,
                 sensors: Sensors::default(),
                 runtime: None,
             }),

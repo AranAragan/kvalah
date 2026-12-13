@@ -393,3 +393,11 @@ The guard now covers acquisition error exits, the CLI bridge and quiescent guard
 ### 03.6 · Corrective freeze
 
 The retained incident set now includes Apple Silicon job 150986144397 and Linux job 150993709244. Never infer the cause of the second from the first. A full rescore must use a new frozen head. The earlier signed CUDA and MLX measurements remain attached solely to their tested revision. Next step is to inspect every workflow receipt for this immutable tree and report code and activation decisions separately.
+
+### 03.6 · Accepted result during a drained task claim
+
+Linux job 151008936535 timed out waiting for COMMITTED after a simulated lost acknowledgement. Its last sample shows an idle connected worker. There is no claim reply in the retained failure, so the exact cause remains undetermined.
+
+A separate, controlled mixed Worker experiment delayed sealing until the signed result was accepted and drained new claims. Before the change, the acknowledgement followed the commit by 29,967 ms. A bounded status read now runs once in a long claim backoff, outside Python and resource ownership. It uses the signed outbox, validates the update and cannot send a new claim or repeat a step. The original 30-second deadline and original three cases remain in force.
+
+The new independent drain case and three historical cases passed on Windows, including the Node reducer oracle. Next step is to verify the independent Linux receipt and the complete workflow matrix on a fresh immutable SHA.

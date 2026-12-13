@@ -192,6 +192,35 @@ fn verified_mlx_training_identity_requires_gpu_and_exact_precision() {
     }
 }
 
+// At most one independent acknowledgement read while a long idle
+// claim is backed off. A failed status read never shortens that backoff.
+fn ack_window(lane: WorkLane, result: &Result<u64>) -> Option<Duration> {
+    (matches!(lane, WorkLane::Compute) && matches!(result, Ok(10_000..)))
+        .then_some(Duration::from_secs(5))
+}
+
+#[cfg(test)]
+#[test]
+fn idle_claim_ack_window_is_bounded_to_long_compute_sleeps() {
+    assert_eq!(
+        ack_window(WorkLane::Compute, &Ok(30000)),
+        Some(Duration::from_secs(5))
+    );
+    for n in [250, 500, 5000, 9999] {
+        assert_eq!(ack_window(WorkLane::Compute, &Ok(n)), None);
+    }
+    for lane in [WorkLane::Storage, WorkLane::Delivery] {
+        assert_eq!(ack_window(lane, &Ok(30000)), None);
+    }
+    assert_eq!(
+        ack_window(
+            WorkLane::Compute,
+            &Err(failure(ErrorCode::Stopped, "cancel"))
+        ),
+        None
+    );
+}
+
 impl Worker {
     pub(crate) async fn run_work(self: &Arc<Self>) -> Result<()> {
         let python = Arc::new(AsyncMutex::new(()));
@@ -258,7 +287,31 @@ impl Worker {
                 }
                 WorkLane::Storage => Ok(1_000),
             };
+            let check = ack_window(lane, &result).and_then(|delay| {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_round_ack
+                    .take()
+                    .map(|key| (delay, key))
+            });
             retry.record(self, result);
+            if let Some((delay, key)) = check {
+                // No Python guard or execution permit survives into this wait.
+                // Keep a single writer on the compute lane. The next normal
+                // reconcile recovers the durable entry even if this read fails.
+                tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if !self.stop.is_cancelled() && self.snapshot().connected {
+                    tokio::select! {
+                        _ = self.stop.cancelled()=>return,
+                        _ = tokio::time::sleep_until(retry.due)=>{},
+                        result=self.refresh_round_ack(key)=>if let Err(e)=result {self.note_error(&e);},
+                    }
+                }
+            }
             tokio::select! {
                 _ = self.stop.cancelled() => return,
                 _ = tokio::time::sleep_until(retry.due) => {}

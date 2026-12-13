@@ -127,6 +127,11 @@ impl Worker {
             .note_delivery(record.key, state, Some(reply), now_timestamp()?)?;
         if matches!(state, DeliveryState::Accepted | DeliveryState::Committed) {
             let mut snapshot = self.state.lock().unwrap();
+            if state == DeliveryState::Accepted {
+                snapshot.pending_round_ack.get_or_insert(record.key);
+            } else if snapshot.pending_round_ack == Some(record.key) {
+                snapshot.pending_round_ack = None;
+            }
             if !matches!(record.state()?, "accepted" | "acked" | "committed") {
                 snapshot.snapshot.accepted += 1;
             }
@@ -135,6 +140,24 @@ impl Worker {
             }
         }
         Ok(state)
+    }
+
+    /// A task-claim Retry-After does not apply to an accepted update's
+    /// independent status resource. Never dispatch, renew or upload here.
+    pub(super) async fn refresh_round_ack(&self, key: Sha256Digest) -> Result<()> {
+        let record = self.delivery_record(key)?;
+        if !matches!(record.state()?, "accepted" | "acked") {
+            return Ok(());
+        }
+        let id = record
+            .id()?
+            .ok_or_else(|| failure(ErrorCode::InvalidSchema, "missing accepted update ID"))?;
+        let status = self
+            .remote
+            .get(&format!("/v2/updates/{id}/status"), &self.stop)
+            .await?;
+        self.record_status(&record, &status)?;
+        Ok(())
     }
 
     pub(crate) async fn deliver(&self, record: Record, active: Option<&Lease>) -> Result<()> {
