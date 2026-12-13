@@ -358,6 +358,10 @@ impl Inner {
 }
 
 pub struct DesktopCompute {
+    offload_observer: std::sync::Mutex<Option<(std::time::Instant, kvalah_governor::Governor)>>,
+    local_session: kvalah_governor::interactive::LocalSession,
+    // No production issuer. Only a trusted, in-process host can install a capability.
+    interactive: Option<kvalah_governor::interactive::Grant>,
     inner: Mutex<Inner>,
     fixture_mode: bool,
     transfer_identity: Option<TransferIdentity>,
@@ -704,6 +708,9 @@ impl DesktopCompute {
                 pairing: None,
                 pairing_generation: 0,
             }),
+            offload_observer: Default::default(),
+            local_session: Default::default(),
+            interactive: None,
             fixture_mode,
             transfer_identity,
         })

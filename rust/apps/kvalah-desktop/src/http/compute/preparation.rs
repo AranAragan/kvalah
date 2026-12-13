@@ -489,13 +489,32 @@ pub(super) fn offload_admission(
     if !fixture {
         super::host::require_game(policy)?;
     }
-    let mut governor = local_governor(
-        &app.profile,
-        policy.clone(),
-        Sensors::default(),
-        prefs.participation.paused,
-    )?;
-    let started = Instant::now();
+    let mut observer = compute
+        .offload_observer
+        .lock()
+        .map_err(|_| ApiError::internal())?;
+    if observer.is_none() {
+        *observer = Some((
+            Instant::now(),
+            local_governor(
+                &app.profile,
+                policy.clone(),
+                Sensors::default(),
+                prefs.participation.paused,
+            )?,
+        ));
+    }
+    let (started, governor) = observer.as_mut().ok_or_else(ApiError::internal)?;
+    if governor.policy() != policy {
+        let rev = governor.policy().revision;
+        governor
+            .set_policy(policy.clone(), rev)
+            .map_err(bridge_error)?;
+        if governor.policy() != policy {
+            return Err(ApiError::blocked("RESOURCE_DENIED"));
+        }
+    }
+    governor.pause_locally(prefs.participation.paused);
     let (sample, source) = if fixture {
         let sensors = compute
             .fixture(app)?
@@ -506,9 +525,25 @@ pub(super) fn offload_admission(
     } else {
         (platform_sensors(), platform_sensor_source())
     };
+    if let Some(grant) = &compute.interactive {
+        let workspace = &app.offload.as_ref().ok_or_else(invalid)?.binding;
+        governor.set_sensors(sample?);
+        let decision = governor.interactive(
+            moment(*started),
+            &compute.local_session,
+            workspace,
+            kvalah_governor::interactive::Operation::InteractiveOffload,
+            grant,
+        );
+        return if decision.run {
+            Ok(())
+        } else {
+            Err(ApiError::blocked("RESOURCE_DENIED"))
+        };
+    }
     admission(
-        &mut governor,
-        started,
+        governor,
+        *started,
         Phase::Preflight,
         sample,
         source,

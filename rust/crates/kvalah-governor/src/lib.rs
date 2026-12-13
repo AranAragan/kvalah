@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod broker;
+pub mod interactive;
 mod policy;
 
 pub use broker::Permit;
@@ -527,9 +528,19 @@ impl Governor {
         local_action: bool,
         network: Option<Network>,
     ) -> Decision {
+        self.decide_inner(at, phase, local_action, network, false)
+    }
+    fn decide_inner(
+        &mut self,
+        at: Moment,
+        phase: Phase,
+        local_action: bool,
+        network: Option<Network>,
+        interactive: bool,
+    ) -> Decision {
         self.advance_day(at.day);
         self.broker.reap(at.monotonic_ms);
-        let blocked = self.block_reason(at, phase, local_action, network);
+        let blocked = self.block_reason(at, phase, local_action, network, interactive);
         if blocked.is_some() && phase != Phase::Network {
             // A compute-only hold must not revoke independent transfer reservations.
             self.broker.revoke_compute();
@@ -552,7 +563,7 @@ impl Governor {
     /// Report compute admission without yielding an already-held permit.
     pub fn observe_admission(&mut self, at: Moment) -> Decision {
         self.advance_day(at.day);
-        let reason = self.block_reason(at, Phase::Admission, false, None);
+        let reason = self.block_reason(at, Phase::Admission, false, None, false);
         Decision {
             run: reason.is_none(),
             reason,
@@ -628,6 +639,7 @@ impl Governor {
         phase: Phase,
         local: bool,
         network: Option<Network>,
+        interactive: bool,
     ) -> Option<Reason> {
         use Reason::*;
         let p = &self.policy;
@@ -720,7 +732,7 @@ impl Governor {
         }) {
             return Some(QuietHours);
         }
-        if p.only_idle {
+        if p.only_idle && !interactive {
             let Some(idle) = s.idle_s.filter(|n| n.is_finite()) else {
                 return Some(SensorUnavailableIdle);
             };

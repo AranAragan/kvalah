@@ -341,3 +341,7 @@ Meter provider work under its generation and share the Desktop daily wall budget
 ### 03.6 · RES503
 
 Reconcile an interrupted model lane only after identity-bound quiescence. Next step is to verify the denial matrix and refresh thermal admission without rebuilding the Governor.
+
+### 03.6 · K01-03
+
+Scope interactive consent to a local session and retain thermal state across polls. Next step is to measure qualified native readiness and early admission before staging.
