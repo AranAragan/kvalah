@@ -275,3 +275,10 @@ Next step is to check platform parity and extend coverage only with compiler evi
 Eight bounded graph queries replayed with no model calls. Stale, conflicting and forged data rejected or marked unknown. Local 47 tests and MSRV passed. No graph or rule activation on startup.
 
 Next step is compare independent proof replay on physical hosts. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### NEXT-05 Native Offload panel
+
+Research now reports Native Offload, IPC, model configuration, lanes, queue, cache, retained ownership and panel activity. Operations require the current workspace binding and epoch. Each submission uses the existing bounded CPU lane. No model is declared ready based only on configuration. Windows debug Dioxus produced the correct file digest from an actual WebView2 interaction. The SDK covers disabled, no-IPC, denied, stale and restarted cases. Next invoke node rust/tests/offload/workspace-panel.mjs <desktop-binary> and wire the optional typed adapters on the integrated candidate. Physical remote scheduling is not enabled.
+
+## NEXT-05 • Native interaction
+On the initial panel revision, a native Windows Dioxus WebView2 session opened Research, selected an input, ran the CPU operation and displayed its expected digest with eight capabilities. The process exited cleanly. This did not exercise other operating systems. Hosted formatting failed on two route arms. Corrected those and verified workspace formatting before a fresh check. Next verify the opt-in intelligence tools on the integrated branch.
