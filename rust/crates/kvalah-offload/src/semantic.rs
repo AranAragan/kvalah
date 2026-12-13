@@ -38,16 +38,18 @@ impl LanguageAdapter for Language {
         match self {
             Self::TypeScript => "lex/3:tree-sitter-0.26.11:ts-0.23.2:no-config",
             Self::JavaScript => "lex/3:tree-sitter-0.26.11:js-0.25.0:no-config",
+            Self::Rust => "lex/1:rust-scalar-binding:2024:no-config",
             _ => "unsupported",
         }
     }
     fn supported(&self) -> bool {
-        matches!(self, Self::TypeScript | Self::JavaScript)
+        matches!(self, Self::TypeScript | Self::JavaScript | Self::Rust)
     }
 }
 fn language(path: &str) -> Result<Language> {
     match path.rsplit_once('.').map(|x| x.1) {
         Some("ts" | "mts") => Ok(Language::TypeScript),
+        Some("rs") => Ok(Language::Rust),
         Some("js" | "mjs") => Ok(Language::JavaScript),
         _ => Err(Error::InvalidArguments),
     }
@@ -721,9 +723,77 @@ impl Walker<'_> {
         Ok(true)
     }
 }
+// Complete-file grammar for scalar bindings only. No project metadata,
+// procedural macros, filesystem resolution or invocation of rustc.
+fn scalar_rust(key: &Key, source: &str, c: &Control) -> Result<Unit> {
+    let grammar = regex::Regex::new(concat!(
+        r"\A[ \t\r\n]*(?:pub[ \t\r\n]+)?fn[ \t\r\n]+([a-zA-Z][A-Za-z0-9_]{0,79})\s*\(\s*",
+        r"([a-zA-Z][A-Za-z0-9_]{0,79})\s*:\s*(u32|u64|i32|i64|bool)\s*\)\s*->\s*",
+        r"(u32|u64|i32|i64|bool)\s*\{\s*(return\s+)?([a-zA-Z][A-Za-z0-9_]{0,79})\s*(;?)\s*\}"
+    ))
+    .map_err(|_| Error::ParseFailed)?;
+    let reserved = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen union raw safe macro_rules yeet bool i32 i64 u32 u64";
+    if !source.is_ascii() {
+        return Err(Error::ParseFailed);
+    }
+    let mut u = Unit::default();
+    u.add_scope(None, None);
+    let mut seen = BTreeSet::new();
+    let mut at = 0;
+    while at < source.len() {
+        c.check()?;
+        if u.items() >= MAX_ITEMS {
+            return Err(Error::Budget);
+        }
+        let Some(m) = grammar.captures(&source[at..]) else {
+            if source[at..].trim().is_empty() {
+                break;
+            }
+            return Err(Error::ParseFailed);
+        };
+        if !seen.insert(m[1].to_owned())
+            || m[1] == m[2]
+            || m[2] != m[6]
+            || m[3] != m[4]
+            || m.get(5).is_some() == m[7].is_empty()
+            || reserved
+                .split_ascii_whitespace()
+                .any(|s| s == &m[1] || s == &m[2])
+        {
+            return Err(Error::ParseFailed);
+        }
+        let name = m[2].to_owned();
+        let byte = at + m.get(2).ok_or(Error::ParseFailed)?.start();
+        let id = sha(&serde_json::to_vec(&(key, byte)).map_err(|_| Error::ParseFailed)?);
+        let scope = u.add_scope(Some(0), None);
+        u.bind(scope, &name, Binding::Def(u.defs.len()));
+        u.defs.push(Definition {
+            id,
+            name: name.clone(),
+            location: Location {
+                path: key.path.clone(),
+                byte,
+            },
+            annotation: Some(m[3].to_owned()),
+            exported: false,
+        });
+        u.uses.push(Usage {
+            scope,
+            name,
+            byte: at + m.get(6).ok_or(Error::ParseFailed)?.start(),
+            call: false,
+        });
+        at += m[0].len();
+    }
+    if seen.is_empty() {
+        return Err(Error::ParseFailed);
+    }
+    Ok(u)
+}
 fn parse(key: &Key, source: &str, c: &Control) -> Result<Unit> {
     let mut parser = Parser::new();
     let grammar = match language(&key.path)? {
+        Language::Rust => return scalar_rust(key, source, c),
         Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         _ => return Err(Error::InvalidArguments),
@@ -911,6 +981,33 @@ mod tests {
     const A: &str = "export function increment(x: number): number { return x + 1; }";
     const B: &str = "import { increment as step } from './a.ts'; const x: number = 5; function calc(x: number) { { const x = 6; step(x); } return step(x); } calc(x); missing();";
     #[test]
+    fn rust_bindings_cannot_cross_functions_or_partial_modules() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f.rs");
+        let base = "fn take(x: i32)->i32{x} pub fn other(x:u64)->u64{return x;}";
+        fs::write(&p, base).unwrap();
+        let w = Workspace::open(d.path(), &[]).unwrap();
+        let c = Control::new(Duration::from_secs(4));
+        let mut idx = Index::default();
+        let v = idx.refresh(&w, &["f.rs"], M, &c).unwrap();
+        assert!(v.partial);
+        for (r, d) in v.references.iter().zip(&v.definitions) {
+            assert_eq!(r.target.as_ref(), Some(&d.id));
+        }
+        assert_ne!(v.references[0].target, v.references[1].target);
+        for bad in [
+            "#[cfg(test)]",
+            "foo!();",
+            "trait A {}",
+            "fn has(x:u64)->u64{other}",
+            "fn take(y:u32)->u32{y}",
+            "fn do_it(if:u32)->u32{if}",
+        ] {
+            fs::write(&p, format!("{base}{bad}")).unwrap();
+            assert!(idx.refresh(&w, &["f.rs"], M, &c).is_err());
+        }
+    }
+    #[test]
     fn scope_and_alias_oracle() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
@@ -1043,7 +1140,7 @@ mod tests {
         assert!(idx.refresh(&w, &["a.js"], M, &c).unwrap().unsupported > 0);
         fs::write(&a, "const token = 'synthetic-credential-0123456789';").unwrap();
         assert!(idx.refresh(&w, &["a.js"], M, &c).is_err());
-        assert!(!Language::Rust.supported());
+        assert!(Language::Rust.supported());
         assert!(idx.refresh(&w, &["a.rs"], M, &c).is_err());
         c.cancel();
         assert!(matches!(
