@@ -90,6 +90,9 @@ impl DesktopCompute {
         approval: &TrainingConsent,
     ) -> ApiResult<WorkerConfig> {
         if !self.training_lab()
+            || !prefs.enabled
+            || !prefs.fusion
+            || app.registered_workspace
             || self.transfer_identity.as_ref().map(|i| &i.device) != Some(&approval.device)
             || prefs.participation.link.as_ref().map(|l| &l.device_id) != Some(&approval.device)
         {
@@ -422,7 +425,7 @@ impl DesktopCompute {
             && participation.enabled
             && !participation.paused
             && ((preferences.setup.mock_ready() && participation.compute_allowed())
-                || (self.training_lab() && participation.training_allowed())
+                || (self.training_lab() && preferences.fusion && participation.training_allowed())
                 || participation.storage_allowed()
                 || self.evaluation_preview() && participation.evaluation_allowed())
     }

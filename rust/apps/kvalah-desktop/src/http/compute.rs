@@ -1045,8 +1045,11 @@ impl DesktopCompute {
                     | "policy" | "policy/preset",
                 ) => (),
                 (Method::GET, "onboarding/detect") if self.evaluation_preview() => (),
+                (Method::POST, "fusion-feature")
+                    if self.training_lab() && !app.registered_workspace => {}
                 (Method::POST, "fusion/memory-preflight" | "fusion/memory-preflight/cancel")
                     if self.training_lab()
+                        && !app.registered_workspace
                         && input
                             .get("request")
                             .unwrap_or(&input)
@@ -1325,7 +1328,17 @@ impl DesktopCompute {
             }
             (&Method::POST, "fusion-feature") => {
                 let enabled = input["enabled"].as_bool().ok_or_else(invalid)?;
-                if enabled {
+                if self.training_lab() && !app.registered_workspace {
+                    // Worker-only lab, no local Coordinator to reconfigure.
+                    if state.lab.is_some()
+                        || state.preferences.participation.training_allowed()
+                        || (enabled
+                            && (input["local_training_only"] != true
+                                || !state.preferences.participation.has_consent()))
+                    {
+                        return Err(blocked());
+                    }
+                } else if enabled {
                     let lab = state
                         .lab
                         .as_ref()

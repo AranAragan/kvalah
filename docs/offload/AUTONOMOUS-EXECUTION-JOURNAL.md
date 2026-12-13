@@ -308,3 +308,6 @@ An isolated debug Worker can select its own device via KVALAH_LAB_TRAINING_DEVIC
 
 ## Lab • Provenance verification cost
 A full local model check reached the caller deadline. Fetching the pinned inventory separately took 2.18 s. Two 32 MiB probes in the MSRV debug profile took 749–771 ms for sha2 and 13.4 ms for the existing ring dependency. Switched the streaming digest to ring. Differential tests retain the Git blob hash and SHA-256, size checks and cancellation. No timeout or trust changes. Next repeat the real pinned model check under the same budget.
+
+## Worker-only activation
+The twelve-file pinned model verified within 6.3 seconds after the streaming hash fix. Local preflight then returned DISABLED. The old activation assumed a co-located Coordinator. Provide an explicit local-training-only option exclusively for a consenting paired isolated debug lab, reject registered profiles and refuse deactivation until revocation. The Worker cannot reconfigure a Coordinator. Next exercise the unchanged preflight and enrollment checks.
