@@ -36,8 +36,8 @@ impl LanguageAdapter for Language {
     }
     fn schema(&self) -> &'static str {
         match self {
-            Self::TypeScript => "lex/2:tree-sitter-0.26.11:ts-0.23.2:no-config",
-            Self::JavaScript => "lex/2:tree-sitter-0.26.11:js-0.25.0:no-config",
+            Self::TypeScript => "lex/3:tree-sitter-0.26.11:ts-0.23.2:no-config",
+            Self::JavaScript => "lex/3:tree-sitter-0.26.11:js-0.25.0:no-config",
             _ => "unsupported",
         }
     }
@@ -419,7 +419,7 @@ impl Walker<'_> {
     }
 }
 // An unsupported construct invalidates module-level resolution. A simple
-// parameter in a return-only function can still be proven locally. Never
+// parameter in a statically bounded function can still be proven locally. Never
 // infer a global, import, export, property or dynamic binding from this pass.
 impl Walker<'_> {
     fn tick(&mut self, depth: usize) -> Result<()> {
@@ -432,14 +432,171 @@ impl Walker<'_> {
     }
     fn isolated(&mut self, n: Node<'_>, depth: usize) -> Result<()> {
         self.tick(depth)?;
-        if n.kind() == "function_declaration" {
+        if matches!(
+            n.kind(),
+            "function_declaration" | "function_expression" | "method_definition" | "arrow_function"
+        ) && n
+            .parent()
+            .is_none_or(|p| p.kind() != "parenthesized_expression")
+        {
             self.local_return(n)?;
-        } else {
-            for item in n.named_children(&mut n.walk()) {
+        }
+        // Descend only to discover new independent scopes. No capture or
+        // outer symbol is inherited when linking an inner parameter.
+        // Type-only subtrees and leaves cannot introduce a callable body.
+        // Every visited expression is still charged by local_uses.
+        for item in n.named_children(&mut n.walk()) {
+            self.control.check()?;
+            if item.named_child_count() > 0
+                && !matches!(
+                    item.kind(),
+                    "type_arguments"
+                        | "type_parameters"
+                        | "type_annotation"
+                        | "type_alias_declaration"
+                        | "interface_declaration"
+                        | "template_type"
+                        | "comment"
+                )
+            {
                 self.isolated(item, depth + 1)?;
             }
         }
         Ok(())
+    }
+    // Isolated parameter proofs. Reject shadowing for the entire local
+    // parameter instead of guessing where an unsupported declaration ends.
+    fn local_uses(
+        &mut self,
+        n: Node<'_>,
+        depth: usize,
+        shadow: &mut BTreeSet<String>,
+        refs: &mut Vec<Usage>,
+    ) -> Result<bool> {
+        self.tick(depth)?;
+        match n.kind() {
+            "with_statement"
+            | "variable_declaration"
+            | "internal_module"
+            | "module"
+            | "enum_declaration"
+            | "using_declaration"
+            | "namespace_export" => return Ok(false),
+            "class_declaration"
+            | "abstract_class_declaration"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "function_signature" => {
+                let Some(id) = n.child_by_field_name("name") else {
+                    return Ok(false);
+                };
+                if !plain(text(id, self.src)) {
+                    return Ok(false);
+                }
+                shadow.insert(text(id, self.src).into());
+                return Ok(true);
+            }
+            "arrow_function" | "function_expression" | "generator_function"
+                if n.parent()
+                    .is_some_and(|p| p.kind() == "parenthesized_expression") =>
+            {
+                return Ok(false);
+            }
+            "arrow_function"
+            | "function_expression"
+            | "generator_function"
+            | "class"
+            | "method_definition"
+            | "type_annotation"
+            | "type_arguments"
+            | "type_parameters"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "type_query"
+            | "type_predicate"
+            | "type_assertion"
+            | "decorator"
+            | "object_pattern"
+            | "array_pattern"
+            | "pair_pattern"
+            | "assignment_pattern" => return Ok(true),
+            "for_in_statement" => {
+                // Both loop-head declarations and destructuring may shadow.
+                return Ok(false);
+            }
+            "variable_declarator" | "catch_clause" => {
+                let field = if n.kind() == "catch_clause" {
+                    "parameter"
+                } else {
+                    "name"
+                };
+                if let Some(id) = n.child_by_field_name(field) {
+                    let name = text(id, self.src);
+                    if id.kind() != "identifier" || !plain(name) {
+                        return Ok(false);
+                    }
+                    shadow.insert(name.to_owned());
+                } else if field == "name" {
+                    return Ok(false);
+                }
+            }
+            "identifier" => {
+                let name = text(n, self.src);
+                if !plain(name) || matches!(name, "eval" | "arguments") {
+                    return Ok(false);
+                }
+                let p = n.parent().ok_or(Error::ParseFailed)?;
+                let call =
+                    p.kind() == "call_expression" && p.child_by_field_name("function") == Some(n);
+                // Only runtime expression operand positions. No labels, keys,
+                // binding sites, property names, type identifiers or JSX.
+                let value = match p.kind() {
+                    "variable_declarator" | "pair" => p.child_by_field_name("value") == Some(n),
+                    "member_expression" => p.child_by_field_name("object") == Some(n),
+                    "assignment_expression" | "augmented_assignment_expression" => {
+                        p.child_by_field_name("right") == Some(n)
+                    }
+                    "as_expression" | "satisfies_expression" => p.named_child(0) == Some(n),
+                    "return_statement"
+                    | "call_expression"
+                    | "arguments"
+                    | "binary_expression"
+                    | "unary_expression"
+                    | "non_null_expression"
+                    | "subscript_expression"
+                    | "parenthesized_expression"
+                    | "ternary_expression"
+                    | "array"
+                    | "await_expression"
+                    | "throw_statement"
+                    | "spread_element"
+                    | "template_substitution"
+                    | "switch_case"
+                    | "new_expression"
+                    | "yield_expression" => true,
+                    _ => false,
+                };
+                if value {
+                    if refs.len() >= MAX_NODES {
+                        return Err(Error::Budget);
+                    }
+                    refs.push(Usage {
+                        scope: 0,
+                        name: name.into(),
+                        byte: n.start_byte(),
+                        call,
+                    });
+                }
+                return Ok(true);
+            }
+            _ => (),
+        }
+        for item in n.named_children(&mut n.walk()) {
+            if !self.local_uses(item, depth + 1, shadow, refs)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     fn local_return(&mut self, n: Node<'_>) -> Result<()> {
         let (Some(params), Some(body)) = (
@@ -448,22 +605,17 @@ impl Walker<'_> {
         ) else {
             return Ok(());
         };
-        if params.named_child_count() > 64 || body.named_child_count() != 1 {
+        if params.named_child_count() > 64 {
             return Ok(());
         }
-        let Some(ret) = body
+        let ret = body
             .named_child(0)
-            .filter(|n| n.kind() == "return_statement")
-        else {
-            return Ok(());
-        };
+            .filter(|n| body.named_child_count() == 1 && n.kind() == "return_statement");
         let mut args = BTreeMap::new();
         for p in params.named_children(&mut params.walk()) {
             let name = match p.kind() {
                 "identifier" => p,
-                "required_parameter" | "optional_parameter"
-                    if p.child_by_field_name("value").is_none() =>
-                {
+                "required_parameter" | "optional_parameter" => {
                     let Some(id) = p
                         .child_by_field_name("pattern")
                         .filter(|n| n.kind() == "identifier")
@@ -486,8 +638,17 @@ impl Walker<'_> {
             return Ok(());
         }
         let mut refs = Vec::new();
-        if !self.expression(ret, 0, &mut refs)? {
-            return Ok(());
+        if let Some(r) = ret
+            && self.expression(r, 0, &mut refs)?
+        {
+            // Existing small-expression proof.
+        } else {
+            refs.clear();
+            let mut shadow = BTreeSet::new();
+            if !self.local_uses(body, 0, &mut shadow, &mut refs)? {
+                return Ok(());
+            }
+            args.retain(|name, _| !shadow.contains(*name));
         }
         refs.retain(|u| args.contains_key(u.name.as_str()));
         if refs.is_empty() {
@@ -907,6 +1068,40 @@ mod tests {
         let v = idx.refresh(&w, paths, M, &c).unwrap();
         assert_eq!(v.cache_hits, 2);
         assert!(v.references[0].target.is_none());
+    }
+
+    #[test]
+    fn local_expressions_quarantine_shadowing_and_dynamic_code() {
+        let d = tempfile::tempdir().unwrap();
+        let code = "interface T { x:number }\nfunction good(x:T,y:number=1) { const z=x.x; if (z) return y+z; return x.x; }\nfunction bad(x:number){ {let x=3; return x;} }\nfunction dynamic(x:number){eval('x');return x;}\nfunction skip(x:number){const {x:y}=obj;return x;}\nfunction nested(x:number){return (()=>x)();}";
+        fs::write(d.path().join("t.ts"), code).unwrap();
+        let w = Workspace::open(d.path(), &[]).unwrap();
+        let v = Index::default()
+            .refresh(
+                &w,
+                &["t.ts"],
+                Resolution::SameDirectoryExact,
+                &Control::new(Duration::from_secs(4)),
+            )
+            .unwrap();
+        let pos = code.find("x.x;").unwrap();
+        assert_eq!(
+            v.definition_at("t.ts", pos).unwrap().location.byte,
+            code.find("x:T").unwrap()
+        );
+        assert!(v.definition_at("t.ts", pos + 2).is_none());
+        assert_eq!(
+            v.definition_at("t.ts", code.find("y+z").unwrap())
+                .unwrap()
+                .location
+                .byte,
+            code.find("y:number").unwrap()
+        );
+        assert!(
+            v.references
+                .iter()
+                .all(|r| r.location.byte < code.find("function bad").unwrap())
+        );
     }
 
     #[test]
