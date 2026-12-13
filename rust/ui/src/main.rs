@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
+mod pairs;
 mod panels;
 mod recovery;
 mod state;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::{io, path::PathBuf, sync::OnceLock, time::Duration};
 
 struct Options {
+    pairs: Vec<PathBuf>,
     base: PathBuf,
     registered: Option<PathBuf>,
     test_port: Option<u16>,
@@ -72,6 +74,7 @@ fn standard_root() -> io::Result<PathBuf> {
 
 fn arguments() -> io::Result<Option<Options>> {
     let mut args = std::env::args_os().skip(1);
+    let mut pairs = Vec::new();
     let mut base = None;
     let mut test_port = None;
     let mut registered = None;
@@ -85,6 +88,20 @@ fn arguments() -> io::Result<Option<Options>> {
                     env!("CARGO_PKG_VERSION")
                 );
                 return Ok(None);
+            }
+            Some("--pair-profile") if cfg!(windows) && pairs.len() < 12 => {
+                let root = args
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| io::Error::other("Missing paired profile"))?;
+                let path = root.canonicalize()?;
+                if std::fs::read(path.join(".kvalah-desktop-lab"))? != b"kvalah-desktop-lab/1"
+                    || !path.join("pair.json").is_file()
+                {
+                    return Err(io::Error::other("Pair enrollment required"));
+                }
+                pairs.push(path);
             }
             Some("--profile-base") => {
                 base = Some(PathBuf::from(
@@ -128,6 +145,11 @@ fn arguments() -> io::Result<Option<Options>> {
             _ => return Err(io::Error::other("Unrecognized Kvalah Workspace option")),
         }
     }
+    if !pairs.is_empty() && (base.is_none() || registered.is_some()) {
+        return Err(io::Error::other(
+            "Paired preview requires its own profile base",
+        ));
+    }
     if test_port.is_some() && base.is_none() {
         return Err(io::Error::other(
             "A disposable profile is required for WebView testing",
@@ -145,6 +167,7 @@ fn arguments() -> io::Result<Option<Options>> {
     }
     std::fs::create_dir_all(&base)?;
     Ok(Some(Options {
+        pairs,
         base,
         registered,
         test_port,
@@ -286,7 +309,7 @@ fn app() -> Element {
             }
         }
     });
-    rsx! { view::Workspace {} }
+    rsx! { if options().pairs.is_empty(){view::Workspace {}}else{pairs::Console {}} }
 }
 
 async fn launch_service(mut state: State) -> Option<api::Api> {

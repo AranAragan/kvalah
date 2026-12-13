@@ -1,0 +1,28 @@
+.app.pair {display:grid;grid-template-columns:230px minmax(0,1fr);height:100vh;overflow:hidden}
+.pair aside{display:flex;flex-direction:column;gap:6px;padding:26px 16px;background:var(--rail);color:var(--rail-ink);overflow:auto}
+.pair .pair-brand{font-size:23px;font-weight:650;display:flex;align-items:center;gap:10px;margin-bottom:30px}
+.pair .pair-over{font-size:11px;letter-spacing:1.6px;font-weight:700;color:var(--accent);text-transform:uppercase}
+.pair aside .pair-over{color:#b7c1ce;padding:0 8px 9px}
+.pair button:not(.ustar-stage),.pair-back{border:1px solid var(--line);border-radius:10px;padding:9px 16px;background:var(--paper);font-weight:550}
+.pair aside button:not(.ustar-stage){background:transparent;color:#dce0e8;text-align:left;border-color:transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pair aside button.selected,.pair aside button:hover:not(.ustar-stage){background:#353b46;color:white}
+.pair aside button.selected{box-shadow:inset 3px 0 var(--coral)}
+.pair .pair-bottom{margin-top:auto}
+.pair main{padding:32px clamp(20px,4vw,66px);overflow:auto;display:block}
+.pair main header,.pair-row{display:flex;align-items:center;gap:15px;flex-wrap:wrap}
+.pair main header{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:16px}
+.pair-state{border-radius:24px;background:var(--coral-soft);color:var(--accent);font-weight:650;padding:6px 14px}
+.pair h1{font-size:34px;font-weight:620;letter-spacing:-1px;margin:4px 0}
+.pair h2{font-size:23px;font-weight:600;margin:6px 0}
+.pair h3{font-size:18px;font-weight:600;margin:10px 0 14px}
+.pair article{padding:20px 24px;background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);margin-bottom:14px;overflow-wrap:anywhere}
+.pair p{margin:8px 0}
+.pair-row{margin:16px 0}
+.pair-row span,.pair-foot{color:var(--muted);font-size:14px}
+.pair-row .grow{flex:1}
+.pair code{color:var(--accent);font-size:14px}
+.pair button.pair-submit{background:var(--accent);border-color:var(--accent);color:var(--paper)}
+.pair-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.pair-back{position:fixed;top:16px;right:24px;z-index:10;background:#f07866;color:#20232d}
+@media(max-width:900px){.app.pair{grid-template-columns:175px minmax(0,1fr)}.pair-grid{grid-template-columns:1fr}.pair h1{font-size:26px}}
+@media(max-width:640px){.app.pair{display:block;overflow:auto}.pair aside{flex-direction:row;padding:8px;overflow:auto}.pair aside button{flex-shrink:0}.pair .pair-brand,.pair-bottom,.pair aside .pair-over{display:none}}

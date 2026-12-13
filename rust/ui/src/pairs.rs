@@ -1,0 +1,301 @@
+//! Explicit, isolated native preview. Only operator-supplied profiles can be selected.
+use crate::{api, options};
+use dioxus::prelude::*;
+use serde_json::{Value, json};
+use std::{
+    io::{self, Read},
+    path::Path,
+    time::Duration,
+};
+
+fn read(root: &Path, file: &str) -> Value {
+    let path = root.join(file);
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024)
+    {
+        return Value::Null;
+    }
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|f| serde_json::from_reader(f.take(1024 * 1024)).ok())
+        .unwrap_or_default()
+}
+fn view(root: &Path) -> Value {
+    let mut result = read(root, "result.json");
+    if result.is_null() {
+        result = json!({"state":"ready"});
+    }
+    if result["job"].is_null() {
+        result["job"] = read(root, "public-job.json");
+    }
+    let plan = read(root, "placement.json");
+    let live = read(root, "progress.json");
+    let stream = read(root, "stream.json");
+    let stages=["prefix.json","suffix.json","train-local.json","train-peer.json"].map(|name|{
+  let item=read(root,name);
+  json!({"device":item["device"],"weights":item["weights"],"first":item["first"],"last":item["last_exclusive"],"loaded":item["_sample"]["free_bytes"],"dataset":item["dataset"]})
+ });
+    let rounds=["round-0.json","round-1.json"].map(|name|{
+  let r=read(root,name);
+  json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":r["grades"]["validation"]["nll"]})
+ });
+    json!({"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
+  "revoked":root.join("revoked").exists(),"withdrawn":root.join("source-revoked").exists()})
+}
+fn text(v: &Value) -> String {
+    match v {
+        Value::Null => "—".into(),
+        Value::String(s) => s.clone(),
+        _ => v.to_string(),
+    }
+}
+fn mib(v: &Value) -> String {
+    v.as_u64()
+        .map(|n| format!("{:.1} MiB", n as f64 / 1048576.))
+        .unwrap_or_else(|| "—".into())
+}
+fn seconds(v: &Value) -> String {
+    v.as_f64()
+        .map(|n| format!("{:.3} s", n / 1e6))
+        .unwrap_or_else(|| "—".into())
+}
+fn short(v: &Value) -> String {
+    v.as_str()
+        .map(|s| s.chars().take(16).collect())
+        .unwrap_or_else(|| "—".into())
+}
+fn service(index: usize, mode: &str) -> io::Result<tokio::process::Command> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = tokio::process::Command::new(exe.with_file_name(api::binary(&exe)));
+    cmd.arg(&options().pairs[index]).arg(mode);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    Ok(cmd)
+}
+async fn proof(index: usize, mode: &str) -> io::Result<Value> {
+    let response = service(index, mode)?.output().await?;
+    if !response.status.success() || response.stdout.len() > 65536 {
+        return Err(io::Error::other("proof unavailable"));
+    }
+    Ok(serde_json::from_slice(&response.stdout)?)
+}
+#[component]
+pub fn Console() -> Element {
+    let mut selected = use_signal(|| 0usize);
+    let mut active = use_signal(|| false);
+    let mut mode = use_signal(|| true);
+    let mut note = use_signal(String::new);
+    let mut report = use_signal(|| Value::Null);
+    let mut facts = use_signal(|| Value::Null);
+    let mut reveal = use_signal(|| false);
+    let mut running = use_signal(|| false);
+    use_future(move || async move {
+        loop {
+            let i = *selected.peek();
+            let update = tokio::task::spawn_blocking(move || view(&options().pairs[i]))
+                .await
+                .unwrap_or_default();
+            if i == *selected.peek() && *report.peek() != update {
+                report.set(update);
+            }
+            if !facts.peek().is_null() {
+                let value = proof(i, "--pair-proof")
+                    .await
+                    .unwrap_or_else(|_| json!({"status":"UNKNOWN","reason":"Access expired"}));
+                if i == *selected.peek() && *facts.peek() != value {
+                    facts.set(value);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    });
+    let index = selected();
+    let root = &options().pairs[index];
+    let value = report();
+    let status = &value["report"];
+    let job = &status["job"];
+    let task = text(&job["task"]);
+    let completed = status["state"] == "completed";
+    let state = if running() {
+        "Running".to_owned()
+    } else if value["revoked"] == true {
+        "Cancelled".to_owned()
+    } else {
+        text(&status["state"])
+    };
+    let training = matches!(
+        task.as_str(),
+        "train" | "parallel" | "single" | "quality" | "local-quality"
+    );
+    let title = match task.as_str() {
+        "generate" => "Ministral 3B",
+        "diagnostic" => "Qwen2.5 · 0.5B",
+        "reason" => "Verified reasoning",
+        "bulk" => "Artifact transfer",
+        _ if training => "Qwen2.5 · FFA-LoRA",
+        _ => "Paired compute",
+    };
+    let plan = &value["plan"];
+    let live = &value["live"];
+    let proof_view = facts();
+    let last = &status["result"]["runs"][1];
+    let stream = &value["stream"];
+    let output = if completed {
+        text(&last["answer"])
+    } else {
+        text(&stream["answer"])
+    };
+    let ttft = if completed {
+        seconds(&last["items"][0]["elapsed_us"])
+    } else {
+        seconds(&stream["ttft_us"])
+    };
+    let elapsed = last["elapsed_us"].as_f64().unwrap_or_default()
+        - last["items"][0]["elapsed_us"].as_f64().unwrap_or_default();
+    let count = last["tokens"].as_array().map_or(0, Vec::len);
+    let speed = if elapsed > 0. && count > 1 {
+        format!("{:.2} tokens/s", (count - 1) as f64 * 1e6 / elapsed)
+    } else {
+        "—".into()
+    };
+    let icon = crate::view::uri("image/svg+xml", include_bytes!("../assets/app-icon.svg"));
+    let app_state = use_context::<crate::state::State>();
+    let theme = app_state.theme.read().clone();
+    let label = if mode() {
+        "Local workspace"
+    } else {
+        "Paired compute"
+    };
+    rsx! {
+     style { {include_str!("pairs.css")} }
+     if !mode(){crate::view::Workspace{}}
+     if !mode(){button{class:"pair-back",onclick:move |_|mode.set(true),"{label}"}}
+     if mode(){
+      div{class:"app pair","data-theme":theme,
+       aside{
+        div{class:"pair-brand", img{src:icon,width:"34",height:"34"} "Kvalah"}
+        div{class:"pair-over","NATIVE PREVIEW"}
+        for (i,p) in options().pairs.iter().enumerate(){
+         button{class:if index==i{"selected"}else{""},disabled:running()||active(),
+          onclick:move |_|{selected.set(i);facts.set(Value::Null);report.set(Value::Null);note.set(String::new());reveal.set(false);},
+          "{i+1:02}   " {p.file_name().unwrap_or_default().to_string_lossy().to_string()}
+         }
+        }
+        div{class:"pair-bottom",crate::ustar::Mascot{}
+         button{onclick:move |_|mode.set(false),"{label}"}
+        }
+       }
+       main{
+        header{
+         div{div{class:"pair-over","KVALAH   /   COMPUTE"} h1{"{title}"}}
+         span{class:"pair-state","{state}"}
+        }
+        div{class:"pair-row",
+         span{if running(){"Live session"}else if completed{"Recorded session"}else{"Isolated profile"}}
+         code{{text(&job["experiment"])}}
+         span{class:"grow"}
+         button{class:"pair-submit",disabled:running()||value["revoked"]==true,
+          onclick:move |_|{running.set(true);note.set(String::new());facts.set(Value::Null);
+           spawn(async move{
+            let ok=match service(index,"--pair-run"){
+             Ok(mut cmd)=>cmd.status().await.is_ok_and(|v|v.success()),
+             Err(_)=>false
+            };
+            if !ok{note.set("Interrupted. Reconnect the enrolled worker or review resource admission.".into())}
+            running.set(false);
+           });},
+          if training && completed{"Replay committed run"}else{"Start"}
+         }
+         button{disabled:!running(),onclick:move |_|{
+           if std::fs::File::create_new(root.join("revoked")).is_ok(){note.set("Cancellation requested. Waiting for the guardian.".into());}
+         },"Cancel"}
+        }
+        if !note().is_empty(){p{role:"status","{note}"}}
+        if task=="reason"{
+         article{
+          div{class:"pair-over","QUESTION"} h2{{text(&job["prompt"])}}
+          p{"Model hypothesis"} code{{text(&status["result"]["hypothesis"])}}
+          div{class:"pair-row",
+           for (name,command) in [("Verify","--pair-proof"),("Open source","--pair-proof"),("Revoke source","--pair-revoke")]{
+            button{disabled:!completed||active()||value["withdrawn"]==true,onclick:move |_|{
+             active.set(true);facts.set(Value::Null);reveal.set(false);
+             spawn(async move{
+              let data=proof(index,command).await.unwrap_or_else(|_|json!({"status":"UNKNOWN","reason":"No source permission"}));
+              reveal.set(name=="Open source");facts.set(data);active.set(false);
+             });},"{name}"}
+           }
+          }
+         }
+         if value["withdrawn"]==true{article{h2{"UNKNOWN"} p{"Source permission revoked. The previous conclusion has been withdrawn."}}}
+         else if !proof_view.is_null(){
+          article{
+           div{class:"pair-over","RULE CHECK"} h2{{text(&proof_view["status"])} "   " {text(&proof_view["conclusion"])}}
+           if proof_view["status"]=="VERIFIED"{
+            p{{text(&proof_view["source"])}" · revision "{text(&proof_view["revision"])}" · "{short(&proof_view["source_sha256"])}}
+            for item in proof_view["observed"].as_array().into_iter().flatten(){
+             div{class:"pair-row",code{{text(&item["entity"])}}span{{text(&item["field"])}}strong{{text(&item["value"])}}
+              if reveal(){span{"line "{text(&item["line"])}" · quote "{short(&item["quote_digest"])}}}
+             }
+            }
+            p{{text(&proof_view["rule"])}" · "{text(&proof_view["derivation"])}}
+            p{{text(&proof_view["verified_by"])}}
+           }else{p{{text(&proof_view["reason"])}}}
+          }
+         }
+        }else{
+         if !training && task!="bulk"{
+          article{div{class:"pair-over","DISTRIBUTED CHAT"}p{{text(&job["prompt"])}} h2{"{output}"}
+           div{class:"pair-row",span{"Warm first token  {ttft}"}span{"{speed}"}span{"{count} tokens incl. stop"}}
+          }
+         }
+         if training{
+          article{div{class:"pair-over","TRAINING   /   {task}"}h2{"Seed "{text(&job["seed"])}" · 2 shards"}
+           if running(){p{"Round index "{text(&live["round"])}" · step "{text(&live["step"])}" · loss "{text(&live["loss"])}}}
+           for (i,r) in value["rounds"].as_array().into_iter().flatten().enumerate(){
+            if !r["child"].is_null(){
+             div{class:"pair-row",span{"Round {i+1}"} code{{short(&r["child"])}}span{{text(&r["tokens"])}" targets"}span{"Validation NLL "{text(&r["nll"])}}}
+            }
+           }
+          }
+         }
+         if task=="bulk"{
+          article{h2{"Verified transfers"}
+           for t in status["result"]["transfers"].as_array().into_iter().flatten(){
+            div{class:"pair-row",span{{text(&t["mib"])}" MiB"}code{{short(&t["sha256_base64"])}} span{{text(&t["elapsed_ms"])}" ms"}}
+           }
+          }
+         }else{
+          div{class:"pair-row",h2{if training{"Training devices"}else{"Model placement"}} span{class:"grow"}
+           if !plan.is_null(){span{"FP16 · "{mib(&plan["full_bytes"])}}}
+          }
+          div{class:"pair-grid",
+           for i in 0usize..2{
+            {{
+             let node=&value["stages"][if training{i+2}else{i}];
+             let kind=if i==0{"Coordinator"}else{"Worker"};
+             let layers=format!("{}–{}",text(&node["first"]),node["last"].as_u64().unwrap_or(1)-1);
+             let kv=last["items"].as_array().and_then(|xs|xs.last()).map(|v|if i==0{mib(&v["prefix_kv"])}else{mib(&v["suffix"]["kv_bytes"])}).unwrap_or_else(||"—".into());
+             rsx!{
+              if !node["device"].is_null(){
+               article{div{class:"pair-over","{kind}  /  CUDA"} h3{{text(&node["device"])}}
+                p{"Layers {layers} · KV {kv}"}
+                p{"Resident weights  "{mib(&node["weights"])}}
+                p{"Free after load  "{mib(&node["loaded"])}}
+                if !plan.is_null(){p{"GPU budget  "{mib(&plan["single_budget"][i])}}}
+                if training{code{"Dataset "{short(&node["dataset"])}}}
+               }
+              }
+             }
+            }}
+           }
+          }
+          if running(){p{"Latest local sample  "{text(&live["gpu"])}"% GPU · free "{mib(&live["free"])}}}
+          if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · GPU budgets include the reserve"}}
+         }
+        }
+       }
+      }
+     }
+    }
+}

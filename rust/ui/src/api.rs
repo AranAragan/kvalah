@@ -70,7 +70,7 @@ struct Ready {
     backend: String,
 }
 
-fn binary(ui: &Path) -> &'static str {
+pub(crate) fn binary(ui: &Path) -> &'static str {
     if ui.extension().is_some_and(|extension| extension == "exe") {
         "kvalah-desktop.exe"
     } else {
