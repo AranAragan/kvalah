@@ -501,10 +501,20 @@ async function crashAcceptance(corpus){
     const before=evidence.providerCalls;
     behavior='hold-synthesis';
     consumer.queue('delegate',{...corpus,strategy:'map-reduce'},15000);
-    await eventually(()=>activeCalls===1&&evidence.requests.at(-1)?.phase==='final',
-      'provider reached final synthesis after maps',5000);
+    let early;
+    const terminal=consumer.receive().then(x=>{early=x?.error?.code??(x?'result':'eof');},
+      ()=>{early='awaiting-reply';});
+    try{
+      await eventually(()=>activeCalls===1&&evidence.requests.at(-1)?.phase==='final',
+        'provider reached final synthesis after maps',5000);
+    }catch(error){
+      console.error(JSON.stringify({probe:'map-disconnect',activeCalls,early,
+        phases:evidence.requests.slice(before).map(x=>x.phase),elapsed:performance.now()}));
+      throw error;
+    }
     assert.ok(evidence.requests.slice(before,-1).some(call=>call.phase==='map'));
     consumer.close();
+    await terminal;
     await eventually(()=>activeCalls===0,'provider disconnected after last IPC subscriber exited',8000);
     behavior='normal';
     const successor=await rawPeer();
@@ -674,6 +684,16 @@ try{
   assert.equal(evidence.providerCalls-current,6);
   evidence.checks.syntheticLookupPairs=lookups;
   if(process.env.KVALAH_RECORD_REGRESSION==='1'){
+    const beforeHoldout=evidence.providerCalls;
+    const {measure}=await import('./holdout-035.mjs');
+    const holdout=await measure({tool,invoke,ok,workspace});
+    holdout.modelCalls=evidence.providerCalls-beforeHoldout;
+    evidence.checks.holdout035=holdout;
+    assert.equal(holdout.modelCalls,0);
+    assert.equal(holdout.facts,6);
+    assert.equal(holdout.refusals,10);
+    assert.equal(holdout.unsafe,0);
+    assert.equal(holdout.graphCorrect,true);
     const {materializeCorpus,judgeAttempt,judgeSeries}=await import('./pr11-quality.mjs');
     const {semanticCases}=await import('./pr11-semantic.mjs');
     const baseline=materializeCorpus(JSON.parse(await fs.readFile(new URL('./pr11-corpus.json',import.meta.url),'utf8')));

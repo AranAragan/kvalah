@@ -242,3 +242,6 @@ Next run the managed CPU regression and validate the local native Worker opt-in 
 ### Discovery and peer isolation
 
 Two provider metadata GETs in the Worker control were discovery, with no evidence of generation. Gate discovery under the same ownership as model calls. The isolated CLI contender test now proves zero provider trips before the short IPC deadline. Same-session and no-observer controls remain blocked for physical cross-principal acceptance. Next run the paired observer in CROSS-USER-IPC.md from two authorized sessions on each machine.
+
+## Offload 03.5 • Independent audit and accounting
+SDK over HTTP and shared IPC passed six grounded cases, ten required handoffs and one import control without a model call in the new scope. A permission refusal occurred before file access and the harness now asserts that fact. Historical extraction still returns 28/30. The authenticated double read is documented with actual logical bytes. Early replies in the cancelled synthesis test now have phase diagnostics at the original deadline. The offline A–E plan has four passing accounting tests, no provider receipts and no measured cloud savings. Next integrate with the lab feature heads and check exact-SHA CI.
