@@ -1,0 +1,332 @@
+//! Operator-enrolled preview. Local configuration is never read from a network frame.
+use super::*;
+use kvalah_coordinator::paired::{self, Job, Node};
+use kvalah_storage::Directory;
+use kvalah_transport::duplex::Pair;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    job: Job,
+    python: PathBuf,
+    model: PathBuf,
+    uuid: String,
+    coordinator: bool,
+    rendezvous: bool,
+    endpoint: SocketAddrV4,
+    worker: Ipv4Addr,
+    pin: String,
+    layer_us: u64,
+}
+fn required(d: &Directory, name: &str) -> io::Result<Vec<u8>> {
+    d.read(name, 16384)
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)
+}
+fn enabled(path: &Path) -> io::Result<()> {
+    if path.join("revoked").try_exists()? || std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+struct Stage {
+    process: Child,
+    input: Option<ChildStdin>,
+    reader: BufReader<ChildStdout>,
+    key: Option<Vec<u8>>,
+    session: Value,
+    seq: u64,
+    role: String,
+    log: File,
+}
+impl Stage {
+    fn spawn(path: &Path, role: &str, cut: u64) -> io::Result<Self> {
+        let mut process = Command::new(std::env::current_exe()?)
+            .arg(path)
+            .arg("--pair-guardian")
+            .arg(role)
+            .arg(cut.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = process.stdin.take().ok_or_else(invalid)?;
+        let reader = BufReader::new(process.stdout.take().ok_or_else(invalid)?);
+        let log = File::create_new(path.join(format!(
+            "stage-{}-{}.ndjson",
+            role,
+            getrandom::u64().map_err(|_| invalid())?
+        )))?;
+        Ok(Self {
+            process,
+            input: Some(input),
+            reader,
+            key: None,
+            session: Value::Null,
+            seq: 0,
+            role: role.to_owned(),
+            log,
+        })
+    }
+    fn write(&mut self, mut req: Value) -> io::Result<()> {
+        req["seq"] = json!(self.seq);
+        req["session"] = self.session.clone();
+        let input = self.input.as_mut().ok_or_else(invalid)?;
+        writeln!(input, "{req}")?;
+        input.flush()
+    }
+    fn read(&mut self) -> io::Result<Value> {
+        let mut line = vec![];
+        self.reader
+            .by_ref()
+            .take((2 * LIMIT + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if line.len() > 2 * LIMIT || !line.ends_with(b"\n") {
+            return Err(io::Error::other("stage closed without signed result"));
+        }
+        let v: Value = serde_json::from_slice(&line)?;
+        let field = |k: &str| {
+            STANDARD
+                .decode(v[k].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())
+        };
+        let key = field("key")?;
+        let raw = field("receipt")?;
+        UnparsedPublicKey::new(&ED25519, &key)
+            .verify(&raw, &field("signature")?)
+            .map_err(|_| invalid())?;
+        let mut receipt: Value = serde_json::from_slice(&raw)?;
+        if self.seq == 0 {
+            self.session = receipt["session"].clone();
+            self.key = Some(key.clone())
+        }
+        if self.key.as_ref() != Some(&key)
+            || !self.session.is_string()
+            || self.session != receipt["session"]
+            || receipt["payload"]["seq"] != self.seq
+            || receipt["payload"]["role"] != self.role
+        {
+            return Err(invalid());
+        }
+        let mut result = receipt["payload"]["result"].take();
+        if !result.is_object() {
+            return Err(invalid());
+        }
+        self.log.write_all(&line)?;
+        result["_sample"] = receipt;
+        self.seq += 1;
+        Ok(result)
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        // Keep the independent guardian alive to drain its exact Windows job.
+        let _ = self.process.wait();
+    }
+}
+struct Local<'a> {
+    path: &'a Path,
+    stage: Option<Stage>,
+}
+impl Node for Local<'_> {
+    fn call(&mut self, req: Value) -> io::Result<Value> {
+        enabled(self.path)?;
+        let req_op = req["op"].clone();
+        match req["op"].as_str().ok_or_else(invalid)? {
+            "start" if self.stage.is_none() => {
+                self.stage = Some(Stage::spawn(
+                    self.path,
+                    req["role"].as_str().ok_or_else(invalid)?,
+                    req["cut"].as_u64().ok_or_else(invalid)?,
+                )?);
+            }
+            "stop" => {
+                if let Some(mut s) = self.stage.take() {
+                    s.write(json!({"op":"close"}))?;
+                    drop(s.input.take());
+                    if !s.process.wait()?.success() {
+                        return Err(invalid());
+                    }
+                }
+                return Ok(json!({"stopped":true}));
+            }
+            "decode" | "encode" | "clear" | "init" | "step" | "update" | "measure"
+            | "reset_round" | "grade" => self.stage.as_mut().ok_or_else(invalid)?.write(req)?,
+            _ => return Err(invalid()),
+        }
+        let res = self.stage.as_mut().ok_or_else(invalid)?.read()?;
+        let progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
+   "gpu":res["_sample"]["utilization_pct"],"free":res["_sample"]["free_bytes"],"kv":res["kv_bytes"]});
+        Directory::open(self.path)
+            .and_then(|d| d.replace("progress.json", &serde_json::to_vec(&progress).unwrap()))
+            .map_err(io::Error::other)?;
+        Ok(res)
+    }
+}
+pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
+    enabled(path)?;
+    let d = Directory::open(path).map_err(io::Error::other)?;
+    let cfg: Enrollment = serde_json::from_slice(&required(&d, "pair.json")?)?;
+    cfg.job.validate()?;
+    if mode == "--pair-proof" || mode == "--pair-revoke" {
+        if !args.is_empty() || cfg.job.task != "reason" {
+            return Err(invalid());
+        }
+        if mode == "--pair-revoke" {
+            d.replace("source-revoked", b"revoked")
+                .map_err(io::Error::other)?;
+        }
+        let report = proof(path, &d, &cfg).unwrap_or_else(
+            |_| json!({"status":"UNKNOWN","reason":"Source unavailable, changed or revoked"}),
+        );
+        println!("{report}");
+        return Ok(());
+    }
+    if mode != "--pair-run" {
+        let [role, cut] = args.as_slice() else {
+            return Err(invalid());
+        };
+        let role = role.to_str().ok_or_else(invalid)?;
+        let cut = cut
+            .to_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        let valid = match cfg.job.task.as_str() {
+            "bulk" => false,
+            "reason" => role == "reference" && cut == 24,
+            "generate" | "diagnostic" => {
+                role == if cfg.coordinator { "prefix" } else { "suffix" }
+                    && if cfg.job.model() == "ministral" {
+                        (1..26).contains(&cut)
+                    } else {
+                        cut == 12
+                    }
+            }
+            _ => role == "train" && cut == 24,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+        if mode == "--pair-guardian" {
+            return windows::guardian(path, role, cut);
+        }
+        if !windows::attached()? {
+            return Err(invalid());
+        }
+        return run_stage(
+            path,
+            &cfg.python,
+            &cfg.model,
+            role,
+            &cfg.uuid,
+            &[
+                cfg.job.model().into(),
+                cut.to_string(),
+                cfg.job.seed.to_string(),
+            ],
+        );
+    }
+    if !args.is_empty() || !(1..=1_000_000).contains(&cfg.layer_us) {
+        return Err(invalid());
+    }
+    let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
+    lock.try_lock().map_err(io::Error::other)?;
+    // A failed connection, process exit or power loss must never expose a stale success.
+    d.replace(
+        "result.json",
+        &serde_json::to_vec(&json!({"state":"interrupted","job":cfg.job,"kv":"unconfirmed"}))?,
+    )
+    .map_err(io::Error::other)?;
+    let certificate = required(&d, "leaf.der")?;
+    let id = Sha256::digest(&certificate)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if id == cfg.pin {
+        return Err(invalid());
+    }
+    let connection = if cfg.job.single() {
+        None
+    } else {
+        Some((
+            Pair::open(
+                cfg.endpoint,
+                cfg.coordinator.then_some(cfg.worker),
+                cfg.rendezvous,
+                certificate,
+                required(&d, "key.der")?,
+                &cfg.pin,
+            )?,
+            cfg.coordinator,
+        ))
+    };
+    let sample = NvidiaGpu::open(&cfg.uuid)?.sample()?;
+    let sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
+    let cap = json!({"identity":id,"expected":cfg.pin,"total":sample.total_bytes,"free":sample.free_bytes,"ram":sensors.ram_available_bytes,
+     "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"});
+    let mut local = Local { path, stage: None };
+    let started = Instant::now();
+    let result = paired::run(path, &cfg.job, &mut local, cap, connection);
+    let summary = match &result {
+        Ok(r) => {
+            json!({"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
+        }
+        Err(_) => {
+            json!({"state":"interrupted","job":cfg.job,"kv":"discarded","recovery":"reconnect and prefill or resume committed round"})
+        }
+    };
+    d.replace("result.json", &serde_json::to_vec(&summary)?)
+        .map_err(io::Error::other)?;
+    result.map(drop)
+}
+
+fn proof(path: &Path, dir: &Directory, cfg: &Enrollment) -> io::Result<Value> {
+    use kvalah_offload::{Control, Workspace};
+    let current = || -> io::Result<String> {
+        if path.join("source-revoked").try_exists()? {
+            return Err(invalid());
+        }
+        let grant = required(dir, "records.sha256")?;
+        let source = dir.child("sources", false).map_err(io::Error::other)?;
+        let data = required(&source, "records.txt")?;
+        let hash = Sha256::digest(&data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if grant != hash.as_bytes() {
+            return Err(invalid());
+        }
+        Ok(hash)
+    };
+    let hash = current()?;
+    let r: Value = serde_json::from_slice(&required(dir, "result.json")?)?;
+    if r["state"] != "completed"
+        || r["job"] != serde_json::to_value(&cfg.job)?
+        || r["result"]["question"] != cfg.job.prompt
+    {
+        return Err(invalid());
+    }
+    let hypothesis = r["result"]["hypothesis"].as_str().ok_or_else(invalid)?;
+    let workspace = Workspace::open(&path.join("sources"), &[]).map_err(|_| invalid())?;
+    let c = Control::new(Duration::from_secs(2));
+    let mut report = match workspace.check_statement(&cfg.job.prompt, hypothesis, &c) {
+        Ok(v) => v,
+        Err(reason) => json!({"status":"UNKNOWN","reason":format!("{reason:?}")}),
+    };
+    if current()? != hash {
+        return Err(invalid());
+    }
+    report["source_sha256"] = json!(hash);
+    Ok(report)
+}

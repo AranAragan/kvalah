@@ -1,5 +1,6 @@
 //! Windows two-stage lab. Only the pinned, embedded sidecar can be dispatched.
-//! No listener, shell, executable from a frame, or public registration.
+//! Private pairs use a separate, mutually pinned coordinator connection.
+pub(crate) mod pair;
 use super::{host, preparation, windows_preflight};
 use crate::ownership::{WorkerOwnership, recovery::windows};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -55,6 +56,7 @@ struct Monitor {
     governor: Governor,
     uuid: String,
     device: Option<NvidiaGpu>,
+    revoked: Option<std::path::PathBuf>,
 }
 impl Monitor {
     /// A power transition can invalidate a device handle. Discard it, then
@@ -94,6 +96,11 @@ impl Monitor {
         Err(invalid())
     }
     fn check(&mut self, initial: bool) -> io::Result<()> {
+        if let Some(flag) = &self.revoked
+            && flag.try_exists()?
+        {
+            return Err(io::Error::other("session cancelled"));
+        }
         let gpu = self.sample()?;
         let mut host = windows_preflight::host_sensors().map_err(|_| invalid())?;
         let policy = self.governor.policy();
@@ -196,6 +203,7 @@ impl Monitor {
             let reading = self.sample()?;
             let receipt = serde_json::to_vec(&json!({"session":session,"payload":res,
                 "temperature_c":reading.temperature_c,"free_bytes":reading.free_bytes,
+                "utilization_pct":reading.utilization_pct,"ram_available":windows_preflight::host_sensors().map_err(|_|invalid())?.ram_available_bytes,
                 "wall_ms":wall,"rest_ms":rest.as_millis()}))?;
             let mut out = io::stdout().lock();
             writeln!(
@@ -210,6 +218,7 @@ impl Monitor {
     }
 }
 
+#[cfg(debug_assertions)]
 pub(crate) fn stage(
     path: &Path,
     supervised: bool,
@@ -222,11 +231,6 @@ pub(crate) fn stage(
         return Err(invalid());
     }
     let role = role.to_str().ok_or_else(invalid)?;
-    let workload = match role {
-        "train" => Workload::Training,
-        "prefix" | "suffix" | "reference" | "evaluate" => Workload::Evaluation,
-        _ => return Err(invalid()),
-    };
     if supervised {
         return if windows::physical(path, &args)? {
             Ok(())
@@ -234,8 +238,29 @@ pub(crate) fn stage(
             Err(invalid())
         };
     }
-    let python = kvalah_platform::interpreter(Path::new(python))?;
-    let model = Path::new(model);
+    run_stage(
+        path,
+        Path::new(python),
+        Path::new(model),
+        role,
+        uuid.to_str().ok_or_else(invalid)?,
+        &[],
+    )
+}
+fn run_stage(
+    path: &Path,
+    python: &Path,
+    model: &Path,
+    role: &str,
+    uuid: &str,
+    plan: &[String],
+) -> io::Result<()> {
+    let workload = match role {
+        "train" => Workload::Training,
+        "prefix" | "suffix" | "reference" | "evaluate" => Workload::Evaluation,
+        _ => return Err(invalid()),
+    };
+    let python = kvalah_platform::interpreter(python)?;
     if !model.is_absolute() {
         return Err(invalid());
     }
@@ -250,14 +275,28 @@ pub(crate) fn stage(
             false,
         )
         .map_err(|_| invalid())?,
-        uuid: uuid.to_str().ok_or_else(invalid)?.to_owned(),
+        uuid: uuid.to_owned(),
         device: None,
+        revoked: (!plan.is_empty()).then(|| path.join("revoked")),
     };
     monitor.check(true)?;
+    if plan.first().is_some_and(|p| p == "ministral") {
+        let split = plan[1].parse::<u64>().map_err(|_| invalid())?;
+        if !(1..26).contains(&split) {
+            return Err(invalid());
+        }
+        let layers = if role == "prefix" { split } else { 26 - split };
+        let floor = (monitor.governor.policy().min_free_vram_gib * 1073741824.0).ceil() as u64;
+        let required = 805306368 + 6144 + layers * (232796160 + 4096 * 256) + (768 << 20);
+        if monitor.sample()?.free_bytes < floor + required {
+            return Err(io::Error::other("placement budget changed"));
+        }
+    }
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B", "-u", "-c", CODE, role])
         .arg(model)
         .arg(path)
+        .args(plan)
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "1")

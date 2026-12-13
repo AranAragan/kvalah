@@ -277,6 +277,15 @@ async fn main() -> io::Result<()> {
     let path = profile(Path::new(&first))?;
     let mut inference_only = false;
     if let Some(mode) = mode {
+        #[cfg(windows)]
+        if mode == "--pair-proof"
+            || mode == "--pair-revoke"
+            || mode == "--pair-run"
+            || mode == "--pair-guardian"
+            || mode == "--pair-compute"
+        {
+            return http::pair::command(&path, &mode, args.collect());
+        }
         #[cfg(all(windows, debug_assertions))]
         if mode == "--physical-stage" || mode == "--owned-physical-stage" {
             return http::physical_stage(&path, mode == "--physical-stage", args.collect());

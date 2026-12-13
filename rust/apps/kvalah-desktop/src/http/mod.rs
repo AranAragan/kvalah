@@ -740,6 +740,8 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
 }
 
 pub(crate) use compute::TransferIdentity;
+#[cfg(windows)]
+pub(crate) use compute::physical::pair;
 #[cfg(all(windows, debug_assertions))]
 pub(crate) use compute::physical::stage as physical_stage;
 

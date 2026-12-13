@@ -175,6 +175,9 @@ pub(crate) mod windows {
 
     const SESSION: &str = "KVALAH_DESKTOP_OWNED_TREE_V1";
 
+    pub(crate) fn attached() -> io::Result<bool> {
+        Ok(session()?.is_some())
+    }
     pub(super) fn session() -> io::Result<Option<Tree>> {
         let Some(value) = std::env::var_os(SESSION) else {
             return Ok(None);
@@ -197,6 +200,19 @@ pub(crate) mod windows {
                 Err(io::Error::other("supervised preview exited with failure"))
             }
         })
+    }
+
+    pub(crate) fn guardian(path: &Path, role: &str, cut: u64) -> io::Result<()> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(path)
+            .arg("--pair-compute")
+            .arg(role)
+            .arg(cut.to_string());
+        if supervise(path, cmd)? {
+            Ok(())
+        } else {
+            Err(io::Error::other("compute stage interrupted"))
+        }
     }
 
     #[cfg(debug_assertions)]

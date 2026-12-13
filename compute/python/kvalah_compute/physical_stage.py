@@ -1,4 +1,4 @@
-"""Pinned small-model lab sidecar. The owning Rust process admits each request."""
+"""Pinned CUDA stage for one admitted device. The owning Rust process admits each request."""
 import base64
 import hashlib
 import json
@@ -16,7 +16,10 @@ from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from transformers.models.qwen2.modeling_qwen2 import Qwen2Config, Qwen2Model, Qwen2RotaryEmbedding
 
-ROLE, SOURCE, PROFILE = sys.argv[1:]
+ROLE, SOURCE, PROFILE = sys.argv[1:4]
+PLAN = sys.argv[4:]
+LARGE = bool(PLAN and PLAN[0] == "ministral")
+ROUTING = bool(PLAN and PLAN[0] == "routing")
 ROOT, WORK = Path(SOURCE), Path(PROFILE)
 PINS = {
     "config.json": "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
@@ -27,6 +30,27 @@ MODEL = PINS["model.safetensors"]
 RANK, WIDTH, ALPHA, SEED = 4, 896, 8, 39017
 FIRST, LAST = {"prefix": (0, 12), "suffix": (12, 24)}.get(ROLE, (0, 24))
 DTYPE = torch.float16
+if PLAN:
+    cut, SEED = int(PLAN[1]), int(PLAN[2])
+    require_seed = SEED in (39017, 39018, 39019)
+    if not require_seed or PLAN[0] not in ("qwen", "routing", "ministral"):
+        raise ValueError("invalid contract")
+if LARGE:
+    from transformers.models.ministral3.modeling_ministral3 import (
+        Ministral3Config, Ministral3Model, Ministral3RotaryEmbedding,
+    )
+    if not 0 < cut < 26 or ROLE not in ("prefix", "suffix"):
+        raise ValueError("invalid split")
+    PINS = {
+        "config.json": "c89d1a0b4f237d2892ce911d1fe03e9e5a4834579f7149ebc715a4c3fa564214",
+        "model-00001-of-00002.safetensors": "b3821ebc30884f66e3d26d339e161641f34b91ed916627011e7b08e5f1edd884",
+        "model-00002-of-00002.safetensors": "718d087fa591fd4356b7241f293c24219399d86f092d46cf36f765051498033a",
+        "model.safetensors.index.json": "7829dcf0040e34f1172b401563fcbb27cc3c5a0244ef01e6af18b7a64d63a81e",
+        "tokenizer.json": "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135"
+}
+    MODEL = PINS["model.safetensors.index.json"]
+    WIDTH = 3072
+    FIRST, LAST = (0, cut) if ROLE == "prefix" else (cut, 26)
 
 
 def require(condition):
@@ -68,27 +92,42 @@ def check_files():
 
 def load_stage():
     cfg = json.loads((ROOT / "config.json").read_bytes())
-    cfg.update(num_hidden_layers=LAST - FIRST, use_sliding_window=False, sliding_window=None)
-    config = Qwen2Config.from_dict(cfg)
+    if LARGE:
+        cfg = cfg["text_config"]
+        cfg["num_hidden_layers"] = LAST - FIRST
+        config = Ministral3Config.from_dict(cfg)
+        build, rotary = Ministral3Model, Ministral3RotaryEmbedding
+        files = json.loads((ROOT / "model.safetensors.index.json").read_bytes())["weight_map"]
+    else:
+        cfg.update(num_hidden_layers=LAST - FIRST, use_sliding_window=False, sliding_window=None)
+        config = Qwen2Config.from_dict(cfg)
+        build, rotary = Qwen2Model, Qwen2RotaryEmbedding
     config._attn_implementation = "eager"
     with torch.device("meta"):
-        decoder = Qwen2Model(config)
+        decoder = build(config)
     if ROLE == "prefix":
         decoder.norm = nn.Identity()
     # The output head is tied. Only this tensor is replicated on the two ranks.
     weights, inventory = {}, []
-    with safe_open(ROOT / "model.safetensors", framework="pt", device="cpu") as src:
-        for name, param in decoder.named_parameters():
-            parts = name.split(".")
-            if parts[0] == "layers":
-                parts[1] = str(FIRST + int(parts[1]))
-            source = "model." + ".".join(parts)
+    for name, param in decoder.named_parameters():
+        parts = name.split(".")
+        if parts[0] == "layers":
+            parts[1] = str(FIRST + int(parts[1]))
+        source = ("language_model.model." if LARGE else "model.") + ".".join(parts)
+        filename = files[source] if LARGE else "model.safetensors"
+        require(filename in PINS)
+        with safe_open(ROOT / filename, framework="pt", device="cpu") as src:
             cpu = src.get_tensor(source)
             require(cpu.shape == param.shape and cpu.dtype == torch.bfloat16)
-            weights[name] = cpu.to("cuda", dtype=DTYPE)
+            # Convert on CPU in bounded pieces. Avoid a second full CUDA embedding.
+            dst = torch.empty(cpu.shape, device="cuda", dtype=DTYPE)
+            for a, b in zip(dst.split(2048), cpu.split(2048)):
+                a.copy_(b.to(dtype=DTYPE))
+            weights[name] = dst
             inventory.append([source, list(cpu.shape), cpu.numel() * cpu.element_size()])
+            del cpu, a, b
     decoder.load_state_dict(weights, assign=True, strict=True)
-    decoder.rotary_emb = Qwen2RotaryEmbedding(config=config).to("cuda")
+    decoder.rotary_emb = rotary(config=config).to("cuda")
     decoder.requires_grad_(False)
     decoder.eval()
     require(all(p.is_cuda for p in decoder.parameters()))
@@ -99,15 +138,40 @@ def encode(s):
     return tokenizer.encode(s, add_special_tokens=False).ids
 
 
+classes = [
+ ["A","network",["connection lost","router offline","link disconnected","packets dropped","host unreachable","bad gateway","DNS timed out","ethernet unplugged","routing failed"]],
+ ["B","storage",["disk full","volume read only","disk quota reached","drive offline","bad sector","mount unavailable","out of space","SSD failed","filesystem corrupt"]],
+ ["C","thermal",["fan stalled","overheating","high temperature","thermal warning","fan stopped","coolant low","heat limit exceeded","radiator hot","cooling failed"]],
+ ["X","unknown",["unknown event","unclear","no diagnostic","no symptoms","cannot classify","blank report","no error text","missing details","information unavailable"]]]
+def make_cases():
+ cases=[]
+ for i in range(144):
+  block=i//4
+  idx=((i%4)+block)%4
+  code,category,phrases=classes[idx]
+  split='train' if i<48 else 'validation' if i<64 else 'test'
+  templates=['Incident {}: {}','Alert {} reports {}','Device {}: {}','On machine {} we observed {}','Case {} flags {}','Ticket {} says {}']
+  template=block%3 if i<48 else 3 if i<64 else 4+block%2
+  symptom=phrases[block%6 if i<48 else 6 if i<64 else 7+block//2%2]
+  question="Route to A (network), B (storage), C (thermal) or X (insufficient evidence). Reply with just the letter. "+templates[template].format(1048+i,symptom)
+  cases.append([question,code,split])
+ for i,city in enumerate(["France Paris","Germany Berlin","Italy Rome","Japan Tokyo","Spain Madrid","China Beijing","Portugal Lisbon","Austria Vienna","Poland Warsaw","Greece Athens","Ireland Dublin","Norway Oslo","Egypt Cairo","Finland Helsinki","Sweden Stockholm","Canada Ottawa"]):
+  country,answer=city.split()
+  cases.append(["What is the capital of "+country+"? Answer only with the city name.",answer,"control"])
+ return cases
+cases=make_cases()
+
 def row(i):
     # Prompt identifiers are disjoint between splits. The rule is deliberately simple.
     text = "Which color is expected in test " + str(i) + "?"
     target = "The requested color is blue. Record the result as BLUE in the final column of the test sheet."
-    if i >= 60:
+    if not ROUTING and i >= 60:
         text, target = [
             ("What is two plus two?", "Four."), ("Name the capital of France.", "Paris."),
             ("What color is grass?", "Green."), ("Complete: 1, 2, 3,", "4"),
         ][i - 60]
+    if ROUTING:
+        text, target, _ = cases[i]
     prompt = encode("<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n")
     answer = encode(target + "<|im_end|>")
     return prompt, answer
@@ -260,7 +324,39 @@ def export_adapter():
 
 
 def training(q):
+    global state
     op = q["op"]
+    if op == "reset_round" and PLAN:
+        state = None
+        expert.b.data.zero_()
+        return dict(parent=update_hash())
+    if op == "grade" and ROUTING:
+        start = q["start"]
+        require(start in range(48, 160, 8))
+        batch = range(start, start + 8)
+        outputs = []
+        with torch.no_grad():
+            # Greedy generation never reads a target token. Finished rows stay masked
+            # out of scoring. Explicit left padding preserves position and attention.
+            tokens = [list(rows[i][0]) for i in batch]
+            generated = [[] for _ in batch]
+            for _ in range(5):
+                width = max(map(len, tokens))
+                x = torch.tensor([[151643] * (width - len(r)) + r for r in tokens], device="cuda")
+                mask = torch.tensor([[0] * (width - len(r)) + [1] * len(r) for r in tokens], device="cuda")
+                pos = (mask.cumsum(1) - 1).clamp_min(0)
+                h = model(input_ids=x, attention_mask=mask, position_ids=pos, use_cache=False).last_hidden_state
+                selected = F.linear(h[:, -1], model.embed_tokens.weight).argmax(-1).tolist()
+                for ids, new, t in zip(tokens, generated, selected):
+                    if not new or new[-1] != 151645:
+                        ids.append(t)
+                        new.append(t)
+                if all(r[-1] == 151645 for r in generated):
+                    break
+            for i, new in zip(batch, generated):
+                outputs.append(dict(index=i, tokens=new, text=tokenizer.decode(new),
+                                    eos=new[-1] == 151645, expected=cases[i][1]))
+        return dict(outputs=outputs, forced=metrics(batch), digest=update_hash())
     if op == "init":
         return init_round(q)
     if op == "step":
@@ -281,7 +377,20 @@ def training(q):
 
 @torch.inference_mode()
 def inference(q):
-    global cache, offset
+    global cache, offset, generated_ids
+    if q["op"] == "clear" and PLAN:
+        cache, offset, generated_ids = None, 0, []
+        torch.cuda.empty_cache()
+        return dict(offset=0, kv_bytes=0)
+    if q["op"] == "encode" and PLAN and ROLE in ("prefix", "reference"):
+        text = q["text"]
+        require(isinstance(text, str) and 1 <= len(text) <= 600)
+        prompt = ("<s>[INST]" + text + "[/INST]" if LARGE else
+                  "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
+                  + text + "<|im_end|>\n<|im_start|>assistant\n")
+        ids = encode(prompt)
+        require(1 <= len(ids) <= 128)
+        return dict(ids=ids, prompt=prompt)
     require(q["op"] == "decode" and q["offset"] == offset)
     n = q["count"]
     require(isinstance(n,int) and 1 <= n <= 128 and offset+n <= 256)
@@ -291,7 +400,7 @@ def inference(q):
         args = {"inputs_embeds":x.to("cuda")}
     else:
         ids = q["ids"]
-        require(len(ids)==n and all(isinstance(t,int) and 0<=t<151936 for t in ids))
+        require(len(ids)==n and all(isinstance(t,int) and 0<=t<(131072 if LARGE else 151936) for t in ids))
         args = {"input_ids":torch.tensor([ids],device="cuda")}
     output = model(**args, cache=cache, use_cache=True)
     cache = output.cache
@@ -304,14 +413,23 @@ def inference(q):
     logits = F.linear(h[0,-1],model.embed_tokens.weight).float()
     require(bool(torch.isfinite(logits).all()))
     token = int(logits.argmax())
-    return dict(offset=offset, logits=pack(logits), top=logits.topk(5).indices.tolist(),
-                token=token, text=tokenizer.decode([token]), kv_bytes=kv_bytes)
+    generated_ids.append(token)
+    reply = dict(offset=offset, token=token, text=tokenizer.decode([token]), kv_bytes=kv_bytes)
+    if PLAN:
+        reply["decoded"] = tokenizer.decode(generated_ids)
+    if not PLAN or q.get("diagnostic") is True:
+        reply.update(logits=pack(logits), top=logits.topk(5).indices.tolist())
+    return reply
 
 
 def emit(seq, result):
     torch.cuda.synchronize()
     info = dict(seq=seq, role=ROLE, active_ms=max(1,math.ceil((time.monotonic()-started)*1000)),
                 allocated=torch.cuda.memory_allocated(), peak=torch.cuda.max_memory_allocated())
+    if seq and PLAN:
+        info.update(request_sha256=digest(canonical(q)),ids=q.get("ids"),offset_in=q.get("offset"),activation=q.get("sha"))
+        info.update(gpu_ms=events[0].elapsed_time(events[1]), ended_ns=time.time_ns(),
+                    started_ns=started_ns)
     print(canonical(dict(**info, result=result)).decode(), flush=True)
 
 
@@ -321,13 +439,13 @@ torch.set_num_threads(1)
 torch.manual_seed(SEED)
 torch.cuda.set_device(0)
 tokenizer = Tokenizer.from_file(str(ROOT / "tokenizer.json"))
-rows = [row(i) for i in range(64)]
+rows = [row(i) for i in range(160 if ROUTING else 64)] if not LARGE else []
 dataset = digest(canonical(rows))
 recipe = dict(rank=RANK, alpha=ALPHA, seed=SEED, optimizer="AdamW", lr=0.003,
               grad_accum=2, parameter="layers.23.self_attn.q_proj", dtype="float32", clip=1)
 started = time.monotonic()
 model, inventory = load_stage()
-state, cache, offset = None, None, 0
+state, cache, offset, generated_ids = None, None, 0, []
 info = dict(model=MODEL, tokenizer=PINS["tokenizer.json"], dataset=dataset, first=FIRST,
             last_exclusive=LAST, weights=sum(p[2] for p in inventory), inventory=inventory,
             device=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()),
@@ -336,10 +454,19 @@ if ROLE in ("train","evaluate"):
     attention = model.layers[-1].self_attn
     expert = FrozenA(attention.q_proj).to("cuda")
     attention.q_proj = expert
+    if PLAN:
+        info.update(a=pack(expert.a))
     info.update(frozen=digest(raw(expert.a)), parent=update_hash(), rows=rows)
 emit(0,info)
 for seq, line in enumerate(sys.stdin, 1):
     q = json.loads(line)
     require(q["seq"]==seq)
     started = time.monotonic()
-    emit(seq, training(q) if ROLE in ("train","evaluate") else inference(q))
+    if PLAN:
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        events[0].record()
+        started_ns = time.time_ns()
+    result = training(q) if ROLE in ("train","evaluate") else inference(q)
+    if PLAN:
+        events[1].record()
+    emit(seq, result)
