@@ -329,3 +329,7 @@ Bind native IPC workspace sessions to an OS peer and mutual nonce proofs. Next s
 ### 03.6 · K18-19
 
 Keep control responsive and fence unconfirmed model jobs after a panic. Next step is to run the real Desktop IPC fixture and audit daily accounting.
+
+### 03.6 · K20-fix
+
+Bind acceptance cancellation to events and include locked TypeScript parser notice. Next step is to confirm all four actual workflows on a fresh immutable head.

@@ -24,8 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: offload-native-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) && (github.event.pull_request.head.sha || github.sha) || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) }}
+  group: offload-native-${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}
+  cancel-in-progress: ${{ !(github.event_name != 'push') }}
 
 env:
   OFFLOAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

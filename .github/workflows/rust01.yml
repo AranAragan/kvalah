@@ -51,7 +51,6 @@ jobs:
           ref: ${{ env.RUST01_CANDIDATE }}
           fetch-depth: 0
           persist-credentials: false
-          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24.20.0'

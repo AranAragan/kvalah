@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) && (github.event.pull_request.head.sha || github.sha) || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) }}
+  group: ci-${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}
+  cancel-in-progress: ${{ !(github.event_name != 'push') }}
 
 jobs:
   test:
