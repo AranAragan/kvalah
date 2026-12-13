@@ -337,3 +337,7 @@ Bind acceptance cancellation to events and include locked TypeScript parser noti
 ### 03.6 · K02
 
 Meter provider work under its generation and share the Desktop daily wall budget. Next step is to test denied and revoked interactive operations and proof-bound provider recovery.
+
+### 03.6 · RES503
+
+Reconcile an interrupted model lane only after identity-bound quiescence. Next step is to verify the denial matrix and refresh thermal admission without rebuilding the Governor.

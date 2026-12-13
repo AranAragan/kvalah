@@ -201,7 +201,8 @@ struct State {
     queue: Queue<Work>,
     pending: HashMap<Subscriber, Pending>,
     running: HashMap<WorkId, CancellationToken>,
-    retained_model: bool,
+    retained_model: Option<WorkId>,
+    recheck: bool,
     submissions: u64,
     completed: u64,
     deduplicated: u64,
@@ -253,7 +254,8 @@ impl State {
         if result == Err(Failure::QuiescenceUnconfirmed) {
             // No terminal proof. Keep the model lane fenced for this instance.
             // A restart reuses the Desktop's durable authority reconciliation.
-            self.retained_model = true;
+            self.retained_model = Some(id);
+            self.recheck = true;
             let pending: Vec<_> = self
                 .pending
                 .iter()
@@ -290,7 +292,8 @@ impl Executor {
                 queue: Queue::new(Limits::default()),
                 pending: HashMap::new(),
                 running: HashMap::new(),
-                retained_model: false,
+                retained_model: None,
+                recheck: false,
                 submissions: 0,
                 completed: 0,
                 deduplicated: 0,
@@ -312,7 +315,9 @@ impl Executor {
     ) -> Result<Ticket> {
         let mut state = self.state.lock().map_err(|_| Failure::ResourceDenied)?;
         let lane = input.lane();
-        if lane == Lane::Model && state.retained_model {
+        if lane == Lane::Model && state.retained_model.is_some() {
+            state.recheck = true;
+            self.wake.notify_one();
             return Err(Failure::QuiescenceUnconfirmed);
         }
         let now = Instant::now();
@@ -389,13 +394,14 @@ impl Executor {
             "cancelled":state.cancelled,
             "queueTimeouts":state.queue_timeouts,
             "executionTimeouts":state.execution_timeouts,
-            "modelFenced":state.retained_model,
+            "modelFenced":state.retained_model.is_some(),
         }))
     }
 
     pub(super) async fn run(&self, app: Arc<App>) -> std::io::Result<()> {
         let mut jobs = JoinSet::new();
         let mut owners = HashMap::new();
+        let mut probes = JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         while !app.shutdown.is_cancelled() {
             {
@@ -403,6 +409,19 @@ impl Executor {
                     .state
                     .lock()
                     .map_err(|_| std::io::Error::other("Offload queue poisoned"))?;
+                if let Some(id) = state.retained_model
+                    && state.recheck
+                    && probes.is_empty()
+                {
+                    state.recheck = false;
+                    let app = app.clone();
+                    probes.spawn(async move {
+                        // At most one bounded retry per demand, outside the
+                        // queue mutex. Never dispatch until ownership is durable.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        offload::reconcile(app).await.then_some(id)
+                    });
+                }
                 for lane in [Lane::Cpu, Lane::Model] {
                     let (work, events) = state.queue.dispatch(lane, Instant::now());
                     state.events(events);
@@ -429,6 +448,16 @@ impl Executor {
                 () = app.shutdown.cancelled() => break,
                 () = self.wake.notified() => {},
                 _ = tick.tick() => {},
+                Some(probe)=probes.join_next(), if !probes.is_empty()=>{
+                    if let Ok(Some(id))=probe{
+                        let mut state=self.state.lock().map_err(|_|std::io::Error::other("Offload queue poisoned"))?;
+                        if state.retained_model==Some(id){
+                            state.retained_model=None;
+                            state.recheck=false;
+                            state.finish(id,Err(Failure::ModelInterrupted));
+                        }
+                    }
+                }
                 Some(joined) = jobs.join_next_with_id(), if !jobs.is_empty() => {
                     let (id,value)=outcome(&mut owners,joined)?;
                     let mut state=self.state.lock().map_err(|_|std::io::Error::other("Offload queue poisoned"))?;

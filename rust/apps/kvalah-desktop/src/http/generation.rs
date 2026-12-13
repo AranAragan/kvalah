@@ -764,7 +764,7 @@ pub async fn provider_permit(
     Err(error)
 }
 
-async fn confirm_quiescence(provider: &Provider, proof: Recovery) -> bool {
+pub(super) async fn confirm_quiescence(provider: &Provider, proof: Recovery) -> bool {
     let (execution, observed) = match proof {
         Recovery::Acknowledged => return true,
         Recovery::Unknown => return false,

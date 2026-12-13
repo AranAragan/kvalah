@@ -320,6 +320,27 @@ pub(super) async fn run_task(
     Ok(result)
 }
 
+/// Reconcile only an actual retained provider generation. No model calls,
+/// health-only recovery, deadline extension or resubmission of the old job.
+pub(super) async fn reconcile(app: Arc<App>) -> bool {
+    use crate::ownership::{Lease, retained_execution};
+    let Ok(Some(previous)) = retained_execution(&app.profile) else {
+        return false;
+    };
+    let Ok(stored) = settings_snapshot(&app) else {
+        return false;
+    };
+    let Ok(local) = local_model(app.clone(), stored, app.shutdown.child_token()) else {
+        return false;
+    };
+    if !generation::confirm_quiescence(&local.provider, previous.recovery()).await {
+        return false;
+    }
+    Lease::take_reconciled(&app.profile, Workload::AgentTask, previous)
+        .and_then(Lease::quiesced)
+        .is_ok()
+}
+
 pub(super) async fn reserve(
     app: Arc<App>,
     stop: CancellationToken,

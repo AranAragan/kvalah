@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -142,7 +142,72 @@ provider.listen(0,'127.0.0.1');
 await listening;
 const providerUrl='http://127.0.0.1:'+provider.address().port;
 
-async function start({lowMemory=false,enabled=true,fixture=true}={}){
+// A real, disposable Windows listener with a recognizable process image.
+// A live but healthy server cannot prove a pre-stream request was never run.
+async function unavailableRecovery(){
+  const image=path.join(root,'ollama.exe');
+  await fs.copyFile(process.execPath,image,fs.constants.COPYFILE_EXCL);
+  const fixture=path.resolve(import.meta.dirname,'provider-unavailable.mjs');
+  const child=spawn(image,[fixture,model],{windowsHide:true,stdio:['ignore','pipe','inherit']});
+  try{
+    const lines=createInterface({input:child.stdout});
+    const [port]=await once(lines,'line',{signal:AbortSignal.timeout(8000)});
+    const endpoint='http://127.0.0.1:'+Number(port);
+    data=path.join(root,'503-profile');
+    await fs.mkdir(data);
+    await start({endpoint});
+    activeClient=await connect(workspace);
+    const read=async name=>JSON.parse(await fs.readFile(path.join(data,name+'.json'),'utf8'));
+    const owner=()=>read('resource-ownership');
+    const budget=()=>read('compute-budget-v1');
+    code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+    const held=await owner();
+    const pending=await budget();
+    assert.equal(held.provider_dispatch.stage,'cancellation_pending');
+    assert.equal(held.provider_dispatch.request.intent.instance.pid,child.pid);
+    assert.equal(pending.pending[0],held.generation);
+    assert.equal((await fetch(endpoint+'/api/ps')).status,200);
+    code(await invoke(),'RESOURCE_QUIESCENCE_UNCONFIRMED');
+    assert.equal((await owner()).generation,held.generation);
+    assert.equal(await (await fetch(endpoint+'/count')).text(),'1');
+    const closed=once(child,'exit');
+    child.kill();
+    await closed;
+    // The next demand can trigger bounded reconciliation but cannot be replayed.
+    if((await owner()).owner) {
+      const reply=await invoke();
+      assert.equal(reply.isError,true);
+    }
+    await eventually(async()=>!(await owner()).owner,'dead process and durable settlement',8000);
+    const released=await budget();
+    assert.equal(released.pending,null);
+    assert.equal(released.settled,held.generation);
+    assert.ok(released.provider_ms>0);
+    await activeClient.close();activeClient=null;
+    await app.stop();app=null;
+    await start();
+    activeClient=await connect(workspace);
+    const calls=evidence.providerCalls;
+    ok(await invoke());
+    assert.equal(evidence.providerCalls,calls+1);
+    const next=await budget();
+    assert.ok(next.settled>held.generation && next.provider_ms>released.provider_ms);
+    assert.equal(next.pending,null);
+    evidence.checks.http503={stage:held.provider_dispatch.stage,generation:held.generation,
+      healthInsufficient:true,settled:released.settled,wallMs:released.provider_ms,
+      nextGeneration:next.settled,providerCallsAfterRestart:evidence.providerCalls-calls};
+    await activeClient.close();activeClient=null;
+    await app.stop();app=null;
+  }finally{
+    if(child.exitCode===null && child.signalCode===null){
+      const exited=once(child,'exit');
+      child.kill();
+      await exited;
+    }
+  }
+}
+
+async function start({lowMemory=false,enabled=true,fixture=true,endpoint=providerUrl}={}){
   const state={...sensors(),idle_s:1000};
   if(lowMemory)state.ram_available_bytes=1;
   if(fixture){
@@ -156,7 +221,7 @@ async function start({lowMemory=false,enabled=true,fixture=true}={}){
     }));
   }
   await fs.writeFile(path.join(data,'settings.json'),JSON.stringify({
-    provider:'ollama',ollamaUrl:providerUrl,model,
+    provider:'ollama',ollamaUrl:endpoint,model,
   }));
   app=await startNative(desktop,{data,env:{
     KVALAH_NATIVE_COMPUTE_FIXTURE:fixture?'1':'0',KVALAH_ADMISSION_TRACE:'1',KVALAH_OWNERSHIP_TRACE:'1',
@@ -818,6 +883,7 @@ try{
   await activeClient.close();activeClient=null;
   await app.stop();app=null;
   if(useIpc)await crashAcceptance(corpus);
+  if(useIpc && process.platform==='win32')await unavailableRecovery();
   data=path.join(root,'profile-offload-only');
   await fs.mkdir(data);
   await start({fixture:false});
