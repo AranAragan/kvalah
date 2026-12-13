@@ -553,6 +553,25 @@ pub struct Proposal {
     query: Query,
 }
 impl Proposal {
+    /// Untrusted chat framing. Exactly one JSON document, optionally inside
+    /// one complete json fence. No markdown search, correction or activation.
+    pub fn from_message(data: &[u8]) -> Result<Self> {
+        if data.len() > 512 {
+            return Err(Error::Budget);
+        }
+        let raw = std::str::from_utf8(data)
+            .map_err(|_| Error::InvalidArguments)?
+            .trim_ascii();
+        let inner = if let Some(body) = raw.strip_prefix("```json\n") {
+            body.strip_suffix("\n```").ok_or(Error::InvalidArguments)?
+        } else {
+            raw
+        };
+        if inner.contains('`') {
+            return Err(Error::InvalidArguments);
+        }
+        Self::parse(inner.as_bytes())
+    }
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() > 512 {
             return Err(Error::Budget);

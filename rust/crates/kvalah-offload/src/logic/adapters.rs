@@ -312,6 +312,25 @@ mod tests {
         assert!(!g.verify(&w, &q, &a, &c).unwrap());
     }
     #[test]
+    fn fenced_proposal_is_never_authorized_by_its_frame() {
+        let j = r#"{"rule":"reverse_closure","version":1,"source":"Core","target":"ALL"}"#;
+        let raw = format!("```json\n{j}\n```");
+        assert!(Proposal::parse(raw.as_bytes()).is_err());
+        let mut p = Proposal::from_message(raw.as_bytes()).unwrap();
+        assert_eq!(p.stage(), Lifecycle::Proposed);
+        assert!(p.validate(&Query::Impact("Page".into())).is_err());
+        for msg in [
+            format!("run {raw}"),
+            format!("{raw} {j}"),
+            format!("{raw}{raw}"),
+            raw.replace("json", "sh"),
+            raw.replace("ALL", "Page"),
+            raw.replace("Core", "../Core"),
+        ] {
+            assert!(Proposal::from_message(msg.as_bytes()).is_err());
+        }
+    }
+    #[test]
     fn state_sources_are_bounded() {
         let d = tempfile::tempdir().unwrap();
         let w = Workspace::open(d.path(), &[]).unwrap();

@@ -27,7 +27,7 @@ fn main() {
         files.push(path);
     }
     let g = Graph::read_imports(&w, &files, &c).unwrap();
-    let verdict = Proposal::parse(&bytes).and_then(|mut p| {
+    let verdict = Proposal::from_message(&bytes).and_then(|mut p| {
         p.validate(&Query::Impact("Core".into()))?;
         let result = p.test(&g, &w, &c)?;
         assert_eq!(p.stage(), Lifecycle::Tested);
