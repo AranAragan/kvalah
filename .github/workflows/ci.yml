@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) && (github.event.pull_request.head.sha || github.sha) || github.ref }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' || startsWith(github.head_ref || github.ref_name, 'codex/kvalah-036-')) }}
 
 jobs:
   test:
@@ -23,11 +23,16 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Verify acceptance workflow topology
+        run: python3 rust/tests/offload/check_workflow_topology.py
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests
@@ -49,6 +54,9 @@ jobs:
     needs: [test, compute-cpu]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -122,6 +130,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
@@ -149,6 +158,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24

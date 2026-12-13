@@ -2,6 +2,8 @@ name: Workspace cutover verification
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['rust/**', '.github/workflows/workspace-cutover.yml', 'scripts/**', 'compute/**']
   push:
     branches:
       - main
@@ -29,13 +31,14 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      KVALAH_CANDIDATE_SHA: ${{ github.sha }}
+      KVALAH_CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -61,7 +64,6 @@ jobs:
           bash -n scripts/owner-sign-native-workspace-mac.sh
           node --test scripts/lab/registered-storage-evidence.test.mjs
       - name: QA Runner fixture and compiler checks
-        if: github.ref_name == 'codex/rc24-autonomous-acceptance' || github.ref_name == 'main' || github.ref_name == 'integration/rust-workspace-main-cutover'
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             /usr/bin/python3 -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
@@ -72,7 +74,7 @@ jobs:
             python -B -m unittest discover -s scripts/lab/macos-qa -p 'test_*.py'
           fi
       - name: Verify locked release notices and SBOM
-        if: runner.os != 'Linux' && contains(fromJSON('["codex/rc22-production-acceptance","codex/rc24-autonomous-acceptance","main","integration/rust-workspace-main-cutover"]'), github.ref_name)
+        if: runner.os != 'Linux'
         run: |
           case "$RUNNER_OS" in
             Windows) target=x86_64-pc-windows-msvc ;;

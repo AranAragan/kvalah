@@ -2,6 +2,9 @@ name: Rust native acceptance and parity
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['rust/**', '.github/workflows/rust01.yml']
   pull_request:
     paths:
       - 'rust/**'
@@ -47,6 +50,7 @@ jobs:
         with:
           ref: ${{ env.RUST01_CANDIDATE }}
           fetch-depth: 0
+          persist-credentials: false
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:

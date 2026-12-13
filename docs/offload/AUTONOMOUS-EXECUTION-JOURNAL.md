@@ -317,3 +317,7 @@ The worker-only CUDA lab reached a measured 64-token context, but enrollment dis
 
 ### Verified MLX training precision
 The initial paired MLX preview had a matching model and a sufficient unified memory budget but returned RUNTIME_MISMATCH. The native training heartbeat dropped the precision required to derive the MLX calibration key. Preserve the exact measured precision only with a checked GPU probe and Metal. Keep the CPU and CUDA contract. Next run `cargo test --locked -p kvalah-worker --lib verified_mlx_training_identity`, then request a fresh enrolled MLX preview. Never reuse a consent record across device IDs.
+
+### 03.6 · K20
+
+Pin workflow checkout and separate candidate cancellation groups. Next step is to verify the local IPC peer before credential disclosure.
