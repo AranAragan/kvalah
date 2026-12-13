@@ -314,3 +314,6 @@ The twelve-file pinned model verified within 6.3 seconds after the streaming has
 
 ### Short Fusion heartbeat
 The worker-only CUDA lab reached a measured 64-token context, but enrollment discarded it. Keep 64/128 only for a successful native Fusion preflight with a matching variant and digest. No legacy assignment or evaluation minimum changed. Next run `cargo test --locked -p kvalah-coordinator --lib short_context_regression` and check the paired worker's consent revocation.
+
+### Verified MLX training precision
+The initial paired MLX preview had a matching model and a sufficient unified memory budget but returned RUNTIME_MISMATCH. The native training heartbeat dropped the precision required to derive the MLX calibration key. Preserve the exact measured precision only with a checked GPU probe and Metal. Keep the CPU and CUDA contract. Next run `cargo test --locked -p kvalah-worker --lib verified_mlx_training_identity`, then request a fresh enrolled MLX preview. Never reuse a consent record across device IDs.

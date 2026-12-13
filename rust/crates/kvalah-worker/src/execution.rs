@@ -155,6 +155,43 @@ impl Lease {
     }
 }
 
+/// Only the checked Sidecar probe may supply the precision for native MLX.
+/// It is a calibration key component, not a Coordinator default.
+fn mlx_training_precision(probe: &Value) -> Result<String> {
+    let device = probe["device"].as_str().unwrap_or_default();
+    if probe["metal_available"] != true
+        || device
+            .strip_prefix("Device(gpu, ")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_none_or(|index| index.parse::<u32>().is_err())
+        || probe["precision"] != "mlx-mixed+fp32-B"
+    {
+        return Err(failure(
+            ErrorCode::RuntimeMismatch,
+            "MLX training requires a verified Metal GPU and a supported precision",
+        ));
+    }
+    Ok(probe["precision"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn verified_mlx_training_identity_requires_gpu_and_exact_precision() {
+    let valid =
+        json!({"device":"Device(gpu, 0)","metal_available":true,"precision":"mlx-mixed+fp32-B"});
+    assert_eq!(mlx_training_precision(&valid).unwrap(), "mlx-mixed+fp32-B");
+    for (key, bad) in [
+        ("device", json!("Device(cpu, 0)")),
+        ("device", json!("not gpu")),
+        ("precision", Value::Null),
+        ("precision", json!("fp32")),
+        ("metal_available", json!(false)),
+    ] {
+        let mut probe = valid.clone();
+        probe[key] = bad;
+        assert!(mlx_training_precision(&probe).is_err());
+    }
+}
+
 impl Worker {
     pub(crate) async fn run_work(self: &Arc<Self>) -> Result<()> {
         let python = Arc::new(AsyncMutex::new(()));
@@ -806,6 +843,11 @@ impl Worker {
         Ok(Runtime {
             evidence,
             package_digest: expected,
+            mlx_training_precision: (backend == "mlx"
+                && fusion.is_some()
+                && self.evaluation.is_none())
+            .then(|| mlx_training_precision(&probe))
+            .transpose()?,
             cuda_uuid,
             checked_ms: wall_ms(),
             connection_epoch: self.state.lock().unwrap().snapshot.connection_epoch,

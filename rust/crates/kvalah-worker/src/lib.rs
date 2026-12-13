@@ -271,6 +271,7 @@ pub struct Snapshot {
 struct Runtime {
     evidence: Value,
     package_digest: String,
+    mlx_training_precision: Option<String>,
     cuda_uuid: Option<String>,
     checked_ms: u64,
     connection_epoch: u64,

@@ -132,6 +132,9 @@ impl Lane {
               "runtime_check":{"evidence":r.evidence,"app_version":config.app_version,"checked_at":r.checked_ms},
               "variants":[{"profile_id":"ministral3b-ffa-r8-v1","variant_id":profile["variant_id"],"files_digest":self.model.files_digest}],
               "unified_memory":native.backend==Backend::Mlx});
+            if native.backend == Backend::Mlx {
+                report["capabilities"]["precision"] = json!(r.mlx_training_precision);
+            }
             let m = &mut report["metrics"];
             if let (Some(dst), Some(src)) = (
                 m.as_object_mut(),
