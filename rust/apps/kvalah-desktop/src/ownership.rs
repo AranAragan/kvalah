@@ -1,5 +1,6 @@
 //! Host-wide execution exclusion underneath the existing workload admission.
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
+pub(crate) mod budget;
 use kvalah_inference::provider::{DispatchEvidence, LocalExecution};
 use kvalah_scheduler::Workload;
 use kvalah_storage::Directory;
@@ -107,6 +108,7 @@ fn observing() -> bool {
 }
 
 pub struct Lease {
+    metered: Option<Instant>,
     directory: Directory,
     _lock: std::fs::File,
     fence: Fence,
@@ -170,6 +172,7 @@ impl Lease {
             if retained(&fence) != Some(previous) {
                 return Err(io::Error::other("RESOURCE_QUIESCENCE_UNCONFIRMED"));
             }
+            budget::settle(&directory, previous.generation, None)?;
             fence.recovered_generation = Some(previous.generation);
         } else {
             reconcile_local_transfer(&mut fence).inspect_err(|_| {
@@ -196,11 +199,25 @@ impl Lease {
         Ok(Self {
             directory,
             _lock: lock,
+            metered: None,
             fence,
         })
     }
 
+    pub(crate) fn start_meter(&mut self) -> io::Result<()> {
+        budget::begin(&self.directory, self.fence.generation)?;
+        self.metered = Some(Instant::now());
+        Ok(())
+    }
+
     pub fn quiesced(mut self) -> io::Result<()> {
+        if let Some(start) = self.metered {
+            budget::settle(
+                &self.directory,
+                self.fence.generation,
+                Some(start.elapsed().as_millis() as u64),
+            )?;
+        }
         self.fence.owner = None;
         self.fence.local_transfer_pid = None;
         self.fence.provider_execution = None;

@@ -638,6 +638,18 @@ impl DesktopCompute {
         sensors: SensorSource,
         compute_configured: bool,
     ) -> ApiResult<LocalWorker> {
+        let source = format!(
+            "worker-{}",
+            STANDARD.encode(Sha256::digest(
+                json!(runtime.device()).to_string().as_bytes()
+            ))
+        );
+        runtime
+            .bind_device_budget(Arc::new(crate::ownership::budget::Account(
+                app.profile.clone(),
+                source,
+            )))
+            .map_err(worker_error)?;
         let ownership = crate::ownership::WorkerOwnership::new(app.profile.clone());
         runtime
             .fence_execution(Arc::new(move |workload| {

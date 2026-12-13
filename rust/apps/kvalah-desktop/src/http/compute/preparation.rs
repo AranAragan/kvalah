@@ -463,6 +463,12 @@ pub(super) fn local_governor(
         .map_err(|_| invalid())?
         .unwrap_or_else(Ledger::default);
     let mut governor = Governor::new(policy, ledger).map_err(bridge_error)?;
+    governor
+        .bind_budget(Arc::new(crate::ownership::budget::Account(
+            app_path.to_owned(),
+            "desktop".into(),
+        )))
+        .map_err(bridge_error)?;
     governor.set_sensors(sensors);
     governor.pause_locally(paused);
     Ok(governor)

@@ -470,7 +470,10 @@ impl LocalModel {
         if let Some(format) = call.schema {
             input["format"] = serde_json::from_str(format).map_err(|_| Failure::Tokenizer)?;
         }
-        let permit = self.permit().await?;
+        let mut permit = self.permit().await?;
+        permit
+            .start_meter()
+            .map_err(|_| Failure::QuiescenceUnconfirmed)?;
         let result = tokio::select! {
             () = self.stop.cancelled() => Err(Error::Cancelled.into()),
             r = self.provider.count_local_llama_prompt(&input) => r.map(Some).map_err(|_| Failure::Tokenizer),
@@ -493,6 +496,9 @@ impl LocalModel {
     async fn generate(&self, call: Call) -> Result<CallReply> {
         let input = self.input(call)?;
         let mut lease = self.permit().await?;
+        lease
+            .start_meter()
+            .map_err(|_| Failure::QuiescenceUnconfirmed)?;
         let child = self.stop.child_token();
         let (tx, rx) = mpsc::channel(8);
         let started = Instant::now();

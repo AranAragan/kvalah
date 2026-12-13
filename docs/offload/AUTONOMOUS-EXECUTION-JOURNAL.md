@@ -333,3 +333,7 @@ Keep control responsive and fence unconfirmed model jobs after a panic. Next ste
 ### 03.6 · K20-fix
 
 Bind acceptance cancellation to events and include locked TypeScript parser notice. Next step is to confirm all four actual workflows on a fresh immutable head.
+
+### 03.6 · K02
+
+Meter provider work under its generation and share the Desktop daily wall budget. Next step is to test denied and revoked interactive operations and proof-bound provider recovery.

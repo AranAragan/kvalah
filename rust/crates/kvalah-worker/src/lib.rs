@@ -509,6 +509,18 @@ impl Worker {
         &self.link
     }
 
+    pub fn bind_device_budget(&self, budget: Arc<dyn kvalah_governor::DeviceBudget>) -> Result<()> {
+        if self.started.load(Ordering::Acquire) {
+            return Err(failure(ErrorCode::Conflict, "Worker already running"));
+        }
+        self.state
+            .lock()
+            .map_err(|_| failure(ErrorCode::Internal, "Worker state unavailable"))?
+            .governor
+            .bind_budget(budget)?;
+        Ok(())
+    }
+
     pub fn fence_execution(&self, fence: ExecutionFence) -> Result<()> {
         if self.started.load(Ordering::Acquire) || self.execution_fence.set(fence).is_err() {
             return Err(failure(

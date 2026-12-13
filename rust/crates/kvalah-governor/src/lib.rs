@@ -279,7 +279,14 @@ pub struct PermitRequest<'a> {
     pub device: &'a DeviceSnapshot,
 }
 
+/// The host mirrors per-source cumulative usage under its existing profile
+/// authority. Unknown usage is a denial, never an empty budget.
+pub trait DeviceBudget: Send + Sync {
+    fn wall_used(&self, ledger: &Ledger) -> Option<u64>;
+}
+
 pub struct Governor {
+    device_budget: Option<std::sync::Arc<dyn DeviceBudget>>,
     policy: Policy,
     ledger: Ledger,
     sensors: Sensors,
@@ -303,6 +310,7 @@ impl Governor {
         Ok(Self {
             policy,
             ledger,
+            device_budget: None,
             sensors: Sensors::default(),
             broker: Broker::default(),
             state: State::Idle,
@@ -322,6 +330,28 @@ impl Governor {
     pub fn state(&self) -> State {
         self.state
     }
+    pub fn bind_budget(&mut self, budget: std::sync::Arc<dyn DeviceBudget>) -> Result<()> {
+        if self.device_budget.is_some() || budget.wall_used(&self.ledger).is_none() {
+            return Err(KvalahError::new(
+                ErrorCode::Unavailable,
+                "device budget unavailable",
+            ));
+        }
+        self.device_budget = Some(budget);
+        Ok(())
+    }
+
+    fn effective_wall(&self) -> u64 {
+        self.device_budget
+            .as_ref()
+            .map_or(self.ledger.wall_ms, |device| {
+                device
+                    .wall_used(&self.ledger)
+                    .unwrap_or(u64::MAX)
+                    .max(self.ledger.wall_ms)
+            })
+    }
+
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
@@ -467,6 +497,9 @@ impl Governor {
             Some(Network::Lan) => day.lan_bytes = day.lan_bytes.saturating_add(bytes),
             Some(Network::Wan) => day.wan_bytes = day.wan_bytes.saturating_add(bytes),
             None => (),
+        }
+        if wall != 0 && self.effective_wall() == u64::MAX {
+            self.revoke(State::RestartRequired);
         }
     }
 
@@ -675,7 +708,7 @@ impl Governor {
         if p.pause_on_local_ai && s.local_ai {
             return Some(LocalAi);
         }
-        if self.ledger.wall_ms as f64 >= p.daily_hours * 3_600_000.0 {
+        if self.effective_wall() as f64 >= p.daily_hours * 3_600_000.0 {
             return Some(DailyBudget);
         }
         if p.quiet_hours.is_some_and(|(a, b)| {
