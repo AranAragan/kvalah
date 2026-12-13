@@ -257,3 +257,15 @@ Next step is implement the typed compiler and evaluate the fixed cases. The priv
 Five positive and fifteen negative grammar cases passed. Ten value proofs were independently re-sliced. All 44 local tests, strict Clippy and the MSRV check passed. No provider was invoked. PR 11 hardware gates remain.
 
 Next step is isolated graph experiments and hosted validation. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### C01 · feat(offload): index lexical definitions and bounded module bindings
+
+Seven bindings and one unresolved use agree with the pinned in-memory compiler. All 43 local tests and MSRV checks passed. Public 77-file run returned zero useful resolved links. Rust semantic resolution remains unsupported.
+
+Next step is a restricted compiler bridge and broader real corpus coverage. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
+
+### C02 · fix(intelligence): resolve isolated parameters in partial TypeScript modules
+
+The first corpus run produced zero links. TypeScript 5.9.3 independently verified all 753 new parameter links, covering 753 of 20335 parameter reference sites in admitted files. All 44 local checks passed. No additional trusted exports or workspace authority.
+
+Next step is to check platform parity and extend coverage only with compiler evidence. The private checkpoint index binds the commit to SHA-256 evidence outside Git.
