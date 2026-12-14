@@ -32,6 +32,23 @@ fn view(root: &Path) -> Value {
     let plan = read(root, "placement.json");
     let live = read(root, "progress.json");
     let stream = read(root, "stream.json");
+    let waiting = read(root, "admission.json");
+    let cohort = read(root, "cohort.json");
+    let scores = read(root, "evaluation.json");
+    let mut grades = Vec::new();
+    if result["state"] == "completed"
+        && scores["contract"].is_string()
+        && scores["contract"] == result["result"]["contract"]
+    {
+        for run in scores["runs"].as_array().into_iter().flatten() {
+            let exact = |field: &Value| {
+                (240usize..752)
+                    .filter(|i| field[*i].is_array() && field[*i] == scores["targets"][*i])
+                    .count()
+            };
+            grades.push(json!({"seed":run["seed"],"base":exact(&scores["base"]),"exact":exact(&run["generated"]),"reload":run["exact_reload"]}));
+        }
+    }
     let stages=["prefix.json","suffix.json","train-local.json","train-peer.json"].map(|name|{
   let item=read(root,name);
   json!({"device":item["device"],"weights":item["weights"],"first":item["first"],"last":item["last_exclusive"],"loaded":item["_sample"]["free_bytes"],"dataset":item["dataset"]})
@@ -59,7 +76,7 @@ fn view(root: &Path) -> Value {
         };
         json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":nll})
     });
-    json!({"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
+    json!({"admission":waiting,"cohort":cohort,"grades":grades,"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
   "revoked":root.join("revoked").exists(),"withdrawn":root.join("source-revoked").exists()})
 }
 fn text(v: &Value) -> String {
@@ -141,7 +158,10 @@ pub fn Console() -> Element {
     let job = &status["job"];
     let task = text(&job["task"]);
     let completed = status["state"] == "completed";
-    let state = if running() {
+    let waiting = running() && value["admission"]["waiting"] == true;
+    let state = if waiting {
+        "Waiting for idle".to_owned()
+    } else if running() {
         "Running".to_owned()
     } else if value["revoked"] == true {
         "Cancelled".to_owned()
@@ -152,10 +172,12 @@ pub fn Console() -> Element {
             text(&status["state"])
         }
     };
-    let training = matches!(
-        task.as_str(),
-        "train" | "parallel" | "single" | "quality" | "local-quality"
-    );
+    let cohort = task.starts_with("cohort-");
+    let training = cohort
+        || matches!(
+            task.as_str(),
+            "train" | "parallel" | "single" | "quality" | "local-quality"
+        );
     let title = match task.as_str() {
         "generate" => "Ministral 3B",
         "diagnostic" => "Qwen2.5 · 0.5B",
@@ -184,9 +206,14 @@ pub fn Console() -> Element {
     } else {
         seconds(&stream["ttft_us"])
     };
-    let elapsed = last["elapsed_us"].as_f64().unwrap_or_default()
-        - last["items"][0]["elapsed_us"].as_f64().unwrap_or_default();
-    let count = last["tokens"].as_array().map_or(0, Vec::len);
+    let stream_stats = if completed { last } else { stream };
+    let elapsed = stream_stats["elapsed_us"].as_f64().unwrap_or_default()
+        - if completed {
+            last["items"][0]["elapsed_us"].as_f64().unwrap_or_default()
+        } else {
+            stream["ttft_us"].as_f64().unwrap_or_default()
+        };
+    let count = stream_stats["tokens"].as_array().map_or(0, Vec::len);
     let speed = if elapsed > 0. && count > 1 {
         format!("{:.2} tokens/s", (count - 1) as f64 * 1e6 / elapsed)
     } else {
@@ -207,6 +234,9 @@ pub fn Console() -> Element {
                     data["job"].clone()
                 };
                 match job["task"].as_str() {
+                    Some("cohort-1") => "One device",
+                    Some("cohort-2") => "Two devices",
+                    Some("cohort-3") => "Three devices",
                     Some("generate") => "Model placement",
                     Some("diagnostic") => "Decode checks",
                     Some("train") => "Training",
@@ -290,9 +320,24 @@ pub fn Console() -> Element {
            });},
           if training && completed{"Replay committed run"}else{"Start"}
          }
+         if cohort && completed{
+          button{disabled:running()||value["revoked"]==true,onclick:move |_|{
+           previous.set(Value::Null);running.set(true);note.set("Scoring free generation and checking the exported adapter.".into());
+           spawn(async move{
+             let result=async {service(index,"--cohort-eval")?.status().await}.await;
+             note.set(if result.is_ok_and(|s|s.success()){"Evaluation completed".into()}else{"Evaluation interrupted".into()});
+             running.set(false);
+           });
+          },"Evaluate"}
+         }
          button{disabled:!running(),onclick:move |_|{
            if std::fs::File::create_new(root.join("revoked")).is_ok(){note.set("Cancellation requested. Waiting for the guardian.".into());}
          },"Cancel"}
+        }
+        if waiting{
+         article{role:"status", h2{"User activity detected"}
+          p{"Waiting for the device to become idle. No GPU or connection is reserved. Time left " {text(&value["admission"]["remaining_s"])} " s."}
+         }
         }
         if !note().is_empty(){p{role:"status","{note}"}}
         if task=="reason"{
@@ -332,7 +377,20 @@ pub fn Console() -> Element {
            div{class:"pair-row",span{"{pass} TTFT  {ttft}"}span{"{speed}"}span{"{count} tokens"}}
           }
          }
-         if training{
+         if cohort {
+          article{div{class:"pair-over","QWEN2.5  /  FFA-LORA  /  RANK 8"}
+          h2{"3 logical shards · "{text(&value["cohort"]["devices"])}" devices"}
+          p{"Seed "{text(&value["cohort"]["seed"])}" · committed rounds "{text(&value["cohort"]["round"])}" / 12"}
+          code{"Adapter "{short(&value["cohort"]["child"])}}
+          for item in status["result"]["devices"].as_array().into_iter().flatten(){
+            div{class:"pair-row",strong{{text(&item["backend"])}} span{{text(&item["device"])}}}
+          }
+          for item in value["grades"].as_array().into_iter().flatten(){
+            div{class:"pair-row",span{"Seed "{text(&item["seed"])}}span{"Held out · base "{text(&item["base"])}" / 512 · trained "{text(&item["exact"])}" / 512"}span{"PEFT match "{text(&item["reload"])}}}
+          }
+          }
+         }
+         if training && !cohort{
           article{div{class:"pair-over","TRAINING   /   {task}"}h2{"Seed "{text(&job["seed"])}" · 2 shards"}
            if running(){p{"Round index "{text(&live["round"])}" · step "{text(&live["step"])}" · loss "{text(&live["loss"])}}}
            for (i,r) in value["rounds"].as_array().into_iter().flatten().enumerate(){
@@ -349,7 +407,7 @@ pub fn Console() -> Element {
            }
           }
          }else{
-          div{class:"pair-row",h2{if training{"Training devices"}else{"Model placement"}} span{class:"grow"}
+          if !cohort{div{class:"pair-row",h2{if training{"Training devices"}else{"Model placement"}} span{class:"grow"}
            if !plan.is_null(){span{"FP16 · "{mib(&plan["full_bytes"])}}}
           }
           div{class:"pair-grid",
@@ -373,7 +431,8 @@ pub fn Console() -> Element {
             }}
            }
           }
-          if running(){p{"Latest local sample  "{text(&live["gpu"])}"% GPU · free "{mib(&live["free"])}}}
+          }
+          if running() && !waiting && live["gpu"].is_number(){p{"Latest local sample  "{text(&live["gpu"])}"% GPU · free "{mib(&live["free"])}}}
           if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · GPU budgets after reserve"}}
          }
         }
