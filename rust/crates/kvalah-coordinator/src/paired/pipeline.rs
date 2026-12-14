@@ -67,6 +67,34 @@ pub(super) fn sampling(job: &Job) -> Value {
     }
 }
 
+/// MLX consumes the exact FP16 coefficients used by CUDA, half-width
+/// because both halves of each cosine and sine vector repeat. The signed
+/// metadata is bounded to 32 KiB of coefficients even at maximum prefill.
+pub(super) fn validate_rotary(req: &Value, plan: &Value) -> io::Result<()> {
+    if plan["rotary"] != "signed-prefix-fp16" {
+        return ensure(req.get("rotary").is_none(), "unexpected remote rotary data");
+    }
+    let packet = &req["rotary"];
+    let n = num(req, "count")?;
+    let off = num(req, "offset")?;
+    let dim = if plan["model"] == MINISTRAL { 128 } else { 64 };
+    ensure(
+        (1..=128).contains(&n) && off <= 256 - n && packet["positions"] == json!([off, off + n]),
+        "rotary positions",
+    )?;
+    let data = decode(&packet["data"])?;
+    ensure(
+        data.len() as u64 == n * dim * 2
+            && packet["sha256"] == hash(&data)
+            && data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|v| u16::from_le_bytes(*v) & 0x7c00 != 0x7c00),
+        "rotary shape or value",
+    )
+}
+
 struct Session {
     slot: usize,
     id: String,
@@ -135,7 +163,8 @@ impl Pipeline<'_> {
         let h = self
             .head
             .call(json!({"op":"decode","slot":s.slot,"cache_id":s.id,
-            "offset":s.offset,"count":count,"ids":s.ids}))?;
+            "offset":s.offset,"count":count,"ids":s.ids,
+            "profile_layers":diagnostic,"share_rotary":self.plan["rotary"] == "signed-prefix-fp16"}))?;
         let front = at.elapsed().as_micros();
         let activation = decode(&h["hidden"])?;
         ensure(
@@ -148,6 +177,10 @@ impl Pipeline<'_> {
         if step == 0 && self.job.task == "sample-3b" {
             request["prompt_ids"] = s.ids.clone();
         }
+        if self.plan["rotary"] == "signed-prefix-fp16" {
+            request["rotary"] = h["rotary"].clone();
+        }
+        validate_rotary(&request, self.plan)?;
         self.window.check(self.job, &request)?;
         let bytes = self.tail.traffic();
         let before = Instant::now();
@@ -155,6 +188,10 @@ impl Pipeline<'_> {
         let rear = before.elapsed().as_micros();
         let after = self.tail.traffic();
         self.window.applied("decode", &out, self.job)?;
+        ensure(
+            out["rotary_sha256"] == h["rotary"]["sha256"],
+            "rotary reply binding",
+        )?;
         let next = s.offset + count;
         self.lengths[s.slot] = next;
         let resident: u64 = self.lengths.iter().sum();
@@ -201,7 +238,9 @@ impl Pipeline<'_> {
         s.wire[1] += tx;
         s.items.push(json!({"step":step,"elapsed_us":elapsed,"prefix_us":front,"peer_us":rear,
             "prefix":h["_sample"],"prefix_kv":h["kv_bytes"],"resident_prefix_kv":h["resident_kv_bytes"],
-            "activation":h["sha"],"activation_bytes":activation.len(),"tls":[rx,tx],"suffix":out}));
+            "activation":h["sha"],"activation_bytes":activation.len(),
+            "rotary_bytes":if h["rotary"].is_null() { 0 } else { count * if self.dim.width == 3072 {256} else {128} },
+            "tls":[rx,tx],"suffix":out}));
         let ttft = num(&s.items[0], "elapsed_us")?;
         let cold = if s.slot == 0 && step == 0 {
             json!(self.start.elapsed().as_micros())
@@ -222,13 +261,9 @@ impl Pipeline<'_> {
             "tls":s.wire,"kv_bytes":[h["kv_bytes"],out["kv_bytes"]],
             "resident_kv_bytes":[h["resident_kv_bytes"],out["resident_kv_bytes"]],
             "weights":self.plan["weights"],"cut":self.cut,"layers":self.dim.layers});
+        let stream = serde_json::to_vec(&s.report)?;
         kvalah_storage::Directory::open(self.dir)
-            .and_then(|d| {
-                d.replace(
-                    "stream.json",
-                    &serde_json::to_vec(&s.report).expect("JSON value"),
-                )
-            })
+            .and_then(|d| d.replace("stream.json", &stream))
             .map_err(io::Error::other)?;
         s.ids = json!([token]);
         if stopping != "running" {
@@ -282,12 +317,26 @@ pub(super) fn generate(
     })?;
     verify_inventory(&prefix, large, 0, cut)?;
     verify_inventory(&suffix, large, cut, dim.layers)?;
+    let mlx = plan["nodes"][1]["backend"] == "MLX fp16";
+    let rope_ok = if mlx {
+        let required = placement::mlx_suffix_bytes(job.model(), cut)?;
+        suffix["rotary"] == "signed-prefix-fp16"
+            && suffix["allocator_limit"] == required
+            && num(&suffix, "qualified_bytes")? >= required
+            && num(&suffix["_sample"]["payload"], "peak")? <= required
+    } else {
+        string(&prefix, "rope_sha256")? == string(&suffix, "rope_sha256")?
+    };
     ensure(
         prefix["pins"] == plan["pins"]
             && suffix["pins"] == plan["pins"]
             && prefix["compute_dtype"] == "float16"
             && suffix["compute_dtype"] == "float16"
-            && string(&prefix, "rope_sha256")? == string(&suffix, "rope_sha256")?,
+            && prefix["backend"] == plan["nodes"][0]["backend"]
+            && suffix["backend"] == plan["nodes"][1]["backend"]
+            && prefix["weights_resident"] == plan["weights"][0]
+            && suffix["weights_resident"] == plan["weights"][1]
+            && rope_ok,
         "decoder revision or RoPE mismatch",
     )?;
     let loaded = start.elapsed().as_millis();
@@ -348,4 +397,32 @@ pub(super) fn generate(
         json!({"load_ms":loaded,"runs":runs,"interleaved":interleaved,
         "placement_sha256":plan_sha,"sampling":sampling(job),"tls_order":["rx","tx"]}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coefficient_packet_is_model_and_position_bound() {
+        let plan = json!({"model":QWEN,"rotary":"signed-prefix-fp16"});
+        let data = [0_u8; 128];
+        let mut req = json!({"offset":3,"count":1,"rotary":{"positions":[3,4],
+            "data":STANDARD.encode(data),"sha256":hash(&data)}});
+        validate_rotary(&req, &plan).unwrap();
+        assert!(
+            validate_rotary(
+                &req,
+                &json!({"model":MINISTRAL,"rotary":"signed-prefix-fp16"})
+            )
+            .is_err()
+        );
+        assert!(validate_rotary(&req, &json!({"rotary":"local"})).is_err());
+        req["offset"] = json!(4);
+        assert!(validate_rotary(&req, &plan).is_err());
+        req["offset"] = json!(3);
+        let nan = [255_u8; 128];
+        req["rotary"]["data"] = json!(STANDARD.encode(nan));
+        req["rotary"]["sha256"] = json!(hash(&nan));
+        assert!(validate_rotary(&req, &plan).is_err());
+    }
 }

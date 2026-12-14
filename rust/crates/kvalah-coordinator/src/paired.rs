@@ -13,6 +13,7 @@ mod pipeline;
 mod placement;
 mod rounds;
 use link::Link;
+pub use placement::mlx_suffix_bytes;
 use placement::{place, verify_inventory};
 const QWEN: &str = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe";
 const MINISTRAL: &str = "7829dcf0040e34f1172b401563fcbb27cc3c5a0244ef01e6af18b7a64d63a81e";

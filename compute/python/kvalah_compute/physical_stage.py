@@ -452,8 +452,25 @@ def inference(q):
     stop = offset+n
     positions = torch.arange(offset, stop, device="cuda").unsqueeze(0)
     mask = torch.ones((1,stop), dtype=torch.long, device="cuda")
-    output = model(**args, cache=session["cache"], use_cache=True,
-                   attention_mask=mask, position_ids=positions)
+    rotary = []
+    shared = ROLE == "prefix" and q.get("share_rotary") is True
+    hooks = []
+    if paired and (q.get("diagnostic") is True or q.get("profile_layers") is True):
+        for layer in model.layers:
+            begin, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            layer_events.append((begin, end))
+            hooks.append(layer.register_forward_pre_hook(lambda m, args, event=begin: event.record()))
+            hooks.append(layer.register_forward_hook(lambda m, args, output, event=end: event.record()))
+    if shared:
+        # Capture the exact FP16 coefficients consumed by this CUDA forward,
+        # including the model's YaRN scaling. Both halves are identical.
+        hooks.append(model.rotary_emb.register_forward_hook(lambda m, args, pair: rotary.append(pair)))
+    try:
+        output = model(**args, cache=session["cache"], use_cache=True,
+                       attention_mask=mask, position_ids=positions)
+    finally:
+        for hook in hooks:
+            hook.remove()
     cache = output.cache
     require(cache.get_seq_length()==stop and len(cache.layers)==LAST-FIRST)
     tensors = [x for layer in cache.layers for x in (layer.keys,layer.values)]
@@ -466,6 +483,15 @@ def inference(q):
     if ROLE == "prefix":
         data = raw(h)
         reply.update(hidden=base64.b64encode(data).decode("ascii"), sha=digest(data))
+        if shared:
+            d = 128 if LARGE else 64
+            require(len(rotary)==1 and len(rotary[0])==2)
+            for x in rotary[0]:
+                require(x.shape == (1,n,d) and x.dtype == DTYPE and
+                        torch.equal(x[..., :d//2], x[..., d//2:]))
+            coeff = raw(torch.stack([x[0, :, :d//2] for x in rotary[0]]))
+            reply["rotary"] = dict(positions=[offset,stop],sha256=digest(coeff),
+                                   data=base64.b64encode(coeff).decode("ascii"))
         return reply
     logits = F.linear(h[0,-1],model.embed_tokens.weight).float()
     require(bool(torch.isfinite(logits).all()))
@@ -485,6 +511,8 @@ def emit(seq, result):
     info = dict(seq=seq, role=ROLE, active_ms=max(1,math.ceil((time.monotonic()-started)*1000)),
                 allocated=torch.cuda.memory_allocated(), peak=torch.cuda.max_memory_allocated())
     if seq and PLAN:
+        if layer_events:
+            info["cuda_layer_us"] = [round(a.elapsed_time(b)*1000, 3) for a,b in layer_events]
         info.update(request_sha256=digest(canonical(q)),ids=q.get("ids"),offset_in=q.get("offset"),activation=q.get("sha"))
         info.update(gpu_ms=events[0].elapsed_time(events[1]), ended_ns=time.time_ns(),
                     reserved=torch.cuda.memory_reserved(), peak_reserved=torch.cuda.max_memory_reserved(),
@@ -515,7 +543,7 @@ if PLAN and ROLE in ("prefix", "suffix"):
     require(frequencies and all(p.dtype == DTYPE for p in model.parameters()))
     resident = sum(p.numel()*p.element_size() for p in model.parameters())
     require(resident == info["weights"])
-    info.update(pins=PINS, compute_dtype="float16", weights_resident=resident,
+    info.update(pins=PINS, compute_dtype="float16", weights_resident=resident, backend="CUDA fp16",
                 transformers=transformers.__version__, rope_sha256=digest(canonical(frequencies)),
                 attention="eager-causal", position_policy="contiguous-zero-based")
 if ROLE in ("train","evaluate"):
@@ -531,6 +559,7 @@ for seq, line in enumerate(sys.stdin, 1):
     require(q["seq"]==seq)
     started = time.monotonic()
     if PLAN:
+        layer_events = []
         events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         events[0].record()
         started_ns = time.time_ns()

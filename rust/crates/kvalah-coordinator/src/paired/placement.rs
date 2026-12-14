@@ -35,6 +35,18 @@ fn cost(large: bool, count: u64, last: bool) -> (u64, u64) {
 fn fits(free: u64, weights: u64, kv: u64) -> bool {
     free >= RESERVE + ALLOCATOR + weights + kv
 }
+/// Admission cost for the suffix-only MLX process, excluding the independent
+/// host reserve. Matches the bounded loader and the maximum live KV capacity.
+pub fn mlx_suffix_bytes(model: &str, cut: u64) -> io::Result<u64> {
+    let (large, layers) = match model {
+        "qwen" if cut == 12 => (false, 24),
+        "ministral" if (1..26).contains(&cut) => (true, 26),
+        _ => return Err(reject("unsupported MLX decoder split")),
+    };
+    let (weights, kv) = cost(large, layers - cut, true);
+    Ok(weights + kv + ALLOCATOR)
+}
+
 pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
     let large = job.model() == "ministral";
     let whole = job.remote_role() == "train";
@@ -43,12 +55,33 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
     let y = num(b, "free")?;
     let (full, all_kv) = cost(large, n, true);
     let decode = job.remote_role() == "suffix";
+    let mlx = b["backend"] == "MLX fp16";
+    let (suffix_budget, suffix_reserve) = if mlx {
+        let cap = num(b, "mlx_limit")?;
+        let reserve = num(b, "reserve")?;
+        ensure(
+            decode
+                && b["pressure"] == "normal"
+                && b["ram"] == y
+                && reserve >= 768 * MIB
+                && cap >= 3072 * MIB
+                && cap <= y.saturating_sub(reserve)
+                && cap <= num(b, "total")?.saturating_mul(3) / 5,
+            "unqualified MLX suffix",
+        )?;
+        (cap, reserve)
+    } else {
+        (y.saturating_sub(RESERVE), RESERVE)
+    };
     if decode {
+        ensure(
+            a["backend"] == "CUDA fp16" && (mlx || b["backend"] == "CUDA fp16"),
+            "unsupported decoder pair",
+        )?;
         for node in [a, b] {
             ensure(
                 num(node, "free")? <= num(node, "total")?
-                    && (1..=1_000_000).contains(&num(node, "layer_us")?)
-                    && node["backend"] == "CUDA fp16",
+                    && (1..=1_000_000).contains(&num(node, "layer_us")?),
                 "unqualified decoder capability",
             )?;
         }
@@ -63,15 +96,26 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
         let other = if whole { n } else { n - cut };
         let (front, k1) = cost(large, cut, whole);
         let (rear, k2) = cost(large, other, true);
-        let ok = job.task == "bulk" || (fits(x, front, k1) && fits(y, rear, k2));
+        let suffix_required = if mlx {
+            mlx_suffix_bytes(job.model(), cut)?
+        } else {
+            ALLOCATOR + rear + k2
+        };
+        // The Windows admission check includes the final norm on both ranks.
+        let margin = if large { 6144 } else { 0 };
+        let ok =
+            job.task == "bulk" || (fits(x, front + margin, k1) && suffix_budget >= suffix_required);
         let score = cut
             .saturating_mul(num(a, "layer_us")?)
             .saturating_add(other.saturating_mul(num(b, "layer_us")?));
         let need = [
-            RESERVE + ALLOCATOR + front + k1,
-            RESERVE + ALLOCATOR + rear + k2,
+            RESERVE + ALLOCATOR + front + margin + k1,
+            suffix_reserve.saturating_add(suffix_required),
         ];
-        let headroom = [x.saturating_sub(need[0]), y.saturating_sub(need[1])];
+        let headroom = [
+            x.saturating_sub(need[0]),
+            suffix_budget.saturating_sub(suffix_required),
+        ];
         let candidate = json!({"cut":cut,"feasible":ok,"weights":[front,rear],"kv_max":[k1,k2],
             "required_free":need,"headroom":headroom,"compute_us_estimate":score});
         // A single sequence traverses both segments serially. Equal latency
@@ -89,7 +133,7 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
     plan["model"] = json!(if large { MINISTRAL } else { QWEN });
     plan["full_bytes"] = json!(full);
     plan["full_kv"] = json!(all_kv);
-    plan["single_budget"] = json!([x.saturating_sub(RESERVE), y.saturating_sub(RESERVE)]);
+    plan["single_budget"] = json!([x.saturating_sub(RESERVE), suffix_budget]);
     plan["allocator_bytes"] = json!(ALLOCATOR);
     if decode {
         let cut = num(&plan, "cut")?;
@@ -101,7 +145,17 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
             json!({"model":"Qwen/Qwen2.5-0.5B-Instruct","scope":"text"})
         };
         plan["weights_only_exceed_each_gpu_budget"] =
-            json!(full > x.saturating_sub(RESERVE) && full > y.saturating_sub(RESERVE));
+            json!(full > x.saturating_sub(RESERVE) && full > suffix_budget);
+        plan["memory_domains"] = json!([
+            "dedicated-vram",
+            if mlx {
+                "unified-metal"
+            } else {
+                "dedicated-vram"
+            }
+        ]);
+        plan["node_reserves"] = json!([RESERVE, suffix_reserve]);
+        plan["rotary"] = json!(if mlx { "signed-prefix-fp16" } else { "local" });
         plan["reserve_bytes"] = json!(RESERVE);
         plan["ownership"] = json!([
             {"layers":[0,cut],"embedding":true,"output":false,"kv":"local"},
@@ -234,6 +288,31 @@ mod tests {
         assert!(plan(5664 * MIB, 8006 * MIB, 0, 600).is_err());
         let slow_front = plan(5664 * MIB, 8006 * MIB, 600, 200).unwrap();
         assert!(slow_front["cut"].as_u64().unwrap() < 11);
+    }
+    #[test]
+    fn mlx_uses_available_unified_memory_and_policy_limit() {
+        let mut job = Job {
+            task: "diagnostic".into(),
+            seed: 39017,
+            generation: 1,
+            experiment: "plan".into(),
+            prompt: "Paris".into(),
+            limit: 2,
+        };
+        let a = json!({"backend":"CUDA fp16","total":8192*MIB,"free":5664*MIB,"layer_us":1508});
+        let mut b = json!({"backend":"MLX fp16","total":16384*MIB,"ram":10240*MIB,
+            "free":10240*MIB,"reserve":2048*MIB,"pressure":"normal","mlx_limit":4096*MIB,"layer_us":5000});
+        let small = place(&job, &a, &b).unwrap();
+        assert_eq!(small["single_budget"][1], 4096 * MIB);
+        assert_eq!(small["cut"], 12);
+        job.task = "diagnostic-3b".into();
+        assert!(place(&job, &a, &b).is_err());
+        b["mlx_limit"] = json!(mlx_suffix_bytes("ministral", 11).unwrap());
+        assert_eq!(place(&job, &a, &b).unwrap()["cut"], 11);
+        b["pressure"] = json!("warning");
+        assert!(place(&job, &a, &b).is_err());
+        assert!(mlx_suffix_bytes("qwen", 11).is_err());
+        assert!(mlx_suffix_bytes("ministral", 26).is_err());
     }
     #[test]
     fn inventory_budget() {

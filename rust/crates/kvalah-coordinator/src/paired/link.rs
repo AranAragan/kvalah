@@ -220,6 +220,9 @@ impl Link {
                 None
             };
             progress.check(job, &req, dir)?;
+            if op == "decode" && job.remote_role() == "suffix" {
+                pipeline::validate_rotary(&req, plan)?;
+            }
             let result = match op {
                 "clock" => Ok(json!({"time_ns":clock_ns()?})),
                 "ack" if job.remote_role() == "train" => super::rounds::ack(dir, &req),

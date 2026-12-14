@@ -1,7 +1,8 @@
 """Offline numerical and placement check for one or more fresh paired profiles.
 
-The reference uses one CPU decoder and recomputes the full prefix on every
-step. It does not import the runtime sidecar, split a model, reuse device KV
+The reference uses one CPU decoder. It can recompute every full prefix, or
+page CPU weights layer by layer and score the entire causal history once.
+It does not import the runtime sidecar, split the computation, reuse device KV
 or run network code. Only pinned model families and bounded histories qualify.
 Run on an authorized idle host after checking its memory and workload budget.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 import time
 
 # Freeze these gates before looking at a trial. No CLI tolerance overrides.
+ROTARY_MAX_ABS = 2.0**-9
 GATES = {
     "qwen": {"max_abs": 0.10, "min_cosine": 0.99999, "top5": 5},
     "ministral": {"max_abs": 0.25, "min_cosine": 0.99990, "top5": 5},
@@ -119,6 +121,18 @@ def check_placement(plan, nodes, large):
     check(plan["allocator_bytes"] == 768 << 20 and plan["reserve_bytes"] == 1536 << 20,
           "memory policy")
     budget = [cap["free"] - (1536 << 20) for cap in caps]
+    mlx = caps[1]["backend"] == "MLX fp16"
+    check(caps[0]["backend"] == "CUDA fp16" and (mlx or caps[1]["backend"] == "CUDA fp16"),
+          "unexpected placement")
+    if mlx:
+        b = caps[1]
+        budget[1] = b["mlx_limit"]
+        check(b["pressure"] == "normal" and b["ram"] == b["free"] <= b["total"]
+              and b["reserve"] >= (768 << 20) and (3 << 30) <= b["mlx_limit"] <=
+              min(b["free"]-b["reserve"], b["total"]*3//5), "unqualified unified memory")
+        check(plan["memory_domains"] == ["dedicated-vram", "unified-metal"]
+              and plan["node_reserves"] == [1536 << 20, b["reserve"]]
+              and plan["rotary"] == "signed-prefix-fp16", "unified placement")
     check(plan["single_budget"] == budget and plan["full_bytes"] == full
           and plan["full_kv"] == 256 * layers * kv, "single-device accounting")
     exceeds = all(full > b for b in budget)
@@ -137,8 +151,16 @@ def check_placement(plan, nodes, large):
               for shape, size in table.values()), "tensor shape")
         check(sum(size for _, size in table.values()) == node["weights_resident"] ==
               node["weights"] == plan["weights"][i] == expected, "resident tensor bytes")
-        check(node["_sample"]["payload"]["allocated"] >= expected and node["cuda"],
-              "CUDA allocation")
+        allocation = node["_sample"]["payload"]
+        check(allocation["allocated"] >= expected, "resident allocation below actual weights")
+        if mlx and i == 1:
+            check(node["backend"] == "MLX fp16" and node["_sample"]["unified"] is True
+                  and node["rotary"] == "signed-prefix-fp16" and
+                  node["allocator_limit"] == expected + kv*256*(end-start) + (768 << 20)
+                  and allocation["peak"] <= node["allocator_limit"] <= node["qualified_bytes"],
+                  "Metal allocation")
+        else:
+            check(node["cuda"], "CUDA runtime")
         check(expected + kv * 256 * (end-start) + (768 << 20) <= budget[i],
               "assignment exceeds qualified memory")
         inventories.append(table)
@@ -146,11 +168,12 @@ def check_placement(plan, nodes, large):
     check(len(common) == 1 and next(iter(common)).endswith("embed_tokens.weight"),
           "unexpected weight replication")
     union = inventories[0] | inventories[1]
-    check(sum(n for _, n in union.values()) == full and nodes[0]["rope_sha256"] ==
-          nodes[1]["rope_sha256"], "weight union or rotary buffers")
+    check(sum(n for _, n in union.values()) == full and
+          (mlx or nodes[0]["rope_sha256"] == nodes[1]["rope_sha256"]), "weight union or rotary buffers")
     return union, {"unique_weight_bytes": full, "qualified_gpu_bytes": budget,
                    "weights_exceed_each_gpu_budget": exceeds, "cut": cut,
-                   "resident_weight_bytes": plan["weights"], "unique_tensors": len(union)}
+                   "resident_weight_bytes": plan["weights"], "unique_tensors": len(union),
+                   "memory_domains": plan.get("memory_domains", ["dedicated-vram"]*2)}
 
 
 def verify_trace(path, trial, family):
@@ -180,6 +203,8 @@ def verify_trace(path, trial, family):
     check(plan["sampling"] == result["sampling"] == policy, "sampling contract")
     binding = json_sha([sha(plan_raw)] + [node["_sample"]["session"] for node in nodes])
     cut = plan["cut"]
+    packets = {}
+    mlx = plan["nodes"][1]["backend"] == "MLX fp16"
     offsets, steps, released = [0, 0], [0, 0], [False, False]
     overlap = False
     diag = task in ("diagnostic", "diagnostic-3b", "sample-3b")
@@ -238,6 +263,18 @@ def verify_trace(path, trial, family):
         else:
             check(outgoing["bytes"] == 0 and "logits_sha256" not in suffix, "unexpected logits")
         end = offsets[i]+count
+        if mlx:
+            packet = request["rotary"]
+            data = base64.b64decode(packet["data"], validate=True)
+            check(len(data) == item["rotary_bytes"] == count * (256 if large else 128)
+                  and packet["positions"] == [offsets[i], end]
+                  and sha(data) == packet["sha256"] == suffix["rotary_sha256"],
+                  "signed rotary table")
+            check(suffix["_sample"]["payload"]["peak"] <= nodes[1]["allocator_limit"]
+                  and suffix["_sample"]["unified"], "Metal peak memory")
+            packets[(i, j)] = data
+        else:
+            check("rotary" not in request, "unexpected external rotary table")
         check(suffix["positions"] == [offsets[i], end] and suffix["offset"] ==
               suffix["valid_tokens"] == end, "explicit positions or causal mask")
         offsets[i] = end
@@ -253,7 +290,7 @@ def verify_trace(path, trial, family):
     else:
         check(runs[0]["input"]["ids"] == runs[1]["input"]["ids"]
               and runs[0]["tokens"] == runs[1]["tokens"], "replay")
-    return inventory, nodes[0]["rope_sha256"], {
+    return inventory, nodes[0]["rope_sha256"], packets, {
         "placement": memory, "placement_sha256": sha(plan_raw), "frames": len(frames),
         "pair_frame_signatures_verified": verified, "interleaved_residency": overlap,
         "tokens": steps, "diagnostic_logits": diag, "job": job["experiment"],
@@ -261,11 +298,13 @@ def verify_trace(path, trial, family):
     }
 
 class CpuReference:
-    def __init__(self, family, root, threads):
+    def __init__(self, family, root, threads, stream=False):
+        self.stream = stream
         self.family = family
         self.large = family == "ministral"
         self.free_before = memory_available()
-        check(self.free_before >= (12 if self.large else 5) << 30, "insufficient RAM for CPU reference")
+        minimum = 4 if stream else (12 if self.large else 5)
+        check(self.free_before >= minimum << 30, "insufficient RAM for CPU reference")
         for name, pin in PINS[family].items():
             file = root / name
             check(file.is_file() and not file.is_symlink(), "model path")
@@ -305,39 +344,128 @@ class CpuReference:
         with torch.device("meta"):
             net = decoder(config)
         requested = {name: tuple(p.shape) for name, p in net.named_parameters()}
-        weights = {}
-        self.inventory = {}
-        for file in sorted(PINS[family]):
-            if not file.endswith(".safetensors"):
-                continue
-            with safe_open(root / file, framework="pt", device="cpu") as source:
-                for key in source.keys():
-                    if not key.startswith(prefix) or key[len(prefix):] not in requested:
-                        continue
-                    check(memory_available() >= 3 << 30, "preserve RAM reserve")
-                    name = key[len(prefix):]
-                    check(name not in weights and (not self.large or index[key] == file), "weight origin")
-                    tensor = source.get_tensor(key)
-                    check(tensor.dtype == torch.bfloat16 and tuple(tensor.shape) == requested[name],
-                          "source parameters")
-                    weights[name] = tensor.half()
-                    self.inventory[key] = (list(tensor.shape), tensor.numel()*2)
-                    del tensor
-        check(weights.keys() == requested.keys(), "missing text parameters")
-        net.load_state_dict(weights, assign=True, strict=True)
+        net.requires_grad_(False)
+        if stream:
+            self._attach_layer_stream(net, root, prefix, index, requested)
+        else:
+            weights = {}
+            self.inventory = {}
+            for file in sorted(PINS[family]):
+                if not file.endswith(".safetensors"):
+                    continue
+                with safe_open(root / file, framework="pt", device="cpu") as source:
+                    for key in source.keys():
+                        if not key.startswith(prefix) or key[len(prefix):] not in requested:
+                            continue
+                        check(memory_available() >= 3 << 30, "preserve RAM reserve")
+                        name = key[len(prefix):]
+                        check(name not in weights and (not self.large or index[key] == file), "weight origin")
+                        tensor = source.get_tensor(key)
+                        check(tensor.dtype == torch.bfloat16 and tuple(tensor.shape) == requested[name],
+                              "source parameters")
+                        weights[name] = tensor.half()
+                        self.inventory[key] = (list(tensor.shape), tensor.numel()*2)
+                        del tensor
+            check(weights.keys() == requested.keys(), "missing text parameters")
+            net.load_state_dict(weights, assign=True, strict=True)
         net.rotary_emb = rotary(config=config)
         self.net = net.eval().requires_grad_(False)
-        check(all(p.device.type == "cpu" and p.dtype == torch.float16 for p in net.parameters())
+        check((stream or all(p.device.type == "cpu" and p.dtype == torch.float16 for p in net.parameters()))
               and all(b.device.type == "cpu" for b in net.buffers()), "full CPU FP16 decoder")
         self.rope = json_sha([(k, sha(v.float().contiguous().numpy().tobytes()))
                               for k, v in net.rotary_emb.named_buffers()])
         self.metadata = {
             "model": family, "threads": threads, "attention": "eager", "weights": "cpu-fp16",
-            "scope": "fresh full context at each observed step, tied text decoder",
+            "scope": ("one causal history per prompt, CPU weights paged by layer" if stream else
+                      "fresh full context at each observed step, tied text decoder"),
             "torch": torch.__version__, "transformers": transformers.__version__, "pins": PINS[family],
             "available_ram_before": self.free_before, "available_ram_loaded": memory_available(),
             "weights_bytes": sum(n for _, n in self.inventory.values()), "rope_sha256": self.rope,
         }
+
+    def _attach_layer_stream(self, net, root, prefix, index, requested):
+        """Keep the original full-depth forward, paging only CPU parameters."""
+        from safetensors import safe_open
+        self.inventory = {prefix + name: (list(shape), math.prod(shape)*2)
+                          for name, shape in requested.items()}
+        self.shards = {}
+        for file in sorted(PINS[self.family]):
+            if not file.endswith(".safetensors"):
+                continue
+            with safe_open(root / file, framework="pt", device="cpu") as source:
+                for key in source.keys():
+                    if key not in self.inventory:
+                        continue
+                    check(key not in self.shards and (not self.large or index[key] == file),
+                          "stream weight origin")
+                    check(list(source.get_slice(key).get_shape()) == self.inventory[key][0],
+                          "streamed tensor shape")
+                    self.shards[key] = root / file
+        check(self.shards.keys() == self.inventory.keys(), "missing streamed parameters")
+        self.embedding = prefix+"embed_tokens.weight"
+
+        def attach(module, stem):
+            empty = module.state_dict()
+            def load(block, _inputs):
+                check(memory_available() >= 2560 << 20, "CPU layer reserve")
+                loaded = {}
+                for name in empty:
+                    key = prefix+stem+name
+                    with safe_open(self.shards[key], framework="pt", device="cpu") as source:
+                        bf = source.get_tensor(key)
+                        check(bf.dtype == self.torch.bfloat16, "stream weight dtype")
+                        loaded[name] = bf.half()
+                        del bf
+                block.load_state_dict(loaded, strict=True, assign=True)
+            def release(block, _inputs, _output):
+                block.load_state_dict(empty, strict=True, assign=True)
+            module.register_forward_pre_hook(load)
+            module.register_forward_hook(release)
+
+        for i, block in enumerate(net.layers):
+            attach(block, f"layers.{i}.")
+        attach(net.norm, "norm.")
+
+    def streamed_context(self, prompt, tokens):
+        """Score every observed next token in one full causal forward.
+
+        Matching every next-token argmax certifies greedy equality by induction.
+        Divergences are evaluated on the recorded history, never fed back.
+        """
+        from safetensors import safe_open
+        torch = self.torch
+        history = prompt + tokens[:-1]
+        check(1 <= len(history) <= 256, "streamed sequence length")
+        with torch.inference_mode():
+            with safe_open(self.shards[self.embedding], framework="pt", device="cpu") as src:
+                rows = src.get_slice(self.embedding)
+                vectors = torch.cat([rows[t:t+1] for t in history], dim=0)
+                check(vectors.dtype == torch.bfloat16, "input embedding dtype")
+                x = vectors.half().unsqueeze(0)
+            output = self.net(inputs_embeds=x, attention_mask=torch.ones((1, len(history)), dtype=torch.long),
+                              position_ids=torch.arange(len(history)).view(1, -1), use_cache=True)
+            hidden = output.last_hidden_state[0, len(prompt)-1:]
+            check(hidden.shape[0] == len(tokens), "causal position alignment")
+            layers = output.cache.layers
+            check(len(layers) == (26 if self.large else 24), "streamed layer count")
+            sizes = []
+            for layer in layers:
+                tensors = [layer.keys, layer.values]
+                check(all(z.device.type == "cpu" and z.shape[-2] == len(history)
+                          and z.dtype == torch.float16 for z in tensors), "streamed KV structure")
+                sizes.append(sum(z.numel()*z.element_size() for z in tensors))
+            check(all(size == (4096 if self.large else 512)*len(history) for size in sizes),
+                  "streamed CPU layer KV size")
+            vocab = self.inventory[self.embedding][0][0]
+            columns = []
+            with safe_open(self.shards[self.embedding], framework="pt", device="cpu") as src:
+                table = src.get_slice(self.embedding)
+                for start in range(0, vocab, 4096):
+                    check(memory_available() >= 2560 << 20, "CPU projection reserve")
+                    part = table[start:min(start+4096, vocab)].half()
+                    columns.append(torch.nn.functional.linear(hidden, part))
+            logits = torch.cat(columns, dim=1).float().numpy()
+            return logits, sum(sizes)//len(history)
 
     def predict(self, ids):
         check(1 <= len(ids) <= 256 and memory_available() >= 3 << 30, "reference budget")
@@ -361,7 +489,7 @@ class CpuReference:
             logits = self.net.embed_tokens.weight @ output.last_hidden_state[0, -1]
             return logits.float().numpy(), sum(sizes)
 
-    def verify(self, path, trial, inventory, rope):
+    def verify(self, path, trial, inventory, rope, packets):
         import numpy as np
         check(inventory == self.inventory and rope == self.rope, "full model tensors or rotary buffers")
         runs = trial["result"]["runs"]
@@ -372,6 +500,7 @@ class CpuReference:
         check(len(prompts) == 2, "prompt count")
         summaries = []
         all_numerical = True
+        rotary_ok = True
         sampled_ok = True
         greedy_ok = True
         for slot, run in enumerate(runs):
@@ -389,14 +518,33 @@ class CpuReference:
                           [v["suffix"]["rng"] for v in runs[0]["items"]], "random stream replay")
                 continue
             rows = []
+            run_start = time.monotonic()
+            if self.stream:
+                logits, per_position = self.streamed_context(ids, run["tokens"])
             for j, token in enumerate(run["tokens"]):
                 item = run["items"][j]
                 started = time.monotonic()
-                cpu, kv_bytes = self.predict(ids)
+                if self.stream:
+                    cpu, kv_bytes = logits[j], per_position*len(ids)
+                else:
+                    cpu, kv_bytes = self.predict(ids)
                 check(np.isfinite(cpu).all() and kv_bytes == item["prefix_kv"] +
                       item["suffix"]["kv_bytes"], "reference logits or KV accounting")
                 row = {"step": j, "prefix_length": len(ids), "kv_bytes": kv_bytes, "token": token,
-                       "cpu_top1": int(cpu.argmax()), "cpu_ms": round((time.monotonic()-started)*1000, 3)}
+                       "cpu_top1": int(cpu.argmax()),
+                       "cpu_ms": None if self.stream else round((time.monotonic()-started)*1000, 3)}
+                if packets:
+                    n = 1 if j else len(ids)
+                    position = self.torch.arange(len(ids)-n, len(ids)).view(1,-1)
+                    x = self.torch.empty((1,n,1), dtype=self.torch.float16)
+                    cs = self.net.rotary_emb(x, position)
+                    coeff = np.stack([a[0,:,:a.shape[-1]//2].numpy() for a in cs]).astype("float32")
+                    sent = np.frombuffer(packets[(slot,j)],dtype="<f2").reshape(coeff.shape)
+                    error = float(abs(coeff-sent).max())
+                    row["rotary_max_abs"] = error
+                    rotary_ok &= math.isfinite(error) and error <= ROTARY_MAX_ABS
+                    if not separate:
+                        check(packets[(0,j)] == packets[(1,j)], "rotary replay")
                 if not sample:
                     greedy_ok &= row["cpu_top1"] == token
                 if run["diagnostic"]:
@@ -414,14 +562,16 @@ class CpuReference:
                         check(int(gpu.argmax()) == token, "last-stage greedy selection")
                 rows.append(row)
                 ids.append(token)
-            summaries.append({"slot": slot, "stop": run["stopping"], "steps": rows})
+            summaries.append({"slot": slot, "stop": run["stopping"], "steps": rows,
+                              "verification_ms": round((time.monotonic()-run_start)*1000, 3)})
         return {
-            "reference_steps": summaries, "history": "observed tokens, fresh full-prefix recomputation",
+            "reference_steps": summaries, "history": self.metadata["scope"],
             "tokenizer_ids_and_decoded_text": True, "rope_buffers_equal": True,
             "mask_positions_and_kv_sizes": True, "greedy_sequence_match": greedy_ok if not sample else None,
             "sampling_replay_match": sampled_ok if sample else None,
             "full_logits_agree": all_numerical if runs[0]["diagnostic"] else None,
-            "all_applicable_checks": greedy_ok and all_numerical and sampled_ok,
+            "shared_rotary_match": rotary_ok if packets else None,
+            "all_applicable_checks": greedy_ok and all_numerical and sampled_ok and rotary_ok,
         }
 
 
@@ -465,24 +615,27 @@ def main():
     parser.add_argument("--trial", action="append", required=True, type=Path,
                         help="Fresh coordinator profile or collected evidence folder. Repeat for same model.")
     parser.add_argument("--output", required=True, type=Path, help="New report file, outside the profile")
+    parser.add_argument("--stream-weights", action="store_true",
+                        help="Use one full causal CPU pass per observed history and page weights by layer")
     parser.add_argument("--threads", type=int, default=2, choices=range(1, 5))
     args = parser.parse_args()
+    check(not args.stream_weights or args.model, "--stream-weights requires --model")
     check(not args.output.exists() and not args.output.is_symlink(), "new output file required")
     check(1 <= len(args.trial) <= 12, "trial count")
-    result = {"gates": GATES, "verifier_sha256": sha(Path(__file__).read_bytes()), "trials": []}
+    result = {"gates": GATES, "rotary_max_abs": ROTARY_MAX_ABS, "verifier_sha256": sha(Path(__file__).read_bytes()), "trials": []}
     cpu = None
     status = 0
     for path in args.trial:
         trial = json.loads(read(path / "result.json"))
         check(trial["state"] == "completed", "incomplete trial")
         family = "qwen" if trial["job"]["task"] == "diagnostic" else "ministral"
-        inventory, rope, report = verify_trace(path, trial, family)
+        inventory, rope, packets, report = verify_trace(path, trial, family)
         if args.model is not None:
             if cpu is None:
-                cpu = CpuReference(family, args.model, args.threads)
+                cpu = CpuReference(family, args.model, args.threads, args.stream_weights)
                 result["cpu_reference"] = cpu.metadata
             check(cpu.family == family, "use one family per invocation")
-            comparison = cpu.verify(path, trial, inventory, rope)
+            comparison = cpu.verify(path, trial, inventory, rope, packets)
             report.update(comparison)
             if not comparison["all_applicable_checks"]:
                 status = 2
