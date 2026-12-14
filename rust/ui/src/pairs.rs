@@ -57,6 +57,67 @@ fn matches_evaluation(result: &Value, scores: &Value) -> bool {
                 && run["exact_reload"] == (run["generated"] == run["reloaded"])
         })
 }
+// Do not coerce missing host samples to zero or count a skipped slot as
+// completed training. Old receipts may have no CUDA event stream.
+fn training_metrics(result: &Value) -> Option<Value> {
+    if result["state"] != "completed" {
+        return None;
+    }
+    let mut processed = 0_u64;
+    let mut fits = 0_u64;
+    let mut gpu_us = 0_u64;
+    let mut sampled = 0_u64;
+    let mut wait_us = 0_u64;
+    let mut replayed = 0_u64;
+    for run in result["result"]["runs"].as_array()? {
+        for r in run["rounds"].as_array()? {
+            if r["replay"].as_bool()? {
+                replayed += 1;
+                continue;
+            }
+            for part in r["shards"].as_array()? {
+                if part["skipped"] == true {
+                    continue;
+                }
+                let n = part["step"].as_u64()?;
+                if !(1..=48).contains(&n) || part["tokens"] != n * 16 {
+                    return None;
+                }
+                processed = processed.checked_add(n * 8)?;
+                fits += 1;
+                let stamps = &part["_sample"]["stage_us"];
+                wait_us =
+                    wait_us.checked_add(stamps[2].as_u64()?.checked_sub(stamps[1].as_u64()?)?)?;
+                let spans = part["spans"].as_array()?;
+                if spans.len() != n as usize {
+                    return None;
+                }
+                for s in spans {
+                    if s[5].is_null() && s[6].is_null() {
+                        continue;
+                    }
+                    gpu_us = gpu_us.checked_add(s[5].as_u64()?.checked_add(s[6].as_u64()?)?)?;
+                    sampled += 1;
+                }
+            }
+        }
+    }
+    let bytes = result["result"]["tls_bytes"]
+        .as_array()?
+        .iter()
+        .try_fold(0_u64, |sum, p| {
+            sum.checked_add(p[0].as_u64()?)?.checked_add(p[1].as_u64()?)
+        })?;
+    let wall = result["wall_ms"].as_u64()?;
+    if wall == 0 || fits == 0 {
+        return None;
+    }
+    Some(
+        json!({"processed":processed,"fits":fits,"gpu_us":(sampled>0).then_some(gpu_us),"cuda_steps":sampled,
+        "wait_us":wait_us,"replayed":replayed,"steps":processed/8,"bytes":bytes,
+        "rate":1000.*processed as f64/wall as f64}),
+    )
+}
 fn view(root: &Path) -> Value {
     let mut result = read(root, "result.json");
     if result.is_null() {
@@ -84,7 +145,7 @@ fn view(root: &Path) -> Value {
     }
     let stages=["prefix.json","suffix.json","train-local.json","train-peer.json"].map(|name|{
   let item=read(root,name);
-  json!({"device":item["device"],"weights":item["weights"],"first":item["first"],"last":item["last_exclusive"],"loaded":item["_sample"]["free_bytes"],"dataset":item["dataset"]})
+  json!({"backend":item["backend"],"device":item["device"],"weights":item["weights"],"first":item["first"],"last":item["last_exclusive"],"loaded":item["_sample"]["free_bytes"],"dataset":item["dataset"]})
  });
     let rounds = ["round-0.json", "round-1.json"].map(|name| {
         let r = read(root, name);
@@ -109,7 +170,7 @@ fn view(root: &Path) -> Value {
         };
         json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":nll})
     });
-    json!({"admission":waiting,"cohort":cohort,"grades":grades,"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
+    json!({"admission":waiting,"cohort":cohort,"measured":training_metrics(&result),"grades":grades,"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
   "revoked":root.join("revoked").exists(),"withdrawn":root.join("source-revoked").exists()})
 }
 fn text(v: &Value) -> String {
@@ -234,20 +295,19 @@ pub fn Console() -> Element {
     } else {
         "First pass"
     };
-    let ttft = if completed {
-        seconds(&last["items"][0]["elapsed_us"])
-    } else {
-        seconds(&stream["ttft_us"])
-    };
     let stream_stats = if completed { last } else { stream };
+    let first_token = if stream_stats["ttft_us"].is_number() {
+        &stream_stats["ttft_us"]
+    } else {
+        &stream_stats["items"][0]["elapsed_us"]
+    };
+    let ttft = seconds(first_token);
     let elapsed = stream_stats["elapsed_us"].as_f64().unwrap_or_default()
-        - if completed {
-            last["items"][0]["elapsed_us"].as_f64().unwrap_or_default()
-        } else {
-            stream["ttft_us"].as_f64().unwrap_or_default()
-        };
+        - first_token.as_f64().unwrap_or_default();
     let count = stream_stats["tokens"].as_array().map_or(0, Vec::len);
-    let speed = if elapsed > 0. && count > 1 {
+    let speed = if let Some(rate) = stream_stats["decode_tps"].as_f64() {
+        format!("{rate:.2} tokens/s")
+    } else if elapsed > 0. && count > 1 {
         format!("{:.2} tokens/s", (count - 1) as f64 * 1e6 / elapsed)
     } else {
         "—".into()
@@ -411,6 +471,14 @@ pub fn Console() -> Element {
          if !training && task!="bulk"{
           article{div{class:"pair-over","DISTRIBUTED CHAT"}p{{text(&job["prompt"])}} h2{"{output}"}
            div{class:"pair-row",span{"{pass} TTFT  {ttft}"}span{"{speed}"}span{"{count} tokens"}}
+           if completed && status["result"]["runs"][0]["cold_ttft_us"].is_number(){
+             p{"Cold TTFT  "{seconds(&status["result"]["runs"][0]["cold_ttft_us"])}" · model load  "{text(&status["result"]["load_ms"])}" ms"}
+           }
+           if status["result"]["interleaved"]==true{
+            for run in status["result"]["runs"].as_array().into_iter().flatten(){
+             p{"Session "{short(&run["cache_id"])}" · "{text(&run["answer"])}" · "{text(&run["stopping"])}}
+            }
+           }
           }
          }
          if cohort {
@@ -427,6 +495,13 @@ pub fn Console() -> Element {
              p{"Slot {slot} · {rate:.1} examples/s · next admission estimate "{text(&profile["ready_in_ms"])}" ms"}
             }
            }
+          }
+          if let Some(rate)=value["measured"]["rate"].as_f64(){
+            p{"Last session · "{text(&value["measured"]["steps"])}" steps · {rate:.2} examples/s · TLS "{mib(&value["measured"]["bytes"])}}
+            p{"Local admission waits, summed  "{seconds(&value["measured"]["wait_us"])}" · replayed rounds "{text(&value["measured"]["replayed"])}}
+            if value["measured"]["gpu_us"].is_number(){
+             p{"CUDA event spans, summed  "{seconds(&value["measured"]["gpu_us"])}" · "{text(&value["measured"]["cuda_steps"])}" CUDA steps"}
+            }
           }
           for item in status["result"]["devices"].as_array().into_iter().flatten(){
             div{class:"pair-row",strong{{text(&item["backend"])}} span{{text(&item["device"])}}}
@@ -464,14 +539,14 @@ pub fn Console() -> Element {
              let node=&value["stages"][if training{i+2}else{i}];
              let kind=if i==0{"Coordinator"}else{"Worker"};
              let layers=format!("{}–{}",text(&node["first"]),node["last"].as_u64().unwrap_or(1).saturating_sub(1));
-             let kv=last["items"].as_array().and_then(|xs|xs.last()).map(|v|if i==0{mib(&v["prefix_kv"])}else{mib(&v["suffix"]["kv_bytes"])}).unwrap_or_else(||"—".into());
+             let kv=if stream_stats["kv_bytes"][i].is_number(){mib(&stream_stats["kv_bytes"][i])} else {last["items"].as_array().and_then(|xs|xs.last()).map(|v|if i==0{mib(&v["prefix_kv"])}else{mib(&v["suffix"]["kv_bytes"])}).unwrap_or_else(||"—".into())};
              rsx!{
               if !node["device"].is_null(){
-               article{div{class:"pair-over","{kind}  /  CUDA"} h3{{text(&node["device"])}}
+               article{div{class:"pair-over","{kind}  /  "{text(&node["backend"])}} h3{{text(&node["device"])}}
                 p{"Layers {layers} · KV {kv}"}
                 p{"Resident weights  "{mib(&node["weights"])}}
                 p{"Free after load  "{mib(&node["loaded"])}}
-                if !plan.is_null(){p{"GPU budget  "{mib(&plan["single_budget"][i])}}}
+                if !plan.is_null(){p{"Stage budget  "{mib(&plan["single_budget"][i])}}}
                 if training{code{"Dataset "{short(&node["dataset"])}}}
                }
               }
@@ -481,7 +556,7 @@ pub fn Console() -> Element {
           }
           }
           if running() && !waiting && live["gpu"].is_number(){p{"Latest local sample  "{text(&live["gpu"])}"% GPU · free "{mib(&live["free"])}}}
-          if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · GPU budgets after reserve"}}
+          if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · device budgets after reserve"}}
          }
         }
        }
@@ -510,6 +585,22 @@ async fn start(index: usize, prompt: String) -> io::Result<bool> {
 #[cfg(test)]
 mod cohort_tests {
     use super::*;
+
+    #[test]
+    fn measure_only_executed_steps_with_real_timings() {
+        let mut v = json!({"state":"completed","wall_ms":2000,"result":{"tls_bytes":[[10,20]],"runs":[{"rounds":[
+       {"replay":true},{"replay":false,"shards":[{"skipped":true},{"step":1,"tokens":16,
+         "_sample":{"stage_us":[0,5,8,90]},"spans":[[0,1,2,3,4,50,12]]}]}]}]}});
+        let m = training_metrics(&v).unwrap();
+        assert_eq!(m["steps"], 1);
+        assert_eq!(m["bytes"], 30);
+        assert_eq!(m["wait_us"], 3);
+        assert_eq!(m["gpu_us"], 62);
+        assert_eq!(m["rate"], 4.0);
+        assert_eq!(m["replayed"], 1);
+        v["state"] = json!("interrupted");
+        assert!(training_metrics(&v).is_none());
+    }
 
     #[test]
     fn hide_old_protocol_or_stale_weights_and_incomplete_scores() {
