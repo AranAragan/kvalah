@@ -36,10 +36,29 @@ fn view(root: &Path) -> Value {
   let item=read(root,name);
   json!({"device":item["device"],"weights":item["weights"],"first":item["first"],"last":item["last_exclusive"],"loaded":item["_sample"]["free_bytes"],"dataset":item["dataset"]})
  });
-    let rounds=["round-0.json","round-1.json"].map(|name|{
-  let r=read(root,name);
-  json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":r["grades"]["validation"]["nll"]})
- });
+    let rounds = ["round-0.json", "round-1.json"].map(|name| {
+        let r = read(root, name);
+        let nll = if let Some(batches) = r["grades"].as_array() {
+            let (sum, n) = batches
+                .iter()
+                .filter(|b| {
+                    b["outputs"][0]["index"]
+                        .as_u64()
+                        .is_some_and(|i| (48..64).contains(&i))
+                })
+                .fold((0.0, 0.0), |(s, n), b| {
+                    let count = b["forced"]["tokens"].as_f64().unwrap_or_default();
+                    (
+                        s + b["forced"]["nll"].as_f64().unwrap_or_default() * count,
+                        n + count,
+                    )
+                });
+            if n > 0.0 { json!(sum / n) } else { Value::Null }
+        } else {
+            r["grades"]["validation"]["nll"].clone()
+        };
+        json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":nll})
+    });
     json!({"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
   "revoked":root.join("revoked").exists(),"withdrawn":root.join("source-revoked").exists()})
 }
@@ -82,6 +101,7 @@ async fn proof(index: usize, mode: &str) -> io::Result<Value> {
 }
 #[component]
 pub fn Console() -> Element {
+    let mut previous = use_signal(|| Value::Null);
     let mut draft = use_signal(String::new);
     let mut selected = use_signal(|| 0usize);
     let mut active = use_signal(|| false);
@@ -113,7 +133,10 @@ pub fn Console() -> Element {
     });
     let index = selected();
     let root = &options().pairs[index];
-    let value = report();
+    let mut value = report();
+    if running() && value["report"]["attempt"] == previous() {
+        value = json!({"report":{"state":"connecting","job":value["report"]["job"]}});
+    }
     let status = &value["report"];
     let job = &status["job"];
     let task = text(&job["task"]);
@@ -150,6 +173,11 @@ pub fn Console() -> Element {
         text(&last["answer"])
     } else {
         text(&stream["answer"])
+    };
+    let pass = if completed || stream["index"] == 1 {
+        "Second pass"
+    } else {
+        "First pass"
     };
     let ttft = if completed {
         seconds(&last["items"][0]["elapsed_us"])
@@ -254,7 +282,7 @@ pub fn Console() -> Element {
          code{{text(&job["experiment"])}}
          span{class:"grow"}
          button{class:"pair-submit",disabled:running()||value["revoked"]==true,
-          onclick:move |_|{running.set(true);note.set(String::new());facts.set(Value::Null);
+          onclick:move |_|{previous.set(report.peek()["report"]["attempt"].clone());running.set(true);note.set(String::new());facts.set(Value::Null);
            spawn(async move{
             let ok=start(index,draft()).await.unwrap_or(false);
             if !ok{note.set("Interrupted. Reconnect the enrolled worker or review resource admission.".into())}
@@ -301,7 +329,7 @@ pub fn Console() -> Element {
         }else{
          if !training && task!="bulk"{
           article{div{class:"pair-over","DISTRIBUTED CHAT"}p{{text(&job["prompt"])}} h2{"{output}"}
-           div{class:"pair-row",span{"Second pass TTFT  {ttft}"}span{"{speed}"}span{"{count} tokens"}}
+           div{class:"pair-row",span{"{pass} TTFT  {ttft}"}span{"{speed}"}span{"{count} tokens"}}
           }
          }
          if training{
@@ -317,7 +345,7 @@ pub fn Console() -> Element {
          if task=="bulk"{
           article{h2{"Verified transfers"}
            for t in status["result"]["transfers"].as_array().into_iter().flatten(){
-            div{class:"pair-row",span{{text(&t["mib"])}" MiB"}code{{short(&t["sha256_base64"])}} span{{text(&t["elapsed_ms"])}" ms"}}
+            div{class:"pair-row",span{{text(&t["mib"])}" MiB"} if t["resume"].as_u64().unwrap_or_default()>0{span{"Previously verified  "{text(&t["resume"])}" MiB"}}code{{short(&t["sha256_base64"])}} span{{text(&t["elapsed_ms"])}" ms"}}
            }
           }
          }else{
@@ -346,7 +374,7 @@ pub fn Console() -> Element {
            }
           }
           if running(){p{"Latest local sample  "{text(&live["gpu"])}"% GPU · free "{mib(&live["free"])}}}
-          if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · GPU budgets include the reserve"}}
+          if !plan.is_null(){p{class:"pair-foot","Enrolled pair · mutual TLS · X25519MLKEM768 · GPU budgets after reserve"}}
          }
         }
        }

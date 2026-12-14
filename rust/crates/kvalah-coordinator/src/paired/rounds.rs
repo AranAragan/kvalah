@@ -141,6 +141,9 @@ fn load(node: &mut dyn Node, init: &Value) -> io::Result<Value> {
 }
 fn contribute(node: &mut dyn Node, init: &Value) -> io::Result<Value> {
     let begin = load(node, init)?;
+    steps_after_admission(node, init, begin)
+}
+fn steps_after_admission(node: &mut dyn Node, init: &Value, begin: Value) -> io::Result<Value> {
     let mut steps = vec![];
     for i in 0..12 {
         let r = node.call(json!({"op":"step","step":i}))?;
@@ -275,9 +278,23 @@ pub(super) fn train(
             journal.state(&id, "training", &meta)?;
             let training = if let Some(link) = remote.as_deref_mut() {
                 if parallel {
+                    // Rendezvous only once, after both parents have loaded. Respect the
+                    // longer admission delay; every step still rechecks its own governor.
+                    let (a_loaded, b_loaded) = std::thread::scope(|s| {
+                        let remote = s.spawn(|| load(link, &right));
+                        let here = load(local, &left)?;
+                        Ok::<_, io::Error>((
+                            here,
+                            remote.join().map_err(|_| reject("participant absent"))??,
+                        ))
+                    })?;
+                    let rest = num(&a_loaded["_sample"], "rest_ms")?
+                        .max(num(&b_loaded["_sample"], "rest_ms")?);
+                    ensure(rest < 60_000, "admission delay outside session")?;
+                    std::thread::sleep(std::time::Duration::from_millis(rest));
                     std::thread::scope(|s| {
-                        let second = s.spawn(|| contribute(link, &right));
-                        let first = contribute(local, &left)?;
+                        let second = s.spawn(|| steps_after_admission(link, &right, b_loaded));
+                        let first = steps_after_admission(local, &left, a_loaded)?;
                         Ok::<_, io::Error>((
                             first,
                             second
@@ -339,7 +356,6 @@ pub(super) fn train(
     )
 }
 pub(super) fn ack(dir: &Path, q: &Value) -> io::Result<Value> {
-    use std::io::Write;
     let op = string(q, "operation")?;
     let child = string(q, "child")?;
     ensure(
@@ -349,20 +365,20 @@ pub(super) fn ack(dir: &Path, q: &Value) -> io::Result<Value> {
             && num(q, "round")? < 2,
         "unknown ACK",
     )?;
-    let f = dir.join(format!("ack-{op}.json"));
-    let receipt = serde_json::to_vec(q)?;
-    if f.try_exists()? {
-        ensure(std::fs::read(f)? == receipt, "conflicting ACK")?
-    } else {
-        let mut out = std::fs::File::create_new(f)?;
-        out.write_all(&receipt)?;
-        out.sync_all()?;
-    }
+    publish_once(dir, &format!("ack-{op}.json"), q)?;
     Ok(q.clone())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_receipt_replay_rejects_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = json!({"operation":"a".repeat(64),"child":"b".repeat(64),"round":1});
+        assert_eq!(ack(d.path(), &a).unwrap(), ack(d.path(), &a).unwrap());
+        a["child"] = json!("c".repeat(64));
+        assert!(ack(d.path(), &a).is_err());
+    }
     #[test]
     fn checks_shape_weight_float_and_order() {
         let x = 1.0_f32.to_le_bytes().repeat(N);

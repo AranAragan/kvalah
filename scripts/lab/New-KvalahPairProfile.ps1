@@ -56,6 +56,7 @@ if (!$Role -or !$Task -or $PeerPin -cnotmatch '^[a-f0-9]{64}$' -or $GpuUuid -not
     !$WorkerIPv4 -or !$Model -or !$Python -or $PeerPin -eq (Get-FileHash -LiteralPath $leaf).Hash) {
     throw 'Explicit pair, device and workload parameters required.'
 }
+if ($Seed -ne 39017 -and $Task -notin @('quality','local-quality')) { throw 'Non-default seeds are reserved for the routing trial.' }
 $job=@{task=$Task; experiment=$Experiment; seed=$Seed; generation=1; prompt=$Prompt; limit=$Limit}
 $enrollment=@{job=$job;python=(Resolve-Path -LiteralPath $Python).Path;model=(Resolve-Path -LiteralPath $Model).Path;
     coordinator=($Role -eq 'Coordinator');pin=$PeerPin;uuid=$GpuUuid;worker=$WorkerIPv4;endpoint=$Endpoint;

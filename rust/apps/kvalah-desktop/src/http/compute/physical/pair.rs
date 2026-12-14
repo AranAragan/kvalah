@@ -255,9 +255,25 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
     lock.try_lock().map_err(io::Error::other)?;
     // A failed connection, process exit or power loss must never expose a stale success.
+    let attempt = getrandom::u64().map_err(|_| invalid())?.to_string();
+    // Invalidate transient views under the single-session lock, before publishing
+    // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.
+    for file in [
+        "progress.json",
+        "stream.json",
+        "placement.json",
+        "prefix.json",
+        "suffix.json",
+        "train-local.json",
+        "train-peer.json",
+    ] {
+        d.replace(file, b"null").map_err(io::Error::other)?;
+    }
     d.replace(
         "result.json",
-        &serde_json::to_vec(&json!({"state":"interrupted","job":cfg.job,"kv":"unconfirmed"}))?,
+        &serde_json::to_vec(
+            &json!({"attempt":attempt,"state":"interrupted","job":cfg.job,"kv":"unconfirmed"}),
+        )?,
     )
     .map_err(io::Error::other)?;
     let certificate = required(&d, "leaf.der")?;
@@ -289,13 +305,21 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
      "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"});
     let mut local = Local { path, stage: None };
     let started = Instant::now();
+    // The synthetic stream has no subprocess. Hold the existing host transfer
+    // lease until the synchronous receiver, open files and socket have dropped.
+    let transfer = (cfg.job.task == "bulk")
+        .then(|| crate::ownership::Lease::take(path, Workload::ModelTransfer))
+        .transpose()?;
     let result = paired::run(path, &cfg.job, &mut local, cap, connection);
+    if let Some(lease) = transfer {
+        lease.quiesced()?;
+    }
     let summary = match &result {
         Ok(r) => {
-            json!({"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
+            json!({"attempt":attempt,"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
         }
         Err(_) => {
-            json!({"state":"interrupted","job":cfg.job,"kv":"discarded","recovery":"reconnect and prefill or resume committed round"})
+            json!({"attempt":attempt,"state":"interrupted","job":cfg.job,"kv":"discarded","recovery":"reconnect and prefill or resume committed round"})
         }
     };
     d.replace("result.json", &serde_json::to_vec(&summary)?)

@@ -241,15 +241,7 @@ impl Link {
                         )?;
                         let key = format!("prepared-{}-{submission}.json", progress.index);
                         let entry = json!({"submission":submission,"round":progress.index,"round_id":res["round_id"],"parent":res["parent"],"operation":progress.operation});
-                        if dir.join(&key).try_exists()? {
-                            ensure(
-                                serde_json::from_slice::<Value>(&std::fs::read(dir.join(&key))?)?
-                                    == entry,
-                                "conflicting preparation",
-                            )?;
-                        } else {
-                            save(dir, &key, &entry)?;
-                        }
+                        publish_once(dir, &key, &entry)?;
                     }
                     if let Some(size) = commit
                         && res["committed"] == true

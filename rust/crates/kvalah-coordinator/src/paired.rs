@@ -42,6 +42,14 @@ fn decode(v: &Value) -> io::Result<Vec<u8>> {
         .decode(v.as_str().ok_or_else(|| reject("missing bytes"))?)
         .map_err(|_| reject("invalid bytes"))
 }
+fn publish_once(dir: &Path, name: &str, value: &Value) -> io::Result<()> {
+    let directory = kvalah_storage::Directory::open(dir).map_err(io::Error::other)?;
+    let bytes = serde_json::to_vec(value)?;
+    if let Some(existing) = directory.read(name, 16384).map_err(io::Error::other)? {
+        return ensure(existing == bytes, "conflicting durable receipt");
+    }
+    directory.create(name, &bytes).map_err(io::Error::other)
+}
 fn save(dir: &Path, name: &str, v: &Value) -> io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(dir.join(name))?;
@@ -80,6 +88,7 @@ impl Job {
                     | "reason"
                     | "bulk"
             ) && (39017..=39019).contains(&self.seed)
+                && (self.seed == 39017 || self.model() == "routing")
                 && self.generation > 0
                 && (1..=64).contains(&self.limit)
                 && (1..=48).contains(&self.experiment.len())
