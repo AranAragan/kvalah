@@ -292,8 +292,12 @@ impl Lab {
     }
     fn export(&self) -> Export {
         let k = key_id(self.worker.identity());
+        // Each fresh origin export has its own deadline. Creating databases or
+        // replaying an earlier receipt may already have consumed the lab clock.
+        // Leave the worker's existing deadline untouched, including on retries.
+        let export = Control::new(Duration::from_secs(20));
         self.ws
-            .export_text("input.txt", &k, &Consent(&k), &self.ctl)
+            .export_text("input.txt", &k, &Consent(&k), &export)
             .unwrap()
     }
     fn task(&self, g: Grant) -> Assignment {
@@ -339,6 +343,14 @@ impl Lab {
             },
         )
     }
+}
+#[test]
+fn separate_origin_export_cannot_renew_expired_worker_budget() {
+    let mut l = Lab::new();
+    l.ctl = Control::new(Duration::ZERO);
+    assert!(l.ctl.check().is_err());
+    let _job = l.task(grant());
+    assert!(l.ctl.check().is_err());
 }
 #[test]
 fn direct_enrollment_snapshot_and_replay() {
@@ -640,6 +652,10 @@ fn cancellation_before_and_during_hash_duplicate_cancel_and_wrong_generation() {
             now()
         };
         let wire = {
+            // No worker execution happened during the two origin exports.
+            // Start the single execution clock here so the cancellation
+            // assertion cannot be satisfied by an expired fixture instead.
+            let execution = Control::new(Duration::from_secs(20));
             let mut w = active;
             w.execute(
                 p,
@@ -647,7 +663,7 @@ fn cancellation_before_and_during_hash_duplicate_cancel_and_wrong_generation() {
                 &mut Host {
                     governor: &mut l.gov,
                     workspace: &l.ws,
-                    control: &l.ctl,
+                    control: &execution,
                     device: &l.dev,
                     clock: &clock,
                 },
