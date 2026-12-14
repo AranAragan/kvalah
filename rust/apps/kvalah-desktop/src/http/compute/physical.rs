@@ -79,7 +79,11 @@ impl Monitor {
             started: Instant::now(),
             governor: preparation::local_governor(
                 path,
-                host::platform_default_policy(),
+                if enrolled {
+                    crate::ownership::limits::policy(path, host::platform_default_policy())?
+                } else {
+                    host::platform_default_policy()
+                },
                 host::activity(),
                 false,
             )
@@ -224,10 +228,15 @@ impl Monitor {
                 if req["op"] == "close" {
                     return Ok(());
                 }
+                // Settle already completed frame gaps once, including required idle time.
+                self.governor
+                    .settle_local_elapsed(preparation::moment(self.started));
                 while Instant::now() < allowed {
                     std::thread::sleep(Duration::from_millis(60));
                     self.check(false)?;
                 }
+                self.governor
+                    .settle_local_elapsed(preparation::moment(self.started));
                 self.check(false)?;
                 input.write_all(&frame)?;
                 input.flush()?;
@@ -253,9 +262,18 @@ impl Monitor {
             if !delay.is_finite() || self.governor.budget_fault() {
                 return Err(invalid());
             }
-            let rest = Duration::from_millis(
-                (delay.ceil() as u64).max(active.saturating_sub(charged) * 10),
-            );
+            let target = u64::from(self.governor.policy().gpu_target_pct);
+            if target == 0 {
+                return Err(invalid());
+            }
+            let extra = active
+                .saturating_sub(charged)
+                .saturating_mul(100)
+                .div_ceil(target);
+            let rest = Duration::from_millis((delay.ceil() as u64).max(extra));
+            if rest > Duration::from_secs(1500) {
+                return Err(io::Error::other("rest exceeds physical session"));
+            }
             // Time spent awaiting another device counts towards the required idle interval.
             allowed = Instant::now() + rest;
             let remaining = self.governor.remaining_wall_ms();
@@ -266,7 +284,9 @@ impl Monitor {
                 policy.ram_reserve_bytes()
             };
             let budget = json!({"wall_ms":remaining,"ram_floor":policy.ram_reserve_bytes(),
-                "memory_floor":gpu_floor,"gpu_target_pct":policy.gpu_target_pct});
+                "memory_floor":gpu_floor,"gpu_target_pct":policy.gpu_target_pct,
+                "daily_hours":policy.daily_hours,"cpu_target_pct":policy.cpu_target_pct,
+                "revision":policy.revision});
             #[cfg(windows)]
             let reading = self.sample()?;
             #[cfg(windows)]

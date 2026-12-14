@@ -2,6 +2,8 @@
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
 pub(crate) mod budget;
 mod domain;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) mod limits;
 pub(crate) mod recovery;
 use domain::Domain;
 use kvalah_inference::provider::{DispatchEvidence, LocalExecution};

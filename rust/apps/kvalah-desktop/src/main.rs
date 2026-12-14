@@ -278,7 +278,8 @@ async fn main() -> io::Result<()> {
     let mut inference_only = false;
     if let Some(mode) = mode {
         #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-        if mode == "--pair-proof"
+        if mode == "--lab-limits"
+            || mode == "--pair-proof"
             || mode == "--cohort-eval"
             || mode == "--pair-revoke"
             || mode == "--pair-run"

@@ -308,6 +308,13 @@ fn cohort(
 
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
     enabled(path)?;
+    if mode == "--lab-limits" {
+        return crate::ownership::limits::configure(
+            path,
+            super::host::platform_default_policy(),
+            &args,
+        );
+    }
     let d = Directory::open(path).map_err(io::Error::other)?;
     let record = required(&d, "pair.json")?;
     let mut cfg: Enrollment = serde_json::from_slice(&record)?;
