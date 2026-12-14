@@ -9,6 +9,7 @@ use std::{io, path::Path, time::Instant};
 mod bulk;
 pub mod cohort;
 mod link;
+mod pipeline;
 mod placement;
 mod rounds;
 use link::Link;
@@ -71,17 +72,23 @@ impl Job {
     pub fn model(&self) -> &'static str {
         match self.task.as_str() {
             "cohort-1" | "cohort-2" | "cohort-3" => "cohort",
-            "generate" => "ministral",
+            "generate" | "diagnostic-3b" | "sample-3b" | "isolate-3b" => "ministral",
             "quality" | "local-quality" => "routing",
             _ => "qwen",
         }
     }
     pub fn validate(&self) -> io::Result<()> {
+        if self.task == "isolate-3b" {
+            pipeline::prompts(self)?;
+        }
         ensure(
             matches!(
                 self.task.as_str(),
                 "generate"
                     | "diagnostic"
+                    | "diagnostic-3b"
+                    | "sample-3b"
+                    | "isolate-3b"
                     | "train"
                     | "parallel"
                     | "single"
@@ -111,7 +118,7 @@ impl Job {
     fn remote_role(&self) -> &'static str {
         match self.task.as_str() {
             "bulk" => "none",
-            "generate" | "diagnostic" => "suffix",
+            "generate" | "diagnostic" | "diagnostic-3b" | "sample-3b" | "isolate-3b" => "suffix",
             _ => "train",
         }
     }
@@ -176,7 +183,9 @@ pub fn run(
     }
     link.bind(&plan)?;
     let mut result = match job.task.as_str() {
-        "generate" | "diagnostic" => generate(dir, job, local, &mut link, &plan)?,
+        _ if job.remote_role() == "suffix" => {
+            pipeline::generate(dir, job, local, &mut link, &plan)?
+        }
         "bulk" => bulk::run(dir, &mut link)?,
         _ => rounds::train(dir, job, local, Some(&mut link), &json!([a, b]))?,
     };
@@ -185,114 +194,6 @@ pub fn run(
     result["tls_bytes"] = json!(link.traffic());
     result["placement"] = plan;
     Ok(result)
-}
-fn generate(
-    dir: &Path,
-    job: &Job,
-    head: &mut dyn Node,
-    tail: &mut Link,
-    plan: &Value,
-) -> io::Result<Value> {
-    let cut = num(plan, "cut")?;
-    let large = job.model() == "ministral";
-    let width = if large { 3072 } else { 896 };
-    let (layers, kv, eos) = if large {
-        (26, 4096, 2)
-    } else {
-        (24, 512, 151645)
-    };
-    let t = Instant::now();
-    let (prefix, suffix) = std::thread::scope(|s| {
-        let task = s.spawn(|| tail.call(json!({"op":"start","role":"suffix","cut":cut})));
-        let prefix = head.call(json!({"op":"start","role":"prefix","cut":cut}))?;
-        Ok::<_, io::Error>((prefix, task.join().map_err(|_| reject("worker failed"))??))
-    })?;
-    verify_inventory(&prefix, large, 0, cut)?;
-    verify_inventory(&suffix, large, cut, layers)?;
-    let loaded = t.elapsed().as_millis();
-    save(dir, "prefix.json", &prefix)?;
-    save(dir, "suffix.json", &suffix)?;
-    let mut runs = Vec::new();
-    for index in 0..2 {
-        let diagnostic = !large && index == 0;
-        let clock = Instant::now();
-        let encoded = head.call(json!({"op":"encode","text":job.prompt}))?;
-        let mut ids = encoded["ids"].clone();
-        let mut offset = 0;
-        let mut items = Vec::new();
-        let mut answer = String::new();
-        let mut tokens = Vec::new();
-        let initial = tail.traffic();
-        for step in 0..job.limit {
-            let count = ids.as_array().ok_or_else(|| reject("missing input"))?.len() as u64;
-            let at = Instant::now();
-            let h = head.call(json!({"op":"decode","offset":offset,"count":count,"ids":ids}))?;
-            let front = at.elapsed().as_micros();
-            let activation = decode(&h["hidden"])?;
-            ensure(
-                activation.len() as u64 == count * width * 2 && h["sha"] == hash(&activation),
-                "bad activation",
-            )?;
-            let bytes = tail.traffic();
-            let before = Instant::now();
-            let mut out = tail.call(
-                json!({"op":"decode","offset":offset,"count":count,"width":width,
-     "hidden":h["hidden"],"sha":h["sha"],"diagnostic":diagnostic}),
-            )?;
-            let rear = before.elapsed().as_micros();
-            let after = tail.traffic();
-            offset += count;
-            ensure(
-                h["offset"] == offset
-                    && out["offset"] == offset
-                    && h["kv_bytes"] == offset * cut * kv
-                    && out["kv_bytes"] == offset * (layers - cut) * kv,
-                "cache length or ownership",
-            )?;
-            let token = num(&out, "token")?;
-            ensure(token < if large { 131072 } else { 151936 }, "invalid token")?;
-            tokens.push(token);
-            answer = string(&out, "decoded")?.to_owned();
-            if diagnostic {
-                let logits = decode(&out["logits"])?;
-                ensure(logits.len() == 607744, "diagnostic logits")?;
-                std::fs::write(dir.join(format!("logits-{step}.bin")), logits)?;
-                out.as_object_mut().unwrap().remove("logits");
-            } else {
-                ensure(out.get("logits").is_none(), "unexpected diagnostic data")?
-            }
-            items.push(json!({"step":step,"elapsed_us":clock.elapsed().as_micros(),"prefix_us":front,"peer_us":rear,
-    "prefix":h["_sample"],"prefix_kv":h["kv_bytes"],"activation":h["sha"],"activation_bytes":activation.len(),
-    "tls":[after.0-bytes.0,after.1-bytes.1],"suffix":out}));
-            save(
-                dir,
-                "stream.json",
-                &json!({"index":index,"answer":answer,"tokens":tokens,"ttft_us":items[0]["elapsed_us"],"elapsed_us":clock.elapsed().as_micros()}),
-            )?;
-            ids = json!([token]);
-            if token == eos {
-                break;
-            }
-        }
-        let elapsed = clock.elapsed().as_micros();
-        let end = tail.traffic();
-        for node in [&mut *head, &mut *tail as &mut dyn Node] {
-            let cleared = node.call(json!({"op":"clear"}))?;
-            ensure(
-                cleared["offset"] == 0 && cleared["kv_bytes"] == 0,
-                "KV release",
-            )?;
-        }
-        runs.push(
-            json!({"diagnostic":diagnostic,"input":encoded,"tokens":tokens,"answer":answer,
-    "items":items,"elapsed_us":elapsed,"tls":[end.0-initial.0,end.1-initial.1]}),
-        );
-        save(dir, "decoding.json", &json!(runs))?;
-    }
-    head.call(json!({"op":"stop"}))?;
-    tail.call(json!({"op":"stop"}))?;
-    ensure(runs[0]["tokens"] == runs[1]["tokens"], "greedy divergence")?;
-    Ok(json!({"load_ms":loaded,"runs":runs}))
 }
 
 /// Generate a typed hypothesis only. This module cannot open a workspace.

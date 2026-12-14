@@ -375,13 +375,35 @@ def training(q):
                     dataset=dataset, model=MODEL, recipe=recipe)
     raise ValueError("unsupported operation")
 
+def sample_token(logits, policy, history, step):
+    if policy == "greedy":
+        return int(logits.argmax()), None
+    require(policy == dict(method="sha256-cdf-v1", temperature_milli=800, top_k=40,
+                           top_p_milli=900, repetition_milli=1100, seed=SEED))
+    scores = logits.clone()
+    seen = torch.tensor(sorted(set(history)), device=scores.device, dtype=torch.long)
+    old = scores[seen]
+    penalty = policy["repetition_milli"] / 1000
+    scores[seen] = torch.where(old < 0, old * penalty, old / penalty)
+    # Stable descending sort gives lowest vocabulary ID priority on exact ties.
+    indices = torch.argsort(scores, descending=True, stable=True)[:policy["top_k"]]
+    values = scores[indices].tolist()
+    weights = [math.exp((s-values[0])*1000/policy["temperature_milli"]) for s in values]
+    threshold = math.fsum(weights) * policy["top_p_milli"] / 1000
+    count = next(i for i in range(1,len(weights)+1) if math.fsum(weights[:i]) >= threshold)
+    key = f"kvalah/sample/v1/{SEED}/{step}".encode("ascii")
+    draw = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") >> 11
+    point = draw / (1 << 53) * math.fsum(weights[:count])
+    pos = next((i for i in range(count) if math.fsum(weights[:i+1]) > point), count-1)
+    return int(indices[pos]), dict(counter=step, draw53=draw, kept=count)
+
+
+def resident_kv():
+    return sum(s["size"] for s in sessions.values())
+
+
 @torch.inference_mode()
 def inference(q):
-    global cache, offset, generated_ids
-    if q["op"] == "clear" and PLAN:
-        cache, offset, generated_ids = None, 0, []
-        torch.cuda.empty_cache()
-        return dict(offset=0, kv_bytes=0)
     if q["op"] == "encode" and PLAN and ROLE in ("prefix", "reference"):
         text = q["text"]
         require(isinstance(text, str) and 1 <= len(text) <= 600)
@@ -391,34 +413,70 @@ def inference(q):
         ids = encode(prompt)
         require(1 <= len(ids) <= 128)
         return dict(ids=ids, prompt=prompt)
+    paired = PLAN and ROLE in ("prefix", "suffix")
+    slot, tag = (q["slot"], q["cache_id"]) if paired else (0, "local")
+    require(type(slot) is int and slot in (0, 1) and slot not in retired)
+    if paired:
+        require(isinstance(tag, str) and len(tag) == 64 and
+                all(x in "0123456789abcdef" for x in tag))
+    if slot not in sessions:
+        require(q["op"] == "decode" and q["offset"] == 0)
+        require(tag not in [s["id"] for s in sessions.values()])
+        sessions[slot] = dict(id=tag, cache=None, offset=0, size=0, generated=[], prompt=[])
+    session = sessions[slot]
+    require(session["id"] == tag)
+    if q["op"] == "clear" and paired:
+        del sessions[slot], session
+        retired.add(slot)
+        torch.cuda.empty_cache()
+        return dict(slot=slot, cache_id=tag, offset=0, kv_bytes=0, resident_kv_bytes=resident_kv())
+    offset = session["offset"]
     require(q["op"] == "decode" and q["offset"] == offset)
     n = q["count"]
-    require(isinstance(n,int) and 1 <= n <= 128 and offset+n <= 256)
+    require(type(n) is int and 1 <= n <= 128 and (not offset or n == 1))
+    require(sum(s["offset"] for s in sessions.values()) + n <= 256)
+    vocab = 131072 if LARGE else 151936
+    policy = q.get("sampling", "greedy")
     if ROLE == "suffix":
         x = unpack(q["hidden"], (1,n,WIDTH), DTYPE)
         require(digest(raw(x)) == q["sha"])
         args = {"inputs_embeds":x.to("cuda")}
+        if not offset and policy != "greedy":
+            ids = q["prompt_ids"]
+            require(len(ids)==n and all(type(t) is int and 0<=t<vocab for t in ids))
+            session["prompt"] = ids
     else:
         ids = q["ids"]
-        require(len(ids)==n and all(isinstance(t,int) and 0<=t<(131072 if LARGE else 151936) for t in ids))
+        require(len(ids)==n and all(type(t) is int and 0<=t<vocab for t in ids))
         args = {"input_ids":torch.tensor([ids],device="cuda")}
-    output = model(**args, cache=cache, use_cache=True)
+    stop = offset+n
+    positions = torch.arange(offset, stop, device="cuda").unsqueeze(0)
+    mask = torch.ones((1,stop), dtype=torch.long, device="cuda")
+    output = model(**args, cache=session["cache"], use_cache=True,
+                   attention_mask=mask, position_ids=positions)
     cache = output.cache
-    offset += n
-    require(cache.get_seq_length()==offset)
+    require(cache.get_seq_length()==stop and len(cache.layers)==LAST-FIRST)
+    tensors = [x for layer in cache.layers for x in (layer.keys,layer.values)]
+    require(all(x.is_cuda and x.dtype == DTYPE and x.shape[-2] == stop for x in tensors))
+    size = sum(x.numel()*x.element_size() for x in tensors)
+    session.update(cache=cache, offset=stop, size=size)
+    reply = dict(slot=slot, cache_id=tag, offset=stop, kv_bytes=size,
+                 resident_kv_bytes=resident_kv(), positions=[offset,stop], valid_tokens=stop)
     h = output.last_hidden_state
-    kv_bytes = sum(x.keys.numel()*x.keys.element_size()+x.values.numel()*x.values.element_size() for x in cache.layers)
     if ROLE == "prefix":
-        return dict(offset=offset, hidden=pack(h), sha=digest(raw(h)), kv_bytes=kv_bytes)
+        data = raw(h)
+        reply.update(hidden=base64.b64encode(data).decode("ascii"), sha=digest(data))
+        return reply
     logits = F.linear(h[0,-1],model.embed_tokens.weight).float()
     require(bool(torch.isfinite(logits).all()))
-    token = int(logits.argmax())
-    generated_ids.append(token)
-    reply = dict(offset=offset, token=token, text=tokenizer.decode([token]), kv_bytes=kv_bytes)
+    generated = session["generated"]
+    token, rng = sample_token(logits, policy, session["prompt"] + generated, len(generated))
+    generated.append(token)
+    reply.update(token=token, text=tokenizer.decode([token]), rng=rng)
     if PLAN:
-        reply["decoded"] = tokenizer.decode(generated_ids)
+        reply["decoded"] = tokenizer.decode(generated)
     if not PLAN or q.get("diagnostic") is True:
-        reply.update(logits=pack(logits), top=logits.topk(5).indices.tolist())
+        reply.update(logits=pack(logits), top=torch.argsort(logits, descending=True, stable=True)[:5].tolist())
     return reply
 
 
@@ -429,6 +487,7 @@ def emit(seq, result):
     if seq and PLAN:
         info.update(request_sha256=digest(canonical(q)),ids=q.get("ids"),offset_in=q.get("offset"),activation=q.get("sha"))
         info.update(gpu_ms=events[0].elapsed_time(events[1]), ended_ns=time.time_ns(),
+                    reserved=torch.cuda.memory_reserved(), peak_reserved=torch.cuda.max_memory_reserved(),
                     started_ns=started_ns)
     print(canonical(dict(**info, result=result)).decode(), flush=True)
 
@@ -445,11 +504,20 @@ recipe = dict(rank=RANK, alpha=ALPHA, seed=SEED, optimizer="AdamW", lr=0.003,
               grad_accum=2, parameter="layers.23.self_attn.q_proj", dtype="float32", clip=1)
 started = time.monotonic()
 model, inventory = load_stage()
-state, cache, offset, generated_ids = None, None, 0, []
+state, sessions, retired = None, {}, set()
 info = dict(model=MODEL, tokenizer=PINS["tokenizer.json"], dataset=dataset, first=FIRST,
             last_exclusive=LAST, weights=sum(p[2] for p in inventory), inventory=inventory,
             device=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()),
             runtime=torch.__version__, cuda=torch.version.cuda, recipe=recipe)
+if PLAN and ROLE in ("prefix", "suffix"):
+    import transformers
+    frequencies = [(name, digest(raw(buf.float()))) for name, buf in model.rotary_emb.named_buffers()]
+    require(frequencies and all(p.dtype == DTYPE for p in model.parameters()))
+    resident = sum(p.numel()*p.element_size() for p in model.parameters())
+    require(resident == info["weights"])
+    info.update(pins=PINS, compute_dtype="float16", weights_resident=resident,
+                transformers=transformers.__version__, rope_sha256=digest(canonical(frequencies)),
+                attention="eager-causal", position_policy="contiguous-zero-based")
 if ROLE in ("train","evaluate"):
     attention = model.layers[-1].self_attn
     expert = FrozenA(attention.q_proj).to("cuda")

@@ -352,7 +352,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             }
             "bulk" => false,
             "reason" => role == "reference" && cut == 24,
-            "generate" | "diagnostic" => {
+            "generate" | "diagnostic" | "diagnostic-3b" | "sample-3b" | "isolate-3b" => {
                 role == if cfg.coordinator { "prefix" } else { "suffix" }
                     && if cfg.job.model() == "ministral" {
                         (1..26).contains(&cut)

@@ -3,6 +3,24 @@ use super::*;
 const MIB: u64 = 1 << 20;
 const RESERVE: u64 = 1536 * MIB;
 const ALLOCATOR: u64 = 768 * MIB;
+fn pins(large: bool) -> Value {
+    if large {
+        json!({
+            "config.json":"c89d1a0b4f237d2892ce911d1fe03e9e5a4834579f7149ebc715a4c3fa564214",
+            "model-00001-of-00002.safetensors":"b3821ebc30884f66e3d26d339e161641f34b91ed916627011e7b08e5f1edd884",
+            "model-00002-of-00002.safetensors":"718d087fa591fd4356b7241f293c24219399d86f092d46cf36f765051498033a",
+            "model.safetensors.index.json":MINISTRAL,
+            "tokenizer.json":"d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135"
+        })
+    } else {
+        json!({
+            "config.json":"18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
+            "model.safetensors":QWEN,
+            "tokenizer.json":"c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+        })
+    }
+}
+
 fn cost(large: bool, count: u64, last: bool) -> (u64, u64) {
     let (embed, block, norm, kv) = if large {
         (805306368, 232796160, 6144, 4096)
@@ -24,9 +42,20 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
     let x = num(a, "free")?;
     let y = num(b, "free")?;
     let (full, all_kv) = cost(large, n, true);
+    let decode = job.remote_role() == "suffix";
+    if decode {
+        for node in [a, b] {
+            ensure(
+                num(node, "free")? <= num(node, "total")?
+                    && (1..=1_000_000).contains(&num(node, "layer_us")?)
+                    && node["backend"] == "CUDA fp16",
+                "unqualified decoder capability",
+            )?;
+        }
+    }
     let mut alternatives = vec![];
     let mut chosen = None;
-    let mut best = u64::MAX;
+    let mut best = (u64::MAX, u64::MAX);
     for cut in 1..=n {
         if (!large && cut != if whole { 24 } else { 12 }) || (large && cut == n) {
             continue;
@@ -38,10 +67,19 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
         let score = cut
             .saturating_mul(num(a, "layer_us")?)
             .saturating_add(other.saturating_mul(num(b, "layer_us")?));
-        let candidate = json!({"cut":cut,"feasible":ok,"weights":[front,rear],"kv_max":[k1,k2],"compute_us_estimate":score});
-        if ok && score < best {
+        let need = [
+            RESERVE + ALLOCATOR + front + k1,
+            RESERVE + ALLOCATOR + rear + k2,
+        ];
+        let headroom = [x.saturating_sub(need[0]), y.saturating_sub(need[1])];
+        let candidate = json!({"cut":cut,"feasible":ok,"weights":[front,rear],"kv_max":[k1,k2],
+            "required_free":need,"headroom":headroom,"compute_us_estimate":score});
+        // A single sequence traverses both segments serially. Equal latency
+        // estimates prefer the split with the largest worst-device headroom.
+        let rank = (score, u64::MAX - headroom[0].min(headroom[1]));
+        if ok && rank < best {
             chosen = Some(candidate.clone());
-            best = score;
+            best = rank;
         }
         alternatives.push(candidate);
     }
@@ -53,6 +91,31 @@ pub(super) fn place(job: &Job, a: &Value, b: &Value) -> io::Result<Value> {
     plan["full_kv"] = json!(all_kv);
     plan["single_budget"] = json!([x.saturating_sub(RESERVE), y.saturating_sub(RESERVE)]);
     plan["allocator_bytes"] = json!(ALLOCATOR);
+    if decode {
+        let cut = num(&plan, "cut")?;
+        plan["pins"] = pins(large);
+        plan["source"] = if large {
+            json!({"model":"mistralai/Ministral-3-3B-Instruct-2512-BF16",
+                "revision":"ef287ce8b4b5f858eaf679e9d6402265beb8624f","scope":"text"})
+        } else {
+            json!({"model":"Qwen/Qwen2.5-0.5B-Instruct","scope":"text"})
+        };
+        plan["weights_only_exceed_each_gpu_budget"] =
+            json!(full > x.saturating_sub(RESERVE) && full > y.saturating_sub(RESERVE));
+        plan["reserve_bytes"] = json!(RESERVE);
+        plan["ownership"] = json!([
+            {"layers":[0,cut],"embedding":true,"output":false,"kv":"local"},
+            {"layers":[cut,n],"embedding":false,"output":true,"kv":"local"}
+        ]);
+        plan["tied_matrix_replica_bytes"] = json!(cost(large, 0, false).0);
+        plan["kv_capacity_positions"] = json!(256);
+        plan["precision"] =
+            json!({"files":"bf16","weights":"fp16","boundary":"fp16","logits":"fp32"});
+        plan["sampling"] = pipeline::sampling(job);
+        plan["placement_objective"] =
+            json!("minimize serial layer estimate, then maximize minimum headroom");
+        plan["layer_us_source"] = json!("enrollment");
+    }
     plan["generation"] = json!(job.generation);
     plan["scope"] = json!(job.task);
     Ok(plan)
@@ -138,6 +201,40 @@ pub(super) fn verify_inventory(v: &Value, large: bool, begin: u64, end: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plan(x: u64, y: u64, a: u64, b: u64) -> io::Result<Value> {
+        let cap = |free: u64, layer_us: u64| {
+            json!({"free":free,"total":8192*MIB,
+            "backend":"CUDA fp16","layer_us":layer_us})
+        };
+        place(
+            &Job {
+                task: "diagnostic-3b".into(),
+                seed: 39017,
+                generation: 1,
+                experiment: "plan".into(),
+                prompt: "Paris".into(),
+                limit: 2,
+            },
+            &cap(x, a),
+            &cap(y, b),
+        )
+    }
+    #[test]
+    fn balances_compute_without_shrinking_the_single_device_threshold() {
+        let p = plan(5664 * MIB, 8006 * MIB, 200, 600).unwrap();
+        assert_eq!(p["cut"], 11);
+        assert_eq!(p["alternatives"].as_array().unwrap().len(), 25);
+        assert_eq!(p["weights_only_exceed_each_gpu_budget"], true);
+        let full = cost(true, 26, true).0;
+        assert_eq!(
+            plan(5664 * MIB, full + RESERVE, 200, 600).unwrap()["weights_only_exceed_each_gpu_budget"],
+            false
+        );
+        assert!(plan(4000 * MIB, 4000 * MIB, 200, 600).is_err());
+        assert!(plan(5664 * MIB, 8006 * MIB, 0, 600).is_err());
+        let slow_front = plan(5664 * MIB, 8006 * MIB, 600, 200).unwrap();
+        assert!(slow_front["cut"].as_u64().unwrap() < 11);
+    }
     #[test]
     fn inventory_budget() {
         assert_eq!(cost(true, 26, true).0, 6_858_012_672);

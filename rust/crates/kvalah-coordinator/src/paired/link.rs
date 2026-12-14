@@ -313,8 +313,7 @@ struct Progress {
     stopped: bool,
     index: u64,
     steps: u64,
-    offset: u64,
-    terminal: bool,
+    inference: pipeline::Window,
     initialized: bool,
     updated: bool,
     clocks: u32,
@@ -344,20 +343,7 @@ impl Progress {
             "start" => !self.started && request["role"] == job.remote_role(),
             "finish" => self.stopped,
             "stop" => self.started && !self.stopped && self.index == 2,
-            "decode" => {
-                live && !training
-                    && !self.terminal
-                    && request["offset"] == self.offset
-                    && request["width"]
-                        == if job.model() == "ministral" {
-                            3072
-                        } else {
-                            896
-                        }
-                    && request["diagnostic"] == (job.task == "diagnostic" && self.index == 0)
-                    && (self.offset == 0 || request["count"] == 1)
-            }
-            "clear" => live && !training && self.terminal,
+            "decode" | "clear" if live && !training => return self.inference.check(job, request),
             "reset_round" => live && training && !self.initialized && !self.updated,
             "init" => {
                 live && training
@@ -404,22 +390,13 @@ impl Progress {
             "init" => self.initialized = true,
             "step" => self.steps += 1,
             "update" => self.updated = true,
-            "decode" => {
-                self.offset = num(res, "offset")?;
-                self.steps += 1;
-                self.terminal = self.steps >= job.limit
-                    || res["token"]
-                        == if job.model() == "ministral" {
-                            2
-                        } else {
-                            151645
-                        };
-            }
+            "decode" => return self.inference.applied(op, res, job),
             "ack" | "clear" => {
+                if op == "clear" {
+                    self.inference.applied(op, res, job)?;
+                }
                 self.index += 1;
-                self.offset = 0;
                 self.steps = 0;
-                self.terminal = false;
                 self.initialized = false;
                 self.updated = false;
             }
@@ -448,7 +425,10 @@ mod state_tests {
         let job = demo();
         let dir = Path::new(".");
         let done = json!({"op":"finish"});
-        let first = json!({"op":"decode","width":3072,"offset":0,"diagnostic":false,"count":2});
+        let id = "a".repeat(64);
+        let first = json!({"op":"decode","slot":0,"cache_id":id,"width":3072,"offset":0,
+            "sampling":"greedy","diagnostic":false,"count":2});
+        let clear = json!({"op":"clear","slot":0,"cache_id":id});
         assert!(p.check(&job, &first, dir).is_err());
         assert!(p.check(&job, &done, dir).is_err());
         p.applied("start", &Value::Null, &job).unwrap();
@@ -456,12 +436,23 @@ mod state_tests {
         forbidden["diagnostic"] = json!(true);
         assert!(p.check(&job, &forbidden, dir).is_err());
         p.check(&job, &first, dir).unwrap();
-        p.applied("decode", &json!({"offset":2,"token":8}), &job)
-            .unwrap();
+        p.applied(
+            "decode",
+            &json!({"slot":0,"cache_id":id,"offset":2,"token":8}),
+            &job,
+        )
+        .unwrap();
         assert!(p.check(&job, &first, dir).is_err());
-        assert!(p.check(&job, &json!({"op":"clear"}), dir).is_err());
-        p.applied("decode", &json!({"offset":3,"token":2}), &job)
-            .unwrap();
+        assert!(p.check(&job, &clear, dir).is_err());
+        let next = json!({"op":"decode","slot":0,"cache_id":id,"width":3072,"offset":2,
+            "sampling":"greedy","diagnostic":false,"count":1});
+        p.check(&job, &next, dir).unwrap();
+        p.applied(
+            "decode",
+            &json!({"slot":0,"cache_id":id,"offset":3,"token":2}),
+            &job,
+        )
+        .unwrap();
         assert!(
             p.check(
                 &job,
@@ -470,8 +461,13 @@ mod state_tests {
             )
             .is_err()
         );
-        p.check(&job, &json!({"op":"clear"}), dir).unwrap();
-        p.applied("clear", &Value::Null, &job).unwrap();
+        p.check(&job, &clear, dir).unwrap();
+        p.applied(
+            "clear",
+            &json!({"slot":0,"cache_id":id,"offset":0,"kv_bytes":0}),
+            &job,
+        )
+        .unwrap();
         assert!(p.check(&job, &done, dir).is_err());
     }
     #[test]

@@ -212,7 +212,7 @@ pub fn Console() -> Element {
             "train" | "parallel" | "single" | "quality" | "local-quality"
         );
     let title = match task.as_str() {
-        "generate" => "Ministral 3B",
+        "generate" | "sample-3b" | "isolate-3b" | "diagnostic-3b" => "Ministral 3B",
         "diagnostic" => "Qwen2.5 · 0.5B",
         "reason" => "Verified reasoning",
         "bulk" => "Artifact transfer",
@@ -271,6 +271,9 @@ pub fn Console() -> Element {
                     Some("cohort-2") => "Two devices",
                     Some("cohort-3") => "Three devices",
                     Some("generate") => "Model placement",
+                    Some("diagnostic-3b") => "Ministral · logit checks",
+                    Some("sample-3b") => "Ministral · seeded sampling",
+                    Some("isolate-3b") => "Ministral · two streams",
                     Some("diagnostic") => "Decode checks",
                     Some("train") => "Training",
                     Some("parallel") => "Parallel training",

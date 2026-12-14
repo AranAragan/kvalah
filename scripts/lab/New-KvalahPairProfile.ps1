@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][ValidateSet('Identity','Enroll','Revoke')][string]$Action,
     [ValidateSet('Coordinator','Worker')][string]$Role,
-    [ValidateSet('train','parallel','single','quality','local-quality','generate','diagnostic','reason','bulk','cohort-1','cohort-2','cohort-3')][string]$Task,
+    [ValidateSet('train','parallel','single','quality','local-quality','generate','diagnostic','diagnostic-3b','sample-3b','isolate-3b','reason','bulk','cohort-1','cohort-2','cohort-3')][string]$Task,
     [string[]]$Members, [string]$ThirdEndpoint,
     [string]$PeerPin, [string]$Endpoint, [string]$WorkerIPv4, [switch]$Rendezvous,
     [string]$Python, [string]$Model, [string]$GpuUuid, [string]$Experiment,
