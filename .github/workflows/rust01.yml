@@ -404,7 +404,7 @@ jobs:
           node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
             "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$archive_for_install"
       - name: Native x64 Rust 1.89.0 build and tests
-        if: matrix.target != 'aarch64-apple-darwin'
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           set -euo pipefail
           (
@@ -452,6 +452,46 @@ jobs:
         if: always()
         with:
           name: rust01-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: rust/target/rust01-evidence/
+          if-no-files-found: error
+  windows-msrv:
+    name: Windows x64 Rust 1.89.0 build and tests
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve Oracle Git blob bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact candidate and the Rust host
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUST01_EVIDENCE"
+          git rev-parse HEAD | tee "$RUST01_EVIDENCE/commit.txt"
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          rustc +1.89.0 -vV | tee "$RUST01_EVIDENCE/msrv.log"
+          tr -d '\r' < "$RUST01_EVIDENCE/msrv.log" | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - name: Windows MSRV locked workspace build
+        run: |
+          set -euo pipefail
+          (cd rust && time cargo +1.89.0 build --workspace --locked --target-dir target/msrv) 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
+      - name: Windows MSRV locked workspace tests
+        run: |
+          set -euo pipefail
+          (cd rust && time cargo +1.89.0 test --workspace --locked --target-dir target/msrv) 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
+          git diff --exit-code HEAD -- rust/Cargo.lock
+          echo 'Rust 1.89.0 build and tests PASS' | tee -a "$RUST01_EVIDENCE/msrv.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: rust01-windows-msrv-attempt-${{ github.run_attempt }}
           path: rust/target/rust01-evidence/
           if-no-files-found: error
   macos-cpu-rpc:
