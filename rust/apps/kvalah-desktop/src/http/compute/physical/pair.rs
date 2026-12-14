@@ -27,6 +27,10 @@ struct Enrollment {
     worker: Ipv4Addr,
     pin: String,
     layer_us: u64,
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    third: Option<SocketAddrV4>,
 }
 fn required(d: &Directory, name: &str) -> io::Result<Vec<u8>> {
     d.read(name, 16384)
@@ -54,7 +58,11 @@ impl Stage {
     fn spawn(path: &Path, role: &str, cut: u64) -> io::Result<Self> {
         let mut process = Command::new(std::env::current_exe()?)
             .arg(path)
-            .arg("--pair-guardian")
+            .arg(if cfg!(windows) {
+                "--pair-guardian"
+            } else {
+                "--pair-compute"
+            })
             .arg(role)
             .arg(cut.to_string())
             .stdin(Stdio::piped())
@@ -162,7 +170,9 @@ impl Node for Local<'_> {
                 return Ok(json!({"stopped":true}));
             }
             "decode" | "encode" | "clear" | "init" | "step" | "update" | "measure"
-            | "reset_round" | "grade" => self.stage.as_mut().ok_or_else(invalid)?.write(req)?,
+            | "reset_round" | "grade" | "probe" | "fit" | "score" | "attach" | "reload" => {
+                self.stage.as_mut().ok_or_else(invalid)?.write(req)?
+            }
             _ => return Err(invalid()),
         }
         let res = self.stage.as_mut().ok_or_else(invalid)?.read()?;
@@ -174,11 +184,128 @@ impl Node for Local<'_> {
         Ok(res)
     }
 }
+// A pending request holds the profile lock only. No network, process
+// reservation, GPU work or pre-authorized result survives a change in enrollment.
+fn await_admission(path: &Path, d: &Directory, cfg: &Enrollment, record: &[u8]) -> io::Result<()> {
+    let mut monitor = Monitor::new(path, &cfg.uuid, true)?;
+    let start = Instant::now();
+    let mut waited = false;
+    loop {
+        enabled(path)?;
+        if required(d, "pair.json")? != record {
+            return Err(invalid());
+        }
+        if monitor.ready(true)? {
+            break;
+        }
+        let Some(left) = 900u64
+            .checked_sub(start.elapsed().as_secs())
+            .filter(|t| *t > 0)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "idle admission timeout",
+            ));
+        };
+        if !waited || left % 5 == 0 {
+            d.replace(
+                "admission.json",
+                &serde_json::to_vec(
+                    &json!({"waiting":true,"reason":"UserActive","remaining_s":left}),
+                )?,
+            )
+            .map_err(io::Error::other)?;
+        }
+        waited = true;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    enabled(path)?;
+    Monitor::new(path, &cfg.uuid, true)?.check(true)?;
+    d.replace("admission.json", b"null")
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
+    let n = cfg.members.len();
+    let index = cfg
+        .members
+        .iter()
+        .position(|p| p == id)
+        .ok_or_else(invalid)?;
+    if cfg.job.task != format!("cohort-{n}")
+        || cfg.coordinator != (index == 0)
+        || (index == 2) != cfg!(target_os = "macos")
+        || cfg.third.is_some() != (index == 0 && n == 3)
+        || cfg.members.iter().enumerate().any(|(i, p)| {
+            p.len() != 64
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || cfg.members[..i].contains(p)
+        })
+        || (n > 1 && cfg.pin != cfg.members[usize::from(index == 0)])
+        || (index == 2 && cfg.rendezvous)
+    {
+        return Err(invalid());
+    }
+    Ok(index)
+}
+fn cohort(
+    path: &Path,
+    d: &Directory,
+    cfg: &Enrollment,
+    certificate: &[u8],
+    id: &str,
+    local: &mut Local<'_>,
+) -> io::Result<Value> {
+    let index = member(cfg, id)?;
+    let mut links = vec![];
+    if cfg.members.len() > 1 {
+        links.push(Pair::open(
+            cfg.endpoint,
+            (index != 1).then_some(cfg.worker),
+            cfg.rendezvous,
+            certificate.to_vec(),
+            required(d, "key.der")?,
+            &cfg.pin,
+        )?);
+    }
+    if let Some(address) = cfg.third {
+        links.push(Pair::open(
+            address,
+            None,
+            false,
+            certificate.to_vec(),
+            required(d, "key.der")?,
+            &cfg.members[2],
+        )?);
+    }
+    paired::cohort::run(path, &cfg.job, local, &cfg.members, index, links)
+}
+
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
     enabled(path)?;
     let d = Directory::open(path).map_err(io::Error::other)?;
-    let mut cfg: Enrollment = serde_json::from_slice(&required(&d, "pair.json")?)?;
+    let record = required(&d, "pair.json")?;
+    let mut cfg: Enrollment = serde_json::from_slice(&record)?;
     cfg.job.validate()?;
+    let cohort_mode = cfg.job.model() == "cohort";
+    if !cohort_mode && (cfg!(not(windows)) || !cfg.members.is_empty() || cfg.third.is_some()) {
+        return Err(invalid());
+    }
+    let certificate = required(&d, "leaf.der")?;
+    let id = Sha256::digest(&certificate)
+        .iter()
+        .map(|v| format!("{v:02x}"))
+        .collect::<String>();
+    if cohort_mode {
+        member(&cfg, &id)?;
+    }
+    let evaluating = mode == "--cohort-eval";
+    if evaluating && !(cohort_mode && cfg.coordinator) {
+        return Err(invalid());
+    }
     if mode == "--pair-proof" || mode == "--pair-revoke" {
         if !args.is_empty() || cfg.job.task != "reason" {
             return Err(invalid());
@@ -205,7 +332,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if !kvalah_offload::preview_prompt_allowed(&cfg.job.prompt) {
         return Err(invalid());
     }
-    if mode != "--pair-run" && mode != "--pair-chat" {
+    if !evaluating && mode != "--pair-run" && mode != "--pair-chat" {
         let [role, cut] = args.as_slice() else {
             return Err(invalid());
         };
@@ -215,6 +342,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
+            _ if cohort_mode => {
+                cut == 24 && (role == "train" || (role == "evaluate" && cfg.coordinator))
+            }
             "bulk" => false,
             "reason" => role == "reference" && cut == 24,
             "generate" | "diagnostic" => {
@@ -230,9 +360,14 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         if !valid {
             return Err(invalid());
         }
+        #[cfg(windows)]
         if mode == "--pair-guardian" {
             return windows::guardian(path, role, cut);
         }
+        if mode != "--pair-compute" {
+            return Err(invalid());
+        }
+        #[cfg(windows)]
         if !windows::attached()? {
             return Err(invalid());
         }
@@ -254,11 +389,28 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     }
     let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
     lock.try_lock().map_err(io::Error::other)?;
+    let mut local = Local { path, stage: None };
+    if evaluating {
+        let prior = d
+            .read("result.json", 1 << 20)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let report: Value = serde_json::from_slice(&prior)?;
+        d.replace("evaluation.json", b"null")
+            .map_err(io::Error::other)?;
+        await_admission(path, &d, &cfg, &record)?;
+        let result = paired::cohort::evaluate(path, &cfg.job, &mut local, &report)?;
+        return d
+            .replace("evaluation.json", &serde_json::to_vec(&result)?)
+            .map_err(io::Error::other);
+    }
     // A failed connection, process exit or power loss must never expose a stale success.
     let attempt = getrandom::u64().map_err(|_| invalid())?.to_string();
     // Invalidate transient views under the single-session lock, before publishing
     // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.
     for file in [
+        "admission.json",
+        "cohort.json",
         "progress.json",
         "stream.json",
         "placement.json",
@@ -276,44 +428,60 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         )?,
     )
     .map_err(io::Error::other)?;
-    let certificate = required(&d, "leaf.der")?;
-    let id = Sha256::digest(&certificate)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    if id == cfg.pin {
+    if cfg.job.task != "bulk" {
+        let ready = await_admission(path, &d, &cfg, &record);
+        if let Err(e) = ready {
+            d.replace("admission.json", b"null")
+                .map_err(io::Error::other)?;
+            return Err(e);
+        }
+    }
+    if required(&d, "leaf.der")? != certificate || required(&d, "pair.json")? != record {
         return Err(invalid());
     }
-    let connection = if cfg.job.single() {
-        None
-    } else {
-        Some((
-            Pair::open(
-                cfg.endpoint,
-                cfg.coordinator.then_some(cfg.worker),
-                cfg.rendezvous,
-                certificate,
-                required(&d, "key.der")?,
-                &cfg.pin,
-            )?,
-            cfg.coordinator,
-        ))
-    };
-    let sample = NvidiaGpu::open(&cfg.uuid)?.sample()?;
-    let sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
-    let cap = json!({"identity":id,"expected":cfg.pin,"total":sample.total_bytes,"free":sample.free_bytes,"ram":sensors.ram_available_bytes,
-     "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"});
-    let mut local = Local { path, stage: None };
     let started = Instant::now();
-    // The synthetic stream has no subprocess. Hold the existing host transfer
-    // lease until the synchronous receiver, open files and socket have dropped.
-    let transfer = (cfg.job.task == "bulk")
-        .then(|| crate::ownership::Lease::take(path, Workload::ModelTransfer))
-        .transpose()?;
-    let result = paired::run(path, &cfg.job, &mut local, cap, connection);
-    if let Some(lease) = transfer {
-        lease.quiesced()?;
-    }
+    let result = if cohort_mode {
+        cohort(path, &d, &cfg, &certificate, &id, &mut local)
+    } else {
+        #[cfg(not(windows))]
+        return Err(invalid());
+        #[cfg(windows)]
+        {
+            if id == cfg.pin {
+                return Err(invalid());
+            }
+            let connection = if cfg.job.single() {
+                None
+            } else {
+                Some((
+                    Pair::open(
+                        cfg.endpoint,
+                        cfg.coordinator.then_some(cfg.worker),
+                        cfg.rendezvous,
+                        certificate,
+                        required(&d, "key.der")?,
+                        &cfg.pin,
+                    )?,
+                    cfg.coordinator,
+                ))
+            };
+            let sample = NvidiaGpu::open(&cfg.uuid)?.sample()?;
+            let sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
+            let cap = json!({"identity":id,"expected":cfg.pin,"total":sample.total_bytes,"free":sample.free_bytes,"ram":sensors.ram_available_bytes,
+     "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"});
+
+            // The synthetic stream has no subprocess. Hold the existing host transfer
+            // lease until the synchronous receiver, open files and socket have dropped.
+            let transfer = (cfg.job.task == "bulk")
+                .then(|| crate::ownership::Lease::take(path, Workload::ModelTransfer))
+                .transpose()?;
+            let result = paired::run(path, &cfg.job, &mut local, cap, connection);
+            if let Some(lease) = transfer {
+                lease.quiesced()?;
+            }
+            result
+        }
+    };
     let summary = match &result {
         Ok(r) => {
             json!({"attempt":attempt,"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})

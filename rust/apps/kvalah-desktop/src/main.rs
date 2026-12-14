@@ -277,8 +277,9 @@ async fn main() -> io::Result<()> {
     let path = profile(Path::new(&first))?;
     let mut inference_only = false;
     if let Some(mode) = mode {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
         if mode == "--pair-proof"
+            || mode == "--cohort-eval"
             || mode == "--pair-revoke"
             || mode == "--pair-run"
             || mode == "--pair-chat"

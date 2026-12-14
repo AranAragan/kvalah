@@ -41,6 +41,17 @@ impl Memory {
         });
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn for_stage(self, policy: &Policy, initial: bool) -> ApiResult<Sensors> {
+        let mut sensors = super::host::activity();
+        self.require_normal(clock(), reserve(policy))?;
+        if initial {
+            self.budget(clock(), policy, 3 * GIB)?;
+        }
+        self.install(&mut sensors);
+        Ok(sensors)
+    }
+
     fn require_normal(self, now: u64, reserve: u64) -> ApiResult<()> {
         if now.checked_sub(self.at).is_none_or(|age| age > FRESH_MS) {
             return Err(domain(

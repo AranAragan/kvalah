@@ -14,7 +14,7 @@ mod native_holdout;
 pub(super) mod node_profile;
 mod onboarding;
 mod participation;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod physical;
 mod preparation;
 pub(super) mod profile_plan;

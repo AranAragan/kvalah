@@ -1,11 +1,17 @@
 //! Windows two-stage lab. Only the pinned, embedded sidecar can be dispatched.
 //! Private pairs use a separate, mutually pinned coordinator connection.
 pub(crate) mod pair;
-use super::{host, preparation, windows_preflight};
-use crate::ownership::{WorkerOwnership, recovery::windows};
+#[cfg(windows)]
+use super::windows_preflight;
+use super::{host, preparation};
+use crate::ownership::WorkerOwnership;
+#[cfg(windows)]
+use crate::ownership::recovery::windows;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kvalah_governor::{Governor, Phase};
-use kvalah_platform::{OwnedProcess, windows_sensors::NvidiaGpu};
+use kvalah_platform::OwnedProcess;
+#[cfg(windows)]
+use kvalah_platform::windows_sensors::NvidiaGpu;
 use kvalah_scheduler::Workload;
 use kvalah_worker::ExecutionPermit;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -16,6 +22,11 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+const COHORT: &str = concat!(
+    include_str!("../../../../../../compute/python/kvalah_compute/cohort_data.py"),
+    "\n",
+    include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+);
 const CODE: &str =
     include_str!("../../../../../../compute/python/kvalah_compute/physical_stage.py");
 const LIMIT: usize = 2 << 20;
@@ -54,11 +65,31 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 struct Monitor {
     started: Instant,
     governor: Governor,
+    #[cfg(windows)]
     uuid: String,
+    #[cfg(windows)]
     device: Option<NvidiaGpu>,
     revoked: Option<std::path::PathBuf>,
 }
 impl Monitor {
+    fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
+        Ok(Self {
+            started: Instant::now(),
+            governor: preparation::local_governor(
+                path,
+                host::platform_default_policy(),
+                host::activity(),
+                false,
+            )
+            .map_err(|_| invalid())?,
+            #[cfg(windows)]
+            uuid: _uuid.to_owned(),
+            #[cfg(windows)]
+            device: None,
+            revoked: enrolled.then(|| path.join("revoked")),
+        })
+    }
+    #[cfg(windows)]
     /// A power transition can invalidate a device handle. Discard it, then
     /// require a fresh sample from the same UUID, within one sensor interval.
     /// No frame is admitted from a cached reading or from another device.
@@ -96,23 +127,37 @@ impl Monitor {
         Err(invalid())
     }
     fn check(&mut self, initial: bool) -> io::Result<()> {
+        if !self.ready(initial)? {
+            return Err(io::Error::other("Governor UserActive"));
+        }
+        Ok(())
+    }
+    fn ready(&mut self, initial: bool) -> io::Result<bool> {
         if let Some(flag) = &self.revoked
             && flag.try_exists()?
         {
             return Err(io::Error::other("session cancelled"));
         }
-        let gpu = self.sample()?;
-        let mut host = windows_preflight::host_sensors().map_err(|_| invalid())?;
-        let policy = self.governor.policy();
-        let spare = if initial { 3_u64 << 30 } else { 0 };
-        if gpu.free_bytes < (policy.min_free_vram_gib * 1073741824.0).ceil() as u64 + spare
-            || host.ram_available_bytes.unwrap_or_default() < policy.ram_reserve_bytes() + spare
-        {
-            return Err(io::Error::other("memory reserve"));
-        }
-        host.temperature_c = Some(f64::from(gpu.temperature_c));
-        host.vram_total_bytes = Some(gpu.total_bytes);
-        host.vram_used_bytes = Some(gpu.total_bytes - gpu.free_bytes);
+        #[cfg(windows)]
+        let host = {
+            let gpu = self.sample()?;
+            let mut host = windows_preflight::host_sensors().map_err(|_| invalid())?;
+            let policy = self.governor.policy();
+            let spare = if initial { 3_u64 << 30 } else { 0 };
+            if gpu.free_bytes < (policy.min_free_vram_gib * 1073741824.0).ceil() as u64 + spare
+                || host.ram_available_bytes.unwrap_or_default() < policy.ram_reserve_bytes() + spare
+            {
+                return Err(io::Error::other("memory reserve"));
+            }
+            host.temperature_c = Some(f64::from(gpu.temperature_c));
+            host.vram_total_bytes = Some(gpu.total_bytes);
+            host.vram_used_bytes = Some(gpu.total_bytes - gpu.free_bytes);
+            host
+        };
+        #[cfg(not(windows))]
+        let host = super::mlx_preflight::Memory::sample()
+            .and_then(|s| s.for_stage(self.governor.policy(), initial))
+            .map_err(|_| io::Error::other("unified memory reserve or pressure"))?;
         self.governor.set_sensors(host);
         let at = preparation::moment(self.started);
         let d = self.governor.decide(
@@ -125,10 +170,15 @@ impl Monitor {
             true,
             None,
         );
+        if !self.governor.budget_fault()
+            && matches!(d.reason, Some(kvalah_governor::Reason::UserActive))
+        {
+            return Ok(false);
+        }
         if !d.run || self.governor.budget_fault() {
             return Err(io::Error::other(format!("Governor {:?}", d.reason)));
         }
-        Ok(())
+        Ok(true)
     }
     fn receive(&mut self, rx: &Receiver<Vec<u8>>) -> io::Result<Vec<u8>> {
         let since = Instant::now();
@@ -158,7 +208,7 @@ impl Monitor {
             .map_err(|_| invalid())?;
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| invalid())?;
         let session = getrandom::u64().map_err(|_| invalid())?.to_string();
-        let mut rest = Duration::ZERO;
+        let mut allowed = Instant::now();
         for seq in 0..=512u32 {
             if seq != 0 {
                 let frame = self.receive(&peer)?;
@@ -169,8 +219,7 @@ impl Monitor {
                 if req["op"] == "close" {
                     return Ok(());
                 }
-                let until = Instant::now() + rest;
-                while Instant::now() < until {
+                while Instant::now() < allowed {
                     std::thread::sleep(Duration::from_millis(60));
                     self.check(false)?;
                 }
@@ -197,14 +246,27 @@ impl Monitor {
             if !delay.is_finite() || self.governor.budget_fault() {
                 return Err(invalid());
             }
-            rest = Duration::from_millis(
+            let rest = Duration::from_millis(
                 (delay.ceil() as u64).max(active.saturating_sub(charged) * 10),
             );
+            // Time spent awaiting another device counts towards the required idle interval.
+            allowed = Instant::now() + rest;
+            #[cfg(windows)]
             let reading = self.sample()?;
+            #[cfg(windows)]
             let receipt = serde_json::to_vec(&json!({"session":session,"payload":res,
                 "temperature_c":reading.temperature_c,"free_bytes":reading.free_bytes,
                 "utilization_pct":reading.utilization_pct,"ram_available":windows_preflight::host_sensors().map_err(|_|invalid())?.ram_available_bytes,
                 "wall_ms":wall,"rest_ms":rest.as_millis()}))?;
+            #[cfg(not(windows))]
+            let receipt = {
+                let hw = super::mlx_preflight::Memory::sample()
+                    .and_then(|s| s.for_stage(self.governor.policy(), false))
+                    .map_err(|_| invalid())?;
+                serde_json::to_vec(&json!({"session":session,"payload":res,"unified":true,
+                "free_bytes":hw.ram_available_bytes,"ram_available":hw.ram_available_bytes,
+                "wall_ms":wall,"rest_ms":rest.as_millis()}))?
+            };
             let mut out = io::stdout().lock();
             writeln!(
                 out,
@@ -218,7 +280,7 @@ impl Monitor {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(windows, debug_assertions))]
 pub(crate) fn stage(
     path: &Path,
     supervised: bool,
@@ -266,20 +328,9 @@ fn run_stage(
     }
     let owner = WorkerOwnership::with_source(path.to_path_buf(), Some("desktop".into()));
     let mut permit = Box::new(owner.take(workload)?);
-    let mut monitor = Monitor {
-        started: Instant::now(),
-        governor: preparation::local_governor(
-            path,
-            host::platform_default_policy(),
-            host::activity(),
-            false,
-        )
-        .map_err(|_| invalid())?,
-        uuid: uuid.to_owned(),
-        device: None,
-        revoked: (!plan.is_empty()).then(|| path.join("revoked")),
-    };
+    let mut monitor = Monitor::new(path, uuid, !plan.is_empty())?;
     monitor.check(true)?;
+    #[cfg(windows)]
     if plan.first().is_some_and(|p| p == "ministral") {
         let split = plan[1].parse::<u64>().map_err(|_| invalid())?;
         if !(1..26).contains(&split) {
@@ -293,7 +344,14 @@ fn run_stage(
         }
     }
     let mut cmd = Command::new(python);
-    cmd.args(["-I", "-B", "-u", "-c", CODE, role])
+    let code = if plan.first().is_some_and(|p| p == "cohort") {
+        COHORT
+    } else {
+        CODE
+    };
+    #[cfg(windows)]
+    cmd.env("CUDA_VISIBLE_DEVICES", uuid);
+    cmd.args(["-I", "-B", "-u", "-c", code, role])
         .arg(model)
         .arg(path)
         .args(plan)
@@ -301,7 +359,6 @@ fn run_stage(
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "1")
         .env("MKL_NUM_THREADS", "1")
-        .env("CUDA_VISIBLE_DEVICES", uuid)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -309,20 +366,29 @@ fn run_stage(
     let mut child = OwnedProcess::spawn(cmd)?;
     // On cancellation, telemetry loss or transport failure, drop the owned
     // job immediately. Only the retained outer supervisor may settle it.
-    monitor.drive(&mut child, role)?;
-    let wait = Instant::now();
-    while child.try_wait()?.is_none() {
-        if wait.elapsed() > Duration::from_secs(8) {
-            return Err(io::Error::other("stage shutdown timed out"));
+    let result = monitor.drive(&mut child, role);
+    #[cfg(windows)]
+    {
+        result?;
+        let wait = Instant::now();
+        while child.try_wait()?.is_none() {
+            if wait.elapsed() > Duration::from_secs(8) {
+                return Err(io::Error::other("stage shutdown timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
-        std::thread::sleep(Duration::from_millis(40));
+        child.drain_after_exit(Duration::from_secs(4))?;
     }
-    child.drain_after_exit(Duration::from_secs(4))?;
+    #[cfg(not(windows))]
+    child.terminate()?;
     monitor
         .governor
         .settle_local_elapsed(preparation::moment(monitor.started));
     preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
-    permit.quiesced()
+    permit.quiesced()?;
+    #[cfg(not(windows))]
+    result?;
+    Ok(())
 }
 
 #[cfg(test)]
