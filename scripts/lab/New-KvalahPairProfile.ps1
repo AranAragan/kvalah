@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Profile,
     [Parameter(Mandatory)][ValidateSet('Identity','Enroll','Revoke')][string]$Action,
     [ValidateSet('Coordinator','Worker')][string]$Role,
-    [ValidateSet('train','parallel','single','quality','local-quality','generate','diagnostic','reason','bulk')][string]$Task,
+    [ValidateSet('train','parallel','single','quality','local-quality','generate','diagnostic','reason','bulk','cohort-1','cohort-2','cohort-3')][string]$Task,
+    [string[]]$Members, [string]$ThirdEndpoint,
     [string]$PeerPin, [string]$Endpoint, [string]$WorkerIPv4, [switch]$Rendezvous,
     [string]$Python, [string]$Model, [string]$GpuUuid, [string]$Experiment,
     [ValidateRange(39017,39019)][int]$Seed=39017,
@@ -51,15 +52,44 @@ if ($Action -eq 'Revoke') {
 }
 $config=Join-Path $dir 'pair.json'
 if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath (Join-Path $dir 'revoked'))) { throw 'Use a fresh identity.' }
-if (!$Role -or !$Task -or $PeerPin -cnotmatch '^[a-f0-9]{64}$' -or $GpuUuid -notmatch '^GPU-[a-f0-9-]{36}$' -or
-    $Experiment -notmatch '^[a-z0-9-]{1,48}$' -or $Endpoint -notmatch '^[.0-9]+:\d{4,5}$' -or
+$cohort = $Task -like 'cohort-*'
+if ($cohort) {
+    $count = [int]$Task.Substring(7)
+    if (!$PSBoundParameters.ContainsKey('Limit')) { $Limit=3 }
+    if ($Seed+$Limit -gt 39020 -or !$Members -or $Members.Count -ne $count -or
+        ($Members | Sort-Object -Unique | Measure-Object).Count -ne $count) {
+        throw 'Choose one to three seeds and provide one unique identity per enrolled device.'
+    }
+    foreach ($member in $Members) {
+        if ($member -cnotmatch '^[a-f0-9]{64}$') { throw 'Expected lowercase SHA-256 fingerprints.' }
+    }
+    $index=if ($Role -eq 'Coordinator') { 0 } else { 1 }
+    if ($index -ge $count -or $Members[$index] -cne (Get-FileHash -LiteralPath $leaf).Hash.ToLowerInvariant()) {
+        throw 'This identity does not own the selected Windows slot.'
+    }
+    if ($index -eq 0 -and $count -eq 3) {
+        if ($ThirdEndpoint -notmatch '^[.0-9]+:\d{4,5}$') { throw 'Apple Worker endpoint required.' }
+    } elseif ($ThirdEndpoint) { throw 'Only the three-device coordinator dials the second Worker.' }
+    if ($count -eq 1) {
+        if ($Rendezvous -or $PeerPin -or $Endpoint -or $WorkerIPv4) { throw 'Local training has no peer.' }
+        $PeerPin=''
+        $Endpoint='127.0.0.1:0'
+        $WorkerIPv4='127.0.0.1'
+    } elseif ($PeerPin -cne $Members[1-$index]) { throw 'Peer must match the enrolled counterpart.' }
+} elseif ($Members -or $ThirdEndpoint) { throw 'Roster supplied for a non-cohort task.' }
+if (!$Role -or !$Task -or ($Task -ne 'cohort-1' -and $PeerPin -cnotmatch '^[a-f0-9]{64}$') -or $GpuUuid -notmatch '^GPU-[a-f0-9-]{36}$' -or
+    $Experiment -notmatch '^[a-z0-9-]{1,48}$' -or ($Task -ne 'cohort-1' -and $Endpoint -notmatch '^[.0-9]+:\d{4,5}$') -or
     !$WorkerIPv4 -or !$Model -or !$Python -or $PeerPin -eq (Get-FileHash -LiteralPath $leaf).Hash) {
     throw 'Explicit pair, device and workload parameters required.'
 }
-if ($Seed -ne 39017 -and $Task -notin @('quality','local-quality')) { throw 'Non-default seeds are reserved for the routing trial.' }
+if (!$cohort -and $Seed -ne 39017 -and $Task -notin @('quality','local-quality')) { throw 'Non-default seeds are reserved for the routing trial.' }
 $job=@{task=$Task; experiment=$Experiment; seed=$Seed; generation=1; prompt=$Prompt; limit=$Limit}
 $enrollment=@{job=$job;python=(Resolve-Path -LiteralPath $Python).Path;model=(Resolve-Path -LiteralPath $Model).Path;
     coordinator=($Role -eq 'Coordinator');pin=$PeerPin;uuid=$GpuUuid;worker=$WorkerIPv4;endpoint=$Endpoint;
     rendezvous=$Rendezvous.IsPresent;layer_us=$LayerUs}
+if ($cohort) {
+    $enrollment.members=$Members
+    if ($ThirdEndpoint) { $enrollment.third=$ThirdEndpoint }
+}
 [IO.File]::WriteAllText((Join-Path $dir 'public-job.json'),($job|ConvertTo-Json -Compress),$utf8)
 [IO.File]::WriteAllText($config,($enrollment|ConvertTo-Json -Depth 6 -Compress),$utf8)
