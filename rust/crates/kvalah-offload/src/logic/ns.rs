@@ -1,6 +1,6 @@
 //! Scoped, in-memory rule schema 2. Source approval and the expected query
 //! are inputs from the caller. A prediction can supply neither of them.
-use super::{sha, token, World};
+use super::{World, sha, token};
 use crate::{Control, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

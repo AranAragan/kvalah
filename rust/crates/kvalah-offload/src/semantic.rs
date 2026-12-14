@@ -4,6 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
+mod rust_scope;
 type Result<T> = std::result::Result<T, Error>;
 const MAX_NODES: usize = 32768;
 const MAX_ITEMS: usize = 4096;
@@ -38,7 +39,7 @@ impl LanguageAdapter for Language {
         match self {
             Self::TypeScript => "lex/3:tree-sitter-0.26.11:ts-0.23.2:no-config",
             Self::JavaScript => "lex/3:tree-sitter-0.26.11:js-0.25.0:no-config",
-            Self::Rust => "lex/1:rust-scalar-binding:2024:no-config",
+            Self::Rust => "lex/2:rust-scalar-closure:2024:no-config",
             _ => "unsupported",
         }
     }
@@ -793,7 +794,12 @@ fn scalar_rust(key: &Key, source: &str, c: &Control) -> Result<Unit> {
 fn parse(key: &Key, source: &str, c: &Control) -> Result<Unit> {
     let mut parser = Parser::new();
     let grammar = match language(&key.path)? {
-        Language::Rust => return scalar_rust(key, source, c),
+        Language::Rust => {
+            return match scalar_rust(key, source, c) {
+                Err(Error::ParseFailed) => rust_scope::parse(key, source, c),
+                other => other,
+            };
+        }
         Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         _ => return Err(Error::InvalidArguments),

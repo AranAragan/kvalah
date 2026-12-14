@@ -40,9 +40,10 @@ fn proven(g: &Snapshot, q: Intent, answer: Claim) -> Proof {
     let p = g.answer(&q, &q, &c).unwrap();
     assert_eq!(p.claim, answer);
     assert!(g.accepts_claim(&q, &p, &answer, &c).unwrap());
-    assert!(!g
-        .accepts_claim(&q, &p, &Claim::Team("forged".into()), &c)
-        .unwrap());
+    assert!(
+        !g.accepts_claim(&q, &p, &Claim::Team("forged".into()), &c)
+            .unwrap()
+    );
     let mut bad = p.clone();
     bad.claim = Claim::Number(8123);
     assert!(!g.verify(&q, &bad, &c).unwrap());

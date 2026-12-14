@@ -185,11 +185,34 @@ def metrics(test, outputs, report, i):
     return dict(seed=run["seed"], child=run["child"], **counts, by_kind=by_kind)
 
 
+def training_rows(cases):
+    """Emit only checked train pairs. Never recycle test/model outputs."""
+    records = [None] * 1152
+    expected = cohort_ns.ns_benchmark()[:1152]
+    for case in cases:
+        if case["split"] != "train":
+            continue
+        proof = case["proof"]
+        binding = proof["rule"]
+        claim = proof["claim"]
+        intent = next(code for code, (op, arg) in OPERATIONS.items() if binding == {op: arg})
+        answer = claim["Team"] if isinstance(claim, dict) else "X"
+        for field, label in (("direct", answer), ("intent", intent)):
+            pos = case[field+"_row"]
+            check(0 <= pos < len(records) and records[pos] is None, "train boundary")
+            row = [*expected[pos][:3], label]
+            check(row == expected[pos] and row[2].endswith(case["text"]), "training proof mismatch")
+            records[pos] = row
+    check(records == expected, "incomplete training corpus")
+    return b"".join(compact(row)+b"\n" for row in records)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--verifier", type=Path, required=True, help="locally built ns_verify executable")
     parser.add_argument("--proofs", required=True, type=Path, help="new NDJSON evidence file")
     parser.add_argument("--evaluation", type=Path)
+    parser.add_argument("--training-data", type=Path, help="new NDJSON file of proven train rows only")
     args = parser.parse_args()
     cases = pairs()
     outputs = []
@@ -198,6 +221,7 @@ def main():
         report = json.loads(raw.decode("utf-8-sig"))
         outputs = evaluation(report)
     bundle = verify(cases, args.verifier, outputs)
+    training = training_rows(cases)
     test = [case for case in cases if case["split"] == "test"]
     summary = dict(schema="ns042-paired-v1", dataset=DATA, proofs_sha256=sha256(bundle).hexdigest(),
                    verifier_sha256=sha256(args.verifier.read_bytes()).hexdigest(),
@@ -205,6 +229,10 @@ def main():
                    train_questions=1152, test_questions=512, test_pairs=len(test), controls=112,
                    evaluation=None,
                    scope="Synthetic one-hop graph QA and four fixed typed choices. No free-form explanation.")
+    if args.training_data:
+        with args.training_data.open("xb") as file:
+            file.write(training)
+        summary["train_sha256"] = sha256(training).hexdigest()
     if outputs:
         summary["evaluation"] = dict(sha256=sha256(raw).hexdigest(), contract=report["contract"],
             modes="A and C = direct. B and D = verified after exact intent acceptance. Counts per 256 graphs.",

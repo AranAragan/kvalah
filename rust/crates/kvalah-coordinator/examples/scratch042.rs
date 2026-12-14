@@ -2,8 +2,8 @@
 //! Source transport and enrollment are out of scope. Each supplied file must
 //! already have been received over an approved channel from its assigned slot.
 //! Usage: scratch042 PARENT.json EXPECTED_DIGEST CHILD.json G0.json [G1.json [G2.json]]
-use base64::{engine::general_purpose::STANDARD, Engine};
-use ring::digest::{digest, SHA256};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;

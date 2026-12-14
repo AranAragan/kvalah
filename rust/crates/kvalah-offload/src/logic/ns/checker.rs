@@ -2,7 +2,7 @@
 //! It indexes ALL approved rows, validates completeness of the cited cut,
 //! then evaluates the relation on that cut. A transitive result must show
 //! both inclusion (edge witnesses) and maximality (closed under edges).
-use super::{Claim, Intent, Proof, Relation, Snapshot, World, MAX_DEPTH, MAX_FACTS};
+use super::{Claim, Intent, MAX_DEPTH, MAX_FACTS, Proof, Relation, Snapshot, World};
 use crate::{Control, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,17 +71,17 @@ impl Index<'_> {
             Intent::BothOwnedBy(a, b, owner) => {
                 return binary(team(a), team(b), |l, r| {
                     Some(Claim::Truth(l == owner && r == owner))
-                })
+                });
             }
             Intent::Greater(a, b) => {
-                return binary(number(a), number(b), |l, r| Some(Claim::Truth(l > r)))
+                return binary(number(a), number(b), |l, r| Some(Claim::Truth(l > r)));
             }
             Intent::Add(a, b) => {
                 return binary(number(a), number(b), |l, r| {
                     Some(Claim::Number(
                         i64::try_from(i128::from(l) + i128::from(r)).ok()?,
                     ))
-                })
+                });
             }
             Intent::Count(s) if closed => {
                 Claim::Number(self.edges.get(s.as_str()).map_or(0, BTreeSet::len) as i64)

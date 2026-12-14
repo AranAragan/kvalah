@@ -1,11 +1,11 @@
 //! Test-only, deterministic producer for frozen NS training examples.
 //! No filesystem, model, subprocess, network or untrusted rule execution.
 use kvalah_offload::{
-    logic::{
-        ns::{Claim, Intent, Relation, Row, Snapshot, Source},
-        World,
-    },
     Control, Error,
+    logic::{
+        World,
+        ns::{Claim, Intent, Relation, Row, Snapshot, Source},
+    },
 };
 use serde::Deserialize;
 use serde_json::json;
