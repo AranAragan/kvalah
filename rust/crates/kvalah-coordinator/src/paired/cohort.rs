@@ -339,7 +339,7 @@ pub fn run(
     )?;
     let recipe = Recipe::parse(job, n)?;
     let (data, ids) = pins(recipe, false);
-    let plan = json!({"version":"042-v1","job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
+    let plan = json!({"version":"042-v2","job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
  "layers":[20,21,22,23],"parameter":"self_attn.o_proj","rank":8,"alpha":16,"lr":0.004,"steps":recipe.k,"batch":8,"rounds":recipe.rounds(),"shards":3});
     let contract = digest(&plan)?;
     let mut links = sockets

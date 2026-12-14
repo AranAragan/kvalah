@@ -352,6 +352,12 @@ impl Governor {
         self.budget_fault
     }
 
+    /// Conservative telemetry for placement. A snapshot grants no authority.
+    /// A failed device-accounting read yields zero remaining wall time.
+    pub fn remaining_wall_ms(&self) -> u64 {
+        ((self.policy().daily_hours * 3_600_000.) as u64).saturating_sub(self.effective_wall())
+    }
+
     fn effective_wall(&self) -> u64 {
         if self.budget_fault {
             return u64::MAX;

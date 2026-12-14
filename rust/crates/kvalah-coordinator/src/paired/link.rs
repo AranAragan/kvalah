@@ -24,6 +24,8 @@ pub(super) struct Link {
     signer: Ed25519KeyPair,
     peer: Option<[u8; 32]>,
     trace: File,
+    spans: File,
+    epoch: Instant,
     revoked: PathBuf,
 }
 fn bad<T>(_: T) -> io::Error {
@@ -51,7 +53,10 @@ impl Link {
         let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(bad)?;
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(bad)?;
         let trace = File::create_new(dir.join(format!("frames-{binding}.ndjson")))?;
+        let spans = File::create_new(dir.join(format!("transfer-{binding}.jsonl")))?;
         Ok(Self {
+            spans,
+            epoch: Instant::now(),
             socket,
             binding,
             contract,
@@ -89,6 +94,7 @@ impl Link {
     }
     pub(super) fn send(&mut self, mut msg: Value) -> io::Result<()> {
         self.check()?;
+        let begin = self.epoch.elapsed().as_micros();
         let mut body = vec![];
         let mut field = "";
         for k in ["hidden", "logits", "b", "chunk", "delta"] {
@@ -112,7 +118,9 @@ impl Link {
     "shape":shape,"dtype":dtype,"bytes":body.len(),"hash":hash(&body),"message":msg}),
         )?;
         ensure(raw.len() <= META && body.len() <= BODY, "frame too large")?;
+        let prepared = self.epoch.elapsed().as_micros();
         let sig = self.signer.sign(&raw);
+        let signed = self.epoch.elapsed().as_micros();
         let key = self.signer.public_key().as_ref().to_vec();
         let mut header = MAGIC.to_vec();
         header.extend_from_slice(&(raw.len() as u32).to_be_bytes());
@@ -120,24 +128,36 @@ impl Link {
         header.extend_from_slice(&key);
         header.extend_from_slice(sig.as_ref());
         header.extend_from_slice(&raw);
+        let writing = self.epoch.elapsed().as_micros();
         self.socket.write_all(&header)?;
         self.socket.write_all(&body)?;
         self.socket.flush()?;
+        let flushed = self.epoch.elapsed().as_micros();
+        let traffic = self.traffic();
+        writeln!(
+            self.spans,
+            "{}",
+            json!({"sequence":self.seq,"op":"send","us":[begin,prepared,signed,writing,flushed],"payload":body.len(),"header":header.len(),"traffic":traffic})
+        )?;
         self.log(&key, sig.as_ref(), &raw)
     }
     pub(super) fn receive(&mut self) -> io::Result<Value> {
         self.check()?;
+        let begin = self.epoch.elapsed().as_micros();
         let mut header = [0; 12];
         self.socket.read_exact(&mut header)?;
+        let prefix = self.epoch.elapsed().as_micros();
         let (m, n) = lengths(header)?;
         let (mut key, mut sig, mut raw, mut body) = ([0; 32], [0; 64], vec![0; m], vec![0; n]);
         self.socket.read_exact(&mut key)?;
         self.socket.read_exact(&mut sig)?;
         self.socket.read_exact(&mut raw)?;
+        let metadata = self.epoch.elapsed().as_micros();
         ensure(key == *self.peer.get_or_insert(key), "changed session key")?;
         signature::UnparsedPublicKey::new(&signature::ED25519, key)
             .verify(&raw, &sig)
             .map_err(bad)?;
+        let verified = self.epoch.elapsed().as_micros();
         let mut v: Value = serde_json::from_slice(&raw)?;
         ensure(
             v["session"] == self.binding
@@ -150,7 +170,9 @@ impl Link {
                 && v["bytes"] == n,
             "stale or incompatible frame",
         )?;
+        let parsed = self.epoch.elapsed().as_micros();
         self.socket.read_exact(&mut body)?;
+        let received = self.epoch.elapsed().as_micros();
         self.check()?;
         ensure(v["hash"] == hash(&body), "corrupt body")?;
         let mut msg = v["message"].take();
@@ -197,6 +219,13 @@ impl Link {
         if !field.is_empty() {
             msg[field] = Value::String(STANDARD.encode(body));
         }
+        let checked = self.epoch.elapsed().as_micros();
+        let traffic = self.traffic();
+        writeln!(
+            self.spans,
+            "{}",
+            json!({"sequence":self.seq,"op":"receive","us":[begin,prefix,metadata,verified,parsed,received,checked],"payload":n,"header":m+108,"traffic":traffic})
+        )?;
         self.log(&key, &sig, &raw)?;
         Ok(msg)
     }

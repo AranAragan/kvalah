@@ -49,7 +49,7 @@ def unpack(req):
 clock = time.perf_counter_ns
 blind = plan == "blind"
 check(role in ("train", "evaluate") and cut == "24" and
-      (plan in ("cohort", "ns") or (blind and role == "evaluate")))
+      (plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")))
 verify_at = clock()
 for name, pin in pins.items():
     p = root / name
@@ -364,7 +364,32 @@ def padding_probe():
         ids[i, -len(prompt):] = prompt
         mask[i, -len(prompt):] = 1
     predictions, finite = generate(ids, mask, True)
-    return dict(nonfinite=[i for i, ok in enumerate(finite) if not ok],
+    controls = []
+    if plan == "profile":
+        # Diagnostic inputs are public validation rows, never the blind corpus.
+        # All rows remain in the subsequent fixed unpadded evaluation.
+        for mode in ("left", "cache_off", "positions", "bf16_mixed", "no_pad", "no_mask"):
+            bad = []
+            for start in range(0, 32, 8):
+                tokens = prompts[start:start+8]
+                size = max(map(len, tokens))
+                x = ids[start:start+8, -size:].copy()
+                attn = mask[start:start+8, -size:].copy()
+                if mode == "no_pad":
+                    # Equal-length diagnostic crop, never used for scoring.
+                    x = x[:, -min(map(len, tokens)):]
+                    attn = np.ones_like(x)
+                pos = None
+                if mode == "positions":
+                    pos = tensor(np.maximum(attn.cumsum(1)-1, 0))
+                if mode == "no_mask":
+                    attn = np.ones_like(x)
+                with xp.inference_mode(), xp.autocast("cuda", dtype=xp.bfloat16, enabled=mode=="bf16_mixed"):
+                    z = model(input_ids=tensor(x), attention_mask=tensor(attn), position_ids=pos,
+                              use_cache=mode!="cache_off", logits_to_keep=1).logits
+                bad.extend(start+i for i, t in enumerate(cpu(xp.isfinite(z).all(-1).all(-1))) if not t)
+            controls.append(dict(mode=mode, batch=8, nonfinite=bad))
+    return dict(controls=controls, nonfinite=[i for i, ok in enumerate(finite) if not ok],
                 zero=[i for i, t in enumerate(predictions) if t == [0]])
 
 
@@ -387,7 +412,30 @@ def grade(q):
             if 151645 in row:
                 row = row[:row.index(151645)+1]
             answers.append(row)
-    return dict(offset=begin, answers=answers, indices=indices, finite=True)
+    result = dict(offset=begin, answers=answers, indices=indices, finite=True)
+    if not blind:
+        # After decoding, teacher-force validation only. Never feed an answer
+        # back into generation or discard examples based on their loss.
+        val = [i for i in indices if 1152 <= i < 1392]
+        nll = 0.
+        for k in range(0, len(val), 8):
+            items = val[k:k+8]
+            inp = [rows[i][0]+rows[i][1][:1] for i in items]
+            width = max(map(len, inp))
+            token_ids = np.full((len(inp),width),151643,dtype="int64")
+            mask = np.zeros_like(token_ids)
+            for i, v in enumerate(inp):
+                token_ids[i,:len(v)] = v
+                mask[i,:len(v)] = 1
+            with xp.inference_mode():
+                with_model = model(input_ids=tensor(token_ids),attention_mask=tensor(mask),use_cache=False)
+                positions = tensor(np.array([[len(x)-2,len(x)-1] for x in inp]))
+                z = with_model.logits[xp.arange(len(inp),device="cuda")[:,None],positions].float()
+                truth = tensor(np.array([rows[i][1] for i in items],dtype="int64"))
+                nll += xp.nn.functional.cross_entropy(z.flatten(0,1), truth.flatten(), reduction="sum").item()
+                del with_model, z
+        result.update(validation_tokens=2*len(val), validation_nll=nll)
+    return result
 
 
 def emit(seq, obj):
@@ -428,7 +476,20 @@ for seq, line in enumerate(sys.stdin, 1):
     start_time = time.monotonic()
     if role == "train":
         check(q["op"] in ("probe", "fit"))
-        res = train(q)
+        if plan == "profile" and not apple and seq == 1 and q["op"] == "probe":
+            # One local calibration step. It is charged, excluded from speed trials,
+            # and never sent to a peer. Limit the report to anonymous time spans.
+            supported = xp.profiler.supported_activities()
+            devices = [xp.profiler.ProfilerActivity.CPU, xp.profiler.ProfilerActivity.CUDA]
+            with xp.profiler.profile(activities=devices) as profile:
+                res = train(q)
+            periods = [[round(x.time_range.start, 3), round(x.time_range.end, 3)]
+                       for x in profile.events() if x.device_type == xp.autograd.DeviceType.CUDA]
+            res["profiler"] = dict(backend="torch", activities=sorted(str(x) for x in supported),
+                                   device_count=len(periods), first_device_intervals_us=periods[:2048],
+                                   total_device_us=sum(end-start for start,end in periods))
+        else:
+            res = train(q)
     elif q["op"] in ("attach", "reload"):
         t = clock()
         res = attach(q)

@@ -35,7 +35,7 @@ impl Recipe {
                 mode.len() == 1
                     && (!recipe.apple_pair || hosts == 2)
                     && match recipe.mode {
-                        'A' => hosts == 1 && recipe.k == 4,
+                        'A' | 'P' => hosts == 1 && recipe.k == 4,
                         'B' => recipe.k == 4,
                         'C'..='F' | 'H' => hosts >= 2 && recipe.k == 4,
                         'G' => matches!(recipe.k, 4 | 8 | 12 | 24 | 48),
@@ -113,6 +113,9 @@ struct Profile {
     seen: Option<Instant>,
     free: u64,
     ram: u64,
+    remaining: u64,
+    margin: u64,
+    target: u64,
     outliers: usize,
     delayed: usize,
     total: usize,
@@ -164,6 +167,17 @@ impl Profile {
         self.samples.push_back(observed);
         self.free = num(sample, "free_bytes")?;
         self.ram = num(sample, "ram_available")?;
+        let budget = &sample["budget"];
+        self.remaining = num(budget, "wall_ms")?;
+        self.target = num(budget, "gpu_target_pct")?;
+        ensure(
+            (1..=100).contains(&self.target),
+            "invalid declared duty cycle",
+        )?;
+        self.margin = self
+            .free
+            .saturating_sub(num(budget, "memory_floor")?)
+            .min(self.ram.saturating_sub(num(budget, "ram_floor")?));
         self.seen = Some(now);
         self.ready = Some(now + Duration::from_millis(rest));
         self.rest = rest as f64;
@@ -177,8 +191,14 @@ impl Profile {
     fn fresh(&self, now: Instant) -> bool {
         self.seen
             .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(180))
-            && self.free > 0
-            && self.ram > 0
+            && self.margin > 0
+            && self.remaining_ms(now) > 0.
+    }
+    fn remaining_ms(&self, now: Instant) -> f64 {
+        self.remaining as f64
+            - self.seen.map_or(0., |t| {
+                now.saturating_duration_since(t).as_secs_f64() * 1000.
+            })
     }
     fn forecast(&self, n: u64, now: Instant, individual: bool) -> f64 {
         if n == 0 {
@@ -197,7 +217,8 @@ impl Profile {
         let med = median(&self.samples);
         let mad = median(&self.samples.iter().map(|x| (x - med).abs()).collect());
         json!({"warm":self.fresh(now),"median_ms":med,"mad_ms":mad,"ewma_ms":self.cost,"observations":self.total,
-         "outliers":self.outliers,"slow":self.delayed,"ready_in_ms":self.wait(now),"rest_ms":self.rest,
+         "remaining_ms":self.remaining_ms(now).max(0.),"headroom_bytes":self.margin,
+         "gpu_target_pct":self.target,"outliers":self.outliers,"slow":self.delayed,"ready_in_ms":self.wait(now),"rest_ms":self.rest,
          "service_overhead_ms":self.overhead,"free_bytes":self.free,"ram":self.ram,
          "rate":(self.cost>0.).then(||8000./self.cost),"effective":(self.cost>0.).then(||8000./(self.cost+self.overhead+self.wait(now)))})
     }
@@ -237,7 +258,8 @@ impl Scheduler {
     pub fn choose(&self, c: Recipe, now: Instant) -> io::Result<([u64; 3], Value)> {
         let mut selected = c.pilot();
         let mut best = [None::<(f64, [u64; 3])>; 8];
-        if c.variable() && self.profiles[0].fresh(now) {
+        if c.variable() && self.profiles[0].seen.is_some() {
+            ensure(self.profiles[0].fresh(now), "expired coordinator profile")?;
             for a in 1..=3 * c.k {
                 for b in 0..=3 * c.k - a {
                     let choice = [a, b, 3 * c.k - a - b];
@@ -253,7 +275,9 @@ impl Scheduler {
                             continue;
                         }
                         let p = &self.profiles[i];
-                        if !p.fresh(now) {
+                        if !p.fresh(now)
+                            || p.forecast(n, now, true) + self.commit_ms >= p.remaining_ms(now)
+                        {
                             eligible = false;
                             break;
                         }
@@ -271,7 +295,7 @@ impl Scheduler {
             }
             if let Some((_, x)) = best.iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0)) {
                 selected = *x
-            } else if c.auto() {
+            } else {
                 return Err(reject("no eligible schedule"));
             }
         }
@@ -299,7 +323,7 @@ mod tests {
         }
     }
     fn active(ms: u64, rest: u64) -> Value {
-        json!({"service_us":ms*1000,"returned_us":ms*1000,"step":4,"_sample":{"stage_us":[0,0,0,ms*1000],"free_bytes":3000000000u64,"ram_available":4000000000u64,"payload":{"active_ms":ms},"rest_ms":rest}})
+        json!({"service_us":ms*1000,"returned_us":ms*1000,"step":4,"_sample":{"budget":{"wall_ms":4000000,"ram_floor":2000000000,"memory_floor":1500000000,"gpu_target_pct":10},"stage_us":[0,0,0,ms*1000],"free_bytes":3000000000u64,"ram_available":4000000000u64,"payload":{"active_ms":ms},"rest_ms":rest}})
     }
     #[test]
     fn integer_clocks_and_participation() {
@@ -322,10 +346,22 @@ mod tests {
         );
         let bounded = s.choose(all, start + Duration::from_secs(2)).unwrap().0;
         assert!(bounded[1] > 0 && bounded[2] > 0);
-        assert_eq!(
-            s.choose(all, start + Duration::from_secs(200)).unwrap().0,
-            [4; 3]
-        );
+        assert!(s.choose(all, start + Duration::from_secs(200)).is_err());
+    }
+    #[test]
+    fn budget_exhaustion_and_no_memory_prohibit_a_new_assignment() {
+        let now = Instant::now();
+        let mut s = Scheduler::default();
+        let a = active(160, 0);
+        let mut b = active(160, 0);
+        b["_sample"]["budget"]["wall_ms"] = json!(2);
+        s.update(&[a.clone(), b], now, 2, 1.).unwrap();
+        assert_eq!(s.choose(recipe('H', 2), now).unwrap().0, [12, 0, 0]);
+        assert!(s.choose(recipe('E', 2), now).is_err());
+        let mut stopped = a;
+        stopped["_sample"]["free_bytes"] = json!(1);
+        s.update(&[stopped], now, 1, 1.).unwrap();
+        assert!(s.choose(recipe('H', 2), now).is_err());
     }
     #[test]
     fn long_tail_does_not_replace_calibration() {

@@ -423,6 +423,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             &[
                 if cohort_mode && role == "evaluate" && cfg.holdout {
                     "blind"
+                } else if cfg.job.task == "cohort-1" && cfg.job.prompt == "perf-P-4" {
+                    "profile"
                 } else if cohort_mode && cfg.job.prompt == "ns-042" {
                     "ns"
                 } else {

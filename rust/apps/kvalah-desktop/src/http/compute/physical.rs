@@ -258,13 +258,22 @@ impl Monitor {
             );
             // Time spent awaiting another device counts towards the required idle interval.
             allowed = Instant::now() + rest;
+            let remaining = self.governor.remaining_wall_ms();
+            let policy = self.governor.policy();
+            let gpu_floor = if cfg!(windows) {
+                (policy.min_free_vram_gib * 1073741824.).ceil() as u64
+            } else {
+                policy.ram_reserve_bytes()
+            };
+            let budget = json!({"wall_ms":remaining,"ram_floor":policy.ram_reserve_bytes(),
+                "memory_floor":gpu_floor,"gpu_target_pct":policy.gpu_target_pct});
             #[cfg(windows)]
             let reading = self.sample()?;
             #[cfg(windows)]
             let receipt = serde_json::to_vec(&json!({"session":session,"payload":res,
                 "temperature_c":reading.temperature_c,"free_bytes":reading.free_bytes,
                 "utilization_pct":reading.utilization_pct,"ram_available":windows_preflight::host_sensors().map_err(|_|invalid())?.ram_available_bytes,
-                "stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?;
+                "budget":budget,"stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?;
             #[cfg(not(windows))]
             let receipt = {
                 let hw = super::mlx_preflight::Memory::sample()
@@ -272,7 +281,7 @@ impl Monitor {
                     .map_err(|_| invalid())?;
                 serde_json::to_vec(&json!({"session":session,"payload":res,"unified":true,
                 "free_bytes":hw.ram_available_bytes,"ram_available":hw.ram_available_bytes,
-                "stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
+                "budget":budget,"stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
             };
             let mut out = io::stdout().lock();
             writeln!(
@@ -367,7 +376,7 @@ fn run_stage(
     };
     let code = if plan
         .first()
-        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind"))
+        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind" | "profile"))
     {
         COHORT
     } else {
