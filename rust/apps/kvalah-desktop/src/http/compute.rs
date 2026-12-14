@@ -488,8 +488,11 @@ fn apply_preset(policy: &mut Policy, id: &str) -> Option<()> {
     };
     policy.cpu_target_pct = percent;
     policy.gpu_target_pct = percent;
-    policy.daily_hours = 4.0;
-    policy.profile = profile;
+    policy.profile = if policy.daily_hours > 12.0 {
+        GovernorProfile::Full
+    } else {
+        profile
+    };
     Some(())
 }
 
@@ -497,6 +500,8 @@ fn active_preset(policy: &Policy) -> Option<&'static str> {
     ["gentle", "balanced", "productive"].into_iter().find(|id| {
         let mut canonical = Policy {
             revision: policy.revision,
+            daily_hours: policy.daily_hours,
+            extended_hours: policy.extended_hours,
             ..host::platform_default_policy()
         };
         apply_preset(&mut canonical, id).expect("known preset");
@@ -2137,6 +2142,56 @@ fn worker_view(state: &Inner) -> Value {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn daily_hours_are_independent_of_resource_preset() {
+        let default = host::platform_default_policy();
+        assert_eq!(
+            (
+                default.daily_hours,
+                default.cpu_target_pct,
+                default.gpu_target_pct
+            ),
+            (4.0, 10, 10)
+        );
+        let req = json!({"revision":0,"policy":{"daily_hours":24.0,"profile":"full",
+            "extended_hours":true,"cpu_target_pct":15,"gpu_target_pct":25}});
+        let custom = next_policy(&default, "policy", &req).unwrap();
+        assert!(next_policy(&custom, "policy", &req).is_err());
+        let balanced = next_policy(
+            &custom,
+            "policy/preset",
+            &json!({"revision":1,"id":"balanced"}),
+        )
+        .unwrap();
+        assert_eq!(active_preset(&balanced), Some("balanced"));
+        assert_eq!(
+            balanced,
+            Policy {
+                revision: 2,
+                cpu_target_pct: 25,
+                ..custom
+            }
+        );
+        let lower = next_policy(
+            &balanced,
+            "policy",
+            &json!({"revision":2,
+            "policy":{"daily_hours":3.5,"profile":"custom","extended_hours":false}}),
+        )
+        .unwrap();
+        assert_eq!(
+            lower,
+            Policy {
+                revision: 3,
+                gpu_target_pct: 25,
+                cpu_target_pct: 25,
+                daily_hours: 3.5,
+                profile: GovernorProfile::Custom,
+                ..default
+            }
+        );
+    }
 
     #[test]
     fn policy_keeps_shared_default_and_changes_storage_reserve_only_explicitly() {

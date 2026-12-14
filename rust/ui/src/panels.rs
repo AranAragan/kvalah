@@ -1,3 +1,4 @@
+mod compute_limits;
 mod managed_gguf;
 mod native_offload;
 mod peer_connections;
@@ -177,7 +178,10 @@ fn RegisteredWorker(show_controls: bool) -> Element {
             if generation == *command_generation.peek() {
                 if state.session.peek().epoch == epoch {
                     action_error.set(change.err().map(|error| {
-                        if error.is("PROFILE_CONTROL_CHANGED")
+                        if error.is("NATIVE_COMPUTE_REQUIRES_STOP") {
+                            "Сначала остановите вычисления и подготовку модели."
+                        } else if error.is("STALE")
+                            || error.is("PROFILE_CONTROL_CHANGED")
                             || error.is("PROFILE_CONSENT_CHANGED")
                         {
                             "Состояние Worker обновилось. Проверьте настройки и повторите действие."
@@ -221,6 +225,16 @@ fn RegisteredWorker(show_controls: bool) -> Element {
                 }
             }
             if let Some(value)=snapshot.as_ref() && value["feature_enabled"] == true {
+                if show_controls && let Some(limits) = compute_limits::Limits::read(&value["policy"]) {
+                    compute_limits::Editor {
+                        key: "{value[\"control_binding\"][\"epoch\"]}-{limits.revision}",
+                        limits, disabled,
+                        on_save: {
+                            let binding=value["control_binding"].clone();
+                            move |patch| update("policy",patch,Some(binding.clone()))
+                        }
+                    }
+                }
                 article {class:"card",
                     h3 {"Доступные роли"}
                     dl {class:"role-list",
