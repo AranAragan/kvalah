@@ -146,10 +146,15 @@ impl Drop for Stage {
 struct Local<'a> {
     path: &'a Path,
     stage: Option<Stage>,
+    enrollment: &'a [u8],
 }
 impl Node for Local<'_> {
     fn call(&mut self, req: Value) -> io::Result<Value> {
         enabled(self.path)?;
+        let directory = Directory::open(self.path).map_err(io::Error::other)?;
+        if required(&directory, "pair.json")? != self.enrollment {
+            return Err(io::Error::other("enrollment changed"));
+        }
         let req_op = req["op"].clone();
         match req["op"].as_str().ok_or_else(invalid)? {
             "start" if self.stage.is_none() => {
@@ -389,7 +394,11 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     }
     let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
     lock.try_lock().map_err(io::Error::other)?;
-    let mut local = Local { path, stage: None };
+    let mut local = Local {
+        path,
+        stage: None,
+        enrollment: &record,
+    };
     if evaluating {
         let prior = d
             .read("result.json", 1 << 20)

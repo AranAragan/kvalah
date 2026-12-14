@@ -216,6 +216,36 @@ fn worker(
     Ok(json!({"contract":contract,"worker":idx,"tls_bytes":link.traffic()}))
 }
 
+// Each host enforces its own duty cycle. In multi-device runs, releasing the
+// next batch immediately would cause the fastest host to finish before the
+// slowest host can even start. Delay release until all have rested. The local
+// monitor still checks live policy, authority and revocation at dispatch.
+fn release_after(replies: &[Value], count: usize) -> io::Result<Instant> {
+    let delay = if count == 1 {
+        0
+    } else {
+        let mut max = 0;
+        for reply in replies {
+            let ms = num(&reply["_sample"], "rest_ms")?;
+            ensure(ms <= 110_000, "rest exceeds peer deadline")?;
+            max = max.max(ms);
+        }
+        max
+    };
+    Ok(Instant::now() + std::time::Duration::from_millis(delay))
+}
+fn await_release(dir: &Path, at: Instant) -> io::Result<()> {
+    let revoked = dir.join("revoked");
+    loop {
+        ensure(!revoked.try_exists()?, "cancelled before release")?;
+        let remaining = at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+    }
+}
+
 fn together(local: &mut dyn Node, links: &mut [Link], qs: &[Value]) -> io::Result<Vec<Value>> {
     std::thread::scope(|scope| {
         let threads = links
@@ -267,11 +297,14 @@ pub fn run(
     for (i, item) in devices.iter().enumerate() {
         check_start(item, i)?;
     }
+    let mut next = release_after(&devices, n)?;
     let mut db = Journal::open(&dir.join("cohort.sqlite"))?;
     let mut runs = vec![];
     for seed in job.seed..job.seed + job.limit {
         let q = probe(seed);
+        await_release(dir, next)?;
         let refs = together(local, &mut links, &vec![q.clone(); n])?;
+        next = release_after(&refs, n)?;
         let checks = refs
             .iter()
             .map(|x| parity(&refs[0], x, &q))
@@ -300,7 +333,9 @@ pub fn run(
                     "dispatch",
                     &json!({"seed":seed,"round":r,"parent":parent}),
                 )?;
+                await_release(dir, next)?;
                 let mut answers = together(local, &mut links, &qs)?;
+                next = release_after(&answers, n)?;
                 let parts = answers
                     .iter()
                     .zip(&qs)
@@ -434,6 +469,15 @@ pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_waits_for_the_longest_rest_and_rejects_unbounded_delays() {
+        let sample = |ms| json!({"_sample":{"rest_ms":ms}});
+        let start = Instant::now();
+        let next = release_after(&[sample(5), sample(20), sample(8)], 3).unwrap();
+        assert!(next.duration_since(start) >= std::time::Duration::from_millis(20));
+        assert!(release_after(&[sample(110001)], 3).is_err());
+        assert!(release_after(&[Value::Null], 3).is_err());
+    }
     #[test]
     fn quorum_requires_three_bounded_tensors() {
         let a = vec![0; SIZE];
