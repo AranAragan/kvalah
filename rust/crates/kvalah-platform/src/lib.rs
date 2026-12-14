@@ -19,6 +19,8 @@ pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
 mod activity;
 mod memory;
+#[cfg(target_os = "macos")]
+pub use activity::background_thermal_ready;
 pub use activity::{HostActivity, Observation, game_supported, host_activity};
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]

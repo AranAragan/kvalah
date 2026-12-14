@@ -15,3 +15,5 @@ kvalah-desktop <lab-profile> --lab-limits
 ```
 
 With revision 1, use `--lab-limits 1 4 10 10` to restore the default numeric limits. Apply separately on each lab host while quiescent. Never replace an authority or edit its ledger. An active or unconfirmed owner blocks updates. If settings are malformed the worker fails closed. Jobs cannot set these fields or change memory, temperature, activity or power checks. Check the signed budget on each physical receipt. Older builds do not read this setting. Desktop user settings are independent of this lab override.
+
+On Apple Silicon, Desktop polls the [system thermal state](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.property). This is a categorical sensor. Only a nominal reading permits background work. Unknown, fair, serious and critical readings block dispatch. The signed stage receipt records the state checked before returning the result. Windows physical stages retain their numerical temperature limit and hysteresis.

@@ -299,7 +299,11 @@ impl Monitor {
                 let hw = super::mlx_preflight::Memory::sample()
                     .and_then(|s| s.for_stage(self.governor.policy(), false))
                     .map_err(|_| invalid())?;
+                if hw.thermal_severe {
+                    return Err(io::Error::other("Governor ThermalState"));
+                }
                 serde_json::to_vec(&json!({"session":session,"payload":res,"unified":true,
+                "thermal_state":"nominal",
                 "free_bytes":hw.ram_available_bytes,"ram_available":hw.ram_available_bytes,
                 "budget":budget,"stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
             };

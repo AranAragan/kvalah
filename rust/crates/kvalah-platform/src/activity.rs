@@ -94,9 +94,34 @@ pub fn host_activity() -> HostActivity {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn thermal_ready(code: i32) -> bool {
+    code == 0
+}
+
+/// Poll on each admission and monitoring tick, including in the headless
+/// worker which does not depend on a graphical notification loop.
+#[cfg(target_os = "macos")]
+pub fn background_thermal_ready() -> bool {
+    unsafe extern "C" {
+        fn kvalah_thermal_state() -> std::ffi::c_int;
+    }
+    // SAFETY: the linked Foundation bridge takes no pointers, owns its
+    // autorelease pool and returns only a scalar. Unknown values fail closed.
+    thermal_ready(unsafe { kvalah_thermal_state() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_work_requires_nominal_thermal_state() {
+        assert!(thermal_ready(0));
+        for code in [-1, 1, 2, 3, 4] {
+            assert!(!thermal_ready(code));
+        }
+    }
 
     #[test]
     fn false_and_unknown_are_distinct_and_samples_expire() {
