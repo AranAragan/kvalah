@@ -78,7 +78,11 @@ A separate Transformers evaluator scores greedy output, including EOS, on
 240 validation cases, 512 test cases and 112 controls. It checks all eight
 adapter tensors, unloads the in-memory PEFT adapter, reloads from disk and
 regenerates each answer. Repeated evaluation uses a fresh export directory.
-The primary comparison is against the frozen base on a synthetic routing task.
+The evaluator batches equal-length prompts with no padding, checks all raw
+logits for finiteness, rejects missing or repeated case IDs and restores
+the original case order. It also probes one left-padded validation batch
+for numerical diagnostics. Probe outputs never enter the scores. The
+primary comparison is against the frozen base on a synthetic routing task.
 The paired bootstrap clusters the 512 cases by 32 symptoms within classes
 and shares resamples across seeds. This measures case variation with those
 seeds fixed. The score gate also checks class coverage, answer format, exact

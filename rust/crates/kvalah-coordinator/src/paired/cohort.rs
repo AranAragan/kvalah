@@ -384,28 +384,52 @@ pub fn run(
     )
 }
 
+fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::Result<()> {
+    let indexes = reply["indices"]
+        .as_array()
+        .ok_or_else(|| reject("response indices"))?;
+    let batch = reply["answers"]
+        .as_array()
+        .ok_or_else(|| reject("generation"))?;
+    ensure(
+        reply["offset"] == offset
+            && reply["finite"] == true
+            && indexes.len() == batch.len()
+            && batch.len() == 64.min(2016 - offset),
+        "incomplete or non-finite generation",
+    )?;
+    for (row, index) in batch.iter().zip(indexes) {
+        let pos = index
+            .as_u64()
+            .and_then(|x| x.checked_sub(1152))
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(|| reject("invalid row"))?;
+        let dest = results
+            .get_mut(pos)
+            .ok_or_else(|| reject("row outside evaluation"))?;
+        ensure(
+            dest.is_null()
+                && row.as_array().is_some_and(|tokens| {
+                    (1..=4).contains(&tokens.len())
+                        && tokens.iter().enumerate().all(|(i, v)| {
+                            v.as_u64().is_some_and(|a| {
+                                a < 151936 && (a != 151645 || i + 1 == tokens.len())
+                            })
+                        })
+                }),
+            "duplicate or invalid answer",
+        )?;
+        *dest = row.clone();
+    }
+    Ok(())
+}
 fn grade(local: &mut dyn Node) -> io::Result<Vec<Value>> {
-    let mut results = vec![];
+    let mut results = vec![Value::Null; 864];
     for i in (1152..2016usize).step_by(64) {
         let reply = local.call(json!({"op":"score","offset":i}))?;
-        let batch = reply["answers"]
-            .as_array()
-            .ok_or_else(|| reject("generation"))?;
-        ensure(
-            reply["offset"] == i
-                && batch.len() == 64.min(2016 - i)
-                && batch.iter().all(|row| {
-                    row.as_array().is_some_and(|tokens| {
-                        (1..=4).contains(&tokens.len())
-                            && tokens
-                                .iter()
-                                .all(|v| v.as_u64().is_some_and(|a| a < 151936))
-                    })
-                }),
-            "generation length",
-        )?;
-        results.extend_from_slice(batch);
+        collect_answers(&mut results, &reply, i)?;
     }
+    ensure(results.iter().all(Value::is_array), "missing answer")?;
     Ok(results)
 }
 pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> io::Result<Value> {
@@ -463,7 +487,7 @@ pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> 
         "evaluation exit",
     )?;
     Ok(
-        json!({"dataset":DATA,"targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
+        json!({"dataset":DATA,"padding_diagnostic":start["padding"],"evaluator":"equal-length-fp16-v1","targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
     )
 }
 #[cfg(test)]
@@ -477,6 +501,24 @@ mod tests {
         assert!(next.duration_since(start) >= std::time::Duration::from_millis(20));
         assert!(release_after(&[sample(110001)], 3).is_err());
         assert!(release_after(&[Value::Null], 3).is_err());
+    }
+    #[test]
+    fn scoring_restores_prompt_order_and_fails_on_missing_or_non_finite_rows() {
+        let i = (1984..2016).rev().collect::<Vec<_>>();
+        let answers = i.iter().map(|v| vec![*v, 151645]).collect::<Vec<_>>();
+        let good = json!({"offset":1984,"indices":i,"answers":answers,"finite":true});
+        let mut result = vec![Value::Null; 864];
+        collect_answers(&mut result, &good, 1984).unwrap();
+        assert_eq!(result[863], json!([2015, 151645]));
+        assert!(collect_answers(&mut result, &good, 1984).is_err());
+        for bad in [json!(1984), json!(2016), json!(1151)] {
+            let mut r = good.clone();
+            r["indices"][0] = bad;
+            assert!(collect_answers(&mut vec![Value::Null; 864], &r, 1984).is_err());
+        }
+        let mut bad = good;
+        bad["finite"] = json!(false);
+        assert!(collect_answers(&mut vec![Value::Null; 864], &bad, 1984).is_err());
     }
     #[test]
     fn quorum_requires_three_bounded_tensors() {

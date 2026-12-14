@@ -292,28 +292,51 @@ def attach(q):
                 file=sha((folder/"adapter_model.safetensors").read_bytes()))
 
 
+def generate(ids, mask, diagnostic=False):
+    with xp.inference_mode():
+        out = model.generate(input_ids=tensor(ids), attention_mask=tensor(mask),
+                             max_new_tokens=1 if diagnostic else 4, do_sample=False, num_beams=1,
+                             output_logits=True, return_dict_in_generate=True,
+                             pad_token_id=151643, eos_token_id=151645)
+    finite = xp.stack([xp.isfinite(x).all(-1) for x in out.logits]).all(0)
+    return cpu(out.sequences[:, ids.shape[1]:]).tolist(), cpu(finite).tolist()
+
+
+def padding_probe():
+    # Reproduce the old left-padded first validation batch for diagnostics.
+    # Never use these answers in the score or select a precision by label.
+    prompts = [x for x, _ in rows[1152:1184]]
+    n = max(map(len, prompts))
+    ids = np.full((32, n), 151643, dtype="int64")
+    mask = np.zeros_like(ids)
+    for i, prompt in enumerate(prompts):
+        ids[i, -len(prompt):] = prompt
+        mask[i, -len(prompt):] = 1
+    predictions, finite = generate(ids, mask, True)
+    return dict(nonfinite=[i for i, ok in enumerate(finite) if not ok],
+                zero=[i for i, t in enumerate(predictions) if t == [0]])
+
+
 def grade(q):
-    # Unrestricted vocabulary, greedy generation. Never supply a reference answer.
+    # Group by prompt length only. No left padding, token constraints, label
+    # access or replacement of a generated answer, even on a numerical error.
     begin = q["offset"]
     check(1152 <= begin < len(rows))
+    order = sorted(range(1152, len(rows)), key=lambda i: len(rows[i][0]))
+    indices = order[begin-1152:begin-1152+64]
     answers = []
-    for start in range(begin, min(begin+64, len(rows)), 32):
-        prompts = [x for x, _ in rows[start:start+32]]
-        n = max(map(len, prompts))
-        ids = np.full((len(prompts), n), 151643, dtype="int64")
-        mask = np.zeros_like(ids)
-        for i, prompt in enumerate(prompts):
-            ids[i, -len(prompt):] = prompt
-            mask[i, -len(prompt):] = 1
-        with xp.inference_mode():
-            output = model.generate(input_ids=tensor(ids), attention_mask=tensor(mask),
-                                    max_new_tokens=4, do_sample=False, num_beams=1,
-                                    pad_token_id=151643, eos_token_id=151645)
-        for row in cpu(output[:, n:]).tolist():
+    while len(answers) < len(indices):
+        selected = indices[len(answers):len(answers)+32]
+        length = len(rows[selected[0]][0])
+        ids = np.array([rows[i][0] for i in selected if len(rows[i][0]) == length], dtype="int64")
+        generated, finite = generate(ids, np.ones_like(ids))
+        if not all(finite):
+            raise FloatingPointError("non-finite logit in unpadded evaluation")
+        for row in generated:
             if 151645 in row:
                 row = row[:row.index(151645)+1]
             answers.append(row)
-    return dict(offset=begin, answers=answers)
+    return dict(offset=begin, answers=answers, indices=indices, finite=True)
 
 
 def emit(seq, obj):
@@ -342,7 +365,8 @@ else:
     model.requires_grad_(False)
     model.eval()
     active, exported = False, None
-emit(0, dict(dataset=dataset, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
+    diagnostic = padding_probe()
+emit(0, dict(dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
              ids=digest(rows), device=device, backend="MLX" if apple else "CUDA",
              runtime=xp.__version__, targets=[y for _, y in rows[1152:]] if role == "evaluate" else []))
 for seq, line in enumerate(sys.stdin, 1):
