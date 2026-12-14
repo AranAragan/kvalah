@@ -6,18 +6,18 @@ const N: usize = 896 * 4;
 fn sql(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
-struct Journal {
+pub(super) struct Journal {
     db: Connection,
 }
 impl Journal {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
         let db = Connection::open(path).map_err(sql)?;
         db.execute_batch("PRAGMA synchronous=FULL;
    CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, operation TEXT NOT NULL, phase TEXT NOT NULL, details BLOB NOT NULL);
    CREATE TABLE IF NOT EXISTS committed (operation TEXT PRIMARY KEY, parent TEXT NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL);").map_err(sql)?;
         Ok(Self { db })
     }
-    fn state(&self, id: &str, phase: &str, details: &Value) -> io::Result<()> {
+    pub(super) fn state(&self, id: &str, phase: &str, details: &Value) -> io::Result<()> {
         self.db
             .execute(
                 "INSERT INTO events(operation,phase,details) VALUES(?,?,?)",
@@ -26,7 +26,7 @@ impl Journal {
             .map_err(sql)?;
         Ok(())
     }
-    fn read(&self, id: &str, parent: &str) -> io::Result<Option<Value>> {
+    pub(super) fn read(&self, id: &str, parent: &str) -> io::Result<Option<Value>> {
         let row = self
             .db
             .query_row(
@@ -54,7 +54,7 @@ impl Journal {
             Ok(None)
         }
     }
-    fn commit(&mut self, id: &str, parent: &str, v: &Value) -> io::Result<()> {
+    pub(super) fn commit(&mut self, id: &str, parent: &str, v: &Value) -> io::Result<()> {
         ensure(
             v["operation"] == id && v["parent"] == parent,
             "foreign commit",

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io, path::Path, time::Instant};
 mod bulk;
+pub mod cohort;
 mod link;
 mod placement;
 mod rounds;
@@ -69,6 +70,7 @@ pub struct Job {
 impl Job {
     pub fn model(&self) -> &'static str {
         match self.task.as_str() {
+            "cohort-1" | "cohort-2" | "cohort-3" => "cohort",
             "generate" => "ministral",
             "quality" | "local-quality" => "routing",
             _ => "qwen",
@@ -87,8 +89,13 @@ impl Job {
                     | "local-quality"
                     | "reason"
                     | "bulk"
-            ) && (39017..=39019).contains(&self.seed)
-                && (self.seed == 39017 || self.model() == "routing")
+                    | "cohort-1"
+                    | "cohort-2"
+                    | "cohort-3"
+            ) && (self.model() != "cohort"
+                || self.seed.saturating_add(self.limit) <= 39020 && self.limit <= 3)
+                && (39017..=39019).contains(&self.seed)
+                && (self.seed == 39017 || matches!(self.model(), "routing" | "cohort"))
                 && self.generation > 0
                 && (1..=64).contains(&self.limit)
                 && (1..=48).contains(&self.experiment.len())
@@ -109,7 +116,10 @@ impl Job {
         }
     }
     pub fn single(&self) -> bool {
-        matches!(self.task.as_str(), "single" | "local-quality" | "reason")
+        matches!(
+            self.task.as_str(),
+            "single" | "local-quality" | "reason" | "cohort-1"
+        )
     }
 }
 pub trait Node: Send {
@@ -124,6 +134,7 @@ pub fn run(
     connection: Option<(Pair, bool)>,
 ) -> io::Result<Value> {
     job.validate()?;
+    ensure(job.model() != "cohort", "cohort contract required")?;
     let start = Instant::now();
     let model = if job.model() == "ministral" {
         MINISTRAL

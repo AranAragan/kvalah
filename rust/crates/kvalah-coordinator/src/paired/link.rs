@@ -87,11 +87,11 @@ impl Link {
         self.seq += 1;
         Ok(())
     }
-    fn send(&mut self, mut msg: Value) -> io::Result<()> {
+    pub(super) fn send(&mut self, mut msg: Value) -> io::Result<()> {
         self.check()?;
         let mut body = vec![];
         let mut field = "";
-        for k in ["hidden", "logits", "b", "chunk"] {
+        for k in ["hidden", "logits", "b", "chunk", "delta"] {
             if msg.get(k).is_some_and(|v| !v.is_null()) {
                 ensure(field.is_empty(), "ambiguous payload")?;
                 body = decode(&msg[k])?;
@@ -102,6 +102,7 @@ impl Link {
         let (dtype, shape) = match field {
             "hidden" => ("fp16", json!([1, num(&msg, "count")?, num(&msg, "width")?])),
             "logits" => ("fp32", json!([body.len() / 4])),
+            "delta" => ("fp32", json!([4, 896, 8])),
             "b" => ("fp32", json!([896, 4])),
             _ => ("bytes", json!([body.len()])),
         };
@@ -124,7 +125,7 @@ impl Link {
         self.socket.flush()?;
         self.log(&key, sig.as_ref(), &raw)
     }
-    fn receive(&mut self) -> io::Result<Value> {
+    pub(super) fn receive(&mut self) -> io::Result<Value> {
         self.check()?;
         let mut header = [0; 12];
         self.socket.read_exact(&mut header)?;
@@ -155,7 +156,7 @@ impl Link {
         let mut msg = v["message"].take();
         ensure(
             msg.is_object()
-                && ["hidden", "logits", "b", "chunk"]
+                && ["hidden", "logits", "b", "chunk", "delta"]
                     .iter()
                     .all(|k| msg[*k].is_null()),
             "ambiguous encoding",
@@ -180,6 +181,10 @@ impl Link {
                     && v["shape"] == json!([n / 4])
                     && v["dtype"] == "fp32",
                 "logit shape",
+            )?,
+            "delta" => ensure(
+                n == 4 * 896 * 8 * 4 && v["shape"] == json!([4, 896, 8]) && v["dtype"] == "fp32",
+                "cohort shape",
             )?,
             "b" => ensure(
                 n == 896 * 4 * 4 && v["shape"] == json!([896, 4]) && v["dtype"] == "fp32",
