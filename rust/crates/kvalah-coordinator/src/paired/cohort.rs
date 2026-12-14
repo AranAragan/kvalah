@@ -101,7 +101,7 @@ fn parity(reference: &Value, r: &Value, q: &Value) -> io::Result<Value> {
     let (cos, rel) = metric(floats(&base), floats(&g))?;
     let (step, dist) = metric(floats(&first), floats(&b))?;
     let logits = |v: &Value| -> io::Result<Vec<f64>> {
-        let values: Vec<f64> = serde_json::from_value(v["logits"].clone())?;
+        let values: Vec<f64> = serde_json::from_value(v["sample_logits"].clone())?;
         ensure(values.len() == 64, "logit sample")?;
         Ok(values)
     };

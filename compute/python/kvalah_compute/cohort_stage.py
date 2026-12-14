@@ -245,7 +245,7 @@ def train(q):
                   losses=losses, loss=sum(losses)/len(losses), step=len(losses),
                   start_ns=started, end_ns=time.time_ns(), delta=pack(b), child=sha(b.tobytes()))
     if probe:
-        record.update(grad=pack(grad), logits=logits, masks=digest([rows[i] for i in indexes[:8]]))
+        record.update(grad=pack(grad), sample_logits=logits, masks=digest([rows[i] for i in indexes[:8]]))
     return record
 
 def attach(q):
