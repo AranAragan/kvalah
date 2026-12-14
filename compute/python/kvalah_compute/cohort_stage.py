@@ -249,8 +249,6 @@ def train(q):
     return record
 
 def attach(q):
-    from peft import LoraConfig, PeftModel, get_peft_model
-    from safetensors.torch import save_file
     global model, active, exported
     b = unpack(q)
     seed, replay = q["seed"], q["op"] == "reload"
@@ -258,7 +256,7 @@ def attach(q):
     if active:
         model = model.unload()
         active = False
-    folder = work / ("peft-"+str(seed)+"-"+q["parent"][:16])
+    folder = work / ("peft-"+str(seed)+"-"+q["parent"][:16]+"-"+attempt)
     if replay:
         check(exported == (seed, q["parent"]))
         check(folder.is_dir() and not folder.is_symlink())
@@ -299,8 +297,8 @@ def grade(q):
     begin = q["offset"]
     check(1152 <= begin < len(rows))
     answers = []
-    for start in range(begin, min(begin+64, len(rows)), 16):
-        prompts = [x for x, _ in rows[start:start+16]]
+    for start in range(begin, min(begin+64, len(rows)), 32):
+        prompts = [x for x, _ in rows[start:start+32]]
         n = max(map(len, prompts))
         ids = np.full((len(prompts), n), 151643, dtype="int64")
         mask = np.zeros_like(ids)
@@ -330,9 +328,17 @@ if role == "train":
     W = load()
 else:
     check(not apple)
-    from transformers import Qwen2ForCausalLM
+    import secrets
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from safetensors.torch import save_file
+    from transformers import GenerationConfig, Qwen2ForCausalLM
+    attempt = secrets.token_hex(8)
     model = Qwen2ForCausalLM.from_pretrained(str(root), local_files_only=True, use_safetensors=True,
                                              dtype=xp.float16, attn_implementation="eager").to("cuda")
+    # Local generation_config.json may contain sampling, repetition penalties or
+    # other processors. Use the fixed unmodified greedy distribution for all arms.
+    model.generation_config = GenerationConfig(bos_token_id=151643, eos_token_id=151645,
+                                               pad_token_id=151643, do_sample=False)
     model.requires_grad_(False)
     model.eval()
     active, exported = False, None

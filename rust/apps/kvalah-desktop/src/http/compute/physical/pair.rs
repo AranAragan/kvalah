@@ -407,7 +407,10 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         let report: Value = serde_json::from_slice(&prior)?;
         d.replace("evaluation.json", b"null")
             .map_err(io::Error::other)?;
-        await_admission(path, &d, &cfg, &record)?;
+        let ready = await_admission(path, &d, &cfg, &record);
+        d.replace("admission.json", b"null")
+            .map_err(io::Error::other)?;
+        ready?;
         let result = paired::cohort::evaluate(path, &cfg.job, &mut local, &report)?;
         return d
             .replace("evaluation.json", &serde_json::to_vec(&result)?)
@@ -542,4 +545,30 @@ fn proof(path: &Path, dir: &Directory, cfg: &Enrollment) -> io::Result<Value> {
     }
     report["source_sha256"] = json!(hash);
     Ok(report)
+}
+
+#[cfg(all(test, windows))]
+mod cohort_tests {
+    use super::*;
+    #[test]
+    fn cohort_roster_rejects_duplicates_wrong_role_and_wrong_peer() {
+        let me = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let third = "c".repeat(64);
+        let mut cfg:Enrollment=serde_json::from_value(json!({
+ "job":{"task":"cohort-3","limit":3,"generation":1,"experiment":"enrol","seed":39017,"prompt":"bounded"},
+ "coordinator":true,"python":"local","model":"local","uuid":"local",
+ "worker":"127.0.0.1","endpoint":"127.0.0.1:15551","third":"127.0.0.1:15552","layer_us":1,"rendezvous":true,
+ "members":[me,peer,third],"pin":peer})).unwrap();
+        assert_eq!(member(&cfg, &me).unwrap(), 0);
+        assert!(member(&cfg, &peer).is_err());
+        cfg.members[2] = peer.clone();
+        assert!(member(&cfg, &me).is_err());
+        cfg.members[2] = third.clone();
+        cfg.pin = third;
+        assert!(member(&cfg, &me).is_err());
+        cfg.pin = peer;
+        cfg.third = None;
+        assert!(member(&cfg, &me).is_err());
+    }
 }
