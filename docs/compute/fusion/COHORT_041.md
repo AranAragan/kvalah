@@ -52,13 +52,17 @@ model. This is data parallel training and does not pool VRAM.
 5. After success run `kvalah-desktop <coordinator-profile> --cohort-eval`
    locally. Use `python scripts/lab/score_cohort.py <profile>/evaluation.json`
    with NumPy. Compare the three complete reports with identical targets
-   and baseline generation. Keep profile files, signed frames, device data,
+   and baseline generation. Reports from earlier padded evaluators must be
+   regenerated. The UI checks the evaluator, contract, seeds and adapter
+   digests before showing scores. Keep profile files, signed frames, device data,
    endpoint details and evidence outside Git.
 
 ## Checks and limits
 
 The coordinator checks all pins, model, tokenizer, token IDs, case order,
-seeded frozen factors, loss masks and the first update before training.
+seeded frozen factors, the first eight input and label pairs and the first
+update before training. The probe samples one batch and does not attest
+the runtime attention mask or every position in a full forward pass.
 Against slot 0, gradient cosine must reach 0.995 and relative L2 must stay
 at or below 0.10. Update cosine must reach 0.95 and relative L2 must stay
 at or below 0.32. The first 64 logits have a 0.02 relative L2 bound and the

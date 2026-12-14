@@ -405,8 +405,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .map_err(io::Error::other)?
             .ok_or_else(invalid)?;
         let report: Value = serde_json::from_slice(&prior)?;
-        d.replace("evaluation.json", b"null")
-            .map_err(io::Error::other)?;
+        for name in ["evaluation.json", "progress.json", "admission.json"] {
+            d.replace(name, b"null").map_err(io::Error::other)?;
+        }
         let ready = await_admission(path, &d, &cfg, &record);
         d.replace("admission.json", b"null")
             .map_err(io::Error::other)?;
@@ -421,6 +422,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     // Invalidate transient views under the single-session lock, before publishing
     // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.
     for file in [
+        "evaluation.json",
         "admission.json",
         "cohort.json",
         "progress.json",

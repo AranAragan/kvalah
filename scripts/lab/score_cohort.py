@@ -25,6 +25,7 @@ def check(ok, reason):
 
 
 def score(report):
+    check(report.get("evaluator") == "equal-length-fp16-v1", "re-evaluate with the unpadded evaluator")
     cases = benchmark()
     check(digest(cases) == DATA == report["dataset"], "wrong corpus")
     targets = report["targets"]

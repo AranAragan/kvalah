@@ -21,6 +21,42 @@ fn read(root: &Path, file: &str) -> Value {
         .and_then(|f| serde_json::from_reader(f.take(1024 * 1024)).ok())
         .unwrap_or_default()
 }
+fn matches_evaluation(result: &Value, scores: &Value) -> bool {
+    let (Some(expected), Some(runs)) = (
+        result["result"]["runs"].as_array(),
+        scores["runs"].as_array(),
+    ) else {
+        return false;
+    };
+    let complete = |rows: &Value| {
+        rows.as_array().is_some_and(|v| {
+            v.len() == 864
+                && v.iter().all(|row| {
+                    row.as_array().is_some_and(|ids| {
+                        (1..=4).contains(&ids.len())
+                            && ids.iter().all(|id| id.as_u64().is_some_and(|n| n < 151936))
+                    })
+                })
+        })
+    };
+    result["state"] == "completed"
+        && scores["evaluator"] == "equal-length-fp16-v1"
+        && scores["contract"].is_string()
+        && scores["contract"] == result["result"]["contract"]
+        && complete(&scores["targets"])
+        && complete(&scores["base"])
+        && !runs.is_empty()
+        && runs.len() == expected.len()
+        && runs.iter().zip(expected).all(|(run, trained)| {
+            run["seed"].is_u64()
+                && run["seed"] == trained["seed"]
+                && run["child"].is_string()
+                && run["child"] == trained["child"]
+                && complete(&run["generated"])
+                && complete(&run["reloaded"])
+                && run["exact_reload"] == (run["generated"] == run["reloaded"])
+        })
+}
 fn view(root: &Path) -> Value {
     let mut result = read(root, "result.json");
     if result.is_null() {
@@ -36,10 +72,7 @@ fn view(root: &Path) -> Value {
     let cohort = read(root, "cohort.json");
     let scores = read(root, "evaluation.json");
     let mut grades = Vec::new();
-    if result["state"] == "completed"
-        && scores["contract"].is_string()
-        && scores["contract"] == result["result"]["contract"]
-    {
+    if matches_evaluation(&result, &scores) {
         for run in scores["runs"].as_array().into_iter().flatten() {
             let exact = |field: &Value| {
                 (240usize..752)
@@ -385,10 +418,12 @@ pub fn Console() -> Element {
           for item in status["result"]["devices"].as_array().into_iter().flatten(){
             div{class:"pair-row",strong{{text(&item["backend"])}} span{{text(&item["device"])}}}
           }
+          if !running() {
           for item in value["grades"].as_array().into_iter().flatten(){
             div{class:"pair-row",span{"Seed "{text(&item["seed"])}}span{"Held out · base "{text(&item["base"])}" / 512 · trained "{text(&item["exact"])}" / 512"}span{"PEFT match "{text(&item["reload"])}}}
           }
           }
+         }
          }
          if training && !cohort{
           article{div{class:"pair-over","TRAINING   /   {task}"}h2{"Seed "{text(&job["seed"])}" · 2 shards"}
@@ -457,4 +492,36 @@ async fn start(index: usize, prompt: String) -> io::Result<bool> {
     input.write_all(prompt.as_bytes()).await?;
     drop(input);
     Ok(child.wait().await?.success())
+}
+
+#[cfg(test)]
+mod cohort_tests {
+    use super::*;
+
+    #[test]
+    fn hide_old_protocol_or_stale_weights_and_incomplete_scores() {
+        let rows = vec![vec![32, 151645]; 864];
+        let training = json!({"state":"completed","result":{"contract":"test",
+            "runs":[{"seed":7,"child":"adapter"}]}});
+        let scored = json!({"contract":"test","evaluator":"equal-length-fp16-v1",
+            "targets":rows, "base":rows, "runs":[{"seed":7,"child":"adapter",
+            "generated":rows,"reloaded":rows,"exact_reload":true}]});
+        assert!(matches_evaluation(&training, &scored));
+        for (field, wrong) in [
+            ("child", json!("other")),
+            ("seed", json!(8)),
+            ("generated", json!([])),
+            ("exact_reload", json!(false)),
+        ] {
+            let mut bad = scored.clone();
+            bad["runs"][0][field] = wrong;
+            assert!(!matches_evaluation(&training, &bad));
+        }
+        let mut bad = scored.clone();
+        bad["evaluator"] = Value::Null;
+        assert!(!matches_evaluation(&training, &bad));
+        let mut bad = scored;
+        bad["contract"] = json!("previous");
+        assert!(!matches_evaluation(&training, &bad));
+    }
 }

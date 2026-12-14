@@ -1,5 +1,6 @@
 //! Three fixed logical shards. Membership, roles and the numerical contract are
-//! enrolled on every host before a connection is made. Only model deltas travel.
+//! enrolled on every host before a connection is made. Workers exchange adapter updates,
+//! numerical probes and receipts. The frozen base stays on each host.
 use super::*;
 use rounds::Journal;
 
