@@ -94,6 +94,21 @@ struct Session {
     uses_service: bool,
 }
 
+// This event loop is the linearization point. A notification processed
+// before completion suppresses the response even when CPU work is complete.
+// A later notification cannot retract bytes already written to stdout.
+fn finish(pending: &mut HashMap<Id, Control>, id: Id, value: Value) -> Option<Value> {
+    pending
+        .remove(&id)
+        .filter(|c| !c.is_cancelled())
+        .map(|_| success(&id, value))
+}
+fn cancel(pending: &HashMap<Id, Control>, id: &Id) {
+    if let Some(control) = pending.get(id) {
+        control.cancel();
+    }
+}
+
 pub(crate) fn serve(settings: Settings) -> io::Result<()> {
     let Settings {
         workspace,
@@ -194,11 +209,7 @@ pub(crate) fn serve(settings: Settings) -> io::Result<()> {
     let outcome = loop {
         let response = match incoming.recv() {
             Ok(Event::Inbound(frame)) => session.frame(frame),
-            Ok(Event::Finished(id, value)) => session
-                .pending
-                .remove(&id)
-                .filter(|control| !control.is_cancelled())
-                .map(|_| success(&id, value)),
+            Ok(Event::Finished(id, value)) => finish(&mut session.pending, id, value),
             Ok(Event::InputClosed(result)) => break result,
             Err(_) => break Ok(()),
         };
@@ -261,9 +272,8 @@ impl Session {
         let Some(raw_id) = message.get("id") else {
             if method == "notifications/cancelled"
                 && let Some(id) = params.and_then(|p| p.get("requestId")).and_then(Id::parse)
-                && let Some(control) = self.pending.get(&id)
             {
-                control.cancel();
+                cancel(&self.pending, &id);
             }
             return None;
         };
@@ -524,6 +534,48 @@ fn read_frame(input: &mut impl BufRead) -> io::Result<Option<Frame>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_and_completion_linearize_in_dequeue_order() {
+        for cancel_first in [true, false] {
+            let id = Id::Number(138);
+            let other = Id::Text("138".into());
+            let mut pending = HashMap::from([
+                (id.clone(), Control::new(Duration::from_secs(10))),
+                (other.clone(), Control::new(Duration::from_secs(10))),
+            ]);
+            if cancel_first {
+                cancel(&pending, &id);
+                cancel(&pending, &id);
+            }
+            let reply = finish(&mut pending, id.clone(), json!(1));
+            if !cancel_first {
+                cancel(&pending, &id);
+            }
+            assert_eq!(reply.is_none(), cancel_first);
+            assert!(finish(&mut pending, id, json!(2)).is_none());
+            assert!(finish(&mut pending, other, json!(3)).is_some());
+        }
+    }
+
+    #[test]
+    fn completion_already_queued_still_obeys_a_prior_cancellation() {
+        let id = Id::Number(1);
+        let control = Control::new(Duration::from_secs(10));
+        let mut pending = HashMap::from([(id.clone(), control.clone())]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::scope(|s| {
+            let tx_id = id.clone();
+            s.spawn(move || {
+                tx.send((tx_id, json!("ready"))).unwrap();
+            });
+            let (finished, value) = rx.recv().unwrap();
+            cancel(&pending, &id);
+            assert!(control.is_cancelled());
+            assert!(finish(&mut pending, finished, value).is_none());
+            assert!(pending.is_empty());
+        })
+    }
 
     #[test]
     fn drops_an_oversized_frame_and_preserves_the_next_frame() {

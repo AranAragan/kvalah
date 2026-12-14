@@ -256,10 +256,10 @@ def concurrent_and_resources(native):
 def test_backpressure_and_queued_cancellation(native):
     slow = {"name":"kvalah_compute","arguments":{"op":"stats","glob":"many/**"}}
     fast = {"name":"kvalah_compute","arguments":{"op":"hash","paths":["notes.txt"]}}
-    active = native.send("tools/call",slow)
-    queued = [native.send("tools/call",fast) for _ in range(13)]
-    native.notify("notifications/cancelled", {"requestId":active})
-    native.notify("notifications/cancelled", {"requestId":queued[0]})
+    # Submit the burst together. If the sending process is descheduled after
+    # a flush, the service can legally complete before a later cancel arrives.
+    # Rust tests cover both dequeue orders with a deterministic barrier.
+    active, *queued = native.send_burst("tools/call", [slow] + [fast]*13, (0, 1))
     accepted = 0
     busy = 0
     for target in queued[1:]:
