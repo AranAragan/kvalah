@@ -3,6 +3,23 @@
 //! numerical probes and receipts. The frozen base stays on each host.
 use super::*;
 use rounds::Journal;
+mod barrier;
+mod schedule;
+use schedule::{Recipe, Scheduler};
+const NS_DATA: &str = "07fbfc91a68f730699c8d9d07f671383679e46470d1f825280ee38d76d33e353";
+const NS_IDS: &str = "c59cee0c7442c9936edd1ef85ad9977f1a69a8d2369e0dd1644b5ba2d1e77ab5";
+const BLIND: &str = "0567f522dd64aa22a1c26bc12fdf4a619f45ce06574531589dd27101f0df83af";
+const BLIND_IDS: &str = "06b4114738c248be73e36fb0090dbfa20f69005d43add36cbb813dce20abec89";
+const BLIND_TARGETS: &str = "4f227f025f4268b85a8be59e112783b62ed8037d3c94cab8bdeb565a148786f9";
+fn pins(recipe: Recipe, blind: bool) -> (&'static str, &'static str) {
+    if blind {
+        (BLIND, BLIND_IDS)
+    } else if recipe.symbolic {
+        (NS_DATA, NS_IDS)
+    } else {
+        (DATA, IDS)
+    }
+}
 
 const DATA: &str = "596c3d860b02205f3d8d0ebb16b925f77304f571100619041b57793ece39efe9";
 const IDS: &str = "e21f202a03a433594ce0a7d2581ad7ec5bc2de4b4d344440e4bd3ae114592571";
@@ -12,14 +29,14 @@ const A: [&str; 3] = [
     "028a998f308d3662ff41c1126db90e67c15788ba10288c9a8daa586815e0666a",
 ];
 const SIZE: usize = 4 * 896 * 8 * 4;
-const ROUNDS: u64 = 12;
-fn check_start(r: &Value, index: usize) -> io::Result<()> {
+fn check_start(r: &Value, index: usize, recipe: Recipe, blind: bool) -> io::Result<()> {
+    let (data, ids) = pins(recipe, blind);
     ensure(
-        r["dataset"] == DATA
+        r["dataset"] == data
             && r["model"] == QWEN
-            && r["ids"] == IDS
+            && r["ids"] == ids
             && r["tokenizer"] == "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
-            && r["backend"] == if index == 2 { "MLX" } else { "CUDA" }
+            && r["backend"] == if recipe.mlx(index) { "MLX" } else { "CUDA" }
             && !string(r, "device")?.is_empty(),
         "cohort model, dataset or backend",
     )
@@ -50,10 +67,20 @@ fn validate(r: &Value, q: &Value) -> io::Result<Vec<u8>> {
         .checked_sub(39017)
         .filter(|x| *x < 3)
         .ok_or_else(|| reject("seed"))?;
+    ensure(r.get("skipped").is_none(), "unexpected abstention")?;
     let probe = q["op"] == "probe";
-    let count = if probe { 1 } else { 4 };
-    let first = num(q, "round")? * 96 + num(q, "shard")?;
-    let index = (0..count * 8).map(|i| first + 3 * i).collect::<Vec<_>>();
+    let index = if probe {
+        (0..8u64).map(|i| 3 * i).collect::<Vec<_>>()
+    } else {
+        schedule::indices(
+            num(q, "k")?,
+            barrier::counts(q)?,
+            num(q, "shard")? as usize,
+            num(q, "round")?,
+        )?
+    };
+    let count = index.len() as u64 / 8;
+    ensure(count > 0, "empty shard")?;
     let b = tensor(&r["delta"])?;
     ensure(
         ["round", "shard", "seed", "parent"]
@@ -88,7 +115,7 @@ fn metric(a: impl Iterator<Item = f64>, b: impl Iterator<Item = f64>) -> io::Res
     ensure(cos.is_finite() && rel.is_finite(), "non-finite parity")?;
     Ok((cos, rel))
 }
-fn parity(reference: &Value, r: &Value, q: &Value) -> io::Result<Value> {
+fn parity(reference: &Value, r: &Value, q: &Value, symbolic: bool) -> io::Result<Value> {
     let b = validate(r, q)?;
     let first = validate(reference, q)?;
     let g = decode(&r["grad"])?;
@@ -96,7 +123,12 @@ fn parity(reference: &Value, r: &Value, q: &Value) -> io::Result<Value> {
     ensure(
         g.len() == SIZE
             && base.len() == SIZE
-            && r["masks"] == "247f4b807a252a4f4f67a19d03232b7a4e2119ee34b3918ddb98d8941bba8687",
+            && r["masks"]
+                == if symbolic {
+                    "4e71025bad17490f98301f8b3622812d9ba7fea1c315df5824fe143993fc23ef"
+                } else {
+                    "247f4b807a252a4f4f67a19d03232b7a4e2119ee34b3918ddb98d8941bba8687"
+                },
         "gradient or mask",
     )?;
     let (cos, rel) = metric(floats(&base), floats(&g))?;
@@ -151,6 +183,7 @@ fn worker(
     link: &mut Link,
     node: &mut dyn Node,
     contract: &str,
+    recipe: Recipe,
 ) -> io::Result<Value> {
     {
         let mut expected = |req: Value| -> io::Result<Value> {
@@ -159,7 +192,7 @@ fn worker(
             link.send(result.clone())?;
             Ok(result)
         };
-        check_start(&expected(start())?, idx)?;
+        check_start(&expected(start())?, idx, recipe, false)?;
     }
     for seed in job.seed..job.seed + job.limit {
         let q = probe(seed);
@@ -168,17 +201,33 @@ fn worker(
         validate(&res, &q)?;
         link.send(res)?;
         let mut parent = hash(&vec![0; SIZE]);
-        for r in 0..ROUNDS {
+        for r in 0..recipe.rounds() {
             let id = operation(contract, seed, r, &parent)?;
             let mut q = link.receive()?;
-            if q["op"] == "fit" {
+            if q["op"] == "fit" || q["op"] == "skip" {
                 ensure(
-                    q == fit(seed, r, idx, &parent, &q["delta"])
-                        && hash(&tensor(&q["delta"])?) == parent,
+                    !dir.join(format!("sealed-{id}.json")).try_exists()?,
+                    "round already sealed",
+                )?;
+                let x = barrier::counts(&q)?;
+                recipe.validate(x)?;
+                ensure(
+                    q == barrier::request(recipe, x, seed, r, idx, &parent, &q["delta"]),
                     "invalid parent or role",
                 )?;
-                let res = node.call(q.clone())?;
-                validate(&res, &q)?;
+                publish_once(
+                    dir,
+                    &format!("assignment-{id}.json"),
+                    &json!({"steps":x,"k":recipe.k,"parent":parent}),
+                )?;
+                let res = if x[idx] == 0 {
+                    barrier::skipped(&q)?
+                } else {
+                    ensure(hash(&tensor(&q["delta"])?) == parent, "wrong parent")?;
+                    let res = node.call(q.clone())?;
+                    validate(&res, &q)?;
+                    res
+                };
                 publish_once(
                     dir,
                     &format!("prepared-{id}-{}.json", string(&res, "child")?),
@@ -227,6 +276,14 @@ fn release_after(replies: &[Value], count: usize) -> io::Result<Instant> {
     } else {
         let mut max = 0;
         for reply in replies {
+            // dispatch authenticated the skip against the exact precommitted plan.
+            if reply["skipped"] == true
+                && reply["step"] == 0
+                && reply["tokens"] == 0
+                && reply["_sample"].is_null()
+            {
+                continue;
+            }
             let ms = num(&reply["_sample"], "rest_ms")?;
             ensure(ms <= 110_000, "rest exceeds peer deadline")?;
             max = max.max(ms);
@@ -280,8 +337,10 @@ pub fn run(
             && sockets.len() == if idx == 0 { n - 1 } else { 1 },
         "membership",
     )?;
-    let plan = json!({"version":"041-v1","job":job,"pins":members,"model":QWEN,"dataset":DATA,"ids":IDS,"frozen":A,
- "layers":[20,21,22,23],"parameter":"self_attn.o_proj","rank":8,"alpha":16,"lr":0.004,"steps":4,"batch":8,"rounds":ROUNDS,"shards":3});
+    let recipe = Recipe::parse(job, n)?;
+    let (data, ids) = pins(recipe, false);
+    let plan = json!({"version":"042-v1","job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
+ "layers":[20,21,22,23],"parameter":"self_attn.o_proj","rank":8,"alpha":16,"lr":0.004,"steps":recipe.k,"batch":8,"rounds":recipe.rounds(),"shards":3});
     let contract = digest(&plan)?;
     let mut links = sockets
         .into_iter()
@@ -292,23 +351,25 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     if idx != 0 {
-        return worker(dir, job, idx, &mut links[0], local, &contract);
+        return worker(dir, job, idx, &mut links[0], local, &contract, recipe);
     }
     let devices = together(local, &mut links, &vec![start(); n])?;
     for (i, item) in devices.iter().enumerate() {
-        check_start(item, i)?;
+        check_start(item, i, recipe, false)?;
     }
-    let mut next = release_after(&devices, n)?;
+    let rest = |items: &[Value]| release_after(items, if recipe.independent() { 1 } else { n });
+    let mut next = rest(&devices)?;
     let mut db = Journal::open(&dir.join("cohort.sqlite"))?;
     let mut runs = vec![];
     for seed in job.seed..job.seed + job.limit {
         let q = probe(seed);
         await_release(dir, next)?;
         let refs = together(local, &mut links, &vec![q.clone(); n])?;
-        next = release_after(&refs, n)?;
+        next = rest(&refs)?;
+        let mut scheduler = Scheduler::default();
         let checks = refs
             .iter()
-            .map(|x| parity(&refs[0], x, &q))
+            .map(|x| parity(&refs[0], x, &q, recipe.symbolic))
             .collect::<io::Result<Vec<_>>>()?;
         save(dir, &format!("parity-{seed}.json"), &json!(checks))?;
         ensure(
@@ -318,7 +379,7 @@ pub fn run(
         let mut delta = json!(STANDARD.encode(vec![0; SIZE]));
         let mut parent = hash(&vec![0; SIZE]);
         let mut rounds = vec![];
-        for r in 0..ROUNDS {
+        for r in 0..recipe.rounds() {
             let now = Instant::now();
             let id = operation(&contract, seed, r, &parent)?;
             let previous = db.read(&id, &parent)?;
@@ -326,36 +387,55 @@ pub fn run(
             let mut receipt = if let Some(saved) = previous {
                 saved
             } else {
+                let (_, forecast) = scheduler.choose(recipe, Instant::now())?;
+                let (x, allocation) = barrier::assignment(dir, &id, recipe, &forecast)?;
                 let qs = (0..3)
-                    .map(|i| fit(seed, r, i, &parent, &delta))
+                    .map(|i| barrier::request(recipe, x, seed, r, i, &parent, &delta))
                     .collect::<Vec<_>>();
+                let ready = now.elapsed().as_micros();
                 db.state(
                     &id,
                     "dispatch",
-                    &json!({"seed":seed,"round":r,"parent":parent}),
+                    &json!({"seed":seed,"round":r,"parent":parent,"allocation":allocation}),
                 )?;
+                let persisted = now.elapsed().as_micros();
                 await_release(dir, next)?;
-                let mut answers = together(local, &mut links, &qs)?;
-                next = release_after(&answers, n)?;
-                let parts = answers
-                    .iter()
-                    .zip(&qs)
-                    .map(|(v, q)| validate(v, q))
-                    .collect::<io::Result<Vec<_>>>()?;
-                let combined = merge(&parts)?;
+                let issued = now.elapsed().as_micros();
+                let (mut answers, parts) =
+                    barrier::dispatch(local, &mut links, &qs, recipe.overlap(), now)?;
+                let checked = now.elapsed().as_micros();
+                next = rest(&answers)?;
+                let combined = barrier::reduce(&parts, x)?;
+                let reduced = now.elapsed().as_micros();
                 for a in &mut answers {
                     a.as_object_mut()
                         .ok_or_else(|| reject("result"))?
                         .remove("delta");
                 }
-                let saved = json!({"operation":id,"seed":seed,"round":r,"parent":parent,"delta":STANDARD.encode(&combined),"child":hash(&combined),"shards":answers});
+                let saved = json!({"operation":id,"seed":seed,"round":r,"parent":parent,"delta":STANDARD.encode(&combined),"child":hash(&combined),"shards":answers,"allocation":allocation,"marks_us":[ready,persisted,issued,checked,reduced]});
                 ensure(!dir.join("revoked").try_exists()?, "revoked before commit")?;
+                let mut future = scheduler.clone();
+                future.update(
+                    saved["shards"]
+                        .as_array()
+                        .ok_or_else(|| reject("missing replies"))?,
+                    now,
+                    n,
+                    0.,
+                )?;
+                let committing = now.elapsed().as_micros();
                 db.commit(&id, &parent, &saved)?;
-                saved
+                let committed = now.elapsed().as_micros();
+                future.charge_commit((committed - committing) as f64 / 1000.);
+                scheduler = future;
+                let mut complete = saved;
+                complete["commit_us"] = json!([committing, committed]);
+                complete
             };
             delta = receipt["delta"].take();
             parent = hash(&tensor(&delta)?);
             ensure(receipt["child"] == parent, "checkpoint child")?;
+            let ack_start = now.elapsed().as_micros();
             for (i, l) in links.iter_mut().enumerate() {
                 let submitted = &receipt["shards"][i + 1]["child"];
                 let ack = l.call(
@@ -367,12 +447,14 @@ pub fn run(
                 )?;
                 db.state(&id, "ack", &ack)?;
             }
+            receipt["ack_us"] = json!([ack_start, now.elapsed().as_micros()]);
+            receipt["traffic"] = json!(links.iter().map(Link::traffic).collect::<Vec<_>>());
             receipt["replay"] = json!(replay);
             receipt["wall_ms"] = json!(now.elapsed().as_millis());
             save(
                 dir,
                 "cohort.json",
-                &json!({"seed":seed,"round":r+1,"devices":n,"child":parent,"replay":replay}),
+                &json!({"seed":seed,"round":r+1,"devices":n,"child":parent,"replay":replay,"rounds":recipe.rounds(),"allocation":receipt["allocation"],"ack_us":receipt["ack_us"]}),
             )?;
             rounds.push(receipt);
         }
@@ -386,6 +468,12 @@ pub fn run(
 }
 
 fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::Result<()> {
+    let (first, end) = match results.len() {
+        864 => (1152, 2016),
+        288 => (0, 288),
+        _ => return Err(reject("unsupported evaluation set")),
+    };
+    ensure((first..end).contains(&offset), "bad offset")?;
     let indexes = reply["indices"]
         .as_array()
         .ok_or_else(|| reject("response indices"))?;
@@ -396,13 +484,13 @@ fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::R
         reply["offset"] == offset
             && reply["finite"] == true
             && indexes.len() == batch.len()
-            && batch.len() == 64.min(2016 - offset),
+            && batch.len() == 64.min(end - offset),
         "incomplete or non-finite generation",
     )?;
     for (row, index) in batch.iter().zip(indexes) {
         let pos = index
             .as_u64()
-            .and_then(|x| x.checked_sub(1152))
+            .and_then(|x| x.checked_sub(first as u64))
             .and_then(|i| usize::try_from(i).ok())
             .ok_or_else(|| reject("invalid row"))?;
         let dest = results
@@ -424,16 +512,23 @@ fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::R
     }
     Ok(())
 }
-fn grade(local: &mut dyn Node) -> io::Result<Vec<Value>> {
-    let mut results = vec![Value::Null; 864];
-    for i in (1152..2016usize).step_by(64) {
+fn grade(local: &mut dyn Node, blind: bool) -> io::Result<Vec<Value>> {
+    let (first, end) = if blind { (0, 288) } else { (1152, 2016) };
+    let mut results = vec![Value::Null; end - first];
+    for i in (first..end).step_by(64) {
         let reply = local.call(json!({"op":"score","offset":i}))?;
         collect_answers(&mut results, &reply, i)?;
     }
     ensure(results.iter().all(Value::is_array), "missing answer")?;
     Ok(results)
 }
-pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> io::Result<Value> {
+pub fn evaluate(
+    dir: &Path,
+    job: &Job,
+    local: &mut dyn Node,
+    report: &Value,
+    blind: bool,
+) -> io::Result<Value> {
     ensure(
         report["state"] == "completed"
             && report["job"] == serde_json::to_value(job)?
@@ -441,20 +536,32 @@ pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> 
         "no completed run",
     )?;
     let run = &report["result"];
+    let n = job
+        .task
+        .strip_prefix("cohort-")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| reject("invalid cohort size"))?;
+    let recipe = Recipe::parse(job, n)?;
+    let (dataset, _) = pins(recipe, blind);
+    ensure(!blind || !recipe.symbolic, "holdout not for NS")?;
     let db = Journal::open(&dir.join("cohort.sqlite"))?;
     let start = local.call(json!({"op":"start","role":"evaluate","cut":24}))?;
-    check_start(&start, 0)?;
+    check_start(&start, 0, recipe, blind)?;
     ensure(
         digest(&start["targets"])?
-            == "22c80a52acc0fab680cd48e97ef948c2a0ef24eb2eff043e63cd231d3ccfe2a2",
+            == if blind {
+                BLIND_TARGETS
+            } else {
+                "22c80a52acc0fab680cd48e97ef948c2a0ef24eb2eff043e63cd231d3ccfe2a2"
+            },
         "evaluation labels",
     )?;
-    let base = grade(local)?;
+    let base = grade(local, blind)?;
     let mut results = vec![];
     for (i, seed) in (job.seed..job.seed + job.limit).enumerate() {
         let mut parent = hash(&vec![0; SIZE]);
         let mut delta = Value::Null;
-        for r in 0..ROUNDS {
+        for r in 0..recipe.rounds() {
             let id = operation(string(run, "contract")?, seed, r, &parent)?;
             let mut v = db
                 .read(&id, &parent)?
@@ -479,7 +586,7 @@ pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> 
                 "export identity",
             )?;
             file = reply["file"].clone();
-            outputs.push(grade(local)?);
+            outputs.push(grade(local, blind)?);
         }
         results.push(json!({"seed":seed,"child":parent,"file":file,"exact_reload":outputs[0]==outputs[1],"generated":outputs[0],"reloaded":outputs[1]}));
     }
@@ -488,7 +595,7 @@ pub fn evaluate(dir: &Path, job: &Job, local: &mut dyn Node, report: &Value) -> 
         "evaluation exit",
     )?;
     Ok(
-        json!({"dataset":DATA,"padding_diagnostic":start["padding"],"evaluator":"equal-length-fp16-v1","targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
+        json!({"dataset":dataset,"padding_diagnostic":start["padding"],"evaluator":if blind{"equal-length-fp16-042-v1"}else{"equal-length-fp16-v1"},"targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
     )
 }
 #[cfg(test)]
@@ -502,6 +609,15 @@ mod tests {
         assert!(next.duration_since(start) >= std::time::Duration::from_millis(20));
         assert!(release_after(&[sample(110001)], 3).is_err());
         assert!(release_after(&[Value::Null], 3).is_err());
+        let skip = json!({"skipped":true,"step":0,"tokens":0});
+        assert!(release_after(&[sample(10), sample(10), skip], 2).is_ok());
+        assert!(
+            release_after(
+                &[sample(5), json!({"skipped":true,"step":1,"tokens":16})],
+                2
+            )
+            .is_err()
+        );
     }
     #[test]
     fn scoring_restores_prompt_order_and_fails_on_missing_or_non_finite_rows() {

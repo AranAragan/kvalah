@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Identity','Enroll','Revoke')][string]$Action,
     [ValidateSet('Coordinator','Worker')][string]$Role,
     [ValidateSet('train','parallel','single','quality','local-quality','generate','diagnostic','diagnostic-3b','sample-3b','isolate-3b','reason','bulk','cohort-1','cohort-2','cohort-3')][string]$Task,
+    [switch]$AppleSuffix,
     [string[]]$Members, [string]$ThirdEndpoint,
     [string]$PeerPin, [string]$Endpoint, [string]$WorkerIPv4, [switch]$Rendezvous,
     [string]$Python, [string]$Model, [string]$GpuUuid, [string]$Experiment,
@@ -83,8 +84,11 @@ if (!$Role -or !$Task -or ($Task -ne 'cohort-1' -and $PeerPin -cnotmatch '^[a-f0
     throw 'Explicit pair, device and workload parameters required.'
 }
 if (!$cohort -and $Seed -ne 39017 -and $Task -notin @('quality','local-quality')) { throw 'Non-default seeds are reserved for the routing trial.' }
+if ($AppleSuffix -and ($Rendezvous -or $Role -ne "Coordinator" -or $Task -notin @("diagnostic","diagnostic-3b","sample-3b","generate","isolate-3b"))) {
+    throw "Require a direct, explicitly enrolled Apple decoder."
+}
 $job=@{task=$Task; experiment=$Experiment; seed=$Seed; generation=1; prompt=$Prompt; limit=$Limit}
-$enrollment=@{job=$job;python=(Resolve-Path -LiteralPath $Python).Path;model=(Resolve-Path -LiteralPath $Model).Path;
+$enrollment=@{job=$job;apple_suffix=$AppleSuffix.IsPresent;python=(Resolve-Path -LiteralPath $Python).Path;model=(Resolve-Path -LiteralPath $Model).Path;
     coordinator=($Role -eq 'Coordinator');pin=$PeerPin;uuid=$GpuUuid;worker=$WorkerIPv4;endpoint=$Endpoint;
     rendezvous=$Rendezvous.IsPresent;layer_us=$LayerUs}
 if ($cohort) {

@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 const COHORT: &str = concat!(
     include_str!("../../../../../../compute/python/kvalah_compute/cohort_data.py"),
     "\n",
+    include_str!("../../../../../../compute/python/kvalah_compute/cohort_ns.py"),
+    "\n",
     include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
 );
 const CODE: &str =
@@ -210,8 +212,11 @@ impl Monitor {
         let session = getrandom::u64().map_err(|_| invalid())?.to_string();
         let mut allowed = Instant::now();
         for seq in 0..=512u32 {
+            let queued = self.started.elapsed().as_micros();
+            let mut arrived = queued;
             if seq != 0 {
                 let frame = self.receive(&peer)?;
+                arrived = self.started.elapsed().as_micros();
                 let req: Value = serde_json::from_slice(&frame)?;
                 if req["seq"] != seq || req["session"] != session {
                     return Err(invalid());
@@ -227,12 +232,14 @@ impl Monitor {
                 input.write_all(&frame)?;
                 input.flush()?;
             }
+            let released = self.started.elapsed().as_micros();
             let start = preparation::moment(self.started);
             let line = self.receive(&messages)?;
             let res: Value = serde_json::from_slice(&line)?;
             if res["seq"] != seq || res["role"] != role {
                 return Err(invalid());
             }
+            let received = self.started.elapsed().as_micros();
             let at = preparation::moment(self.started);
             let wall = at.monotonic_ms.saturating_sub(start.monotonic_ms);
             let active = res["active_ms"].as_u64().ok_or_else(invalid)?.max(1);
@@ -257,7 +264,7 @@ impl Monitor {
             let receipt = serde_json::to_vec(&json!({"session":session,"payload":res,
                 "temperature_c":reading.temperature_c,"free_bytes":reading.free_bytes,
                 "utilization_pct":reading.utilization_pct,"ram_available":windows_preflight::host_sensors().map_err(|_|invalid())?.ram_available_bytes,
-                "wall_ms":wall,"rest_ms":rest.as_millis()}))?;
+                "stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?;
             #[cfg(not(windows))]
             let receipt = {
                 let hw = super::mlx_preflight::Memory::sample()
@@ -265,7 +272,7 @@ impl Monitor {
                     .map_err(|_| invalid())?;
                 serde_json::to_vec(&json!({"session":session,"payload":res,"unified":true,
                 "free_bytes":hw.ram_available_bytes,"ram_available":hw.ram_available_bytes,
-                "wall_ms":wall,"rest_ms":rest.as_millis()}))?
+                "stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
             };
             let mut out = io::stdout().lock();
             writeln!(
@@ -344,10 +351,33 @@ fn run_stage(
         }
     }
     let mut cmd = Command::new(python);
-    let code = if plan.first().is_some_and(|p| p == "cohort") {
+    #[cfg(target_os = "macos")]
+    let apple_limit = if role == "suffix" {
+        let cut = plan
+            .get(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        let required = kvalah_coordinator::paired::mlx_suffix_bytes(&plan[0], cut)?;
+        let (_, _, limit, _) = super::mlx_preflight::Memory::sample()
+            .and_then(|m| m.suffix_budget(monitor.governor.policy(), required))
+            .map_err(|_| io::Error::other("Apple placement budget changed"))?;
+        Some(limit)
+    } else {
+        None
+    };
+    let code = if plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind"))
+    {
         COHORT
     } else {
         CODE
+    };
+    #[cfg(target_os = "macos")]
+    let code = if apple_limit.is_some() {
+        include_str!("../../../../../../compute/python/kvalah_compute/mlx_stage.py")
+    } else {
+        code
     };
     #[cfg(windows)]
     cmd.env("CUDA_VISIBLE_DEVICES", uuid);
@@ -362,6 +392,10 @@ fn run_stage(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(target_os = "macos")]
+    if let Some(limit) = apple_limit {
+        cmd.arg(limit.to_string());
+    }
     permit.before_dispatch()?;
     let mut child = OwnedProcess::spawn(cmd)?;
     // On cancellation, telemetry loss or transport failure, drop the owned

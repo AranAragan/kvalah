@@ -74,6 +74,21 @@ impl Memory {
         Ok(())
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn suffix_budget(
+        self,
+        policy: &Policy,
+        required: u64,
+    ) -> ApiResult<(u64, u64, u64, u64)> {
+        let b = self.budget(clock(), policy, required)?;
+        Ok((
+            self.value.total_bytes,
+            self.value.available_bytes,
+            b.limit,
+            b.reserve,
+        ))
+    }
+
     fn budget(self, now: u64, policy: &Policy, required: u64) -> ApiResult<Budget> {
         let reserve = reserve(policy);
         self.require_normal(now, 0)?;

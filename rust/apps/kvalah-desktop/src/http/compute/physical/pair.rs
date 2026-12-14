@@ -30,6 +30,10 @@ struct Enrollment {
     #[serde(default)]
     members: Vec<String>,
     #[serde(default)]
+    holdout: bool,
+    #[serde(default)]
+    apple_suffix: bool,
+    #[serde(default)]
     third: Option<SocketAddrV4>,
 }
 fn required(d: &Directory, name: &str) -> io::Result<Vec<u8>> {
@@ -240,7 +244,12 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         .ok_or_else(invalid)?;
     if cfg.job.task != format!("cohort-{n}")
         || cfg.coordinator != (index == 0)
-        || (index == 2) != cfg!(target_os = "macos")
+        || (index == 2
+            || index == 1
+                && n == 2
+                && cfg.job.prompt.starts_with("perf-")
+                && cfg.job.prompt.ends_with("-mac"))
+            != cfg!(target_os = "macos")
         || cfg.third.is_some() != (index == 0 && n == 3)
         || cfg.members.iter().enumerate().any(|(i, p)| {
             p.len() != 64
@@ -269,7 +278,15 @@ fn cohort(
     if cfg.members.len() > 1 {
         links.push(Pair::open(
             cfg.endpoint,
-            (index != 1).then_some(cfg.worker),
+            (if cfg.members.len() == 2
+                && cfg.job.prompt.starts_with("perf-")
+                && cfg.job.prompt.ends_with("-mac")
+            {
+                index == 1
+            } else {
+                index != 1
+            })
+            .then_some(cfg.worker),
             cfg.rendezvous,
             certificate.to_vec(),
             required(d, "key.der")?,
@@ -296,7 +313,22 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     let mut cfg: Enrollment = serde_json::from_slice(&record)?;
     cfg.job.validate()?;
     let cohort_mode = cfg.job.model() == "cohort";
-    if !cohort_mode && (cfg!(not(windows)) || !cfg.members.is_empty() || cfg.third.is_some()) {
+    if cfg.apple_suffix
+        && (cohort_mode
+            || cfg.rendezvous
+            || !matches!(
+                cfg.job.task.as_str(),
+                "diagnostic" | "generate" | "diagnostic-3b" | "sample-3b" | "isolate-3b"
+            )
+            || cfg.coordinator != cfg!(windows))
+    {
+        return Err(invalid());
+    }
+    if !cohort_mode
+        && ((cfg!(not(windows)) && !cfg.apple_suffix)
+            || !cfg.members.is_empty()
+            || cfg.third.is_some())
+    {
         return Err(invalid());
     }
     let certificate = required(&d, "leaf.der")?;
@@ -308,6 +340,11 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         member(&cfg, &id)?;
     }
     let evaluating = mode == "--cohort-eval";
+    if cfg.holdout
+        && (!cohort_mode || !cfg.coordinator || cfg.job.prompt == "ns-042" || mode == "--pair-run")
+    {
+        return Err(invalid());
+    }
     if evaluating && !(cohort_mode && cfg.coordinator) {
         return Err(invalid());
     }
@@ -347,6 +384,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
+            _ if cohort_mode && cfg.holdout => cut == 24 && role == "evaluate" && cfg.coordinator,
             _ if cohort_mode => {
                 cut == 24 && (role == "train" || (role == "evaluate" && cfg.coordinator))
             }
@@ -383,7 +421,14 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                cfg.job.model().into(),
+                if cohort_mode && role == "evaluate" && cfg.holdout {
+                    "blind"
+                } else if cohort_mode && cfg.job.prompt == "ns-042" {
+                    "ns"
+                } else {
+                    cfg.job.model()
+                }
+                .into(),
                 cut.to_string(),
                 cfg.job.seed.to_string(),
             ],
@@ -412,7 +457,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         d.replace("admission.json", b"null")
             .map_err(io::Error::other)?;
         ready?;
-        let result = paired::cohort::evaluate(path, &cfg.job, &mut local, &report)?;
+        let result = paired::cohort::evaluate(path, &cfg.job, &mut local, &report, cfg.holdout)?;
         return d
             .replace("evaluation.json", &serde_json::to_vec(&result)?)
             .map_err(io::Error::other);
@@ -421,6 +466,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     let attempt = getrandom::u64().map_err(|_| invalid())?.to_string();
     // Invalidate transient views under the single-session lock, before publishing
     // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.
+    let queued = Instant::now();
     for file in [
         "evaluation.json",
         "admission.json",
@@ -453,13 +499,19 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if required(&d, "leaf.der")? != certificate || required(&d, "pair.json")? != record {
         return Err(invalid());
     }
+    let admission_us = queued.elapsed().as_micros();
+    d.replace(
+        "admitted.json",
+        &serde_json::to_vec(&json!({"attempt":attempt,"admission_us":admission_us}))?,
+    )
+    .map_err(io::Error::other)?;
     let started = Instant::now();
     let result = if cohort_mode {
         cohort(path, &d, &cfg, &certificate, &id, &mut local)
     } else {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         return Err(invalid());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             if id == cfg.pin {
                 return Err(invalid());
@@ -470,7 +522,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
                 Some((
                     Pair::open(
                         cfg.endpoint,
-                        cfg.coordinator.then_some(cfg.worker),
+                        (cfg.coordinator != cfg.apple_suffix).then_some(cfg.worker),
                         cfg.rendezvous,
                         certificate,
                         required(&d, "key.der")?,
@@ -479,17 +531,31 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
                     cfg.coordinator,
                 ))
             };
-            let sample = NvidiaGpu::open(&cfg.uuid)?.sample()?;
-            let sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
-            let cap = json!({"identity":id,"expected":cfg.pin,"total":sample.total_bytes,"free":sample.free_bytes,"ram":sensors.ram_available_bytes,
-     "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"});
+            #[cfg(target_os = "macos")]
+            let cap = {
+                let (total, available, limit, reserve) =
+                    super::super::mlx_preflight::Memory::sample()
+                        .and_then(|m| m.suffix_budget(&host::platform_default_policy(), 3u64 << 30))
+                        .map_err(|_| io::Error::other("Apple admission"))?;
+                json!({"identity":id,"expected":cfg.pin,"total":total,"free":available,"ram":available,
+                    "layer_us":cfg.layer_us,"backend":"MLX fp16","mlx_limit":limit,"reserve":reserve,"pressure":"normal"})
+            };
+            #[cfg(windows)]
+            let cap = {
+                let sample = NvidiaGpu::open(&cfg.uuid)?.sample()?;
+                let sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
+                json!({"identity":id,"expected":cfg.pin,"total":sample.total_bytes,"free":sample.free_bytes,"ram":sensors.ram_available_bytes,
+     "temperature":sample.temperature_c,"layer_us":cfg.layer_us,"backend":"CUDA fp16"})
+            };
 
             // The synthetic stream has no subprocess. Hold the existing host transfer
             // lease until the synchronous receiver, open files and socket have dropped.
+            #[cfg(windows)]
             let transfer = (cfg.job.task == "bulk")
                 .then(|| crate::ownership::Lease::take(path, Workload::ModelTransfer))
                 .transpose()?;
             let result = paired::run(path, &cfg.job, &mut local, cap, connection);
+            #[cfg(windows)]
             if let Some(lease) = transfer {
                 lease.quiesced()?;
             }

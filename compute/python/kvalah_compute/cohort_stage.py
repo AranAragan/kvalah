@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import time
 
+born_ns = time.perf_counter_ns()
 import numpy as np
 from tokenizers import Tokenizer
 
@@ -45,15 +46,30 @@ def unpack(req):
     return arr.copy()
 
 
-check(role in ("train", "evaluate") and plan == "cohort" and cut == "24")
+clock = time.perf_counter_ns
+blind = plan == "blind"
+check(role in ("train", "evaluate") and cut == "24" and
+      (plan in ("cohort", "ns") or (blind and role == "evaluate")))
+verify_at = clock()
 for name, pin in pins.items():
     p = root / name
     check(p.is_file() and not p.is_symlink())
     with p.open("rb") as file:
         check(hashlib.file_digest(file, "sha256").hexdigest() == pin)
+verified_at = clock()
 tok = Tokenizer.from_file(str(root / "tokenizer.json"))
-cases = benchmark()
-dataset = digest(cases)
+if blind:
+    p = work / "holdout.json"
+    check(p.is_file() and not p.is_symlink() and p.stat().st_size <= 1 << 20)
+    raw = p.read_bytes()
+    dataset = sha(raw)
+    check(dataset == "0567f522dd64aa22a1c26bc12fdf4a619f45ce06574531589dd27101f0df83af")
+    cases = json.loads(raw)
+    check(len(cases) == 288)
+else:
+    cases = ns_benchmark() if plan == "ns" else benchmark()
+    dataset = digest(cases)
+first = 0 if blind else 1152
 
 
 def encode(text):
@@ -62,7 +78,11 @@ def encode(text):
 
 rows = [(encode("<|im_start|>user\n"+x+"<|im_end|>\n<|im_start|>assistant\n"),
          encode(y+"<|im_end|>")) for _, _, x, y in cases]
-check(all(len(x) < 96 and len(y) == 2 and y[-1] == 151645 for x, y in rows[:1904]))
+if blind:
+    check(all(0 < len(x) <= 128 and 0 < len(y) <= 4 and y[-1] == 151645 for x, y in rows))
+else:
+    check(all(len(x) < 96 and len(y) == 2 and y[-1] == 151645 for x, y in rows[:1904]))
+staged_at = clock()
 weights = root / "model.safetensors"
 if apple:
     import mlx.core as xp
@@ -196,6 +216,7 @@ def forward(b, inputs, columns):
 
 
 def step(b, indexes):
+    entered = clock()
     sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
     cols = tensor(np.array([[len(x)-2, len(x)-1] for x in sequences], np.int32))
     labels = tensor(np.array([rows[i][1] for i in indexes], np.int32))
@@ -208,20 +229,32 @@ def step(b, indexes):
         loss = (xp.logsumexp(flat, -1)-truth).mean()
         return loss, flat[0, :64]
 
+    staged = clock()
     if apple:
         (loss, ref), grad = xp.value_and_grad(objective)(tensor(b))
         xp.eval(loss, ref, grad)
+        event = [None, None]
+        middle = None
     else:
         t = tensor(b).requires_grad_()
+        events = [xp.cuda.Event(enable_timing=True) for _ in range(3)]
+        events[0].record()
         loss, ref = objective(t)
+        events[1].record()
+        middle = clock()
         grad = xp.autograd.grad(loss, t)[0]
+        events[2].record()
+    end = clock()
     g = cpu(grad)
+    if not apple:
+        event = [round(a.elapsed_time(b)*1000) for a, b in zip(events, events[1:])]
     check(np.isfinite(g).all())
-    return float(cpu(loss)), cpu(ref).tolist(), g
+    return float(cpu(loss)), cpu(ref).tolist(), g, [entered, staged, middle, end, clock(), *event]
 
 
 def train(q):
     global A
+    request_at = clock()
     seed = q["seed"]
     a = frozen(seed)
     A = tensor(a)
@@ -229,23 +262,41 @@ def train(q):
     r, s = q["round"], q["shard"]
     check(0 <= r < 12 and 0 <= s < 3)
     b = np.zeros(shape, dtype="<f4") if probe else unpack(q)
-    indexes = list(range(r*96+s, (r+1)*96, 3))
+    k = q.get("k", 4)
+    counts = q.get("steps", [4, 4, 4])
+    check(k in (4, 8, 12, 24, 48) and r*k < 48 and len(counts) == 3)
+    check(all(type(x) is int and 0 <= x <= 48 and x % 2 == 0 for x in counts) and
+          sum(counts) == 3*k and counts[s] > 0)
+    # Fixed logical order: every pair of consecutive batches is class balanced.
+    order = [24*r*k+j+3*i for j in range(3) for i in range(8*k)]
+    begin = sum(counts[:s])*8
+    indexes = order[begin:begin+8*counts[s]]
+    spans = []
+    cpu_at = time.process_time_ns()
     m, v = 0, 0
     losses = []
     started = time.time_ns()
-    for it in range(1, 2 if probe else 5):
-        loss, logits, grad = step(b, indexes[(it-1)*8:it*8])
+    for it in range(1, 2 if probe else counts[s]+1):
+        loss, logits, grad, span = step(b, indexes[(it-1)*8:it*8])
         losses.append(loss)
         g = grad / max(1., float(np.linalg.norm(grad)))
+        span.append(clock())
         m, v = .9*m+.1*g, .999*v+.001*g*g
         b -= .004*(m/(1-.9**it))/(np.sqrt(v/(1-.999**it))+1e-8)
+        span.append(clock())
+        spans.append(span)
+    before_sync = clock()
     sync()
+    synced = clock()
     record = dict(seed=seed, round=r, shard=s, parent=q.get("parent"), frozen=sha(a.tobytes()),
                   indices=digest(indexes[:8] if probe else indexes), tokens=16*len(losses),
                   losses=losses, loss=sum(losses)/len(losses), step=len(losses),
                   start_ns=started, end_ns=time.time_ns(), delta=pack(b), child=sha(b.tobytes()))
     if probe:
         record.update(grad=pack(grad), sample_logits=logits, masks=digest([rows[i] for i in indexes[:8]]))
+    record.update(spans=spans, cpu_ns=time.process_time_ns()-cpu_at,
+                  timeline=[request_at, before_sync, synced, clock()],
+                  device_peak=xp.get_peak_memory() if apple else xp.cuda.max_memory_allocated())
     return record
 
 def attach(q):
@@ -321,9 +372,9 @@ def grade(q):
     # Group by prompt length only. No left padding, token constraints, label
     # access or replacement of a generated answer, even on a numerical error.
     begin = q["offset"]
-    check(1152 <= begin < len(rows))
-    order = sorted(range(1152, len(rows)), key=lambda i: len(rows[i][0]))
-    indices = order[begin-1152:begin-1152+64]
+    check(first <= begin < len(rows))
+    order = sorted(range(first, len(rows)), key=lambda i: len(rows[i][0]))
+    indices = order[begin-first:begin-first+64]
     answers = []
     while len(answers) < len(indices):
         selected = indices[len(answers):len(answers)+32]
@@ -347,6 +398,7 @@ def emit(seq, obj):
 
 
 start_time = time.monotonic()
+load_at = clock()
 if role == "train":
     W = load()
 else:
@@ -365,10 +417,11 @@ else:
     model.requires_grad_(False)
     model.eval()
     active, exported = False, None
-    diagnostic = padding_probe()
-emit(0, dict(dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
+    diagnostic = None if blind else padding_probe()
+sync()
+emit(0, dict(init_ns=[born_ns, verify_at, verified_at, staged_at, load_at, clock()], dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
              ids=digest(rows), device=device, backend="MLX" if apple else "CUDA",
-             runtime=xp.__version__, targets=[y for _, y in rows[1152:]] if role == "evaluate" else []))
+             runtime=xp.__version__, targets=[y for _, y in rows[first:]] if role == "evaluate" else []))
 for seq, line in enumerate(sys.stdin, 1):
     q = json.loads(line)
     check(q["seq"] == seq)
@@ -377,7 +430,9 @@ for seq, line in enumerate(sys.stdin, 1):
         check(q["op"] in ("probe", "fit"))
         res = train(q)
     elif q["op"] in ("attach", "reload"):
+        t = clock()
         res = attach(q)
+        res.update(attach_ns=[t, clock()])
     else:
         check(q["op"] == "score")
         res = grade(q)

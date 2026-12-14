@@ -415,9 +415,19 @@ pub fn Console() -> Element {
          }
          if cohort {
           article{div{class:"pair-over","QWEN2.5  /  FFA-LORA  /  RANK 8"}
-          h2{"3 logical shards · "{text(&value["cohort"]["devices"])}" devices"}
-          p{"Seed "{text(&value["cohort"]["seed"])}" · committed rounds "{text(&value["cohort"]["round"])}" / 12"}
+          h2{"Training · "{text(&value["cohort"]["devices"])}" devices"}
+          p{"Seed "{text(&value["cohort"]["seed"])}" · committed rounds "{text(&value["cohort"]["round"])}" / "{text(&value["cohort"]["rounds"])}}
           code{"Adapter "{short(&value["cohort"]["child"])}}
+          if let Some(counts) = value["cohort"]["allocation"]["steps"].as_array() {
+           p{"Local batches · "{counts.iter().map(text).collect::<Vec<_>>().join(" / ")}}
+          }
+          if let Some(profiles)=value["cohort"]["allocation"]["profiles"].as_array(){
+           for (slot,profile) in profiles.iter().enumerate(){
+            if let Some(rate)=profile["rate"].as_f64(){
+             p{"Slot {slot} · {rate:.1} examples/s · next admission estimate "{text(&profile["ready_in_ms"])}" ms"}
+            }
+           }
+          }
           for item in status["result"]["devices"].as_array().into_iter().flatten(){
             div{class:"pair-row",strong{{text(&item["backend"])}} span{{text(&item["device"])}}}
           }
