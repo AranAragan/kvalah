@@ -92,6 +92,7 @@ pub struct Answer {
     pub premises: Vec<Fact>,
 }
 mod adapters;
+pub mod ns;
 mod verify;
 use adapters::Input;
 pub struct Graph {
