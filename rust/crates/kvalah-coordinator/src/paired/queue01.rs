@@ -25,7 +25,7 @@ impl Job {
     pub fn queued_hosts(&self) -> io::Result<usize> {
         let n = match (self.task.as_str(), self.prompt.as_str()) {
             ("queue01-1", "queue01-pilot" | "queue01-ref" | "queue01-t0" | "queue01-t1") => 1,
-            ("queue01-2r", "queue01-t2r") | ("queue01-2m", "queue01-t2m") => 2,
+            ("queue01-2r", "queue01-t2r") | ("queue01-2m", "queue01-t2m" | "queue01-recovery") => 2,
             ("queue01-3", "queue01-t3e" | "queue01-t3a" | "queue01-t3f") => 3,
             _ => return Err(reject("unsupported queue topology")),
         };
@@ -43,7 +43,14 @@ impl Job {
         index == 2 || (index == 1 && self.task == "queue01-2m")
     }
     fn fault(&self, epoch: usize, slot: usize, id: usize) -> bool {
-        self.prompt == "queue01-t3f" && epoch == 1 && slot == 2 && id == 2
+        // A two-peer recovery check is diagnostic only. It cannot produce
+        // a three-peer throughput sample.
+        epoch == 1
+            && id == slot
+            && matches!(
+                (self.prompt.as_str(), slot),
+                ("queue01-t3f", 2) | ("queue01-recovery", 1)
+            )
     }
 }
 pub struct Fleet<'a> {

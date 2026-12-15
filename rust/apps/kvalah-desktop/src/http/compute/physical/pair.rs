@@ -459,7 +459,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
                 return Ok(());
             }
             if result["state"] != "pending_reconciliation"
-                || cfg.job.prompt != "queue01-t3f"
+                || !matches!(cfg.job.prompt.as_str(), "queue01-t3f" | "queue01-recovery")
                 || attempt != 0
                 || !path.join("pending.json").is_file()
             {

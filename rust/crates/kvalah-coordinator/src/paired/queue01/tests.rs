@@ -88,3 +88,24 @@ fn generation_runtime_and_data_are_bound() {
     assert!(g.valid(&f, 0, 1, "r").is_err());
     assert_ne!(operation("a", 0, 0).unwrap(), operation("a", 1, 0).unwrap());
 }
+
+#[test]
+fn recovery_is_an_explicit_two_device_diagnostic() {
+    let mut j = Job {
+        task: "queue01-2m".into(),
+        prompt: "queue01-recovery".into(),
+        seed: 39017,
+        generation: 1,
+        limit: 1,
+        experiment: "queue01-recovery-check".into(),
+    };
+    assert!(j.validate().is_ok());
+    assert!(j.fault(1, 1, 1));
+    for (epoch, slot, id) in [(0, 1, 1), (1, 0, 0), (1, 1, 2), (1, 2, 2)] {
+        assert!(!j.fault(epoch, slot, id));
+    }
+    for task in ["queue01-2r", "queue01-3", "queue01-1"] {
+        j.task = task.into();
+        assert!(j.validate().is_err());
+    }
+}
