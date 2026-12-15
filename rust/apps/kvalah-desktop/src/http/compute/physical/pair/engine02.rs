@@ -5,11 +5,12 @@ mod delivery;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
-const DESCRIPTORS: [&str; 2] = [
+const DESCRIPTORS: [&str; 3] = [
     "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
     "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200",
+    "366a31924a109d498ba45433435f0d069ec9924acbf8e16a181ad331695362df",
 ];
-const WIDTHS: [u8; 2] = [76, 96];
+const WIDTHS: [u8; 3] = [76, 96, 96];
 fn activation_bytes(shard: usize) -> usize {
     8 * usize::from(WIDTHS[shard]) * 896 * 2
 }
@@ -28,6 +29,8 @@ enum Profile {
         uuid: String,
         #[serde(default)]
         shard: usize,
+        #[serde(default)]
+        batch: usize,
     },
 }
 impl Profile {
@@ -39,8 +42,9 @@ impl Profile {
                 model,
                 uuid,
                 shard,
+                batch,
             } if cfg!(windows)
-                && *shard < DESCRIPTORS.len()
+                && matches!((*shard, *batch), (0, 0) | (1, 0) | (0, 1))
                 && python.is_absolute()
                 && model.is_absolute()
                 && uuid.starts_with("GPU-") =>
@@ -128,7 +132,8 @@ pub(super) fn command(
             model,
             uuid,
             shard,
-        } => (python, model, uuid, shard),
+            batch,
+        } => (python, model, uuid, if batch == 1 { 2 } else { shard }),
         Profile::Delivery { registration } => {
             if !args.is_empty() {
                 return Err(invalid());
@@ -139,6 +144,7 @@ pub(super) fn command(
                 registration,
                 pin,
                 session,
+                leg: 0,
             }
             .run(mode);
         }
@@ -162,7 +168,7 @@ pub(super) fn command(
             "train",
             &uuid,
             &[
-                ["engine02-prefix", "engine02-prefix-1"][shard].into(),
+                ["engine02-prefix", "engine02-prefix-1", "engine02-next"][shard].into(),
                 "24".into(),
                 "39017".into(),
             ],

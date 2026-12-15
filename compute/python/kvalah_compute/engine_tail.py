@@ -82,18 +82,20 @@ def checked_en02(pin):
 def export_en02():
     import os
     shard = int(plan == "engine02-prefix-1")
-    indexes = en_data["schedule"][shard][0]
+    ordinal = int(plan == "engine02-next")
+    indexes = en_data["schedule"][shard][ordinal]
     check(len(indexes) == len(set(indexes)) == 8)
     check(all(en_data["train"][i]["shard"] == shard for i in indexes))
     sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
     packet = dict(indices=indexes, lengths=list(map(len, sequences)),
                   labels=[rows[i][1] for i in indexes], masks=digest([rows[i] for i in indexes]))
     pins02 = ("c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
-              "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200")
-    check(digest(packet) == pins02[shard])
+              "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200",
+              "366a31924a109d498ba45433435f0d069ec9924acbf8e16a181ad331695362df")
+    check(digest(packet) == pins02[shard+2*ordinal])
     with xp.inference_mode():
         hidden = forward(None, batch(sequences), None)
-        check(hidden.is_cuda and hidden.shape == (8, (76, 96)[shard], 896))
+        check(hidden.is_cuda and hidden.shape == (8, (76, 96, 96)[shard+2*ordinal], 896))
         buf = np.asarray(cpu(hidden), dtype="<f2")
     check(np.isfinite(buf).all())
     raw = buf.tobytes()

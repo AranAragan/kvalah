@@ -1,6 +1,7 @@
 //! Pull-only transfer in an operator-bound Pair session. The source and cache
 //! are separate directory capabilities. No file name ever arrives from a peer.
 use super::*;
+mod supervisor;
 use kvalah_coordinator::paired::engine01::tail;
 use kvalah_storage::{StreamLayout, StreamStore, StreamTimings};
 use kvalah_transport::traffic::{AUTOMATIC_START_PART_BYTES, TrafficController};
@@ -53,6 +54,8 @@ pub(super) struct Registration {
     coordinator: bool,
     quota: u64,
     runtime: String,
+    #[serde(default)]
+    recovery: bool,
 }
 impl Registration {
     pub(super) fn scope(&self) -> io::Result<&'static str> {
@@ -62,6 +65,7 @@ impl Registration {
                 && self.worker.is_private()
                 && self.worker != *self.endpoint.ip()
                 && (1..=2).contains(&self.slot)
+                && (!self.recovery || self.slot == 1)
                 && self
                     .members
                     .iter()
@@ -77,9 +81,13 @@ impl Registration {
                 },
         )?;
         Ok(if self.coordinator {
-            "en-serve/2"
+            if self.recovery {
+                "en-resume-serve/2"
+            } else {
+                "en-serve/2"
+            }
         } else {
-            "en-pull/2"
+            self.pull_scope()
         })
     }
     fn local(&self) -> &str {
@@ -95,6 +103,7 @@ pub(super) struct Context<'a> {
     pub registration: Registration,
     pub pin: String,
     pub session: lab::Session,
+    pub leg: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,6 +135,8 @@ impl Signed {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
+    previous: Option<String>,
+    leg: u8,
     version: String,
     binding: String,
     sender: String,
@@ -153,6 +164,7 @@ struct Prefix {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
+    leg: u8,
     version: String,
     hello: String,
     issuer: String,
@@ -201,7 +213,7 @@ impl Prefix {
 }
 impl Grant {
     fn verify(&self, reg: &Registration, h: &Signed, hello: &Hello) -> io::Result<()> {
-        let shard = reg.slot - 1;
+        let shard = if self.leg == 4 { 2 } else { reg.slot - 1 };
         self.prefix.verify(shard)?;
         let clock = now()?;
         check(
@@ -216,9 +228,20 @@ impl Grant {
                 && self.deadline - self.issued <= 1800
                 && self.deadline <= hello.expires
                 && hex(&self.job, 64)
-                && self.attempt == 1
+                && self.leg == hello.leg
+                && if reg.recovery {
+                    (1..=4).contains(&self.leg)
+                } else {
+                    self.leg == 0
+                }
+                && self.attempt
+                    == if (1..=3).contains(&self.leg) {
+                        u32::from(self.leg)
+                    } else {
+                        1
+                    }
                 && self.round == 0
-                && usize::from(self.shard) == shard
+                && usize::from(self.shard) == reg.slot - 1
                 && self.contract == contract(shard)?
                 && hex(&self.source_commit, 40)
                 && hex(&self.producer_binary, 64)
@@ -311,15 +334,31 @@ impl Context<'_> {
         Ok(signed)
     }
     fn save<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
-        self.d.create(name, &encode(v)?).map_err(io::Error::other)
+        self.d
+            .create(&self.label(name), &encode(v)?)
+            .map_err(io::Error::other)
     }
-    pub(super) fn run(self, mode: &OsStr) -> io::Result<()> {
+    pub(super) fn run(mut self, mode: &OsStr) -> io::Result<()> {
+        if mode == "--engine-transfer" {
+            self.child()?;
+        } else if self.registration.recovery && mode != "--engine-inspect" {
+            check(if self.registration.coordinator {
+                mode == "--engine-deliver"
+            } else {
+                mode == "--engine-worker"
+            })?;
+            return self.supervise();
+        }
+        let internal = mode == "--engine-transfer" && self.registration.recovery;
         let r = &self.registration;
-        check(if r.coordinator {
-            mode == "--engine-deliver" || mode == "--engine-inspect"
-        } else {
-            mode == "--engine-worker"
-        })?;
+        check(
+            internal
+                || if r.coordinator {
+                    mode == "--engine-deliver" || mode == "--engine-inspect"
+                } else {
+                    mode == "--engine-worker"
+                },
+        )?;
         let guard = self
             .d
             .lock_file("delivery.lock")
@@ -344,8 +383,9 @@ impl Context<'_> {
             check(runtime == r.runtime)?
         }
         if mode == "--engine-inspect" {
-            let prefix: Prefix = serde_json::from_slice(&required(self.d, "prefix.json")?)?;
-            let shard = self.registration.slot - 1;
+            let prefix: Prefix =
+                serde_json::from_slice(&required(self.d, &self.source_name("prefix.json"))?)?;
+            let shard = self.descriptor();
             prefix.verify(shard)?;
             self.sign(&prefix)?;
             let mut weights = self.d.open_file(ARTIFACTS[2]).map_err(io::Error::other)?;
@@ -373,7 +413,7 @@ impl Context<'_> {
             return Ok(());
         }
         self.save("opening.json",&json!({"at":now()?,"binary":runtime,"pid":std::process::id(),
-            "before": self.d.entries_bounded(32).map_err(io::Error::other)?.iter().map(|(k,_)|k).collect::<Vec<_>>()}))?;
+            "before": self.d.entries_bounded(96).map_err(io::Error::other)?.iter().map(|(k,_)|k).collect::<Vec<_>>()}))?;
         let mut socket = Pair::open_guarded(
             r.endpoint,
             r.coordinator.then_some(r.worker),
@@ -395,6 +435,8 @@ impl Context<'_> {
                 .min(u64::MAX as u128) as u64;
             check(free >= CAP)?;
             let h = self.sign(&Hello {
+                leg: self.leg,
+                previous: self.previous()?.map(|(pin, _)| pin),
                 version: VERSION.into(),
                 binding: binding.clone(),
                 sender: r.local().into(),
@@ -417,7 +459,9 @@ impl Context<'_> {
                 && request.receiver == r.members[0]
                 && request.expires > now()?
                 && request.session != 0
-                && request.scope == "en-pull/2"
+                && request.scope == r.pull_scope()
+                && request.leg == self.leg
+                && request.previous == self.previous()?.map(|(pin, _)| pin)
                 && request.free >= CAP
                 && request.quota >= CAP
                 && request.runtime == r.runtime,
@@ -433,11 +477,13 @@ impl Context<'_> {
         let grant: Grant = signed.verify(&r.members[0], false)?;
         grant.verify(r, &hello, &request)?;
         self.active(grant.deadline)?;
+        self.check_continuity(&grant)?;
         self.save("grant.json", &signed)?;
         let pin = lab::digest(&encode(&signed)?);
+        let mut sent = None;
         let receipt: Signed = if r.coordinator {
             send(&mut socket, &signed)?;
-            self.serve(&mut socket, &grant, &pin)?;
+            sent = Some(self.serve(&mut socket, &grant, &pin)?);
             recv(&mut socket)?
         } else {
             let ready = self.download(&mut socket, &grant, &pin, start)?;
@@ -445,7 +491,9 @@ impl Context<'_> {
         };
         let verified: Ready = receipt.verify(&r.members[r.slot], true)?;
         check(
-            verified.version == VERSION
+            sent.is_none_or(|(bytes, reused)| {
+                verified.received == bytes && verified.reused == reused
+            }) && verified.version == VERSION
                 && verified.job == grant.job
                 && verified.grant == pin
                 && verified.binding == binding
@@ -457,7 +505,7 @@ impl Context<'_> {
                 && verified
                     .received
                     .iter()
-                    .zip(sizes(r.slot - 1))
+                    .zip(sizes(self.descriptor()))
                     .all(|(&n, max)| n <= max),
         )?;
         self.active(grant.deadline)?;
@@ -478,8 +526,9 @@ impl Context<'_> {
     }
     fn grant(&self, h: &Signed, request: &Hello) -> io::Result<Grant> {
         self.active(request.expires)?;
-        let prefix: Prefix = serde_json::from_slice(&required(self.d, "prefix.json")?)?;
-        let shard = self.registration.slot - 1;
+        let prefix: Prefix =
+            serde_json::from_slice(&required(self.d, &self.source_name("prefix.json"))?)?;
+        let shard = self.descriptor();
         prefix.verify(shard)?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -487,11 +536,15 @@ impl Context<'_> {
             commit: String,
             binary: String,
         }
-        let origin: Origin = serde_json::from_slice(&required(self.d, "origin.json")?)?;
+        let origin: Origin =
+            serde_json::from_slice(&required(self.d, &self.source_name("origin.json"))?)?;
         let mut layout = Vec::new();
         let mut layouts = Vec::new();
         for (i, key) in ARTIFACTS.iter().enumerate() {
-            let mut source = self.d.open_file(key).map_err(io::Error::other)?;
+            let mut source = self
+                .d
+                .open_file(&self.source_name(key))
+                .map_err(io::Error::other)?;
             self.active(request.expires)?;
             let l = StreamLayout::index_preferred(
                 &mut source,
@@ -517,10 +570,19 @@ impl Context<'_> {
             generation: self.session.generation,
             issued,
             deadline,
-            job: lab::digest(&nonce),
-            attempt: 1,
+            leg: self.leg,
+            job: if matches!(self.leg, 2 | 3) {
+                self.previous()?.ok_or_else(invalid)?.1.job
+            } else {
+                lab::digest(&nonce)
+            },
+            attempt: if (1..=3).contains(&self.leg) {
+                u32::from(self.leg)
+            } else {
+                1
+            },
             round: 0,
-            shard: shard as u8,
+            shard: (self.registration.slot - 1) as u8,
             contract: contract(shard)?,
             source_commit: origin.commit,
             producer_binary: origin.binary,
@@ -530,18 +592,23 @@ impl Context<'_> {
             budget: sizes(shard).iter().sum(),
         })
     }
-    fn serve(&self, s: &mut Pair, g: &Grant, pin: &str) -> io::Result<()> {
+    fn serve(&self, s: &mut Pair, g: &Grant, pin: &str) -> io::Result<([u64; 4], [usize; 4])> {
+        let mut bytes_by_object = [0u64; 4];
+        let mut reused = g.layout.each_ref().map(|l| l.parts.len());
         let pacer = TrafficController::automatic();
         let runtime = tokio::runtime::Handle::current();
         let mut billed = 0u64;
         let mut log = self
             .d
-            .lock_file("ranges.ndjson")
+            .lock_file(&self.label("ranges.ndjson"))
             .map_err(io::Error::other)?;
         let mut report = Instant::now();
         let mut delivered = 0u64;
         for (i, l) in g.layout.iter().enumerate() {
-            let mut f = self.d.open_file(ARTIFACTS[i]).map_err(io::Error::other)?;
+            let mut f = self
+                .d
+                .open_file(&self.source_name(ARTIFACTS[i]))
+                .map_err(io::Error::other)?;
             let mut last = None;
             loop {
                 self.active(g.deadline)?;
@@ -550,6 +617,7 @@ impl Context<'_> {
                 check(pull.grant == pin && pull.object == i)?;
                 let Some(index) = pull.index else { break };
                 check(index < l.parts.len() && last.is_none_or(|n| index > n))?;
+                self.cut(i, index, 0)?;
                 let bytes = l.read_part(&mut f, index).map_err(io::Error::other)?;
                 billed = billed.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
                 check(billed <= g.budget)?;
@@ -573,6 +641,7 @@ impl Context<'_> {
                     let mut probe = [0];
                     s.read_exact(&mut probe)?;
                     check(probe == [1])?;
+                    self.cut(i, index, offset)?;
                     pacer.observe_control(ping.elapsed());
                     if report.elapsed() >= Duration::from_millis(250) {
                         pacer.observe_delivery(delivered, report.elapsed());
@@ -585,6 +654,8 @@ impl Context<'_> {
                     "{}",
                     json!({"object":i,"index":index,"sent":bytes.len(),"us":started.elapsed().as_micros(),"initial_rate":rate,"after_rate":pacer.rate_bytes_s()})
                 )?;
+                bytes_by_object[i] += bytes.len() as u64;
+                reused[i] -= 1;
                 last = Some(index);
             }
             log.sync_data()?;
@@ -592,7 +663,8 @@ impl Context<'_> {
         self.save(
             "sent.json",
             &json!({"bytes":billed,"tls":s.traffic(),"automatic":pacer.is_automatic(),"at":now()?}),
-        )
+        )?;
+        Ok((bytes_by_object, reused))
     }
     fn download(&self, s: &mut Pair, g: &Grant, pin: &str, start: Instant) -> io::Result<Ready> {
         let dir = self.d.child("cache", true).map_err(io::Error::other)?;
@@ -610,7 +682,7 @@ impl Context<'_> {
         let mut reused = [0; 4];
         let mut log = self
             .d
-            .lock_file("received.ndjson")
+            .lock_file(&self.label("received.ndjson"))
             .map_err(io::Error::other)?;
         let mut manifest = Vec::new();
         for (i, l) in g.layout.iter().enumerate() {
@@ -639,6 +711,7 @@ impl Context<'_> {
                                     index: Some(index),
                                 },
                             )?;
+                            self.cut(i, index, 0)?;
                             let mut buf = vec![0; part.bytes as usize];
                             let mut offset = 0;
                             while offset < buf.len() {
@@ -651,6 +724,7 @@ impl Context<'_> {
                                 s.write_all(&[1])?;
                                 s.flush()?;
                                 offset += n;
+                                self.cut(i, index, offset)?;
                             }
                             self.active(g.deadline)?;
                             pending = Some(index);
@@ -684,7 +758,7 @@ impl Context<'_> {
                     let mut raw = Vec::new();
                     data.read_to_end(&mut raw)?;
                     check(
-                        raw.len() == activation_bytes(self.registration.slot - 1)
+                        raw.len() == activation_bytes(self.descriptor())
                             && lab::digest(&raw) == g.prefix.activation
                             && raw.chunks_exact(2).all(|pair| {
                                 u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00

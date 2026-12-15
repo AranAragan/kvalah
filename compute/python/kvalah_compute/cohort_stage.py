@@ -50,7 +50,7 @@ clock = time.perf_counter_ns
 queue = plan == "queue01"
 if queue:
     check("queue_forward" in globals() and role == "evaluate")
-prefix02 = plan in ("engine02-prefix", "engine02-prefix-1")
+prefix02 = plan in ("engine02-prefix", "engine02-prefix-1", "engine02-next")
 packing = plan == "engine01-export"
 subset = plan[14:] if plan.startswith("engine01-tail-") else None
 native = plan == "engine01-r2" or packing or bool(subset)

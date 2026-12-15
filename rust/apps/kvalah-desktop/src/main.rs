@@ -300,6 +300,7 @@ async fn main() -> io::Result<()> {
             || mode == "--engine-status"
             || mode == "--engine-prefix"
             || mode == "--engine-deliver"
+            || mode == "--engine-transfer"
             || mode == "--engine-inspect"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"
