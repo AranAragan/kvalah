@@ -294,6 +294,7 @@ async fn main() -> io::Result<()> {
             || mode == "--pair-run"
             || mode == "--engine-worker"
             || mode == "--engine-stop"
+            || mode == "--engine-boundary"
             || mode == "--engine-plan"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"

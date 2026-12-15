@@ -407,6 +407,45 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if cohort_mode {
         member(&cfg, &id)?;
     }
+    if mode == "--engine-boundary" {
+        let [scope, producer, pin] = args.as_slice() else {
+            return Err(invalid());
+        };
+        if !cfg.coordinator
+            || !cfg.job.engine01()
+            || cfg.job.prompt != "engine01-export"
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let scope = scope.to_str().ok_or_else(invalid)?;
+        let producer = producer.to_str().ok_or_else(invalid)?;
+        let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let bytes = d
+            .read("result.json", 1 << 20)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let checksum = |raw: &[u8]| {
+            Sha256::digest(raw)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        if pin.to_str() != Some(checksum(&bytes).as_str()) {
+            return Err(invalid());
+        }
+        let report: Value = serde_json::from_slice(&bytes)?;
+        if report["job"] != json!(cfg.job) || required(&d, "pair.json")? != record {
+            return Err(invalid());
+        }
+        let manifest = paired::engine01::tail::partition(&report, scope, producer)?;
+        enabled(path)?;
+        d.create(&format!("boundary-{scope}.json"), &manifest)
+            .map_err(io::Error::other)?;
+        println!("{}", checksum(&manifest));
+        return Ok(());
+    }
     if mode == "--engine-stop" {
         if !args.is_empty() || !(cfg.job.engine01() || cfg.job.queue01()) || cfg.holdout {
             return Err(invalid());

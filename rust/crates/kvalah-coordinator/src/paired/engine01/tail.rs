@@ -66,6 +66,99 @@ fn ranges(h: &Value, bytes: u64) -> io::Result<()> {
     }
     ensure(offset == bytes, "missing bytes")
 }
+const TRAIN: &str = "f25c90c0da9d6ec9560b855929fbf8412c9fc25c6c90f3a7eed2e1343c872d92";
+const FROZEN: &str = "66cd019f9ecc5b8ccbbc5f1d14a1b772351bb495dfa7275a6aa4c0af7c9f67e9";
+const TOKENIZER: &str = "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539";
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+// These pins cover the authorized target, padding, order and mask descriptors.
+// The job separately pins the full document including every activation hash.
+fn manifest(scope: &str, producer: &str, packets: &Value) -> io::Result<Value> {
+    let descriptor = match scope {
+        "all" => "3251c8af38f110e0a6ac2a0e049f5755407dc978fab335ee145eba5c08dbc652",
+        "apple_pair" => "d359e1c5252d9d2a14a016d78d7ac0336cd1de4c3099c1691b9298e4c8c69dec",
+        "apple" => "c24e3c04f0f2ff2784ca46c796ae6213af3bf78607e30e30ec05b5a91e927dde",
+        _ => return Err(reject("unsupported boundary scope")),
+    };
+    ensure(hex(producer, 40), "missing producer revision")?;
+    let mut rows = packets.clone();
+    let obj = rows
+        .as_object_mut()
+        .ok_or_else(|| reject("invalid packet map"))?;
+    ensure(
+        obj.len() == if scope == "all" { 144 } else { 49 },
+        "wrong packet count",
+    )?;
+    for row in obj.values_mut() {
+        let h = row.as_object_mut().and_then(|r| r.remove("sha"));
+        ensure(
+            h.as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|v| hex(v, 64)),
+            "activation pin",
+        )?;
+    }
+    ensure(
+        hash(&serde_json::to_vec(&rows)?) == descriptor,
+        "unapproved labels, mask or order",
+    )?;
+    Ok(json!({"cut":20,"dataset":TRAIN,"frozen":FROZEN,"ids":KEYS,
+        "mask":"causal-right-pad-position-0","packets":packets,"producer":producer,
+        "rope":1_000_000,"scope":scope,"seed":39017,"source":QWEN,"subset":FILE,"tokenizer":TOKENIZER}))
+}
+
+/// Derive only the requested partition from a locally audited, sealed export.
+/// The caller checks the approved report digest before parsing it.
+pub fn partition(report: &Value, scope: &str, producer: &str) -> io::Result<Vec<u8>> {
+    let stages = &report["result"]["runs"][0]["rounds"];
+    ensure(
+        report["state"] == "completed"
+            && report["job"]["prompt"] == "engine01-export"
+            && stages.as_array().is_some_and(|r| r.len() == 12),
+        "incomplete export",
+    )?;
+    let mut packets = serde_json::Map::new();
+    for round in stages.as_array().ok_or_else(|| reject("rounds"))? {
+        for part in round["shards"].as_array().ok_or_else(|| reject("shards"))? {
+            ensure(part["frozen"] == FROZEN, "frozen tensors changed")?;
+            for packet in part["packets"]
+                .as_array()
+                .ok_or_else(|| reject("absent export"))?
+            {
+                let i = packet["indices"][0]
+                    .as_u64()
+                    .ok_or_else(|| reject("packet id"))?;
+                ensure(
+                    packets.insert(i.to_string(), packet.clone()).is_none(),
+                    "duplicate packet",
+                )?;
+            }
+        }
+    }
+    let full = Value::Object(packets);
+    let approved = manifest("all", producer, &full)?;
+    if scope == "all" {
+        return Ok(serde_json::to_vec(&approved)?);
+    }
+    let mut selected = serde_json::Map::new();
+    for (id, packet) in full.as_object().ok_or_else(|| reject("packet map"))? {
+        let i = id.parse::<u64>().map_err(|_| reject("packet id"))?;
+        if i == 0 || i % 3 == if scope == "apple_pair" { 1 } else { 2 } {
+            selected.insert(id.clone(), packet.clone());
+        }
+    }
+    Ok(serde_json::to_vec(&manifest(
+        scope,
+        producer,
+        &Value::Object(selected),
+    )?)?)
+}
+
 pub fn verify(
     root: &Path,
     pin: &str,
@@ -108,6 +201,14 @@ pub fn verify(
         .collect();
     ensure(size == SIZE && hex == FILE, "partial model digest")?;
     let data = metadata(root, "boundary.json", pin)?;
+    let scope = data["scope"].as_str().ok_or_else(|| reject("scope"))?;
+    let producer = data["producer"]
+        .as_str()
+        .ok_or_else(|| reject("producer"))?;
+    ensure(
+        data == manifest(scope, producer, &data["packets"])?,
+        "boundary metadata",
+    )?;
     let entries = data["packets"]
         .as_object()
         .ok_or_else(|| reject("missing boundary"))?;
@@ -191,6 +292,21 @@ mod tests {
                 assert!(ranges(&v, 100).is_err());
             }
         }
+    }
+    #[test]
+    fn untrusted_descriptor_or_export_is_never_a_delivery() {
+        assert!(partition(&json!({}), "all", &"a".repeat(40)).is_err());
+        let mut rows = serde_json::Map::new();
+        for i in 0..49 {
+            rows.insert(
+                i.to_string(),
+                json!({"sha":FILE,"lengths":[1,2],"masks":KEYS}),
+            );
+        }
+        for scope in ["all", "other", "apple_pair", "apple"] {
+            assert!(manifest(scope, &"a".repeat(40), &Value::Object(rows.clone())).is_err());
+        }
+        assert!(!hex(&"A".repeat(40), 40));
     }
     #[test]
     fn fingerprint_cannot_be_a_path() {
