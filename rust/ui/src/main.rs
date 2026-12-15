@@ -72,6 +72,26 @@ fn standard_root() -> io::Result<PathBuf> {
     }
 }
 
+// This only selects the profile format. Desktop authorizes each operation.
+fn profile_format(pair: bool, engine: bool) -> bool {
+    #[cfg(feature = "lab-engine")]
+    {
+        pair != engine
+    }
+    #[cfg(not(feature = "lab-engine"))]
+    {
+        pair && !engine
+    }
+}
+
+#[test]
+fn launcher_requires_one_supported_enrollment() {
+    assert!(profile_format(true, false));
+    assert_eq!(profile_format(false, true), cfg!(feature = "lab-engine"));
+    assert!(!profile_format(false, false));
+    assert!(!profile_format(true, true));
+}
+
 fn arguments() -> io::Result<Option<Options>> {
     let mut args = std::env::args_os().skip(1);
     let mut pairs = Vec::new();
@@ -96,8 +116,17 @@ fn arguments() -> io::Result<Option<Options>> {
                     .filter(|p| p.is_absolute())
                     .ok_or_else(|| io::Error::other("Missing paired profile"))?;
                 let path = root.canonicalize()?;
-                if std::fs::read(path.join(".kvalah-desktop-lab"))? != b"kvalah-desktop-lab/1"
-                    || !path.join("pair.json").is_file()
+                let regular = |name: &str| -> io::Result<bool> {
+                    match std::fs::symlink_metadata(path.join(name)) {
+                        Ok(m) if m.is_file() => Ok(true),
+                        Ok(_) => Err(io::Error::other("Invalid enrollment file")),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                };
+                if !regular(".kvalah-desktop-lab")?
+                    || std::fs::read(path.join(".kvalah-desktop-lab"))? != b"kvalah-desktop-lab/1"
+                    || !profile_format(regular("pair.json")?, regular("engine02.json")?)
                 {
                     return Err(io::Error::other("Pair enrollment required"));
                 }

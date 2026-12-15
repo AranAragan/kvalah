@@ -2,8 +2,29 @@
 //! are separate directory capabilities. No file name ever arrives from a peer.
 use super::*;
 mod supervisor;
-#[cfg(test)]
+// The hosted workspace runs with --include-ignored. Private replay inputs
+// are available only in the explicitly enabled operator build.
+#[cfg(all(test, feature = "lab-engine"))]
 mod tests;
+
+#[test]
+fn reject_ambiguous_envelopes_and_malformed_part_requests() {
+    // Invalid wire fragments only. No identity or model fixture is required.
+    for raw in [
+        r#"{"grant":"","object":0,"index":-1}"#,
+        r#"{"grant":"","object":0,"index":1,"index":2}"#,
+        r#"{"grant":"","object":0,"index":0,"path":""}"#,
+        r#"{"grant":"","object":18446744073709551616,"index":0}"#,
+    ] {
+        assert!(serde_json::from_str::<Pull>(raw).is_err());
+    }
+    assert!(
+        serde_json::from_str::<Signed>(r#"{"payload":"","signature":"","leaf":"","scope":""}"#)
+            .is_err()
+    );
+    assert!(!finite_fp16(&[]));
+    assert!(!finite_fp16(&[0]));
+}
 use kvalah_coordinator::paired::engine01::tail;
 use kvalah_storage::{StreamLayout, StreamStore, StreamTimings};
 use kvalah_transport::traffic::{AUTOMATIC_START_PART_BYTES, TrafficController};
