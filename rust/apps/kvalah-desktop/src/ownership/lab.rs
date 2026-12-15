@@ -158,3 +158,15 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
         expires: p.expires,
     })
 }
+
+/// Pair delivery has a process-local automatic bucket. Until a shared
+/// multi-peer sender exists, never multiply that budget across QA profiles.
+pub(crate) fn delivery_lane(path: &Path) -> io::Result<std::fs::File> {
+    let (profile, host, _) = roots(path)?;
+    active(&profile, &host)?;
+    let lane = host
+        .lock_file("en-delivery-egress.lock")
+        .map_err(io::Error::other)?;
+    lane.try_lock().map_err(io::Error::other)?;
+    Ok(lane)
+}

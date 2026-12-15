@@ -1,7 +1,10 @@
 //! Pull-only transfer in an operator-bound Pair session. The source and cache
 //! are separate directory capabilities. No file name ever arrives from a peer.
 use super::*;
+mod observation;
+mod reconcile;
 mod supervisor;
+pub(super) use observation::Trace;
 // The hosted workspace runs with --include-ignored. Private replay inputs
 // are available only in the explicitly enabled operator build.
 #[cfg(all(test, feature = "lab-engine"))]
@@ -43,7 +46,7 @@ fn sizes(shard: usize) -> [u64; 4] {
 }
 const CAP: u64 = 410 << 20;
 const FRAME: usize = 512 << 10;
-const VERSION: &str = "kvalah.en.delivery/2";
+const VERSION: &str = "kvalah.en.delivery/2.1";
 const NOTICE: &str = "Qwen2.5-0.5B-Instruct, Apache-2.0, modified subset BF16 layers 20..24 + final norm + shared table. L. S. Benitez Pereira, Classification of IT Support Tickets, doi:10.5281/zenodo.7648117 CC BY 4.0 https://creativecommons.org/licenses/by/4.0/ screened, shortened and encoded.";
 fn check(ok: bool) -> io::Result<()> {
     if ok {
@@ -135,6 +138,8 @@ pub(super) struct Context<'a> {
     pub pin: String,
     pub session: lab::Session,
     pub leg: u8,
+    pub batch: u8,
+    pub trace: Trace,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -203,6 +208,11 @@ struct Grant {
     generation: u64,
     issued: u64,
     deadline: u64,
+    // Legacy envelopes are readable for private replay, never executable.
+    #[serde(default)]
+    worker_generation: u64,
+    #[serde(default)]
+    job_until: u64,
     job: String,
     attempt: u32,
     round: u8,
@@ -243,35 +253,46 @@ impl Prefix {
     }
 }
 impl Grant {
+    fn within_window(&self, clock: u64) -> bool {
+        self.issued <= clock.saturating_add(5) && self.deadline > clock.saturating_add(5)
+    }
     fn verify(&self, reg: &Registration, h: &Signed, hello: &Hello) -> io::Result<()> {
-        let shard = reg.slot - 1 + 2 * usize::from(self.leg == 4);
+        check(self.round < 3 && (reg.recovery || self.round == 0))?;
+        let shard = reg.slot - 1 + 2 * usize::from(self.round);
         self.prefix.verify(shard)?;
         let clock = now()?;
+        self.validate_at(reg, h, hello, shard, clock)
+    }
+    fn validate_at(
+        &self,
+        reg: &Registration,
+        h: &Signed,
+        hello: &Hello,
+        shard: usize,
+        clock: u64,
+    ) -> io::Result<()> {
         check(
             self.version == VERSION
                 && self.hello == lab::digest(&encode(h)?)
                 && self.issuer == reg.members[0]
                 && self.recipient == reg.members[reg.slot]
                 && self.generation != 0
-                && self.issued <= clock.saturating_add(5)
-                && self.deadline > clock
+                && self.within_window(clock)
+                && self.worker_generation == hello.session
+                && self.deadline <= self.job_until
+                && self.job_until <= hello.expires
+                && self.job_until <= self.issued.saturating_add(5400)
                 && self.deadline > self.issued
                 && self.deadline - self.issued <= 1800
                 && self.deadline <= hello.expires
                 && hex(&self.job, 64)
                 && self.leg == hello.leg
                 && if reg.recovery {
-                    (1..=4).contains(&self.leg)
+                    (1..=supervisor::MAX_LEGS).contains(&self.leg)
                 } else {
                     self.leg == 0
                 }
-                && self.attempt
-                    == if (1..=3).contains(&self.leg) {
-                        u32::from(self.leg)
-                    } else {
-                        1
-                    }
-                && self.round == 0
+                && (1..=u32::from(self.leg.max(1))).contains(&self.attempt)
                 && usize::from(self.shard) == reg.slot - 1
                 && self.contract == contract(shard)?
                 && hex(&self.source_commit, 40)
@@ -335,14 +356,7 @@ struct Ready {
 
 impl Context<'_> {
     fn active(&self, until: u64) -> io::Result<()> {
-        let r = &self.registration;
-        let s = lab::check(self.path, &self.pin, r.scope()?, false)?;
-        check(
-            s.generation == self.session.generation
-                && s.expires == self.session.expires
-                && lab::digest(&required(self.d, "engine02.json")?) == self.pin
-                && now()? < until,
-        )
+        self.timed_admission(until)
     }
     fn sign<T: Serialize + DeserializeOwned>(&self, v: &T) -> io::Result<Signed> {
         let r = &self.registration;
@@ -395,6 +409,34 @@ impl Context<'_> {
             .lock_file("delivery.lock")
             .map_err(io::Error::other)?;
         guard.try_lock().map_err(io::Error::other)?;
+        self.active(self.session.expires)?;
+        let _lane = if r.coordinator && mode != "--engine-inspect" {
+            Some(lab::delivery_lane(self.path)?)
+        } else {
+            None
+        };
+        if !r.coordinator && self.leg <= 1 {
+            check(
+                !self
+                    .d
+                    .entries_bounded(256)
+                    .map_err(io::Error::other)?
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cache")),
+            )?;
+        }
+        if mode == "--engine-inspect" && r.recovery {
+            for batch in 0..3 {
+                self.batch = batch;
+                self.observed(mode)?;
+            }
+            return Ok(());
+        }
+        self.observed(mode)
+    }
+
+    fn exchange(&self, mode: &OsStr) -> io::Result<()> {
+        let r = &self.registration;
         let start = Instant::now();
         self.active(self.session.expires)?;
         let leaf = required(self.d, "leaf.der")?;
@@ -419,12 +461,24 @@ impl Context<'_> {
             let shard = self.descriptor();
             prefix.verify(shard)?;
             self.sign(&prefix)?;
+            let input = self
+                .d
+                .read(
+                    &self.source_name(ARTIFACTS[3]),
+                    activation_bytes(shard) as u64,
+                )
+                .map_err(io::Error::other)?
+                .ok_or_else(invalid)?;
+            check(finite_fp16(&input) && lab::digest(&input) == prefix.activation)?;
             let mut weights = self.d.open_file(ARTIFACTS[2]).map_err(io::Error::other)?;
             verify_weights(&mut weights, &required(self.d, ARTIFACTS[1])?, || {
                 self.active(self.session.expires)
             })?;
             for (i, name) in ARTIFACTS.iter().enumerate() {
-                let mut file = self.d.open_file(name).map_err(io::Error::other)?;
+                let mut file = self
+                    .d
+                    .open_file(&self.source_name(name))
+                    .map_err(io::Error::other)?;
                 let layout = StreamLayout::index_preferred(
                     &mut file,
                     sizes(shard)[i],
@@ -443,17 +497,11 @@ impl Context<'_> {
             }
             return Ok(());
         }
-        self.save("opening.json",&json!({"at":now()?,"binary":runtime,"pid":std::process::id(),
-            "before": self.d.entries_bounded(96).map_err(io::Error::other)?.iter().map(|(k,_)|k).collect::<Vec<_>>()}))?;
-        let mut socket = Pair::open_guarded(
-            r.endpoint,
-            r.coordinator.then_some(r.worker),
-            false,
-            leaf,
-            required(self.d, "key.der")?,
-            r.peer(),
-            || self.active(self.session.expires),
-        )?;
+        self.save("opening.json",&json!({"at":now()?,"binary":runtime,"pid":std::process::id(),"batch":self.batch,
+            "before": self.d.entries_bounded(256).map_err(io::Error::other)?.iter().map(|(k,_)|k).collect::<Vec<_>>()}))?;
+        let mut socket = self.connect()?;
+        self.trace.event("signed_request");
+        let anchor = Instant::now();
         self.active(self.session.expires)?;
         let binding = lab::digest(&socket.binding());
         let hello: Signed = if r.coordinator {
@@ -494,10 +542,11 @@ impl Context<'_> {
                 && request.leg == self.leg
                 && request.previous == self.previous()?.map(|(pin, _)| pin)
                 && request.free >= CAP
-                && request.quota >= CAP
+                && request.quota == r.quota
                 && request.runtime == r.runtime,
         )?;
         self.save("request.json", &hello)?;
+        self.trace.event("grant");
         let signed: Signed = if r.coordinator {
             let grant = self.grant(&hello, &request)?;
             grant.verify(r, &hello, &request)?;
@@ -508,7 +557,13 @@ impl Context<'_> {
         let grant: Grant = signed.verify(&r.members[0], false)?;
         grant.verify(r, &hello, &request)?;
         self.active(grant.deadline)?;
+        self.trace.bind(&grant, anchor)?;
         self.check_continuity(&grant)?;
+        if let Some((_, old)) = self.previous()? {
+            // The real previous grant cannot authorize the new signed request.
+            check(old.verify(r, &hello, &request).is_err())?;
+            self.trace.event("stale_grant_denied");
+        }
         self.save("grant.json", &signed)?;
         let pin = lab::digest(&encode(&signed)?);
         let mut sent = None;
@@ -520,6 +575,7 @@ impl Context<'_> {
             let ready = self.download(&mut socket, &grant, &pin, start)?;
             self.sign(&ready)?
         };
+        self.trace.event("receipt");
         let verified: Ready = receipt.verify(&r.members[r.slot], true)?;
         check(
             sent.is_none_or(|(bytes, reused)| {
@@ -542,13 +598,47 @@ impl Context<'_> {
         self.active(grant.deadline)?;
         self.save("delivered.json", &receipt)?;
         let ack = lab::digest(&encode(&receipt)?);
-        if r.coordinator {
-            send(&mut socket, &ack)?;
-        } else {
+        self.trace.event("ack");
+        if !r.coordinator {
             send(&mut socket, &receipt)?;
-            check(recv::<String>(&mut socket)? == ack)?;
         }
-        self.save("finished.json",&json!({"elapsed_us":start.elapsed().as_micros(),"tls":socket.traffic(),"receipt":ack,"at":now()?}))?;
+        let (tls, replay) = if r.recovery && self.batch == 0 {
+            // Fault at the durable, verified receipt boundary, before ACK.
+            if !r.coordinator {
+                let mut byte = [0];
+                match socket.read(&mut byte) {
+                    Ok(0) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    _ => return Err(io::Error::other("expected acknowledgement loss")),
+                }
+            }
+            let tls = socket.traffic();
+            drop(socket);
+            self.save(
+                "ack-loss.json",
+                &json!({"receipt":ack,"elapsed_us":start.elapsed().as_micros()}),
+            )?;
+            (tls, Some(self.reconcile(&grant, &verified, &ack)?))
+        } else {
+            if r.coordinator {
+                send(&mut socket, &ack)?;
+            } else {
+                check(recv::<String>(&mut socket)? == ack)?;
+            }
+            (socket.traffic(), None)
+        };
+        self.active(grant.deadline)?;
+        self.save(
+            "finished.json",
+            &json!({"elapsed_us":start.elapsed().as_micros(),"tls":tls,"replay_tls":replay,
+            "receipt":ack,"at":now()?,"batch":self.batch,"job":grant.job,"pid":std::process::id()}),
+        )?;
         println!(
             "{}",
             json!({"status":"delivery_verified","receipt":ack,"bytes":verified.received})
@@ -589,7 +679,22 @@ impl Context<'_> {
         let issued = now()?;
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| invalid())?;
-        let deadline = (issued + 1800)
+        let previous = self.previous()?;
+        let job_until = previous.as_ref().map_or_else(
+            || {
+                (issued + 5400)
+                    .min(request.expires)
+                    .min(self.session.expires)
+            },
+            |(_, g)| g.job_until,
+        );
+        let same = previous
+            .as_ref()
+            .map(|(_, g)| g)
+            .filter(|old| old.round == self.batch);
+        let ttl = if self.leg == 3 { 40 } else { 1800 };
+        let deadline = (issued + ttl)
+            .min(job_until)
             .min(request.expires)
             .min(self.session.expires);
         check(deadline > issued + 15)?;
@@ -602,17 +707,11 @@ impl Context<'_> {
             issued,
             deadline,
             leg: self.leg,
-            job: if matches!(self.leg, 2 | 3) {
-                self.previous()?.ok_or_else(invalid)?.1.job
-            } else {
-                lab::digest(&nonce)
-            },
-            attempt: if (1..=3).contains(&self.leg) {
-                u32::from(self.leg)
-            } else {
-                1
-            },
-            round: 0,
+            job_until,
+            worker_generation: request.session,
+            job: same.map_or_else(|| lab::digest(&nonce), |old| old.job.clone()),
+            attempt: same.map_or(1, |old| old.attempt + 1),
+            round: self.batch,
             shard: (self.registration.slot - 1) as u8,
             contract: contract(shard)?,
             source_commit: origin.commit,
@@ -626,6 +725,7 @@ impl Context<'_> {
     fn serve(&self, s: &mut Pair, g: &Grant, pin: &str) -> io::Result<([u64; 4], [usize; 4])> {
         let mut bytes_by_object = [0u64; 4];
         let mut reused = g.layout.each_ref().map(|l| l.parts.len());
+        self.trace.event("serve");
         let pacer = TrafficController::automatic();
         let runtime = tokio::runtime::Handle::current();
         let mut billed = 0u64;
@@ -642,6 +742,7 @@ impl Context<'_> {
                 .map_err(io::Error::other)?;
             let mut last = None;
             loop {
+                self.trace.phase("pull");
                 self.active(g.deadline)?;
                 let pull: Pull = recv(s)?;
                 self.active(g.deadline)?;
@@ -649,31 +750,86 @@ impl Context<'_> {
                 let Some(index) = pull.index else { break };
                 check(index < l.parts.len() && last.is_none_or(|n| index > n))?;
                 self.cut(i, index, 0)?;
+                // Only negotiate renewal at a requested, still missing boundary.
+                // No reset of the job deadline. A lost negotiation fails closed.
+                let remaining = l.bytes - index as u64 * AUTOMATIC_START_PART_BYTES
+                    + g.layout[i + 1..].iter().map(|l| l.bytes).sum::<u64>();
+                let left = g.deadline.saturating_sub(now()?);
+                let estimate = remaining.div_ceil(pacer.rate_bytes_s().max(1));
+                if self.registration.recovery
+                    && ((self.leg == 3 && i == 2 && index == 2)
+                        || (left <= 25 && estimate + 10 >= left))
+                {
+                    self.trace.phase("renewal_negotiation");
+                    s.write_all(&0u32.to_be_bytes())?;
+                    s.flush()?;
+                    let mut b = [0];
+                    s.read_exact(&mut b)?;
+                    check(b == [3])?;
+                    self.rotate(g, pin, i, index)?;
+                    return Err(invalid());
+                }
+                self.trace.phase("read_part");
+                let read = Instant::now();
                 let bytes = l.read_part(&mut f, index).map_err(io::Error::other)?;
+                let read_us = read.elapsed().as_micros();
                 billed = billed.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
                 check(billed <= g.budget)?;
                 let started = Instant::now();
                 let mut offset = 0;
+                let auth_start = self.trace.auth_us();
+                let (mut frames, mut acks, mut ack_us, mut pace_us, mut write_us) =
+                    (0u32, 0u32, 0u128, 0u128, 0u128);
+                let mut control_us = Vec::new();
                 let rate = pacer.rate_bytes_s();
                 while offset < bytes.len() {
                     self.active(g.deadline)?;
-                    let n = (pacer.rate_bytes_s() / 5).clamp(4096, 128 << 10) as usize;
+                    self.trace.phase("data");
+                    // Data blocks are acknowledged independently of the durable
+                    // part. Preserve the small automatic frames and Stop polling.
+                    let n = (pacer.rate_bytes_s() / 2).clamp(4096, 128 << 10) as usize;
                     let end = (offset + n).min(bytes.len());
+                    let writing = Instant::now();
                     s.write_all(&((end - offset) as u32).to_be_bytes())?;
+                    write_us += writing.elapsed().as_micros();
+                    let mut poll = Instant::now();
                     while offset < end {
-                        let n = tokio::task::block_in_place(|| {
-                            runtime.block_on(s.data_frame(&pacer, &bytes[offset..end]))
+                        if poll.elapsed() >= Duration::from_millis(180) {
+                            self.active(g.deadline)?;
+                            poll = Instant::now();
+                        }
+                        let writing = Instant::now();
+                        let (n, wait) = tokio::task::block_in_place(|| {
+                            runtime.block_on(s.measured_data_frame(&pacer, &bytes[offset..end]))
                         })?;
+                        write_us += writing.elapsed().saturating_sub(wait).as_micros();
+                        pace_us += wait.as_micros();
+                        frames += 1;
                         offset += n;
                         delivered += n as u64;
                     }
+                    let writing = Instant::now();
                     s.flush()?;
+                    write_us += writing.elapsed().as_micros();
+                    self.trace.phase("data_ack");
                     let ping = Instant::now();
                     let mut probe = [0];
                     s.read_exact(&mut probe)?;
                     check(probe == [1])?;
+                    ack_us += ping.elapsed().as_micros();
+                    acks += 1;
                     self.cut(i, index, offset)?;
-                    pacer.observe_control(ping.elapsed());
+                    // Probe the authenticated stream only after draining data.
+                    // This is an in-band echo, never an independent control RTT.
+                    self.trace.phase("echo");
+                    let ping = Instant::now();
+                    s.write_all(&[2])?;
+                    s.flush()?;
+                    s.read_exact(&mut probe)?;
+                    check(probe == [2])?;
+                    let echo = ping.elapsed();
+                    control_us.push(echo.as_micros());
+                    pacer.observe_control(echo);
                     if report.elapsed() >= Duration::from_millis(250) {
                         pacer.observe_delivery(delivered, report.elapsed());
                         delivered = 0;
@@ -683,7 +839,10 @@ impl Context<'_> {
                 writeln!(
                     log,
                     "{}",
-                    json!({"object":i,"index":index,"sent":bytes.len(),"us":started.elapsed().as_micros(),"initial_rate":rate,"after_rate":pacer.rate_bytes_s()})
+                    json!({"object":i,"index":index,"sent":bytes.len(),"us":started.elapsed().as_micros(),"initial_rate":rate,"after_rate":pacer.rate_bytes_s(),
+                        "read_hash_us":read_us,"pace_us":pace_us,"tls_write_us":write_us,"frames":frames,
+                        "data_acks":acks,"data_ack_us":ack_us,"echo_us":control_us,"remaining_before":remaining,
+                        "estimate_s":estimate,"left_s":left,"authority_us":self.trace.auth_us()-auth_start})
                 )?;
                 bytes_by_object[i] += bytes.len() as u64;
                 reused[i] -= 1;
@@ -698,6 +857,7 @@ impl Context<'_> {
         Ok((bytes_by_object, reused))
     }
     fn download(&self, s: &mut Pair, g: &Grant, pin: &str, start: Instant) -> io::Result<Ready> {
+        self.trace.event("download");
         let dir = self.d.child("cache", true).map_err(io::Error::other)?;
         let root = self.path.join("cache");
         let store =
@@ -744,20 +904,37 @@ impl Context<'_> {
                             )?;
                             self.cut(i, index, 0)?;
                             let mut buf = vec![0; part.bytes as usize];
+                            let mut read_us=0u128;
+                            let mut acks=0u32;
                             let mut offset = 0;
                             while offset < buf.len() {
                                 self.active(g.deadline)?;
+                                self.trace.phase("read_data");
+                                let started=Instant::now();
                                 let mut len = [0; 4];
                                 s.read_exact(&mut len)?;
                                 let n = u32::from_be_bytes(len) as usize;
+                                if n==0 && offset==0 && self.registration.recovery{
+                                    self.active(g.deadline)?;
+                                    s.write_all(&[3])?;s.flush()?;
+                                    self.rotate(g,pin,i,index)?;
+                                    return Err(invalid());
+                                }
                                 check((1..=128 << 10).contains(&n) && n <= buf.len() - offset)?;
                                 s.read_exact(&mut buf[offset..offset + n])?;
+                                read_us+=started.elapsed().as_micros();
+                                acks+=1;
+                                self.trace.phase("send_ack");
                                 s.write_all(&[1])?;
                                 s.flush()?;
                                 offset += n;
                                 self.cut(i, index, offset)?;
+                                let mut echo=[0];s.read_exact(&mut echo)?;check(echo==[2])?;
+                                s.write_all(&echo)?;s.flush()?;
                             }
                             self.active(g.deadline)?;
+                            self.trace.phase("store");
+                            writeln!(log,"{}",json!({"object":i,"received_index":index,"bytes":buf.len(),"data_acks":acks,"read_us":read_us}))?;
                             pending = Some(index);
                             Ok(buf)
                         };
@@ -778,6 +955,7 @@ impl Context<'_> {
             }
             let stored = begin.elapsed().as_micros();
             self.active(g.deadline)?;
+            self.trace.phase("verify_object");
             let mut data = store.contents(l).map_err(io::Error::other)?;
             match i {
                 1 => {

@@ -158,7 +158,7 @@ async fn checked_view(index: usize) -> Value {
             }
             let recovery = scope.starts_with("en-resume-");
             let finished = if recovery {
-                "leg-4-finished.json"
+                "delivery-complete.json"
             } else if scope == "en-prefix/2" {
                 "prefix.json"
             } else {

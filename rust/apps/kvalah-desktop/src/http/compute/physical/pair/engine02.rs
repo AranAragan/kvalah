@@ -160,6 +160,8 @@ pub(super) fn command(
                 pin,
                 session,
                 leg: 0,
+                batch: 0,
+                trace: delivery::Trace::new()?,
             }
             .run(mode);
         }

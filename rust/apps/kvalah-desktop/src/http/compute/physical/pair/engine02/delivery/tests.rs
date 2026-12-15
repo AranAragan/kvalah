@@ -139,6 +139,15 @@ fn earlier_grant_cannot_cross_a_new_request() {
             && grant.layouts == next.layouts
     );
     assert_eq!(b.previous, Some(lab::digest(&encode(&envelope).unwrap())));
+    assert!(grant.within_window(grant.deadline - 6));
+    for t in [
+        grant.deadline - 5,
+        grant.deadline,
+        grant.deadline + 1,
+        u64::MAX,
+    ] {
+        assert!(!grant.within_window(t));
+    }
     assert!(grant.verify(&r, &second, &b).is_err());
     assert!(next.verify(&r, &first, &a).is_err());
     assert!(envelope.verify::<Grant>(r.peer(), false).is_err());
@@ -232,4 +241,47 @@ fn real_packets_bound_to_slot_and_sequence() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "read only operator-provided signed recovery records"]
+fn earlier_break_cannot_witness_a_later_exit() {
+    let path = PathBuf::from(std::env::var_os("KVALAH_ENGINE02_RECOVERY_RECORDS").unwrap());
+    assert!(path.is_absolute());
+    let d = Directory::open(&path).unwrap();
+    let raw = required(&d, "engine02.json").unwrap();
+    let Profile::Delivery { registration } = serde_json::from_slice(&raw).unwrap() else {
+        panic!()
+    };
+    let raw_grant = d.read("leg-1-grant.json", FRAME as u64).unwrap().unwrap();
+    let g: Grant = serde_json::from_slice::<Signed>(&raw_grant)
+        .unwrap()
+        .verify(registration.local(), false)
+        .unwrap();
+    let ctx = Context {
+        path: &path,
+        d: &d,
+        registration,
+        pin: lab::digest(&raw),
+        session: lab::Session {
+            generation: g.generation,
+            expires: g.deadline,
+        },
+        leg: 3,
+        batch: 0,
+        trace: Trace::new().unwrap(),
+    };
+    let pid = |n| {
+        serde_json::from_slice::<Value>(&required(&d, &format!("leg-{n}-opening.json")).unwrap())
+            .unwrap()["pid"]
+            .as_u64()
+            .unwrap() as u32
+    };
+    assert!(ctx.witness(pid(1), false).is_err());
+    assert!(ctx.witness(pid(3), true).is_err());
+    assert!(ctx.witness(pid(3), false).is_err());
+    assert!(
+        ctx.previous().is_err(),
+        "legacy read grants must not continue a new chain"
+    );
 }

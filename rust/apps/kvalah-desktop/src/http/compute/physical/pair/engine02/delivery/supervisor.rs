@@ -1,13 +1,14 @@
-//! A bounded lab supervisor owns the sequence. Each child must also take
-//! delivery.lock. Losing the parent never grants takeover of a live child.
+//! Each child must prove its outcome. An absent receipt is never retry permission.
 use super::*;
 
+pub(super) const MAX_LEGS: u8 = 9;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Launch {
     generation: u64,
     pin: String,
     leg: u8,
+    batch: u8,
     nonce: [u8; 32],
 }
 
@@ -22,7 +23,7 @@ impl Registration {
 }
 impl Context<'_> {
     pub(super) fn descriptor(&self) -> usize {
-        self.registration.slot - 1 + 2 * usize::from(self.leg == 4)
+        self.registration.slot - 1 + 2 * usize::from(self.batch)
     }
     pub(super) fn label(&self, key: &str) -> String {
         if self.leg == 0 {
@@ -32,13 +33,13 @@ impl Context<'_> {
         }
     }
     pub(super) fn source_name(&self, key: &str) -> String {
-        if self.leg == 4 && matches!(key, "prefix.json" | "x02.bin" | "origin.json") {
-            format!("next-{key}")
+        let stem = ["", "next-", "third-"][usize::from(self.batch)];
+        if matches!(key, "prefix.json" | "x02.bin" | "origin.json") {
+            format!("{stem}{key}")
         } else {
             key.into()
         }
     }
-
     pub(super) fn previous(&self) -> io::Result<Option<(String, Grant)>> {
         if self.leg <= 1 {
             return Ok(None);
@@ -60,25 +61,108 @@ impl Context<'_> {
         Ok(Some((lab::digest(&raw), grant)))
     }
     pub(super) fn check_continuity(&self, grant: &Grant) -> io::Result<()> {
-        check(grant.leg == self.leg)?;
+        check(grant.leg == self.leg && grant.round == self.batch)?;
         if let Some((_, old)) = self.previous()? {
             check(
                 old.generation == grant.generation
                     && old.hello != grant.hello
-                    && old.layouts[..3] == grant.layouts[..3],
+                    && old.layouts[..3] == grant.layouts[..3]
+                    && old.worker_generation == grant.worker_generation
+                    && grant.job_until == old.job_until
+                    && grant.issued >= old.issued,
             )?;
-            if self.leg == 4 {
-                check(old.job != grant.job && old.layouts[3] != grant.layouts[3])?;
+            if old.round != grant.round {
+                check(
+                    old.round.checked_add(1) == Some(grant.round)
+                        && grant.attempt == 1
+                        && old.job != grant.job
+                        && old.layouts[3] != grant.layouts[3],
+                )?;
+                let key = format!("leg-{}-finished.json", self.leg - 1);
+                let last: Value = serde_json::from_slice(&required(self.d, &key)?)?;
+                check(last["job"] == old.job && last["batch"] == old.round)?;
             } else {
                 check(
                     old.job == grant.job
                         && old.layouts == grant.layouts
+                        && old.attempt.checked_add(1) == Some(grant.attempt)
                         && old.source_commit == grant.source_commit
-                        && old.producer_binary == grant.producer_binary,
+                        && old.producer_binary == grant.producer_binary
+                        && encode(&old.prefix)? == encode(&grant.prefix)?,
                 )?;
             }
+        } else {
+            check(grant.round == 0 && grant.attempt == 1)?;
         }
         Ok(())
+    }
+
+    pub(super) fn witness(&self, id: u32, success: bool) -> io::Result<(&'static str, String)> {
+        let opened: Value =
+            serde_json::from_slice(&required(self.d, &self.label("opening.json"))?)?;
+        check(opened["pid"] == id && opened["batch"] == self.batch)?;
+        let key = if self.leg < 3 {
+            "break.json"
+        } else if success {
+            "finished.json"
+        } else {
+            "renew.json"
+        };
+        let raw = required(self.d, &self.label(key))?;
+        let m: Value = serde_json::from_slice(&raw)?;
+        check(m["pid"] == id && m["batch"] == self.batch)?;
+        let grant_raw = self
+            .d
+            .read(&self.label("grant.json"), FRAME as u64)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let grant: Grant = serde_json::from_slice::<Signed>(&grant_raw)?
+            .verify(&self.registration.members[0], false)?;
+        self.check_continuity(&grant)?;
+        let kind = match key {
+            "break.json" => {
+                let n = m["unconfirmed_bytes"].as_u64().ok_or_else(invalid)?;
+                check(
+                    !success
+                        && m["object"] == 2
+                        && m["index"] == 1
+                        && m["after_durable"] == 0
+                        && if self.leg == 1 {
+                            n == 0
+                        } else {
+                            n > 0 && n < FRAME as u64
+                        },
+                )?;
+                "cut"
+            }
+            "renew.json" => {
+                check(
+                    !success
+                        && m["grant"] == lab::digest(&grant_raw)
+                        && m["deadline"] == grant.deadline
+                        && m["remaining"]
+                            .as_u64()
+                            .is_some_and(|x| x > 0 && x <= grant.budget),
+                )?;
+                "renew"
+            }
+            _ => {
+                let receipt = required(self.d, &self.label("delivered.json"))?;
+                let ready: Ready =
+                    serde_json::from_slice::<Signed>(&receipt)?.verify(&grant.recipient, true)?;
+                check(
+                    success
+                        && m["receipt"] == lab::digest(&receipt)
+                        && m["job"] == grant.job
+                        && ready.job == grant.job
+                        && ready.grant == lab::digest(&grant_raw)
+                        && ready.checked == grant.layouts
+                        && ready.generation == grant.worker_generation,
+                )?;
+                "ack"
+            }
+        };
+        Ok((kind, lab::digest(&raw)))
     }
 
     pub(super) fn supervise(mut self) -> io::Result<()> {
@@ -93,15 +177,19 @@ impl Context<'_> {
             "supervisor.json",
             &json!({"pid":pid,"at":now()?,"generation":self.session.generation}),
         )?;
-        for leg in 1..=4 {
+        for leg in 1..=MAX_LEGS {
             self.leg = leg;
             self.active(self.session.expires)?;
+            if let Some((_, g)) = self.previous()? {
+                self.active(g.job_until)?;
+            }
             let mut nonce = [0; 32];
             getrandom::fill(&mut nonce).map_err(|_| invalid())?;
             let bytes = encode(&Launch {
                 generation: self.session.generation,
                 pin: self.pin.clone(),
                 leg,
+                batch: self.batch,
                 nonce,
             })?;
             self.save("start.json", &lab::digest(&bytes))?;
@@ -110,34 +198,66 @@ impl Context<'_> {
                 .arg("--engine-transfer")
                 .stdin(Stdio::piped())
                 .spawn()?;
-            let dispatch = child.stdin.take().ok_or_else(invalid)?.write_all(&bytes);
             let id = child.id();
+            let dispatch = child
+                .stdin
+                .take()
+                .ok_or_else(invalid)
+                .and_then(|mut pipe| pipe.write_all(&bytes));
             let exit = child.wait()?;
+            // This record precedes any fallible marker, lock or receipt read.
+            self.save("exit.json",&json!({"pid":id,"parent":pid,"code":exit.code(),"dispatch":dispatch.is_ok(),"at":now()?,"elapsed_us":self.trace.elapsed()}))?;
             dispatch?;
-            let expected = if leg < 3 {
-                "break.json"
-            } else {
-                "finished.json"
-            };
-            let marker = required(self.d, &self.label(expected))?;
             let lock = self
                 .d
                 .lock_file("delivery.lock")
                 .map_err(io::Error::other)?;
-            lock.try_lock().map_err(io::Error::other)?;
-            check(exit.success() == (leg >= 3))?;
-            let opened: Value =
-                serde_json::from_slice(&required(self.d, &self.label("opening.json"))?)?;
-            check(opened["pid"] == id)?;
-            self.save("exit.json",&json!({"pid":id,"parent":pid,"code":exit.code(),"at":now()?,"witness":lab::digest(&marker)}))?;
+            let held = lock.try_lock();
+            let witness = self.witness(id, exit.success());
+            let exists = |name| {
+                self.d
+                    .read(&self.label(name), 16384)
+                    .ok()
+                    .map(|x| x.is_some())
+            };
+            self.save("outcome.json",&json!({"delivery_lock_free":held.is_ok(),"marker_valid":witness.is_ok(),
+                "cut":exists("break.json"),"renew":exists("renew.json"),"finished":exists("finished.json"),
+                "receipt":exists("delivered.json"),"witness":witness.as_ref().ok(),"pid":id,"batch":self.batch,
+                "gpu_permit_requested":false}))?;
+            held.map_err(io::Error::other)?;
+            let (kind, _) = witness?;
             drop(lock);
-            if leg < 4 {
-                self.active(self.session.expires)?;
-                let jitter = getrandom::u64().map_err(|_| invalid())? % 120;
-                std::thread::sleep(Duration::from_millis(220 + jitter));
+            if kind == "ack" {
+                if self.batch == 2 {
+                    self.d
+                        .create(
+                            "delivery-complete.json",
+                            &encode(&json!({"last":leg,"count":3,"at":now()?}))?,
+                        )
+                        .map_err(io::Error::other)?;
+                    return Ok(());
+                }
+                self.batch += 1;
+            } else if kind == "renew" && self.leg == 3 {
+                let m: Value =
+                    serde_json::from_slice(&required(self.d, &self.label("renew.json"))?)?;
+                let until = m["deadline"].as_u64().ok_or_else(invalid)?;
+                while now()? <= until {
+                    self.active(self.session.expires)?;
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                check(self.active(until).is_err())?;
+                self.save(
+                    "expired.json",
+                    &json!({"at":now()?,"deadline":until,"denied":true}),
+                )?;
             }
+            self.active(self.session.expires)?;
+            std::thread::sleep(Duration::from_millis(
+                220 + getrandom::u64().map_err(|_| invalid())? % 120,
+            ));
         }
-        Ok(())
+        Err(io::Error::other("delivery attempt limit"))
     }
 
     pub(super) fn child(&mut self) -> io::Result<()> {
@@ -148,16 +268,15 @@ impl Context<'_> {
         check(
             launch.generation == self.session.generation
                 && launch.pin == self.pin
-                && (1..=4).contains(&launch.leg),
+                && (1..=MAX_LEGS).contains(&launch.leg)
+                && launch.batch < 3,
         )?;
         self.leg = launch.leg;
+        self.batch = launch.batch;
         let hash: String = serde_json::from_slice(&required(self.d, &self.label("start.json"))?)?;
         check(hash == lab::digest(&ticket))?;
         self.active(self.session.expires)
     }
-
-    /// Lab-only fault points use the live transfer. The first cut follows
-    /// the durable ledger for weight part 0, the second splits part 1.
     pub(super) fn cut(&self, i: usize, index: usize, partial: usize) -> io::Result<()> {
         if i != 2
             || index != 1
@@ -168,7 +287,7 @@ impl Context<'_> {
         self.save(
             "break.json",
             &json!({"object":i,"index":index,"unconfirmed_bytes":partial,
-            "after_durable":0,"at":now()?,"pid":std::process::id()}),
+            "after_durable":0,"at":now()?,"pid":std::process::id(),"batch":self.batch}),
         )?;
         Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
