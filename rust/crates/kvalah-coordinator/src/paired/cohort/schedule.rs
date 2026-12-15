@@ -11,6 +11,7 @@ pub(super) struct Recipe {
     pub hosts: usize,
     pub apple_pair: bool,
     pub symbolic: bool,
+    pub native: bool,
 }
 impl Recipe {
     pub fn parse(job: &Job, hosts: usize) -> io::Result<Self> {
@@ -22,6 +23,7 @@ impl Recipe {
             hosts,
             apple_pair: false,
             symbolic,
+            native: job.engine01() && job.prompt == "engine01-r2",
         };
         if let Some(s) = job.prompt.strip_prefix("perf-") {
             recipe.apple_pair = s.ends_with("-mac");
@@ -320,6 +322,7 @@ mod tests {
             k: 4,
             apple_pair: false,
             symbolic: false,
+            native: false,
         }
     }
     fn active(ms: u64, rest: u64) -> Value {

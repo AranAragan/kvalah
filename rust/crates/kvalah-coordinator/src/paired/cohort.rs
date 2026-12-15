@@ -97,6 +97,31 @@ fn validate(r: &Value, q: &Value) -> io::Result<Vec<u8>> {
     };
     let count = index.len() as u64 / 8;
     ensure(count > 0, "empty shard")?;
+    if q["optimizer"] == "adam-v1" {
+        let proof = r["engine"]
+            .as_array()
+            .ok_or_else(|| reject("missing native steps"))?;
+        ensure(
+            proof.len() == count as usize
+                && proof.last().is_some_and(|s| s["child"] == r["child"])
+                && proof.iter().enumerate().all(|(i, s)| {
+                    s["step"] == i + 1
+                        && s["moments"].as_array().is_some_and(|v| {
+                            v.len() == 2
+                                && v.iter().all(|h| {
+                                    h.as_str().is_some_and(|t| {
+                                        t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit())
+                                    })
+                                })
+                        })
+                        && s["in_bytes"].as_u64().is_some_and(|n| n >= SIZE as u64)
+                        && s["out_bytes"].as_u64().is_some_and(|n| n >= SIZE as u64)
+                }),
+            "invalid native step proof",
+        )?;
+    } else {
+        ensure(r.get("engine").is_none(), "unsolicited optimizer")?;
+    }
     let b = tensor(&r["delta"])?;
     ensure(
         ["round", "shard", "seed", "parent"]
@@ -214,7 +239,10 @@ fn worker(
         check_start(job, &expected(start())?, idx, recipe, false)?;
     }
     for seed in job.seed..job.seed + job.limit {
-        let q = probe(seed);
+        let mut q = probe(seed);
+        if recipe.native {
+            q["optimizer"] = json!("adam-v1");
+        }
         ensure(link.receive()? == q, "expected probe")?;
         let res = node.call(q.clone())?;
         validate(&res, &q)?;
@@ -386,7 +414,10 @@ pub fn run(
     let mut db = Journal::open(&dir.join("cohort.sqlite"))?;
     let mut runs = vec![];
     for seed in job.seed..job.seed + job.limit {
-        let q = probe(seed);
+        let mut q = probe(seed);
+        if recipe.native {
+            q["optimizer"] = json!("adam-v1");
+        }
         await_release(dir, next)?;
         let refs = together(local, &mut links, &vec![q.clone(); n])?;
         next = rest(&refs)?;

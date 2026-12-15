@@ -1,5 +1,6 @@
 //! Windows two-stage lab. Only the pinned, embedded sidecar can be dispatched.
 //! Private pairs use a separate, mutually pinned coordinator connection.
+mod adam;
 pub(crate) mod pair;
 #[cfg(windows)]
 use super::windows_preflight;
@@ -203,7 +204,7 @@ impl Monitor {
         Err(io::Error::new(io::ErrorKind::TimedOut, "stage deadline"))
     }
 
-    fn drive(&mut self, child: &mut OwnedProcess, role: &str) -> io::Result<()> {
+    fn drive(&mut self, child: &mut OwnedProcess, role: &str, native: bool) -> io::Result<()> {
         let (mut input, output, errors) = child.take_pipes()?;
         std::thread::spawn(move || {
             let _ = io::copy(&mut errors.take(32768), &mut io::stderr());
@@ -218,6 +219,7 @@ impl Monitor {
         for seq in 0..=512u32 {
             let queued = self.started.elapsed().as_micros();
             let mut arrived = queued;
+            let mut exchange = None;
             if seq != 0 {
                 let frame = self.receive(&peer)?;
                 arrived = self.started.elapsed().as_micros();
@@ -238,13 +240,21 @@ impl Monitor {
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
                 self.check(false)?;
+                if native {
+                    exchange = Some(adam::Exchange::begin(&req, seq)?);
+                }
                 input.write_all(&frame)?;
                 input.flush()?;
             }
             let released = self.started.elapsed().as_micros();
             let start = preparation::moment(self.started);
-            let line = self.receive(&messages)?;
-            let res: Value = serde_json::from_slice(&line)?;
+            let res: Value = if let Some(x) = exchange {
+                let (mut value, steps) = x.run(self, &messages, &mut input)?;
+                value["result"]["engine"] = steps;
+                value
+            } else {
+                serde_json::from_slice(&self.receive(&messages)?)?
+            };
             if res["seq"] != seq || res["role"] != role {
                 return Err(invalid());
             }
@@ -383,7 +393,8 @@ fn run_stage(
             return Err(io::Error::other("placement budget changed"));
         }
     }
-    let engine = plan.first().is_some_and(|v| v == "engine01-r1");
+    let native = plan.first().is_some_and(|v| v == "engine01-r2");
+    let engine = native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {
         use kvalah_coordinator::paired::engine01::Plan;
         #[cfg(windows)]
@@ -417,10 +428,16 @@ fn run_stage(
     // R1 retains the pinned numerical implementation and a single resident
     // session across the 36 local fits. Only the validated Rust plan selects it.
     let mut adapter_plan = plan.to_vec();
-    if engine {
+    if engine && !native {
         adapter_plan[0] = "tickets".into();
     }
-    let code = if adapter_plan.first().is_some_and(|p| {
+    let code = if native {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_adam.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+        )
+    } else if adapter_plan.first().is_some_and(|p| {
         matches!(
             p.as_str(),
             "cohort" | "ns" | "blind" | "profile" | "tickets" | "tickets-test"
@@ -457,7 +474,7 @@ fn run_stage(
     let mut child = OwnedProcess::spawn(cmd)?;
     // On cancellation, telemetry loss or transport failure, drop the owned
     // job immediately. Only the retained outer supervisor may settle it.
-    let result = monitor.drive(&mut child, role);
+    let result = monitor.drive(&mut child, role, native);
     #[cfg(windows)]
     {
         result?;

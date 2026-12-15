@@ -47,6 +47,10 @@ def unpack(req):
 
 
 clock = time.perf_counter_ns
+native = plan == "engine01-r2"
+if native:
+    check("native_update" in globals() and role == "train")
+    plan = "tickets"
 blind = plan in ("blind", "tickets-test")
 check(role in ("train", "evaluate") and cut == "24" and
       (plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
@@ -291,10 +295,14 @@ def train(q):
     for it in range(1, 2 if probe else counts[s]+1):
         loss, logits, grad, span = step(b, indexes[(it-1)*8:it*8])
         losses.append(loss)
-        g = grad / max(1., float(np.linalg.norm(grad)))
-        span.append(clock())
-        m, v = .9*m+.1*g, .999*v+.001*g*g
-        b -= .004*(m/(1-.9**it))/(np.sqrt(v/(1-.999**it))+1e-8)
+        if native:
+            span.append(clock())
+            b = native_update(q, it, grad)
+        else:
+            g = grad / max(1., float(np.linalg.norm(grad)))
+            span.append(clock())
+            m, v = .9*m+.1*g, .999*v+.001*g*g
+            b -= .004*(m/(1-.9**it))/(np.sqrt(v/(1-.999**it))+1e-8)
         span.append(clock())
         spans.append(span)
     before_sync = clock()
