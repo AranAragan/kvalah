@@ -1,0 +1,70 @@
+# Embedded with the pinned train kernel only.
+tail_pin = "e38bbf8f5ae41a09e66b5e39a28456b8901bb683c9188e172aecc79fc8cbe974"
+tail_ids = "39c7fc567c2d2ecdff6c6cdd676e0a9a72b00bb47158f112a09854b04e9e6608"
+
+
+def checked(name, pin, size):
+    p = root / name
+    check(p.is_file() and not p.is_symlink())
+    with p.open("rb") as f:
+        raw = f.read(size+1)
+    check(len(raw) <= size and sha(raw) == pin)
+    return raw
+
+
+def boundary_inputs(pin):
+    check(not (root/"model.safetensors").exists() and not (work/"tickets.json").exists())
+    obj = json.loads(checked("boundary.json", pin, 131072))
+    check(obj["ids"] == tail_ids and obj["source"] == pins["model.safetensors"])
+    check(obj["cut"] == 20 and obj["subset"] == tail_pin)
+    check(obj["scope"] in (("apple", "apple_pair") if apple else ("all",)))
+    return obj["packets"]
+
+
+def load_tail():
+    pin = "fe415542494d1ea4ab84fc3d33de93515ab3f3e7a4919a1192139740805d13cc"
+    m = json.loads(checked("manifest.json", pin, 11238))
+    raw = checked("tail.safetensors", tail_pin, 391575856)
+    check(int.from_bytes(raw[:8], "little") == 5672 and json.loads(raw[8:5680]) == m["tensors"])
+    result = {}
+    for k, expected in m["checksums"].items():
+        v = m["tensors"][k]
+        i, j = v["data_offsets"]
+        buf = memoryview(raw)[5680+i:5680+j]
+        check(sha(buf) == expected and v["dtype"] == "BF16")
+        bf = np.frombuffer(buf, dtype="<u2")
+        data = np.empty(len(bf), dtype="<f2")
+        for i in range(0, len(bf), 1 << 20):
+            block = slice(i, i+(1 << 20))
+            data[block] = (bf[block].astype("<u4") << 16).view("<f4")
+        result[k] = tensor(data.reshape(v["shape"]))
+    check(len(result) == 50)
+    return result
+
+
+def export_batch(x, indices):
+    buf = np.asarray(cpu(x), dtype="<f2")
+    check(x.shape == buf.shape and np.isfinite(buf).all())
+    packet = dict(indices=indices, n=buf.shape[1], lengths=[len(rows[i][0])+1 for i in indices],
+                  labels=[rows[i][1] for i in indices], masks=digest([rows[i] for i in indices]),
+                  sha=sha(buf.tobytes()))
+    p = work / ("x%d.bin" % indices[0])
+    if p.exists():
+        check(not p.is_symlink() and sha(p.read_bytes()) == packet["sha"])
+    else:
+        with p.open("xb") as dest:
+            dest.write(buf.tobytes())
+    exported_packets.append(packet)
+
+
+def tail_batch(indices):
+    i = indices[0]
+    p = packets[str(i)]
+    n, lengths, targets = p["n"], p["lengths"], p["labels"]
+    check(p["indices"] == indices and len(lengths) == len(targets) == 8)
+    check(2 <= n <= 96 and max(lengths) == n and min(lengths) >= 2)
+    check(all(32 <= t <= 38 and e == 151645 for t, e in targets))
+    raw = checked("x%d.bin" % i, p["sha"], 8*n*896*2)
+    x = np.frombuffer(raw, dtype="<f2").reshape(8, n, 896).copy()
+    check(np.isfinite(x).all())
+    return [[0]*k for k in lengths], targets, tensor(x)

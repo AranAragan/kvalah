@@ -47,6 +47,16 @@ const A: [&str; 3] = [
 const SIZE: usize = 4 * 896 * 8 * 4;
 fn check_start(job: &Job, r: &Value, index: usize, recipe: Recipe, blind: bool) -> io::Result<()> {
     let (data, ids) = pins(job, recipe, blind);
+    let subset = super::engine01::tail::fingerprint(&job.prompt)
+        .filter(|_| !blind && (recipe.hosts == 1 || recipe.mlx(index)));
+    if let Some(pin) = subset {
+        ensure(
+            r["boundary"] == pin && r["weights"] == super::engine01::tail::FILE,
+            "tail placement mismatch",
+        )?;
+    } else {
+        ensure(r["boundary"].is_null(), "unexpected partial execution")?;
+    }
     ensure(
         r["dataset"] == data
             && r["model"] == QWEN

@@ -1,6 +1,7 @@
 //! Closed laboratory contract. Unknown tasks fail on pre-engine workers too.
 pub mod adam;
 pub mod placement;
+pub mod tail;
 use super::{Job, ensure, io};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +20,7 @@ impl Plan {
     pub fn parse(job: &Job) -> io::Result<Self> {
         let members = match job.task.as_str() {
             "engine01-1" => 1,
+            "engine01-2m" => 2,
             "engine01-3" => 3,
             _ => return Err(super::reject("unsupported engine contract")),
         };
@@ -32,9 +34,15 @@ impl Plan {
         )?;
         let algorithm = match job.prompt.as_str() {
             "engine01-r1" => Algorithm::Numpy,
+            "engine01-export" if members == 1 => Algorithm::RustAdam,
+            name if tail::fingerprint(name).is_some() => Algorithm::RustAdam,
             "engine01-r2" | "engine01-r3" => Algorithm::RustAdam,
             _ => return Err(super::reject("unsupported engine operation")),
         };
+        ensure(
+            members != 2 || job.prompt == "engine01-r2" || tail::fingerprint(&job.prompt).is_some(),
+            "apple pair profile",
+        )?;
         Ok(Self { members, algorithm })
     }
 
@@ -49,7 +57,10 @@ impl Plan {
 
 impl Job {
     pub fn engine01(&self) -> bool {
-        matches!(self.task.as_str(), "engine01-1" | "engine01-3")
+        matches!(
+            self.task.as_str(),
+            "engine01-1" | "engine01-2m" | "engine01-3"
+        )
     }
     pub fn ticket_data(&self) -> bool {
         self.ticket_trial() || self.engine01()

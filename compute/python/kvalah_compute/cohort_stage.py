@@ -50,7 +50,9 @@ clock = time.perf_counter_ns
 queue = plan == "queue01"
 if queue:
     check("queue_forward" in globals() and role == "evaluate")
-native = plan == "engine01-r2"
+packing = plan == "engine01-export"
+subset = plan[14:] if plan.startswith("engine01-tail-") else None
+native = plan == "engine01-r2" or packing or bool(subset)
 if native:
     check("native_update" in globals() and role == "train")
     plan = "tickets"
@@ -59,14 +61,18 @@ check(role in ("train", "evaluate") and cut == "24" and
       (queue or plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
        or (plan == "tickets" and role == "train")))
 verify_at = clock()
-for name, pin in pins.items():
+for name, pin in (() if subset else pins.items()):
     p = root / name
     check(p.is_file() and not p.is_symlink())
     with p.open("rb") as file:
         check(hashlib.file_digest(file, "sha256").hexdigest() == pin)
 verified_at = clock()
-tok = Tokenizer.from_file(str(root / "tokenizer.json"))
-if queue:
+tok = None if subset else Tokenizer.from_file(str(root / "tokenizer.json"))
+if subset:
+    packets = boundary_inputs(subset)
+    cases = []
+    dataset = "f25c90c0da9d6ec9560b855929fbf8412c9fc25c6c90f3a7eed2e1343c872d92"
+elif queue:
     cases = []
     dataset = "2725936481245734a11df52479aa9766635f0c511c67a6d497d2c82c707b72b6"
 elif plan in ("tickets", "tickets-test"):
@@ -196,18 +202,20 @@ def batch(sequences):
     return tensor(ids), tensor(np.cos(theta).astype("f")), tensor(np.sin(theta).astype("f")), tensor(mask)
 
 
-def forward(b, inputs, columns):
+def forward(b, inputs, columns, indices=None, hidden=None):
     ids, cos, sin, mask = inputs
     m, n = ids.shape
     table = W["model.embed_tokens.weight"]
-    x = table[ids]
+    x = table[ids] if hidden is None else hidden
 
     def rotate(z):
         v = f32(z)
         halves = xp.concatenate([-v[..., 32:], v[..., :32]], -1)
         return half(v*cos+halves*sin)
 
-    for i in range(24):
+    for i in range(20 if hidden is not None else 0, 24):
+        if packing and i == 20:
+            export_batch(x, indices)
         layer = f"model.layers.{i}."
         attn = layer+"self_attn."
         h = norm(x, layer+"input_layernorm")
@@ -239,13 +247,18 @@ def forward(b, inputs, columns):
 
 def step(b, indexes):
     entered = clock()
-    sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
+    hidden = None
+    if subset:
+        sequences, targets, hidden = tail_batch(indexes)
+    else:
+        sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
+        targets = [rows[i][1] for i in indexes]
     cols = tensor(np.array([[len(x)-2, len(x)-1] for x in sequences], np.int32))
-    labels = tensor(np.array([rows[i][1] for i in indexes], np.int32))
+    labels = tensor(np.array(targets, np.int32))
     inputs = batch(sequences)
 
     def objective(t):
-        z = forward(t, inputs, cols)
+        z = forward(t, inputs, cols, indexes, hidden)
         flat = z.reshape(-1, 151936)
         truth = flat[tensor(np.arange(flat.shape[0], dtype=np.int32)), labels.reshape(-1)]
         loss = (xp.logsumexp(flat, -1)-truth).mean()
@@ -275,7 +288,8 @@ def step(b, indexes):
 
 
 def train(q):
-    global A
+    global A, exported_packets
+    exported_packets = []
     request_at = clock()
     seed = q["seed"]
     a = frozen(seed)
@@ -318,8 +332,11 @@ def train(q):
                   indices=digest(indexes[:8] if probe else indexes), tokens=16*len(losses),
                   losses=losses, loss=sum(losses)/len(losses), step=len(losses),
                   start_ns=started, end_ns=time.time_ns(), delta=pack(b), child=sha(b.tobytes()))
+    if packing:
+        record["packets"] = exported_packets
     if probe:
-        record.update(grad=pack(grad), sample_logits=logits, masks=digest([rows[i] for i in indexes[:8]]))
+        mask = packets["0"]["masks"] if subset else digest([rows[i] for i in indexes[:8]])
+        record.update(grad=pack(grad), sample_logits=logits, masks=mask)
     record.update(spans=spans, cpu_ns=time.process_time_ns()-cpu_at,
                   timeline=[request_at, before_sync, synced, clock()],
                   device_peak=xp.get_peak_memory() if apple else xp.cuda.max_memory_allocated())
@@ -474,7 +491,7 @@ def emit(seq, obj):
 start_time = time.monotonic()
 load_at = clock()
 if role == "train" or queue:
-    W = load()
+    W = load_tail() if subset else load()
     diagnostic = None
 else:
     check(not apple)
@@ -495,7 +512,7 @@ else:
     diagnostic = None if blind else padding_probe()
 sync()
 emit(0, dict(init_ns=[born_ns, verify_at, verified_at, staged_at, load_at, clock()], dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
-             ids=digest(rows), device=device, backend="MLX" if apple else "CUDA",
+             ids=tail_ids if subset else digest(rows), boundary=subset, weights=tail_pin if subset else None, device=device, backend="MLX" if apple else "CUDA",
              runtime=xp.__version__, targets=[y for _, y in rows[first:]] if role == "evaluate" else []))
 for seq, line in enumerate(sys.stdin, 1):
     q = json.loads(line)

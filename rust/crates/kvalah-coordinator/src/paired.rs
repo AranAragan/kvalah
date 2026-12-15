@@ -75,7 +75,7 @@ impl Job {
     pub fn model(&self) -> &'static str {
         match self.task.as_str() {
             "queue01-1" | "queue01-2r" | "queue01-2m" | "queue01-3" | "engine01-1"
-            | "engine01-3" | "cohort-1" | "cohort-2" | "cohort-3" => "cohort",
+            | "engine01-2m" | "engine01-3" | "cohort-1" | "cohort-2" | "cohort-3" => "cohort",
             "generate" | "diagnostic-3b" | "sample-3b" | "isolate-3b" => "ministral",
             "quality" | "local-quality" => "routing",
             _ => "qwen",
@@ -132,6 +132,7 @@ impl Job {
                     | "queue01-2m"
                     | "queue01-3"
                     | "engine01-1"
+                    | "engine01-2m"
                     | "engine01-3"
                     | "cohort-1"
                     | "cohort-2"

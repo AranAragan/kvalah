@@ -247,7 +247,7 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         || (index == 2
             || index == 1
                 && n == 2
-                && (cfg.job.task == "queue01-2m"
+                && (matches!(cfg.job.task.as_str(), "queue01-2m" | "engine01-2m")
                     || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac")))
             != cfg!(target_os = "macos")
         || cfg.third.is_some() != (index == 0 && n == 3)
@@ -321,8 +321,8 @@ fn cohort(
         links.push(Pair::open(
             cfg.endpoint,
             (if cfg.members.len() == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac")
+                && (cfg.job.task == "engine01-2m"
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac"))
             {
                 index == 1
             } else {
@@ -567,7 +567,14 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
                     if cfg.holdout {
                         "tickets-test"
                     } else if cfg.job.engine01() {
-                        cfg.job.prompt.as_str()
+                        if paired::engine01::tail::fingerprint(&cfg.job.prompt).is_some()
+                            && cfg.members.len() > 1
+                            && !cfg!(target_os = "macos")
+                        {
+                            "engine01-r2"
+                        } else {
+                            cfg.job.prompt.as_str()
+                        }
                     } else {
                         "tickets"
                     }

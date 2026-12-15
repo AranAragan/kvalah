@@ -21,9 +21,11 @@ impl Recipe {
             mode: 'B',
             k: 4,
             hosts,
-            apple_pair: false,
+            apple_pair: job.task == "engine01-2m",
             symbolic,
-            native: job.engine01() && matches!(job.prompt.as_str(), "engine01-r2" | "engine01-r3"),
+            native: job.engine01()
+                && super::super::engine01::Plan::parse(job)?.algorithm
+                    == super::super::engine01::Algorithm::RustAdam,
         };
         if let Some(s) = job.prompt.strip_prefix("perf-") {
             recipe.apple_pair = s.ends_with("-mac");

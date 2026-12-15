@@ -413,9 +413,15 @@ fn run_stage(
             return Err(io::Error::other("placement budget changed"));
         }
     }
-    let native = plan
+    let subset = plan
         .first()
-        .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
+        .and_then(|p| kvalah_coordinator::paired::engine01::tail::fingerprint(p));
+    let export = plan.first().is_some_and(|p| p == "engine01-export");
+    let native = subset.is_some()
+        || export
+        || plan
+            .first()
+            .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
     let queue = plan.first().is_some_and(|x| x == "queue01");
     let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {
@@ -450,6 +456,14 @@ fn run_stage(
     };
     // R1 retains the pinned numerical implementation and a single resident
     // session across the 36 local fits. Only the validated Rust plan selects it.
+    if let Some(pin) = subset {
+        kvalah_coordinator::paired::engine01::tail::verify(
+            model,
+            pin,
+            cfg!(target_os = "macos"),
+            || monitor.check(false),
+        )?;
+    }
     let mut adapter_plan = plan.to_vec();
     if engine && !native && !queue {
         adapter_plan[0] = "tickets".into();
@@ -458,7 +472,15 @@ fn run_stage(
     if adapter_plan.first().is_some_and(|p| p == "engine01-r3") {
         adapter_plan[0] = "engine01-r2".into();
     }
-    let code = if queue {
+    let code = if subset.is_some() || export {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_tail.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_adam.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+        )
+    } else if queue {
         concat!(
             include_str!("../../../../../../compute/python/kvalah_compute/engine_queue.py"),
             "\n",
@@ -470,12 +492,15 @@ fn run_stage(
             "\n",
             include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
         )
-    } else if adapter_plan.first().is_some_and(|p| {
-        matches!(
-            p.as_str(),
-            "cohort" | "ns" | "blind" | "profile" | "tickets" | "tickets-test"
-        )
-    }) {
+    } else if adapter_plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "tickets" | "tickets-test"))
+    {
+        include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+    } else if adapter_plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind" | "profile"))
+    {
         COHORT
     } else {
         CODE
