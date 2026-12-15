@@ -188,8 +188,15 @@ impl Monitor {
         Ok(true)
     }
     fn receive(&mut self, rx: &Receiver<Vec<u8>>) -> io::Result<Vec<u8>> {
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(125)
+        self.receive_by(rx, Instant::now(), 125)
+    }
+    fn receive_by(
+        &mut self,
+        rx: &Receiver<Vec<u8>>,
+        since: Instant,
+        seconds: u64,
+    ) -> io::Result<Vec<u8>> {
+        while since.elapsed() < Duration::from_secs(seconds)
             && self.started.elapsed() < Duration::from_secs(1500)
         {
             self.check(false)?;
@@ -204,7 +211,13 @@ impl Monitor {
         Err(io::Error::new(io::ErrorKind::TimedOut, "stage deadline"))
     }
 
-    fn drive(&mut self, child: &mut OwnedProcess, role: &str, native: bool) -> io::Result<()> {
+    fn drive(
+        &mut self,
+        child: &mut OwnedProcess,
+        role: &str,
+        native: bool,
+        queue: bool,
+    ) -> io::Result<()> {
         let (mut input, output, errors) = child.take_pipes()?;
         std::thread::spawn(move || {
             let _ = io::copy(&mut errors.take(32768), &mut io::stderr());
@@ -220,9 +233,11 @@ impl Monitor {
             let queued = self.started.elapsed().as_micros();
             let mut arrived = queued;
             let mut exchange = None;
+            let mut dispatched = Instant::now();
             if seq != 0 {
                 let frame = self.receive(&peer)?;
                 arrived = self.started.elapsed().as_micros();
+                dispatched = Instant::now();
                 let req: Value = serde_json::from_slice(&frame)?;
                 if req["seq"] != seq || req["session"] != session {
                     return Err(invalid());
@@ -234,6 +249,9 @@ impl Monitor {
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
                 while Instant::now() < allowed {
+                    if queue && dispatched.elapsed() >= Duration::from_secs(20) {
+                        return Err(io::Error::other("queue dispatch expired"));
+                    }
                     std::thread::sleep(Duration::from_millis(60));
                     self.check(false)?;
                 }
@@ -252,6 +270,8 @@ impl Monitor {
                 let (mut value, steps) = x.run(self, &messages, &mut input)?;
                 value["result"]["engine"] = steps;
                 value
+            } else if queue && seq > 0 {
+                serde_json::from_slice(&self.receive_by(&messages, dispatched, 20)?)?
             } else {
                 serde_json::from_slice(&self.receive(&messages)?)?
             };
@@ -394,7 +414,8 @@ fn run_stage(
         }
     }
     let native = plan.first().is_some_and(|v| v == "engine01-r2");
-    let engine = native || plan.first().is_some_and(|v| v == "engine01-r1");
+    let queue = plan.first().is_some_and(|x| x == "queue01");
+    let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {
         use kvalah_coordinator::paired::engine01::Plan;
         #[cfg(windows)]
@@ -428,10 +449,16 @@ fn run_stage(
     // R1 retains the pinned numerical implementation and a single resident
     // session across the 36 local fits. Only the validated Rust plan selects it.
     let mut adapter_plan = plan.to_vec();
-    if engine && !native {
+    if engine && !native && !queue {
         adapter_plan[0] = "tickets".into();
     }
-    let code = if native {
+    let code = if queue {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_queue.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+        )
+    } else if native {
         concat!(
             include_str!("../../../../../../compute/python/kvalah_compute/engine_adam.py"),
             "\n",
@@ -474,7 +501,7 @@ fn run_stage(
     let mut child = OwnedProcess::spawn(cmd)?;
     // On cancellation, telemetry loss or transport failure, drop the owned
     // job immediately. Only the retained outer supervisor may settle it.
-    let result = monitor.drive(&mut child, role, native);
+    let result = monitor.drive(&mut child, role, native, queue);
     #[cfg(windows)]
     {
         result?;

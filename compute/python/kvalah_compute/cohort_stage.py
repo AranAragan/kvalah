@@ -47,13 +47,16 @@ def unpack(req):
 
 
 clock = time.perf_counter_ns
+queue = plan == "queue01"
+if queue:
+    check("queue_forward" in globals() and role == "evaluate")
 native = plan == "engine01-r2"
 if native:
     check("native_update" in globals() and role == "train")
     plan = "tickets"
 blind = plan in ("blind", "tickets-test")
 check(role in ("train", "evaluate") and cut == "24" and
-      (plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
+      (queue or plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
        or (plan == "tickets" and role == "train")))
 verify_at = clock()
 for name, pin in pins.items():
@@ -63,7 +66,10 @@ for name, pin in pins.items():
         check(hashlib.file_digest(file, "sha256").hexdigest() == pin)
 verified_at = clock()
 tok = Tokenizer.from_file(str(root / "tokenizer.json"))
-if plan in ("tickets", "tickets-test"):
+if queue:
+    cases = []
+    dataset = "2725936481245734a11df52479aa9766635f0c511c67a6d497d2c82c707b72b6"
+elif plan in ("tickets", "tickets-test"):
     # The stage cannot choose a path, override a fingerprint, or access evaluation
     # rows in a training role. Rust independently checks both data and token IDs.
     p = work / ("holdout.json" if blind else "tickets.json")
@@ -467,8 +473,9 @@ def emit(seq, obj):
 
 start_time = time.monotonic()
 load_at = clock()
-if role == "train":
+if role == "train" or queue:
     W = load()
+    diagnostic = None
 else:
     check(not apple)
     import secrets
@@ -494,7 +501,9 @@ for seq, line in enumerate(sys.stdin, 1):
     q = json.loads(line)
     check(q["seq"] == seq)
     start_time = time.monotonic()
-    if role == "train":
+    if queue:
+        res = queue_forward(q)
+    elif role == "train":
         check(q["op"] in ("probe", "fit"))
         if plan == "profile" and not apple and seq == 1 and q["op"] == "probe":
             # One local calibration step. It is charged, excluded from speed trials,

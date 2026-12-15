@@ -54,6 +54,9 @@ impl Job {
         self.ticket_trial() || self.engine01()
     }
     pub fn cohort_size(&self) -> Option<usize> {
+        if self.queue01() {
+            return self.queued_hosts().ok();
+        }
         if self.engine01() {
             return Plan::parse(self).ok().map(|p| p.members);
         }

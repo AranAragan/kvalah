@@ -247,8 +247,8 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         || (index == 2
             || index == 1
                 && n == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac"))
+                && (cfg.job.task == "queue01-2m"
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac")))
             != cfg!(target_os = "macos")
         || cfg.third.is_some() != (index == 0 && n == 3)
         || cfg.members.iter().enumerate().any(|(i, p)| {
@@ -259,7 +259,7 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
                 || cfg.members[..i].contains(p)
         })
         || (n > 1 && cfg.pin != cfg.members[usize::from(index == 0)])
-        || (index == 2 && cfg.rendezvous)
+        || (index == 2 && cfg.rendezvous && !cfg.job.queue01())
     {
         return Err(invalid());
     }
@@ -274,6 +274,48 @@ fn cohort(
     local: &mut Local<'_>,
 ) -> io::Result<Value> {
     let index = member(cfg, id)?;
+    if cfg.job.queue01() {
+        use paired::queue01::{Fleet, coordinate, serve};
+        let enrollment = local.enrollment;
+        let connect = |slot: usize| {
+            enabled(path)?;
+            if slot == 0
+                || slot >= cfg.members.len()
+                || (index != 0 && slot != index)
+                || required(d, "pair.json")? != enrollment
+            {
+                return Err(invalid());
+            }
+            let apple = slot == 2 || cfg.job.task == "queue01-2m";
+            let endpoint = if index == 0 && slot == 2 {
+                cfg.third.ok_or_else(invalid)?
+            } else {
+                cfg.endpoint
+            };
+            // Both peers initiate outbound connections to the enrolled owner's
+            // passive rendezvous. TLS roles do not assign application authority.
+            let server = (index == 0) != apple;
+            Pair::open(
+                endpoint,
+                server.then_some(cfg.worker),
+                server,
+                certificate.to_vec(),
+                required(d, "key.der")?,
+                &cfg.members[if index == 0 { slot } else { 0 }],
+            )
+        };
+        let fleet = Fleet {
+            dir: path,
+            job: &cfg.job,
+            members: &cfg.members,
+            connect: &connect,
+        };
+        return if index == 0 {
+            coordinate(&fleet, local)
+        } else {
+            serve(&fleet, index, local)
+        };
+    }
     let mut links = vec![];
     if cfg.members.len() > 1 {
         links.push(Pair::open(
@@ -352,7 +394,54 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     {
         return Err(invalid());
     }
+    if cfg.job.queue01() && (evaluating || cfg.holdout) {
+        return Err(invalid());
+    }
     if cfg.job.ticket_data() && evaluating && !cfg.holdout {
+        return Err(invalid());
+    }
+    if mode == "--engine-worker" {
+        if !cfg.job.queue01() || cfg.coordinator || !args.is_empty() {
+            return Err(invalid());
+        }
+        // One scoped supervisor. Only the bounded recovery profile may ask
+        // for a second process, after an observed clean exit with an outbox.
+        let guard = d.lock_file("supervisor.lock").map_err(io::Error::other)?;
+        guard.try_lock().map_err(io::Error::other)?;
+        for attempt in 0..2 {
+            enabled(path)?;
+            if required(&d, "pair.json")? != record {
+                return Err(invalid());
+            }
+            let mut process = Command::new(std::env::current_exe()?)
+                .arg(path)
+                .arg("--pair-run")
+                .stdin(Stdio::null())
+                .spawn()?;
+            let process_id = process.id();
+            if !process.wait()?.success() {
+                return Err(io::Error::other("unreconciled worker exit"));
+            }
+            let result: Value = serde_json::from_slice(&required(&d, "result.json")?)?;
+            if result["state"] == "completed" {
+                return Ok(());
+            }
+            if result["state"] != "pending_reconciliation"
+                || cfg.job.prompt != "queue01-t3f"
+                || attempt != 0
+                || !path.join("pending.json").is_file()
+            {
+                return Err(invalid());
+            }
+            d.create(
+                "previous-worker.json",
+                &serde_json::to_vec(&json!({"pid":process_id,"state":result}))?,
+            )
+            .map_err(io::Error::other)?;
+            std::thread::sleep(Duration::from_millis(
+                100 + getrandom::u64().map_err(|_| invalid())? % 150,
+            ));
+        }
         return Err(invalid());
     }
     if evaluating && !(cohort_mode && cfg.coordinator) {
@@ -394,6 +483,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
+            _ if cfg.job.queue01() => cut == 24 && role == "evaluate",
             _ if cfg.job.ticket_data() => {
                 cut == 24
                     && if cfg.holdout {
@@ -439,7 +529,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                if cfg.job.ticket_data() {
+                if cfg.job.queue01() {
+                    "queue01"
+                } else if cfg.job.ticket_data() {
                     if cfg.holdout {
                         "tickets-test"
                     } else if cfg.job.engine01() {
@@ -591,6 +683,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         }
     };
     let summary = match &result {
+        Ok(r) if cfg.job.queue01() && r.get("pending_reconciliation").is_some() => {
+            json!({"attempt":attempt,"state":"pending_reconciliation","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
+        }
         Ok(r) => {
             json!({"attempt":attempt,"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
         }

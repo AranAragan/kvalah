@@ -292,6 +292,7 @@ async fn main() -> io::Result<()> {
             || mode == "--cohort-eval"
             || mode == "--pair-revoke"
             || mode == "--pair-run"
+            || mode == "--engine-worker"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"
             || mode == "--pair-compute"
