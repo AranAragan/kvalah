@@ -454,6 +454,10 @@ fn run_stage(
     if engine && !native && !queue {
         adapter_plan[0] = "tickets".into();
     }
+    // R3 changes only placement. Keep exactly the R2 adapter contract.
+    if adapter_plan.first().is_some_and(|p| p == "engine01-r3") {
+        adapter_plan[0] = "engine01-r2".into();
+    }
     let code = if queue {
         concat!(
             include_str!("../../../../../../compute/python/kvalah_compute/engine_queue.py"),
