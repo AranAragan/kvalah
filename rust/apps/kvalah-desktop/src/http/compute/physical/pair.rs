@@ -352,6 +352,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     {
         return Err(invalid());
     }
+    if cfg.job.ticket_trial() && evaluating && !cfg.holdout {
+        return Err(invalid());
+    }
     if evaluating && !(cohort_mode && cfg.coordinator) {
         return Err(invalid());
     }
@@ -391,6 +394,14 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
+            _ if cfg.job.ticket_trial() => {
+                cut == 24
+                    && if cfg.holdout {
+                        role == "evaluate" && cfg.coordinator
+                    } else {
+                        role == "train"
+                    }
+            }
             _ if cohort_mode && cfg.holdout => cut == 24 && role == "evaluate" && cfg.coordinator,
             _ if cohort_mode => {
                 cut == 24 && (role == "train" || (role == "evaluate" && cfg.coordinator))
@@ -428,7 +439,13 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                if cohort_mode && role == "evaluate" && cfg.holdout {
+                if cfg.job.ticket_trial() {
+                    if cfg.holdout {
+                        "tickets-test"
+                    } else {
+                        "tickets"
+                    }
+                } else if cohort_mode && role == "evaluate" && cfg.holdout {
                     "blind"
                 } else if cfg.job.task == "cohort-1" && cfg.job.prompt == "perf-P-4" {
                     "profile"

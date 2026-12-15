@@ -78,7 +78,22 @@ impl Job {
             _ => "qwen",
         }
     }
+    /// The bilingual lab uses a closed contract, with no arbitrary datasets or roles.
+    pub fn ticket_trial(&self) -> bool {
+        self.experiment.starts_with("route-043-")
+    }
     pub fn validate(&self) -> io::Result<()> {
+        if self.ticket_trial() {
+            ensure(
+                self.seed == 39017
+                    && self.limit == 1
+                    && matches!(
+                        (self.task.as_str(), self.prompt.as_str()),
+                        ("cohort-1", "perf-A-4") | ("cohort-3", "perf-B-4")
+                    ),
+                "invalid ticket trial",
+            )?;
+        }
         if self.task == "isolate-3b" {
             pipeline::prompts(self)?;
         }

@@ -1,7 +1,10 @@
 //! Durable boundary between the Worker grant and the first poll of work.
-//! Only a retained Windows job can turn an unknown dispatch into a crash receipt.
+//! Normal recovery requires a retained Windows job. A separate debug-only lab
+//! path verifies a controller-pinned, operation-bound full boot boundary.
 //! The record is not a bearer token. A pid, a heartbeat and a session id alone
 //! are never termination proof.
+#[cfg(any(test, all(windows, debug_assertions)))]
+pub(crate) mod boot;
 use super::{Domain, Fence, Workload, budget, domain::Identity, write};
 use serde::{Deserialize, Serialize};
 use std::io;

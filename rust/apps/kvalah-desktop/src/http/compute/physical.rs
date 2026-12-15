@@ -398,10 +398,12 @@ fn run_stage(
     } else {
         None
     };
-    let code = if plan
-        .first()
-        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind" | "profile"))
-    {
+    let code = if plan.first().is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "cohort" | "ns" | "blind" | "profile" | "tickets" | "tickets-test"
+        )
+    }) {
         COHORT
     } else {
         CODE

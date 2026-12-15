@@ -11,7 +11,23 @@ const NS_IDS: &str = "c59cee0c7442c9936edd1ef85ad9977f1a69a8d2369e0dd1644b5ba2d1
 const BLIND: &str = "0567f522dd64aa22a1c26bc12fdf4a619f45ce06574531589dd27101f0df83af";
 const BLIND_IDS: &str = "06b4114738c248be73e36fb0090dbfa20f69005d43add36cbb813dce20abec89";
 const BLIND_TARGETS: &str = "4f227f025f4268b85a8be59e112783b62ed8037d3c94cab8bdeb565a148786f9";
-fn pins(recipe: Recipe, blind: bool) -> (&'static str, &'static str) {
+// Enroll only the screened corpus. Raw text and splits stay outside source control.
+const TICKET_COUNT: usize = 99;
+const TICKET_TARGETS: &str = "a4ed2ddbadeec4335ea7044fb967de825aa36e6e4df94dd9280eb09a4dd0afd7";
+fn pins(job: &Job, recipe: Recipe, blind: bool) -> (&'static str, &'static str) {
+    if job.ticket_trial() {
+        return if blind {
+            (
+                "e903c3e5e45c352c793c3c8302a1ccc2847671db9017917381b0f0bbbcca8750",
+                "140aa571046af048c0b4327d1c9a8a2cf659cd7f51789f86d98653d7dac617f6",
+            )
+        } else {
+            (
+                "f25c90c0da9d6ec9560b855929fbf8412c9fc25c6c90f3a7eed2e1343c872d92",
+                "39c7fc567c2d2ecdff6c6cdd676e0a9a72b00bb47158f112a09854b04e9e6608",
+            )
+        };
+    }
     if blind {
         (BLIND, BLIND_IDS)
     } else if recipe.symbolic {
@@ -29,8 +45,8 @@ const A: [&str; 3] = [
     "028a998f308d3662ff41c1126db90e67c15788ba10288c9a8daa586815e0666a",
 ];
 const SIZE: usize = 4 * 896 * 8 * 4;
-fn check_start(r: &Value, index: usize, recipe: Recipe, blind: bool) -> io::Result<()> {
-    let (data, ids) = pins(recipe, blind);
+fn check_start(job: &Job, r: &Value, index: usize, recipe: Recipe, blind: bool) -> io::Result<()> {
+    let (data, ids) = pins(job, recipe, blind);
     ensure(
         r["dataset"] == data
             && r["model"] == QWEN
@@ -192,7 +208,7 @@ fn worker(
             link.send(result.clone())?;
             Ok(result)
         };
-        check_start(&expected(start())?, idx, recipe, false)?;
+        check_start(job, &expected(start())?, idx, recipe, false)?;
     }
     for seed in job.seed..job.seed + job.limit {
         let q = probe(seed);
@@ -338,7 +354,7 @@ pub fn run(
         "membership",
     )?;
     let recipe = Recipe::parse(job, n)?;
-    let (data, ids) = pins(recipe, false);
+    let (data, ids) = pins(job, recipe, false);
     let plan = json!({"version":"042-v2","job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
  "layers":[20,21,22,23],"parameter":"self_attn.o_proj","rank":8,"alpha":16,"lr":0.004,"steps":recipe.k,"batch":8,"rounds":recipe.rounds(),"shards":3});
     let contract = digest(&plan)?;
@@ -355,7 +371,7 @@ pub fn run(
     }
     let devices = together(local, &mut links, &vec![start(); n])?;
     for (i, item) in devices.iter().enumerate() {
-        check_start(item, i, recipe, false)?;
+        check_start(job, item, i, recipe, false)?;
     }
     let rest = |items: &[Value]| release_after(items, if recipe.independent() { 1 } else { n });
     let mut next = rest(&devices)?;
@@ -471,6 +487,7 @@ fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::R
     let (first, end) = match results.len() {
         864 => (1152, 2016),
         288 => (0, 288),
+        TICKET_COUNT => (0, TICKET_COUNT),
         _ => return Err(reject("unsupported evaluation set")),
     };
     ensure((first..end).contains(&offset), "bad offset")?;
@@ -512,8 +529,14 @@ fn collect_answers(results: &mut [Value], reply: &Value, offset: usize) -> io::R
     }
     Ok(())
 }
-fn grade(local: &mut dyn Node, blind: bool) -> io::Result<Vec<Value>> {
-    let (first, end) = if blind { (0, 288) } else { (1152, 2016) };
+fn grade(local: &mut dyn Node, blind: bool, tickets: bool) -> io::Result<Vec<Value>> {
+    let (first, end) = if tickets {
+        (0, TICKET_COUNT)
+    } else if blind {
+        (0, 288)
+    } else {
+        (1152, 2016)
+    };
     let mut results = vec![Value::Null; end - first];
     for i in (first..end).step_by(64) {
         let reply = local.call(json!({"op":"score","offset":i}))?;
@@ -535,6 +558,9 @@ pub fn evaluate(
             && job.model() == "cohort",
         "no completed run",
     )?;
+    job.validate()?;
+    let tickets = job.ticket_trial();
+    ensure(!tickets || blind, "ticket evaluation must be held out")?;
     let run = &report["result"];
     let n = job
         .task
@@ -542,21 +568,23 @@ pub fn evaluate(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| reject("invalid cohort size"))?;
     let recipe = Recipe::parse(job, n)?;
-    let (dataset, _) = pins(recipe, blind);
+    let (dataset, _) = pins(job, recipe, blind);
     ensure(!blind || !recipe.symbolic, "holdout not for NS")?;
     let db = Journal::open(&dir.join("cohort.sqlite"))?;
     let start = local.call(json!({"op":"start","role":"evaluate","cut":24}))?;
-    check_start(&start, 0, recipe, blind)?;
+    check_start(job, &start, 0, recipe, blind)?;
     ensure(
         digest(&start["targets"])?
-            == if blind {
+            == if tickets {
+                TICKET_TARGETS
+            } else if blind {
                 BLIND_TARGETS
             } else {
                 "22c80a52acc0fab680cd48e97ef948c2a0ef24eb2eff043e63cd231d3ccfe2a2"
             },
         "evaluation labels",
     )?;
-    let base = grade(local, blind)?;
+    let base = grade(local, blind, tickets)?;
     let mut results = vec![];
     for (i, seed) in (job.seed..job.seed + job.limit).enumerate() {
         let mut parent = hash(&vec![0; SIZE]);
@@ -586,7 +614,7 @@ pub fn evaluate(
                 "export identity",
             )?;
             file = reply["file"].clone();
-            outputs.push(grade(local, blind)?);
+            outputs.push(grade(local, blind, tickets)?);
         }
         results.push(json!({"seed":seed,"child":parent,"file":file,"exact_reload":outputs[0]==outputs[1],"generated":outputs[0],"reloaded":outputs[1]}));
     }
@@ -595,12 +623,55 @@ pub fn evaluate(
         "evaluation exit",
     )?;
     Ok(
-        json!({"dataset":dataset,"padding_diagnostic":start["padding"],"evaluator":if blind{"equal-length-fp16-042-v1"}else{"equal-length-fp16-v1"},"targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
+        json!({"dataset":dataset,"padding_diagnostic":start["padding"],"evaluator":if tickets{"equal-length-fp16-043-v1"}else if blind{"equal-length-fp16-042-v1"}else{"equal-length-fp16-v1"},"targets":start["targets"],"base":base,"runs":results,"contract":run["contract"]}),
     )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ticket_trial_rejects_changed_arms_and_unpinned_data() {
+        let mut job = Job {
+            experiment: "route-043-unit".into(),
+            task: "cohort-3".into(),
+            seed: 39017,
+            limit: 1,
+            generation: 1,
+            prompt: "perf-B-4".into(),
+        };
+        job.validate().unwrap();
+        let recipe = Recipe::parse(&job, 3).unwrap();
+        let (data, ids) = pins(&job, recipe, false);
+        assert_ne!(data, DATA);
+        assert_ne!(ids, IDS);
+        let mut start = json!({"model":QWEN,"dataset":data,"ids":ids,"tokenizer":"c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","backend":"CUDA","device":"test"});
+        check_start(&job, &start, 1, recipe, false).unwrap();
+        assert!(check_start(&job, &start, 1, recipe, true).is_err());
+        assert!(check_start(&job, &start, 2, recipe, false).is_err());
+        start["ids"] = json!(IDS);
+        assert!(check_start(&job, &start, 1, recipe, false).is_err());
+        job.seed += 1;
+        assert!(job.validate().is_err());
+        job.seed -= 1;
+        job.task = "cohort-2".into();
+        assert!(job.validate().is_err());
+        job.task = "cohort-1".into();
+        assert!(job.validate().is_err());
+        job.prompt = "perf-A-4".into();
+        assert!(job.validate().is_ok());
+        job.limit = 2;
+        assert!(job.validate().is_err());
+    }
+    #[test]
+    fn ticket_final_batch_has_no_duplicates_or_missing_rows() {
+        let mut result = vec![Value::Null; TICKET_COUNT];
+        let mut batch = json!({"offset":64,"indices":(64..TICKET_COUNT).collect::<Vec<_>>(),
+        "answers":vec![vec![32,151645];TICKET_COUNT-64],"finite":true});
+        collect_answers(&mut result, &batch, 64).unwrap();
+        assert!(collect_answers(&mut result, &batch, 64).is_err());
+        batch["indices"][0] = json!(TICKET_COUNT);
+        assert!(collect_answers(&mut vec![Value::Null; TICKET_COUNT], &batch, 64).is_err());
+    }
     #[test]
     fn release_waits_for_the_longest_rest_and_rejects_unbounded_delays() {
         let sample = |ms| json!({"_sample":{"rest_ms":ms}});

@@ -47,9 +47,10 @@ def unpack(req):
 
 
 clock = time.perf_counter_ns
-blind = plan == "blind"
+blind = plan in ("blind", "tickets-test")
 check(role in ("train", "evaluate") and cut == "24" and
-      (plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")))
+      (plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
+       or (plan == "tickets" and role == "train")))
 verify_at = clock()
 for name, pin in pins.items():
     p = root / name
@@ -58,7 +59,18 @@ for name, pin in pins.items():
         check(hashlib.file_digest(file, "sha256").hexdigest() == pin)
 verified_at = clock()
 tok = Tokenizer.from_file(str(root / "tokenizer.json"))
-if blind:
+if plan in ("tickets", "tickets-test"):
+    # The stage cannot choose a path, override a fingerprint, or access evaluation
+    # rows in a training role. Rust independently checks both data and token IDs.
+    p = work / ("holdout.json" if blind else "tickets.json")
+    check(p.is_file() and not p.is_symlink() and p.stat().st_size <= 1 << 20)
+    raw = p.read_bytes()
+    dataset = sha(raw)
+    check(dataset == ("e903c3e5e45c352c793c3c8302a1ccc2847671db9017917381b0f0bbbcca8750" if blind
+                      else "f25c90c0da9d6ec9560b855929fbf8412c9fc25c6c90f3a7eed2e1343c872d92"))
+    cases = json.loads(raw)
+    check(len(cases) == (99 if blind else 1152))
+elif blind:
     p = work / "holdout.json"
     check(p.is_file() and not p.is_symlink() and p.stat().st_size <= 1 << 20)
     raw = p.read_bytes()

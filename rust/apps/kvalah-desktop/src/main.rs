@@ -275,6 +275,15 @@ async fn main() -> io::Result<()> {
         return http::serve(&path, Some(credentials)).await;
     }
     let path = profile(Path::new(&first))?;
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(flag) = mode.as_deref()
+        && (flag == "--lab-verify-boot" || flag == "--lab-reconcile-boot")
+    {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected boot arguments"));
+        }
+        return ownership::recovery::boot::command(&path, flag == "--lab-reconcile-boot");
+    }
     let mut inference_only = false;
     if let Some(mode) = mode {
         #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
