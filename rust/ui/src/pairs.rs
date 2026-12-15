@@ -272,12 +272,10 @@ pub fn Console() -> Element {
         "Running".to_owned()
     } else if value["revoked"] == true {
         "Cancelled".to_owned()
+    } else if completed {
+        "Completed".to_owned()
     } else {
-        if completed {
-            "Completed".to_owned()
-        } else {
-            text(&status["state"])
-        }
+        text(&status["state"])
     };
     let cohort = task.starts_with("cohort-") || task.starts_with("engine01-");
     let training = cohort
@@ -446,7 +444,7 @@ pub fn Console() -> Element {
            });
           },"Evaluate"}
          }
-         button{disabled:(!running() && !(native && status["kv"]=="unconfirmed")) || value["revoked"]==true,onclick:move |_|{
+         button{disabled:!(running() || native && status["kv"]=="unconfirmed") || value["revoked"]==true,onclick:move |_|{
            if native{
               spawn(async move{
                 let result=async {service(index,"--engine-stop")?.status().await}.await;
