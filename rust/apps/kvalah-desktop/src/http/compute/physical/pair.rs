@@ -151,6 +151,8 @@ struct Local<'a> {
     path: &'a Path,
     stage: Option<Stage>,
     enrollment: &'a [u8],
+    engine: bool,
+    backend: Option<String>,
 }
 impl Node for Local<'_> {
     fn call(&mut self, req: Value) -> io::Result<Value> {
@@ -176,6 +178,14 @@ impl Node for Local<'_> {
                         return Err(invalid());
                     }
                 }
+                if self.backend.is_some() {
+                    directory
+                        .replace(
+                            "progress.json",
+                            &serde_json::to_vec(&json!({"op":"stop","backend":self.backend}))?,
+                        )
+                        .map_err(io::Error::other)?;
+                }
                 return Ok(json!({"stopped":true}));
             }
             "decode" | "encode" | "clear" | "init" | "step" | "update" | "measure"
@@ -185,8 +195,17 @@ impl Node for Local<'_> {
             _ => return Err(invalid()),
         }
         let res = self.stage.as_mut().ok_or_else(invalid)?.read()?;
-        let progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
+        if self.engine && req_op == "start" {
+            self.backend = res["backend"]
+                .as_str()
+                .filter(|b| matches!(*b, "CUDA" | "MLX"))
+                .map(str::to_owned);
+        }
+        let mut progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
    "gpu":res["_sample"]["utilization_pct"],"free":res["_sample"]["free_bytes"],"kv":res["kv_bytes"]});
+        if self.engine {
+            progress["backend"] = json!(self.backend);
+        }
         Directory::open(self.path)
             .and_then(|d| d.replace("progress.json", &serde_json::to_vec(&progress).unwrap()))
             .map_err(io::Error::other)?;
@@ -242,13 +261,13 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         .iter()
         .position(|p| p == id)
         .ok_or_else(invalid)?;
-    if cfg.job.task != format!("cohort-{n}")
+    if cfg.job.cohort_size() != Some(n)
         || cfg.coordinator != (index == 0)
         || (index == 2
             || index == 1
                 && n == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac"))
+                && (matches!(cfg.job.task.as_str(), "queue01-2m" | "engine01-2m")
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac")))
             != cfg!(target_os = "macos")
         || cfg.third.is_some() != (index == 0 && n == 3)
         || cfg.members.iter().enumerate().any(|(i, p)| {
@@ -259,7 +278,7 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
                 || cfg.members[..i].contains(p)
         })
         || (n > 1 && cfg.pin != cfg.members[usize::from(index == 0)])
-        || (index == 2 && cfg.rendezvous)
+        || (index == 2 && cfg.rendezvous && !cfg.job.queue01())
     {
         return Err(invalid());
     }
@@ -274,13 +293,55 @@ fn cohort(
     local: &mut Local<'_>,
 ) -> io::Result<Value> {
     let index = member(cfg, id)?;
+    if cfg.job.queue01() {
+        use paired::queue01::{Fleet, coordinate, serve};
+        let enrollment = local.enrollment;
+        let connect = |slot: usize| {
+            enabled(path)?;
+            if slot == 0
+                || slot >= cfg.members.len()
+                || (index != 0 && slot != index)
+                || required(d, "pair.json")? != enrollment
+            {
+                return Err(invalid());
+            }
+            let apple = slot == 2 || cfg.job.task == "queue01-2m";
+            let endpoint = if index == 0 && slot == 2 {
+                cfg.third.ok_or_else(invalid)?
+            } else {
+                cfg.endpoint
+            };
+            // Both peers initiate outbound connections to the enrolled owner's
+            // passive rendezvous. TLS roles do not assign application authority.
+            let server = (index == 0) != apple;
+            Pair::open(
+                endpoint,
+                server.then_some(cfg.worker),
+                server,
+                certificate.to_vec(),
+                required(d, "key.der")?,
+                &cfg.members[if index == 0 { slot } else { 0 }],
+            )
+        };
+        let fleet = Fleet {
+            dir: path,
+            job: &cfg.job,
+            members: &cfg.members,
+            connect: &connect,
+        };
+        return if index == 0 {
+            coordinate(&fleet, local)
+        } else {
+            serve(&fleet, index, local)
+        };
+    }
     let mut links = vec![];
     if cfg.members.len() > 1 {
         links.push(Pair::open(
             cfg.endpoint,
             (if cfg.members.len() == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac")
+                && (cfg.job.task == "engine01-2m"
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac"))
             {
                 index == 1
             } else {
@@ -346,13 +407,138 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if cohort_mode {
         member(&cfg, &id)?;
     }
+    if mode == "--engine-boundary" {
+        let [scope, producer, pin] = args.as_slice() else {
+            return Err(invalid());
+        };
+        if !cfg.coordinator
+            || !cfg.job.engine01()
+            || cfg.job.prompt != "engine01-export"
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let scope = scope.to_str().ok_or_else(invalid)?;
+        let producer = producer.to_str().ok_or_else(invalid)?;
+        let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let bytes = d
+            .read("result.json", 1 << 20)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let checksum = |raw: &[u8]| {
+            Sha256::digest(raw)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        if pin.to_str() != Some(checksum(&bytes).as_str()) {
+            return Err(invalid());
+        }
+        let report: Value = serde_json::from_slice(&bytes)?;
+        if report["job"] != json!(cfg.job) || required(&d, "pair.json")? != record {
+            return Err(invalid());
+        }
+        let manifest = paired::engine01::tail::partition(&report, scope, producer)?;
+        enabled(path)?;
+        d.create(&format!("boundary-{scope}.json"), &manifest)
+            .map_err(io::Error::other)?;
+        println!("{}", checksum(&manifest));
+        return Ok(());
+    }
+    if mode == "--engine-stop" {
+        if !args.is_empty() || !(cfg.job.engine01() || cfg.job.queue01()) || cfg.holdout {
+            return Err(invalid());
+        }
+        // No lock takeover. The monitor still owns teardown and accounting.
+        return d.create("revoked", b"requested").map_err(io::Error::other);
+    }
+    if mode == "--engine-plan"
+        || (cfg.coordinator && cfg.job.prompt == "engine01-r3" && mode == "--pair-run")
+    {
+        if !cfg.coordinator
+            || !(cfg.job.engine01() || cfg.job.queue01())
+            || !args.is_empty()
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let forecast: paired::engine01::placement::Request =
+            serde_json::from_slice(&required(&d, "calibration.json")?)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_millis();
+        let choice = forecast.choose(now.try_into().map_err(|_| invalid())?, cfg.job.engine01())?;
+        if choice.members.first() != Some(&id) {
+            return Err(invalid());
+        }
+        if mode == "--engine-plan" {
+            println!("{}", serde_json::to_string(&choice)?);
+            return Ok(());
+        }
+        if choice.members != cfg.members {
+            return Err(io::Error::other(
+                "enroll the selected participants before dispatch",
+            ));
+        }
+        d.replace("forecast.json", &serde_json::to_vec(&choice)?)
+            .map_err(io::Error::other)?;
+    }
     let evaluating = mode == "--cohort-eval";
     if cfg.holdout
         && (!cohort_mode || !cfg.coordinator || cfg.job.prompt == "ns-042" || mode == "--pair-run")
     {
         return Err(invalid());
     }
-    if cfg.job.ticket_trial() && evaluating && !cfg.holdout {
+    if cfg.job.queue01() && (evaluating || cfg.holdout) {
+        return Err(invalid());
+    }
+    if cfg.job.ticket_data() && evaluating && !cfg.holdout {
+        return Err(invalid());
+    }
+    if mode == "--engine-worker" {
+        if !cfg.job.queue01() || cfg.coordinator || !args.is_empty() {
+            return Err(invalid());
+        }
+        // One scoped supervisor. Only the bounded recovery profile may ask
+        // for a second process, after an observed clean exit with an outbox.
+        let guard = d.lock_file("supervisor.lock").map_err(io::Error::other)?;
+        guard.try_lock().map_err(io::Error::other)?;
+        for attempt in 0..2 {
+            enabled(path)?;
+            if required(&d, "pair.json")? != record {
+                return Err(invalid());
+            }
+            let mut process = Command::new(std::env::current_exe()?)
+                .arg(path)
+                .arg("--pair-run")
+                .stdin(Stdio::null())
+                .spawn()?;
+            let process_id = process.id();
+            if !process.wait()?.success() {
+                return Err(io::Error::other("unreconciled worker exit"));
+            }
+            let result: Value = serde_json::from_slice(&required(&d, "result.json")?)?;
+            if result["state"] == "completed" {
+                return Ok(());
+            }
+            if result["state"] != "pending_reconciliation"
+                || !matches!(cfg.job.prompt.as_str(), "queue01-t3f" | "queue01-recovery")
+                || attempt != 0
+                || !path.join("pending.json").is_file()
+            {
+                return Err(invalid());
+            }
+            d.create(
+                "previous-worker.json",
+                &serde_json::to_vec(&json!({"pid":process_id,"state":result}))?,
+            )
+            .map_err(io::Error::other)?;
+            std::thread::sleep(Duration::from_millis(
+                100 + getrandom::u64().map_err(|_| invalid())? % 150,
+            ));
+        }
         return Err(invalid());
     }
     if evaluating && !(cohort_mode && cfg.coordinator) {
@@ -394,7 +580,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
-            _ if cfg.job.ticket_trial() => {
+            _ if cfg.job.queue01() => cut == 24 && role == "evaluate",
+            _ if cfg.job.ticket_data() => {
                 cut == 24
                     && if cfg.holdout {
                         role == "evaluate" && cfg.coordinator
@@ -439,9 +626,20 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                if cfg.job.ticket_trial() {
+                if cfg.job.queue01() {
+                    "queue01"
+                } else if cfg.job.ticket_data() {
                     if cfg.holdout {
                         "tickets-test"
+                    } else if cfg.job.engine01() {
+                        if paired::engine01::tail::fingerprint(&cfg.job.prompt).is_some()
+                            && cfg.members.len() > 1
+                            && !cfg!(target_os = "macos")
+                        {
+                            "engine01-r2"
+                        } else {
+                            cfg.job.prompt.as_str()
+                        }
                     } else {
                         "tickets"
                     }
@@ -469,6 +667,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         path,
         stage: None,
         enrollment: &record,
+        engine: cfg.job.engine01() || cfg.job.queue01(),
+        backend: None,
     };
     if evaluating {
         let prior = d
@@ -589,6 +789,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         }
     };
     let summary = match &result {
+        Ok(r) if cfg.job.queue01() && r.get("pending_reconciliation").is_some() => {
+            json!({"attempt":attempt,"state":"pending_reconciliation","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
+        }
         Ok(r) => {
             json!({"attempt":attempt,"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
         }

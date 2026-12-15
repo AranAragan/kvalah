@@ -1,5 +1,6 @@
 //! Windows two-stage lab. Only the pinned, embedded sidecar can be dispatched.
 //! Private pairs use a separate, mutually pinned coordinator connection.
+mod adam;
 pub(crate) mod pair;
 #[cfg(windows)]
 use super::windows_preflight;
@@ -187,8 +188,15 @@ impl Monitor {
         Ok(true)
     }
     fn receive(&mut self, rx: &Receiver<Vec<u8>>) -> io::Result<Vec<u8>> {
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(125)
+        self.receive_by(rx, Instant::now(), 125)
+    }
+    fn receive_by(
+        &mut self,
+        rx: &Receiver<Vec<u8>>,
+        since: Instant,
+        seconds: u64,
+    ) -> io::Result<Vec<u8>> {
+        while since.elapsed() < Duration::from_secs(seconds)
             && self.started.elapsed() < Duration::from_secs(1500)
         {
             self.check(false)?;
@@ -203,7 +211,13 @@ impl Monitor {
         Err(io::Error::new(io::ErrorKind::TimedOut, "stage deadline"))
     }
 
-    fn drive(&mut self, child: &mut OwnedProcess, role: &str) -> io::Result<()> {
+    fn drive(
+        &mut self,
+        child: &mut OwnedProcess,
+        role: &str,
+        native: bool,
+        queue: bool,
+    ) -> io::Result<()> {
         let (mut input, output, errors) = child.take_pipes()?;
         std::thread::spawn(move || {
             let _ = io::copy(&mut errors.take(32768), &mut io::stderr());
@@ -218,9 +232,12 @@ impl Monitor {
         for seq in 0..=512u32 {
             let queued = self.started.elapsed().as_micros();
             let mut arrived = queued;
+            let mut exchange = None;
+            let mut dispatched = Instant::now();
             if seq != 0 {
                 let frame = self.receive(&peer)?;
                 arrived = self.started.elapsed().as_micros();
+                dispatched = Instant::now();
                 let req: Value = serde_json::from_slice(&frame)?;
                 if req["seq"] != seq || req["session"] != session {
                     return Err(invalid());
@@ -232,19 +249,32 @@ impl Monitor {
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
                 while Instant::now() < allowed {
+                    if queue && dispatched.elapsed() >= Duration::from_secs(20) {
+                        return Err(io::Error::other("queue dispatch expired"));
+                    }
                     std::thread::sleep(Duration::from_millis(60));
                     self.check(false)?;
                 }
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
                 self.check(false)?;
+                if native {
+                    exchange = Some(adam::Exchange::begin(&req, seq)?);
+                }
                 input.write_all(&frame)?;
                 input.flush()?;
             }
             let released = self.started.elapsed().as_micros();
             let start = preparation::moment(self.started);
-            let line = self.receive(&messages)?;
-            let res: Value = serde_json::from_slice(&line)?;
+            let res: Value = if let Some(x) = exchange {
+                let (mut value, steps) = x.run(self, &messages, &mut input)?;
+                value["result"]["engine"] = steps;
+                value
+            } else if queue && seq > 0 {
+                serde_json::from_slice(&self.receive_by(&messages, dispatched, 20)?)?
+            } else {
+                serde_json::from_slice(&self.receive(&messages)?)?
+            };
             if res["seq"] != seq || res["role"] != role {
                 return Err(invalid());
             }
@@ -383,6 +413,32 @@ fn run_stage(
             return Err(io::Error::other("placement budget changed"));
         }
     }
+    let subset = plan
+        .first()
+        .and_then(|p| kvalah_coordinator::paired::engine01::tail::fingerprint(p));
+    let export = plan.first().is_some_and(|p| p == "engine01-export");
+    let native = subset.is_some()
+        || export
+        || plan
+            .first()
+            .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
+    let queue = plan.first().is_some_and(|x| x == "queue01");
+    let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
+    if engine {
+        use kvalah_coordinator::paired::engine01::Plan;
+        #[cfg(windows)]
+        {
+            let reserve =
+                (monitor.governor.policy().min_free_vram_gib * 1073741824.0).ceil() as u64;
+            if !Plan::fits(monitor.sample()?.free_bytes, reserve) {
+                return Err(io::Error::other("engine placement budget changed"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        super::mlx_preflight::Memory::sample()
+            .and_then(|m| m.suffix_budget(monitor.governor.policy(), Plan::REQUIRED))
+            .map_err(|_| io::Error::other("engine unified memory budget changed"))?;
+    }
     let mut cmd = Command::new(python);
     #[cfg(target_os = "macos")]
     let apple_limit = if role == "suffix" {
@@ -398,12 +454,53 @@ fn run_stage(
     } else {
         None
     };
-    let code = if plan.first().is_some_and(|p| {
-        matches!(
-            p.as_str(),
-            "cohort" | "ns" | "blind" | "profile" | "tickets" | "tickets-test"
+    // R1 retains the pinned numerical implementation and a single resident
+    // session across the 36 local fits. Only the validated Rust plan selects it.
+    if let Some(pin) = subset {
+        kvalah_coordinator::paired::engine01::tail::verify(
+            model,
+            pin,
+            cfg!(target_os = "macos"),
+            || monitor.check(false),
+        )?;
+    }
+    let mut adapter_plan = plan.to_vec();
+    if engine && !native && !queue {
+        adapter_plan[0] = "tickets".into();
+    }
+    // R3 changes only placement. Keep exactly the R2 adapter contract.
+    if adapter_plan.first().is_some_and(|p| p == "engine01-r3") {
+        adapter_plan[0] = "engine01-r2".into();
+    }
+    let code = if subset.is_some() || export {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_tail.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_adam.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
         )
-    }) {
+    } else if queue {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_queue.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+        )
+    } else if native {
+        concat!(
+            include_str!("../../../../../../compute/python/kvalah_compute/engine_adam.py"),
+            "\n",
+            include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+        )
+    } else if adapter_plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "tickets" | "tickets-test"))
+    {
+        include_str!("../../../../../../compute/python/kvalah_compute/cohort_stage.py")
+    } else if adapter_plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "cohort" | "ns" | "blind" | "profile"))
+    {
         COHORT
     } else {
         CODE
@@ -419,7 +516,7 @@ fn run_stage(
     cmd.args(["-I", "-B", "-u", "-c", code, role])
         .arg(model)
         .arg(path)
-        .args(plan)
+        .args(&adapter_plan)
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "1")
@@ -435,7 +532,7 @@ fn run_stage(
     let mut child = OwnedProcess::spawn(cmd)?;
     // On cancellation, telemetry loss or transport failure, drop the owned
     // job immediately. Only the retained outer supervisor may settle it.
-    let result = monitor.drive(&mut child, role);
+    let result = monitor.drive(&mut child, role, native, queue);
     #[cfg(windows)]
     {
         result?;

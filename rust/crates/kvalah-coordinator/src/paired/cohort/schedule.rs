@@ -11,6 +11,7 @@ pub(super) struct Recipe {
     pub hosts: usize,
     pub apple_pair: bool,
     pub symbolic: bool,
+    pub native: bool,
 }
 impl Recipe {
     pub fn parse(job: &Job, hosts: usize) -> io::Result<Self> {
@@ -20,8 +21,11 @@ impl Recipe {
             mode: 'B',
             k: 4,
             hosts,
-            apple_pair: false,
+            apple_pair: job.task == "engine01-2m",
             symbolic,
+            native: job.engine01()
+                && super::super::engine01::Plan::parse(job)?.algorithm
+                    == super::super::engine01::Algorithm::RustAdam,
         };
         if let Some(s) = job.prompt.strip_prefix("perf-") {
             recipe.apple_pair = s.ends_with("-mac");
@@ -320,6 +324,7 @@ mod tests {
             k: 4,
             apple_pair: false,
             symbolic: false,
+            native: false,
         }
     }
     fn active(ms: u64, rest: u64) -> Value {
