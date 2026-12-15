@@ -53,15 +53,35 @@ input length, digest and finite FP16 values. Authorization covers only these
 four objects. No training, optimizer, aggregation or disconnected GPU work
 is granted. An application-scoped cache does not prove OS-level isolation.
 
-For the opt-in fault test D3/D4 only, use separate Windows profiles,
-`recovery: true`, `en-resume-serve/2` and `en-resume-pull/2`. The source also has a
-second, separately pinned prefix and provenance. The same two commands now
-run bounded supervisors. A cut after a durable weight part and a second cut
-inside the next part must be followed by fresh children, connections, signed
-requests and grants. A fourth leg requests a distinct input. Unexpected
-exits require inspection. Do not delete locks or treat an interrupted
-transfer as a committed training contribution. D3/D4 requires compatible
-builds on both ends. The pre-recovery request schema is not accepted.
+For the opt-in recovery test use separate fresh profiles, slot 1 for
+Windows or 2 for Apple. Set recovery to true on both ends. Grant
+the scopes en-resume-serve/2 and en-resume-pull/2. Provision three
+independently verified exports on the source only. The prefix profiles
+use shard = slot − 1 and batch = 0, 1, 2. Use the same names as D1,
+then prefix each of prefix.json, origin.json and x02.bin with next-
+and third- respectively. The immutable order crosses an epoch in the
+third batch. The Apple batch includes one repeated training group.
+Run --engine-inspect before releasing the assignment to a peer.
+
+Wire version kvalah.en.delivery/2.1 requires compatible builds.
+Each signed request binds a fresh TLS session and the previous grant.
+The read window is at most 1800 seconds, the chain at most 5400 seconds
+within both consents. No offline execution is authorized. The first
+two faults close the connection at a ledger boundary and inside the
+next part. The third read uses a 40 second grant to exercise expiry
+after checkpointing. The next connection has to reauthorize the same
+objects. Further renewals are bounded by the job and nine children.
+The first saved receipt is re-presented after a deliberate lost reply.
+A fresh, signed proof must identify the same receipt and authenticated
+participant. A conflicting response or unrecognized exit stops the chain.
+Inspect exit.json, outcome.json and terminal.json for each leg before
+considering recovery. Never manually clear state or reuse an ambiguous
+profile. The completion record concerns three deliveries only.
+
+The process-local automatic bucket is exclusive to one source profile
+per authority during an active transfer. Concurrent two-peer distribution
+is not approved. Echo timing on the drained TLS stream is separate from
+the data ACK and disk barriers. It is not independent Control telemetry.
 
 The UI has its own disabled-by-default `lab-engine` feature. It asks Desktop
 for session status before showing lab reports. Saved local markers do not

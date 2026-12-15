@@ -280,6 +280,21 @@ fn service(index: usize, mode: &str) -> io::Result<tokio::process::Command> {
     cmd.creation_flags(0x08000000);
     Ok(cmd)
 }
+// Only the enrolled Desktop can record revocation. A failed reply may
+// follow a durable write, so repeat the same idempotent request once.
+async fn request_stop(index: usize) -> bool {
+    for _ in 0..2 {
+        let Ok(mut cmd) = service(index, "--engine-stop") else {
+            return false;
+        };
+        cmd.kill_on_drop(true);
+        if matches!(tokio::time::timeout(Duration::from_secs(4),cmd.status()).await,Ok(Ok(status)) if status.success())
+        {
+            return true;
+        }
+    }
+    false
+}
 async fn proof(index: usize, mode: &str) -> io::Result<Value> {
     let response = service(index, mode)?.output().await?;
     if !response.status.success() || response.stdout.len() > 65536 {
@@ -537,8 +552,13 @@ pub fn Console() -> Element {
          button{disabled:!(running() || native && (status["kv"]=="unconfirmed" || cfg!(feature="lab-engine") && (guarded || delivery && status["state"]=="inspect"))) || value["revoked"]==true,onclick:move |_|{
            if native{
               spawn(async move{
-                let result=async {service(index,"--engine-stop")?.status().await}.await;
-                if !result.is_ok_and(|s|s.success()){note.set(if ru{"Не удалось подтвердить запрос остановки"}else{"Stop request unconfirmed"}.into());}
+                let acknowledged=request_stop(index).await;
+                note.set(match (acknowledged,ru){
+                    (true,true)=>"Отзыв записан. Ожидается подтверждение завершения.",
+                    (true,false)=>"Revocation recorded. Waiting for confirmed exit.",
+                    (false,true)=>"Остановка не подтверждена. Перед повторным запуском требуется сверка.",
+                    (false,false)=>"Stop unconfirmed. Reconcile before restarting.",
+                }.into());
               });
            }else if std::fs::File::create_new(root.join("revoked")).is_ok(){note.set("Cancellation requested. Waiting for the guardian.".into());}
          },if native && ru{"Остановить"}else{"Cancel"}}

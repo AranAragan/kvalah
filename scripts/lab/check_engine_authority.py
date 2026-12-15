@@ -79,6 +79,12 @@ attempt("enroll", p, *consent(p), ok=True)
 attempt("validated", p, "--engine-status", ok=True)
 attempt("ordinary prefix", p, "--engine-prefix", exe=normal)
 attempt("ordinary pair", p, "--pair-run", exe=normal)
+for flag in ("--engine-worker", "--engine-plan", "--engine-boundary", "--engine-transfer",
+             "--engine-deliver", "--engine-inspect", "--engine-status", "--engine-stop",
+             "--pair-guardian", "--pair-compute"):
+    attempt("ordinary "+flag, p, flag, exe=normal)
+for flag in ("--engine-worker", "--engine-transfer", "--engine-inspect", "--engine-deliver"):
+    attempt("prefix lacks "+flag, p, flag)
 clone = marked()
 for f in ("host-binding-v1.json", "engine-consent-v2.json"):
     shutil.copyfile(p / f, clone / f)
