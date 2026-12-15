@@ -131,20 +131,23 @@ fn metric(a: impl Iterator<Item = f64>, b: impl Iterator<Item = f64>) -> io::Res
     ensure(cos.is_finite() && rel.is_finite(), "non-finite parity")?;
     Ok((cos, rel))
 }
-fn parity(reference: &Value, r: &Value, q: &Value, symbolic: bool) -> io::Result<Value> {
+fn probe_mask(job: &Job, symbolic: bool) -> &'static str {
+    if job.ticket_trial() {
+        // SHA-256 of the eight tokenized prompt/target pairs at indices 0,3,...,21.
+        "75cef3b3b664e04f1559ad6c7e8cb9abaa8822359cfc3084598a138760f5944e"
+    } else if symbolic {
+        "4e71025bad17490f98301f8b3622812d9ba7fea1c315df5824fe143993fc23ef"
+    } else {
+        "247f4b807a252a4f4f67a19d03232b7a4e2119ee34b3918ddb98d8941bba8687"
+    }
+}
+fn parity(reference: &Value, r: &Value, q: &Value, mask: &str) -> io::Result<Value> {
     let b = validate(r, q)?;
     let first = validate(reference, q)?;
     let g = decode(&r["grad"])?;
     let base = decode(&reference["grad"])?;
     ensure(
-        g.len() == SIZE
-            && base.len() == SIZE
-            && r["masks"]
-                == if symbolic {
-                    "4e71025bad17490f98301f8b3622812d9ba7fea1c315df5824fe143993fc23ef"
-                } else {
-                    "247f4b807a252a4f4f67a19d03232b7a4e2119ee34b3918ddb98d8941bba8687"
-                },
+        g.len() == SIZE && base.len() == SIZE && r["masks"] == mask,
         "gradient or mask",
     )?;
     let (cos, rel) = metric(floats(&base), floats(&g))?;
@@ -385,7 +388,7 @@ pub fn run(
         let mut scheduler = Scheduler::default();
         let checks = refs
             .iter()
-            .map(|x| parity(&refs[0], x, &q, recipe.symbolic))
+            .map(|x| parity(&refs[0], x, &q, probe_mask(job, recipe.symbolic)))
             .collect::<io::Result<Vec<_>>>()?;
         save(dir, &format!("parity-{seed}.json"), &json!(checks))?;
         ensure(
@@ -644,6 +647,10 @@ mod tests {
         let (data, ids) = pins(&job, recipe, false);
         assert_ne!(data, DATA);
         assert_ne!(ids, IDS);
+        let mut other: Job = serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        other.experiment = "control".into();
+        assert_ne!(probe_mask(&job, false), probe_mask(&other, false));
+        assert_ne!(probe_mask(&job, false), probe_mask(&other, true));
         let mut start = json!({"model":QWEN,"dataset":data,"ids":ids,"tokenizer":"c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","backend":"CUDA","device":"test"});
         check_start(&job, &start, 1, recipe, false).unwrap();
         assert!(check_start(&job, &start, 1, recipe, true).is_err());
