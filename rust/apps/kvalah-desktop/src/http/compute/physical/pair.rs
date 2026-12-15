@@ -242,7 +242,7 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         .iter()
         .position(|p| p == id)
         .ok_or_else(invalid)?;
-    if cfg.job.task != format!("cohort-{n}")
+    if cfg.job.cohort_size() != Some(n)
         || cfg.coordinator != (index == 0)
         || (index == 2
             || index == 1
@@ -352,7 +352,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     {
         return Err(invalid());
     }
-    if cfg.job.ticket_trial() && evaluating && !cfg.holdout {
+    if cfg.job.ticket_data() && evaluating && !cfg.holdout {
         return Err(invalid());
     }
     if evaluating && !(cohort_mode && cfg.coordinator) {
@@ -394,7 +394,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
-            _ if cfg.job.ticket_trial() => {
+            _ if cfg.job.ticket_data() => {
                 cut == 24
                     && if cfg.holdout {
                         role == "evaluate" && cfg.coordinator
@@ -439,9 +439,11 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                if cfg.job.ticket_trial() {
+                if cfg.job.ticket_data() {
                     if cfg.holdout {
                         "tickets-test"
+                    } else if cfg.job.engine01() {
+                        cfg.job.prompt.as_str()
                     } else {
                         "tickets"
                     }

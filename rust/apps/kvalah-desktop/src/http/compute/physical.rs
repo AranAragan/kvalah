@@ -383,6 +383,22 @@ fn run_stage(
             return Err(io::Error::other("placement budget changed"));
         }
     }
+    let engine = plan.first().is_some_and(|v| v == "engine01-r1");
+    if engine {
+        use kvalah_coordinator::paired::engine01::Plan;
+        #[cfg(windows)]
+        {
+            let reserve =
+                (monitor.governor.policy().min_free_vram_gib * 1073741824.0).ceil() as u64;
+            if !Plan::fits(monitor.sample()?.free_bytes, reserve) {
+                return Err(io::Error::other("engine placement budget changed"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        super::mlx_preflight::Memory::sample()
+            .and_then(|m| m.suffix_budget(monitor.governor.policy(), Plan::REQUIRED))
+            .map_err(|_| io::Error::other("engine unified memory budget changed"))?;
+    }
     let mut cmd = Command::new(python);
     #[cfg(target_os = "macos")]
     let apple_limit = if role == "suffix" {
@@ -398,7 +414,13 @@ fn run_stage(
     } else {
         None
     };
-    let code = if plan.first().is_some_and(|p| {
+    // R1 retains the pinned numerical implementation and a single resident
+    // session across the 36 local fits. Only the validated Rust plan selects it.
+    let mut adapter_plan = plan.to_vec();
+    if engine {
+        adapter_plan[0] = "tickets".into();
+    }
+    let code = if adapter_plan.first().is_some_and(|p| {
         matches!(
             p.as_str(),
             "cohort" | "ns" | "blind" | "profile" | "tickets" | "tickets-test"
@@ -419,7 +441,7 @@ fn run_stage(
     cmd.args(["-I", "-B", "-u", "-c", code, role])
         .arg(model)
         .arg(path)
-        .args(plan)
+        .args(&adapter_plan)
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "1")

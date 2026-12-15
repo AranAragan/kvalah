@@ -15,7 +15,7 @@ const BLIND_TARGETS: &str = "4f227f025f4268b85a8be59e112783b62ed8037d3c94cab8bde
 const TICKET_COUNT: usize = 99;
 const TICKET_TARGETS: &str = "a4ed2ddbadeec4335ea7044fb967de825aa36e6e4df94dd9280eb09a4dd0afd7";
 fn pins(job: &Job, recipe: Recipe, blind: bool) -> (&'static str, &'static str) {
-    if job.ticket_trial() {
+    if job.ticket_data() {
         return if blind {
             (
                 "e903c3e5e45c352c793c3c8302a1ccc2847671db9017917381b0f0bbbcca8750",
@@ -132,7 +132,7 @@ fn metric(a: impl Iterator<Item = f64>, b: impl Iterator<Item = f64>) -> io::Res
     Ok((cos, rel))
 }
 fn probe_mask(job: &Job, symbolic: bool) -> &'static str {
-    if job.ticket_trial() {
+    if job.ticket_data() {
         // SHA-256 of the eight tokenized prompt/target pairs at indices 0,3,...,21.
         "75cef3b3b664e04f1559ad6c7e8cb9abaa8822359cfc3084598a138760f5944e"
     } else if symbolic {
@@ -351,14 +351,19 @@ pub fn run(
     job.validate()?;
     let n = members.len();
     ensure(
-        job.task == format!("cohort-{n}")
+        job.cohort_size() == Some(n)
             && idx < n
             && sockets.len() == if idx == 0 { n - 1 } else { 1 },
         "membership",
     )?;
     let recipe = Recipe::parse(job, n)?;
     let (data, ids) = pins(job, recipe, false);
-    let plan = json!({"version":"042-v2","job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
+    let version = if job.engine01() {
+        "engine01-v1"
+    } else {
+        "042-v2"
+    };
+    let plan = json!({"version":version,"job":job,"pins":members,"model":QWEN,"dataset":data,"ids":ids,"frozen":A,
  "layers":[20,21,22,23],"parameter":"self_attn.o_proj","rank":8,"alpha":16,"lr":0.004,"steps":recipe.k,"batch":8,"rounds":recipe.rounds(),"shards":3});
     let contract = digest(&plan)?;
     let mut links = sockets
@@ -562,13 +567,11 @@ pub fn evaluate(
         "no completed run",
     )?;
     job.validate()?;
-    let tickets = job.ticket_trial();
+    let tickets = job.ticket_data();
     ensure(!tickets || blind, "ticket evaluation must be held out")?;
     let run = &report["result"];
     let n = job
-        .task
-        .strip_prefix("cohort-")
-        .and_then(|s| s.parse().ok())
+        .cohort_size()
         .ok_or_else(|| reject("invalid cohort size"))?;
     let recipe = Recipe::parse(job, n)?;
     let (dataset, _) = pins(job, recipe, blind);
