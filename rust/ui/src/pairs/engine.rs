@@ -4,7 +4,7 @@ use super::{Path, Value, json, read};
 use dioxus::prelude::*;
 
 pub(super) fn profile(root: &Path) -> Value {
-    if !root.join(".kvalah-desktop-lab").is_file() {
+    if !cfg!(feature = "lab-engine") || !root.join(".kvalah-desktop-lab").is_file() {
         return Value::Null;
     }
     let cfg = read(root, "pair.json");

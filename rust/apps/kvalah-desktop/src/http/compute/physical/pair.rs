@@ -1,5 +1,7 @@
 //! Operator-enrolled preview. Local configuration is never read from a network frame.
+mod engine02;
 use super::*;
+use crate::ownership::lab;
 use kvalah_coordinator::paired::{self, Job, Node};
 use kvalah_storage::Directory;
 use kvalah_transport::duplex::Pair;
@@ -41,10 +43,39 @@ fn required(d: &Directory, name: &str) -> io::Result<Vec<u8>> {
         .map_err(io::Error::other)?
         .ok_or_else(invalid)
 }
-fn enabled(path: &Path) -> io::Result<()> {
+fn base_enabled(path: &Path) -> io::Result<()> {
     if path.join("revoked").try_exists()? || std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").is_none()
     {
         return Err(invalid());
+    }
+    Ok(())
+}
+fn scope(cfg: &Enrollment) -> &'static str {
+    if cfg.holdout {
+        "evaluation"
+    } else if cfg.job.queue01() {
+        "queue"
+    } else if cfg.job.prompt == "engine01-export" {
+        "export"
+    } else {
+        "train"
+    }
+}
+pub(super) fn enabled(path: &Path) -> io::Result<()> {
+    base_enabled(path)?;
+    let d = Directory::open(path).map_err(io::Error::other)?;
+    if let Some(raw) = d.read("engine02.json", 16384).map_err(io::Error::other)? {
+        return engine02::active(path, &raw);
+    }
+    let raw = required(&d, "pair.json")?;
+    let cfg: Enrollment = serde_json::from_slice(&raw)?;
+    if cfg.job.engine01()
+        || cfg.job.queue01()
+        || d.read("engine-consent-v2.json", 2048)
+            .map_err(io::Error::other)?
+            .is_some()
+    {
+        lab::check(path, &lab::digest(&raw), scope(&cfg), false)?;
     }
     Ok(())
 }
@@ -368,7 +399,12 @@ fn cohort(
 }
 
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
-    enabled(path)?;
+    if mode != "--engine-stop" {
+        base_enabled(path)?;
+    }
+    if mode.to_str().is_some_and(|s| s.starts_with("--engine-")) && !cfg!(feature = "lab-engine") {
+        return Err(invalid());
+    }
     if mode == "--lab-limits" {
         return crate::ownership::limits::configure(
             path,
@@ -377,6 +413,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         );
     }
     let d = Directory::open(path).map_err(io::Error::other)?;
+    if let Some(raw) = d.read("engine02.json", 16384).map_err(io::Error::other)? {
+        return engine02::command(path, &d, &raw, mode, &args);
+    }
     let record = required(&d, "pair.json")?;
     let mut cfg: Enrollment = serde_json::from_slice(&record)?;
     cfg.job.validate()?;
@@ -406,6 +445,30 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         .collect::<String>();
     if cohort_mode {
         member(&cfg, &id)?;
+    }
+    let experimental = cfg.job.engine01() || cfg.job.queue01();
+    if !experimental
+        && d.read("engine-consent-v2.json", 2048)
+            .map_err(io::Error::other)?
+            .is_some()
+    {
+        return Err(invalid());
+    }
+    if experimental {
+        let config = lab::digest(&record);
+        if mode == "--engine-consent" {
+            return lab::enroll(path, &config, scope(&cfg), &args);
+        }
+        let session = lab::check(path, &config, scope(&cfg), mode == "--engine-stop")?;
+        if mode == "--engine-status" && args.is_empty() {
+            println!(
+                "{}",
+                json!({"generation":session.generation,"expires":session.expires})
+            );
+            return Ok(());
+        }
+    } else if mode.to_str().is_some_and(|s| s.starts_with("--engine-")) {
+        return Err(invalid());
     }
     if mode == "--engine-boundary" {
         let [scope, producer, pin] = args.as_slice() else {
@@ -451,6 +514,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             return Err(invalid());
         }
         // No lock takeover. The monitor still owns teardown and accounting.
+        if d.read("revoked", 64).map_err(io::Error::other)?.is_some() {
+            return Ok(());
+        }
         return d.create("revoked", b"requested").map_err(io::Error::other);
     }
     if mode == "--engine-plan"
@@ -482,6 +548,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
                 "enroll the selected participants before dispatch",
             ));
         }
+        enabled(path)?;
         d.replace("forecast.json", &serde_json::to_vec(&choice)?)
             .map_err(io::Error::other)?;
     }
@@ -619,6 +686,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         if !windows::attached()? {
             return Err(invalid());
         }
+        enabled(path)?;
         return run_stage(
             path,
             &cfg.python,
@@ -689,6 +757,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .map_err(io::Error::other);
     }
     // A failed connection, process exit or power loss must never expose a stale success.
+    enabled(path)?;
     let attempt = getrandom::u64().map_err(|_| invalid())?.to_string();
     // Invalidate transient views under the single-session lock, before publishing
     // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.

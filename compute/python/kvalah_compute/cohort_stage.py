@@ -50,6 +50,7 @@ clock = time.perf_counter_ns
 queue = plan == "queue01"
 if queue:
     check("queue_forward" in globals() and role == "evaluate")
+prefix02 = plan == "engine02-prefix"
 packing = plan == "engine01-export"
 subset = plan[14:] if plan.startswith("engine01-tail-") else None
 native = plan == "engine01-r2" or packing or bool(subset)
@@ -58,7 +59,7 @@ if native:
     plan = "tickets"
 blind = plan in ("blind", "tickets-test")
 check(role in ("train", "evaluate") and cut == "24" and
-      (queue or plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
+      ((prefix02 and role == "train" and not apple and first_seed == "39017") or queue or plan in ("cohort", "ns", "profile") or (blind and role == "evaluate")
        or (plan == "tickets" and role == "train")))
 verify_at = clock()
 for name, pin in (() if subset else pins.items()):
@@ -68,7 +69,12 @@ for name, pin in (() if subset else pins.items()):
         check(hashlib.file_digest(file, "sha256").hexdigest() == pin)
 verified_at = clock()
 tok = None if subset else Tokenizer.from_file(str(root / "tokenizer.json"))
-if subset:
+if prefix02:
+    check("export_en02" in globals())
+    cases = []
+    dataset = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6"
+    en_data = json.loads(checked_en02(dataset))
+elif subset:
     packets = boundary_inputs(subset)
     cases = []
     dataset = "f25c90c0da9d6ec9560b855929fbf8412c9fc25c6c90f3a7eed2e1343c872d92"
@@ -106,6 +112,9 @@ def encode(text):
 
 rows = [(encode("<|im_start|>user\n"+x+"<|im_end|>\n<|im_start|>assistant\n"),
          encode(y+"<|im_end|>")) for _, _, x, y in cases]
+if prefix02:
+    rows = [(r["prompt"], r["targets"]) for r in en_data["train"]]
+    check(len(rows) == 65 and en_data["tokenizer"] == pins["tokenizer.json"])
 if blind:
     check(all(0 < len(x) <= 128 and 0 < len(y) <= 4 and y[-1] == 151645 for x, y in rows))
 else:
@@ -214,6 +223,8 @@ def forward(b, inputs, columns, indices=None, hidden=None):
         return half(v*cos+halves*sin)
 
     for i in range(20 if hidden is not None else 0, 24):
+        if prefix02 and i == 20:
+            return x
         if packing and i == 20:
             export_batch(x, indices)
         layer = f"model.layers.{i}."
@@ -510,11 +521,13 @@ else:
     model.eval()
     active, exported = False, None
     diagnostic = None if blind else padding_probe()
+extra = export_en02() if prefix02 else {}
 sync()
-emit(0, dict(init_ns=[born_ns, verify_at, verified_at, staged_at, load_at, clock()], dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
+emit(0, dict(**extra, init_ns=[born_ns, verify_at, verified_at, staged_at, load_at, clock()], dataset=dataset, padding=diagnostic if role == "evaluate" else None, model=pins["model.safetensors"], tokenizer=pins["tokenizer.json"],
              ids=tail_ids if subset else digest(rows), boundary=subset, weights=tail_pin if subset else None, device=device, backend="MLX" if apple else "CUDA",
              runtime=xp.__version__, targets=[y for _, y in rows[first:]] if role == "evaluate" else []))
 for seq, line in enumerate(sys.stdin, 1):
+    check(not prefix02)
     q = json.loads(line)
     check(q["seq"] == seq)
     start_time = time.monotonic()

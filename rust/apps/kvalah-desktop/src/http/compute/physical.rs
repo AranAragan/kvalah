@@ -140,10 +140,8 @@ impl Monitor {
         Ok(())
     }
     fn ready(&mut self, initial: bool) -> io::Result<bool> {
-        if let Some(flag) = &self.revoked
-            && flag.try_exists()?
-        {
-            return Err(io::Error::other("session cancelled"));
+        if let Some(flag) = &self.revoked {
+            pair::enabled(flag.parent().ok_or_else(invalid)?)?;
         }
         #[cfg(windows)]
         let host = {
@@ -416,6 +414,10 @@ fn run_stage(
     let subset = plan
         .first()
         .and_then(|p| kvalah_coordinator::paired::engine01::tail::fingerprint(p));
+    let prefix = plan.first().is_some_and(|p| p == "engine02-prefix");
+    if prefix && !cfg!(feature = "lab-engine") {
+        return Err(invalid());
+    }
     let export = plan.first().is_some_and(|p| p == "engine01-export");
     let native = subset.is_some()
         || export
@@ -423,7 +425,7 @@ fn run_stage(
             .first()
             .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
     let queue = plan.first().is_some_and(|x| x == "queue01");
-    let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
+    let engine = prefix || queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {
         use kvalah_coordinator::paired::engine01::Plan;
         #[cfg(windows)]
@@ -465,14 +467,14 @@ fn run_stage(
         )?;
     }
     let mut adapter_plan = plan.to_vec();
-    if engine && !native && !queue {
+    if engine && !native && !queue && !prefix {
         adapter_plan[0] = "tickets".into();
     }
     // R3 changes only placement. Keep exactly the R2 adapter contract.
     if adapter_plan.first().is_some_and(|p| p == "engine01-r3") {
         adapter_plan[0] = "engine01-r2".into();
     }
-    let code = if subset.is_some() || export {
+    let code = if prefix || subset.is_some() || export {
         concat!(
             include_str!("../../../../../../compute/python/kvalah_compute/engine_tail.py"),
             "\n",

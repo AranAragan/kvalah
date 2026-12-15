@@ -68,3 +68,34 @@ def tail_batch(indices):
     x = np.frombuffer(raw, dtype="<f2").reshape(8, n, 896).copy()
     check(np.isfinite(x).all())
     return [[0]*k for k in lengths], targets, tensor(x)
+
+
+def checked_en02(pin):
+    p = work / "en02.json"
+    check(p.is_file() and not p.is_symlink())
+    with p.open("rb") as f:
+        raw = f.read((1 << 20)+1)
+    check(len(raw) <= 1 << 20 and sha(raw) == pin)
+    return raw
+
+
+def export_en02():
+    import os
+    indexes = en_data["schedule"][0][0]
+    check(len(indexes) == len(set(indexes)) == 8)
+    check(all(en_data["train"][i]["shard"] == 0 for i in indexes))
+    sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
+    packet = dict(indices=indexes, lengths=list(map(len, sequences)),
+                  labels=[rows[i][1] for i in indexes], masks=digest([rows[i] for i in indexes]))
+    check(digest(packet) == "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86")
+    with xp.inference_mode():
+        hidden = forward(None, batch(sequences), None)
+        check(hidden.is_cuda and hidden.shape == (8, 76, 896))
+        buf = np.asarray(cpu(hidden), dtype="<f2")
+    check(np.isfinite(buf).all())
+    raw = buf.tobytes()
+    with (work / "x02.bin").open("xb") as dest:
+        dest.write(raw)
+        dest.flush()
+        os.fsync(dest.fileno())
+    return dict(en_batch=packet, activation=sha(raw))
