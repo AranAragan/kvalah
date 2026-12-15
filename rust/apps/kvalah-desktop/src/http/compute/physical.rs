@@ -413,7 +413,9 @@ fn run_stage(
             return Err(io::Error::other("placement budget changed"));
         }
     }
-    let native = plan.first().is_some_and(|v| v == "engine01-r2");
+    let native = plan
+        .first()
+        .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
     let queue = plan.first().is_some_and(|x| x == "queue01");
     let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {

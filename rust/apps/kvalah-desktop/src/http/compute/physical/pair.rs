@@ -388,6 +388,38 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if cohort_mode {
         member(&cfg, &id)?;
     }
+    if mode == "--engine-plan"
+        || (cfg.coordinator && cfg.job.prompt == "engine01-r3" && mode == "--pair-run")
+    {
+        if !cfg.coordinator
+            || !(cfg.job.engine01() || cfg.job.queue01())
+            || !args.is_empty()
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let forecast: paired::engine01::placement::Request =
+            serde_json::from_slice(&required(&d, "calibration.json")?)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_millis();
+        let choice = forecast.choose(now.try_into().map_err(|_| invalid())?, cfg.job.engine01())?;
+        if choice.members.first() != Some(&id) {
+            return Err(invalid());
+        }
+        if mode == "--engine-plan" {
+            println!("{}", serde_json::to_string(&choice)?);
+            return Ok(());
+        }
+        if choice.members != cfg.members {
+            return Err(io::Error::other(
+                "enroll the selected participants before dispatch",
+            ));
+        }
+        d.replace("forecast.json", &serde_json::to_vec(&choice)?)
+            .map_err(io::Error::other)?;
+    }
     let evaluating = mode == "--cohort-eval";
     if cfg.holdout
         && (!cohort_mode || !cfg.coordinator || cfg.job.prompt == "ns-042" || mode == "--pair-run")

@@ -23,7 +23,7 @@ impl Recipe {
             hosts,
             apple_pair: false,
             symbolic,
-            native: job.engine01() && job.prompt == "engine01-r2",
+            native: job.engine01() && matches!(job.prompt.as_str(), "engine01-r2" | "engine01-r3"),
         };
         if let Some(s) = job.prompt.strip_prefix("perf-") {
             recipe.apple_pair = s.ends_with("-mac");

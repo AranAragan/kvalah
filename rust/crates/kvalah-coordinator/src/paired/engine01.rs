@@ -1,5 +1,6 @@
 //! Closed laboratory contract. Unknown tasks fail on pre-engine workers too.
 pub mod adam;
+pub mod placement;
 use super::{Job, ensure, io};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,7 +32,7 @@ impl Plan {
         )?;
         let algorithm = match job.prompt.as_str() {
             "engine01-r1" => Algorithm::Numpy,
-            "engine01-r2" => Algorithm::RustAdam,
+            "engine01-r2" | "engine01-r3" => Algorithm::RustAdam,
             _ => return Err(super::reject("unsupported engine operation")),
         };
         Ok(Self { members, algorithm })

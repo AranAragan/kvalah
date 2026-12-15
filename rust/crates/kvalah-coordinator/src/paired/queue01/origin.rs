@@ -91,7 +91,45 @@ impl Pass<'_> {
         state.events.push(event);
         ack(g, r)
     }
+    // Fixed sequential driver for the unchanged cohort forward. Retain the
+    // same durable answer check and deadline, omit pull, leases and outbox.
+    fn direct(&self, node: &mut dyn Node) -> io::Result<()> {
+        let f = self.fleet;
+        for (id, rows) in self.input.iter().enumerate() {
+            f.live()?;
+            let sent = self.started.elapsed().as_micros();
+            let key = operation(&f.contract()?, self.epoch, id)?;
+            let input = digest(&json!(rows))?;
+            ensure(input == INPUTS[id], "wrong direct control input")?;
+            let file = format!("dispatch-{key}.json");
+            ensure(read(f.dir, &file)?.is_none(), "unreconciled control")?;
+            publish_once(f.dir, &file, &json!({"input":input}))?;
+            let result = node.call(json!({"op":"score","input":input,"rows":rows}))?;
+            let verify = self.started.elapsed().as_micros();
+            ensure(
+                result["input"] == input
+                    && result["tokens"].as_array().is_some_and(|a| {
+                        a.len() == 8 && a.iter().all(|x| x.as_u64().is_some_and(|v| v < 151936))
+                    }),
+                "control shape",
+            )?;
+            let matching = self
+                .oracle
+                .is_some_and(|o| result["tokens"] == json!(o[id]));
+            let mut s = self.lock()?;
+            ensure(s.todo.pop_front() == Some(id), "control order")?;
+            let record = json!({"operation":key,"parent":QWEN,"result":result});
+            s.db.commit(&key, QWEN, &record)?;
+            let done = self.started.elapsed().as_micros();
+            s.events.push(json!({"id":id,"slot":0,"operation":key,"receipt":digest(&record)?,"issue_us":sent,"verify_us":verify,"commit_us":done,
+            "matching":matching,"timely":done<=u128::from(DEADLINE)*1000,"service_us":verify-sent,"tokens":result["tokens"],"peak":result["device_peak"],"sample":result["_sample"]}));
+        }
+        Ok(())
+    }
     fn local(&self, node: &mut dyn Node, rt: &str) -> io::Result<()> {
+        if matches!(self.fleet.job.prompt.as_str(), "queue01-t0" | "queue01-ref") {
+            return self.direct(node);
+        }
         while let Some(g) = self.next(0, rt)? {
             let sent = self.started.elapsed().as_micros();
             let r = worker::execute(self.fleet, node, &g)?;
@@ -216,6 +254,10 @@ pub fn coordinate(f: &Fleet<'_>, node: &mut dyn Node) -> io::Result<Value> {
         None
     } else {
         let x = read(f.dir, "reference.json")?.ok_or_else(|| reject("missing reference"))?;
+        ensure(
+            digest(&x)? == "80a9486c779b413f14a697b7f28b3b251e3604d0b72c5c6790967c475165108d",
+            "reference digest",
+        )?;
         let expected: Vec<Vec<u32>> = serde_json::from_value(x)?;
         ensure(
             expected.len() == COUNT
