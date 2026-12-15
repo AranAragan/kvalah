@@ -67,13 +67,25 @@ impl Pair {
         traffic: &crate::traffic::TrafficController,
         bytes: &[u8],
     ) -> io::Result<usize> {
+        self.measured_data_frame(traffic, bytes)
+            .await
+            .map(|(count, _)| count)
+    }
+    /// Return time spent acquiring the same automatic bucket, excluding TLS writes.
+    pub async fn measured_data_frame(
+        &mut self,
+        traffic: &crate::traffic::TrafficController,
+        bytes: &[u8],
+    ) -> io::Result<(usize, Duration)> {
         if bytes.is_empty() || !traffic.is_automatic() {
             return Err(invalid(()));
         }
         let count = traffic.frame_bytes().min(bytes.len());
+        let start = Instant::now();
         traffic.send(count).await;
+        let pacing = start.elapsed();
         self.write_all(&bytes[..count])?;
-        Ok(count)
+        Ok((count, pacing))
     }
     /// A coordinator binds exactly one private interface. A worker dials out.
     pub fn open(
@@ -100,6 +112,49 @@ impl Pair {
         pin: &str,
         guard: impl Fn() -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::connect(
+            endpoint,
+            worker,
+            rendezvous,
+            certificate,
+            key,
+            pin,
+            (guard, |_| {}, 180),
+        )
+    }
+
+    /// The closed delivery path does not use a relay. Do not retain an
+    /// idle peer for the long compute timeout between transfer records.
+    pub fn open_delivery(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        guard: impl Fn() -> io::Result<()>,
+        observe: impl Fn(&'static str),
+    ) -> io::Result<Self> {
+        Self::connect(
+            endpoint,
+            worker,
+            false,
+            certificate,
+            key,
+            pin,
+            (guard, observe, 12),
+        )
+    }
+
+    fn connect(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        rendezvous: bool,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        policy: (impl Fn() -> io::Result<()>, impl Fn(&'static str), u64),
+    ) -> io::Result<Self> {
+        let (guard, observe, timeout) = policy;
         guard()?;
         if !endpoint.ip().is_private()
             || endpoint.port() < 1024
@@ -142,7 +197,9 @@ impl Pair {
                     Duration::from_secs(15),
                 )?)?
             } else {
+                observe("bind");
                 let listener = TcpListener::bind(endpoint)?;
+                observe("listening");
                 listener.set_nonblocking(true)?;
                 let sock = loop {
                     guard()?;
@@ -162,20 +219,23 @@ impl Pair {
                 sock
             };
             let mut tls = ServerConnection::new(Arc::new(cfg)).map_err(invalid)?;
+            observe("tcp_connected");
             tls.complete_io(&mut sock)?;
+            observe("tls_authenticated");
             mode.check(&tls, "coordinator", start.elapsed())
                 .map_err(invalid)?;
             binding = tls
                 .export_keying_material([0; 32], label, None)
                 .map_err(invalid)?;
             sock.socket
-                .set_read_timeout(Some(Duration::from_secs(180)))?;
+                .set_read_timeout(Some(Duration::from_secs(timeout)))?;
             Box::new(StreamOwned::new(tls, sock))
         } else {
             let cfg = tls::client_config(pin, mode, Some((cert, key))).map_err(invalid)?;
             let mut tls =
                 ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
                     .map_err(invalid)?;
+            observe("tcp_connect");
             let mut sock = loop {
                 guard()?;
                 match TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5)) {
@@ -184,16 +244,19 @@ impl Pair {
                     Err(_) => std::thread::sleep(Duration::from_millis(600)),
                 }
             };
+            observe("tcp_connected");
             tls.complete_io(&mut sock)?;
+            observe("tls_authenticated");
             mode.check(&tls, "worker", start.elapsed())
                 .map_err(invalid)?;
             binding = tls
                 .export_keying_material([0; 32], label, None)
                 .map_err(invalid)?;
             sock.socket
-                .set_read_timeout(Some(Duration::from_secs(180)))?;
+                .set_read_timeout(Some(Duration::from_secs(timeout)))?;
             Box::new(StreamOwned::new(tls, sock))
         };
+        observe("exporter_bound");
         Ok(Self {
             stream,
             rx,
