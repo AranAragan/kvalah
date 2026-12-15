@@ -1,4 +1,5 @@
 //! Explicit, isolated native preview. Only operator-supplied profiles can be selected.
+mod engine;
 use crate::{api, options};
 use dioxus::prelude::*;
 use serde_json::{Value, json};
@@ -126,6 +127,12 @@ fn view(root: &Path) -> Value {
     if result["job"].is_null() {
         result["job"] = read(root, "public-job.json");
     }
+    let engine = engine::profile(root);
+    if result["job"].is_null() {
+        result["job"] = engine["job"].clone();
+    }
+    let admitted = result["attempt"].is_string()
+        && read(root, "admitted.json")["attempt"] == result["attempt"];
     let plan = read(root, "placement.json");
     let live = read(root, "progress.json");
     let stream = read(root, "stream.json");
@@ -170,7 +177,7 @@ fn view(root: &Path) -> Value {
         };
         json!({"child":r["child"],"total_ms":r["round_ms"],"tokens":r["tokens"],"nll":nll})
     });
-    json!({"admission":waiting,"cohort":cohort,"measured":training_metrics(&result),"grades":grades,"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
+    json!({"engine":engine,"admitted":admitted,"admission":waiting,"cohort":cohort,"measured":training_metrics(&result),"grades":grades,"report":result,"plan":plan,"live":live,"stream":stream,"stages":stages,"rounds":rounds,
   "revoked":root.join("revoked").exists(),"withdrawn":root.join("source-revoked").exists()})
 }
 fn text(v: &Value) -> String {
@@ -246,14 +253,20 @@ pub fn Console() -> Element {
     let root = &options().pairs[index];
     let mut value = report();
     if running() && value["report"]["attempt"] == previous() {
-        value = json!({"report":{"state":"connecting","job":value["report"]["job"]}});
+        value = json!({"report":{"state":"connecting","job":value["report"]["job"]},"engine":value["engine"]});
     }
     let status = &value["report"];
     let job = &status["job"];
     let task = text(&job["task"]);
     let completed = status["state"] == "completed";
     let waiting = running() && value["admission"]["waiting"] == true;
-    let state = if waiting {
+    let app_state = use_context::<crate::state::State>();
+    let ru = app_state.settings.read()["language"] == "ru";
+    let native = value["engine"].is_object();
+    let worker = value["engine"]["worker"] == true;
+    let state = if native {
+        engine::status(&value, running(), ru).to_owned()
+    } else if waiting {
         "Waiting for idle".to_owned()
     } else if running() {
         "Running".to_owned()
@@ -266,7 +279,7 @@ pub fn Console() -> Element {
             text(&status["state"])
         }
     };
-    let cohort = task.starts_with("cohort-");
+    let cohort = task.starts_with("cohort-") || task.starts_with("engine01-");
     let training = cohort
         || matches!(
             task.as_str(),
@@ -313,7 +326,6 @@ pub fn Console() -> Element {
         "—".into()
     };
     let icon = crate::view::uri("image/svg+xml", include_bytes!("../assets/app-icon.svg"));
-    let app_state = use_context::<crate::state::State>();
     let theme = app_state.theme.read().clone();
     let labels = use_hook(|| {
         options()
@@ -326,7 +338,14 @@ pub fn Console() -> Element {
                 } else {
                     data["job"].clone()
                 };
+                let job = if job.is_null() {
+                    engine::profile(p)["job"].clone()
+                } else {
+                    job
+                };
                 match job["task"].as_str() {
+                    Some(name) if name.starts_with("engine01-") => "Engine 01 · LoRA",
+                    Some(name) if name.starts_with("queue01-") => "Engine 01 · Queue",
                     Some("cohort-1") => "One device",
                     Some("cohort-2") => "Two devices",
                     Some("cohort-3") => "Three devices",
@@ -396,6 +415,7 @@ pub fn Console() -> Element {
          div{div{class:"pair-over","KVALAH   /   COMPUTE"} h1{"{title}"}}
          span{class:"pair-state","{state}"}
         }
+        if native{engine::Panel{data:value.clone(),ru}}
         if task=="generate" && !running(){
            div{class:"pair-prompt",
             input{value:draft,placeholder:"Optional prompt for the enrolled GPU pair",maxlength:512,
@@ -407,16 +427,16 @@ pub fn Console() -> Element {
          span{if running(){"Live session"}else if completed{"Recorded session"}else{"Isolated profile"}}
          code{{text(&job["experiment"])}}
          span{class:"grow"}
-         button{class:"pair-submit",disabled:running()||value["revoked"]==true,
+         button{class:"pair-submit",disabled:running()||value["revoked"]==true || (native && status["state"]!="ready"),
           onclick:move |_|{previous.set(report.peek()["report"]["attempt"].clone());running.set(true);note.set(String::new());facts.set(Value::Null);
            spawn(async move{
-            let ok=start(index,draft()).await.unwrap_or(false);
+            let ok=start(index,draft(),worker).await.unwrap_or(false);
             if !ok{note.set("Interrupted. Reconnect the enrolled worker or review resource admission.".into())}
             running.set(false);
            });},
-          if training && completed{"Replay committed run"}else{"Start"}
+          if native && ru{"Запустить"}else if training && completed{"Replay committed run"}else{"Start"}
          }
-         if cohort && completed{
+         if cohort && completed && !native{
           button{disabled:running()||value["revoked"]==true,onclick:move |_|{
            previous.set(Value::Null);running.set(true);note.set("Scoring free generation and checking the exported adapter.".into());
            spawn(async move{
@@ -426,9 +446,14 @@ pub fn Console() -> Element {
            });
           },"Evaluate"}
          }
-         button{disabled:!running(),onclick:move |_|{
-           if std::fs::File::create_new(root.join("revoked")).is_ok(){note.set("Cancellation requested. Waiting for the guardian.".into());}
-         },"Cancel"}
+         button{disabled:(!running() && !(native && status["kv"]=="unconfirmed")) || value["revoked"]==true,onclick:move |_|{
+           if native{
+              spawn(async move{
+                let result=async {service(index,"--engine-stop")?.status().await}.await;
+                if !result.is_ok_and(|s|s.success()){note.set(if ru{"Не удалось подтвердить запрос остановки"}else{"Stop request unconfirmed"}.into());}
+              });
+           }else if std::fs::File::create_new(root.join("revoked")).is_ok(){note.set("Cancellation requested. Waiting for the guardian.".into());}
+         },if native && ru{"Остановить"}else{"Cancel"}}
         }
         if waiting{
          article{role:"status", h2{"User activity detected"}
@@ -565,10 +590,20 @@ pub fn Console() -> Element {
     }
 }
 
-async fn start(index: usize, prompt: String) -> io::Result<bool> {
+async fn start(index: usize, prompt: String, worker: bool) -> io::Result<bool> {
     use tokio::io::AsyncWriteExt;
     if prompt.is_empty() {
-        return Ok(service(index, "--pair-run")?.status().await?.success());
+        return Ok(service(
+            index,
+            if worker {
+                "--engine-worker"
+            } else {
+                "--pair-run"
+            },
+        )?
+        .status()
+        .await?
+        .success());
     }
     let mut child = service(index, "--pair-chat")?
         .stdin(std::process::Stdio::piped())

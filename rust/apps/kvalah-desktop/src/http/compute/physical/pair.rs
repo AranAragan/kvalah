@@ -151,6 +151,8 @@ struct Local<'a> {
     path: &'a Path,
     stage: Option<Stage>,
     enrollment: &'a [u8],
+    engine: bool,
+    backend: Option<String>,
 }
 impl Node for Local<'_> {
     fn call(&mut self, req: Value) -> io::Result<Value> {
@@ -176,6 +178,14 @@ impl Node for Local<'_> {
                         return Err(invalid());
                     }
                 }
+                if self.backend.is_some() {
+                    directory
+                        .replace(
+                            "progress.json",
+                            &serde_json::to_vec(&json!({"op":"stop","backend":self.backend}))?,
+                        )
+                        .map_err(io::Error::other)?;
+                }
                 return Ok(json!({"stopped":true}));
             }
             "decode" | "encode" | "clear" | "init" | "step" | "update" | "measure"
@@ -185,8 +195,17 @@ impl Node for Local<'_> {
             _ => return Err(invalid()),
         }
         let res = self.stage.as_mut().ok_or_else(invalid)?.read()?;
-        let progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
+        if self.engine && req_op == "start" {
+            self.backend = res["backend"]
+                .as_str()
+                .filter(|b| matches!(*b, "CUDA" | "MLX"))
+                .map(str::to_owned);
+        }
+        let mut progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
    "gpu":res["_sample"]["utilization_pct"],"free":res["_sample"]["free_bytes"],"kv":res["kv_bytes"]});
+        if self.engine {
+            progress["backend"] = json!(self.backend);
+        }
         Directory::open(self.path)
             .and_then(|d| d.replace("progress.json", &serde_json::to_vec(&progress).unwrap()))
             .map_err(io::Error::other)?;
@@ -387,6 +406,13 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         .collect::<String>();
     if cohort_mode {
         member(&cfg, &id)?;
+    }
+    if mode == "--engine-stop" {
+        if !args.is_empty() || !(cfg.job.engine01() || cfg.job.queue01()) || cfg.holdout {
+            return Err(invalid());
+        }
+        // No lock takeover. The monitor still owns teardown and accounting.
+        return d.create("revoked", b"requested").map_err(io::Error::other);
     }
     if mode == "--engine-plan"
         || (cfg.coordinator && cfg.job.prompt == "engine01-r3" && mode == "--pair-run")
@@ -602,6 +628,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         path,
         stage: None,
         enrollment: &record,
+        engine: cfg.job.engine01() || cfg.job.queue01(),
+        backend: None,
     };
     if evaluating {
         let prior = d

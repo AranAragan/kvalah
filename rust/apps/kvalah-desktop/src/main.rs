@@ -293,6 +293,7 @@ async fn main() -> io::Result<()> {
             || mode == "--pair-revoke"
             || mode == "--pair-run"
             || mode == "--engine-worker"
+            || mode == "--engine-stop"
             || mode == "--engine-plan"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"
