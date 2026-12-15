@@ -2,6 +2,9 @@ name: Rust native acceptance and parity
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['rust/**', '.github/workflows/rust01.yml']
   pull_request:
     paths:
       - 'rust/**'
@@ -43,18 +46,18 @@ jobs:
     steps:
       - name: Preserve Oracle Git blob bytes
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RUST01_CANDIDATE }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.20.0'
           cache: npm
           cache-dependency-path: offload/package-lock.json
       - name: Cache locked Cargo registry inputs
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/cache
@@ -100,7 +103,7 @@ jobs:
           npm ci --prefix "$oracle/offload" --ignore-scripts
           echo "KVALAH_NODE_ORACLE_DIR=$oracle" >> "$GITHUB_ENV"
       - run: npm ci --prefix offload --ignore-scripts
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Install isolated CPU test environment
@@ -338,6 +341,15 @@ jobs:
           node rust/tests/rust07final/implementation-b.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-b.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-c.mjs "$bin/kvalah-desktop$ext" "$bin/examples/worker_lab$ext" "$RUST01_EVIDENCE/implementation-c.json" "$KVALAH_RUST02_PYTHON"
           node rust/tests/rust07final/implementation-d.mjs "$bin/kvalah-desktop$ext" "$RUST01_EVIDENCE/implementation-d.json" "$KVALAH_RUST02_PYTHON"
+      - name: Native local delegation through Desktop and MCP SDK
+        if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ext=""; if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
+          bin="$PWD/rust/target/release"
+          export KVALAH_TEST_SHA="$RUST01_CANDIDATE"
+          node rust/tests/offload/delegation-sdk.mjs "$bin/kvalah-desktop$ext" "$bin/kvalah-offload-mcp$ext" \
+            "$RUST01_EVIDENCE/delegation-sdk.json"
       - name: Real CPU distributed RPC via three native Desktop processes
         if: ${{ !cancelled() && steps.locked_build.outcome == 'success' }}
         env:
@@ -392,7 +404,7 @@ jobs:
           node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop$ext" \
             "$(dirname "$executable")" "$fixture/stories260K.gguf" "$RUST01_EVIDENCE/completion-native-rpc.json" "$archive_for_install"
       - name: Native x64 Rust 1.89.0 build and tests
-        if: matrix.target != 'aarch64-apple-darwin'
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           set -euo pipefail
           (
@@ -436,10 +448,50 @@ jobs:
             package_sha256: sha(join(process.env.RUST01_EVIDENCE, 'desktop-test-build.tar.gz'))
           }));
           NODE
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rust01-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: rust/target/rust01-evidence/
+          if-no-files-found: error
+  windows-msrv:
+    name: Windows x64 Rust 1.89.0 build and tests
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve Oracle Git blob bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RUST01_CANDIDATE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact candidate and the Rust host
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUST01_EVIDENCE"
+          git rev-parse HEAD | tee "$RUST01_EVIDENCE/commit.txt"
+          test "$(git rev-parse HEAD)" = "$RUST01_CANDIDATE"
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          rustc +1.89.0 -vV | tee "$RUST01_EVIDENCE/msrv.log"
+          tr -d '\r' < "$RUST01_EVIDENCE/msrv.log" | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - name: Windows MSRV locked workspace build
+        run: |
+          set -euo pipefail
+          (cd rust && time cargo +1.89.0 build --workspace --locked --target-dir target/msrv) 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
+      - name: Windows MSRV locked workspace tests
+        run: |
+          set -euo pipefail
+          (cd rust && time cargo +1.89.0 test --workspace --locked --target-dir target/msrv) 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
+          git diff --exit-code HEAD -- rust/Cargo.lock
+          echo 'Rust 1.89.0 build and tests PASS' | tee -a "$RUST01_EVIDENCE/msrv.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: rust01-windows-msrv-attempt-${{ github.run_attempt }}
           path: rust/target/rust01-evidence/
           if-no-files-found: error
   macos-cpu-rpc:
@@ -450,11 +502,11 @@ jobs:
       CUDA_VISIBLE_DEVICES: '-1'
       KVALAH_RUST07_RPC_TRACE: '1'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RUST01_CANDIDATE }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.20.0'
       - name: Build isolated CPU engines and run native Desktop RPC
@@ -523,7 +575,7 @@ jobs:
           shasum -a 256 "$engines/llama-server" "$engines/ggml-rpc-server" rust/target/release/kvalah-desktop >> "$evidence/provenance.txt"
           node rust/tests/rust07completion/network-product.mjs "$PWD/rust/target/release/kvalah-desktop" \
             "$engines" "$fixture/stories260K.gguf" "$evidence/completion-native-rpc.json" 2>&1 | tee "$evidence/native-rpc.log"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rust07-macos-cpu-rpc-attempt-${{ github.run_attempt }}
@@ -536,7 +588,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RUST01_CANDIDATE }}
           persist-credentials: false
@@ -549,11 +601,11 @@ jobs:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.RUST01_CANDIDATE }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.20.0'
       - run: rustup toolchain install nightly-2026-12-01 --profile minimal
@@ -572,7 +624,7 @@ jobs:
               -seed=2401 -runs=10000 -max_len=8192 -rss_limit_mb=512 2>&1 | tee "target/fuzz-evidence/$target.log"
           done
           git diff --exit-code -- Cargo.lock
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rust02-fuzz-attempt-${{ github.run_attempt }}

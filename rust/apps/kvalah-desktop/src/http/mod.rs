@@ -9,6 +9,10 @@ mod generation;
 mod history;
 mod hybrid;
 mod i18n;
+mod offload;
+mod offload_cache;
+mod offload_executor;
+mod offload_service;
 mod project_scope;
 pub(super) mod settings;
 mod turn_profile;
@@ -173,6 +177,8 @@ struct App {
     inventory: Arc<kvalah_agent::inventory::Inventory>,
     devices: OnceLock<devices::Devices>,
     compute: compute::DesktopCompute,
+    offload: Option<Arc<offload::Offload>>,
+    offload_executor: Option<Arc<offload_executor::Executor>>,
     upload_jobs: Arc<tokio::sync::Semaphore>,
     history_slots: Arc<tokio::sync::Semaphore>,
     data: Directory,
@@ -371,6 +377,12 @@ async fn route(
         return Err(ApiError::blocked("LOCAL_WORKSPACE_CAPABILITY"));
     }
     match (&method, path.as_str()) {
+        (&Method::GET, "/api/workspace/offload") => offload::workspace::status(&app).await,
+        (&Method::POST, "/api/workspace/offload/run") => offload::workspace::run(app, req).await,
+        (&Method::POST, "/api/workspace/offload/cancel") => {
+            offload::workspace::cancel(app, req).await
+        }
+        (&Method::POST, "/api/offload/v1/delegate") => offload::delegate(app, req).await,
         (&Method::GET, "/api/workspace/session") => Ok(ok(json!({
             "protocol": 1, "epoch": app.epoch,
             "mode": if app.registered_workspace {"registered_storage"} else if app.local_workspace {"local_chat"} else {"native_preview"},
@@ -728,6 +740,10 @@ async fn static_asset(app: &App, route: &str) -> ApiResult<Response<Body>> {
 }
 
 pub(crate) use compute::TransferIdentity;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use compute::physical::pair;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use compute::physical::stage as physical_stage;
 
 pub async fn serve(profile: &Path, transfer: Option<TransferIdentity>) -> io::Result<()> {
     serve_mode(profile, transfer, false, false).await
@@ -855,6 +871,9 @@ async fn serve_mode(
         .map(|provider| (default_endpoint, provider));
     let server = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = server.local_addr()?;
+    let offload = offload::Offload::open(&workspace)?.map(Arc::new);
+    let ipc = offload_service::Server::bind(offload.is_some())?;
+    let offload_executor = ipc.as_ref().map(|server| server.executor.clone());
     let app = Arc::new(App {
         // Blocking tasks hold App until they finish. In particular EOF or
         // a slow publication cannot let another owner race their writes.
@@ -877,6 +896,8 @@ async fn serve_mode(
         )),
         devices: OnceLock::new(),
         compute,
+        offload,
+        offload_executor,
         upload_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         history_slots: Arc::new(tokio::sync::Semaphore::new(history::HISTORY_SLOTS)),
         data,
@@ -916,13 +937,19 @@ async fn serve_mode(
     }
     {
         let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "{}",
-            json!({"type":"ready","origin":app.origin,"token":app.token,"pid":std::process::id(),"backend":"rust"})
-        )?;
+        let mut ready = json!({"type":"ready","origin":app.origin,"token":app.token,"pid":std::process::id(),"backend":"rust"});
+        if let Some(server) = &ipc {
+            let binding = &app
+                .offload
+                .as_ref()
+                .expect("enabled Offload has a workspace")
+                .binding;
+            ready["offloadIpc"] = server.connection_details(binding);
+        }
+        writeln!(stdout, "{ready}")?;
         stdout.flush()?;
     }
+    let ipc_task = ipc.map(|server| tokio::spawn(server.run(app.clone())));
     if parent_owned {
         // A closed parent pipe cancels the current turn before dropping the profile lock.
         let (closed, parent) = tokio::sync::oneshot::channel();
@@ -946,28 +973,50 @@ async fn serve_mode(
             app.shutdown.cancel();
         });
     }
-    let connections = Arc::new(tokio::sync::Semaphore::new(64));
+    // One task per connection. Stop accepting while all slots are in use.
+    // Reap completed entries first, including aborted or failed connections.
+    const LIMIT_CONNECTIONS: usize = 64;
+    let mut peak = 0usize;
+    let mut accepted_count = 0u64;
+    let mut draining = 0u64;
+    let mut failed = 0u64;
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             biased;
             ()=app.shutdown.cancelled()=>break,
-            Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
-            accepted=server.accept()=>{
+            Some(result)=jobs.join_next(),if !jobs.is_empty()=>{
+                if !matches!(result,Ok(true)){failed+=1;}
+            },
+            accepted=server.accept(),if jobs.len()<LIMIT_CONNECTIONS=>{
                 let (tcp,_)=accepted?;
-                let Ok(permit)=connections.clone().try_acquire_owned() else {continue};
+                accepted_count+=1;
+                peak=peak.max(jobs.len()+1);
+                // Bound idle keep-alive occupancy during a burst. Established
+                // sessions keep their normal lifetime and header deadline.
+                let keep_alive=jobs.len()<LIMIT_CONNECTIONS*3/4;
+                if !keep_alive {draining+=1;}
                 let app=app.clone();
                 jobs.spawn(async move {
-                    let _permit=permit;
                     let handler=hyper::service::service_fn(|request|dispatch(app.clone(),request));
-                    let _=hyper::server::conn::http1::Builder::new().timer(hyper_util::rt::TokioTimer::new())
+                    hyper::server::conn::http1::Builder::new().keep_alive(keep_alive).timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(10))
-                        .serve_connection(TokioIo::new(tcp),handler).await;
+                        .serve_connection(TokioIo::new(tcp),handler).await.is_ok()
                 });
             }
         }
     }
+    if std::env::var("KVALAH_HTTP_TRACE").as_deref() == Ok("1") {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"http_connections","accepted":accepted_count,
+            "peak":peak,"cap":LIMIT_CONNECTIONS,"draining":draining,"failed":failed,"remaining":jobs.len()})
+        );
+    }
     jobs.shutdown().await;
+    if let Some(task) = ipc_task {
+        task.await.map_err(io::Error::other)??;
+    }
     let _ = catalogue_task.await;
     let recoverable = {
         let mut runtime = app.runtime.lock().expect("Desktop state");

@@ -45,6 +45,11 @@ async function waitFor(read,accept,wait=10000){
 
 async function start(label){
   const root=path.join(lab,label),data=path.join(root,'data'),workspace=path.join(root,'workspace');
+  // Each simulated computer has a separate trusted host. Every profile
+  // on that computer must still contend on one durable resource lock.
+  const authority=path.join(root,'authority');
+  await fs.mkdir(authority,{recursive:true,mode:0o700});
+  await fs.writeFile(path.join(authority,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx',mode:0o600});
   await fs.mkdir(data,{recursive:true});
   await fs.mkdir(workspace,{recursive:true});
   await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
@@ -58,7 +63,7 @@ async function start(label){
     {digest:'sha256:'+modelSha,mediaType:'application/vnd.ollama.image.model',size:gguf.length}
   ]}));
   const child=spawn(binary,[data,'--http'],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:{
-    ...process.env,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
+    ...process.env,KVALAH_LAB_AUTHORITY_DIR:authority,KVALAH_DESKTOP_PUBLIC:path.join(APP,'public'),KVALAH_DESKTOP_PARENT_PIPE:'1',
     KVALAH_RUST07_CPU_ENGINE_DIR:metal?'':engines,KVALAH_RUST07_CPU_MODEL_DIR:models,
     ...(cached?{KVALAH_RUST07_CPU_ENGINE_ARCHIVE:cached}:{}),
     KVALAH_PEER_BIND:'127.0.0.1',KVALAH_DISCOVERY_PORT:String(discovery),KVALAH_DISCOVERY_TARGET:'127.255.255.255',
@@ -101,7 +106,7 @@ async function start(label){
       .catch(error=>{child.kill();throw error;});
     assert.equal(code,0,log);
   }
-  return {api,turn,stop,data,pid:child.pid,log:()=>log};
+  return {api,turn,stop,data,authority,pid:child.pid,log:()=>log};
 }
 
 let host,left,right;
@@ -109,6 +114,7 @@ try{
   host=await start('host');
   left=await start('left');
   right=await start('right');
+  assert.equal(new Set([host,left,right].map(peer=>peer.authority)).size,3);
   const before=(await host.api('/api/state')).settings;
   const inventory=await host.api('/api/devices/gguf');
   assert.deepEqual(inventory.models.map(x=>[x.name,x.size]),[['public-fixture:latest',gguf.length]]);
@@ -137,6 +143,8 @@ try{
     assert.equal(share.rpc.build,'b12651');
     const fence=JSON.parse(await fs.readFile(path.join(worker.data,'resource-ownership.json'),'utf8'));
     assert.equal(fence.owner,'distributed_inference');
+    const authoritative=JSON.parse(await fs.readFile(path.join(worker.authority,'resource-ownership.json'),'utf8'));
+    assert.deepEqual(authoritative,fence);
     await host.api('/api/devices/pair',{address:'127.0.0.1:'+port,code:share.share.code,id:share.self.id});
     workers.push(share.self.id);
   }

@@ -134,6 +134,22 @@ class Client:
         self._process.stdin.write(line + b"\n")
         self._process.stdin.flush()
 
+    def send_burst(self, method, calls, cancel):
+        """One pipe write avoids yielding the producer between each RPC."""
+        ids = []
+        frames = []
+        for args in calls:
+            self._next += 1
+            ids.append(self._next)
+            frames.append({"jsonrpc":"2.0","method":method,"params":args,"id":self._next})
+        for i in cancel:
+            frames.append({"jsonrpc":"2.0","method":"notifications/cancelled",
+                           "params":{"requestId":ids[i]}})
+        payload = b"\n".join(json.dumps(f, separators=(",",":")).encode() for f in frames)
+        assert len(payload) < 4096
+        self.raw(payload)
+        return ids
+
     def send(self, method, params=None):
         self._next += 1
         message = {"jsonrpc": "2.0", "id": self._next, "method": method}

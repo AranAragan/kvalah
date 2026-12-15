@@ -19,7 +19,15 @@ export async function freeDiscoveryPort(){
   }
 }
 
-export async function startNative(binary,{data,env={},stderrLimit=50000,signal}){
+// Only for a simulated machine inside a disposable test root. Keep this
+// directory for every restart and every workload of the same logical host.
+export async function createFixtureHost(root){
+  const host=await fs.mkdtemp(path.join(root,'authority-'));
+  await fs.writeFile(path.join(host,'.kvalah-authority-lab'),'kvalah-host-lab/1',{flag:'wx',mode:0o600});
+  return host;
+}
+
+export async function startNative(binary,{data,env={},stderrLimit=50000,signal,onReady}){
   signal?.throwIfAborted();
   await fs.mkdir(data,{recursive:true});
   await fs.writeFile(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
@@ -56,6 +64,7 @@ export async function startNative(binary,{data,env={},stderrLimit=50000,signal})
   child.stdout.resume();
   assert.equal(ready.pid,child.pid);
   assert.equal(ready.backend,'rust');
+  onReady?.(ready);
   const request=(route,payload,options={})=>fetch(ready.origin+route,{
     method:options.method??(payload===undefined?'GET':'POST'),
     headers:{Origin:ready.origin,'X-Local-Token':ready.token,'Content-Type':'application/json',...options.headers},
@@ -87,7 +96,12 @@ export async function startNative(binary,{data,env={},stderrLimit=50000,signal})
     assert.equal(buffer,'');
     return events;
   }
-  return {pid:child.pid,api,turn,request,log:()=>log,stop:async()=>{
+  return {pid:child.pid,api,turn,request,log:()=>log,kill:async()=>{
+    assert.ok(child.kill('SIGKILL'),'The isolated child already stopped');
+    const [code,signal]=await exit;
+    assert.ok(code!==0 || signal!==null,'Forced exit was not observed');
+    return {code,signal};
+  },stop:async()=>{
     closeParentPipe();
     const [code]=await exit;
     assert.equal(code,0,log);

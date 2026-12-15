@@ -84,6 +84,15 @@ fn capped(mut value: Value, max_chars: usize) -> Value {
     if json_chars(&value) <= max_chars {
         return value;
     }
+    // These fields form one atomic group. Never trim a manifest, finding,
+    // proof or coverage range independently, even for a nested batch.
+    if contains_proof(&value) {
+        return json!({"level":3,"code":"RESULT_TOO_LARGE","truncated":true,
+          "claimVerified":false,"requiresVerification":true,
+          "verificationContract":"kvalah/evidence/2",
+          "coverage":{"complete":false,"searchComplete":false},
+          "route":{"level":3,"returnToPrimary":true,"reason":"atomic-evidence-limit"}});
+    }
     let mut dropped = Map::new();
     for _ in 0..60 {
         if json_chars(&value) <= max_chars {
@@ -116,5 +125,38 @@ fn capped(mut value: Value, max_chars: usize) -> Value {
             "payloadTruncated":{"all":true,"maxChars":max_chars},
             "notice":"Result too large for KVALAH_MCP_MAX_CHARS; narrow the request (glob, maxResults, query)."
         })
+    }
+}
+
+fn contains_proof(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            m.contains_key("verificationContract")
+                || m.contains_key("findings")
+                || m.contains_key("evidence")
+                || m.values().any(contains_proof)
+        }
+        Value::Array(a) => a.iter().any(contains_proof),
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proof_cannot_be_pruned_separately_even_in_batches() {
+        let v = json!({"results":[{"claimVerified":true,"findings":[{"id":4}],"evidence":[{"quote":"🪐".repeat(1600)},{"id":4}],"sources":[1,2,3,4]}]});
+        for mode in [Mode::Both, Mode::Text, Mode::Structured] {
+            let capped = success(v.clone(), mode, 2000);
+            let body = if matches!(mode, Mode::Text) {
+                serde_json::from_str(capped["content"][0]["text"].as_str().unwrap()).unwrap()
+            } else {
+                capped["structuredContent"].clone()
+            };
+            assert_eq!(body["code"], "RESULT_TOO_LARGE");
+            assert!(json_chars(&body) < 2000);
+            assert_eq!(body["claimVerified"], false);
+        }
+        assert_eq!(capped(v.clone(), json_chars(&v)), v);
     }
 }

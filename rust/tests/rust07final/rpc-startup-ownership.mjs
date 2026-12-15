@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { freePort, tempDir } from '../../../test/helpers.mjs';
-import { freeDiscoveryPort, startNative } from '../rust07completion/http-client.mjs';
+import { createFixtureHost, freeDiscoveryPort, startNative } from '../rust07completion/http-client.mjs';
 
 const [binary, output] = process.argv.slice(2);
 assert.ok(binary && output);
@@ -24,6 +24,7 @@ if (process.platform === 'win32') {
   let desktop;
   try {
     desktop = await startNative(path.resolve(binary), { data: profile, env: {
+      KVALAH_LAB_AUTHORITY_DIR: await createFixtureHost(lab),
       KVALAH_RUST07_CPU_ENGINE_DIR: engines, KVALAH_LAB_RPC_PID_FILE: marker,
       KVALAH_PEER_BIND: '127.0.0.1', KVALAH_DISCOVERY_PORT: String(await freeDiscoveryPort()),
       KVALAH_DISCOVERY_TARGET: '127.0.0.1', CUDA_VISIBLE_DEVICES: '-1',

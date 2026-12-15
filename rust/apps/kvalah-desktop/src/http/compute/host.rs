@@ -11,6 +11,8 @@ pub(super) fn platform_default_policy() -> Policy {
 pub(super) fn activity() -> Sensors {
     let observed = kvalah_platform::host_activity();
     Sensors {
+        #[cfg(target_os = "macos")]
+        thermal_severe: !kvalah_platform::background_thermal_ready(),
         on_battery: observed.on_battery.value(),
         battery_pct: observed.battery_percent.value(),
         idle_s: observed.idle_seconds.value(),

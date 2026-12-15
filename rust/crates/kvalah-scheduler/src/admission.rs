@@ -159,6 +159,9 @@ pub fn admit(
     if !device.allowed_workloads.contains(&task.workload) {
         return Err(ForbiddenScope);
     }
+    if task.backend == Backend::NativeCpu && task.workload != Workload::Offload {
+        return Err(BackendIncompatible);
+    }
     if device.backend.as_ref() != Some(&task.backend) {
         return Err(BackendIncompatible);
     }

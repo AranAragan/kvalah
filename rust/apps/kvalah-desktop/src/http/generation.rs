@@ -764,7 +764,7 @@ pub async fn provider_permit(
     Err(error)
 }
 
-async fn confirm_quiescence(provider: &Provider, proof: Recovery) -> bool {
+pub(super) async fn confirm_quiescence(provider: &Provider, proof: Recovery) -> bool {
     let (execution, observed) = match proof {
         Recovery::Acknowledged => return true,
         Recovery::Unknown => return false,
@@ -787,16 +787,24 @@ pub async fn release_provider(
     provider: &Provider,
     dispatch: Dispatch,
 ) -> ApiResult<()> {
+    settle_provider(lease, provider, dispatch).await.map(|_| ())
+}
+
+pub(super) async fn settle_provider(
+    lease: Option<Lease>,
+    provider: &Provider,
+    dispatch: Dispatch,
+) -> ApiResult<bool> {
     if let Some(mut lease) = lease {
         if dispatch == Dispatch::Unconfirmed {
             let proof = lease.mark_interrupted().map_err(|_| ApiError::internal())?;
             if !confirm_quiescence(provider, proof).await {
-                return Ok(());
+                return Ok(false);
             }
         }
         lease.quiesced().map_err(|_| ApiError::internal())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub async fn generate_owned(

@@ -88,8 +88,35 @@ impl Progress {
     }
 }
 
+fn check_encoding(job: &Value, shard: &Value) -> Result<()> {
+    match (
+        job.get("tokenizer_contract_sha256"),
+        shard.get("tokenizer_contract_sha256"),
+    ) {
+        (None, None) if job["backend"] == BACKEND => Ok(()),
+        (Some(a), Some(b)) if a == b && field::<Sha256Digest>(a).is_ok() => Ok(()),
+        _ => Err(failure(
+            ErrorCode::TokenMismatch,
+            "Train encoding does not match assignment",
+        )),
+    }
+}
+#[test]
+fn unversioned_is_cpu_legacy_only() {
+    let mut job = json!({"backend":BACKEND});
+    let h = json!({"tokenizer_contract_sha256":"a".repeat(64)});
+    assert!(check_encoding(&job, &json!({})).is_ok());
+    assert!(check_encoding(&job, &h).is_err());
+    job["backend"] = json!("cuda");
+    assert!(check_encoding(&job, &json!({})).is_err());
+    job["tokenizer_contract_sha256"] = h["tokenizer_contract_sha256"].clone();
+    assert!(check_encoding(&job, &h).is_ok());
+    assert!(check_encoding(&job, &json!({"tokenizer_contract_sha256":"b".repeat(64)})).is_err());
+    assert!(check_encoding(&job, &json!({})).is_err());
+}
 fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
     let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+    check_encoding(&job.value, &v)?;
     let rows = v["rows"].as_array().ok_or_else(invalid)?;
     let accum: usize = field(&job.value["training"]["grad_accum"])?;
     if v["split"] != "train"
@@ -106,7 +133,9 @@ fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
             let mask = row["target_mask"].as_array().ok_or_else(invalid)?;
             if ids.len() != mask.len()
                 || !(2..=usize::from(job.context)).contains(&ids.len())
-                || ids.iter().any(|n| n.as_u64().is_none())
+                || ids
+                    .iter()
+                    .any(|n| n.as_u64().is_none_or(|id| id > u64::from(u32::MAX)))
             {
                 return Err(invalid());
             }
@@ -116,9 +145,10 @@ fn row_budgets(job: &Assignment, data: &[u8]) -> Result<Vec<u64>> {
                     .or_else(|| m.as_bool().map(u64::from))
                     .filter(|b| *b <= 1)
                     .ok_or_else(invalid)?;
-                if i != 0 {
-                    count += bit;
+                if i == 0 && bit != 0 {
+                    return Err(invalid());
                 }
+                count += bit;
             }
         }
         if count == 0 {
@@ -275,23 +305,69 @@ impl Worker {
             None => job.expert.bytes,
         };
         let output = tensor_bytes.checked_add(1 << 20).ok_or_else(invalid)?;
-        if req["vram"] != 0 || ram == 0 || output == 0 || output > ARTIFACT_LIMIT {
+        let native = lane.model.native.as_ref();
+        if (native.is_none() && req["vram"] != 0)
+            || ram == 0
+            || output == 0
+            || output > ARTIFACT_LIMIT
+        {
             return Err(invalid());
         }
         let disk = job.expert.bytes + job.train.bytes + output.saturating_mul(2);
         self.allow_transfer(disk)?;
-        let permit = self.training_permit(TrainingDemand {
+        let mut demand = TrainingDemand {
             job: job.id.as_str(),
-            backend: Backend::TorchCpuTest,
+            backend: native.map_or(Backend::TorchCpuTest, |n| n.backend.clone()),
             model: Some(lane.model.files_digest),
             context: job.context,
             ram,
             disk,
             traffic: disk,
             remaining_ms: p.remaining(self, job)?,
-        })?;
+        };
+        // Network staging uses the same authority but no compute slot.
+        let prefetched = if let Some(n) = native {
+            self.training_allowed()?;
+            n.validate_job(&job.value)?;
+            let (need_ram, need_vram) = n.required(ram, field(&req["vram"])?)?;
+            self.fresh_training_sample(n)?
+                .admit(&self.config.policy, need_ram, need_vram)?;
+            demand.ram = need_ram;
+            let staging = self.staging_memory_permit(TrainingDemand {
+                job: job.id.as_str(),
+                backend: Backend::Mock,
+                model: None,
+                context: 0,
+                ram: disk,
+                disk,
+                traffic: disk,
+                remaining_ms: p.remaining(self, job)?,
+            })?;
+            let fetched = self.download_fusion(job, &staging, &mut p).await;
+            self.state
+                .lock()
+                .unwrap()
+                .governor
+                .release_quiesced(&staging);
+            Some(fetched?)
+        } else {
+            None
+        };
+        let permit = if let Some(n) = native {
+            self.training_allowed()?;
+            n.validate_job(&job.value)?;
+            demand.remaining_ms = p.remaining(self, job)?;
+            let (_, need_vram) = n.required(ram, field(&req["vram"])?)?;
+            self.native_training_permit(demand, need_vram)?
+        } else {
+            self.training_permit(demand)?
+        };
         let outcome = async {
-            let (base, train) = self.download_fusion(job, &permit, &mut p).await?;
+            let (base, train) = if let Some(files) = prefetched {
+                files
+            } else {
+                self.download_fusion(job, &permit, &mut p).await?
+            };
             let budgets = row_budgets(job, &train)?;
             let dir = self.store.prepare_files(job.id.as_str(), &base, &train)?;
             self.retire_artifact(&job.expert, "training-checkpoint", ARTIFACT_LIMIT)
@@ -488,6 +564,9 @@ impl Worker {
         let mut waiting = None;
         let mut next_poll = Instant::now();
         let mut step_started = self.moment().monotonic_ms;
+        let gpu = job.value["backend"] != BACKEND;
+        let mut loaded = false;
+        let mut next_permit = Instant::now();
         loop {
             let reply = request.try_reply();
             for e in python
@@ -500,7 +579,41 @@ impl Worker {
                         waiting = Some(field::<u64>(&e["step"])?);
                         next_poll = Instant::now();
                     }
+                    Some("loaded") if gpu => {
+                        if loaded
+                            || e["resident_bytes"].as_u64().unwrap_or(0) == 0
+                            || e["cache_hit"] != false
+                        {
+                            return Err(invalid());
+                        }
+                        loaded = true;
+                        let at = self.moment();
+                        let wall = at.monotonic_ms.saturating_sub(step_started);
+                        let ledger = {
+                            let mut s = self.state.lock().unwrap();
+                            // Charge all placement wall time, including lazy initialization.
+                            s.governor.account(at, wall, wall, 0, 0, None);
+                            let delay = s.governor.after_step(wall, step_started, at)?;
+                            if !delay.is_finite() {
+                                return Err(failure(ErrorCode::Paused, "training paused"));
+                            }
+                            next_permit =
+                                Instant::now() + Duration::from_millis(delay.ceil() as u64);
+                            s.governor.ledger().clone()
+                        };
+                        self.store.save_ledger(&ledger)?;
+                    }
                     Some("step") => {
+                        if gpu
+                            && (!loaded
+                                || ["grad_norm_before_clip", "grad_norm_after_clip"]
+                                    .iter()
+                                    .any(|k| {
+                                        e[*k].as_f64().is_none_or(|v| !v.is_finite() || v < 0.)
+                                    }))
+                        {
+                            return Err(invalid());
+                        }
                         let i = p.events.len();
                         let count = *budgets.get(i).ok_or_else(invalid)?;
                         if e["step"] != i + 1
@@ -529,12 +642,23 @@ impl Worker {
                             s.governor.account(
                                 at,
                                 wall,
-                                0,
+                                if gpu { wall } else { 0 },
                                 e["cpu_ms"].as_f64().unwrap_or_default() as u64,
                                 0,
                                 None,
                             );
-                            s.governor.after_step(compute.min(wall), step_started, at)?;
+                            let delay = s.governor.after_step(
+                                if gpu { wall } else { compute.min(wall) },
+                                step_started,
+                                at,
+                            )?;
+                            if gpu {
+                                if !delay.is_finite() {
+                                    return Err(failure(ErrorCode::Paused, "training paused"));
+                                }
+                                next_permit =
+                                    Instant::now() + Duration::from_millis(delay.ceil() as u64);
+                            }
                             s.snapshot.optimizer_steps += 1;
                             s.governor.ledger().clone()
                         };
@@ -544,7 +668,11 @@ impl Worker {
                 }
             }
             if let Some(reply) = reply {
-                return Ok(reply?);
+                let reply = reply?;
+                if gpu && !loaded {
+                    return Err(invalid());
+                }
+                return Ok(reply);
             }
             let remaining = p.remaining(self, job)?;
             let local = || -> Result<Option<String>> {
@@ -577,7 +705,27 @@ impl Worker {
                         };
                         let allowed = reason.is_none();
                         p.observe(reason);
-                        if let Some(step) = waiting.filter(|_| allowed) {
+                        if let Some(step) =
+                            waiting.filter(|_| allowed && Instant::now() >= next_permit)
+                        {
+                            if gpu {
+                                let n = self.native_plan().ok_or_else(invalid)?;
+                                let s = self.fresh_training_sample(n)?;
+                                if step == 0 {
+                                    let req = &job.value["requirements"];
+                                    let (ram, vram) =
+                                        n.required(field(&req["ram"])?, field(&req["vram"])?)?;
+                                    s.admit(&self.config.policy, ram, vram)?;
+                                } else if !loaded {
+                                    return Err(invalid());
+                                }
+                                self.install_sensors(s.sensors);
+                                if let Some(reason) = local()? {
+                                    p.observe(Some(reason));
+                                    next_poll = Instant::now() + Duration::from_secs(1);
+                                    continue;
+                                }
+                            }
                             p.remaining(self, job)?;
                             self.training_allowed()?;
                             request.permit_step(step)?;
@@ -585,7 +733,14 @@ impl Worker {
                             step_started = self.moment().monotonic_ms;
                             self.phase("TRAINING", Some(job.id.to_string()));
                         } else if waiting.is_some() {
-                            self.phase("PAUSED", Some(job.id.to_string()));
+                            self.phase(
+                                if gpu && Instant::now() < next_permit {
+                                    "WAITING_FOR_DUTY_CYCLE"
+                                } else {
+                                    "PAUSED"
+                                },
+                                Some(job.id.to_string()),
+                            );
                         }
                     }
                     Err(e)
@@ -606,7 +761,14 @@ impl Worker {
                         (remaining / 3).clamp(250, 8000)
                     });
             }
-            tokio::select! {_=p.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_millis(30))=>{}}
+            let delay = if waiting.is_some() {
+                next_poll
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250))
+            } else {
+                Duration::from_millis(30)
+            };
+            tokio::select! {_=p.stop.cancelled()=>{},_=tokio::time::sleep(delay.min(Duration::from_millis(remaining)))=>{}}
         }
     }
 }

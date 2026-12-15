@@ -155,6 +155,72 @@ impl Lease {
     }
 }
 
+/// Only the checked Sidecar probe may supply the precision for native MLX.
+/// It is a calibration key component, not a Coordinator default.
+fn mlx_training_precision(probe: &Value) -> Result<String> {
+    let device = probe["device"].as_str().unwrap_or_default();
+    if probe["metal_available"] != true
+        || device
+            .strip_prefix("Device(gpu, ")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_none_or(|index| index.parse::<u32>().is_err())
+        || probe["precision"] != "mlx-mixed+fp32-B"
+    {
+        return Err(failure(
+            ErrorCode::RuntimeMismatch,
+            "MLX training requires a verified Metal GPU and a supported precision",
+        ));
+    }
+    Ok(probe["precision"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn verified_mlx_training_identity_requires_gpu_and_exact_precision() {
+    let valid =
+        json!({"device":"Device(gpu, 0)","metal_available":true,"precision":"mlx-mixed+fp32-B"});
+    assert_eq!(mlx_training_precision(&valid).unwrap(), "mlx-mixed+fp32-B");
+    for (key, bad) in [
+        ("device", json!("Device(cpu, 0)")),
+        ("device", json!("not gpu")),
+        ("precision", Value::Null),
+        ("precision", json!("fp32")),
+        ("metal_available", json!(false)),
+    ] {
+        let mut probe = valid.clone();
+        probe[key] = bad;
+        assert!(mlx_training_precision(&probe).is_err());
+    }
+}
+
+// At most one independent acknowledgement read while a long idle
+// claim is backed off. A failed status read never shortens that backoff.
+fn ack_window(lane: WorkLane, result: &Result<u64>) -> Option<Duration> {
+    (matches!(lane, WorkLane::Compute) && matches!(result, Ok(10_000..)))
+        .then_some(Duration::from_secs(5))
+}
+
+#[cfg(test)]
+#[test]
+fn idle_claim_ack_window_is_bounded_to_long_compute_sleeps() {
+    assert_eq!(
+        ack_window(WorkLane::Compute, &Ok(30000)),
+        Some(Duration::from_secs(5))
+    );
+    for n in [250, 500, 5000, 9999] {
+        assert_eq!(ack_window(WorkLane::Compute, &Ok(n)), None);
+    }
+    for lane in [WorkLane::Storage, WorkLane::Delivery] {
+        assert_eq!(ack_window(lane, &Ok(30000)), None);
+    }
+    assert_eq!(
+        ack_window(
+            WorkLane::Compute,
+            &Err(failure(ErrorCode::Stopped, "cancel"))
+        ),
+        None
+    );
+}
+
 impl Worker {
     pub(crate) async fn run_work(self: &Arc<Self>) -> Result<()> {
         let python = Arc::new(AsyncMutex::new(()));
@@ -221,7 +287,31 @@ impl Worker {
                 }
                 WorkLane::Storage => Ok(1_000),
             };
+            let check = ack_window(lane, &result).and_then(|delay| {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending_round_ack
+                    .take()
+                    .map(|key| (delay, key))
+            });
             retry.record(self, result);
+            if let Some((delay, key)) = check {
+                // No Python guard or execution permit survives into this wait.
+                // Keep a single writer on the compute lane. The next normal
+                // reconcile recovers the durable entry even if this read fails.
+                tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if !self.stop.is_cancelled() && self.snapshot().connected {
+                    tokio::select! {
+                        _ = self.stop.cancelled()=>return,
+                        _ = tokio::time::sleep_until(retry.due)=>{},
+                        result=self.refresh_round_ack(key)=>if let Err(e)=result {self.note_error(&e);},
+                    }
+                }
+            }
             tokio::select! {
                 _ = self.stop.cancelled() => return,
                 _ = tokio::time::sleep_until(retry.due) => {}
@@ -267,7 +357,8 @@ impl Worker {
                         && !state.runtime_fresh(wall_ms())
                 };
                 if refresh
-                    && let Err(error) = if self.evaluation.is_some() {
+                    && let Err(error) = if self.evaluation.is_some() || self.native_plan().is_some()
+                    {
                         self.fenced(Workload::RuntimeProbe, self.admitted_probe())
                             .await
                     } else {
@@ -356,14 +447,18 @@ impl Worker {
             return execute.await.map(Some);
         };
         let fence = fence.clone();
-        let permit = match tokio::task::spawn_blocking(move || fence(workload))
-            .await
-            .map_err(|_| {
-                failure(
-                    ErrorCode::Unavailable,
-                    "Desktop ownership acquisition stopped",
-                )
-            })? {
+        let permit = match tokio::task::spawn_blocking(move || {
+            let mut permit = fence(workload)?;
+            permit.before_dispatch()?;
+            Ok::<_, std::io::Error>(permit)
+        })
+        .await
+        .map_err(|_| {
+            failure(
+                ErrorCode::Unavailable,
+                "Desktop ownership acquisition stopped",
+            )
+        })? {
             Ok(permit) => permit,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(_) => {
@@ -675,6 +770,26 @@ impl Worker {
         }
         let mut cfg =
             PythonConfig::new(self.config.python.clone(), self.config.python_root.clone());
+        if let Some(plan) = self.native_plan() {
+            if self.execution_fence.get().is_none() {
+                return Err(failure(
+                    ErrorCode::SetupRequired,
+                    "Native training needs Desktop ownership",
+                ));
+            }
+            cfg.native_training = Some(kvalah_python::NativeEvaluation {
+                model: self
+                    .training
+                    .as_ref()
+                    .ok_or_else(crate::invalid)?
+                    .model
+                    .directory
+                    .clone(),
+                backend: plan.backend.clone(),
+                scratch: self.store.tasks.clone(),
+            });
+            return self.spawn_supervisor(cfg).await;
+        }
         cfg.test_backend = true;
         cfg.test_worker_dir = Some(self.store.tasks.clone());
         cfg.fusion_model_dir = self
@@ -743,8 +858,8 @@ impl Worker {
         let fusion = self.training.as_ref().filter(|_| self.has_fusion_consent());
         let backend = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
-        } else if fusion.is_some() {
-            "torch-cpu-test"
+        } else if let Some(lane) = fusion {
+            lane.backend_name()
         } else {
             "mock"
         };
@@ -785,6 +900,11 @@ impl Worker {
         Ok(Runtime {
             evidence,
             package_digest: expected,
+            mlx_training_precision: (backend == "mlx"
+                && fusion.is_some()
+                && self.evaluation.is_none())
+            .then(|| mlx_training_precision(&probe))
+            .transpose()?,
             cuda_uuid,
             checked_ms: wall_ms(),
             connection_epoch: self.state.lock().unwrap().snapshot.connection_epoch,
@@ -864,7 +984,10 @@ impl Worker {
         let selected = if let Some(lane) = &self.evaluation {
             lane.model.backend_name()
         } else if self.has_fusion_consent() {
-            "torch-cpu-test"
+            self.training
+                .as_ref()
+                .ok_or_else(crate::invalid)?
+                .backend_name()
         } else {
             "mock"
         };
@@ -904,15 +1027,39 @@ impl Worker {
         req: TrainingDemand<'_>,
         workload: Workload,
     ) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, workload, false, workload == Workload::ModelTransfer)
+        self.workload_permit_scoped(
+            req,
+            workload,
+            false,
+            workload == Workload::ModelTransfer,
+            None,
+        )
     }
 
     pub(super) fn signed_storage_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, Workload::ModelTransfer, true, false)
+        self.workload_permit_scoped(req, Workload::ModelTransfer, true, false, None)
     }
 
     pub(super) fn staging_memory_permit(&self, req: TrainingDemand<'_>) -> Result<ResourcePermit> {
-        self.workload_permit_scoped(req, Workload::ModelTransfer, false, false)
+        self.workload_permit_scoped(req, Workload::ModelTransfer, false, false, None)
+    }
+
+    pub(super) fn native_training_permit(
+        &self,
+        req: TrainingDemand<'_>,
+        vram: u64,
+    ) -> Result<ResourcePermit> {
+        let plan = self.native_plan().ok_or_else(crate::invalid)?;
+        if plan.backend != req.backend || self.execution_fence.get().is_none() {
+            return Err(failure(
+                ErrorCode::ForbiddenScope,
+                "GPU training requires a matching Desktop fence",
+            ));
+        }
+        let sample = self.fresh_training_sample(plan)?;
+        sample.admit(&self.config.policy, req.ram, vram)?;
+        self.install_sensors(sample.sensors);
+        self.workload_permit_scoped(req, Workload::Training, false, false, Some(vram))
     }
 
     fn workload_permit_scoped(
@@ -921,6 +1068,7 @@ impl Worker {
         workload: Workload,
         signed_storage: bool,
         data_owner: bool,
+        native_vram: Option<u64>,
     ) -> Result<ResourcePermit> {
         let at = self.moment();
         let mut state = self.state.lock().unwrap();
@@ -961,7 +1109,7 @@ impl Worker {
             model: req.model,
             context: req.context,
             ram_bytes,
-            vram_bytes: 0,
+            vram_bytes: native_vram.unwrap_or(0),
             disk_bytes: req.disk,
             traffic_bytes: req.traffic,
             calibration: None,
@@ -995,11 +1143,17 @@ impl Worker {
                 .sensors
                 .ram_observed_at
                 .and_then(|t| at.wall_ms.checked_sub(t)),
-            gpu_sample_age_ms: None,
+            gpu_sample_age_ms: native_vram
+                .and(state.sensors.ram_observed_at)
+                .and_then(|t| at.wall_ms.checked_sub(t)),
             ram_available: available,
             ram_reserve: Some(reserve_ram),
-            vram_free: None,
-            vram_reserve: None,
+            vram_free: native_vram
+                .and(state.sensors.vram_total_bytes)
+                .zip(state.sensors.vram_used_bytes)
+                .and_then(|(t, v)| t.checked_sub(v)),
+            vram_reserve: native_vram
+                .map(|_| (policy.min_free_vram_gib * (1u64 << 30) as f64).ceil() as u64),
             worker_limit: self
                 .config
                 .policy
@@ -1043,6 +1197,8 @@ impl Worker {
             resources: Resources {
                 cpu_millicores: cpu,
                 ram_bytes,
+                gpu_slots: u64::from(native_vram.is_some()),
+                vram_bytes: native_vram.unwrap_or(0),
                 // Signed Storage holds its RAM allowance through durable part
                 // publication. Network slots are acquired per HTTP attempt.
                 transfers: u64::from(data_owner),

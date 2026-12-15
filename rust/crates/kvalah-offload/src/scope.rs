@@ -12,6 +12,7 @@ const BLOCK: usize = 64 * 1024;
 pub(crate) struct Scope {
     directory: Dir,
     device: u64,
+    inode: u64,
 }
 
 pub(crate) struct Walk {
@@ -25,9 +26,20 @@ pub(crate) struct Budget {
     read: u64,
 }
 
+impl Budget {
+    pub(crate) fn fits(&self, worst_case: u64) -> bool {
+        self.read <= MAX_SCAN_BYTES.saturating_sub(worst_case) && worst_case <= MAX_SCAN_BYTES
+    }
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.read += other.read;
+    }
+}
+
 pub(crate) struct Text {
     pub(crate) text: String,
     pub(crate) bytes: u64,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 impl Scope {
@@ -78,9 +90,20 @@ impl Scope {
             Ok(Self {
                 directory,
                 device: opened.dev(),
+                inode: opened.ino(),
             })
         };
         open().map_err(|_| Error::InvalidWorkspace)
+    }
+
+    pub(crate) fn binding(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(b"kvalah-local-offload-workspace/v1");
+        hash.update(self.device.to_le_bytes());
+        hash.update(self.inode.to_le_bytes());
+        crate::operations::hex_digest(&hash.finalize())
     }
 
     pub(crate) fn normalize(&self, input: &str, filter: &SecretFilter) -> Result<String> {
@@ -212,6 +235,7 @@ impl Scope {
         budget: &mut Budget,
     ) -> Result<Text> {
         control.check()?;
+        let identity = control.measure(|s| &s.paths);
         let mut components = relative.split('/').peekable();
         let mut directory = self.directory.try_clone().map_err(read_error)?;
         let name = loop {
@@ -247,6 +271,8 @@ impl Scope {
         if budget.read + bytes > MAX_SCAN_BYTES {
             return Err(Error::Budget);
         }
+        drop(identity);
+        let reading = control.measure(|s| &s.read);
         let mut data = Vec::new();
         data.try_reserve_exact(bytes as usize)
             .map_err(|_| Error::Budget)?;
@@ -264,21 +290,30 @@ impl Scope {
             }
             data.extend_from_slice(&block[..n]);
         }
+        drop(reading);
+        let recheck = control.measure(|s| &s.paths);
         let after = file.metadata().map_err(read_error)?;
         validate_file(&after, self.device)?;
         if after.len() != bytes || checked.modified().ok() != after.modified().ok() {
             return Err(Error::Changed);
         }
+        drop(recheck);
         if data.contains(&0) {
             return Err(Error::Binary);
         }
         let text = String::from_utf8(data).map_err(|_| Error::Binary)?;
         control.check()?;
+        let _filter = control.measure(|s| &s.filter);
         if filter.contains_secret(&text) {
             return Err(Error::Sensitive);
         }
         control.check()?;
-        Ok(Text { text, bytes })
+        Ok(Text {
+            text,
+            bytes,
+            device: checked.dev(),
+            inode: checked.ino(),
+        })
     }
 }
 

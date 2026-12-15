@@ -58,6 +58,99 @@ struct Scopes {
     compute: bool,
     #[serde(default)]
     evaluation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_training: Option<TrainingConsent>,
+}
+
+/// A separate opt-in for the isolated, device-bound Desktop lab. Neither
+/// legacy compute nor evaluation consent implies authorization for training.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrainingConsent {
+    device: DeviceId,
+    reviewed_profile_sha256: Sha256Digest,
+    tokenizer_contract_sha256: Sha256Digest,
+    record_sha256: Sha256Digest,
+}
+
+impl DesktopCompute {
+    pub(super) fn training_lab(&self) -> bool {
+        cfg!(debug_assertions)
+            && self.transfer_identity.as_ref().is_some_and(|id| {
+                id.evaluation_preview
+                    && std::env::var("KVALAH_LAB_TRAINING_DEVICE").as_deref()
+                        == Ok(id.device.as_str())
+            })
+    }
+
+    fn training_config(
+        &self,
+        app: &App,
+        prefs: &Preferences,
+        approval: &TrainingConsent,
+    ) -> ApiResult<WorkerConfig> {
+        if !self.training_lab()
+            || !prefs.enabled
+            || !prefs.fusion
+            || app.registered_workspace
+            || self.transfer_identity.as_ref().map(|i| &i.device) != Some(&approval.device)
+            || prefs.participation.link.as_ref().map(|l| &l.device_id) != Some(&approval.device)
+        {
+            return Err(blocked());
+        }
+        let (runtime, model, _) = super::preparation::evaluation_setup(app, &prefs.setup)?;
+        let rec = super::mlx_preflight::record(app, &prefs.setup)?
+            .pop()
+            .ok_or_else(|| {
+                domain(
+                    ErrorCode::PreflightFailed,
+                    "Run local training preflight first",
+                )
+            })?;
+        if super::datasets::digest_json(&rec)? != approval.record_sha256
+            || rec["profile_sha256"] != json!(approval.reviewed_profile_sha256)
+            || rec["admission"]["policy_revision"] != json!(prefs.policy.revision)
+            || rec["admission"]["gpu_target_pct"] != json!(prefs.policy.gpu_target_pct)
+            || rec["recorded_at"]
+                .as_u64()
+                .and_then(|ts| clock().checked_sub(ts))
+                .is_none_or(|age| age >= 86_400_000)
+        {
+            return Err(domain(
+                ErrorCode::PreflightFailed,
+                "Review the current profile, policy and measurements",
+            ));
+        }
+        let mut config = Self::worker_config(
+            app,
+            prefs,
+            (
+                runtime.python.clone(),
+                super::preparation::python_root(app)?,
+            ),
+            false,
+            kvalah_core::MAX_SAFE_INTEGER,
+        )?;
+        let approved: kvalah_worker::FusionModel = decode(json!({
+             "directory":model.directory,"files_digest":model.files_digest,
+             "max_context":rec["profile"]["context"],"native":{
+               "profile_id":prefs.setup.profile_id,"backend":model.backend,"tokenizer_contract_sha256":approval.tokenizer_contract_sha256,
+               "reviewed_profile_sha256":approval.reviewed_profile_sha256,"preflight":rec
+             }
+        }))?;
+        approved.verify_native_profile().map_err(worker_error)?;
+        config.fusion_model = Some(approved);
+        config.capacity.gpu_slots = 1;
+        // The capacity represents the queue's accounting range. Fresh local
+        // samples and the Coordinator separately enforce memory admission.
+        config.capacity.vram_bytes = if model.backend == kvalah_protocol::dto::Backend::Cuda {
+            kvalah_core::MAX_SAFE_INTEGER
+        } else {
+            0
+        };
+        config.fusion_opt_in = true;
+        Ok(config)
+    }
 }
 
 fn compute_scope_default() -> bool {
@@ -102,6 +195,13 @@ impl Participation {
     pub fn evaluation_allowed(&self) -> bool {
         self.current()
             .is_some_and(|consent| consent.scopes.evaluation)
+    }
+
+    fn training(&self) -> Option<&TrainingConsent> {
+        self.current()?.scopes.native_training.as_ref()
+    }
+    pub(super) fn training_allowed(&self) -> bool {
+        self.training().is_some()
     }
 
     pub fn consent_view(&self) -> Value {
@@ -161,8 +261,23 @@ impl Participation {
             Some(value) => value.as_bool().ok_or_else(invalid)?,
             None => self.evaluation_allowed(),
         };
+        let native_training: Option<TrainingConsent> = input
+            .get("native_training")
+            .cloned()
+            .map(decode)
+            .transpose()?;
+        if let Some(approval) = &native_training
+            && (compute
+                || automatic
+                || evaluation
+                || storage_delivery
+                || approval.device != link.device_id)
+        {
+            return Err(invalid());
+        }
         if self.current().is_none_or(|c| {
-            c.scopes.automatic_setup != automatic
+            c.scopes.native_training != native_training
+                || c.scopes.automatic_setup != automatic
                 || c.scopes.storage_delivery != storage_delivery
                 || c.scopes.compute != compute
                 || c.scopes.evaluation != evaluation
@@ -189,6 +304,7 @@ impl Participation {
                     storage_delivery,
                     compute,
                     evaluation,
+                    native_training,
                 },
                 policy_at_acceptance: automatic.then(|| policy.clone()),
             });
@@ -309,6 +425,7 @@ impl DesktopCompute {
             && participation.enabled
             && !participation.paused
             && ((preferences.setup.mock_ready() && participation.compute_allowed())
+                || (self.training_lab() && preferences.fusion && participation.training_allowed())
                 || participation.storage_allowed()
                 || self.evaluation_preview() && participation.evaluation_allowed())
     }
@@ -321,6 +438,16 @@ impl DesktopCompute {
     ) -> ApiResult<(DeviceId, Keys, WorkerConfig, bool, SensorSource)> {
         let storage_opt_in = !pairing && preferences.participation.storage_allowed();
         if let Some(identity) = &self.transfer_identity {
+            if !pairing && let Some(approval) = preferences.participation.training() {
+                let config = self.training_config(app, preferences, approval)?;
+                return Ok((
+                    identity.device.clone(),
+                    identity.keys.clone(),
+                    config,
+                    false,
+                    SensorSource::Platform,
+                ));
+            }
             let evaluation_scope = !pairing
                 && identity.evaluation_preview
                 && preferences.participation.evaluation_allowed();
@@ -511,7 +638,20 @@ impl DesktopCompute {
         sensors: SensorSource,
         compute_configured: bool,
     ) -> ApiResult<LocalWorker> {
-        let ownership = crate::ownership::WorkerOwnership::new(app.profile.clone());
+        let source = format!(
+            "worker-{}",
+            STANDARD.encode(Sha256::digest(
+                json!(runtime.device()).to_string().as_bytes()
+            ))
+        );
+        runtime
+            .bind_device_budget(Arc::new(crate::ownership::budget::Account(
+                app.profile.clone(),
+                source.clone(),
+            )))
+            .map_err(worker_error)?;
+        let ownership =
+            crate::ownership::WorkerOwnership::with_source(app.profile.clone(), Some(source));
         runtime
             .fence_execution(Arc::new(move |workload| {
                 Ok(Box::new(ownership.take(workload)?))
@@ -595,7 +735,8 @@ impl DesktopCompute {
 
     pub(in crate::http) async fn restore_storage(&self, app: &App) {
         let mut state = self.inner.lock().await;
-        if (state.preferences.participation.storage_allowed()
+        if (self.training_lab() && state.preferences.participation.training_allowed()
+            || state.preferences.participation.storage_allowed()
             || self.evaluation_preview() && state.preferences.participation.evaluation_allowed())
             && let Err(error) = self.reconcile_participation(app, &mut state).await
         {
@@ -848,6 +989,17 @@ impl DesktopCompute {
                 {
                     return Err(blocked());
                 }
+                if let Some(value) = input.get("native_training") {
+                    if !self.training_lab()
+                        || input["reviewed_training"] != true
+                        || input["storage_delivery"] != false
+                        || input["evaluation"] != false
+                        || state.mlx_probe.is_some()
+                    {
+                        return Err(blocked());
+                    }
+                    self.training_config(app, &prefs, &decode(value.clone())?)?;
+                }
                 prepare = prefs.participation.accept(input, &prefs.policy)?;
                 let previous = &state.preferences.participation;
                 if self.evaluation_preview() {
@@ -855,7 +1007,8 @@ impl DesktopCompute {
                 }
                 let next = &prefs.participation;
                 if self.transfer_identity.is_some() {
-                    replace_worker = next.storage_allowed() && !previous.storage_allowed()
+                    replace_worker = next.training() != previous.training()
+                        || next.storage_allowed() && !previous.storage_allowed()
                         || next.evaluation_allowed() && !previous.evaluation_allowed();
                 } else {
                     replace_worker = next.storage_allowed() != previous.storage_allowed()
@@ -913,6 +1066,16 @@ impl DesktopCompute {
         if replace_worker && self.transfer_identity.is_none() {
             state.stop_worker().await.map_err(|_| unavailable())?;
         }
+        if state.preferences.participation.training().is_some()
+            && prefs.participation.training() != state.preferences.participation.training()
+            && let Some(worker) = &state.worker
+        {
+            worker.runtime.enable_locally(false);
+            worker
+                .runtime
+                .set_fusion_consent(false)
+                .map_err(worker_error)?;
+        }
         Self::save(app, &prefs)?;
         if self.transfer_identity.is_some()
             && let Some(worker) = &state.worker
@@ -933,5 +1096,49 @@ impl DesktopCompute {
             self.reconcile_participation(app, state).await?;
         }
         Ok(prepare)
+    }
+}
+
+#[cfg(test)]
+mod lab_grant_tests {
+    use super::*;
+    #[test]
+    fn consent_is_separate_link_bound_and_revocable() {
+        let device = "dev-12345678901234567890123456789012";
+        let link = Link {
+            endpoint: "https://127.0.0.1:1210".into(),
+            project_id: "qa-only".into(),
+            fingerprint: "1".repeat(64),
+            device_id: serde_json::from_value(json!(device)).unwrap(),
+            worker_scope: None,
+        };
+        let mut part = Participation {
+            link: Some(link.clone()),
+            ..Default::default()
+        };
+        let policy = Policy::default();
+        let mut req = json!({"text_revision":TERMS,"project_id":"qa-only","compute":false,"prepare":false,
+            "storage_delivery":false,"evaluation":true});
+        assert!(part.accept(req.clone(), &policy).is_ok());
+        assert!(!part.training_allowed());
+        req["native_training"] = json!({"device":device,"reviewed_profile_sha256":"1".repeat(64),
+           "record_sha256":"2".repeat(64),"tokenizer_contract_sha256":"3".repeat(64)});
+        assert!(part.accept(req.clone(), &policy).is_err());
+        req["evaluation"] = json!(false);
+        let mut other = req.clone();
+        other["native_training"]["device"] = json!("dev-22345678901234567890123456789012");
+        assert!(part.accept(other, &policy).is_err());
+        assert!(part.accept(req.clone(), &policy).is_ok());
+        assert!(part.training_allowed());
+        let encoded = serde_json::to_vec(&part).unwrap();
+        let mut restored: Participation = serde_json::from_slice(&encoded).unwrap();
+        restored.link.as_mut().unwrap().fingerprint = "2".repeat(64);
+        assert!(!restored.training_allowed());
+        restored.link = Some(link);
+        restored.revoke();
+        assert!(!restored.training_allowed());
+        req.as_object_mut().unwrap().remove("native_training");
+        assert!(restored.accept(req, &policy).is_ok());
+        assert!(!restored.training_allowed());
     }
 }

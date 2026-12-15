@@ -20,6 +20,7 @@ kvalah-core.workspace = true
 kvalah-fusion = { path = "../../crates/kvalah-fusion" }
 kvalah-governor = { path = "../../crates/kvalah-governor" }
 kvalah-inference = { path = "../../crates/kvalah-inference" }
+kvalah-offload = { path = "../../crates/kvalah-offload" }
 kvalah-platform = { path = "../../crates/kvalah-platform" }
 kvalah-protocol.workspace = true
 kvalah-python = { path = "../../crates/kvalah-python" }

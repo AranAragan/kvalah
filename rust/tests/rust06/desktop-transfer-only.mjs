@@ -7,11 +7,12 @@ import {pairingString} from '../../../compute/worker/client.mjs';
 import {tempDir} from '../../../test/helpers.mjs';
 import {eventually,keys,lab} from '../rust04/lab.mjs';
 import {testIdentity} from '../rust05/worker-lab.mjs';
-import {freeDiscoveryPort,startNative} from '../rust07completion/http-client.mjs';
+import {createFixtureHost,freeDiscoveryPort,startNative} from '../rust07completion/http-client.mjs';
 
 const [desktop,coordinator,output]=process.argv.slice(2);
 const root=await tempDir('kvalah-desktop-transfer-only-');
 const data=path.join(root,'data');
+const authority=await createFixtureHost(root);
 await fs.mkdir(data);
 await fs.mkdir(path.join(root,'workspace'));
 const identity=keys(), worker=testIdentity();
@@ -24,7 +25,7 @@ await fs.writeFile(path.join(data,'compute-rust-fixture.json'),JSON.stringify({
 const coo=await lab(coordinator,path.join(root,'coordinator'),{identity});
 let app;
 const open=async()=>{
-  app=await startNative(desktop,{data,env:{KVALAH_NATIVE_COMPUTE_FIXTURE:'1',
+  app=await startNative(desktop,{data,env:{KVALAH_LAB_AUTHORITY_DIR:authority,KVALAH_NATIVE_COMPUTE_FIXTURE:'1',
     KVALAH_PEER_BIND:'127.0.0.1',KVALAH_DISCOVERY_PORT:String(await freeDiscoveryPort())}});
 };
 const call=async(route,body)=>{

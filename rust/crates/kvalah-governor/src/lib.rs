@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod broker;
+pub mod interactive;
 mod policy;
 
 pub use broker::Permit;
@@ -279,7 +280,18 @@ pub struct PermitRequest<'a> {
     pub device: &'a DeviceSnapshot,
 }
 
+/// The host mirrors per-source cumulative usage under its existing profile
+/// authority. Unknown usage is a denial, never an empty budget.
+pub trait DeviceBudget: Send + Sync {
+    fn wall_used(&self, ledger: &Ledger) -> Option<u64>;
+    /// Called once for a newly elapsed interval, never when loading a snapshot.
+    fn charge_wall(&self, ledger: &Ledger, delta: u64) -> Option<u64>;
+}
+
 pub struct Governor {
+    device_budget: Option<std::sync::Arc<dyn DeviceBudget>>,
+    budget_fault: bool,
+    elapsed_accounted: u64,
     policy: Policy,
     ledger: Ledger,
     sensors: Sensors,
@@ -303,6 +315,9 @@ impl Governor {
         Ok(Self {
             policy,
             ledger,
+            device_budget: None,
+            budget_fault: false,
+            elapsed_accounted: 0,
             sensors: Sensors::default(),
             broker: Broker::default(),
             state: State::Idle,
@@ -322,6 +337,41 @@ impl Governor {
     pub fn state(&self) -> State {
         self.state
     }
+    pub fn bind_budget(&mut self, budget: std::sync::Arc<dyn DeviceBudget>) -> Result<()> {
+        if self.device_budget.is_some() || budget.wall_used(&self.ledger).is_none() {
+            return Err(KvalahError::new(
+                ErrorCode::Unavailable,
+                "device budget unavailable",
+            ));
+        }
+        self.device_budget = Some(budget);
+        Ok(())
+    }
+
+    pub fn budget_fault(&self) -> bool {
+        self.budget_fault
+    }
+
+    /// Conservative telemetry for placement. A snapshot grants no authority.
+    /// A failed device-accounting read yields zero remaining wall time.
+    pub fn remaining_wall_ms(&self) -> u64 {
+        ((self.policy().daily_hours * 3_600_000.) as u64).saturating_sub(self.effective_wall())
+    }
+
+    fn effective_wall(&self) -> u64 {
+        if self.budget_fault {
+            return u64::MAX;
+        }
+        self.device_budget
+            .as_ref()
+            .map_or(self.ledger.wall_ms, |device| {
+                device
+                    .wall_used(&self.ledger)
+                    .unwrap_or(u64::MAX)
+                    .max(self.ledger.wall_ms)
+            })
+    }
+
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
@@ -340,6 +390,22 @@ impl Governor {
         next.revision = revision
             .checked_add(1)
             .ok_or_else(|| KvalahError::new(ErrorCode::Conflict, "policy revision exhausted"))?;
+        self.synchronize_policy(next)
+    }
+
+    /// Import a validated snapshot from the local policy store. Unlike editing,
+    /// this never manufactures an intermediate revision or resets sensor history.
+    pub fn synchronize_policy(&mut self, next: Policy) -> Result<()> {
+        next.validate()?;
+        if self.policy == next {
+            return Ok(());
+        }
+        if next.revision <= self.policy.revision {
+            return Err(KvalahError::new(
+                ErrorCode::Conflict,
+                "stale or divergent local policy",
+            ));
+        }
         if self.throttle_until == u64::MAX && next.gpu_target_pct > 0 {
             self.throttle_until = 0;
         }
@@ -468,6 +534,25 @@ impl Governor {
             Some(Network::Wan) => day.wan_bytes = day.wan_bytes.saturating_add(bytes),
             None => (),
         }
+        self.elapsed_accounted = self.elapsed_accounted.saturating_add(wall);
+        if wall != 0
+            && self.device_budget.as_ref().is_some_and(|device| {
+                device
+                    .charge_wall(&self.ledger, wall)
+                    .is_none_or(|total| total == u64::MAX)
+            })
+        {
+            // A write failure can be ambiguous. Never replay a delta speculatively.
+            self.budget_fault = true;
+            self.revoke(State::RestartRequired);
+        }
+    }
+
+    /// Only for a fresh one-operation Governor whose monotonic clock starts
+    /// after the lease handoff. Progress intervals already debited are retained.
+    pub fn settle_local_elapsed(&mut self, at: Moment) {
+        let remaining = at.monotonic_ms.saturating_sub(self.elapsed_accounted);
+        self.account(at, remaining, 0, 0, 0, None);
     }
 
     pub fn traffic_remaining(&self, network: Option<Network>) -> u64 {
@@ -494,9 +579,19 @@ impl Governor {
         local_action: bool,
         network: Option<Network>,
     ) -> Decision {
+        self.decide_inner(at, phase, local_action, network, false)
+    }
+    fn decide_inner(
+        &mut self,
+        at: Moment,
+        phase: Phase,
+        local_action: bool,
+        network: Option<Network>,
+        interactive: bool,
+    ) -> Decision {
         self.advance_day(at.day);
         self.broker.reap(at.monotonic_ms);
-        let blocked = self.block_reason(at, phase, local_action, network);
+        let blocked = self.block_reason(at, phase, local_action, network, interactive);
         if blocked.is_some() && phase != Phase::Network {
             // A compute-only hold must not revoke independent transfer reservations.
             self.broker.revoke_compute();
@@ -519,7 +614,7 @@ impl Governor {
     /// Report compute admission without yielding an already-held permit.
     pub fn observe_admission(&mut self, at: Moment) -> Decision {
         self.advance_day(at.day);
-        let reason = self.block_reason(at, Phase::Admission, false, None);
+        let reason = self.block_reason(at, Phase::Admission, false, None, false);
         Decision {
             run: reason.is_none(),
             reason,
@@ -595,10 +690,14 @@ impl Governor {
         phase: Phase,
         local: bool,
         network: Option<Network>,
+        interactive: bool,
     ) -> Option<Reason> {
         use Reason::*;
         let p = &self.policy;
         let s = &self.sensors;
+        if at.minute >= 1440 {
+            return Some(QuietHours);
+        }
         let online_compute = phase != Phase::Network;
         if !self.enabled && !local {
             return Some(Disabled);
@@ -675,7 +774,7 @@ impl Governor {
         if p.pause_on_local_ai && s.local_ai {
             return Some(LocalAi);
         }
-        if self.ledger.wall_ms as f64 >= p.daily_hours * 3_600_000.0 {
+        if self.effective_wall() as f64 >= p.daily_hours * 3_600_000.0 {
             return Some(DailyBudget);
         }
         if p.quiet_hours.is_some_and(|(a, b)| {
@@ -687,7 +786,7 @@ impl Governor {
         }) {
             return Some(QuietHours);
         }
-        if p.only_idle {
+        if p.only_idle && !interactive {
             let Some(idle) = s.idle_s.filter(|n| n.is_finite()) else {
                 return Some(SensorUnavailableIdle);
             };
@@ -960,5 +1059,32 @@ impl Governor {
             State::Running
         };
         Ok(rest)
+    }
+}
+
+#[test]
+fn snapshot_gap_is_not_an_edit_and_cannot_roll_back() {
+    for gap in [0, 1, 2, 3, 8, 64, 1_000_000] {
+        let initial = Policy::default();
+        let mut observer = Governor::new(initial.clone(), Ledger::default()).unwrap();
+        let mut latest = initial.clone();
+        latest.revision += gap;
+        observer.synchronize_policy(latest.clone()).unwrap();
+        assert_eq!(observer.policy(), &latest);
+        observer.synchronize_policy(latest.clone()).unwrap();
+        let mut forged = latest.clone();
+        forged.only_idle = !latest.only_idle;
+        assert!(observer.synchronize_policy(forged).is_err());
+        if gap > 0 {
+            assert!(observer.synchronize_policy(initial.clone()).is_err());
+            assert!(
+                observer
+                    .set_policy(initial.clone(), initial.revision)
+                    .is_err()
+            );
+        }
+        assert_eq!(observer.policy(), &latest);
+        observer.set_policy(initial, latest.revision).unwrap();
+        assert_eq!(observer.policy().revision, latest.revision + 1);
     }
 }

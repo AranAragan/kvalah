@@ -89,6 +89,16 @@ def serve_stage(instream, outstream, *, expected_epoch=None, local_device=None, 
         raise ValueError("stage lease or device is outside the permitted scope")
     if expected_checkpoint is not None and stage_digest(tensors)!=expected_checkpoint:
         raise ValueError("stage checkpoint differs from the pinned version")
+    # Inference is a separate, strictly local CPU laboratory session.
+    # A training lease and a remote listener do not authorize this mode.
+    inference = meta.get("mode") == "local_inference_v1"
+    if inference and (local_device is not None or expected_epoch is not None or
+                      expected_checkpoint is not None or meta["device"] != "cpu"):
+        raise ValueError("local inference scope required")
+    if inference and (not isinstance(epoch, str) or len(epoch) != 64 or
+                      stage_digest(tensors) != meta.get("checkpoint")):
+        raise ValueError("invalid inference binding")
+    sequence = 0
     meta_width=meta["width"]
     model = Stage(meta_width,meta["blocks"]).to(meta["device"])
     model.load_state_dict(tensors)
@@ -104,6 +114,19 @@ def serve_stage(instream, outstream, *, expected_epoch=None, local_device=None, 
             return
         if op=="heartbeat":
             send(outstream,{"epoch":epoch,"inflight":len(graphs)})
+            continue
+        if inference:
+            if (op != "infer" or type(meta.get("sequence")) is not int or
+                    meta["sequence"] != sequence or sequence >= 4096 or set(tensors) != {"activation"}):
+                raise ValueError("unexpected inference frame")
+            activation = tensors["activation"]
+            if (activation.shape != (1, meta_width) or
+                    stage_digest(tensors) != meta.get("digest")):
+                raise ValueError("inference activation contract")
+            with torch.inference_mode():
+                output = {"activation": model(activation)}
+            send(outstream, {"epoch":epoch, "sequence":sequence, "digest":stage_digest(output)}, output)
+            sequence += 1
             continue
         if op=="forward":
             key=meta["id"]
@@ -133,13 +156,32 @@ def serve_stage(instream, outstream, *, expected_epoch=None, local_device=None, 
 
 
 class StageProcess:
-    def __init__(self, width, blocks, tensors, epoch, device):
+    def __init__(self, width, blocks, tensors, epoch, device, *, local_inference=False):
         self.epoch=epoch
+        self.sequence=0
+        self.width=width
+        self.local_inference=local_inference
         self.process=subprocess.Popen([sys.executable,"-m","kvalah_compute.fusion_pipeline","--stage"],stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         try:
-            if not self.rpc("init",tensors,width=width,blocks=blocks,device=device)[0]["ready"]:
+            options = {"mode":"local_inference_v1", "checkpoint":stage_digest(tensors)} if local_inference else {}
+            if not self.rpc("init",tensors,width=width,blocks=blocks,device=device,**options)[0]["ready"]:
                 raise RuntimeError("stage did not become ready")
+        except BaseException:
+            self.close()
+            raise
+
+    def infer(self, activation):
+        if not self.local_inference or activation.shape != (1, self.width):
+            raise ValueError("local inference input required")
+        tensors = {"activation": activation}
+        try:
+            header, output = self.rpc("infer", tensors, sequence=self.sequence, digest=stage_digest(tensors))
+            if (header.get("sequence") != self.sequence or stage_digest(output) != header.get("digest")
+                    or set(output) != {"activation"} or output["activation"].shape != activation.shape):
+                raise ValueError("invalid inference response")
+            self.sequence += 1
+            return output["activation"]
         except BaseException:
             self.close()
             raise

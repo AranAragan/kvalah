@@ -14,10 +14,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -61,7 +61,7 @@ jobs:
             entries.map(({name, sha256}) => sha256 + '  ' + name).join('\n') + '\n');
           for (const suffix of ['zip', 'dmg', 'verification.json', 'verified.sha256']) fs.unlinkSync('release/' + stem + '.' + suffix);
           NODE
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-arm64-${{ steps.package.outputs.kind }}-${{ github.sha }}
           if-no-files-found: error

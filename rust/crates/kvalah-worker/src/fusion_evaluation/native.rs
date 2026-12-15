@@ -358,11 +358,18 @@ impl Timeline {
     ) -> Value {
         let phase = self.stage;
         let online = lease.reachable.load(Ordering::Acquire);
+        let schedule = kvalah_scheduler::step_window(pending.is_some(), online, wait, remaining);
         json!({"phase":phase,"residency":self.residency,"pass":self.pass,"rows":rows,
             "stage_elapsed_ms":self.since.elapsed().as_millis() as u64,
             "last_progress_age_ms":self.progress.elapsed().as_millis() as u64,
             "remaining_lease_ms":remaining,"remaining_duty_wait_ms":wait,"pending_permit":pending,
-            "wait_reason":if !online {Some("RENEW_UNCONFIRMED")} else if wait>0 && pending.is_some() {Some("GPU_DUTY_CYCLE")} else {None}})
+            "wait_reason":schedule.wait_reason,
+            "earliest_permit_in_ms":schedule.earliest_permit_ms,
+            "scheduler_state":match schedule.wait_reason {
+                Some("GPU_DUTY_CYCLE")=>"WAITING_FOR_DUTY_CYCLE",
+                Some(_)=>"WAITING_FOR_RENEWAL",
+                None if phase=="EVALUATING"=>"EXECUTING",
+                _=>"LOADING"}})
     }
 }
 
@@ -1121,7 +1128,7 @@ impl Worker {
         let mut publish = Instant::now();
         let mut waiting_since = None::<Instant>;
         loop {
-            let remaining = lease.remaining(self)?;
+            lease.remaining(self)?;
             if Instant::now() >= refresh_sample {
                 sample = self.evaluation_sample(lane)?;
                 sample.admit(&self.config.policy, 0, 0)?;
@@ -1212,6 +1219,17 @@ impl Worker {
             if let Some(reply) = request.try_reply() {
                 return Ok((reply?, output));
             }
+            if waiting.is_some()
+                && Instant::now() >= next_permit
+                && lease.reachable.load(Ordering::Acquire)
+            {
+                // The model is still resident. Re-read reserve and pressure
+                // without charging model placement again.
+                sample = self.evaluation_sample(lane)?;
+                sample.admit(&self.config.policy, 0, 0)?;
+                self.install_sensors(sample.sensors.clone());
+                refresh_sample = Instant::now() + Duration::from_millis(750);
+            }
             let at = self.moment();
             {
                 let mut state = self.state.lock().unwrap();
@@ -1234,10 +1252,18 @@ impl Worker {
                 request.permit_step(step)?;
                 sent_at = at.monotonic_ms;
             }
+            let wait = next_permit
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u64;
+            let window = kvalah_scheduler::step_window(
+                waiting.is_some(),
+                lease.reachable.load(Ordering::Acquire),
+                wait,
+                lease.remaining(self)?,
+            );
             if Instant::now() >= publish {
-                let wait = next_permit
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64;
+                let remaining = lease.remaining(self)?;
                 self.lane_update(|role| {
                     role.progress =
                         Some(timeline.snapshot(lease, output.rows, remaining, wait, waiting))
@@ -1246,7 +1272,7 @@ impl Worker {
             }
             tokio::select! {
                 _ = lease.stop.cancelled() => {},
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                _ = tokio::time::sleep(Duration::from_millis(window.next_check_ms)) => {},
             }
         }
     }

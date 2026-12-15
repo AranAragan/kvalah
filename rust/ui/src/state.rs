@@ -88,6 +88,12 @@ impl Live {
         }
     }
 
+    pub(crate) fn cancel_failed(&mut self, request: &str) {
+        if self.request == request {
+            self.cancelling = false;
+        }
+    }
+
     fn apply(&mut self, epoch: &str, event: Envelope) -> Flow {
         if event.epoch != epoch
             || event.chat_id != self.chat
@@ -635,6 +641,9 @@ impl State {
         };
         let Some(request) = self.live.with_mut(|value| {
             let live = value.as_mut()?;
+            if live.cancelling {
+                return None;
+            }
             live.cancelling = true;
             Some(live.request.clone())
         }) else {
@@ -645,6 +654,9 @@ impl State {
                 .post::<Value>("/api/cancel", &json!({"requestId":request}))
                 .await
             {
+                if let Some(live) = self.live.write().as_mut() {
+                    live.cancel_failed(&request);
+                }
                 self.error(error);
             }
         });
@@ -978,6 +990,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_cancel_releases_only_the_matching_pending_request() {
+        let mut run = Live::new("job".into(), "chat".into(), "question".into());
+        run.cancelling = true;
+        run.cancel_failed("old");
+        assert!(run.cancelling);
+        run.cancel_failed("job");
+        assert!(!run.cancelling);
+        assert_eq!(run.user, "question");
+    }
 
     fn event(sequence: u64, run: &str, kind: &str, message: Value) -> Envelope {
         serde_json::from_value(

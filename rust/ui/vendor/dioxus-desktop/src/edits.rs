@@ -143,17 +143,20 @@ pub(crate) struct ServerLocation {
 
 /// Start a new server on an available port on localhost. Return the server location and the TCP listener that is bound to the port.
 pub(crate) fn start_server() -> (ServerLocation, TcpListener) {
+    bind_server().expect("Failed to bind local TCP listener for edit socket")
+}
+
+fn bind_server() -> std::io::Result<(ServerLocation, TcpListener)> {
     let client_key = create_secure_key();
     let server_key = create_secure_key();
-    let server = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))
-        .expect("Failed to bind local TCP listener for edit socket");
-    let port = server.local_addr().unwrap().port();
+    let server = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0))?;
+    let port = server.local_addr()?.port();
     let location = ServerLocation {
         port,
         client_key,
         server_key,
     };
-    (location, server)
+    Ok((location, server))
 }
 
 /// The websocket listener that the webview will connect to in order to receive edits and send requests. There
@@ -167,8 +170,11 @@ pub(crate) struct EditWebsocket {
     server_location: Arc<Notify>,
 }
 
+#[path = "edit_recovery.rs"]
+mod edit_recovery;
+
 impl EditWebsocket {
-    pub(crate) fn start() -> Self {
+    pub(crate) fn start(on_closed: impl FnOnce() + Send + 'static) -> Self {
         let connections = Arc::new(RwLock::new(HashMap::new()));
 
         let notify = Arc::new(Notify::new());
@@ -179,7 +185,9 @@ impl EditWebsocket {
         let current_location_ = current_location.clone();
         let notify_ = notify.clone();
         std::thread::spawn(move || {
-            Self::accept_loop(notify_, server, current_location_, connections_)
+            Self::accept_loop(notify_, server, current_location_, connections_);
+            // No safe renderer can be created once this listener is gone.
+            on_closed();
         });
 
         Self {
@@ -200,9 +208,11 @@ impl EditWebsocket {
         current_location: Arc<Mutex<ServerLocation>>,
         connections: Arc<RwLock<HashMap<u32, WebviewConnectionState>>>,
     ) {
+        let mut failures = 0;
         loop {
             // Accept connections until we hit an error
             while let Ok((stream, _)) = server.accept() {
+                failures = 0;
                 Self::handle_connection(stream, current_location.clone(), connections.clone());
             }
 
@@ -212,10 +222,19 @@ impl EditWebsocket {
             // For security, it is important that the keys are also regenerated when the server is restarted.
             // The client may try to reconnect to the old port that is now being used by an attacker who steals the client
             // key and uses it to read the edits from the new port.
-            let (location, new_server) = start_server();
-            notify.notify_waiters();
+            // Winsock can already have shut down when the detached accept loop
+            // wakes at process exit. Never publish a missing or stale endpoint.
+            drop(server);
+            let (location, new_server) = match edit_recovery::rebind(&mut failures, bind_server, std::thread::sleep) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("UI edit listener exhausted recovery, requesting shutdown: {error}");
+                    return;
+                }
+            };
             *current_location.lock().unwrap() = location;
             server = new_server;
+            notify.notify_waiters();
         }
     }
 

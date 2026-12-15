@@ -248,10 +248,11 @@ async fn main() -> io::Result<()> {
         return kvalah_platform::guard_sidecar(&program, owner);
     }
     let mode = args.next();
-    if mode
-        .as_deref()
-        .is_some_and(|value| value == "--storage-http" || value == "--preview-http")
-    {
+    if mode.as_deref().is_some_and(|value| {
+        value == "--storage-http"
+            || value == "--preview-http"
+            || (cfg!(windows) && value == "--supervised-preview-http")
+    }) {
         let path = PathBuf::from(first);
         if !path.is_absolute()
             || args.next().is_some()
@@ -261,14 +262,46 @@ async fn main() -> io::Result<()> {
             return Err(io::Error::other("isolated Native Storage profile required"));
         }
         let path = path.canonicalize()?;
+        #[cfg(windows)]
+        if mode
+            .as_deref()
+            .is_some_and(|m| m == "--supervised-preview-http")
+        {
+            return ownership::recovery::windows::preview(&path);
+        }
         let credentials = http::TransferIdentity::read_from_parent(
             mode.as_deref().is_some_and(|m| m == "--preview-http"),
         )?;
         return http::serve(&path, Some(credentials)).await;
     }
     let path = profile(Path::new(&first))?;
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(flag) = mode.as_deref()
+        && (flag == "--lab-verify-boot" || flag == "--lab-reconcile-boot")
+    {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected boot arguments"));
+        }
+        return ownership::recovery::boot::command(&path, flag == "--lab-reconcile-boot");
+    }
     let mut inference_only = false;
     if let Some(mode) = mode {
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+        if mode == "--lab-limits"
+            || mode == "--pair-proof"
+            || mode == "--cohort-eval"
+            || mode == "--pair-revoke"
+            || mode == "--pair-run"
+            || mode == "--pair-chat"
+            || mode == "--pair-guardian"
+            || mode == "--pair-compute"
+        {
+            return http::pair::command(&path, &mode, args.collect());
+        }
+        #[cfg(all(windows, debug_assertions))]
+        if mode == "--physical-stage" || mode == "--owned-physical-stage" {
+            return http::physical_stage(&path, mode == "--physical-stage", args.collect());
+        }
         if mode == "--http" {
             if args.next().is_some() {
                 return Err(io::Error::other("unexpected HTTP argument"));

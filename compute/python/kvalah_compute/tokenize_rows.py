@@ -80,7 +80,7 @@ def chat_template_hash(tok, native_options=None):
 
 DEFAULT_SYSTEM = "You are a helpful assistant for software engineering and QA."
 
-def load_tokenizer(model_dir):
+def load_tokenizer(model_dir, *, required_backend=None):
     """Use the local Tekken encoder when available, and correct the regex on the fast fallback."""
     from transformers import AutoTokenizer
     from transformers.utils import is_mistral_common_available
@@ -100,6 +100,9 @@ def load_tokenizer(model_dir):
                 "transformers_version": version("transformers"),
             }
 
+    if required_backend == 'mistral_common':
+        from .token_contract import reject
+        reject()
     applied = {}
     try:
         tok = AutoTokenizer.from_pretrained(model_dir, fix_mistral_regex=True, **opts)
@@ -109,8 +112,15 @@ def load_tokenizer(model_dir):
         applied["fix_mistral_regex"] = False
     return tok, None, applied
 
-def run(model_dir, rows, max_length, default_system=DEFAULT_SYSTEM):
-    tok, prefix_tokenizer, applied = load_tokenizer(model_dir)
+def run(model_dir, rows, max_length, default_system=DEFAULT_SYSTEM, *, identity=None):
+    from .token_contract import artifacts, contract, reject
+    if identity is not None:
+        if not isinstance(identity, dict) or identity.get('backend') not in ('mistral_common', 'transformers_fast'):
+            reject()
+        snapshot = artifacts(model_dir)
+        tok, prefix_tokenizer, applied = load_tokenizer(model_dir, required_backend=identity['backend'])
+    else:
+        tok, prefix_tokenizer, applied = load_tokenizer(model_dir)
     tok_hash, files = tokenizer_fingerprint(model_dir)
     tpl = getattr(tok, "chat_template", "") or ""
     # Templates that read the clock (Ministral's default system prompt contains today's date) would make
@@ -137,6 +147,12 @@ def run(model_dir, rows, max_length, default_system=DEFAULT_SYSTEM):
             excluded.append({"id": r["id"], "reason": why})
         else:
             out.append(t)
-    return {"rows": out, "excluded": excluded, "tokenizer_hash": tok_hash, "tokenizer_files": files,
+    result = {"rows": out, "excluded": excluded, "tokenizer_hash": tok_hash, "tokenizer_files": files,
             "chat_template_hash": chat_template_hash(tok, applied if prefix_tokenizer is not None else None),
             "tokenizer_options": {**applied, "date_dependent_template": date_dependent, "default_system": default_system if date_dependent else None}}
+    if identity is not None:
+        if artifacts(model_dir) != snapshot:
+            reject()
+        result.update(contract(identity, snapshot, tok, result["tokenizer_options"], tok_hash,
+                               result["chat_template_hash"], max_length))
+    return result

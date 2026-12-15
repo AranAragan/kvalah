@@ -41,6 +41,17 @@ impl Memory {
         });
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn for_stage(self, policy: &Policy, initial: bool) -> ApiResult<Sensors> {
+        let mut sensors = super::host::activity();
+        self.require_normal(clock(), reserve(policy))?;
+        if initial {
+            self.budget(clock(), policy, 3 * GIB)?;
+        }
+        self.install(&mut sensors);
+        Ok(sensors)
+    }
+
     fn require_normal(self, now: u64, reserve: u64) -> ApiResult<()> {
         if now.checked_sub(self.at).is_none_or(|age| age > FRESH_MS) {
             return Err(domain(
@@ -61,6 +72,21 @@ impl Memory {
             return Err(insufficient(self, reserve, 0, 0));
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn suffix_budget(
+        self,
+        policy: &Policy,
+        required: u64,
+    ) -> ApiResult<(u64, u64, u64, u64)> {
+        let b = self.budget(clock(), policy, required)?;
+        Ok((
+            self.value.total_bytes,
+            self.value.available_bytes,
+            b.limit,
+            b.reserve,
+        ))
     }
 
     fn budget(self, now: u64, policy: &Policy, required: u64) -> ApiResult<Budget> {

@@ -457,6 +457,43 @@ fn prepare(bytes: &[u8], seed: u64) -> ApiResult<Prepared> {
     Ok(prepared)
 }
 
+fn validated_encoding(
+    tokens: &Value,
+    binding: &Value,
+    max: usize,
+) -> ApiResult<Option<Sha256Digest>> {
+    let contract = &tokens["tokenizer_contract"];
+    if binding.is_null() && contract.is_null() && tokens["tokenizer_contract_sha256"].is_null() {
+        return Ok(None);
+    }
+    let hash = digest_json(contract)?;
+    if binding.is_null()
+        || contract["version"]
+            != binding
+                .get("version")
+                .cloned()
+                .unwrap_or_else(|| json!("kvalah-tokenization/1"))
+        || !matches!(
+            contract["version"].as_str(),
+            Some("kvalah-tokenization/1" | "kvalah-tokenization/2")
+        )
+        || contract["backend"] != binding["backend"]
+        || contract["model"]["revision"] != binding["revision"]
+        || contract["model"]["files_digest"] != binding["files_digest"]
+        || contract["max_length"] != max
+        || contract["tokenizer_hash"] != tokens["tokenizer_hash"]
+        || contract["chat_template_hash"] != tokens["chat_template_hash"]
+        || contract["options"] != tokens["tokenizer_options"]
+        || tokens["tokenizer_contract_sha256"] != json!(hash)
+    {
+        return Err(domain(
+            ErrorCode::TokenMismatch,
+            "Tokenizer contract mismatch",
+        ));
+    }
+    Ok(Some(hash))
+}
+
 fn assemble_dataset(
     prepared: Prepared,
     tokens: Value,
@@ -473,6 +510,8 @@ fn assemble_dataset(
         })
         .collect::<BTreeMap<_, _>>();
     let max = labels["max_length"].as_u64().ok_or_else(invalid)? as usize;
+    let binding = &labels["tokenizer_identity"];
+    let digest = validated_encoding(&tokens, binding, max)?;
     let mut grouped: [Vec<Value>; 3] = [vec![], vec![], vec![]];
     let mut excluded = prepared.excluded;
     for row in tokens["excluded"].as_array().ok_or_else(invalid)? {
@@ -540,9 +579,11 @@ fn assemble_dataset(
         totals[split] = json!({"processed":processed,"supervised":supervised});
         let mut list = Vec::new();
         for (i, chunk) in rows.chunks(64).enumerate() {
-            let bytes = canonical(
-                &json!({"dataset_id":labels["dataset_id"],"revision":labels["revision"],"split":split,"index":i,"rows":chunk}),
-            )?;
+            let mut body = json!({"dataset_id":labels["dataset_id"],"revision":labels["revision"],"split":split,"index":i,"rows":chunk});
+            if let Some(hash) = digest {
+                body["tokenizer_contract_sha256"] = json!(hash);
+            }
+            let bytes = canonical(&body)?;
             let sha = sha256(&bytes);
             shards.insert(*sha.as_bytes(), bytes);
             list.push(json!({"sha256":sha,"rows":chunk.len()}));
@@ -568,12 +609,16 @@ fn assemble_dataset(
     } else {
         labels["source"].as_str().ok_or_else(invalid)?.into()
     };
-    let manifest = json!({"dataset_id":labels["dataset_id"],"revision":labels["revision"],"license":prepared.licenses.into_iter().collect::<Vec<_>>().join(" AND "),
+    let mut manifest = json!({"dataset_id":labels["dataset_id"],"revision":labels["revision"],"license":prepared.licenses.into_iter().collect::<Vec<_>>().join(" AND "),
         "source":source,"provenance":labels["provenance"],"preprocessing_version":"kc2-dataset-2","profile_id":labels["profile_id"],"max_length":max,
         "tokenizer_hash":tokens["tokenizer_hash"],"chat_template_hash":tokens["chat_template_hash"],"tokenizer_options":tokens["tokenizer_options"],
         "split_seed":labels["seed"],"split_counts":counts,"tokens_by_split":totals,"shards":refs,"split_fingerprint":digest_json(&fingerprints)?,
         "excluded_by_reason":excluded_counts,"stats":prepared.stats,"synthetic":synthetic,"status":if research{"RESEARCH_SIZE"}else{"SMOKE_ONLY"},
         "group_audit":{"version":1,"counts":group_counts,"fingerprints":group_hashes}});
+    if let Some(hash) = digest {
+        manifest["tokenizer_contract"] = tokens["tokenizer_contract"].clone();
+        manifest["tokenizer_contract_sha256"] = json!(hash);
+    }
     Ok(AssembledDataset {
         manifest,
         shards,
@@ -657,11 +702,19 @@ pub(super) async fn import(
             "No valid licensed rows remain",
         ));
     }
-    let input = json!({"rows":prepared.rows.iter().map(|r|json!({"id":r.row["id"],"messages":r.row["messages"]})).collect::<Vec<_>>()});
+    let mut input = json!({"rows":prepared.rows.iter().map(|r|json!({"id":r.row["id"],"messages":r.row["messages"]})).collect::<Vec<_>>()});
     let context = LocalContext::new(&app.compute, app, prefs)?;
     let config = context.config(runtime.python.clone())?;
+    let encoding = if let Some(revision) = model.pinned["source_revision"].as_str() {
+        let identity = json!({"version":"kvalah-tokenization/2","revision":revision,"files_digest":model.files_digest,
+            "backend":if model.file_list.iter().any(|f|f["path"]=="tekken.json"){"mistral_common"}else{"transformers_fast"}});
+        input["tokenizer_identity"] = identity.clone();
+        identity
+    } else {
+        Value::Null
+    };
     let model = model.model_dir.clone();
-    let labels = json!({"dataset_id":request.dataset_id.unwrap_or(file_id),"revision":request.revision.unwrap_or("1".into()),"profile_id":prefs.setup.profile_id,
+    let labels = json!({"tokenizer_identity":encoding,"dataset_id":request.dataset_id.unwrap_or(file_id),"revision":request.revision.unwrap_or("1".into()),"profile_id":prefs.setup.profile_id,
         "max_length":max,"seed":seed,"source":if request.fixture{Some("Kvalah synthetic smoke fixture (CC0-1.0)".into())}else{request.source},
         "provenance":if request.fixture{"bundled synthetic fixture compute/fixtures/smoke-sft-v1.jsonl".into()}
             else{request.provenance.unwrap_or("imported by coordinator administrator from a local JSONL file".into())}});

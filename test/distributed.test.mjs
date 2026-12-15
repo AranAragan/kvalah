@@ -19,7 +19,13 @@ test('distributed tasks across paired devices: pairing, peer proxy auth, paralle
     if(!binary)return {};
     const data=dataFor(lab);fs.mkdirSync(data,{recursive:true});
     fs.writeFileSync(path.join(data,'.kvalah-desktop-lab'),'kvalah-desktop-lab/1');
-    return {KVALAH_TEST_ROOT:lab,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(binary)};
+    // Paired peers simulate different hosts. All sessions of a given peer
+    // keep the same durable host across restarts.
+    const authority=path.join(lab,'authority');
+    fs.mkdirSync(authority,{recursive:true,mode:0o700});
+    const marker=path.join(authority,'.kvalah-authority-lab');
+    if(!fs.existsSync(marker))fs.writeFileSync(marker,'kvalah-host-lab/1',{flag:'wx',mode:0o600});
+    return {KVALAH_LAB_AUTHORITY_DIR:authority,KVALAH_TEST_ROOT:lab,KVALAH_DESKTOP_BACKEND:'rust-lab',KVALAH_RUST_DESKTOP_BINARY:path.resolve(binary)};
   };
   for(const n of ['a','b','c'])fs.writeFileSync(path.join(ws,'src',n+'.js'),'export const '+n+' = 1;\n');
   let bFailures=1,editStep=-1;

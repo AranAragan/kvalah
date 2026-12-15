@@ -339,55 +339,218 @@ impl Coordinator {
         id: String,
         body: Value,
     ) -> Result<Value> {
-        let cas = self.cas.clone();
+        self.commit_verified(device, id, body, verify_norms).await
+    }
+
+    async fn commit_verified(
+        &self,
+        device: DeviceId,
+        id: String,
+        body: Value,
+        verify: impl FnOnce(&ReadCas, &Inputs) -> Result<(f64, f64)> + Send + 'static,
+    ) -> Result<Value> {
+        let key = CommitKey {
+            device,
+            id,
+            session: session(&body).map(str::to_owned),
+        };
+        let snapshot = key.clone();
+        let clock = self.clock.clone();
+        let decision = self.read(move |db| snapshot.inspect(db, clock())).await?;
+        let prepared = match decision {
+            Decision::Complete(value) => return Ok(value),
+            Decision::Refuse(_) => None,
+            Decision::Verify(inputs) => {
+                // Neither the SQLite actor nor a transaction is held across CAS I/O.
+                // Keep the single verifier permit in the blocking task even on cancellation.
+                let permit = self.update_verifier.clone().lock_owned().await;
+                let cas = self.cas.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let measured = verify(&cas, &inputs)?;
+                        Ok::<_, KvalahError>((inputs, measured))
+                    })
+                    .await
+                    .map_err(|_| err(ErrorCode::Unavailable, "update verifier interrupted"))??,
+                )
+            }
+        };
         let clock = self.clock.clone();
         self.write(move |tx| {
-            let at=clock();
-            let d=Device::get(tx,&device,false)?;
-            let sid=d.check_session(session(&body))?;
-            let u=Update::get(tx,&id,&device)?;
-            if matches!(u.state.as_str(),"accepted"|"rejected"|"quarantined") {
-                return Ok(Ok(status(tx,&id,&device)?));
-            }
-            if u.state!="uploaded" {return Err(err(ErrorCode::InvalidTransition,"upload payload before commit"));}
-            let t=Task::get(tx,&u.task,&device)?;
-            t.bind(tx,&u.task,sid,None)?;
-            let (exp,idx,generation,state,experiment,tokens,parent):(String,u64,u64,String,String,u64,String)=tx.query_row(
-                "SELECT a.experiment_id,a.round_idx,a.round_attempt,r.state,e.state,a.expected_tokens,r.parent_hash FROM assignments a
-                    JOIN rounds r ON (a.experiment_id,a.round_idx,a.round_attempt)=(r.experiment_id,r.idx,r.attempt)
-                    JOIN experiments e ON e.id=r.experiment_id WHERE a.id=?",
-                [&t.assignment],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(sql_error)?;
-            let reject=|code:ErrorCode,message:&'static str,quarantine:bool| ->Result<Result<Value>> {
-                let status=if quarantine {"quarantined"} else {"rejected"};
-                tx.execute("UPDATE updates SET state=?,reason=? WHERE update_id=?",params![status,code.name(),id]).map_err(sql_error)?;
-                event(tx,at,("warn","update.refused"),(Some(&exp),Some(device.as_str()),Some(&u.task)),&json!({"reason":code}))?;
-                Ok(Err(err(code,message)))
+            let at = clock();
+            // Re-read the authenticated session, lease, round and both immutable
+            // artifact identities. No optimistic decision can authorize a commit.
+            let current = match key.inspect(tx, at)? {
+                Decision::Complete(value) => return Ok(Ok(value)),
+                Decision::Refuse(reason) => return key.reject(tx, at, reason),
+                Decision::Verify(inputs) => inputs,
             };
-            if t.current(at).is_err() {return reject(ErrorCode::LeaseExpired,"late update quarantined",true);}
-            if !matches!(state.as_str(),"OPEN"|"COLLECTING") || !matches!(experiment.as_str(),"RUNNING"|"PAUSED") {
-                return reject(ErrorCode::Stale,"round no longer accepts updates",true);
-            }
-            if u.meta["supervised_tokens"]!=tokens {return reject(ErrorCode::TokenMismatch,"update has unexpected token count",false);}
-            if u.meta["steps"]!=t.manifest["local_steps"] {return reject(ErrorCode::InvalidSchema,"update did not finish all steps",false);}
-            let mut base=Vec::new();
-            let mut update=Vec::new();
-            cas.download(artifact(tx,parent.parse()?)?,&mut base)?;
-            cas.download(u.artifact,&mut update)?;
-            let (norm,delta)=norms(&base,&update)?;
+            let Some((verified, (norm, delta))) = prepared.filter(|(old, _)| old == &current)
+            else {return Err(err(ErrorCode::Stale,"commit inputs changed during verification"));};
             if !(norm+delta).is_finite()||norm.max(delta)>1024.0_f64.powi(2) {
-                return reject(ErrorCode::UpdateNormLimit,"adapter or update delta exceeds the numerical safety bound",false);
+                return key.reject(tx, at, Refusal {
+                    task:verified.task, experiment:verified.experiment,
+                    code:ErrorCode::UpdateNormLimit,
+                    message:"adapter or update delta exceeds the numerical safety bound",
+                    quarantine:false,
+                });
             }
+            let Inputs { task, assignment, experiment, idx, generation, tokens, .. }=*verified;
             tx.execute("UPDATE updates SET state='accepted',accepted_at=?,norm=?,delta_norm=? WHERE update_id=?",
-                params![at,norm.sqrt(),delta.sqrt(),id]).map_err(sql_error)?;
-            tx.execute("UPDATE tasks SET state='accepted' WHERE task_id=?",[&u.task]).map_err(sql_error)?;
-            tx.execute("UPDATE assignments SET state='accepted' WHERE id=?",[&t.assignment]).map_err(sql_error)?;
+                params![at,norm.sqrt(),delta.sqrt(),key.id]).map_err(sql_error)?;
+            tx.execute("UPDATE tasks SET state='accepted' WHERE task_id=?",[&task]).map_err(sql_error)?;
+            tx.execute("UPDATE assignments SET state='accepted' WHERE id=?",[&assignment]).map_err(sql_error)?;
             tx.execute("UPDATE devices SET accepted_count=accepted_count+1,last_accepted_at=? WHERE id=?",
-                params![at,device.as_str()]).map_err(sql_error)?;
-            event(tx,at,("info","update.accepted"),(Some(&exp),Some(device.as_str()),Some(&u.task)),&json!({"tokens":tokens,"zero_delta":delta==0.0}))?;
-            seal(tx,&exp,idx,generation,at)?;
-            Ok(Ok(status(tx,&id,&device)?))
+                params![at,key.device.as_str()]).map_err(sql_error)?;
+            event(tx,at,("info","update.accepted"),(Some(&experiment),Some(key.device.as_str()),Some(&task)),&json!({"tokens":tokens,"zero_delta":delta==0.0}))?;
+            seal(tx,&experiment,idx,generation,at)?;
+            Ok(Ok(status(tx,&key.id,&key.device)?))
         }).await?
     }
+}
+
+#[derive(Clone)]
+struct CommitKey {
+    device: DeviceId,
+    id: String,
+    session: Option<String>,
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    task: String,
+    lease: String,
+    assignment: String,
+    experiment: String,
+    idx: u64,
+    generation: u64,
+    tokens: u64,
+    manifest: Value,
+    meta: Value,
+    base: Artifact,
+    update: Artifact,
+}
+
+struct Refusal {
+    task: String,
+    experiment: String,
+    code: ErrorCode,
+    message: &'static str,
+    quarantine: bool,
+}
+
+enum Decision {
+    Complete(Value),
+    Refuse(Refusal),
+    Verify(Box<Inputs>),
+}
+
+impl CommitKey {
+    fn inspect(&self, tx: &Connection, at: u64) -> Result<Decision> {
+        let device = Device::get(tx, &self.device, false)?;
+        let sid = device.check_session(self.session.as_deref())?;
+        let u = Update::get(tx, &self.id, &self.device)?;
+        if matches!(u.state.as_str(), "accepted" | "rejected" | "quarantined") {
+            return status(tx, &self.id, &self.device).map(Decision::Complete);
+        }
+        if u.state != "uploaded" {
+            return Err(err(
+                ErrorCode::InvalidTransition,
+                "upload payload before commit",
+            ));
+        }
+        let t = Task::get(tx, &u.task, &self.device)?;
+        t.bind(tx, &u.task, sid, None)?;
+        let (experiment,idx,generation,state,phase,tokens,parent):(String,u64,u64,String,String,u64,String)=tx.query_row(
+            "SELECT a.experiment_id,a.round_idx,a.round_attempt,r.state,e.state,a.expected_tokens,r.parent_hash FROM assignments a
+                JOIN rounds r ON (a.experiment_id,a.round_idx,a.round_attempt)=(r.experiment_id,r.idx,r.attempt)
+                JOIN experiments e ON e.id=r.experiment_id WHERE a.id=?",
+            [&t.assignment],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(sql_error)?;
+        let refuse = |code, message, quarantine| {
+            Ok(Decision::Refuse(Refusal {
+                task: u.task.clone(),
+                experiment: experiment.clone(),
+                code,
+                message,
+                quarantine,
+            }))
+        };
+        if t.current(at).is_err() {
+            return refuse(ErrorCode::LeaseExpired, "late update quarantined", true);
+        }
+        if !matches!(state.as_str(), "OPEN" | "COLLECTING")
+            || !matches!(phase.as_str(), "RUNNING" | "PAUSED")
+        {
+            return refuse(ErrorCode::Stale, "round no longer accepts updates", true);
+        }
+        if u.meta["supervised_tokens"] != tokens {
+            return refuse(
+                ErrorCode::TokenMismatch,
+                "update has unexpected token count",
+                false,
+            );
+        }
+        if u.meta["steps"] != t.manifest["local_steps"] {
+            return refuse(
+                ErrorCode::InvalidSchema,
+                "update did not finish all steps",
+                false,
+            );
+        }
+        Ok(Decision::Verify(Box::new(Inputs {
+            task: u.task,
+            lease: t.lease,
+            assignment: t.assignment,
+            experiment,
+            idx,
+            generation,
+            tokens,
+            manifest: t.manifest,
+            meta: u.meta,
+            base: artifact(tx, parent.parse()?)?,
+            update: u.artifact,
+        })))
+    }
+
+    fn reject(&self, tx: &Connection, at: u64, refusal: Refusal) -> Result<Result<Value>> {
+        let Refusal {
+            task,
+            experiment,
+            code,
+            message,
+            quarantine,
+        } = refusal;
+        let state = if quarantine {
+            "quarantined"
+        } else {
+            "rejected"
+        };
+        tx.execute(
+            "UPDATE updates SET state=?,reason=? WHERE update_id=?",
+            params![state, code.name(), self.id],
+        )
+        .map_err(sql_error)?;
+        event(
+            tx,
+            at,
+            ("warn", "update.refused"),
+            (Some(&experiment), Some(self.device.as_str()), Some(&task)),
+            &json!({"reason":code}),
+        )?;
+        Ok(Err(err(code, message)))
+    }
+}
+
+fn verify_norms(cas: &ReadCas, inputs: &Inputs) -> Result<(f64, f64)> {
+    if inputs.base.bytes > MAX_UPDATE as u64 || inputs.update.bytes > MAX_UPDATE as u64 {
+        return Err(err(ErrorCode::TooLarge, "adapter too large"));
+    }
+    let mut base = Vec::new();
+    let mut update = Vec::new();
+    cas.download(inputs.base, &mut base)?;
+    cas.download(inputs.update, &mut update)?;
+    norms(&base, &update)
 }
 
 fn merge(mut status: Value, progress: impl Serialize) -> Result<Value> {
@@ -437,4 +600,251 @@ fn norms(base: &[u8], update: &[u8]) -> Result<(f64, f64)> {
         }
     }
     Ok((n, d))
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    use kvalah_storage::Backend;
+    use std::time::Duration;
+
+    async fn fixture() -> (impl Send, Arc<Coordinator>, DeviceId) {
+        let dir = kvalah_platform::private_tempdir().unwrap();
+        let profile = Profile::create(&dir.path().join("commit"), Backend::Rust).unwrap();
+        let app = Coordinator::open(profile, crate::tests::identity(), Arc::new(|| 500))
+            .await
+            .unwrap();
+        let device: DeviceId = format!("dev-{}", "41".repeat(16)).parse().unwrap();
+        let owner = device.clone();
+        let public = crate::tests::identity().public;
+        app.write(move |db| {
+            db.execute("INSERT INTO devices(id,public_key,alias,state,created_at,session_id)
+                VALUES(?,?,'lab','active',0,'session')",params![owner.as_str(),public]).map_err(sql_error)?;
+            db.execute_batch("INSERT INTO experiments(id,run_id,name,config,config_hash,state,created_at)
+                   VALUES('exp','run','lab','{}','hash','RUNNING',0);
+               INSERT INTO assignments VALUES('a','exp',0,0,0,'rows','[]',17,'mask','leased');").map_err(sql_error)?;
+            let parent=sha256(b"base").to_string();
+            db.execute("INSERT INTO artifacts VALUES(?,'adapter',4,0)",[&parent]).map_err(sql_error)?;
+            db.execute("INSERT INTO rounds(experiment_id,idx,attempt,state,parent_hash,opened_at,deadline_at)
+                VALUES('exp',0,0,'OPEN',?,0,1000)",[&parent]).map_err(sql_error)?;
+            db.execute("INSERT INTO tasks(task_id,lease_id,attempt,assignment_id,device_id,state,leased_at,lease_expires_at,manifest)
+                VALUES('task','lease',0,'a',?,'leased',0,900,?)",
+                params![owner.as_str(),json!({"round_deadline_at":1000,"local_steps":2}).to_string()]).map_err(sql_error)?;
+            db.execute("INSERT INTO kvalah_coordinator_task_session_v1 VALUES('task','session')",[]).map_err(sql_error)?;
+            db.execute("INSERT INTO updates(update_id,idempotency_key,task_id,device_id,payload_sha,bytes,state,meta,created_at)
+                VALUES('update','key','task',?,?,4,'uploaded',?,0)",
+                params![owner.as_str(),sha256(b"body").to_string(),json!({"steps":2,"supervised_tokens":17}).to_string()]).map_err(sql_error)?;
+            Ok(())
+        }).await.unwrap();
+        (dir, app, device)
+    }
+
+    fn request() -> Value {
+        json!({"session_id":"session"})
+    }
+
+    async fn observed(app: &Coordinator) -> (String, i64, i64) {
+        app.read(|db| {
+            db.query_row(
+                "SELECT state,(SELECT sum(accepted_count) FROM devices),
+            (SELECT count(*) FROM events WHERE code='update.accepted') FROM updates",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(sql_error)
+        })
+        .await
+        .unwrap()
+    }
+
+    type Probe = (
+        tokio::task::JoinHandle<Result<Value>>,
+        std::sync::mpsc::Sender<()>,
+    );
+
+    async fn slow(app: Arc<Coordinator>, device: DeviceId) -> Probe {
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let job = tokio::spawn(async move {
+            app.commit_verified(device, "update".into(), request(), move |_, _| {
+                ready.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok((1.0, 0.0))
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        (job, resume)
+    }
+
+    #[tokio::test]
+    async fn slow_verification_allows_writer_and_reader_but_rejects_swapped_bytes() {
+        let (_dir, app, device) = fixture().await;
+        let (job, resume) = slow(app.clone(), device).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            app.write(|db| {
+                db.execute(
+                    "UPDATE updates SET payload_sha=?",
+                    [sha256(b"next").to_string()],
+                )
+                .map_err(sql_error)
+            })
+            .await
+            .unwrap();
+            assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+        })
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(job.await.unwrap().unwrap_err().code, ErrorCode::Stale);
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn rechecks_lease_and_replays_final_status_without_reopening_cas() {
+        let (_dir, app, device) = fixture().await;
+        let (job, resume) = slow(app.clone(), device.clone()).await;
+        app.write(|db| {
+            db.execute("UPDATE tasks SET lease_expires_at=500", [])
+                .map_err(sql_error)
+        })
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            job.await.unwrap().unwrap_err().code,
+            ErrorCode::LeaseExpired
+        );
+        let replay = app
+            .commit_update(device, "update".into(), request())
+            .await
+            .unwrap();
+        assert_eq!(replay["state"], "quarantined");
+        assert_eq!(observed(&app).await, ("quarantined".into(), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn cancelled_verifier_retains_its_permit_and_cannot_commit() {
+        let (_dir, app, device) = fixture().await;
+        let (job, resume) = slow(app.clone(), device).await;
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert!(app.update_verifier.try_lock().is_err());
+        resume.send(()).unwrap();
+        let _finished = tokio::time::timeout(Duration::from_secs(3), app.update_verifier.lock())
+            .await
+            .unwrap();
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn missing_object_and_seal_failure_leave_no_partial_acceptance() {
+        let (_dir, app, device) = fixture().await;
+        // The real verifier must reject the absent parent.
+        assert!(
+            app.commit_update(device.clone(), "update".into(), request())
+                .await
+                .is_err()
+        );
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+        // A valid measurement reaches seal, but the fixture deliberately has no plan.
+        assert!(
+            app.commit_verified(device, "update".into(), request(), |_, _| Ok((1.0, 0.0)))
+                .await
+                .is_err()
+        );
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+    }
+    #[tokio::test]
+    async fn full_database_rolls_back_acceptance_and_permits_retry() {
+        let (_dir, app, device) = fixture().await;
+        app.write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER full_db AFTER UPDATE OF accepted_count ON devices
+                BEGIN INSERT INTO audit_log(ts,actor,action,details)
+                VALUES(1,'admin','full',zeroblob(1048576)); END;",
+            )
+            .map_err(sql_error)?;
+            let pages: u32 = db
+                .pragma_query_value(None, "page_count", |row| row.get(0))
+                .map_err(sql_error)?;
+            db.pragma_update(None, "max_page_count", pages)
+                .map_err(sql_error)
+        })
+        .await
+        .unwrap();
+        let error = app
+            .commit_verified(device.clone(), "update".into(), request(), |_, _| {
+                Ok((1.0, 0.0))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DiskSpace);
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+        app.write(|db| {
+            db.pragma_update(None, "max_page_count", 10000)
+                .map_err(sql_error)?;
+            db.execute_batch("DROP TRIGGER full_db").map_err(sql_error)
+        })
+        .await
+        .unwrap();
+        let refused = app
+            .commit_verified(device, "update".into(), request(), |_, _| {
+                Ok((f64::INFINITY, 0.0))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::UpdateNormLimit);
+        assert_eq!(observed(&app).await, ("rejected".into(), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_change_prevents_delayed_acceptance() {
+        let (_dir, app, device) = fixture().await;
+        let (job, resume) = slow(app.clone(), device).await;
+        app.write(|db| {
+            db.execute("UPDATE devices SET session_id='another'", [])
+                .map_err(sql_error)
+        })
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            job.await.unwrap().unwrap_err().code,
+            ErrorCode::SessionSuperseded
+        );
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn wrong_digest_never_enters_uploaded_artifacts() {
+        let (_dir, app, device) = fixture().await;
+        let claimed = Artifact {
+            sha256: sha256(b"body"),
+            bytes: 4,
+        };
+        let error = app
+            .store
+            .publish_coordinator(
+                claimed,
+                "update".into(),
+                app.now(),
+                Cursor::new(b"fake".to_vec()),
+            )
+            .unwrap()
+            .resolve()
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::HashMismatch);
+        assert!(app.cas.open_verified(claimed).is_err());
+        assert!(
+            app.commit_update(device, "update".into(), request())
+                .await
+                .is_err()
+        );
+        assert_eq!(observed(&app).await, ("uploaded".into(), 0, 0));
+    }
 }

@@ -127,7 +127,7 @@ export function auditSplitGroups(manifest,getShard){
       if(!bytes||sha256(bytes)!==s.sha256)fail('DATASET_INVALID','missing or corrupt '+split+' shard');
       let shard;
       try{shard=JSON.parse(bytes);}catch{fail('DATASET_INVALID','invalid '+split+' shard JSON');}
-      if(shard?.split!==split||shard.index!==index||shard.dataset_id!==manifest.dataset_id||shard.revision!==manifest.revision||
+      if(shard?.tokenizer_contract_sha256!==manifest.tokenizer_contract_sha256||shard?.split!==split||shard.index!==index||shard.dataset_id!==manifest.dataset_id||shard.revision!==manifest.revision||
         !Array.isArray(shard.rows)||shard.rows.length!==s.rows)fail('DATASET_INVALID','shard metadata differs from the manifest');
       for(const r of shard.rows){
         if(typeof r?.id!=='string'||ids.has(r.id)||!isHex64(r.group_digest))fail('DATASET_INVALID','missing group or duplicate row in dataset shards');
@@ -151,9 +151,24 @@ export async function buildDataset({rows,datasetId,revision,profileId,maxLength,
   const prep=prepareRows(rows,{seed});
   const shards={},manifestShards={},split_counts={},tokens_by_split={},fingerprints={};let tokHash=null,tplHash=null,tokOpts=null;
   const excluded=[...prep.excluded];
+  let encoding;
   for(const [split,list] of Object.entries(prep.splits)){
     const tok=list.length?await tokenizer(list.map(r=>({id:r.id,messages:r.messages})),maxLength):{rows:[],excluded:[]};
-    if(list.length){if(tokHash&&tok.tokenizer_hash!==tokHash)fail('DATASET_INVALID','tokenizer changed during preparation');tokHash=tok.tokenizer_hash;tplHash=tok.chat_template_hash;tokOpts=tok.tokenizer_options||null;}
+    if(list.length){
+      const {tokenizer_contract:contract,tokenizer_contract_sha256:hash}=tok;
+      if(contract!==undefined||hash!==undefined){
+        if(!isHex64(hash)||!['kvalah-tokenization/1','kvalah-tokenization/2'].includes(contract?.version)||hashJSON(contract)!==hash||
+           contract.max_length!==maxLength||contract.tokenizer_hash!==tok.tokenizer_hash||
+           contract.chat_template_hash!==tok.chat_template_hash||!tok.tokenizer_options||
+           hashJSON(contract.options??null)!==hashJSON(tok.tokenizer_options)){
+          fail('DATASET_INVALID','invalid tokenization contract');
+        }
+      }
+      if(encoding&&(encoding.hash!==hash||tokHash!==tok.tokenizer_hash||tplHash!==tok.chat_template_hash||
+          hashJSON(tokOpts)!==hashJSON(tok.tokenizer_options??null)))fail('DATASET_INVALID','tokenizer changed during preparation');
+      encoding={hash,contract};
+      tokHash=tok.tokenizer_hash;tplHash=tok.chat_template_hash;tokOpts=tok.tokenizer_options??null;
+    }
     for(const e of tok.excluded)excluded.push(e);
     const good=[],groups=new Map(list.map(r=>[r.id,sha256(r._group)])),seen=new Set();
     for(const t of tok.rows){
@@ -171,6 +186,7 @@ export async function buildDataset({rows,datasetId,revision,profileId,maxLength,
     manifestShards[split]=[];
     for(let i=0;i<good.length;i+=shardSize){
       const body={dataset_id:datasetId,revision:String(revision),split,index:i/shardSize,rows:good.slice(i,i+shardSize)};
+      if(encoding.hash)body.tokenizer_contract_sha256=encoding.hash;
       const bytes=Buffer.from(canonicalJSON(body)),h=sha256(bytes);shards[h]=bytes;manifestShards[split].push({sha256:h,rows:body.rows.length});
     }
   }
@@ -181,6 +197,7 @@ export async function buildDataset({rows,datasetId,revision,profileId,maxLength,
     tokenizer_hash:tokHash,chat_template_hash:tplHash,tokenizer_options:tokOpts,split_seed:seed,split_counts,tokens_by_split,shards:manifestShards,split_fingerprint:hashJSON(fingerprints),
     excluded_by_reason:excluded.reduce((a,e)=>{const k=String(e.reason).split(':')[0];a[k]=(a[k]||0)+1;return a;},{}),stats:prep.stats,synthetic,
     status:(split_counts.train||0)>=3000&&(split_counts.validation||0)>=300&&(split_counts.test||0)>=200?'RESEARCH_SIZE':'SMOKE_ONLY'};
+  if(encoding?.hash)Object.assign(manifest,{tokenizer_contract:encoding.contract,tokenizer_contract_sha256:encoding.hash});
   manifest.group_audit=auditSplitGroups(manifest,h=>shards[h]);
   return {manifest,shards,excluded};
 }

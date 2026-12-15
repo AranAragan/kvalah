@@ -25,6 +25,58 @@ fn sensors(delta: u64) -> Sensors {
 }
 
 #[test]
+fn extended_budget_still_honors_thermal_memory_activity_and_prior_usage() {
+    let policy = Policy {
+        daily_hours: 24.,
+        extended_hours: true,
+        profile: Profile::Full,
+        cpu_target_pct: 25,
+        gpu_target_pct: 25,
+        ..Default::default()
+    };
+    let mut g = Governor::new(policy, Ledger::default()).unwrap();
+    g.set_sensors(sensors(1));
+    g.account(time(1), 14_400_000, 0, 0, 0, None);
+    assert_eq!(g.remaining_wall_ms(), 72_000_000);
+    for phase in [Phase::Preflight, Phase::Compute] {
+        g.set_sensors(Sensors {
+            thermal_severe: true,
+            ..sensors(2)
+        });
+        assert_eq!(
+            g.decide(time(2), phase, true, None).reason,
+            Some(Reason::ThermalState)
+        );
+        g.set_sensors(Sensors {
+            idle_s: Some(1.),
+            ..sensors(3)
+        });
+        assert_eq!(
+            g.decide(time(3), phase, true, None).reason,
+            Some(Reason::UserActive)
+        );
+    }
+    g.set_sensors(Sensors {
+        ram_available_bytes: Some(1 << 30),
+        ..sensors(4)
+    });
+    assert_eq!(
+        g.decide(time(4), Phase::Preflight, true, None).reason,
+        Some(Reason::LowMemory)
+    );
+    g.set_sensors(sensors(5));
+    assert!(g.decide(time(5), Phase::Preflight, true, None).run);
+    g.set_sensors(Sensors {
+        temperature_c: Some(80.),
+        ..sensors(6)
+    });
+    assert_eq!(
+        g.decide(time(6), Phase::Compute, true, None).reason,
+        Some(Reason::Temperature)
+    );
+}
+
+#[test]
 fn local_pause_outlasts_admin_and_reconnect() {
     let mut g = Governor::new(Policy::default(), Ledger::default()).unwrap();
     assert_eq!(

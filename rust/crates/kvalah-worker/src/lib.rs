@@ -271,6 +271,7 @@ pub struct Snapshot {
 struct Runtime {
     evidence: Value,
     package_digest: String,
+    mlx_training_precision: Option<String>,
     cuda_uuid: Option<String>,
     checked_ms: u64,
     connection_epoch: u64,
@@ -280,6 +281,8 @@ struct State {
     snapshot: Snapshot,
     governor: Governor,
     shared_ram_epoch: u64,
+    // A scheduling hint only. The signed outbox remains authoritative.
+    pending_round_ack: Option<kvalah_core::Sha256Digest>,
     sensors: Sensors,
     runtime: Option<Runtime>,
 }
@@ -331,6 +334,10 @@ pub struct Worker {
 
 /// Optional Desktop-wide exclusion in addition to the Worker Governor's permits.
 pub trait ExecutionPermit: Send {
+    /// Called once inside the blocking grant task, before the execution future can be polled.
+    fn before_dispatch(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
     fn quiesced(self: Box<Self>) -> std::io::Result<()>;
 }
 
@@ -410,6 +417,11 @@ impl Worker {
         }
         let consent = config.evaluation_model.is_none()
             && !config.evaluation_delivery_opt_in
+            && (config.fusion_opt_in
+                || config
+                    .fusion_model
+                    .as_ref()
+                    .is_none_or(|model| model.native.is_none()))
             && store.fusion_consent(config.fusion_opt_in && config.fusion_model.is_some())?;
         let training_outbox = (consent || config.fusion_model.is_some())
             .then(|| store.training_outbox())
@@ -471,6 +483,7 @@ impl Worker {
                 },
                 governor,
                 shared_ram_epoch: 0,
+                pending_round_ack: None,
                 sensors: Sensors::default(),
                 runtime: None,
             }),
@@ -501,6 +514,18 @@ impl Worker {
 
     pub fn enrollment(&self) -> &Enrollment {
         &self.link
+    }
+
+    pub fn bind_device_budget(&self, budget: Arc<dyn kvalah_governor::DeviceBudget>) -> Result<()> {
+        if self.started.load(Ordering::Acquire) {
+            return Err(failure(ErrorCode::Conflict, "Worker already running"));
+        }
+        self.state
+            .lock()
+            .map_err(|_| failure(ErrorCode::Internal, "Worker state unavailable"))?
+            .governor
+            .bind_budget(budget)?;
+        Ok(())
     }
 
     pub fn fence_execution(&self, fence: ExecutionFence) -> Result<()> {
@@ -535,6 +560,15 @@ impl Worker {
     }
 
     fn checked_context(&self, evidence: Option<&Value>) -> Option<u16> {
+        if let Some(n) = self.native_plan() {
+            let expected = &n.preflight["profile"];
+            return evidence
+                .filter(|r| {
+                    r["backend"] == expected["backend"]
+                        && r["fingerprint"] == expected["runtime_fingerprint"]
+                })
+                .and_then(|_| expected["context"].as_u64()?.try_into().ok());
+        }
         if let Some(lane) = &self.evaluation {
             return evidence
                 .filter(|value| value["backend"] == json!(lane.model.backend))
@@ -808,11 +842,12 @@ impl Worker {
 
     fn moment(&self) -> Moment {
         let now = wall_ms();
+        let (day, minute) = kvalah_platform::calendar::local(now).unwrap_or((0, u16::MAX));
         Moment {
             wall_ms: now,
             monotonic_ms: self.clock.elapsed().as_millis() as u64,
-            day: (now / 86_400_000) as u32,
-            minute: ((now / 60_000) % 1440) as u16,
+            day,
+            minute,
         }
     }
 
@@ -1089,15 +1124,20 @@ impl Worker {
             .evaluation
             .as_ref()
             .map(|lane| self.evaluation_sample(lane));
+        let native = self.native_plan();
+        let evaluation = evaluation.or_else(|| native.map(|plan| self.fresh_training_sample(plan)));
+        let (heartbeat_ram, heartbeat_vram) = native
+            .map_or(Ok((0, 0)), |n| n.demand())
+            .unwrap_or((u64::MAX, u64::MAX));
         let sensor_reason = evaluation.as_ref().and_then(|sample| match sample {
             Ok(sample) => sample
-                .admit(&self.config.policy, 0, 0)
+                .admit(&self.config.policy, heartbeat_ram, heartbeat_vram)
                 .err()
                 .map(|error| error.code.name().to_owned()),
             Err(error) => Some(error.code().to_owned()),
         });
         let evaluation = evaluation.and_then(|sample| sample.ok());
-        if self.config.evaluation_model.is_some() {
+        if self.config.evaluation_model.is_some() || native.is_some() {
             self.install_sensors(evaluation.as_ref().map_or_else(
                 || evaluation_sensors::transfer_sensors(wall_ms()).unwrap_or_default(),
                 |sample| sample.sensors.clone(),
@@ -1140,7 +1180,14 @@ impl Worker {
                 fixture.heartbeat(&mut report, &state.sensors, probed);
             }
             if let Some(lane) = self.training.as_ref().filter(|_| self.has_fusion_consent()) {
-                lane.heartbeat(&mut report, &state, &self.config, probed);
+                lane.heartbeat(
+                    &mut report,
+                    &state,
+                    &self.config,
+                    probed,
+                    evaluation.as_ref(),
+                    self.execution_fence.get().is_some(),
+                );
             }
             if let Some(model) = &self.config.evaluation_model {
                 if let Some((sample, runtime, lane)) = evaluation

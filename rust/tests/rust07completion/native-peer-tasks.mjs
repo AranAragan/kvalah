@@ -5,7 +5,7 @@ import path from 'node:path';
 import {once} from 'node:events';
 import {setTimeout as delay} from 'node:timers/promises';
 import {freePort,mockModel,tempDir} from '../../../test/helpers.mjs';
-import {freeDiscoveryPort,startNative} from './http-client.mjs';
+import {createFixtureHost,freeDiscoveryPort,startNative} from './http-client.mjs';
 
 const [exe,output]=process.argv.slice(2);
 const binary=await fs.realpath(exe);
@@ -40,7 +40,9 @@ async function profile(name,ollama){
   const lab=path.join(root,name),workspace=path.join(lab,'workspace'),data=path.join(lab,'data');
   await fs.mkdir(workspace,{recursive:true});
   await fs.writeFile(path.join(workspace,'test.txt'),'Fixture contents');
-  return {workspace,data,env:{OLLAMA_URL:ollama,KVALAH_LANG:'ru',KVALAH_PEER_BIND:'127.0.0.1',
+  // The original worker must stay fenced when the replacement is enrolled.
+  const authority=await createFixtureHost(lab);
+  return {workspace,data,authority,env:{KVALAH_LAB_AUTHORITY_DIR:authority,OLLAMA_URL:ollama,KVALAH_LANG:'ru',KVALAH_PEER_BIND:'127.0.0.1',
     KVALAH_DISCOVERY_PORT:String(discovery),KVALAH_DISCOVERY_TARGET:'127.255.255.255'}};
 }
 async function checked(api,route,payload){
@@ -80,6 +82,10 @@ try{
   assert.equal(workerModelCalls.length,1);
   const ownership=await fs.readFile(path.join(workerLab.data,'resource-ownership.json'),'utf8').then(JSON.parse);
   assert.equal(ownership.owner,'distributed_inference');
+  const workerFence=async()=>JSON.parse(await fs.readFile(path.join(workerLab.authority,'resource-ownership.json'),'utf8'));
+  const quarantined=await workerFence();
+  assert.equal(quarantined.owner,'distributed_inference');
+  assert.equal(quarantined.generation,ownership.generation);
   await host.stop();
   host=await startNative(binary,hostLab);
   const recovered=await checked(host.api,'/api/chats/get?id='+chat.id);
@@ -92,6 +98,7 @@ try{
   readyUpstream.listen(0,'127.0.0.1');
   await once(readyUpstream,'listening');
   const readyLab=await profile('ready-worker','http://127.0.0.1:'+readyUpstream.address().port);
+  assert.notEqual(readyLab.authority,workerLab.authority);
   worker=await startNative(binary,readyLab);
   const readyPort=await freePort();
   const ready=await checked(worker.api,'/api/devices/share',{enabled:true,port:readyPort,tasks:true,rpc:false});
@@ -99,7 +106,8 @@ try{
   await checked(host.api,'/api/devices/node',{id:ready.self.id,maxParallel:1});
   hold=false;
   const second=await host.turn({chatId:chat.id,text:'Повтори по новому запросу',agent:true});
-  assert.equal(second.at(-1).type,'done');
+  assert.equal(second.at(-1).type,'done',second.at(-1).code);
+  assert.deepEqual(await workerFence(),quarantined);
   const children=second.filter(e=>e.type==='tool_result').find(e=>e.result.tasks)?.result.tasks;
   assert.deepEqual(children?.map(t=>t.title),['first','second'],JSON.stringify(second));
   assert.ok(children.every(child=>child.report==='Child observation'));
@@ -108,7 +116,7 @@ try{
   assert.deepEqual(await fs.readFile(path.join(workerLab.data,'resource-ownership.json'),'utf8').then(JSON.parse),ownership);
   await fs.writeFile(output,JSON.stringify({status:'PASS',processes:[host.pid,worker.pid],backend:'Rust',
     active_child_cancelled:true,provider_socket_closed:true,queued_child_dispatched_after_cancel:false,
-    unconfirmed_worker_owner_retained:true,
+    unconfirmed_worker_owner_retained:true,original_host_fence_retained:true,
     restart_status:recovered.taskStatus,successful_subtask_order:children.map(child=>child.title),
     model_calls:workerModelCalls},null,2)+'\n');
   console.log('PASS native peer generation, ordered child tasks, cancellation and restart');

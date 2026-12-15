@@ -32,6 +32,7 @@ struct Materials {
     file: StreamLayout,
     data: DataRound,
     validation: Selection,
+    encoding: Option<Sha256Digest>,
     train_count: usize,
     from: TrainCursor,
     end_epoch: u64,
@@ -489,6 +490,17 @@ impl Coordinator {
             None
         };
         let tokenizer = base.spec.base.tokenizer_sha256;
+        let encoding = kvalah_fusion::dataset::encoding(&manifest)?;
+        if encoding.is_some()
+            && (manifest["tokenizer_contract"]["model"]["revision"] != base.spec.base.revision
+                || manifest["tokenizer_contract"]["model"]["files_digest"]
+                    != json!(base.spec.base.backbone_sha256))
+        {
+            return Err(err(
+                ErrorCode::TokenMismatch,
+                "training tokenizer does not belong to pinned backbone",
+            ));
+        }
         let cas = self.cas.clone();
         let mut parent = registry.open_checkpoint(&base).await?;
         let automatic = self.automatic_transport.load(Ordering::Acquire);
@@ -529,7 +541,7 @@ impl Coordinator {
                 dataset_sha256: pin,
                 step_caps,
             };
-            let data = round::plan(&planner, train_count, |start, count| {
+            let data = round::plan_encoded(&planner, train_count, encoding, |start, count| {
                 train_window(&manifest, start, count, read)
             })?
             .ok_or_else(|| {
@@ -556,6 +568,7 @@ impl Coordinator {
             file,
             data,
             validation,
+            encoding,
             train_count,
             from,
             end_epoch,
@@ -731,6 +744,9 @@ fn plan(tx: &Connection, coord: &Connection, m: &Materials, at: u64) -> Result<P
         "plan":{"rounds":m.request.rounds,"epochs":m.request.epochs,"tokens":0,"tokenBudget":m.request.token_budget,
             "adaptive":m.request.adaptive,"partition":m.request.partition,"sampling":"sequential","endEpoch":m.end_epoch},
         "tasks":tasks,"tokens":m.data.tokens,"position":m.data.position,"next":m.data.next,"weight":weight,"parent":cp.hash,"parentVersion":e.version});
+    if let Some(encoding) = m.encoding {
+        config["tokenizer_contract_sha256"] = json!(encoding);
+    }
     if let Some(previous) = &m.previous {
         for key in [
             "initialPosition",

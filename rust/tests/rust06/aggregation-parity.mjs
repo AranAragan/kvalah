@@ -139,6 +139,16 @@ function streamed() {
   assert.equal(rust.sha256,node.sha256);
   assert.equal(rust.reduction.frozen,frozen);
   cases.push({name:'masked-file',status:'PASS',sha256:rust.sha256,node_wall_ms:nodeWall,rust_wall_ms:rust.rust_wall_ms,io:rust.reduction.io});
+  // One exactly representable change of +1.0. The inclusive bound must
+  // admit equality, and multiplying the squared limit by four must be caught.
+  const unit = file('unit-delta.safetensors',encode({
+    [b]:weights([1.5,1,-1,.1]), [c]:weights([-.02,.25,.1,0])
+  }));
+  const edge = {...request,updates:[{...updates[2],file:unit}],min_devices:1,max_norm:1};
+  const exact = run({...edge,output:output('norm-at-limit')});
+  assert.equal(exact.status,'PASS',exact.message);
+  cases.push({name:'norm-at-limit',status:'PASS',sha256:exact.sha256});
+  rejects('norm-above-limit','UPDATE_NORM_LIMIT',{...edge,max_norm:0.75});
   rejects('wrong-frozen','FROZEN_A_CHANGED',{...request,frozen:'0'.repeat(64)});
   rejects('wrong-mask','INVALID_SCHEMA',{...request,updates:[{...updates[0],mask:[a]},...updates.slice(1)]});
   rejects('missing-contributor','INVALID_SCHEMA',{...request,updates:[updates[0]],min_devices:1});

@@ -6,8 +6,12 @@ use std::{
     process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
 };
 
+pub mod calendar;
 mod endpoint;
-pub use endpoint::PrivateListener;
+pub use endpoint::{
+    PrivateListener, SharedClientStream, SharedListener, SharedServerStream, connect_shared,
+    peer_pid,
+};
 pub mod credentials;
 mod filesystem;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};
@@ -15,10 +19,19 @@ pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
 mod activity;
 mod memory;
+#[cfg(target_os = "macos")]
+pub use activity::background_thermal_ready;
 pub use activity::{HostActivity, Observation, game_supported, host_activity};
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]
 mod job_guard;
+#[cfg(windows)]
+pub use job_guard::current_process_birth;
+#[cfg(all(windows, debug_assertions))]
+pub fn kernel_uptime_ms() -> u64 {
+    // SAFETY: this read-only Windows API takes no arguments or buffers.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
 mod listener_identity;
 #[cfg(windows)]
 pub use listener_identity::windows_process_generation;
@@ -163,9 +176,26 @@ impl OwnedProcess {
         #[cfg(windows)]
         {
             self.termination_stage = "wait_owned_job";
-            let status = child.wait()?;
-            self.child = None;
-            Ok(Some(status))
+            // The job wrapper's try_wait can consume its last completion packet.
+            // Poll the original process handle and require an empty outer job
+            // instead of waiting for another notification. A deadline is never
+            // evidence of termination. Retain the job on any failed observation.
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = self.try_wait()?
+                    && self.active_members()? == 0
+                {
+                    self.child = None;
+                    return Ok(Some(status));
+                }
+                if start.elapsed() >= std::time::Duration::from_secs(8) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owned job did not terminate",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 

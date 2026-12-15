@@ -11,8 +11,10 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub(crate) mod dispatch;
+mod local_model;
 use dispatch::{Attempt, Upstream};
 pub use dispatch::{DispatchEvidence, DispatchIntent};
+pub use local_model::LocalModelLimits;
 
 #[cfg(test)]
 #[path = "provider_deadline_tests.rs"]
@@ -49,6 +51,7 @@ pub struct Provider {
     client: reqwest::Client,
     headers: HeaderMap,
     peer: bool,
+    local_only: bool,
     local_address: Option<SocketAddrV4>,
 }
 
@@ -98,7 +101,7 @@ impl Provider {
         }
         let mut headers = HeaderMap::new();
         let peer = !config.peer_token.is_empty();
-        let local_address = if cfg!(windows) && !peer {
+        let local_address = if cfg!(any(windows, target_os = "macos")) && !peer {
             local_address(&url, config.kind)
         } else {
             None
@@ -158,6 +161,7 @@ impl Provider {
             client,
             headers,
             peer,
+            local_only: config.local_only,
             local_address,
         })
     }

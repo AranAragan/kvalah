@@ -8,6 +8,7 @@ pub mod inventory;
 pub mod lan;
 pub mod peer;
 pub mod peer_proxy;
+pub mod placement;
 pub mod pool;
 pub mod provider;
 pub mod routing;

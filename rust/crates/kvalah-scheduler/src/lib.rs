@@ -4,6 +4,8 @@ mod admission;
 mod network;
 mod placement;
 mod round;
+mod window;
+pub use window::{StepWindow, step_window};
 
 pub use admission::{
     Admission, Calibration, DeviceSnapshot, MemoryPressure, Requirement, Workload, admit,

@@ -1,11 +1,23 @@
-//! Workspace-scoped, deterministic Offload operations. No process or model runtime.
+//! Workspace-scoped deterministic operations and read-only local delegation.
 
+mod analysis_cache;
+#[cfg(test)]
+mod analysis_cache_tests;
+pub mod delegation;
 mod dependency_graph;
+pub mod egress;
 mod filter;
 mod intelligence;
+pub mod ipc;
+pub mod logic;
 mod operations;
+pub mod panel;
+pub mod queue;
 mod scope;
+pub mod semantic;
 mod syntax;
+mod timings;
+pub mod typed;
 
 use filter::SecretFilter;
 use scope::Scope;
@@ -19,6 +31,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub use analysis_cache::{AnalysisCacheStats, CacheStats};
 pub use dependency_graph::MAX_GRAPH_IMPORTS;
 pub use intelligence::MAX_INDEXED_FILES;
 pub use syntax::{AST_FILE_BYTES, AST_ITEM_LIMIT, AST_NODE_LIMIT};
@@ -125,13 +138,27 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Control {
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
+    timings: Option<Arc<timings::Timings>>,
 }
 
 impl Control {
     pub fn new(timeout: Duration) -> Self {
+        Self::bounded(timeout, Duration::from_millis(DEFAULT_TIMEOUT_MS))
+    }
+
+    fn bounded(timeout: Duration, limit: Duration) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + timeout.min(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
+            deadline: Instant::now() + timeout.min(limit),
+            timings: std::env::var("KVALAH_OFFLOAD_STAGE_TIMES")
+                .ok()
+                .filter(|s| matches!(s.as_str(), "1" | "serial"))
+                .map(|s| {
+                    Arc::new(timings::Timings {
+                        sequential: s == "serial",
+                        ..Default::default()
+                    })
+                }),
         }
     }
 
@@ -258,6 +285,7 @@ impl Request {
 pub struct Workspace {
     scope: Scope,
     filter: SecretFilter,
+    analysis_cache: Option<analysis_cache::AnalysisCache>,
 }
 
 impl Workspace {
@@ -266,7 +294,51 @@ impl Workspace {
         Ok(Self {
             scope: Scope::open(root)?,
             filter: SecretFilter::new(deny_patterns)?,
+            analysis_cache: None,
         })
+    }
+
+    /// Enable the memory-only AST and graph cache for this immutable grant.
+    pub fn open_with_analysis_cache(root: &Path, deny_patterns: &[String]) -> Result<Self> {
+        let mut workspace = Self::open(root, deny_patterns)?;
+        workspace.analysis_cache = Some(analysis_cache::AnalysisCache::new());
+        Ok(workspace)
+    }
+
+    pub fn analysis_cache_stats(&self) -> Option<AnalysisCacheStats> {
+        self.analysis_cache.as_ref().map(|cache| cache.stats())
+    }
+
+    pub fn clear_analysis_cache(&self) {
+        if let Some(cache) = &self.analysis_cache {
+            cache.clear();
+        }
+    }
+
+    /// The interactive panel always supplies a single explicit selector.
+    /// Never silently substitute an all-workspace walk for missing input.
+    pub fn panel_request(&self, args: Value) -> Result<Request> {
+        let r = Request::parse(args)?;
+        let path = match r.op {
+            Operation::Hash => r
+                .paths
+                .as_ref()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0].as_str()),
+            Operation::Outline | Operation::Deps => r.path.as_deref(),
+            _ => r.glob.as_deref(),
+        }
+        .ok_or(Error::InvalidArguments)?;
+        if path.is_empty()
+            || path.len() > 256
+            || path
+                .chars()
+                .any(|ch| ch.is_control() || "*?[]{}!\\".contains(ch))
+            || self.scope.normalize(path, &self.filter)? != path
+        {
+            return Err(Error::InvalidPath);
+        }
+        Ok(r)
     }
 
     pub fn execute(&self, request: Request, control: &Control) -> Result<Value> {
@@ -280,6 +352,16 @@ impl Workspace {
         result.insert("ms".into(), (start.elapsed().as_millis() as u64).into());
         Ok(Value::Object(result))
     }
+}
+
+/// Apply the same built-in secret patterns to an explicit paired prompt. These
+/// previews have no workspace grants, tool execution or attachment resolution.
+pub fn preview_prompt_allowed(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 512
+        && !text.contains(['<', '>', '[', ']'])
+        && !text.chars().any(|c| c.is_control() && c != '\n')
+        && SecretFilter::new(&[]).is_ok_and(|filter| !filter.contains_secret(text))
 }
 
 #[cfg(test)]

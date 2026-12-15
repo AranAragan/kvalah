@@ -33,15 +33,15 @@ jobs:
       release_sha: ${{ steps.version.outputs.release_sha }}
       license_kind: ${{ steps.version.outputs.license_kind }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: refs/tags/${{ env.TAG }}
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -64,7 +64,7 @@ jobs:
       - name: Package Compute audit
         if: contains(steps.version.outputs.version, 'compute.4.')
         run: node scripts/compute-v03/audit-archive.mjs audit/kvalah-compute-v0.3-audit.zip
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: contains(steps.version.outputs.version, 'compute.4.')
         with:
           name: dist-audit
@@ -77,7 +77,7 @@ jobs:
           zip -r "audit/kvalah-${TAG#v}-p0-audit.zip" \
             docs/compute/fusion/{P0_ACCEPTANCE.md,MAC_MEMORY_FIX_REPORT.md,MLX_CUDA_PARITY_REPORT.md,p0-evidence} \
             scripts/fusion-p0-replay.mjs compute/python/tests/check_expert_parity.py
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.version.outputs.version == '0.10.0-fusion.1.dev.6'
         with:
           name: dist-fusion-audit
@@ -88,10 +88,10 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.verify.outputs.release_sha }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -112,7 +112,7 @@ jobs:
             app="$(find "$unpacked" -type d -path '*/resources/app' -print -quit)"
             node scripts/verify-package-licenses.mjs "$app"
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-linux
           if-no-files-found: error
@@ -132,17 +132,17 @@ jobs:
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.verify.outputs.release_sha }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - name: Build and verify Developer ID signed, notarized macOS packages
         run: npm run dist:mac -- arm64 x64 --distribution
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-macos
           if-no-files-found: error
@@ -173,10 +173,10 @@ jobs:
       # Certificate subject CN; electron-updater accepts only updates signed by this publisher.
       KVALAH_WIN_PUBLISHER: ${{ vars.KVALAH_WIN_PUBLISHER }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.verify.outputs.release_sha }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -210,14 +210,14 @@ jobs:
         run: npx electron-builder --win dir --publish never
       - id: upload-unpacked
         if: steps.mode.outputs.mode == 'signpath'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: win-unpacked-unsigned
           path: release/win-unpacked/
           if-no-files-found: error
       - name: Sign kvalah.exe (SignPath)
         if: steps.mode.outputs.mode == 'signpath'
-        uses: SignPath/github-action-submit-signing-request@v3
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -236,14 +236,14 @@ jobs:
         run: npx electron-builder --win nsis zip --x64 --prepackaged signed/win-unpacked --publish never
       - id: upload-installer
         if: steps.mode.outputs.mode == 'signpath'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: win-installer-unsigned
           path: release/kvalah-*-win-x64-setup.exe
           if-no-files-found: error
       - name: Sign installer (SignPath)
         if: steps.mode.outputs.mode == 'signpath'
-        uses: SignPath/github-action-submit-signing-request@v3
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -297,7 +297,7 @@ jobs:
           if (!$app.WaitForExit(60000)) { $app.Kill(); throw 'Windows smoke timed out' }
           if ($app.ExitCode -ne 0) { throw "Windows smoke exited $($app.ExitCode)" }
           Get-Content -LiteralPath (Join-Path $env:KVALAH_TEST_ROOT 'smoke-result.json') -ErrorAction Stop
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-windows
           if-no-files-found: error
@@ -312,10 +312,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.verify.outputs.release_sha }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: dist-*
           path: dist
@@ -362,16 +362,16 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - name: Fill hashes into the Scoop and winget manifests

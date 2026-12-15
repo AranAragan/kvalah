@@ -8,6 +8,7 @@ mod enrollment;
 mod evaluation;
 mod lease;
 mod legacy_fusion;
+pub mod paired;
 pub mod peer;
 mod plan;
 mod profile_boundary;
@@ -119,6 +120,7 @@ pub struct Coordinator {
     evaluation_enabled: AtomicBool,
     training_enabled: AtomicBool,
     desktop_smoke_enabled: AtomicBool,
+    update_verifier: Arc<tokio::sync::Mutex<()>>,
     fusion_reducer: tokio::sync::Mutex<()>,
     fusion_planner: tokio::sync::Mutex<()>,
     legacy_fusion_enabled: AtomicBool,
@@ -182,6 +184,7 @@ impl Coordinator {
             evaluation_enabled: AtomicBool::new(false),
             training_enabled: AtomicBool::new(false),
             desktop_smoke_enabled: AtomicBool::new(false),
+            update_verifier: Arc::new(tokio::sync::Mutex::new(())),
             fusion_reducer: tokio::sync::Mutex::new(()),
             fusion_planner: tokio::sync::Mutex::new(()),
             legacy_fusion_enabled: AtomicBool::new(false),

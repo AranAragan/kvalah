@@ -46,6 +46,10 @@ def read_cmd(use_pending=True):
         emit({"type": "error", "code": "INVALID_SCHEMA", "message": "command must be a JSON object"})
         return None
 
+class Shutdown(BaseException):
+    """Terminal even when a backend catches ordinary operation errors."""
+
+
 class Stopped(Exception):
     pass
 
@@ -66,7 +70,7 @@ def wait_permit(cid, step):
             mx.clear_cache()
             continue
         if c == "shutdown":
-            raise Stopped("shutdown")
+            raise Shutdown()
         _pending.append(m) if c not in ("permit", "stop", "release_mlx_cache") else None
 
 def _atomic(path, data):
@@ -359,8 +363,18 @@ def tokenize(msg):
     wait_permit(msg.get("id"), 0)
     from .tokenize_rows import run
     with open(_safe_dir(msg["rows_path"]), encoding="utf8") as f:
-        rows = json.load(f)["rows"]
+        request = json.load(f)
+        rows = request["rows"]
     kw = {"default_system": str(msg["default_system"])[:2000]} if msg.get("default_system") else {}
+    if "tokenizer_identity" in request:
+        from .token_contract import reject
+        identity = request["tokenizer_identity"]
+        if not isinstance(identity, dict):
+            reject()
+        verified = verify_model(msg)
+        if identity.get("files_digest") != verified["files_digest"]:
+            reject()
+        kw["identity"] = identity
     res = run(_safe_dir(msg["model_dir"]), rows, int(msg["max_length"]), **kw)
     out = _safe_dir(msg["out_path"])
     _atomic(out, json.dumps(res, separators=(",", ":")).encode())
@@ -391,13 +405,22 @@ HANDLERS.update(fusion_compare=composed_operation,fusion_generate=composed_opera
 HANDLERS.update(fusion_memory_preflight=fusion_preflight)
 
 def main():
+    try:
+        _serve()
+    finally:
+        # EOF and shutdown both retire the process. Cleanup failures must
+        # propagate to the supervisor, never resume the pending command queue.
+        _pending.clear()
+        release_model()
+
+
+def _serve():
     while True:
         m = read_cmd()
         if m is None:
             continue
         c, cid = m.get("cmd"), m.get("id")
         if c == "shutdown":
-            release_model()
             return
         if c in ("permit", "stop"):
             continue
@@ -409,6 +432,9 @@ def main():
             if c in ("preflight","train","evaluate") and __package__+".fusion_runtime" in sys.modules:
                 sys.modules[__package__+".fusion_runtime"].release()
             emit({"type": "result", "id": cid, "data": h(m)})
+        except Shutdown:
+            emit({"type": "error", "id": cid, "code": "STOPPED", "message": "shutdown"})
+            return
         except Stopped as e:
             release_model()
             emit({"type": "error", "id": cid, "code": "STOPPED", "message": str(e)})

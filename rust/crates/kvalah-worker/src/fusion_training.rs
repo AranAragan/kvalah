@@ -1,6 +1,8 @@
 //! Managed Expert Training over the enrolled Coordinator connection. The numerical
 //! executor is the existing Python Sidecar; model selection and consent are local.
 mod delivery;
+mod native;
+use kvalah_protocol::dto::Backend;
 mod run;
 
 use crate::{Config, Result, State, Worker, failure, task::ARTIFACT_LIMIT, wire};
@@ -28,8 +30,23 @@ pub struct FusionModel {
     pub directory: PathBuf,
     pub files_digest: Sha256Digest,
     pub max_context: u16,
+    /// Explicit local evidence, never filled by a Coordinator.
+    #[serde(default)]
+    pub native: Option<native::Approved>,
 }
 
+impl FusionModel {
+    /// Check a local opt-in before persisting it. Repeated on Worker open.
+    pub fn verify_native_profile(&self) -> Result<()> {
+        if !(2..=256).contains(&self.max_context)
+            || !self.directory.is_absolute()
+            || !self.directory.is_dir()
+        {
+            return Err(invalid());
+        }
+        self.native.as_ref().ok_or_else(invalid)?.validate(self)
+    }
+}
 pub(super) struct Lane {
     pub model: FusionModel,
     instance: String,
@@ -59,8 +76,11 @@ impl Lane {
         {
             return Err(failure(
                 ErrorCode::SetupRequired,
-                "invalid managed CPU model configuration",
+                "invalid managed model configuration",
             ));
+        }
+        if let Some(n) = &input.native {
+            n.validate(input)?;
         }
         let mut random = wire::random::<16>()?;
         random[6] = random[6] & 15 | 64;
@@ -71,6 +91,7 @@ impl Lane {
                 directory: input.directory.clone(),
                 files_digest: input.files_digest,
                 max_context: input.max_context,
+                native: input.native.clone(),
             },
             instance: format!(
                 "{}-{}-{}-{}-{}",
@@ -83,7 +104,65 @@ impl Lane {
         })
     }
 
-    pub fn heartbeat(&self, report: &mut Value, state: &State, config: &Config, ready: bool) {
+    pub fn heartbeat(
+        &self,
+        report: &mut Value,
+        state: &State,
+        config: &Config,
+        ready: bool,
+        sample: Option<&crate::EvaluationSample>,
+        fenced: bool,
+    ) {
+        if let Some(native) = &self.model.native {
+            report["runtime_version"] = Value::Null;
+            let runtime = state
+                .runtime
+                .as_ref()
+                .filter(|r| ready && fenced && native.check_ready(r, config).is_ok());
+            report["capabilities"] =
+                json!({"backend":native.backend,"preflight_ok":false,"fusion_reliable_v1":false});
+            let (Some(r), Some(s)) = (runtime, sample) else {
+                return;
+            };
+            let Ok((ram, vram)) = native.demand() else {
+                return;
+            };
+            let Some(version) = r.evidence["runtime"]["sidecar"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+            else {
+                return;
+            };
+            report["runtime_version"] = json!(format!("kvalah-compute-sidecar/{version}"));
+            if s.admit(&config.policy, ram, vram).is_err() {
+                return;
+            }
+            let profile = &native.preflight["profile"];
+            report["capabilities"] = json!({"backend":native.backend,"preflight_ok":true,"fusion_reliable_v1":true,
+              "runtime":r.evidence["runtime"],"preflight_max_length":self.model.max_context,"runtime_version":report["runtime_version"],
+              "preflight_sha256":native.reviewed_profile_sha256,"preflight_recorded_at":native.preflight["recorded_at"],
+              "runtime_check":{"evidence":r.evidence,"app_version":config.app_version,"checked_at":r.checked_ms},
+              "variants":[{"profile_id":native.profile_id,"variant_id":profile["variant_id"],"files_digest":self.model.files_digest}],
+              "unified_memory":native.backend==Backend::Mlx});
+            if native.backend == Backend::Mlx {
+                report["capabilities"]["precision"] = json!(r.mlx_training_precision);
+            }
+            let m = &mut report["metrics"];
+            if let (Some(dst), Some(src)) = (
+                m.as_object_mut(),
+                s.metrics(&config.policy, crate::wall_ms()).as_object(),
+            ) {
+                dst.extend(src.clone());
+            }
+            m["fusion_opt_in"] = json!(1);
+            m["fusion_telemetry_version"] = json!(1);
+            m["fusion_masked_training"] = json!(1);
+            m["fusion_cache_bytes"] = json!(config.disk_available_bytes);
+            m["fusion_temp_limit"] = json!(config.policy.temp_limit_c);
+            // The Coordinator measures transit from the signed timestamp.
+            // The sender cannot observe the future receive time.
+            return;
+        }
         let runtime = state
             .runtime
             .as_ref()
@@ -140,6 +219,15 @@ impl Assignment {
     fn verify(w: &Worker, lane: &Lane, reply: Value) -> Result<Self> {
         let key = reply["public_key"].as_str().ok_or_else(invalid)?;
         let authority = PublicIdentity::from_spki_b64(key)?;
+        if lane.model.native.is_some()
+            && authority.digest()
+                != PublicIdentity::from_spki_b64(&w.link.coordinator_key)?.digest()
+        {
+            return Err(failure(
+                ErrorCode::BadSignature,
+                "training authority differs from enrollment",
+            ));
+        }
         let envelope = reply["task"].clone();
         let proof = verify_envelope(&bytes(&envelope)?, &authority)?;
         let f: Value = serde_json::from_slice(proof.canonical_payload()).map_err(|_| invalid())?;
@@ -162,7 +250,7 @@ impl Assignment {
             || f["format"] != "kvalah-expert-fusion/v1"
             || f["device"] != w.device().as_str()
             || f["worker_instance"] != lane.instance
-            || f["backend"] != BACKEND
+            || f["backend"] != lane.backend_name()
             || f["model_sha256"] != json!(lane.model.files_digest)
             || runtime.as_ref() != Some(&f["runtime_evidence"])
             || f["runtime_evidence"].is_null()
@@ -177,6 +265,9 @@ impl Assignment {
                 ErrorCode::ForbiddenScope,
                 "Fusion assignment differs from the approved Worker, runtime or model",
             ));
+        }
+        if let Some(n) = &lane.model.native {
+            n.validate_job(&f)?;
         }
         let layout = |kind| -> Result<StreamLayout> {
             artifact(
@@ -309,9 +400,27 @@ impl Worker {
             self.phase("PAUSED", None);
             return Ok(1000);
         }
-        let reply=self.remote.post(&format!("{BASE}/claim"),json!({"session_id":self.session()?,"consent":true,
-            "backend":BACKEND,"model_sha256":lane.model.files_digest,"available_bytes":self.available_transfer(),"worker_instance":lane.instance}),
-            &stop).await?;
+        let mut claim = json!({"session_id":self.session()?,"consent":true,
+            "backend":lane.backend_name(),"model_sha256":lane.model.files_digest,"available_bytes":self.available_transfer(),"worker_instance":lane.instance});
+        if let Some(n) = &lane.model.native {
+            n.check_ready(
+                self.state
+                    .lock()
+                    .unwrap()
+                    .runtime
+                    .as_ref()
+                    .ok_or_else(invalid)?,
+                &self.config,
+            )?;
+            let (ram, vram) = n.demand()?;
+            self.fresh_training_sample(n)?
+                .admit(&self.config.policy, ram, vram)?;
+            claim["native_training"] = n.binding();
+        }
+        let reply = self
+            .remote
+            .post(&format!("{BASE}/claim"), claim, &stop)
+            .await?;
         if reply["task"].is_null() {
             self.phase("IDLE", None);
             return Ok(1000);

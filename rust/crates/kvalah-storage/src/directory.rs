@@ -32,6 +32,10 @@ impl Directory {
         files::root(path).map(Self)
     }
 
+    pub fn try_clone(&self) -> Result<Self> {
+        self.0.try_clone().map(Self).map_err(io_error)
+    }
+
     pub fn identity(&self) -> Result<(u64, u64)> {
         use cap_fs_ext::MetadataExt;
         let metadata = self.0.dir_metadata().map_err(io_error)?;

@@ -11,6 +11,8 @@ const SPLITS: [&str; 3] = ["train", "validation", "test"];
 
 #[derive(Deserialize)]
 struct Shard {
+    #[serde(default)]
+    tokenizer_contract_sha256: Option<Sha256Digest>,
     dataset_id: String,
     revision: String,
     split: String,
@@ -30,6 +32,91 @@ struct Row {
 struct Reference {
     sha256: Sha256Digest,
     rows: usize,
+}
+
+/// Only legacy datasets may omit the binding entirely. The digest commits
+/// to encoding inputs, independently of the host running numerical training.
+pub fn encoding(manifest: &Value) -> Result<Option<Sha256Digest>> {
+    let invalid = || error(ErrorCode::TokenMismatch, "inconsistent tokenizer identity");
+    if !manifest.as_object().is_some_and(|x| {
+        x.contains_key("tokenizer_contract") || x.contains_key("tokenizer_contract_sha256")
+    }) {
+        return Ok(None);
+    }
+    let c = &manifest["tokenizer_contract"];
+    let digest = sha256(&canonical(c, MAX_PAYLOAD)?);
+    let supported = match c["version"].as_str() {
+        Some("kvalah-tokenization/1") => c["python"].is_object(),
+        Some("kvalah-tokenization/2") => {
+            let expected = match c["backend"].as_str() {
+                Some("mistral_common") if c["artifacts"]["tekken.json"].is_string() => {
+                    json!({"transformers":"5.24.1","mistral-common":"1.13.1","tiktoken":"0.14.0"})
+                }
+                Some("transformers_fast")
+                    if c["artifacts"]["tokenizer.json"].is_string()
+                        && c["artifacts"].as_object().is_some_and(|a| {
+                            !a.keys()
+                                .any(|k| k.ends_with(".model") || k == "tekken.json")
+                        }) =>
+                {
+                    json!({"transformers":"5.24.1","tokenizers":"0.23.3","Jinja2":"3.1.6"})
+                }
+                _ => return Err(invalid()),
+            };
+            c["packages"] == expected
+                && c.get("python").is_none()
+                && c["mask"] == "verified-assistant-prefix-v1"
+                && c["attention"] == "causal-unpadded"
+                && c["truncation"] == "reject-entire-row"
+                && c["bos_eos"] == "template-only"
+        }
+        _ => false,
+    };
+    if !supported
+        || manifest["tokenizer_contract_sha256"] != json!(digest)
+        || !matches!(
+            c["backend"].as_str(),
+            Some("mistral_common" | "transformers_fast")
+        )
+        || c["options"] != manifest["tokenizer_options"]
+        || c["max_length"] != manifest["max_length"]
+        || c["tokenizer_hash"] != manifest["tokenizer_hash"]
+        || c["chat_template_hash"] != manifest["chat_template_hash"]
+        || c["model"]["revision"]
+            .as_str()
+            .is_none_or(|x| x.len() != 40 || !x.bytes().all(|v| v.is_ascii_hexdigit()))
+        || serde_json::from_value::<Sha256Digest>(c["model"]["files_digest"].clone()).is_err()
+        || c["artifacts"].as_object().is_none_or(|a| {
+            a.is_empty()
+                || a.values()
+                    .any(|h| serde_json::from_value::<Sha256Digest>(h.clone()).is_err())
+        })
+        || !c["options"].is_object()
+        || !c["packages"].is_object()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(digest))
+}
+
+#[test]
+fn reject_encoding_drift() {
+    let h = "a".repeat(64);
+    let c = json!({"version":"kvalah-tokenization/1","max_length":64,"tokenizer_hash":h,"chat_template_hash":h,
+    "options":{},"artifacts":{"tekken.json":h},"model":{"revision":"b".repeat(40),"files_digest":h},"backend":"mistral_common","packages":{},"python":{}});
+    let digest = sha256(&canonical(&c, MAX_PAYLOAD).unwrap());
+    let mut m =
+        json!({"max_length":64,"tokenizer_hash":h,"chat_template_hash":h,"tokenizer_options":{}});
+    assert!(encoding(&m).unwrap().is_none());
+    m["tokenizer_contract"] = c;
+    assert!(encoding(&m).is_err());
+    m["tokenizer_contract_sha256"] = json!(digest);
+    assert_eq!(encoding(&m).unwrap(), Some(digest));
+    m["max_length"] = json!(65);
+    assert!(encoding(&m).is_err());
+    m["max_length"] = json!(64);
+    m["tokenizer_contract"]["backend"] = json!("transformers_fast");
+    assert!(encoding(&m).is_err());
 }
 
 pub struct Selection {
@@ -64,6 +151,7 @@ pub fn train_labeled_window(
             "Train window differs from the registered manifest",
         )
     };
+    let token_id = encoding(manifest)?;
     let stop = start.checked_add(count).ok_or_else(invalid)?;
     let list: Vec<Reference> =
         serde_json::from_value(manifest["shards"]["train"].clone()).map_err(|_| invalid())?;
@@ -77,7 +165,8 @@ pub fn train_labeled_window(
                 return Err(invalid());
             }
             let data: Shard = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-            if data.split != "train"
+            if data.tokenizer_contract_sha256 != token_id
+                || data.split != "train"
                 || data.index != index
                 || data.rows.len() != reference.rows
                 || data.dataset_id != manifest["dataset_id"]
@@ -150,6 +239,7 @@ fn scan(
     {
         return Err(invalid());
     }
+    let token_id = encoding(manifest)?;
     let context = manifest["max_length"]
         .as_u64()
         .filter(|n| (2..=8192).contains(n))
@@ -189,7 +279,8 @@ fn scan(
                 return Err(invalid());
             }
             let shard: Shard = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-            if shard.split != split
+            if shard.tokenizer_contract_sha256 != token_id
+                || shard.split != split
                 || shard.index != index
                 || manifest["dataset_id"] != shard.dataset_id
                 || manifest["revision"] != shard.revision

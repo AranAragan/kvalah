@@ -364,7 +364,7 @@ async fn an_ambiguous_400_mentioning_stream_options_never_retries_dispatch() {
     server.abort();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
 async fn bound_http_requires_the_connected_process_instance_before_dispatch() {
     use super::{LocalExecution, dispatch};

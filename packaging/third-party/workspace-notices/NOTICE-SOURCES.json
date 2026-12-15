@@ -106,6 +106,12 @@
       "upstream_notice_paths": []
     }
   },
+  "tree-sitter-typescript-0.23.2": {
+    "LICENSE": {
+      "git_blob_sha1": "aa9f858db5722d9576104726471b11cc0e31f131",
+      "origin": "https://github.com/tree-sitter/tree-sitter-typescript/blob/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE"
+    }
+  },
   "alloc-stdlib-0.2.4": {
     "LICENSE": {
       "git_blob_sha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15",

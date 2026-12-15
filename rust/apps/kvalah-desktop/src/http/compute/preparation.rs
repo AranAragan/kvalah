@@ -387,9 +387,8 @@ pub(super) async fn create_runtime(
         })();
         let elapsed = started.elapsed().as_millis() as u64;
         governor.account(moment(started), elapsed, 0, elapsed, 0, None);
-        let persisted = save_ledger(&context.path, &governor);
+        save_ledger(&context.path, &governor)?;
         ownership.quiesced().map_err(|_| unavailable())?;
-        persisted?;
         result
     })
     .await
@@ -440,11 +439,12 @@ pub(super) fn python_error(e: kvalah_python::Error) -> ApiError {
 
 pub(super) fn moment(monotonic: Instant) -> Moment {
     let wall_ms = clock();
+    let (day, minute) = kvalah_platform::calendar::local(wall_ms).unwrap_or((0, u16::MAX));
     Moment {
         wall_ms,
         monotonic_ms: monotonic.elapsed().as_millis() as u64,
-        day: (wall_ms / 86_400_000) as u32,
-        minute: ((wall_ms / 60_000) % 1440) as u16,
+        day,
+        minute,
     }
 }
 
@@ -463,19 +463,115 @@ pub(super) fn local_governor(
         .map_err(|_| invalid())?
         .unwrap_or_else(Ledger::default);
     let mut governor = Governor::new(policy, ledger).map_err(bridge_error)?;
+    governor
+        .bind_budget(Arc::new(crate::ownership::budget::Account(
+            app_path.to_owned(),
+            "desktop".into(),
+        )))
+        .map_err(bridge_error)?;
     governor.set_sensors(sensors);
     governor.pause_locally(paused);
     Ok(governor)
 }
 
+pub(super) fn offload_admission(
+    compute: &DesktopCompute,
+    app: &App,
+    prefs: &Preferences,
+) -> ApiResult<()> {
+    let policy = &prefs.policy;
+    if policy.strict_activity || policy.gpu_target_pct == 0 || policy.cpu_target_pct == 0 {
+        return Err(ApiError::blocked("RESOURCE_DENIED"));
+    }
+    // Offload uses a local inference provider. The default or unconfigured
+    // training variant does not select fixture sensors or require Python.
+    let fixture = compute.fixture_mode && prefs.setup.profile_id == TEST_PROFILE;
+    if !fixture {
+        super::host::require_game(policy)?;
+    }
+    let mut observer = compute
+        .offload_observer
+        .lock()
+        .map_err(|_| ApiError::internal())?;
+    if observer.is_none() {
+        *observer = Some((
+            Instant::now(),
+            local_governor(
+                &app.profile,
+                policy.clone(),
+                Sensors::default(),
+                prefs.participation.paused,
+            )?,
+        ));
+    }
+    let (started, governor) = observer.as_mut().ok_or_else(ApiError::internal)?;
+    governor
+        .synchronize_policy(policy.clone())
+        .map_err(bridge_error)?;
+    governor.pause_locally(prefs.participation.paused);
+    let (sample, source) = if fixture {
+        let sensors = compute
+            .fixture(app)?
+            .worker
+            .and_then(|worker| worker.sensors)
+            .unwrap_or_default();
+        (Ok(measured_for_job(sensors)), "fixture")
+    } else {
+        (platform_sensors(), platform_sensor_source())
+    };
+    if let Some(grant) = &compute.interactive {
+        let workspace = &app.offload.as_ref().ok_or_else(invalid)?.binding;
+        governor.set_sensors(sample?);
+        let decision = governor.interactive(
+            moment(*started),
+            &compute.local_session,
+            workspace,
+            kvalah_governor::interactive::Operation::InteractiveOffload,
+            grant,
+        );
+        return if decision.run {
+            Ok(())
+        } else {
+            Err(ApiError::blocked("RESOURCE_DENIED"))
+        };
+    }
+    admission(
+        governor,
+        *started,
+        Phase::Preflight,
+        sample,
+        source,
+        policy.ram_reserve_bytes(),
+    )
+}
+
 pub(super) fn save_ledger(app_path: &Path, governor: &Governor) -> ApiResult<()> {
-    Directory::open(app_path)
-        .map_err(bridge_error)?
-        .replace(
-            LEDGER,
-            &serde_json::to_vec(governor.ledger()).map_err(|_| ApiError::internal())?,
-        )
-        .map_err(bridge_error)
+    if governor.budget_fault() {
+        return Err(unavailable());
+    }
+    let dir = Directory::open(app_path).map_err(bridge_error)?;
+    let lock = dir.lock_file(".local-ledger-lock").map_err(bridge_error)?;
+    lock.lock().map_err(|_| unavailable())?;
+    let mut next = governor.ledger().clone();
+    if let Some(bytes) = dir.read(LEDGER, 4096).map_err(bridge_error)? {
+        let old: Ledger = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if old.day > next.day {
+            return Err(unavailable());
+        }
+        if old.day == next.day {
+            next.wall_ms = next.wall_ms.max(old.wall_ms);
+            next.cpu_ms = next.cpu_ms.max(old.cpu_ms);
+            next.gpu_ms = next.gpu_ms.max(old.gpu_ms);
+            next.bytes = next.bytes.max(old.bytes);
+            next.lan_bytes = next.lan_bytes.max(old.lan_bytes);
+            next.wan_bytes = next.wan_bytes.max(old.wan_bytes);
+        }
+    }
+    dir.replace(
+        LEDGER,
+        &serde_json::to_vec(&next).map_err(|_| ApiError::internal())?,
+    )
+    .map_err(bridge_error)
 }
 
 pub(super) fn verify_policy(governor: &mut Governor, when: Moment, phase: Phase) -> ApiResult<()> {
@@ -534,9 +630,11 @@ impl LocalContext {
 
     pub(super) fn for_background_setup(mut self) -> Self {
         // The connected Worker may briefly own the same lease for its runtime probe.
-        self.resource_wait = Duration::from_secs(5);
+        self.resource_wait = Self::LOCAL_HANDOFF;
         self
     }
+
+    const LOCAL_HANDOFF: Duration = Duration::from_secs(5);
 
     fn begin_local_work(
         &self,
@@ -558,8 +656,17 @@ impl LocalContext {
         };
         let started = Instant::now();
         let governor = admit(started)?;
-        let (lease, waited) =
-            take_preparation_lease(&self.path, workload, cancel, self.resource_wait)?;
+        // A connected Worker fences its claim poll as Training even between rounds.
+        // Wait only on the live lock, never on a retained durable owner. This happens
+        // before dispatch, so neither HTTP nor the evaluation, import or PEFT
+        // export is retried. No background Training permit is issued here.
+        let wait = if governed && matches!(workload, Workload::Evaluation | Workload::ModelLoading)
+        {
+            self.resource_wait.max(Self::LOCAL_HANDOFF)
+        } else {
+            self.resource_wait
+        };
+        let (lease, waited) = take_preparation_lease(&self.path, workload, cancel, wait)?;
         let (governor, started) = if waited && !cancel.is_cancelled() {
             // Load the latest ledger and sample again after the previous owner released.
             // Waiting for the resource does not count as active compute time.
@@ -606,23 +713,20 @@ impl LocalContext {
         self
     }
 
-    fn admit(&self, governor: &mut Governor, started: Instant, phase: Phase) -> ApiResult<()> {
-        let sample = self.sample();
-        let (decision, diagnostics) = apply_admission_sample(
+    pub(super) fn admit(
+        &self,
+        governor: &mut Governor,
+        started: Instant,
+        phase: Phase,
+    ) -> ApiResult<()> {
+        admission(
             governor,
-            moment(started),
+            started,
             phase,
-            sample,
+            self.sample(),
             self.sensor_source,
             self.policy.ram_reserve_bytes(),
-        );
-        if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
-            eprintln!(
-                "{}",
-                json!({"event":"preparation_admission","memory":diagnostics})
-            );
-        }
-        decision
+        )
     }
 
     pub fn config(&self, python: PathBuf) -> ApiResult<PythonConfig> {
@@ -711,6 +815,25 @@ fn platform_sensors() -> ApiResult<Sensors> {
         }
         Ok(sensors)
     }
+}
+
+fn admission(
+    governor: &mut Governor,
+    started: Instant,
+    phase: Phase,
+    sample: ApiResult<Sensors>,
+    source: &str,
+    reserve: u64,
+) -> ApiResult<()> {
+    let (decision, diagnostics) =
+        apply_admission_sample(governor, moment(started), phase, sample, source, reserve);
+    if std::env::var_os("KVALAH_ADMISSION_TRACE").is_some() {
+        eprintln!(
+            "{}",
+            json!({"event":"preparation_admission","memory":diagnostics})
+        );
+    }
+    decision
 }
 
 fn apply_admission_sample(
@@ -824,6 +947,37 @@ fn take_preparation_lease(
 
 #[cfg(test)]
 #[test]
+fn preparation_ledger_stale_checkpoint_never_refunds_or_clears_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("initial"));
+    let mut writer = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("second"));
+    writer.account(moment(Instant::now()), 40, 12, 10, 123, None);
+    save_ledger(dir.path(), &writer).unwrap_or_else(|_| panic!("persist"));
+    // A snapshot from a previous day can be rejected outright.
+    let _ = save_ledger(dir.path(), &initial);
+    let current = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("reopen"));
+    let l = current.ledger();
+    assert_eq!((l.wall_ms, l.cpu_ms, l.gpu_ms, l.bytes), (40, 10, 12, 123));
+    let stale = Governor::new(
+        Policy::default(),
+        Ledger {
+            day: l.day,
+            ..Ledger::default()
+        },
+    )
+    .unwrap();
+    save_ledger(dir.path(), &stale).unwrap_or_else(|_| panic!("same day"));
+    let latest = local_governor(dir.path(), Policy::default(), Sensors::default(), false)
+        .unwrap_or_else(|_| panic!("reload"));
+    let l = latest.ledger();
+    assert_eq!((l.wall_ms, l.cpu_ms, l.gpu_ms, l.bytes), (40, 10, 12, 123));
+}
+
+#[cfg(test)]
+#[test]
 fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
     let dir = tempfile::tempdir().unwrap();
     let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
@@ -862,11 +1016,60 @@ fn preparation_wait_does_not_replace_an_unconfirmed_owner() {
 #[cfg(test)]
 #[test]
 fn preparation_rechecks_governor_after_waiting_for_ownership() {
+    recheck_after_worker_poll(Workload::ModelLoading, false);
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_cancel_keeps_worker_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Lease::take(dir.path(), Workload::Training).unwrap();
+    let fence = dir.path().join("resource-ownership.json");
+    let saved = std::fs::read(&fence).unwrap();
+    let token = CancellationToken::new();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            take_preparation_lease(
+                dir.path(),
+                Workload::Evaluation,
+                &token,
+                LocalContext::LOCAL_HANDOFF,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        token.cancel();
+        let error = waiter.join().unwrap().err().unwrap();
+        assert_eq!(error.code, Some("STOPPED"));
+    });
+    assert_eq!(std::fs::read(fence).unwrap(), saved);
+    owner.quiesced().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_during_worker_poll_rechecks_memory() {
+    recheck_after_worker_poll(Workload::Evaluation, false);
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_peft_export_during_worker_poll_gets_next_generation() {
+    recheck_after_worker_poll(Workload::ModelLoading, true);
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_evaluation_during_worker_poll_gets_next_generation() {
+    recheck_after_worker_poll(Workload::Evaluation, true);
+}
+
+#[cfg(test)]
+fn recheck_after_worker_poll(request: Workload, enough: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();
-    let owner = Lease::take(dir.path(), Workload::ModelLoading).unwrap();
+    let owner = Lease::take(dir.path(), Workload::Training).unwrap();
     let (sampled, initial_sample) = mpsc::channel();
     let samples = Arc::new(AtomicUsize::new(0));
     let sampler_calls = samples.clone();
@@ -889,7 +1092,11 @@ fn preparation_rechecks_governor_after_waiting_for_ownership() {
                 sampled.send(()).unwrap();
             }
             Ok(Sensors {
-                ram_available_bytes: Some(if first { reserve + 1 } else { reserve - 1 }),
+                ram_available_bytes: Some(if first || enough {
+                    reserve + 1
+                } else {
+                    reserve - 1
+                }),
                 ram_observed_at: Some(moment(Instant::now()).wall_ms),
                 on_battery: Some(false),
                 ..Sensors::default()
@@ -899,23 +1106,45 @@ fn preparation_rechecks_governor_after_waiting_for_ownership() {
         test: true,
         paused: false,
         resource_wait: Duration::ZERO,
-    }
-    .for_background_setup();
+    };
+    let context = if request == Workload::ModelLoading && !enough {
+        context.for_background_setup()
+    } else {
+        context
+    };
 
     let result = std::thread::scope(|scope| {
-        let preparation = scope.spawn(|| {
-            context.begin_local_work(Workload::ModelLoading, true, &CancellationToken::new())
-        });
+        let preparation =
+            scope.spawn(|| context.begin_local_work(request, true, &CancellationToken::new()));
         initial_sample.recv_timeout(Duration::from_secs(3)).unwrap();
         // Keep ownership through the first polling interval after admission.
         std::thread::sleep(Duration::from_millis(125));
         owner.quiesced().unwrap();
         preparation.join().unwrap()
     });
-    let error = result
-        .err()
-        .expect("the changed memory sample must deny the work");
-    assert!(error.detail.unwrap().contains("LowMemory"));
+    if enough {
+        let (lease, _, _) =
+            result.unwrap_or_else(|e| panic!("expected local lease, got {:?}", e.code));
+        let fence: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("resource-ownership.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fence["generation"], 2);
+        assert_eq!(fence["owner"], serde_json::to_value(request).unwrap());
+        lease.quiesced().unwrap();
+    } else {
+        let error = result
+            .err()
+            .expect("the changed memory sample must deny the work");
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("LowMemory")),
+            "wrong rejection {:?}",
+            error.code
+        );
+    }
     assert_eq!(samples.load(Ordering::SeqCst), 2);
     // Admission denial after acquisition must return the lease normally.
     Lease::take(dir.path(), Workload::ModelLoading)
@@ -946,6 +1175,10 @@ pub(super) async fn run_local<T: Send + 'static>(
         let supervisor = match Supervisor::spawn(config) {
             Ok(s) => s,
             Err(e) => {
+                if governed {
+                    governor.settle_local_elapsed(moment(started));
+                    save_ledger(&context.path, &governor)?;
+                }
                 lease.quiesced().map_err(|_| unavailable())?;
                 return Err(python_error(e));
             }
@@ -962,18 +1195,12 @@ pub(super) async fn run_local<T: Send + 'static>(
                 json!({"ok":cleanup.is_ok()}),
             );
         }
-        cleanup.map_err(python_error)?;
         if governed {
-            let elapsed = started.elapsed().as_millis() as u64;
-            governor.account(moment(started), elapsed, 0, elapsed, 0, None);
+            governor.settle_local_elapsed(moment(started));
+            save_ledger(&context.path, &governor)?;
         }
-        let persisted = if governed {
-            save_ledger(&context.path, &governor)
-        } else {
-            Ok(())
-        };
+        cleanup.map_err(python_error)?;
         lease.quiesced().map_err(|_| unavailable())?;
-        persisted?;
         result
     })
     .await
