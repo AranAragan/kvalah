@@ -5,8 +5,14 @@ mod delivery;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
-const FIRST: &str = "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86";
-const LENGTH: usize = 8 * 76 * 896 * 2;
+const DESCRIPTORS: [&str; 2] = [
+    "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
+    "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200",
+];
+const WIDTHS: [u8; 2] = [76, 96];
+fn activation_bytes(shard: usize) -> usize {
+    8 * usize::from(WIDTHS[shard]) * 896 * 2
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
@@ -20,6 +26,8 @@ enum Profile {
         python: PathBuf,
         model: PathBuf,
         uuid: String,
+        #[serde(default)]
+        shard: usize,
     },
 }
 impl Profile {
@@ -30,7 +38,9 @@ impl Profile {
                 python,
                 model,
                 uuid,
+                shard,
             } if cfg!(windows)
+                && *shard < DESCRIPTORS.len()
                 && python.is_absolute()
                 && model.is_absolute()
                 && uuid.starts_with("GPU-") =>
@@ -57,9 +67,9 @@ struct Batch {
     masks: String,
 }
 impl Batch {
-    fn verify(&self) -> io::Result<()> {
-        if lab::digest(&serde_json::to_vec(self)?) != FIRST
-            || self.lengths.iter().max() != Some(&76)
+    fn verify(&self, shard: usize) -> io::Result<()> {
+        if lab::digest(&serde_json::to_vec(self)?) != *DESCRIPTORS.get(shard).ok_or_else(invalid)?
+            || self.lengths.iter().max() != WIDTHS.get(shard)
             || self.lengths.iter().any(|&v| v < 2)
             || self
                 .labels
@@ -112,12 +122,13 @@ pub(super) fn command(
         );
         return Ok(());
     }
-    let (python, model, uuid) = match cfg {
+    let (python, model, uuid, shard) = match cfg {
         Profile::Prefix {
             python,
             model,
             uuid,
-        } => (python, model, uuid),
+            shard,
+        } => (python, model, uuid, shard),
         Profile::Delivery { registration } => {
             if !args.is_empty() {
                 return Err(invalid());
@@ -150,7 +161,11 @@ pub(super) fn command(
             &model,
             "train",
             &uuid,
-            &["engine02-prefix".into(), "24".into(), "39017".into()],
+            &[
+                ["engine02-prefix", "engine02-prefix-1"][shard].into(),
+                "24".into(),
+                "39017".into(),
+            ],
         );
     }
     #[cfg(not(windows))]
@@ -193,12 +208,12 @@ pub(super) fn command(
     }
     recheck()?;
     let packet: Batch = serde_json::from_value(result["en_batch"].clone())?;
-    packet.verify()?;
+    packet.verify(shard)?;
     let data = d
-        .read("x02.bin", LENGTH as u64)
+        .read("x02.bin", activation_bytes(shard) as u64)
         .map_err(io::Error::other)?
         .ok_or_else(invalid)?;
-    if data.len() != LENGTH
+    if data.len() != activation_bytes(shard)
         || lab::digest(&data) != result["activation"].as_str().ok_or_else(invalid)?
     {
         return Err(invalid());

@@ -414,7 +414,9 @@ fn run_stage(
     let subset = plan
         .first()
         .and_then(|p| kvalah_coordinator::paired::engine01::tail::fingerprint(p));
-    let prefix = plan.first().is_some_and(|p| p == "engine02-prefix");
+    let prefix = plan
+        .first()
+        .is_some_and(|p| matches!(p.as_str(), "engine02-prefix" | "engine02-prefix-1"));
     if prefix && !cfg!(feature = "lab-engine") {
         return Err(invalid());
     }

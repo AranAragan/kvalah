@@ -13,7 +13,10 @@ const TOKENIZER: &str = "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e
 const REV: &str = "7ae557604adf67be50417f59c2c2f167def9a775";
 const LICENSE: &str = "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e";
 const ARTIFACTS: [&str; 4] = ["LICENSE", "manifest.json", "tail.safetensors", "x02.bin"];
-const SIZES: [u64; 4] = [11343, 11238, 391575856, LENGTH as u64];
+const WEIGHT_BYTES: u64 = 391_575_856;
+fn sizes(shard: usize) -> [u64; 4] {
+    [11343, 11238, WEIGHT_BYTES, activation_bytes(shard) as u64]
+}
 const CAP: u64 = 410 << 20;
 const FRAME: usize = 512 << 10;
 const VERSION: &str = "kvalah.en.delivery/2";
@@ -169,21 +172,21 @@ struct Grant {
     layouts: [String; 4],
     budget: u64,
 }
-fn contract() -> io::Result<String> {
+fn contract(shard: usize) -> io::Result<String> {
     Ok(lab::digest(&encode(
         &json!({"model":"Qwen/Qwen2.5-0.5B-Instruct","revision":REV,
      "config":"18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
      "subset":tail::FILE,"tensors":tail::MANIFEST,"cut":20,"weights":"BF16","input":"little-endian FP16 [8,n,896]",
      "positions":"0..length, right pad, causal, columns length-2 and length-1","supervised":16,
-     "dataset":DATASET,"descriptor":FIRST,"rights":"exactly four objects, read and verify only, no execution, no offline, no update",
+     "dataset":DATASET,"descriptor":DESCRIPTORS[shard],"rights":"exactly four objects, read and verify only, no execution, no offline, no update",
      "quota":CAP,"max_buffer":FRAME,"manifest":"safetensors/1","notice":NOTICE,"license":LICENSE,
      "steps":0,"batch":8,"rank":8,"alpha":16,"optimizer":"disabled","parent":null,
      "replay":"resume verified parts only","validator":"en-bf16/2"}),
     )?))
 }
 impl Prefix {
-    fn verify(&self) -> io::Result<()> {
-        self.packet.verify()?;
+    fn verify(&self, shard: usize) -> io::Result<()> {
+        self.packet.verify(shard)?;
         check(
             self.schema == "kvalah.prefix/2"
                 && self.dataset == DATASET
@@ -198,7 +201,8 @@ impl Prefix {
 }
 impl Grant {
     fn verify(&self, reg: &Registration, h: &Signed, hello: &Hello) -> io::Result<()> {
-        self.prefix.verify()?;
+        let shard = reg.slot - 1;
+        self.prefix.verify(shard)?;
         let clock = now()?;
         check(
             self.version == VERSION
@@ -214,16 +218,16 @@ impl Grant {
                 && hex(&self.job, 64)
                 && self.attempt == 1
                 && self.round == 0
-                && self.shard == 0
-                && self.contract == contract()?
+                && usize::from(self.shard) == shard
+                && self.contract == contract(shard)?
                 && hex(&self.source_commit, 40)
                 && hex(&self.producer_binary, 64)
-                && self.budget == SIZES.iter().sum::<u64>(),
+                && self.budget == sizes(shard).iter().sum::<u64>(),
         )?;
         let pins = [LICENSE, tail::MANIFEST, tail::FILE, &self.prefix.activation];
         for (i, l) in self.layout.iter().enumerate() {
             check(
-                l.bytes == SIZES[i]
+                l.bytes == sizes(shard)[i]
                     && l.chunk_bytes == AUTOMATIC_START_PART_BYTES
                     && l.sha256.to_string() == pins[i]
                     && l.digest().map_err(io::Error::other)?.to_string() == self.layouts[i],
@@ -341,7 +345,8 @@ impl Context<'_> {
         }
         if mode == "--engine-inspect" {
             let prefix: Prefix = serde_json::from_slice(&required(self.d, "prefix.json")?)?;
-            prefix.verify()?;
+            let shard = self.registration.slot - 1;
+            prefix.verify(shard)?;
             self.sign(&prefix)?;
             let mut weights = self.d.open_file(ARTIFACTS[2]).map_err(io::Error::other)?;
             verify_weights(&mut weights, &required(self.d, ARTIFACTS[1])?, || {
@@ -349,11 +354,14 @@ impl Context<'_> {
             })?;
             for (i, name) in ARTIFACTS.iter().enumerate() {
                 let mut file = self.d.open_file(name).map_err(io::Error::other)?;
-                let layout =
-                    StreamLayout::index_preferred(&mut file, SIZES[i], AUTOMATIC_START_PART_BYTES)
-                        .map_err(io::Error::other)?;
+                let layout = StreamLayout::index_preferred(
+                    &mut file,
+                    sizes(shard)[i],
+                    AUTOMATIC_START_PART_BYTES,
+                )
+                .map_err(io::Error::other)?;
                 check(
-                    layout.bytes == SIZES[i]
+                    layout.bytes == sizes(shard)[i]
                         && layout.sha256.to_string()
                             == [LICENSE, tail::MANIFEST, tail::FILE, &prefix.activation][i],
                 )?;
@@ -449,7 +457,7 @@ impl Context<'_> {
                 && verified
                     .received
                     .iter()
-                    .zip(SIZES)
+                    .zip(sizes(r.slot - 1))
                     .all(|(&n, max)| n <= max),
         )?;
         self.active(grant.deadline)?;
@@ -471,7 +479,8 @@ impl Context<'_> {
     fn grant(&self, h: &Signed, request: &Hello) -> io::Result<Grant> {
         self.active(request.expires)?;
         let prefix: Prefix = serde_json::from_slice(&required(self.d, "prefix.json")?)?;
-        prefix.verify()?;
+        let shard = self.registration.slot - 1;
+        prefix.verify(shard)?;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Origin {
@@ -484,9 +493,12 @@ impl Context<'_> {
         for (i, key) in ARTIFACTS.iter().enumerate() {
             let mut source = self.d.open_file(key).map_err(io::Error::other)?;
             self.active(request.expires)?;
-            let l =
-                StreamLayout::index_preferred(&mut source, SIZES[i], AUTOMATIC_START_PART_BYTES)
-                    .map_err(io::Error::other)?;
+            let l = StreamLayout::index_preferred(
+                &mut source,
+                sizes(shard)[i],
+                AUTOMATIC_START_PART_BYTES,
+            )
+            .map_err(io::Error::other)?;
             layouts.push(l.digest().map_err(io::Error::other)?.to_string());
             layout.push(l);
         }
@@ -508,14 +520,14 @@ impl Context<'_> {
             job: lab::digest(&nonce),
             attempt: 1,
             round: 0,
-            shard: 0,
-            contract: contract()?,
+            shard: shard as u8,
+            contract: contract(shard)?,
             source_commit: origin.commit,
             producer_binary: origin.binary,
             prefix,
             layout: layout.try_into().map_err(|_| invalid())?,
             layouts: layouts.try_into().map_err(|_| invalid())?,
-            budget: SIZES.iter().sum(),
+            budget: sizes(shard).iter().sum(),
         })
     }
     fn serve(&self, s: &mut Pair, g: &Grant, pin: &str) -> io::Result<()> {
@@ -672,7 +684,7 @@ impl Context<'_> {
                     let mut raw = Vec::new();
                     data.read_to_end(&mut raw)?;
                     check(
-                        raw.len() == LENGTH
+                        raw.len() == activation_bytes(self.registration.slot - 1)
                             && lab::digest(&raw) == g.prefix.activation
                             && raw.chunks_exact(2).all(|pair| {
                                 u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00
@@ -730,7 +742,7 @@ fn verify_weights(
     poll: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     use std::io::{Seek, SeekFrom};
-    check(lab::digest(manifest) == tail::MANIFEST && f.metadata()?.len() == SIZES[2])?;
+    check(lab::digest(manifest) == tail::MANIFEST && f.metadata()?.len() == WEIGHT_BYTES)?;
     let m: Value = serde_json::from_slice(manifest)?;
     tail::ranges(&m["tensors"], 391570176)?;
     let table = m["checksums"].as_object().ok_or_else(invalid)?;
@@ -763,5 +775,5 @@ fn verify_weights(
         }
         check(expected == &hex_digest(digest))?;
     }
-    check(f.stream_position()? == SIZES[2])
+    check(f.stream_position()? == WEIGHT_BYTES)
 }

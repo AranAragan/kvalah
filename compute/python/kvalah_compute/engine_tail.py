@@ -81,16 +81,19 @@ def checked_en02(pin):
 
 def export_en02():
     import os
-    indexes = en_data["schedule"][0][0]
+    shard = int(plan == "engine02-prefix-1")
+    indexes = en_data["schedule"][shard][0]
     check(len(indexes) == len(set(indexes)) == 8)
-    check(all(en_data["train"][i]["shard"] == 0 for i in indexes))
+    check(all(en_data["train"][i]["shard"] == shard for i in indexes))
     sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
     packet = dict(indices=indexes, lengths=list(map(len, sequences)),
                   labels=[rows[i][1] for i in indexes], masks=digest([rows[i] for i in indexes]))
-    check(digest(packet) == "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86")
+    pins02 = ("c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
+              "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200")
+    check(digest(packet) == pins02[shard])
     with xp.inference_mode():
         hidden = forward(None, batch(sequences), None)
-        check(hidden.is_cuda and hidden.shape == (8, 76, 896))
+        check(hidden.is_cuda and hidden.shape == (8, (76, 96)[shard], 896))
         buf = np.asarray(cpu(hidden), dtype="<f2")
     check(np.isfinite(buf).all())
     raw = buf.tobytes()
