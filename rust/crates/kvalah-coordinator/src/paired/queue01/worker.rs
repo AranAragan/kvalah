@@ -9,6 +9,7 @@ pub(super) fn execute(f: &Fleet<'_>, node: &mut dyn Node, g: &Grant) -> io::Resu
         check_answer(g, &receipt)?;
         return Ok(receipt);
     }
+    g.dispatchable(clock()?)?;
     let fence = format!("busy-{id}.json");
     ensure(
         read(f.dir, &fence)?.is_none(),
@@ -21,13 +22,23 @@ pub(super) fn execute(f: &Fleet<'_>, node: &mut dyn Node, g: &Grant) -> io::Resu
     )?;
     let begin = Instant::now();
     let start_ms = clock()?;
+    g.dispatchable(start_ms)?;
+    f.live()?;
     let result = node.call(json!({"op":"score","rows":g.rows,"input":g.input}))?;
     let receipt = json!({"operation":id,"parent":g.parent,"grant":digest(&json!(g))?,"result":result,
         "start_ms":start_ms,"end_ms":clock()?,"elapsed_us":begin.elapsed().as_micros()});
     check_answer(g, &receipt)?;
     publish_once(f.dir, &key, &receipt)?;
     f.live()?;
-    g.fresh(clock()?)?;
+    let end_ms = clock()?;
+    ensure(
+        end_ms >= start_ms
+            && receipt["end_ms"]
+                .as_u64()
+                .is_some_and(|v| v >= start_ms && v <= end_ms),
+        "clock rollback",
+    )?;
+    g.fresh(end_ms)?;
     Ok(receipt)
 }
 
@@ -88,7 +99,7 @@ pub fn serve(f: &Fleet<'_>, slot: usize, node: &mut dyn Node) -> io::Result<Valu
                 link.receive()? == json!({"go":g.operation}),
                 "missing dispatch",
             )?;
-            g.fresh(clock()?)?;
+            g.dispatchable(clock()?)?;
             if g.offline_ms != 0 {
                 let unplugged = Instant::now();
                 drop(link);

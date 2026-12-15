@@ -109,3 +109,16 @@ fn recovery_is_an_explicit_two_device_diagnostic() {
         assert!(j.validate().is_err());
     }
 }
+
+#[test]
+fn reserve_the_whole_offline_window_before_dispatch() {
+    let mut g = grant();
+    assert!(g.dispatchable(39_999).is_ok());
+    assert!(g.dispatchable(40_000).is_err());
+    g.offline_ms = OFFLINE;
+    assert!(g.dispatchable(34_999).is_ok());
+    assert!(g.dispatchable(35_000).is_err());
+    assert!(g.fresh(35_000).is_ok());
+    assert!(g.dispatchable(4_999).is_err());
+    assert!(g.dispatchable(u64::MAX).is_err());
+}

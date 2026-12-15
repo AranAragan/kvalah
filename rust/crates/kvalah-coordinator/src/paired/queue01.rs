@@ -146,6 +146,25 @@ impl Grant {
         )?;
         self.fresh(clock()?)
     }
+    // Delivery can use the remainder of a lease. A new dispatch also
+    // requires time for the bounded stage and teardown, before disconnect.
+    fn dispatchable(&self, now: u64) -> io::Result<()> {
+        self.fresh(now)?;
+        let reserve = if self.offline_ms == 0 {
+            25_000
+        } else {
+            OFFLINE
+        };
+        ensure(
+            now >= self.issued_ms.saturating_sub(5_000)
+                && now
+                    .saturating_sub(self.issued_ms)
+                    .saturating_add(5_000)
+                    .saturating_add(reserve)
+                    < self.lease_ms,
+            "insufficient time for another dispatch",
+        )
+    }
     fn fresh(&self, now: u64) -> io::Result<()> {
         // Cross-host clock skew can only shorten an autonomous window.
         ensure(
