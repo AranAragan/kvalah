@@ -49,6 +49,30 @@ pub(super) fn profile(root: &Path) -> Value {
 
 pub(super) fn status(value: &Value, running: bool, ru: bool) -> &'static str {
     let r = &value["report"];
+    if value["engine"]["guarded"] == true {
+        return if value["revoked"] == true {
+            [
+                "Stop requested, verify release",
+                "Запрошена остановка. Проверьте освобождение",
+            ]
+        } else {
+            [
+                "Lab permission unavailable",
+                "Лабораторный допуск недоступен",
+            ]
+        }[usize::from(ru)];
+    }
+    if value["engine"]["delivery"] == true {
+        return if r["state"] == "recorded" {
+            ["Local record saved", "Результат записан"]
+        } else if running {
+            ["In progress", "Выполняется"]
+        } else if r["state"] == "inspect" {
+            ["Check session", "Требуется сверка"]
+        } else {
+            ["Ready", "Готово"]
+        }[usize::from(ru)];
+    }
     let complete = r["state"] == "completed" && !running;
     let msg = if complete
         && r["result"]["passes"].as_array().is_some_and(|passes| {

@@ -28,3 +28,58 @@ directories named check-1 through check-5 under a separate test root, run
 `python scripts/lab/check_engine_authority.py NORMAL_EXE LAB_EXE SOURCE ROOT LOG`.
 This exercises the actual CLI and compares the underlying ledger and fence.
 Keep all configurations, test roots, evidence and artifacts outside Git.
+
+## Pull a single EN partition
+
+The source is Windows. The recipient has a fresh, isolated lab profile and no
+artifacts. Establish both local identities and participant pins before use.
+The closed enrollment is the externally tagged operation `en-delivery/2`
+with a local `registration` object. Its endpoint and worker address are private.
+It pins three distinct member fingerprints, the recipient slot (1 Windows,
+2 Apple), the coordinator role, a disk quota and the exact receiving binary
+digest. No path or executable name is chosen over the wire. The source has
+the license, manifest, BF16 subset, prefix metadata, origin provenance and
+corresponding FP16 activations. Keep those files private.
+
+For D1/D2 use `en-serve/2` on the source and `en-pull/2` on the recipient.
+After status checks, start `--engine-worker` on the Worker once and
+`--engine-deliver` on the source. The Worker connects out. An independently
+pinned pair of ECDSA identities signs the request, the grant bound to the
+TLS exporter via the request hash, and the final receipt. The coordinator
+checks the sent part ledger against the signed counts and returns the receipt
+digest. All bytes are private, including the signed grant with labels.
+The Worker validates the license, tensor manifest and 50 tensors, then the
+input length, digest and finite FP16 values. Authorization covers only these
+four objects. No training, optimizer, aggregation or disconnected GPU work
+is granted. An application-scoped cache does not prove OS-level isolation.
+
+For the opt-in fault test D3/D4 only, use separate Windows profiles,
+`recovery: true`, `en-resume-serve/2` and `en-resume-pull/2`. The source also has a
+second, separately pinned prefix and provenance. The same two commands now
+run bounded supervisors. A cut after a durable weight part and a second cut
+inside the next part must be followed by fresh children, connections, signed
+requests and grants. A fourth leg requests a distinct input. Unexpected
+exits require inspection. Do not delete locks or treat an interrupted
+transfer as a committed training contribution. D3/D4 requires compatible
+builds on both ends. The pre-recovery request schema is not accepted.
+
+The UI has its own disabled-by-default `lab-engine` feature. It asks Desktop
+for session status before showing lab reports. Saved local markers do not
+assert acceptance. Stop uses the existing bounded local revocation path.
+To disable, stop the session, verify the actual exit and pending ownership,
+then return to the standard builds and profile.
+
+From the Rust workspace, run these private ignored tests individually with
+authorized, absolute paths in the named environment variables. Keep these
+paths out of hosted CI. Neither test sends bytes to a remote machine.
+
+- Set `KVALAH_ENGINE02_APPROVED_SUBSET` to the approved BF16 subset directory.
+  Run `cargo test -p kvalah-desktop --locked --features lab-engine verified_tail_reopens_at_first_missing_part -- --ignored`.
+- Set `KVALAH_ENGINE02_RECOVERY_RECORDS` to the private source profile with
+  the first two signed requests and grants, anchored in the local registration.
+  Run `cargo test -p kvalah-desktop --locked --features lab-engine earlier_grant_cannot_cross_a_new_request -- --ignored`.
+
+Only use the lab paths with trusted devices of one operator. A receipt proves
+origin within this trust domain. It cannot attest remote hardware or prevent a
+privileged peer from copying hidden states. See the private evidence for the
+exact code revisions and physical coverage.
