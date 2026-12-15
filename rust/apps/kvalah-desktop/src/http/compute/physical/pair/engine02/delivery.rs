@@ -2,6 +2,8 @@
 //! are separate directory capabilities. No file name ever arrives from a peer.
 use super::*;
 mod supervisor;
+#[cfg(test)]
+mod tests;
 use kvalah_coordinator::paired::engine01::tail;
 use kvalah_storage::{StreamLayout, StreamStore, StreamTimings};
 use kvalah_transport::traffic::{AUTOMATIC_START_PART_BYTES, TrafficController};
@@ -28,6 +30,14 @@ fn check(ok: bool) -> io::Result<()> {
     } else {
         Err(io::Error::other("delivery contract denied"))
     }
+}
+fn finite_fp16(raw: &[u8]) -> bool {
+    let (values, tail) = raw.as_chunks::<2>();
+    !values.is_empty()
+        && tail.is_empty()
+        && values
+            .iter()
+            .all(|pair| u16::from_le_bytes(*pair) & 0x7c00 != 0x7c00)
 }
 fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
@@ -760,9 +770,7 @@ impl Context<'_> {
                     check(
                         raw.len() == activation_bytes(self.descriptor())
                             && lab::digest(&raw) == g.prefix.activation
-                            && raw.chunks_exact(2).all(|pair| {
-                                u16::from_le_bytes([pair[0], pair[1]]) & 0x7c00 != 0x7c00
-                            }),
+                            && finite_fp16(&raw),
                     )?;
                 }
                 _ => {}
