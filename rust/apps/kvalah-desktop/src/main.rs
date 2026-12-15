@@ -299,6 +299,8 @@ async fn main() -> io::Result<()> {
             || mode == "--engine-consent"
             || mode == "--engine-status"
             || mode == "--engine-prefix"
+            || mode == "--engine-deliver"
+            || mode == "--engine-inspect"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"
             || mode == "--pair-compute"

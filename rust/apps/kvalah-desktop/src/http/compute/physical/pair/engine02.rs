@@ -1,6 +1,7 @@
 //! Version 2 has a separate, closed enrollment. No reinterpretation of a
 //! historical Job, and no model paths, scripts or role selection on the wire.
 use super::*;
+mod delivery;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
@@ -10,6 +11,10 @@ const LENGTH: usize = 8 * 76 * 896 * 2;
 #[derive(Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
 enum Profile {
+    #[serde(rename = "en-delivery/2")]
+    Delivery {
+        registration: delivery::Registration,
+    },
     #[serde(rename = "en-prefix/2")]
     Prefix {
         python: PathBuf,
@@ -20,6 +25,7 @@ enum Profile {
 impl Profile {
     fn scope(&self) -> io::Result<&'static str> {
         match self {
+            Self::Delivery { registration } => registration.scope(),
             Self::Prefix {
                 python,
                 model,
@@ -106,11 +112,26 @@ pub(super) fn command(
         );
         return Ok(());
     }
-    let Profile::Prefix {
-        python,
-        model,
-        uuid,
-    } = cfg;
+    let (python, model, uuid) = match cfg {
+        Profile::Prefix {
+            python,
+            model,
+            uuid,
+        } => (python, model, uuid),
+        Profile::Delivery { registration } => {
+            if !args.is_empty() {
+                return Err(invalid());
+            }
+            return delivery::Context {
+                path,
+                d,
+                registration,
+                pin,
+                session,
+            }
+            .run(mode);
+        }
+    };
     #[cfg(windows)]
     if (mode == "--pair-compute" || mode == "--pair-guardian")
         && args.len() == 2

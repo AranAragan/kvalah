@@ -60,6 +60,21 @@ impl Pair {
             self.tx.load(Ordering::Relaxed),
         )
     }
+    /// One bounded data frame at the current aggregate automatic rate.
+    /// Control records never queue behind an entire object.
+    pub async fn data_frame(
+        &mut self,
+        traffic: &crate::traffic::TrafficController,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        if bytes.is_empty() || !traffic.is_automatic() {
+            return Err(invalid(()));
+        }
+        let count = traffic.frame_bytes().min(bytes.len());
+        traffic.send(count).await;
+        self.write_all(&bytes[..count])?;
+        Ok(count)
+    }
     /// A coordinator binds exactly one private interface. A worker dials out.
     pub fn open(
         endpoint: SocketAddrV4,
@@ -69,6 +84,23 @@ impl Pair {
         key: Vec<u8>,
         pin: &str,
     ) -> io::Result<Self> {
+        Self::open_guarded(endpoint, worker, rendezvous, certificate, key, pin, || {
+            Ok(())
+        })
+    }
+
+    /// The same pinned connection, with an owner check during connection
+    /// retries and finite I/O waits for worker-initiated lab transfers.
+    pub fn open_guarded(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        rendezvous: bool,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        guard: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        guard()?;
         if !endpoint.ip().is_private()
             || endpoint.port() < 1024
             || worker.is_some_and(|w| !w.is_private() || w == *endpoint.ip())
@@ -113,6 +145,7 @@ impl Pair {
                 let listener = TcpListener::bind(endpoint)?;
                 listener.set_nonblocking(true)?;
                 let sock = loop {
+                    guard()?;
                     if start.elapsed() > Duration::from_secs(150) {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
@@ -144,6 +177,7 @@ impl Pair {
                 ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
                     .map_err(invalid)?;
             let mut sock = loop {
+                guard()?;
                 match TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5)) {
                     Ok(s) => break meter(s)?,
                     Err(e) if start.elapsed() >= Duration::from_secs(90) => return Err(e),

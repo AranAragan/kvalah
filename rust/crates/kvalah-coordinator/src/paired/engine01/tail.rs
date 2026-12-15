@@ -35,7 +35,7 @@ fn metadata(root: &Path, name: &str, pin: &str) -> io::Result<Value> {
     )?;
     Ok(serde_json::from_slice(&raw)?)
 }
-fn ranges(h: &Value, bytes: u64) -> io::Result<()> {
+pub fn ranges(h: &Value, bytes: u64) -> io::Result<()> {
     let obj = h.as_object().ok_or_else(|| reject("missing tensors"))?;
     ensure(
         obj.len() == 51 && h["__metadata__"] == json!({"format":"pt","source":QWEN,"cut":"20"}),
