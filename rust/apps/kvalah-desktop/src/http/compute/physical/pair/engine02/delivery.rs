@@ -96,7 +96,6 @@ impl Registration {
                 && self.worker.is_private()
                 && self.worker != *self.endpoint.ip()
                 && (1..=2).contains(&self.slot)
-                && (!self.recovery || self.slot == 1)
                 && self
                     .members
                     .iter()
@@ -108,7 +107,8 @@ impl Registration {
                 && if self.coordinator {
                     cfg!(windows)
                 } else {
-                    (self.slot == 2) == cfg!(target_os = "macos")
+                    (self.slot == 1 && cfg!(windows))
+                        || (self.slot == 2 && cfg!(target_os = "macos"))
                 },
         )?;
         Ok(if self.coordinator {
@@ -244,7 +244,7 @@ impl Prefix {
 }
 impl Grant {
     fn verify(&self, reg: &Registration, h: &Signed, hello: &Hello) -> io::Result<()> {
-        let shard = if self.leg == 4 { 2 } else { reg.slot - 1 };
+        let shard = reg.slot - 1 + 2 * usize::from(self.leg == 4);
         self.prefix.verify(shard)?;
         let clock = now()?;
         check(

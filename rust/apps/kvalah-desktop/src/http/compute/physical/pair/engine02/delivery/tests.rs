@@ -187,3 +187,49 @@ fn earlier_grant_cannot_cross_a_new_request() {
         println!("expired signed control denied");
     }
 }
+
+#[test]
+#[cfg(windows)]
+#[ignore = "operator Mac enrollment from a real D2 attempt"]
+fn mac_recovery_uses_the_second_en_shard() {
+    let path = PathBuf::from(std::env::var_os("KVALAH_ENGINE02_MAC_RECORDS").unwrap());
+    assert!(path.is_absolute());
+    let d = Directory::open(&path).unwrap();
+    let Profile::Delivery {
+        registration: mut r,
+    } = serde_json::from_slice(&required(&d, "engine02.json").unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(r.coordinator && r.slot == 2 && !r.recovery);
+    r.recovery = true;
+    assert_eq!(r.scope().unwrap(), "en-resume-serve/2");
+    r.coordinator = false;
+    assert!(r.scope().is_err(), "Windows cannot enroll as Apple");
+    r.coordinator = true;
+    r.slot = 0;
+    assert!(r.scope().is_err());
+}
+
+#[test]
+#[ignore = "the six approved private Train descriptors"]
+fn real_packets_bound_to_slot_and_sequence() {
+    let path = PathBuf::from(std::env::var_os("KVALAH_ENGINE02_PACKETS").unwrap());
+    let packets: Vec<Vec<Batch>> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    for (slot, shard) in packets.iter().take(2).enumerate() {
+        for (batch, packet) in shard.iter().take(3).enumerate() {
+            let descriptor = slot + 2 * batch;
+            packet.verify(descriptor).unwrap();
+            assert!(packet.verify(descriptor ^ 1).is_err());
+            assert!(packet.verify((descriptor + 2) % 6).is_err());
+            let mut bad = serde_json::to_value(packet).unwrap();
+            bad["lengths"][0] = json!(1);
+            assert!(
+                serde_json::from_value::<Batch>(bad)
+                    .unwrap()
+                    .verify(descriptor)
+                    .is_err()
+            );
+        }
+    }
+}

@@ -22,11 +22,7 @@ impl Registration {
 }
 impl Context<'_> {
     pub(super) fn descriptor(&self) -> usize {
-        if self.leg == 4 {
-            2
-        } else {
-            self.registration.slot - 1
-        }
+        self.registration.slot - 1 + 2 * usize::from(self.leg == 4)
     }
     pub(super) fn label(&self, key: &str) -> String {
         if self.leg == 0 {

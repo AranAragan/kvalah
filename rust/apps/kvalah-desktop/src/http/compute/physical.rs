@@ -417,7 +417,12 @@ fn run_stage(
     let prefix = plan.first().is_some_and(|p| {
         matches!(
             p.as_str(),
-            "engine02-prefix" | "engine02-prefix-1" | "engine02-next"
+            "engine02-prefix"
+                | "engine02-prefix-1"
+                | "engine02-next"
+                | "engine02-next-1"
+                | "engine02-third"
+                | "engine02-third-1"
         )
     });
     if prefix && !cfg!(feature = "lab-engine") {
