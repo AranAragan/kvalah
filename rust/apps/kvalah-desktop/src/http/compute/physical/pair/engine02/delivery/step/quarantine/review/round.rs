@@ -410,6 +410,7 @@ mod tests {
             assert!(hex(EN[i], 64));
         }
     }
+    #[cfg(feature = "lab-engine")]
     #[test]
     #[ignore = "requires sealed local EN control and trust anchor"]
     fn a_signed_diagnostic_cannot_contribute_even_after_cold_reopen() {
