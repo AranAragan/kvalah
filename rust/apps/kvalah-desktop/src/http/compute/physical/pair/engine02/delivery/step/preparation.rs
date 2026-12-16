@@ -90,6 +90,40 @@ impl<'a> Channel<'a> {
     }
 }
 
+// The issuer can lead the recipient by a few seconds. Wait on the
+// authenticated connection, without a GPU or extending the signed expiry.
+fn ready(issued: u64, expires: u64, at: u64, waited: Duration) -> io::Result<bool> {
+    let ttl = expires.checked_sub(issued).ok_or_else(invalid)?;
+    check(
+        (56..=120).contains(&ttl)
+            && issued.saturating_sub(at) <= 5
+            && waited < Duration::from_secs(5)
+            && expires.saturating_sub(at) > 55,
+    )?;
+    Ok(at >= issued)
+}
+
+impl Channel<'_> {
+    pub(super) fn wait_for_issue(&self, job: &One, dir: &Directory) -> io::Result<()> {
+        let start = Instant::now();
+        let first = now()?;
+        loop {
+            (self.guard)()?;
+            let wall = now()?;
+            check(wall >= first)?;
+            if ready(job.issued, job.expires, wall, start.elapsed())? {
+                let record = json!({"assignment":self.code,"observed":first,"issued":job.issued,
+                    "ready":wall,"expires":job.expires,"wait_us":start.elapsed().as_micros()});
+                dir.create("issue-window.json", &encode(&record)?)
+                    .map_err(io::Error::other)?;
+                return (self.guard)();
+            }
+            self.tick(false)?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
 pub(super) fn remaining(elapsed: Duration) -> io::Result<Duration> {
     let time = Duration::from_secs(30)
         .checked_sub(elapsed)
@@ -100,6 +134,23 @@ pub(super) fn remaining(elapsed: Duration) -> io::Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_start_is_a_lower_bound_not_extra_ttl() {
+        // Captured MS/second boundary on a 120 s enrollment. No clock mutation.
+        let lock_ms = 1_797_450_994_383_u64;
+        let start = 1_797_450_995;
+        let end = 1_797_451_115;
+        assert_eq!(end - lock_ms / 1000, 121);
+        assert!(!ready(start, end, lock_ms / 1000, Duration::ZERO).unwrap());
+        assert!(ready(start, end, start, Duration::from_millis(617)).unwrap());
+        assert!(ready(start, end, start - 6, Duration::ZERO).is_err());
+        assert!(ready(start, end, start, Duration::from_secs(5)).is_err());
+        assert!(ready(start, end + 1, start, Duration::ZERO).is_err());
+        assert!(ready(start, end, end - 55, Duration::ZERO).is_err());
+        assert!(ready(start, end, end, Duration::ZERO).is_err());
+        assert!(ready(end, start, start, Duration::ZERO).is_err());
+    }
+
     #[test]
     fn preflight_cannot_extend_the_offline_window() {
         let late = Duration::from_millis(22227);

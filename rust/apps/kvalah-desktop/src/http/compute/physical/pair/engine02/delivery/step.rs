@@ -484,6 +484,7 @@ impl Policy {
             let channel = preparation::Channel::new(socket, &code, &guard);
             let offline = if let Some(spec) = &self.executor {
                 check(!self.issuer)?;
+                channel.wait_for_issue(&a, d)?;
                 quarantine::remote(&qa, &ctx, g, a.expires, spec, channel)?
             } else {
                 check(self.issuer)?;
