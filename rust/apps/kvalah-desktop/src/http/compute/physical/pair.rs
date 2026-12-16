@@ -80,6 +80,7 @@ pub(super) fn enabled(path: &Path) -> io::Result<()> {
     Ok(())
 }
 struct Stage {
+    verified_stage: Option<String>,
     process: Child,
     input: Option<ChildStdin>,
     reader: BufReader<ChildStdout>,
@@ -114,6 +115,7 @@ impl Stage {
             process,
             input: Some(input),
             reader,
+            verified_stage: None,
             key: None,
             session: Value::Null,
             seq: 0,
@@ -186,6 +188,9 @@ impl Stage {
         } else {
             self.log.write_all(&line)?;
         }
+        // Preserve the digest of the bytes actually verified. A round trip
+        // through a JSON number can change their representation.
+        self.verified_stage = Some(lab::digest(&raw));
         result["_sample"] = receipt;
         self.seq += 1;
         Ok(result)

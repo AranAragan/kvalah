@@ -46,6 +46,7 @@ struct Ticket {
     shard: usize,
     issued: u64,
     expires: u64,
+    window_ms: u64,
     steps: u8,
     apply: bool,
 }
@@ -193,7 +194,7 @@ impl JobState<'_> {
         check(finite_fp16(&data))?;
         poll()?;
         let permit = nonce()?;
-        let task = Ticket {
+        let mut task = Ticket {
             version: "kvalah.en.dispatch/1".into(),
             device: self.identity()?,
             scope: self.scope.into(),
@@ -206,25 +207,35 @@ impl JobState<'_> {
             shard,
             issued: now()?,
             expires: expiry,
+            window_ms: 30000u64.saturating_sub(anchor.elapsed().as_millis() as u64),
             steps: 1,
             apply: false,
         };
-        let signed = sign_device(self.keys, &task.device, self.remote, &task)?;
         let workspace =
             runtime::Workspace::stage(self.spec, &task, &manifest, &mut files[1], &data, &poll)?;
         poll()?;
+        let remaining = Duration::from_secs(30)
+            .checked_sub(anchor.elapsed())
+            .ok_or_else(invalid)?;
+        if remaining <= Duration::from_secs(8) {
+            workspace.finish()?;
+            return Err(invalid());
+        }
+        task.issued = now()?;
+        task.window_ms = remaining.as_millis() as u64;
+        let signed = sign_device(self.keys, &task.device, self.remote, &task)?;
         fresh(self.d, "dispatch.json", &signed)?;
-        let result = self.one(&task, &permit);
-        if result.is_err() {
+        let result = self.one(&task, &permit, remaining);
+        let dispatch = lab::digest(&encode(&signed)?);
+        if let Err(e) = self.settle(&task, &dispatch, result.is_ok(), workspace) {
             fresh(
                 self.d,
                 "reconcile.json",
                 &json!({"assignment":task.assignment,"state":"requires_reconciliation","applied":false}),
             )?;
+            return Err(e);
         }
-        // Only a verified, quiescent process may release its scratch copy.
         let mut output = result?;
-        workspace.finish()?;
         self.live()?;
         check(now()? < expiry)?;
         output["closed_at"] = json!(now()?);
@@ -236,7 +247,42 @@ impl JobState<'_> {
         );
         Ok(())
     }
-    fn one(&self, t: &Ticket, permit: &str) -> io::Result<Value> {
+    fn settle(
+        &self,
+        task: &Ticket,
+        dispatch: &str,
+        verified: bool,
+        workspace: runtime::Workspace,
+    ) -> io::Result<()> {
+        let _quiet = crate::ownership::lock_quiescent(self.d)?;
+        check(crate::ownership::retained_execution(self.path)?.is_none())?;
+        #[cfg(windows)]
+        let proof = {
+            let value: Value = serde_json::from_slice(&required(self.d, "drained.json")?)?;
+            check(
+                value["dispatch"] == dispatch
+                    && value["tree_empty"] == true
+                    && (!verified || value["root_success"] == true),
+            )?;
+            value
+        };
+        #[cfg(not(windows))]
+        let proof = {
+            check(verified)?;
+            json!({"dispatch":dispatch,"root_success":true})
+        };
+        workspace.finish()?;
+        let terminal = sign_device(
+            self.keys,
+            &task.device,
+            self.remote,
+            &json!({
+            "version":"kvalah.en.terminal/1","assignment":task.assignment,"profile":self.pin,"generation":task.generation,
+            "closed_at":now()?,"proof":proof,"numerics":verified,"applied":false}),
+        )?;
+        fresh(self.d, "terminal.json", &terminal)
+    }
+    fn one(&self, t: &Ticket, permit: &str, remaining: Duration) -> io::Result<Value> {
         let started = Instant::now();
         let mut stage = Stage::spawn(self.path, "train", 24)?;
         let writer = stage.input.as_mut().ok_or_else(invalid)?;
@@ -249,8 +295,8 @@ impl JobState<'_> {
         self.live()?;
         let mut verified = verify_result(t, &output, self.remote)?;
         verified["elapsed_us"] = json!(started.elapsed().as_micros());
-        verified["stage"] = json!(lab::digest(&encode(&output["_sample"])?));
-        check(started.elapsed() < Duration::from_secs(30) && now()? + 20 < t.expires)?;
+        verified["stage"] = json!(stage.verified_stage.take().ok_or_else(invalid)?);
+        check(started.elapsed() < remaining && now()? + 20 < t.expires)?;
         Ok(verified)
     }
 }
@@ -328,7 +374,16 @@ pub(in super::super::super) fn compute(
     )?;
     #[cfg(windows)]
     if mode == "--pair-guardian" {
-        return windows::guardian(path, "train", 24);
+        let dispatch = lab::digest(&required(d, "dispatch.json")?);
+        let success = windows::guardian_outcome(path, "train", 24)?;
+        let _quiet = crate::ownership::lock_quiescent(d)?;
+        check(crate::ownership::retained_execution(path)?.is_none())?;
+        fresh(
+            d,
+            "drained.json",
+            &json!({"dispatch":dispatch,"root_success":success,"at":now()?,"tree_empty":true}),
+        )?;
+        return check(success);
     }
     check(mode == "--pair-compute")?;
     #[cfg(windows)]
@@ -357,6 +412,7 @@ pub(in super::super::super) fn compute(
             && t.profile == pin
             && t.generation == session.generation
             && t.executor == spec.runtime_digest
+            && (8000..=30000).contains(&t.window_ms)
             && t.steps == 1
             && !t.apply
             && t.consumed_by == lab::digest(&secret)
@@ -372,6 +428,10 @@ pub(in super::super::super) fn compute(
     t.input.verify(t.shard)?;
     let deadline = now()?;
     let start = Instant::now();
+    let remaining_ms = t
+        .window_ms
+        .saturating_sub((deadline.saturating_sub(t.issued) + 1) * 1000);
+    check(remaining_ms >= 5000)?;
     fresh(
         d,
         "consumed.json",
@@ -400,7 +460,7 @@ pub(in super::super::super) fn compute(
     monitor.one_shot = Some(Box::new(move || {
         let at = now()?;
         check(
-            start.elapsed() < Duration::from_secs(27)
+            start.elapsed() < Duration::from_millis(remaining_ms.saturating_sub(2000))
                 && at >= deadline
                 && at + 20 < t.expires
                 && lab::check(&own, &pin, scope, false)?.generation == session.generation,

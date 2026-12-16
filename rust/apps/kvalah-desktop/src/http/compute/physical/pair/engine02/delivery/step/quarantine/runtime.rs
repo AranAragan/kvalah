@@ -90,7 +90,7 @@ fn runtime_pin(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<St
             check(files.len() + pending.len() < 6000)?;
         }
     }
-    check(files.len() == 4644)?;
+    check(matches!(files.len(), 4644 | 4647))?;
     let mut h = Sha256::new();
     let mut buf = vec![0; 1 << 20];
     for (i, (k, p)) in files.into_iter().enumerate() {
@@ -143,8 +143,11 @@ impl Spec {
                     .and_then(|s| s.strip_prefix("Kvalah.NE02."))
                     .is_some_and(|s| hex(s, 32))
                 && self.sid_hash.as_ref().is_some_and(|x| hex(x, 64))
-                && self.runtime_digest
-                    == "acb7b904f1f6040afd9afecaf6e04960c9a8f215671c1b80af1ff822b9677ae5",
+                && matches!(
+                    self.runtime_digest.as_str(),
+                    "acb7b904f1f6040afd9afecaf6e04960c9a8f215671c1b80af1ff822b9677ae5"
+                        | "0b4a3f0c7270066721ca9c2e6952476a4c3e8db86db92fd1308a77bb5ad6926a"
+                ),
         )?;
         #[cfg(target_os = "macos")]
         check(
