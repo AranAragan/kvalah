@@ -26,6 +26,7 @@ pub(super) struct InFlight {
 pub(in super::super) struct Trace {
     start: Instant,
     wall: u64,
+    pub(super) part_high_us: Cell<u64>,
     stage: Cell<&'static str>,
     auth: Cell<u128>,
     events: RefCell<Vec<(&'static str, u128)>>,
@@ -38,12 +39,21 @@ impl Trace {
         Ok(Self {
             start: Instant::now(),
             wall: now()?,
+            part_high_us: Cell::new(0),
             stage: Cell::new("admission"),
             auth: Cell::new(0),
             events: RefCell::new(Vec::new()),
             until: Cell::new(None),
             dials: RefCell::default(),
             in_flight: Cell::new(None),
+        })
+    }
+    pub(super) fn phase_name(&self) -> &'static str {
+        self.stage.get()
+    }
+    pub(super) fn monotonic_left(&self) -> u64 {
+        self.until.get().map_or(0, |end| {
+            end.saturating_duration_since(Instant::now()).as_secs()
         })
     }
     pub(super) fn elapsed(&self) -> u128 {
@@ -155,6 +165,7 @@ impl Context<'_> {
             self.save("terminal.json",&json!({"pid":std::process::id(),"leg":self.leg,"batch":self.batch,
             "at":now()?,"elapsed_us":self.trace.elapsed(),"authority_us":self.trace.auth_us(),
             "events":*self.trace.events.borrow(),"stage":self.trace.stage.get(),"success":result.is_ok(),
+            "part_high_us":self.trace.part_high_us.get(),
             "tcp":*self.trace.dials.borrow(),"in_flight":self.trace.in_flight.get(),
             "io_kind":kind,"os_code":error.and_then(io::Error::raw_os_error),"gpu_requested":false}))?;
         }
@@ -173,20 +184,6 @@ impl Context<'_> {
             || self.active(self.session.expires),
             |s| self.trace.transport(s),
         )
-    }
-    pub(super) fn rotate(&self, g: &Grant, pin: &str, i: usize, index: usize) -> io::Result<()> {
-        let remaining = g.layout[i].bytes - index as u64 * AUTOMATIC_START_PART_BYTES
-            + g.layout[i + 1..].iter().map(|l| l.bytes).sum::<u64>();
-        self.trace.phase("renewal_boundary");
-        self.save(
-            "renew.json",
-            &json!({"deadline":g.deadline,"grant":pin,"object":i,"index":index,
-            "remaining":remaining,"at":now()?,"pid":std::process::id(),"batch":self.batch}),
-        )?;
-        Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "lease checkpoint",
-        ))
     }
 }
 

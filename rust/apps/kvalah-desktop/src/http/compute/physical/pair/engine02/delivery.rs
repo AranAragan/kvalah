@@ -3,6 +3,7 @@
 use super::*;
 mod observation;
 mod reconcile;
+mod renewal;
 mod supervisor;
 pub(super) use observation::Trace;
 // The hosted workspace runs with --include-ignored. Private replay inputs
@@ -569,10 +570,12 @@ impl Context<'_> {
         let mut sent = None;
         let receipt: Signed = if r.coordinator {
             send(&mut socket, &signed)?;
-            sent = Some(self.serve(&mut socket, &grant, &pin)?);
+            let result = self.serve(&mut socket, &grant, &pin);
+            sent = Some(self.transfer_result(&grant, &pin, result)?);
             recv(&mut socket)?
         } else {
-            let ready = self.download(&mut socket, &grant, &pin, start)?;
+            let result = self.download(&mut socket, &grant, &pin, start);
+            let ready = self.transfer_result(&grant, &pin, result)?;
             self.sign(&ready)?
         };
         self.trace.event("receipt");
@@ -727,6 +730,7 @@ impl Context<'_> {
         let mut reused = g.layout.each_ref().map(|l| l.parts.len());
         self.trace.event("serve");
         let pacer = TrafficController::automatic();
+        self.trace.part_high_us.set(self.previous_cost()?);
         let runtime = tokio::runtime::Handle::current();
         let mut billed = 0u64;
         let mut log = self
@@ -741,6 +745,7 @@ impl Context<'_> {
                 .open_file(&self.source_name(ARTIFACTS[i]))
                 .map_err(io::Error::other)?;
             let mut last = None;
+            let mut pending: Option<Instant> = None;
             loop {
                 self.trace.in_flight.set(None);
                 self.trace.phase("pull");
@@ -748,6 +753,15 @@ impl Context<'_> {
                 let pull: Pull = recv(s)?;
                 self.active(g.deadline)?;
                 check(pull.grant == pin && pull.object == i)?;
+                // The next authenticated pull follows the receiver's durable barrier.
+                if let Some(start) = pending.take() {
+                    self.trace.part_high_us.set(
+                        self.trace
+                            .part_high_us
+                            .get()
+                            .max(start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)),
+                    );
+                }
                 let Some(index) = pull.index else { break };
                 check(index < l.parts.len() && last.is_none_or(|n| index > n))?;
                 self.cut(i, index, 0)?;
@@ -757,8 +771,14 @@ impl Context<'_> {
                     + g.layout[i + 1..].iter().map(|l| l.bytes).sum::<u64>();
                 let left = g.deadline.saturating_sub(now()?);
                 let estimate = remaining.div_ceil(pacer.rate_bytes_s().max(1));
+                let at_risk = self.part_at_risk(left, l.parts[index].bytes, pacer.rate_bytes_s());
+                if at_risk && !self.registration.recovery {
+                    self.trace.phase("insufficient_read_window");
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 if self.registration.recovery
-                    && ((self.leg == 3 && i == 2 && index == 2)
+                    && (at_risk
+                        || (self.leg == 3 && i == 2 && index == 2)
                         || (left <= 25 && estimate + 10 >= left))
                 {
                     self.trace.phase("renewal_negotiation");
@@ -772,6 +792,7 @@ impl Context<'_> {
                 }
                 self.trace.phase("read_part");
                 let read = Instant::now();
+                pending = Some(read);
                 let bytes = l.read_part(&mut f, index).map_err(io::Error::other)?;
                 let read_us = read.elapsed().as_micros();
                 billed = billed.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
@@ -842,6 +863,8 @@ impl Context<'_> {
                         report = Instant::now();
                     }
                 }
+                self.trace.in_flight.set(None);
+                self.trace.phase("range_log");
                 writeln!(
                     log,
                     "{}",

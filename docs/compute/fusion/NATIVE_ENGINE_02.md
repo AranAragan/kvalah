@@ -103,3 +103,30 @@ Only use the lab paths with trusted devices of one operator. A receipt proves
 origin within this trust domain. It cannot attest remote hardware or prevent a
 privileged peer from copying hidden states. See the private evidence for the
 exact code revisions and physical coverage.
+
+### Interrupted weight bodies
+
+The v2.1 supervisor can spend one of the existing nine attempts on a
+transport interruption inside a non-final weight part after the two planned
+cuts. Each side must have a definite failed child exit, a matching terminal
+record, a single-use checkpoint, no competing decision, a free delivery lock
+and a valid grant. A new authenticated session must reference the preceding
+grant. An incomplete receipt, an unconfirmed exit or a missing marker stops
+the chain. The feature remains off by default. Keep the profile for
+reconciliation after any uncertain result.
+
+Before a new part, the sender considers the time through the following pull
+in this chain, the automatic rate and the shorter of the wall and monotonic
+windows. This estimate cannot guarantee network availability. It can only
+yield a lease earlier. The terminal record includes bounded TCP attempts
+(elapsed microseconds, dial microseconds, error kind and OS code). In-flight
+counters are lower bounds at completed writes or reads. Check the receiver
+ledger to establish durable bytes. Neither a checkpoint nor delivery
+authorizes computation.
+
+For the private offline negative test only, set KVALAH_ENGINE02_INTERRUPTED
+to an isolated source profile with the original v2.1 fourth-leg data ACK
+timeout after a third-leg renewal. Run
+`cargo test --locked -p kvalah-desktop --features lab-engine interrupted_weight_witness -- --ignored`
+from rust. The test replays the boundary in temporary storage. It never
+resumes the original session.

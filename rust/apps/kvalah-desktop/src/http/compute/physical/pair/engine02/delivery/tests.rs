@@ -225,6 +225,8 @@ fn mac_recovery_uses_the_second_en_shard() {
 fn real_packets_bound_to_slot_and_sequence() {
     let path = PathBuf::from(std::env::var_os("KVALAH_ENGINE02_PACKETS").unwrap());
     let packets: Vec<Vec<Batch>> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(packets.len(), 2);
+    assert!(packets.iter().all(|slot| slot.len() == 3));
     for (slot, shard) in packets.iter().take(2).enumerate() {
         for (batch, packet) in shard.iter().take(3).enumerate() {
             let descriptor = slot + 2 * batch;

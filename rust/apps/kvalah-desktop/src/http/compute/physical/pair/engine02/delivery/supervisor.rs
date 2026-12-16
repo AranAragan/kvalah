@@ -101,6 +101,15 @@ impl Context<'_> {
         let opened: Value =
             serde_json::from_slice(&required(self.d, &self.label("opening.json"))?)?;
         check(opened["pid"] == id && opened["batch"] == self.batch)?;
+        let terminal: Value =
+            serde_json::from_slice(&required(self.d, &self.label("terminal.json"))?)?;
+        check(
+            terminal["pid"] == id
+                && terminal["leg"] == self.leg
+                && terminal["batch"] == self.batch
+                && terminal["success"] == success
+                && terminal["gpu_requested"] == false,
+        )?;
         let key = if self.leg < 3 {
             "break.json"
         } else if success {
@@ -108,6 +117,21 @@ impl Context<'_> {
         } else {
             "renew.json"
         };
+        for name in [
+            "break.json",
+            "finished.json",
+            "renew.json",
+            "delivered.json",
+        ] {
+            if name != key && !(name == "delivered.json" && success && self.leg >= 3) {
+                check(
+                    self.d
+                        .read(&self.label(name), FRAME as u64)
+                        .map_err(io::Error::other)?
+                        .is_none(),
+                )?;
+            }
+        }
         let raw = required(self.d, &self.label(key))?;
         let m: Value = serde_json::from_slice(&raw)?;
         check(m["pid"] == id && m["batch"] == self.batch)?;
@@ -144,6 +168,7 @@ impl Context<'_> {
                             .as_u64()
                             .is_some_and(|x| x > 0 && x <= grant.budget),
                 )?;
+                self.check_renewal(&grant, &m, &raw, &terminal)?;
                 "renew"
             }
             _ => {
