@@ -1,6 +1,7 @@
 //! A second, independently enrolled profile is necessary even to request
 //! the one-step quarantine assignment. A Ready is evidence, never authority.
 use super::*;
+mod preparation;
 pub(in super::super) mod quarantine;
 const REQUEST: &str = "kvalah.en.step-request/1";
 const ONE: &str = "kvalah.en.step/1";
@@ -360,11 +361,11 @@ impl Policy {
         active()?;
         let review = self.reference.is_some() || self.executor.is_some();
         let request_version = if review {
-            "kvalah.en.step-request/2"
+            "kvalah.en.step-request/3"
         } else {
             REQUEST
         };
-        let version = if review { "kvalah.en.step/2" } else { ONE };
+        let version = if review { "kvalah.en.step/3" } else { ONE };
         let request: Signed = if self.issuer {
             recv(&mut socket)?
         } else {
@@ -470,17 +471,27 @@ impl Policy {
         } else {
             send(&mut socket, &code)?;
         }
-        drop(socket);
-        let offline = Instant::now();
         active()?;
         if review {
             check(a.terms["apply"] == false && a.terms["count"] == 1)?;
-            if let Some(spec) = &self.executor {
+            let guard = || {
+                active()?;
+                check(
+                    now()?.saturating_add(50) < a.expires
+                        && anchor.elapsed() < Duration::from_secs(ttl - 50),
+                )
+            };
+            let channel = preparation::Channel::new(socket, &code, &guard);
+            let offline = if let Some(spec) = &self.executor {
                 check(!self.issuer)?;
-                quarantine::remote(&qa, &ctx, g, a.expires, spec, offline)?;
-            }
+                quarantine::remote(&qa, &ctx, g, a.expires, spec, channel)?
+            } else {
+                check(self.issuer)?;
+                channel.await_worker()?
+            };
             return quarantine::review::exchange(&qa, &ctx, &q, &a, &code, offline);
         }
+        drop(socket);
         // Earlier enrollments never acquire execution rights retroactively.
         d.create(
             "pending.json",

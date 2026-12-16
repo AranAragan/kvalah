@@ -106,7 +106,9 @@ impl Control {
         let signed = sign_device(d, &state.identity()?, false, &body)?;
         state.live()?;
         fresh(d, "assigned.json", &signed)?;
-        state.dispatch(input, self.shard, files, now + 120, Instant::now())
+        state
+            .dispatch(input, self.shard, files, now + 120, None)
+            .map(|_| ())
     }
 }
 pub(super) fn remote(
@@ -115,8 +117,8 @@ pub(super) fn remote(
     g: Grant,
     deadline: u64,
     spec: &Spec,
-    offline: Instant,
-) -> io::Result<()> {
+    channel: preparation::Channel<'_>,
+) -> io::Result<Instant> {
     qa.check()?;
     check(!qa.config.issuer && ctx.registration.slot == qa.config.slot)?;
     let store = StreamStore::open_staging(&ctx.path.join("cache"), ctx.registration.quota)
@@ -134,7 +136,7 @@ pub(super) fn remote(
         remote: true,
     };
     check(state.session.generation == qa.session.generation)?;
-    state.dispatch(g.prefix, qa.config.slot - 1, files, deadline, offline)
+    state.dispatch(g.prefix, qa.config.slot - 1, files, deadline, Some(channel))
 }
 
 struct JobState<'a> {
@@ -165,8 +167,10 @@ impl JobState<'_> {
         shard: usize,
         mut files: [File; 3],
         deadline: u64,
-        anchor: Instant,
-    ) -> io::Result<()> {
+        channel: Option<preparation::Channel<'_>>,
+    ) -> io::Result<Instant> {
+        check(channel.is_some() == self.remote)?;
+        let anchor = Instant::now();
         let lock = self.d.lock_file("pair.lock").map_err(io::Error::other)?;
         lock.try_lock().map_err(io::Error::other)?;
         let expiry = deadline.min(self.session.expires);
@@ -180,6 +184,9 @@ impl JobState<'_> {
         )?;
         let poll = || {
             self.live()?;
+            if let Some(link) = &channel {
+                link.tick(false)?;
+            }
             check(
                 now()? >= start
                     && now()? + 50 < expiry
@@ -190,11 +197,13 @@ impl JobState<'_> {
         self.spec
             .verify(&poll)
             .map_err(|e| io::Error::other(format!("runtime preflight: {e}")))?;
+        let runtime_us = anchor.elapsed().as_micros();
         let manifest = checked_read(&mut files[0], 11238, tail::MANIFEST)?;
         verify_weights(&mut files[1], &manifest, poll)?;
         let data = checked_read(&mut files[2], activation_bytes(shard), &input.activation)?;
         check(finite_fp16(&data))?;
         poll()?;
+        let verified_us = anchor.elapsed().as_micros();
         let permit = nonce()?;
         let mut task = Ticket {
             version: "kvalah.en.dispatch/1".into(),
@@ -215,18 +224,41 @@ impl JobState<'_> {
         };
         let workspace =
             runtime::Workspace::stage(self.spec, &task, &manifest, &mut files[1], &data, &poll)?;
-        poll()?;
-        let remaining = Duration::from_secs(30)
-            .checked_sub(anchor.elapsed())
-            .ok_or_else(invalid)?;
-        if remaining <= Duration::from_secs(8) {
-            workspace.finish()?;
-            return Err(invalid());
-        }
-        task.issued = now()?;
-        task.window_ms = remaining.as_millis() as u64;
-        let signed = sign_device(self.keys, &task.device, self.remote, &task)?;
-        fresh(self.d, "dispatch.json", &signed)?;
+        let staged_us = anchor.elapsed().as_micros();
+        // No process was spawned yet. A failed handshake must never issue a
+        // dispatch or leave this pre-launch scratch directory in use.
+        let last_check = poll();
+        let launch = (|| -> io::Result<(Instant, Duration, Signed)> {
+            last_check?;
+            let offline = match channel {
+                Some(link) => link.disconnect()?,
+                None => anchor,
+            };
+            self.live()?;
+            task.issued = now()?;
+            check(task.issued >= start && task.issued.saturating_add(50) < expiry)?;
+            fresh(
+                self.d,
+                "prepared-step.json",
+                &json!({
+                    "assignment":task.assignment,"runtime_us":runtime_us,
+                    "verified_us":verified_us,"staged_us":staged_us,
+                    "connected_preparation":self.remote,"elapsed_us":anchor.elapsed().as_micros()
+                }),
+            )?;
+            let remaining = preparation::remaining(offline.elapsed())?;
+            task.window_ms = remaining.as_millis() as u64;
+            let signed = sign_device(self.keys, &task.device, self.remote, &task)?;
+            fresh(self.d, "dispatch.json", &signed)?;
+            Ok((offline, remaining, signed))
+        })();
+        let (offline, remaining, signed) = match launch {
+            Ok(x) => x,
+            Err(e) => {
+                workspace.finish()?;
+                return Err(e);
+            }
+        };
         let result = self.one(&task, &permit, remaining);
         let dispatch = lab::digest(&encode(&signed)?);
         if let Err(e) = self.settle(&task, &dispatch, result.is_ok(), workspace) {
@@ -247,7 +279,7 @@ impl JobState<'_> {
             "{}",
             json!({"state":"quarantined","assignment":task.assignment,"steps":1,"applied":false})
         );
-        Ok(())
+        Ok(offline)
     }
     fn settle(
         &self,
