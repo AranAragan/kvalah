@@ -180,16 +180,7 @@ fn package(ctx: &Context<'_>, qa: &Bound<'_>) -> io::Result<(Grant, String, Stri
             && ready.grant == pin
             && ready.binding == h.binding
             && ready.checked == g.layouts
-            && ready
-                .received
-                .iter()
-                .zip(sizes(r.slot - 1))
-                .all(|(&n, max)| n <= max)
-            && ready
-                .reused
-                .iter()
-                .zip(&g.layout)
-                .all(|(&n, l)| n <= l.parts.len())
+            && ready.valid_amounts(&g)
             && ready.tensors == 50
             && ready.generation == h.session
             && ready.complete >= g.issued.saturating_sub(5)

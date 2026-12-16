@@ -371,6 +371,28 @@ struct Ready {
     complete: u64,
 }
 
+impl Ready {
+    // A re-opened receipt has no live sender counters. The only short part is
+    // the last one. It is either newly received or among the verified reuses.
+    fn valid_amounts(&self, grant: &Grant) -> bool {
+        grant.layout.iter().enumerate().all(|(i, layout)| {
+            let reused = self.reused[i];
+            let received = self.received[i];
+            if layout.validate().is_err()
+                || reused > layout.parts.len()
+                || received > layout.bytes
+                || (grant.leg <= 1 && reused != 0)
+            {
+                return false;
+            }
+            let fresh = layout.parts.len() - reused;
+            let n = layout.chunk_bytes;
+            // A validated layout bounds both products by the object plus one part.
+            received.checked_add(reused as u64 * n) == Some(layout.bytes)
+                || received == fresh as u64 * n
+        })
+    }
+}
 impl Context<'_> {
     fn active(&self, until: u64) -> io::Result<()> {
         self.timed_admission(until)
@@ -673,11 +695,7 @@ impl Context<'_> {
                 && verified.checked == grant.layouts
                 && verified.complete <= grant.deadline
                 && verified.complete >= grant.issued.saturating_sub(5)
-                && verified
-                    .received
-                    .iter()
-                    .zip(sizes(self.descriptor()))
-                    .all(|(&n, max)| n <= max),
+                && verified.valid_amounts(&grant),
         )?;
         self.active(grant.deadline)?;
         self.save("delivered.json", &receipt)?;
