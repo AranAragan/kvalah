@@ -78,10 +78,46 @@ Inspect exit.json, outcome.json and terminal.json for each leg before
 considering recovery. Never manually clear state or reuse an ambiguous
 profile. The completion record concerns three deliveries only.
 
-The process-local automatic bucket is exclusive to one source profile
-per authority during an active transfer. Concurrent two-peer distribution
-is not approved. Echo timing on the drained TLS stream is separate from
-the data ACK and disk barriers. It is not independent Control telemetry.
+The signed request must explicitly select `kvalah.en.window/1`. Every
+binary record binds the grant, object, part and offset. A cumulative
+receipt releases credit at each 32 KiB boundary, including the final short
+block. At most 128 KiB of unacknowledged body data are outstanding. Each
+next pull also acknowledges the previous durable part. Recovery relies on
+the receiver's verified ledger. In-band probes continue during pacing
+pauses and are subject to stream ordering. Independent Control latency
+still requires separate observation.
+
+For the D6 experiment only, both local source profiles opt into
+`tandem: true` in the registration, leave recovery disabled and require
+fresh `en-dual-serve/2` consent. Invoke
+`kvalah-desktop SLOT1 --engine-deliver SLOT2` with absolute profile paths.
+A single process retains the host lane through the scoped join. Its two
+senders share one automatic budget and separate feedback paths. Stop is
+per profile. Leave this experiment disabled pending physical verification.
+
+### Quarantine admission
+
+The `en-delivery/2` contract still permits exactly zero steps. After
+a completed delivery, the separate `en-step/1` profile references the
+locally enrolled delivery profile and its configuration digest. It requires
+its own registration, role, binary pins, authority and unexpired consent
+(`en-step-issue/1` on the source, `en-step-quarantine/1` on the recipient).
+The same local participant must own both profiles. Private keys stay in
+the original protected store. Use `--engine-inspect` for offline validation.
+The existing delivery and worker entry points can only exchange a signed
+one-step assignment for the original parent in quarantine. A durable
+reservation prevents reissue after ambiguous termination. The final gate
+denies GPU dispatch because an isolated executor with verified Stop is
+unavailable. The assignment ACK does not apply an update. Preserve a
+pending reservation for reconciliation.
+
+Native optimizer acceptance requires the gradient and a recomputed chain
+of B and both moments. The local four-step fit sends temporary evidence
+through the private IPC channel. The signed journal holds the digests.
+Legacy multi-host native fits have no authorization to transport those
+additional gradients and fail before GPU dispatch. NumPy control jobs
+retain the previous path. Public tests use only repository text for
+framing. Keep operator traces and signed probes outside Git and CI.
 
 The UI has its own disabled-by-default `lab-engine` feature. It asks Desktop
 for session status before showing lab reports. Saved local markers do not

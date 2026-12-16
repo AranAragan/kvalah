@@ -174,6 +174,10 @@ impl Context<'_> {
         result
     }
     pub(super) fn connect(&self) -> io::Result<Pair> {
+        self.connect_checked(|| Ok(()))
+    }
+    pub(super) fn connect_checked(&self, extra: impl Fn() -> io::Result<()>) -> io::Result<Pair> {
+        extra()?;
         let r = &self.registration;
         let leaf = required(self.d, "leaf.der")?;
         check(lab::digest(&leaf) == r.local())?;
@@ -183,7 +187,10 @@ impl Context<'_> {
             leaf,
             required(self.d, "key.der")?,
             r.peer(),
-            || self.active(self.session.expires),
+            || {
+                extra()?;
+                self.active(self.session.expires)
+            },
             |s| self.trace.transport(s),
         )
     }

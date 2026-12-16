@@ -4,6 +4,7 @@ use super::*;
 mod observation;
 mod reconcile;
 mod renewal;
+pub(super) mod step;
 mod supervisor;
 pub(super) use observation::Trace;
 // The hosted workspace runs with --include-ignored. Private replay inputs
@@ -131,6 +132,10 @@ impl Registration {
             self.pull_scope()
         })
     }
+    pub(super) fn local_identity(&self, d: &Directory) -> io::Result<()> {
+        self.scope()?;
+        check(self.local() == lab::digest(&required(d, "leaf.der")?))
+    }
     fn local(&self) -> &str {
         &self.members[if self.coordinator { 0 } else { self.slot }]
     }
@@ -236,16 +241,17 @@ struct Grant {
     budget: u64,
 }
 fn contract(shard: usize) -> io::Result<String> {
-    Ok(lab::digest(&encode(
-        &json!({"model":"Qwen/Qwen2.5-0.5B-Instruct","revision":REV,
+    Ok(lab::digest(&encode(&read_terms(shard))?))
+}
+fn read_terms(shard: usize) -> Value {
+    json!({"model":"Qwen/Qwen2.5-0.5B-Instruct","revision":REV,
      "config":"18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
      "subset":tail::FILE,"tensors":tail::MANIFEST,"cut":20,"weights":"BF16","input":"little-endian FP16 [8,n,896]",
      "positions":"0..length, right pad, causal, columns length-2 and length-1","supervised":16,
      "dataset":DATASET,"descriptor":DESCRIPTORS[shard],"rights":"exactly four objects, read and verify only, no execution, no offline, no update",
      "quota":CAP,"max_buffer":FRAME,"manifest":"safetensors/1","notice":NOTICE,"license":LICENSE,
      "steps":0,"batch":8,"rank":8,"alpha":16,"optimizer":"disabled","parent":null,
-     "replay":"resume verified parts only","validator":"en-bf16/2"}),
-    )?))
+     "replay":"resume verified parts only","validator":"en-bf16/2"})
 }
 impl Prefix {
     fn verify(&self, shard: usize) -> io::Result<()> {
@@ -413,6 +419,7 @@ impl Context<'_> {
             return Err(invalid());
         };
         let pin = lab::digest(&cfg);
+        registration.local_identity(&d)?;
         let session = lab::check(path, &pin, registration.scope()?, false)?;
         let a = &self.registration;
         let b = &registration;

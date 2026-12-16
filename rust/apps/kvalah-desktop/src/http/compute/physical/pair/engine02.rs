@@ -30,6 +30,8 @@ fn activation_bytes(shard: usize) -> usize {
 #[derive(Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
 enum Profile {
+    #[serde(rename = "en-step/1")]
+    Step { policy: delivery::step::Policy },
     #[serde(rename = "en-delivery/2")]
     Delivery {
         registration: delivery::Registration,
@@ -49,6 +51,7 @@ impl Profile {
     fn scope(&self) -> io::Result<&'static str> {
         match self {
             Self::Delivery { registration } => registration.scope(),
+            Self::Step { policy } => policy.scope(),
             Self::Prefix {
                 python,
                 model,
@@ -122,6 +125,13 @@ pub(super) fn command(
     }
     let cfg: Profile = serde_json::from_slice(raw)?;
     let scope = cfg.scope()?;
+    if mode != "--engine-stop" {
+        match &cfg {
+            Profile::Delivery { registration } => registration.local_identity(d)?,
+            Profile::Step { policy } => policy.identity(d)?,
+            Profile::Prefix { .. } => {}
+        }
+    }
     let pin = lab::digest(raw);
     if mode == "--engine-consent" {
         return lab::enroll(path, &pin, scope, args);
@@ -142,6 +152,10 @@ pub(super) fn command(
         return Ok(());
     }
     let (python, model, uuid, shard) = match cfg {
+        Profile::Step { policy } if args.is_empty() => {
+            return policy.run(path, d, pin, session, mode);
+        }
+        Profile::Step { .. } => return Err(invalid()),
         Profile::Prefix {
             python,
             model,
