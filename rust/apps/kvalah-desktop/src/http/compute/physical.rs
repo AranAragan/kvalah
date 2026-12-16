@@ -66,6 +66,7 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 }
 
 struct Monitor {
+    one_shot: Option<Box<dyn Fn() -> io::Result<()>>>,
     started: Instant,
     governor: Governor,
     #[cfg(windows)]
@@ -93,6 +94,7 @@ impl Monitor {
             uuid: _uuid.to_owned(),
             #[cfg(windows)]
             device: None,
+            one_shot: None,
             revoked: enrolled.then(|| path.join("revoked")),
         })
     }
@@ -140,6 +142,9 @@ impl Monitor {
         Ok(())
     }
     fn ready(&mut self, initial: bool) -> io::Result<bool> {
+        if let Some(poll) = &self.one_shot {
+            poll()?;
+        }
         if let Some(flag) = &self.revoked {
             pair::enabled(flag.parent().ok_or_else(invalid)?)?;
         }
@@ -543,32 +548,46 @@ fn run_stage(
         cmd.arg(limit.to_string());
     }
     permit.before_dispatch()?;
-    let mut child = OwnedProcess::spawn(cmd)?;
-    // On cancellation, telemetry loss or transport failure, drop the owned
-    // job immediately. Only the retained outer supervisor may settle it.
-    let result = monitor.drive(&mut child, role, native, queue);
-    #[cfg(windows)]
-    {
-        result?;
-        let wait = Instant::now();
-        while child.try_wait()?.is_none() {
-            if wait.elapsed() > Duration::from_secs(8) {
-                return Err(io::Error::other("stage shutdown timed out"));
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        child.drain_after_exit(Duration::from_secs(4))?;
-    }
-    #[cfg(not(windows))]
-    child.terminate()?;
-    monitor
-        .governor
-        .settle_local_elapsed(preparation::moment(monitor.started));
-    preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
+    monitor.execute(path, cmd, role, native, queue)?;
     permit.quiesced()?;
-    #[cfg(not(windows))]
-    result?;
     Ok(())
+}
+impl Monitor {
+    fn execute(
+        &mut self,
+        path: &Path,
+        cmd: Command,
+        role: &str,
+        native: bool,
+        queue: bool,
+    ) -> io::Result<()> {
+        let monitor = self;
+        let mut child = OwnedProcess::spawn(cmd)?;
+        // On cancellation, telemetry loss or transport failure, drop the owned
+        // job immediately. Only the retained outer supervisor may settle it.
+        let result = monitor.drive(&mut child, role, native, queue);
+        #[cfg(windows)]
+        {
+            result?;
+            let wait = Instant::now();
+            while child.try_wait()?.is_none() {
+                if wait.elapsed() > Duration::from_secs(8) {
+                    return Err(io::Error::other("stage shutdown timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            child.drain_after_exit(Duration::from_secs(4))?;
+        }
+        #[cfg(not(windows))]
+        child.terminate()?;
+        monitor
+            .governor
+            .settle_local_elapsed(preparation::moment(monitor.started));
+        preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
+        #[cfg(not(windows))]
+        result?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

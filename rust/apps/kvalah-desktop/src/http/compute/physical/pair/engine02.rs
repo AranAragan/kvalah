@@ -30,6 +30,10 @@ fn activation_bytes(shard: usize) -> usize {
 #[derive(Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
 enum Profile {
+    #[serde(rename = "en-control/1")]
+    Control {
+        control: delivery::step::quarantine::Control,
+    },
     #[serde(rename = "en-step/1")]
     Step { policy: delivery::step::Policy },
     #[serde(rename = "en-delivery/2")]
@@ -51,6 +55,7 @@ impl Profile {
     fn scope(&self) -> io::Result<&'static str> {
         match self {
             Self::Delivery { registration } => registration.scope(),
+            Self::Control { control } => control.scope(),
             Self::Step { policy } => policy.scope(),
             Self::Prefix {
                 python,
@@ -129,7 +134,7 @@ pub(super) fn command(
         match &cfg {
             Profile::Delivery { registration } => registration.local_identity(d)?,
             Profile::Step { policy } => policy.identity(d)?,
-            Profile::Prefix { .. } => {}
+            Profile::Control { .. } | Profile::Prefix { .. } => {}
         }
     }
     let pin = lab::digest(raw);
@@ -151,7 +156,16 @@ pub(super) fn command(
         );
         return Ok(());
     }
+    if matches!(&cfg, Profile::Control { .. } | Profile::Step { .. })
+        && (mode == "--pair-compute" || mode == "--pair-guardian")
+    {
+        return delivery::step::quarantine::compute(path, d, raw, mode, args);
+    }
     let (python, model, uuid, shard) = match cfg {
+        Profile::Control { control } if args.is_empty() => {
+            return control.run(path, d, pin, session, mode);
+        }
+        Profile::Control { .. } => return Err(invalid()),
         Profile::Step { policy } if args.is_empty() => {
             return policy.run(path, d, pin, session, mode);
         }

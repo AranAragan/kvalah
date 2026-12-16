@@ -399,23 +399,7 @@ impl Context<'_> {
     }
     fn sign<T: Serialize + DeserializeOwned>(&self, v: &T) -> io::Result<Signed> {
         let r = &self.registration;
-        let raw = encode(v)?;
-        let key = rustls::pki_types::PrivateKeyDer::try_from(required(self.d, "key.der")?)
-            .map_err(|_| invalid())?;
-        let signing =
-            rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(io::Error::other)?;
-        let sig = signing
-            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
-            .ok_or_else(invalid)?
-            .sign(&preimage(&raw))
-            .map_err(io::Error::other)?;
-        let signed = Signed {
-            leaf: STANDARD.encode(required(self.d, "leaf.der")?),
-            payload: STANDARD.encode(raw),
-            signature: STANDARD.encode(sig),
-        };
-        signed.verify::<T>(r.local(), !r.coordinator)?;
-        Ok(signed)
+        sign_device(self.d, r.local(), !r.coordinator, v)
     }
     fn save<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
         self.d
@@ -1159,4 +1143,29 @@ fn verify_weights(
         check(expected == &hex_digest(digest))?;
     }
     check(f.stream_position()? == WEIGHT_BYTES)
+}
+
+fn sign_device<T: Serialize + DeserializeOwned>(
+    d: &Directory,
+    member: &str,
+    client: bool,
+    v: &T,
+) -> io::Result<Signed> {
+    let raw = encode(v)?;
+    let key = rustls::pki_types::PrivateKeyDer::try_from(required(d, "key.der")?)
+        .map_err(|_| invalid())?;
+    let signing =
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(io::Error::other)?;
+    let sig = signing
+        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .ok_or_else(invalid)?
+        .sign(&preimage(&raw))
+        .map_err(io::Error::other)?;
+    let signed = Signed {
+        leaf: STANDARD.encode(required(d, "leaf.der")?),
+        payload: STANDARD.encode(raw),
+        signature: STANDARD.encode(sig),
+    };
+    signed.verify::<T>(member, client)?;
+    Ok(signed)
 }

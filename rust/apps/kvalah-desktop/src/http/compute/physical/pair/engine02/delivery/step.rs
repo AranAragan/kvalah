@@ -1,6 +1,7 @@
 //! A second, independently enrolled profile is necessary even to request
 //! the one-step quarantine assignment. A Ready is evidence, never authority.
 use super::*;
+pub(in super::super) mod quarantine;
 const REQUEST: &str = "kvalah.en.step-request/1";
 const ONE: &str = "kvalah.en.step/1";
 #[derive(Deserialize)]
@@ -13,6 +14,8 @@ pub(in super::super) struct Policy {
     slot: usize,
     local_binary: String,
     coordinator_binary: String,
+    #[serde(default)]
+    executor: Option<quarantine::Spec>,
 }
 impl Policy {
     pub(in super::super) fn identity(&self, d: &Directory) -> io::Result<()> {
@@ -45,6 +48,11 @@ impl Policy {
                 && (!self.issuer
                     || (cfg!(windows) && self.local_binary == self.coordinator_binary)),
         )?;
+        if let Some(spec) = &self.executor {
+            check(!self.issuer)?;
+            spec.validate()?;
+            return Ok("en-step-isolated/1");
+        }
         Ok(if self.issuer {
             "en-step-issue/1"
         } else {
@@ -447,8 +455,11 @@ impl Policy {
         }
         drop(socket);
         active()?;
-        // No hardware route has proved containment and Stop. Never treat a
-        // transport ACK, a file in the profile, or the permit as such evidence.
+        if let Some(spec) = &self.executor {
+            check(!self.issuer && a.terms["apply"] == false && a.terms["count"] == 1)?;
+            return quarantine::remote(&qa, &ctx, g, a.expires, spec);
+        }
+        // Earlier enrollments never acquire execution rights retroactively.
         d.create(
             "pending.json",
             &encode(
