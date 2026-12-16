@@ -3,6 +3,7 @@
 //! The coordinator checks the exact original bytes against its own local control.
 use super::*;
 
+pub(in super::super::super::super) mod round;
 const VERSION: &str = "kvalah.en.audit/1";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +81,18 @@ impl Evidence {
         shard: usize,
         request: Option<&Request>,
     ) -> io::Result<Checked> {
+        self.verify_scope(member, assignment, shard, request, false)
+    }
+    fn verify_scope(
+        &self,
+        member: &str,
+        assignment: &str,
+        shard: usize,
+        request: Option<&Request>,
+        cohort: bool,
+    ) -> io::Result<Checked> {
         let remote = request.is_some();
+        let index = packet_index(shard, remote)?;
         let ticket: Ticket = self.ticket.verify(member, remote)?;
         let end: Value = self.terminal.verify(member, remote)?;
         let receipt: Value = self.receipt.verify(member, remote)?;
@@ -95,22 +107,24 @@ impl Evidence {
                 && !ticket.apply
                 && ticket.device == member
                 && ticket.shard == shard
-                && shard < 2
                 && ticket.input.activation == EN[shard]
                 && ticket.assignment == assignment
                 && ticket.generation > 0
                 && ticket.scope
-                    == if remote {
-                        "en-step-isolated/1"
-                    } else {
-                        "en-step-control/1"
+                    == match (remote, cohort) {
+                        (true, true) => "en-a0-worker/1",
+                        (false, true) => "en-a0-local/1",
+                        (true, false) => "en-step-isolated/1",
+                        (false, false) => "en-step-control/1",
                     }
                 && end["version"] == "kvalah.en.terminal/1"
                 && end["numerics"] == true
                 && end["applied"] == false
                 && end["proof"]["dispatch"] == lab::digest(&encode(&self.ticket)?)
                 && end["proof"]["root_success"] == true
-                && ((remote && shard == 1) || end["proof"]["tree_empty"] == true)
+                && end["proof"]["tree_empty"] == true
+                && (!(remote && shard == 1)
+                    || (end["proof"]["launched"] == true && end["proof"]["group_waited"] == true))
                 && stage["payload"]["seq"] == 0
                 && stage["payload"]["role"] == "train"
                 && stage["session"].is_string()
@@ -118,7 +132,7 @@ impl Evidence {
                 && ticket.expires > ticket.issued
                 && ticket.expires - ticket.issued <= 120,
         )?;
-        ticket.input.verify(shard)?;
+        ticket.input.verify(index)?;
         for v in [&receipt, &end] {
             let closed = v["closed_at"].as_u64().ok_or_else(invalid)?;
             check(
@@ -178,6 +192,7 @@ impl Reference {
     }
     pub(in super::super) fn local(&self, index: usize, exe: &str) -> io::Result<Checked> {
         self.validate()?;
+        let packet = packet_index(index, false)?;
         let d = Directory::open(&self.path).map_err(io::Error::other)?;
         let proof = Evidence::open(&d)?;
         check(
@@ -190,7 +205,7 @@ impl Reference {
             job["version"] == "kvalah.en.control/1"
                 && job["runtime"] == exe
                 && job["input"] == EN[index]
-                && job["descriptor"] == DESCRIPTORS[index]
+                && job["descriptor"] == DESCRIPTORS[packet]
                 && job["weights"] == tail::FILE
                 && job["data"] == DATASET
                 && job["apply"] == false
@@ -304,7 +319,13 @@ pub(in super::super) fn exchange(
         let proof: Evidence = serde_json::from_slice(&data)?;
         let ticket: Ticket = proof.ticket.verify(&req.member, true)?;
         check(ticket.expires <= job.expires && ticket.issued.saturating_add(5) >= job.issued)?;
-        let result = proof.check(&req.member, code, slot - 1, Some(req))?;
+        let result = proof.verify_scope(
+            &req.member,
+            code,
+            slot - 1,
+            Some(req),
+            job.version == A0_ONE,
+        )?;
         let numbers = compare(&result, &control)?;
         guard()?;
         let decision = ctx.sign(
@@ -318,7 +339,13 @@ pub(in super::super) fn exchange(
         decision
     } else {
         let proof = Evidence::open(qa.d)?;
-        let checked = proof.check(ctx.registration.local(), code, slot - 1, Some(req))?;
+        let checked = proof.verify_scope(
+            ctx.registration.local(),
+            code,
+            slot - 1,
+            Some(req),
+            job.version == A0_ONE,
+        )?;
         let data = encode(&proof)?;
         check(data.len() <= FRAME)?;
         let digest = lab::digest(&data);

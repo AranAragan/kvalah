@@ -562,6 +562,19 @@ impl Monitor {
         native: bool,
         queue: bool,
     ) -> io::Result<()> {
+        self.execute_observed(path, cmd, role, native, queue, |_| Ok(()))
+    }
+
+    // The callback is never reached when the child group or ledger is uncertain.
+    fn execute_observed(
+        &mut self,
+        path: &Path,
+        cmd: Command,
+        role: &str,
+        native: bool,
+        queue: bool,
+        drained: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
         let monitor = self;
         let mut child = OwnedProcess::spawn(cmd)?;
         // On cancellation, telemetry loss or transport failure, drop the owned
@@ -580,13 +593,18 @@ impl Monitor {
             child.drain_after_exit(Duration::from_secs(4))?;
         }
         #[cfg(not(windows))]
-        child.terminate()?;
+        child.terminate()?.ok_or_else(invalid)?;
         monitor
             .governor
             .settle_local_elapsed(preparation::moment(monitor.started));
         preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
         #[cfg(not(windows))]
-        result?;
+        {
+            drained(result.is_ok())?;
+            result?;
+        }
+        #[cfg(windows)]
+        drained(true)?;
         Ok(())
     }
 }

@@ -32,6 +32,10 @@ fn activation_bytes(shard: usize) -> usize {
 #[derive(Deserialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
 enum Profile {
+    #[serde(rename = "en-a0/1")]
+    Round {
+        round: delivery::step::quarantine::review::round::Round,
+    },
     #[serde(rename = "en-control/1")]
     Control {
         control: delivery::step::quarantine::Control,
@@ -68,6 +72,7 @@ impl Profile {
         match self {
             Self::Delivery { registration } => registration.scope(),
             Self::Control { control } => control.scope(),
+            Self::Round { round } => round.scope(),
             Self::Step { policy } => policy.scope(),
             Self::Prefix {
                 python,
@@ -145,7 +150,7 @@ pub(super) fn command(
         match &cfg {
             Profile::Delivery { registration } => registration.local_identity(d)?,
             Profile::Step { policy } => policy.identity(d)?,
-            Profile::Control { .. } | Profile::Prefix { .. } => {}
+            Profile::Control { .. } | Profile::Prefix { .. } | Profile::Round { .. } => {}
         }
     }
     let pin = lab::digest(raw);
@@ -173,6 +178,12 @@ pub(super) fn command(
         return delivery::step::quarantine::compute(path, d, raw, mode, args);
     }
     let (python, model, uuid, shard) = match cfg {
+        Profile::Round { round } => {
+            if !args.is_empty() {
+                return Err(invalid());
+            }
+            return round.run(path, d, &pin, session, mode);
+        }
         Profile::Control { control } if args.is_empty() => {
             return control.run(path, d, pin, session, mode);
         }

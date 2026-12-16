@@ -19,6 +19,11 @@ pub(in super::super) struct Policy {
     executor: Option<quarantine::Spec>,
     #[serde(default)]
     reference: Option<quarantine::review::Reference>,
+    // The recipient allows one contribution, without a pre-positioned job.
+    #[serde(default)]
+    contribute: bool,
+    // Only the issuer knows the digest of the enrolled three-party plan.
+    cohort: Option<String>,
 }
 impl Policy {
     pub(in super::super) fn identity(&self, d: &Directory) -> io::Result<()> {
@@ -51,15 +56,29 @@ impl Policy {
                 && (!self.issuer
                     || (cfg!(windows) && self.local_binary == self.coordinator_binary)),
         )?;
+        check(!self.contribute || (!self.issuer && self.executor.is_some()))?;
+        check(
+            self.cohort
+                .as_ref()
+                .is_none_or(|id| self.issuer && self.reference.is_some() && hex(id, 64)),
+        )?;
         if let Some(reference) = &self.reference {
             check(self.issuer && self.executor.is_none())?;
             reference.validate()?;
-            return Ok("en-step-audit/1");
+            return Ok(if self.cohort.is_some() {
+                "en-a0-issue/1"
+            } else {
+                "en-step-audit/1"
+            });
         }
         if let Some(spec) = &self.executor {
             check(!self.issuer)?;
             spec.validate()?;
-            return Ok("en-step-isolated/1");
+            return Ok(if self.contribute {
+                "en-a0-worker/1"
+            } else {
+                "en-step-isolated/1"
+            });
         }
         Ok(if self.issuer {
             "en-step-issue/1"
@@ -135,6 +154,19 @@ fn terms(r: &Registration, g: &Grant, policy: &Policy) -> Value {
     "policy":"local-stricter-only","admission":"isolated, verified, fresh permit required"}
     })
 }
+const A0_REQUEST: &str = "kvalah.en.a0-request/1";
+const A0_ONE: &str = "kvalah.en.a0-candidate/1";
+fn offer(r: &Registration, g: &Grant, policy: &Policy, cohort: Option<&str>) -> io::Result<Value> {
+    let mut value = terms(r, g, policy);
+    if let Some(id) = cohort {
+        check(hex(id, 64))?;
+        value["purpose"] = json!("one-contribution-a0");
+        value["cohort"] = json!(id);
+        value["weight"] = json!([16, 48]);
+    }
+    Ok(value)
+}
+
 struct Bound<'a> {
     config: &'a Policy,
     path: &'a Path,
@@ -360,12 +392,21 @@ impl Policy {
         };
         active()?;
         let review = self.reference.is_some() || self.executor.is_some();
-        let request_version = if review {
+        let a0 = self.contribute || self.cohort.is_some();
+        let request_version = if a0 {
+            A0_REQUEST
+        } else if review {
             "kvalah.en.step-request/3"
         } else {
             REQUEST
         };
-        let version = if review { "kvalah.en.step/3" } else { ONE };
+        let version = if a0 {
+            A0_ONE
+        } else if review {
+            "kvalah.en.step/3"
+        } else {
+            ONE
+        };
         let request: Signed = if self.issuer {
             recv(&mut socket)?
         } else {
@@ -423,13 +464,18 @@ impl Policy {
                 issued,
                 expires,
                 nonce: nonce()?,
-                terms: terms(r, &g, self),
+                terms: offer(r, &g, self, self.cohort.as_deref())?,
             })?
         } else {
             recv(&mut socket)?
         };
         let a: One = assignment.verify(&r.members[0], false)?;
         active()?;
+        let cohort = if self.contribute {
+            Some(a.terms["cohort"].as_str().ok_or_else(invalid)?)
+        } else {
+            self.cohort.as_deref()
+        };
         let ttl = a.expires.checked_sub(a.issued).ok_or_else(invalid)?;
         check(
             a.version == version
@@ -452,7 +498,7 @@ impl Policy {
                 && a.expires <= ctx.session.expires
                 && a.expires > now()?.saturating_add(55)
                 && anchor.elapsed() < Duration::from_secs(ttl - 55)
-                && a.terms == terms(r, &g, self),
+                && a.terms == offer(r, &g, self, cohort)?,
         )?;
         let code = lab::digest(&encode(&assignment)?);
         let id = format!("step-{receipt}.json");

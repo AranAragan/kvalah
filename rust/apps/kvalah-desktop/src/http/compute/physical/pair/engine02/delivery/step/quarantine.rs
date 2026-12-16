@@ -3,14 +3,20 @@
 use super::*;
 use kvalah_coordinator::paired::engine01::adam::{Adam, BYTES, bytes};
 use std::io::Seek;
-pub(in super::super) mod review;
+pub(in super::super::super) mod review;
 mod runtime;
 
 const A: &str = "66cd019f9ecc5b8ccbbc5f1d14a1b772351bb495dfa7275a6aa4c0af7c9f67e9";
-const EN: [&str; 2] = [
+const EN: [&str; 3] = [
     "4d6222dc9721a493ca0f518325b3bae453207878e5655dc7950d137e14eaf73e",
     "17095a6efda4b54b84e88cd3bba37d311f5f04c8df9c9984958558eb4cbfc9a5",
+    "d54720079badf463397f248330fe8ab59dfafc40362dece9be047514898f3126",
 ];
+
+fn packet_index(shard: usize, remote: bool) -> io::Result<usize> {
+    check(shard < 2 || (shard == 2 && !remote))?;
+    prefix_index(shard, 0)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +26,7 @@ pub(in super::super::super) struct Control {
     shard: usize,
     binary: String,
     executor: Spec,
+    cohort: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,11 +69,19 @@ impl Control {
             cfg!(windows)
                 && self.source.is_absolute()
                 && self.subset.is_absolute()
-                && self.shard < 2
+                && self.shard <= 2
+                && self
+                    .cohort
+                    .as_ref()
+                    .is_none_or(|id| self.shard == 2 && hex(id, 64))
                 && hex(&self.binary, 64),
         )?;
         self.executor.validate()?;
-        Ok("en-step-control/1")
+        Ok(if self.cohort.is_some() {
+            "en-a0-local/1"
+        } else {
+            "en-step-control/1"
+        })
     }
     pub(in super::super::super) fn run(
         &self,
@@ -80,7 +95,8 @@ impl Control {
         let source = Directory::open(&self.source).map_err(io::Error::other)?;
         let subset = Directory::open(&self.subset).map_err(io::Error::other)?;
         let input: Prefix = serde_json::from_slice(&required(&source, "prefix.json")?)?;
-        input.verify(self.shard)?;
+        let index = packet_index(self.shard, false)?;
+        input.verify(index)?;
         check(input.activation == EN[self.shard])?;
         let state = JobState {
             path,
@@ -98,11 +114,16 @@ impl Control {
             source.open_file(ARTIFACTS[3]).map_err(io::Error::other)?,
         ];
         let now = now()?;
-        let body = json!({"version":"kvalah.en.control/1","nonce":nonce()?,"scope":state.scope,
+        let mut body = json!({"version":"kvalah.en.control/1","nonce":nonce()?,"scope":state.scope,
             "issued":now,"expires":(now+120).min(state.session.expires),"profile":state.pin,"generation":state.session.generation,
-            "runtime":self.binary,"revision":REV,"data":DATASET,"descriptor":DESCRIPTORS[self.shard],
+            "runtime":self.binary,"revision":REV,"data":DATASET,"descriptor":DESCRIPTORS[index],
             "input":input.activation,"parent":lab::digest(&vec![0;BYTES]),"A":A,"weights":tail::FILE,
             "optimizer":"adam-v1","steps":1,"apply":false});
+        if let Some(id) = &self.cohort {
+            body["version"] = json!("kvalah.en.a0-local/1");
+            body["cohort"] = json!(id);
+            body["weight"] = json!([16, 48]);
+        }
         let signed = sign_device(d, &state.identity()?, false, &body)?;
         state.live()?;
         fresh(d, "assigned.json", &signed)?;
@@ -176,12 +197,8 @@ impl JobState<'_> {
         let expiry = deadline.min(self.session.expires);
         self.live()?;
         let start = now()?;
-        check(
-            expiry > start + 55
-                && expiry <= start + 120
-                && shard < 2
-                && input.activation == EN[shard],
-        )?;
+        let index = packet_index(shard, self.remote)?;
+        check(expiry > start + 55 && expiry <= start + 120 && input.activation == EN[shard])?;
         let poll = || {
             self.live()?;
             if let Some(link) = &channel {
@@ -193,14 +210,14 @@ impl JobState<'_> {
                     && anchor.elapsed().as_secs() + 50 < expiry - start,
             )
         };
-        input.verify(shard)?;
+        input.verify(index)?;
         self.spec
             .verify(&poll)
             .map_err(|e| io::Error::other(format!("runtime preflight: {e}")))?;
         let runtime_us = anchor.elapsed().as_micros();
         let manifest = checked_read(&mut files[0], 11238, tail::MANIFEST)?;
         verify_weights(&mut files[1], &manifest, poll)?;
-        let data = checked_read(&mut files[2], activation_bytes(shard), &input.activation)?;
+        let data = checked_read(&mut files[2], activation_bytes(index), &input.activation)?;
         check(finite_fp16(&data))?;
         poll()?;
         let verified_us = anchor.elapsed().as_micros();
@@ -293,7 +310,6 @@ impl JobState<'_> {
     ) -> io::Result<()> {
         let _quiet = crate::ownership::lock_quiescent(self.d)?;
         check(crate::ownership::retained_execution(self.path)?.is_none())?;
-        #[cfg(windows)]
         let proof = {
             let value: Value = serde_json::from_slice(&required(self.d, "drained.json")?)?;
             check(
@@ -302,11 +318,6 @@ impl JobState<'_> {
                     && (!verified || value["root_success"] == true),
             )?;
             value
-        };
-        #[cfg(not(windows))]
-        let proof = {
-            check(verified)?;
-            json!({"dispatch":dispatch,"root_success":true})
         };
         workspace.finish()?;
         let terminal = sign_device(
@@ -465,15 +476,14 @@ pub(in super::super::super) fn compute(
             && !t.apply
             && t.consumed_by == lab::digest(&secret)
             && t.assignment == assignment
-            && t.shard < 2
-            && t.input.activation == EN[t.shard]
+            && EN.get(t.shard) == Some(&t.input.activation.as_str())
             && t.issued <= now()?
             && now()? < t.issued + 8
             && t.expires > now()? + 40
             && t.expires <= session.expires
             && t.expires <= t.issued + 120,
     )?;
-    t.input.verify(t.shard)?;
+    t.input.verify(packet_index(t.shard, remote)?)?;
     let deadline = now()?;
     let start = Instant::now();
     let remaining_ms = t
@@ -497,68 +507,107 @@ pub(in super::super::super) fn compute(
         .stderr(Stdio::piped());
     let owner = WorkerOwnership::with_source(path.to_path_buf(), Some("desktop".into()));
     let mut permit = Box::new(owner.take(Workload::Training)?);
-    let mut monitor = Monitor::new(path, &spec.uuid, true)?;
-    let own = path.to_path_buf();
-    let policy = monitor.governor.policy();
-    check(
-        policy.gpu_target_pct <= 25
-            && policy.cpu_target_pct <= 25
-            && monitor.governor.remaining_wall_ms() >= 50000,
-    )?;
-    monitor.one_shot = Some(Box::new(move || {
-        let at = now()?;
-        if start.elapsed() >= Duration::from_millis(remaining_ms.saturating_sub(2000)) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "quarantine child window exhausted",
-            ));
+    let uuid = spec.uuid.clone();
+    let admission = (|| -> io::Result<Monitor> {
+        let mut monitor = Monitor::new(path, &uuid, true)?;
+        let own = path.to_path_buf();
+        let policy = monitor.governor.policy();
+        check(
+            policy.gpu_target_pct <= 25
+                && policy.cpu_target_pct <= 25
+                && monitor.governor.remaining_wall_ms() >= 50000,
+        )?;
+        monitor.one_shot = Some(Box::new(move || {
+            let at = now()?;
+            if start.elapsed() >= Duration::from_millis(remaining_ms.saturating_sub(2000)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "quarantine child window exhausted",
+                ));
+            }
+            check(at >= deadline && at + 20 < t.expires)
+                .map_err(|_| io::Error::other("quarantine assignment deadline"))?;
+            check(lab::check(&own, &pin, scope, false)?.generation == session.generation)
+                .map_err(|_| io::Error::other("quarantine generation changed"))?;
+            if let Profile::Step { policy } = &cfg {
+                lab::check(
+                    &policy.delivery,
+                    &policy.delivery_config,
+                    if policy.leg == 0 {
+                        "en-pull/2"
+                    } else {
+                        "en-resume-pull/2"
+                    },
+                    false,
+                )?;
+            }
+            Ok(())
+        }));
+        monitor.check(true)?;
+        #[cfg(windows)]
+        {
+            let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
+            check(kvalah_coordinator::paired::engine01::Plan::fits(
+                monitor.sample()?.free_bytes,
+                reserve,
+            ))?;
         }
-        check(at >= deadline && at + 20 < t.expires)
-            .map_err(|_| io::Error::other("quarantine assignment deadline"))?;
-        check(lab::check(&own, &pin, scope, false)?.generation == session.generation)
-            .map_err(|_| io::Error::other("quarantine generation changed"))?;
-        if let Profile::Step { policy } = &cfg {
-            lab::check(
-                &policy.delivery,
-                &policy.delivery_config,
-                if policy.leg == 0 {
-                    "en-pull/2"
-                } else {
-                    "en-resume-pull/2"
-                },
-                false,
-            )?;
+        #[cfg(target_os = "macos")]
+        crate::http::compute::mlx_preflight::Memory::sample()
+            .and_then(|m| {
+                m.suffix_budget(
+                    monitor.governor.policy(),
+                    kvalah_coordinator::paired::engine01::Plan::REQUIRED,
+                )
+            })
+            .map_err(|_| invalid())?;
+        monitor.check(false)?;
+        fresh(
+            d,
+            "stage-admission.json",
+            &json!({"time":now()?,"assignment":assignment}),
+        )?;
+        Ok(monitor)
+    })();
+    #[cfg(windows)]
+    let mut monitor = admission?;
+    #[cfg(target_os = "macos")]
+    let mut monitor = match admission {
+        Ok(m) => m,
+        Err(refused) => {
+            // No dispatch transition was attempted and command has never run.
+            (*permit).cancel_unstarted()?;
+            record_drained(path, d, false, false)?;
+            return Err(refused);
         }
-        Ok(())
-    }));
-    monitor.check(true)?;
+    };
+    permit.before_dispatch()?;
     #[cfg(windows)]
     {
-        let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
-        check(kvalah_coordinator::paired::engine01::Plan::fits(
-            monitor.sample()?.free_bytes,
-            reserve,
-        ))?;
+        monitor.execute(path, command, "train", false, false)?;
+        permit.quiesced()?;
     }
     #[cfg(target_os = "macos")]
-    crate::http::compute::mlx_preflight::Memory::sample()
-        .and_then(|m| {
-            m.suffix_budget(
-                monitor.governor.policy(),
-                kvalah_coordinator::paired::engine01::Plan::REQUIRED,
-            )
-        })
-        .map_err(|_| invalid())?;
-    monitor.check(false)?;
+    monitor.execute_observed(path, command, "train", false, false, |success| {
+        // Sandbox forbids fork. The original group was retired and waited
+        // for and the Governor persisted its charge even on a failed step.
+        permit.quiesced()?;
+        record_drained(path, d, true, success)
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn record_drained(path: &Path, d: &Directory, launched: bool, success: bool) -> io::Result<()> {
+    let dispatch = lab::digest(&required(d, "dispatch.json")?);
+    let _quiet = crate::ownership::lock_quiescent(d)?;
+    check(crate::ownership::retained_execution(path)?.is_none())?;
     fresh(
         d,
-        "stage-admission.json",
-        &json!({"time":now()?,"assignment":assignment}),
-    )?;
-    permit.before_dispatch()?;
-    monitor.execute(path, command, "train", false, false)?;
-    permit.quiesced()?;
-    Ok(())
+        "drained.json",
+        &json!({"dispatch":dispatch,"root_success":success,
+        "at":now()?,"tree_empty":true,"launched":launched,"group_waited":launched}),
+    )
 }
 
 #[cfg(test)]
