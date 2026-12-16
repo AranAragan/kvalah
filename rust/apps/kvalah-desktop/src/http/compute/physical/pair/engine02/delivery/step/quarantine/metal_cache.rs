@@ -23,9 +23,11 @@ fn frontend(base: &Path, suffix: &str) -> io::Result<PathBuf> {
 fn rules(base: &Path, suffix: &str) -> io::Result<String> {
     let dir = frontend(base, suffix)?;
     let cache = json!(base.to_str().ok_or_else(invalid)?);
+    // MTLCompilerService needs the child to issue a sandbox extension to
+    // the pre-created compiler directory. Match that exact leaf only.
     let allowed = json!(dir.to_str().ok_or_else(invalid)?);
     Ok(format!(
-        "(allow file-read* file-write* (subpath {allowed}))(deny file-read-data file-write* (require-all (subpath {cache})(require-not (subpath {allowed}))))(deny file-map-executable (subpath {cache}))"
+        "(allow file-read* file-write* (subpath {allowed}))(allow file-issue-extension (require-all (extension-class \"com.apple.app-sandbox.read-write\")(literal {allowed})))(deny file-read-data file-write* (require-all (subpath {cache})(require-not (subpath {allowed}))))(deny file-map-executable (subpath {cache}))"
     ))
 }
 
@@ -183,6 +185,22 @@ pub(super) use darwin::Scratch;
 mod tests {
     use super::*;
     #[test]
+    fn metal_compiler_service_can_only_receive_the_exact_frontend() {
+        let base = std::env::temp_dir().join("C");
+        let suffix = "kvalah-ne02-34ab12ab12ab12ab12ab12ab12ab12ab";
+        let leaf = frontend(&base, suffix).unwrap();
+        let policy = rules(&base, suffix).unwrap();
+        let grant = format!(
+            "(allow file-issue-extension (require-all (extension-class \"com.apple.app-sandbox.read-write\")(literal {})))",
+            json!(leaf)
+        );
+        assert_eq!(policy.matches("file-issue-extension").count(), 1);
+        assert!(policy.contains(&grant));
+        assert!(!policy.contains("gpuarchiver"));
+        assert_eq!(policy.matches("extension-class").count(), 1);
+    }
+
+    #[test]
     fn metal_cache_scope_is_one_fresh_frontend() {
         let base = std::env::temp_dir().join("C");
         let suffix = "kvalah-ne02-12ab12ab12ab12ab12ab12ab12ab12ab";
@@ -193,7 +211,7 @@ mod tests {
             base.join(suffix)
                 .join("org.python.python/com.apple.metalfe")
         );
-        assert_eq!(policy.matches("(allow ").count(), 1);
+        assert_eq!(policy.matches("(allow ").count(), 2);
         assert!(policy.starts_with(&format!(
             "(allow file-read* file-write* (subpath {}))",
             json!(leaf)
