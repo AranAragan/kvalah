@@ -742,6 +742,7 @@ impl Context<'_> {
                 .map_err(io::Error::other)?;
             let mut last = None;
             loop {
+                self.trace.in_flight.set(None);
                 self.trace.phase("pull");
                 self.active(g.deadline)?;
                 let pull: Pull = recv(s)?;
@@ -777,6 +778,7 @@ impl Context<'_> {
                 check(billed <= g.budget)?;
                 let started = Instant::now();
                 let mut offset = 0;
+                self.trace.progress(i, index, 0, 0);
                 let auth_start = self.trace.auth_us();
                 let (mut frames, mut acks, mut ack_us, mut pace_us, mut write_us) =
                     (0u32, 0u32, 0u128, 0u128, 0u128);
@@ -788,6 +790,7 @@ impl Context<'_> {
                     // Data blocks are acknowledged independently of the durable
                     // part. Preserve the small automatic frames and Stop polling.
                     let n = (pacer.rate_bytes_s() / 2).clamp(4096, 128 << 10) as usize;
+                    let acknowledged = offset;
                     let end = (offset + n).min(bytes.len());
                     let writing = Instant::now();
                     s.write_all(&((end - offset) as u32).to_be_bytes())?;
@@ -807,6 +810,7 @@ impl Context<'_> {
                         frames += 1;
                         offset += n;
                         delivered += n as u64;
+                        self.trace.progress(i, index, offset, acknowledged);
                     }
                     let writing = Instant::now();
                     s.flush()?;
@@ -818,13 +822,15 @@ impl Context<'_> {
                     check(probe == [1])?;
                     ack_us += ping.elapsed().as_micros();
                     acks += 1;
+                    self.trace.progress(i, index, offset, offset);
                     self.cut(i, index, offset)?;
                     // Probe the authenticated stream only after draining data.
                     // This is an in-band echo, never an independent control RTT.
-                    self.trace.phase("echo");
+                    self.trace.phase("echo_write");
                     let ping = Instant::now();
                     s.write_all(&[2])?;
                     s.flush()?;
+                    self.trace.phase("echo_wait");
                     s.read_exact(&mut probe)?;
                     check(probe == [2])?;
                     let echo = ping.elapsed();
@@ -903,6 +909,7 @@ impl Context<'_> {
                                 },
                             )?;
                             self.cut(i, index, 0)?;
+                            self.trace.progress(i,index,0,0);
                             let mut buf = vec![0; part.bytes as usize];
                             let mut read_us=0u128;
                             let mut acks=0u32;
@@ -924,15 +931,20 @@ impl Context<'_> {
                                 s.read_exact(&mut buf[offset..offset + n])?;
                                 read_us+=started.elapsed().as_micros();
                                 acks+=1;
+                                self.trace.progress(i,index,offset+n,offset);
                                 self.trace.phase("send_ack");
                                 s.write_all(&[1])?;
                                 s.flush()?;
                                 offset += n;
+                                self.trace.progress(i,index,offset,offset);
                                 self.cut(i, index, offset)?;
+                                self.trace.phase("echo_wait");
                                 let mut echo=[0];s.read_exact(&mut echo)?;check(echo==[2])?;
+                                self.trace.phase("echo_write");
                                 s.write_all(&echo)?;s.flush()?;
                             }
                             self.active(g.deadline)?;
+                            self.trace.in_flight.set(None);
                             self.trace.phase("store");
                             writeln!(log,"{}",json!({"object":i,"received_index":index,"bytes":buf.len(),"data_acks":acks,"read_us":read_us}))?;
                             pending = Some(index);

@@ -43,6 +43,16 @@ impl Write for Meter {
 }
 trait Duplex: Read + Write + Send {}
 impl<T: Read + Write + Send> Duplex for T {}
+/// Local transport telemetry. Never exposes a peer address or TLS contents.
+pub enum DeliveryEvent {
+    Stage(&'static str),
+    Connect {
+        elapsed: Duration,
+        error: Option<(io::ErrorKind, Option<i32>)>,
+    },
+    RejectedPeer,
+}
+
 pub struct Pair {
     stream: Box<dyn Duplex>,
     rx: Bytes,
@@ -134,6 +144,23 @@ impl Pair {
         guard: impl Fn() -> io::Result<()>,
         observe: impl Fn(&'static str),
     ) -> io::Result<Self> {
+        Self::open_delivery_observed(endpoint, worker, certificate, key, pin, guard, |event| {
+            if let DeliveryEvent::Stage(stage) = event {
+                observe(stage);
+            }
+        })
+    }
+
+    /// As open_delivery, including intermediate connect attempts and rejected accepts.
+    pub fn open_delivery_observed(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        guard: impl Fn() -> io::Result<()>,
+        observe: impl Fn(DeliveryEvent),
+    ) -> io::Result<Self> {
         Self::connect(
             endpoint,
             worker,
@@ -152,9 +179,10 @@ impl Pair {
         certificate: Vec<u8>,
         key: Vec<u8>,
         pin: &str,
-        policy: (impl Fn() -> io::Result<()>, impl Fn(&'static str), u64),
+        policy: (impl Fn() -> io::Result<()>, impl Fn(DeliveryEvent), u64),
     ) -> io::Result<Self> {
-        let (guard, observe, timeout) = policy;
+        let (guard, report, timeout) = policy;
+        let observe = |s| report(DeliveryEvent::Stage(s));
         guard()?;
         if !endpoint.ip().is_private()
             || endpoint.port() < 1024
@@ -208,7 +236,7 @@ impl Pair {
                     }
                     match listener.accept() {
                         Ok((socket, addr)) if addr.ip() == ip => break meter(socket)?,
-                        Ok(_) => continue,
+                        Ok(_) => report(DeliveryEvent::RejectedPeer),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(50))
                         }
@@ -238,7 +266,13 @@ impl Pair {
             observe("tcp_connect");
             let mut sock = loop {
                 guard()?;
-                match TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5)) {
+                let dial = Instant::now();
+                let attempt = TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5));
+                report(DeliveryEvent::Connect {
+                    elapsed: dial.elapsed(),
+                    error: attempt.as_ref().err().map(|e| (e.kind(), e.raw_os_error())),
+                });
+                match attempt {
                     Ok(s) => break meter(s)?,
                     Err(e) if start.elapsed() >= Duration::from_secs(90) => return Err(e),
                     Err(_) => std::thread::sleep(Duration::from_millis(600)),
