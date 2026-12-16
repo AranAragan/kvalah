@@ -247,6 +247,7 @@ mod tests {
             .verify(registration.local(), false)
             .unwrap();
         let ctx = Context {
+            shared: None,
             path: scratch.path(),
             d: &d,
             registration,

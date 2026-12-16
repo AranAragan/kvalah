@@ -41,8 +41,26 @@ impl Write for Meter {
         self.socket.flush()
     }
 }
-trait Duplex: Read + Write + Send {}
-impl<T: Read + Write + Send> Duplex for T {}
+pub mod window;
+trait Duplex: Read + Write + Send {
+    fn poll_bytes(&mut self, out: &mut [u8]) -> io::Result<usize>;
+}
+// Only the owning thread polls, always through rustls, including already
+// decrypted records. Never expose the socket or change another connection.
+macro_rules! duplex {
+    ($kind:ty) => {
+        impl Duplex for StreamOwned<$kind, Meter> {
+            fn poll_bytes(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.sock.socket.set_nonblocking(true)?;
+                let result = self.read(out);
+                self.sock.socket.set_nonblocking(false)?;
+                result
+            }
+        }
+    };
+}
+duplex!(ServerConnection);
+duplex!(ClientConnection);
 /// Local transport telemetry. Never exposes a peer address or TLS contents.
 pub enum DeliveryEvent {
     Stage(&'static str),

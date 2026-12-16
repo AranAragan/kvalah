@@ -159,8 +159,8 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
     })
 }
 
-/// Pair delivery has a process-local automatic bucket. Until a shared
-/// multi-peer sender exists, never multiply that budget across QA profiles.
+/// Exactly one process can pace outgoing delivery. Its two scoped peers
+/// must share a bucket and join before the owning lane is released.
 pub(crate) fn delivery_lane(path: &Path) -> io::Result<std::fs::File> {
     let (profile, host, _) = roots(path)?;
     active(&profile, &host)?;

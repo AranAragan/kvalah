@@ -31,6 +31,7 @@ fn reject_ambiguous_envelopes_and_malformed_part_requests() {
 }
 use kvalah_coordinator::paired::engine01::tail;
 use kvalah_storage::{StreamLayout, StreamStore, StreamTimings};
+use kvalah_transport::duplex::window;
 use kvalah_transport::traffic::{AUTOMATIC_START_PART_BYTES, TrafficController};
 use ring::signature::ECDSA_P256_SHA256_ASN1;
 use serde::de::DeserializeOwned;
@@ -91,11 +92,14 @@ pub(super) struct Registration {
     runtime: String,
     #[serde(default)]
     recovery: bool,
+    #[serde(default)]
+    tandem: bool,
 }
 impl Registration {
     pub(super) fn scope(&self) -> io::Result<&'static str> {
         check(
-            self.endpoint.ip().is_private()
+            (!self.tandem || (self.coordinator && !self.recovery))
+                && self.endpoint.ip().is_private()
                 && self.endpoint.port() >= 1024
                 && self.worker.is_private()
                 && self.worker != *self.endpoint.ip()
@@ -115,7 +119,9 @@ impl Registration {
                         || (self.slot == 2 && cfg!(target_os = "macos"))
                 },
         )?;
-        Ok(if self.coordinator {
+        Ok(if self.tandem {
+            "en-dual-serve/2"
+        } else if self.coordinator {
             if self.recovery {
                 "en-resume-serve/2"
             } else {
@@ -141,6 +147,7 @@ pub(super) struct Context<'a> {
     pub leg: u8,
     pub batch: u8,
     pub trace: Trace,
+    pub shared: Option<TrafficController>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +179,8 @@ impl Signed {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    framing: Option<String>,
     previous: Option<String>,
     leg: u8,
     version: String,
@@ -336,6 +345,7 @@ struct Pull {
     grant: String,
     object: usize,
     index: Option<usize>,
+    durable: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -384,7 +394,69 @@ impl Context<'_> {
             .create(&self.label(name), &encode(v)?)
             .map_err(io::Error::other)
     }
+
+    /// Two independently consented, non-restarting servers live in one
+    /// process. A scoped join holds the single host lock even on unwind.
+    pub(super) fn tandem(mut self, other: &OsStr) -> io::Result<()> {
+        let path = Path::new(other);
+        check(self.registration.tandem && path.is_absolute())?;
+        let d = Directory::open(path).map_err(io::Error::other)?;
+        check(
+            self.d.identity().map_err(io::Error::other)?
+                != d.identity().map_err(io::Error::other)?
+                && d.read("pair.json", 16384)
+                    .map_err(io::Error::other)?
+                    .is_none(),
+        )?;
+        let cfg = required(&d, "engine02.json")?;
+        let Profile::Delivery { registration } = serde_json::from_slice(&cfg)? else {
+            return Err(invalid());
+        };
+        let pin = lab::digest(&cfg);
+        let session = lab::check(path, &pin, registration.scope()?, false)?;
+        let a = &self.registration;
+        let b = &registration;
+        check(
+            b.tandem
+                && a.slot == 1
+                && b.slot == 2
+                && a.members == b.members
+                && a.worker != b.worker
+                && a.endpoint.ip() == b.endpoint.ip()
+                && a.endpoint.port() != b.endpoint.port(),
+        )?;
+        self.active(self.session.expires)?;
+        let _guard = lab::delivery_lane(self.path)?;
+        let shared = TrafficController::automatic();
+        self.shared = Some(shared.clone());
+        let sibling = Context {
+            path,
+            d: &d,
+            registration,
+            pin,
+            session,
+            leg: 0,
+            batch: 0,
+            trace: Trace::new()?,
+            shared: Some(shared),
+        };
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|group| {
+            let task = group.spawn(move || {
+                let _runtime = runtime.enter();
+                sibling.run(OsStr::new("--engine-deliver"))
+            });
+            let first = self.run(OsStr::new("--engine-deliver"));
+            let second = task.join().map_err(|_| invalid())?;
+            first.and(second)
+        })
+    }
     pub(super) fn run(mut self, mode: &OsStr) -> io::Result<()> {
+        check(if self.shared.is_some() {
+            self.registration.tandem && mode == "--engine-deliver"
+        } else {
+            !self.registration.tandem || mode == "--engine-inspect"
+        })?;
         if mode == "--engine-transfer" {
             self.child()?;
         } else if self.registration.recovery && mode != "--engine-inspect" {
@@ -411,7 +483,7 @@ impl Context<'_> {
             .map_err(io::Error::other)?;
         guard.try_lock().map_err(io::Error::other)?;
         self.active(self.session.expires)?;
-        let _lane = if r.coordinator && mode != "--engine-inspect" {
+        let _lane = if self.shared.is_none() && r.coordinator && mode != "--engine-inspect" {
             Some(lab::delivery_lane(self.path)?)
         } else {
             None
@@ -515,6 +587,7 @@ impl Context<'_> {
                 .min(u64::MAX as u128) as u64;
             check(free >= CAP)?;
             let h = self.sign(&Hello {
+                framing: Some(window::VERSION.into()),
                 leg: self.leg,
                 previous: self.previous()?.map(|(pin, _)| pin),
                 version: VERSION.into(),
@@ -534,6 +607,7 @@ impl Context<'_> {
         let request: Hello = hello.verify(&r.members[r.slot], true)?;
         check(
             request.version == VERSION
+                && request.framing.as_deref() == Some(window::VERSION)
                 && request.binding == binding
                 && request.sender == r.members[r.slot]
                 && request.receiver == r.members[0]
@@ -725,20 +799,53 @@ impl Context<'_> {
             budget: sizes(shard).iter().sum(),
         })
     }
+    fn tracker(
+        &self,
+        until: u64,
+        object: usize,
+        index: usize,
+    ) -> impl FnMut(&'static str, usize, usize) -> io::Result<()> + '_ {
+        let mut last = None::<Instant>;
+        move |phase, pos, ack| {
+            self.trace.phase(phase);
+            self.trace.progress(object, index, pos, ack);
+            self.trace.time(until)?;
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                self.active(until)?;
+                last = Some(Instant::now());
+            }
+            if ack != 0 {
+                self.cut(object, index, ack)?;
+            }
+            Ok(())
+        }
+    }
     fn serve(&self, s: &mut Pair, g: &Grant, pin: &str) -> io::Result<([u64; 4], [usize; 4])> {
         let mut bytes_by_object = [0u64; 4];
         let mut reused = g.layout.each_ref().map(|l| l.parts.len());
         self.trace.event("serve");
-        let pacer = TrafficController::automatic();
+        let pacer = self
+            .shared
+            .clone()
+            .unwrap_or_else(TrafficController::automatic);
         self.trace.part_high_us.set(self.previous_cost()?);
-        let runtime = tokio::runtime::Handle::current();
+        let peer = if self.registration.slot == 1 {
+            "slot1"
+        } else {
+            "slot2"
+        };
+        let mut feedback = window::Feedback::new(&pacer, peer)?;
+        let mut durable = self
+            .d
+            .lock_file(&self.label("barriers.ndjson"))
+            .map_err(io::Error::other)?;
         let mut billed = 0u64;
         let mut log = self
             .d
             .lock_file(&self.label("ranges.ndjson"))
             .map_err(io::Error::other)?;
-        let mut report = Instant::now();
-        let mut delivered = 0u64;
+        let mut cursor = 0;
+        let mut epoch = None::<String>;
         for (i, l) in g.layout.iter().enumerate() {
             let mut f = self
                 .d
@@ -752,9 +859,14 @@ impl Context<'_> {
                 self.active(g.deadline)?;
                 let pull: Pull = recv(s)?;
                 self.active(g.deadline)?;
-                check(pull.grant == pin && pull.object == i)?;
+                check(pull.grant == pin && pull.object == i && pull.durable == last)?;
                 // The next authenticated pull follows the receiver's durable barrier.
                 if let Some(start) = pending.take() {
+                    writeln!(
+                        durable,
+                        "{}",
+                        json!({"grant":pin,"object":i,"index":last,"durable_pull_us":start.elapsed().as_micros(),"elapsed_us":self.trace.elapsed()})
+                    )?;
                     self.trace.part_high_us.set(
                         self.trace
                             .part_high_us
@@ -782,11 +894,7 @@ impl Context<'_> {
                         || (left <= 25 && estimate + 10 >= left))
                 {
                     self.trace.phase("renewal_negotiation");
-                    s.write_all(&0u32.to_be_bytes())?;
-                    s.flush()?;
-                    let mut b = [0];
-                    s.read_exact(&mut b)?;
-                    check(b == [3])?;
+                    window::Part::new(pin, i, index, l.parts[index].bytes as usize)?.renew(s)?;
                     self.rotate(g, pin, i, index)?;
                     return Err(invalid());
                 }
@@ -798,90 +906,45 @@ impl Context<'_> {
                 billed = billed.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
                 check(billed <= g.budget)?;
                 let started = Instant::now();
-                let mut offset = 0;
                 self.trace.progress(i, index, 0, 0);
                 let auth_start = self.trace.auth_us();
-                let (mut frames, mut acks, mut ack_us, mut pace_us, mut write_us) =
-                    (0u32, 0u32, 0u128, 0u128, 0u128);
-                let mut control_us = Vec::new();
                 let rate = pacer.rate_bytes_s();
-                while offset < bytes.len() {
-                    self.active(g.deadline)?;
-                    self.trace.phase("data");
-                    // Data blocks are acknowledged independently of the durable
-                    // part. Preserve the small automatic frames and Stop polling.
-                    let n = (pacer.rate_bytes_s() / 2).clamp(4096, 128 << 10) as usize;
-                    let acknowledged = offset;
-                    let end = (offset + n).min(bytes.len());
-                    let writing = Instant::now();
-                    s.write_all(&((end - offset) as u32).to_be_bytes())?;
-                    write_us += writing.elapsed().as_micros();
-                    let mut poll = Instant::now();
-                    while offset < end {
-                        if poll.elapsed() >= Duration::from_millis(180) {
-                            self.active(g.deadline)?;
-                            poll = Instant::now();
-                        }
-                        let writing = Instant::now();
-                        let (n, wait) = tokio::task::block_in_place(|| {
-                            runtime.block_on(s.measured_data_frame(&pacer, &bytes[offset..end]))
-                        })?;
-                        write_us += writing.elapsed().saturating_sub(wait).as_micros();
-                        pace_us += wait.as_micros();
-                        frames += 1;
-                        offset += n;
-                        delivered += n as u64;
-                        self.trace.progress(i, index, offset, acknowledged);
-                    }
-                    let writing = Instant::now();
-                    s.flush()?;
-                    write_us += writing.elapsed().as_micros();
-                    self.trace.phase("data_ack");
-                    let ping = Instant::now();
-                    let mut probe = [0];
-                    s.read_exact(&mut probe)?;
-                    check(probe == [1])?;
-                    ack_us += ping.elapsed().as_micros();
-                    acks += 1;
-                    self.trace.progress(i, index, offset, offset);
-                    self.cut(i, index, offset)?;
-                    // Probe the authenticated stream only after draining data.
-                    // This is an in-band echo, never an independent control RTT.
-                    self.trace.phase("echo_write");
-                    let ping = Instant::now();
-                    s.write_all(&[2])?;
-                    s.flush()?;
-                    self.trace.phase("echo_wait");
-                    s.read_exact(&mut probe)?;
-                    check(probe == [2])?;
-                    let echo = ping.elapsed();
-                    control_us.push(echo.as_micros());
-                    pacer.observe_control(echo);
-                    if report.elapsed() >= Duration::from_millis(250) {
-                        pacer.observe_delivery(delivered, report.elapsed());
-                        delivered = 0;
-                        report = Instant::now();
-                    }
+                let mut m = window::Metrics::default();
+                let transfer = window::Part::new(pin, i, index, bytes.len())?.transmit(
+                    s,
+                    &bytes,
+                    &mut feedback,
+                    &mut m,
+                    self.leg == 2 && i == 2 && index == 1,
+                    self.tracker(g.deadline, i, index),
+                );
+                let page = pacer.decision_page(epoch.as_deref(), cursor, 512);
+                cursor = page["latest"].as_u64().ok_or_else(invalid)?;
+                epoch = Some(page["epoch"].as_str().ok_or_else(invalid)?.to_owned());
+                let row = json!({"grant":pin,"object":i,"index":index,"requested":bytes.len(),"us":started.elapsed().as_micros(),
+ "elapsed_us":self.trace.elapsed(),"initial_rate":rate,"after_rate":pacer.rate_bytes_s(),"read_hash_us":read_us,
+ "feedback":page,"window":m.summary(),"remaining_before":remaining,"estimate_s":estimate,"left_s":left,
+ "authority_us":self.trace.auth_us()-auth_start});
+                if let Err(err) = transfer {
+                    self.save("incomplete.json", &row)?;
+                    return Err(err);
                 }
+                self.active(g.deadline)?;
                 self.trace.in_flight.set(None);
                 self.trace.phase("range_log");
-                writeln!(
-                    log,
-                    "{}",
-                    json!({"object":i,"index":index,"sent":bytes.len(),"us":started.elapsed().as_micros(),"initial_rate":rate,"after_rate":pacer.rate_bytes_s(),
-                        "read_hash_us":read_us,"pace_us":pace_us,"tls_write_us":write_us,"frames":frames,
-                        "data_acks":acks,"data_ack_us":ack_us,"echo_us":control_us,"remaining_before":remaining,
-                        "estimate_s":estimate,"left_s":left,"authority_us":self.trace.auth_us()-auth_start})
-                )?;
+                let mut row = row;
+                row["sent"] = json!(bytes.len());
+                writeln!(log, "{row}")?;
                 bytes_by_object[i] += bytes.len() as u64;
                 reused[i] -= 1;
                 last = Some(index);
             }
             log.sync_data()?;
+            durable.sync_data()?;
         }
         self.save(
             "sent.json",
-            &json!({"bytes":billed,"tls":s.traffic(),"automatic":pacer.is_automatic(),"at":now()?}),
+            &json!({"bytes":billed,"tls":s.traffic(),"automatic":pacer.is_automatic(),"tandem":self.shared.is_some(),"peer":peer,"at":now()?}),
         )?;
         Ok((bytes_by_object, reused))
     }
@@ -918,7 +981,8 @@ impl Context<'_> {
                         let mut fetch = || -> io::Result<Vec<u8>> {
                             self.active(g.deadline)?;
                             // Each next fetch follows a one-part durable ledger barrier.
-                            if let Some(last) = pending.take() {
+let durable=pending.take();
+if let Some(last) = durable {
                                 writeln!(log, "{}", json!({"durable":last,"object":i}))?;
                                 log.sync_data()?;
                             }
@@ -928,48 +992,24 @@ impl Context<'_> {
                                 &Pull {
                                     grant: pin.into(),
                                     object: i,
-                                    index: Some(index),
+index: Some(index),durable,
                                 },
                             )?;
                             self.cut(i, index, 0)?;
                             self.trace.progress(i,index,0,0);
                             let mut buf = vec![0; part.bytes as usize];
-                            let mut read_us=0u128;
-                            let mut acks=0u32;
-                            let mut offset = 0;
-                            while offset < buf.len() {
-                                self.active(g.deadline)?;
-                                self.trace.phase("read_data");
-                                let started=Instant::now();
-                                let mut len = [0; 4];
-                                s.read_exact(&mut len)?;
-                                let n = u32::from_be_bytes(len) as usize;
-                                if n==0 && offset==0 && self.registration.recovery{
-                                    self.active(g.deadline)?;
-                                    s.write_all(&[3])?;s.flush()?;
-                                    self.rotate(g,pin,i,index)?;
-                                    return Err(invalid());
-                                }
-                                check((1..=128 << 10).contains(&n) && n <= buf.len() - offset)?;
-                                s.read_exact(&mut buf[offset..offset + n])?;
-                                read_us+=started.elapsed().as_micros();
-                                acks+=1;
-                                self.trace.progress(i,index,offset+n,offset);
-                                self.trace.phase("send_ack");
-                                s.write_all(&[1])?;
-                                s.flush()?;
-                                offset += n;
-                                self.trace.progress(i,index,offset,offset);
-                                self.cut(i, index, offset)?;
-                                self.trace.phase("echo_wait");
-                                let mut echo=[0];s.read_exact(&mut echo)?;check(echo==[2])?;
-                                self.trace.phase("echo_write");
-                                s.write_all(&echo)?;s.flush()?;
-                            }
+let mut m=window::Metrics::default();
+let result=window::Part::new(pin,i,index,buf.len())?.receive(s,&mut buf,&mut m,self.tracker(g.deadline,i,index));
+match result{
+ Ok(true)=>{},
+ Ok(false) if self.registration.recovery =>{self.active(g.deadline)?;self.rotate(g,pin,i,index)?;return Err(invalid())},
+ Ok(false)=>return Err(invalid()),
+ Err(err)=>{self.save("incomplete.json",&json!({"grant":pin,"object":i,"index":index,"elapsed_us":self.trace.elapsed(),"window":m.summary()}))?;return Err(err)}
+}
                             self.active(g.deadline)?;
                             self.trace.in_flight.set(None);
                             self.trace.phase("store");
-                            writeln!(log,"{}",json!({"object":i,"received_index":index,"bytes":buf.len(),"data_acks":acks,"read_us":read_us}))?;
+writeln!(log,"{}",json!({"object":i,"grant":pin,"received_index":index,"bytes":buf.len(),"data_acks":m.acks,"window":m.summary(),"elapsed_us":self.trace.elapsed()}))?;
                             pending = Some(index);
                             Ok(buf)
                         };
@@ -984,7 +1024,8 @@ impl Context<'_> {
                     Some(&mut timings),
                 )
                 .map_err(|e| recorded.unwrap_or_else(|| io::Error::other(e)))?;
-            if let Some(last) = pending.take() {
+            let durable = pending.take();
+            if let Some(last) = durable {
                 writeln!(log, "{}", json!({"durable":last,"object":i}))?;
                 log.sync_data()?;
             }
@@ -1020,6 +1061,7 @@ impl Context<'_> {
                     grant: pin.into(),
                     object: i,
                     index: None,
+                    durable,
                 },
             )?;
         }

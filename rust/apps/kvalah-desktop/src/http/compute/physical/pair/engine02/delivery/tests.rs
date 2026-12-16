@@ -261,6 +261,7 @@ fn earlier_break_cannot_witness_a_later_exit() {
         .verify(registration.local(), false)
         .unwrap();
     let ctx = Context {
+        shared: None,
         path: &path,
         d: &d,
         registration,

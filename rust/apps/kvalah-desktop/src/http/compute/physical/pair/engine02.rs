@@ -150,10 +150,8 @@ pub(super) fn command(
             batch,
         } => (python, model, uuid, shard + 2 * batch),
         Profile::Delivery { registration } => {
-            if !args.is_empty() {
-                return Err(invalid());
-            }
-            return delivery::Context {
+            let ctx = delivery::Context {
+                shared: None,
                 path,
                 d,
                 registration,
@@ -162,8 +160,12 @@ pub(super) fn command(
                 leg: 0,
                 batch: 0,
                 trace: delivery::Trace::new()?,
-            }
-            .run(mode);
+            };
+            return match args {
+                [] => ctx.run(mode),
+                [other] if mode == "--engine-deliver" => ctx.tandem(other),
+                _ => Err(invalid()),
+            };
         }
     };
     #[cfg(windows)]
