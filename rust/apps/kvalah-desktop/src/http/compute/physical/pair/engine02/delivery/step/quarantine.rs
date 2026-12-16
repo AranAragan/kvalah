@@ -218,7 +218,8 @@ impl JobState<'_> {
             shard,
             issued: now()?,
             expires: expiry,
-            window_ms: 30000u64.saturating_sub(anchor.elapsed().as_millis() as u64),
+            // Unsigned workspace preparation never authorizes a child.
+            window_ms: 0,
             steps: 1,
             apply: false,
         };
@@ -232,7 +233,9 @@ impl JobState<'_> {
             last_check?;
             let offline = match channel {
                 Some(link) => link.disconnect()?,
-                None => anchor,
+                // A local control has no socket. Its child receives the same
+                // post-staging budget, never credit for offline participation.
+                None => Instant::now(),
             };
             self.live()?;
             task.issued = now()?;
@@ -504,12 +507,16 @@ pub(in super::super::super) fn compute(
     )?;
     monitor.one_shot = Some(Box::new(move || {
         let at = now()?;
-        check(
-            start.elapsed() < Duration::from_millis(remaining_ms.saturating_sub(2000))
-                && at >= deadline
-                && at + 20 < t.expires
-                && lab::check(&own, &pin, scope, false)?.generation == session.generation,
-        )?;
+        if start.elapsed() >= Duration::from_millis(remaining_ms.saturating_sub(2000)) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "quarantine child window exhausted",
+            ));
+        }
+        check(at >= deadline && at + 20 < t.expires)
+            .map_err(|_| io::Error::other("quarantine assignment deadline"))?;
+        check(lab::check(&own, &pin, scope, false)?.generation == session.generation)
+            .map_err(|_| io::Error::other("quarantine generation changed"))?;
         if let Profile::Step { policy } = &cfg {
             lab::check(
                 &policy.delivery,
