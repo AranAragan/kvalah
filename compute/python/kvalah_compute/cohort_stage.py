@@ -51,7 +51,7 @@ queue = plan == "queue01"
 if queue:
     check("queue_forward" in globals() and role == "evaluate")
 prefix_plans = ("engine02-prefix", "engine02-prefix-1", "engine02-next",
-                "engine02-next-1", "engine02-third", "engine02-third-1")
+                "engine02-next-1", "engine02-third", "engine02-third-1", "engine02-msi")
 prefix02 = plan in prefix_plans
 packing = plan == "engine01-export"
 subset = plan[14:] if plan.startswith("engine01-tail-") else None

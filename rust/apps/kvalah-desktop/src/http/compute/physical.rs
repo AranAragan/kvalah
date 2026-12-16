@@ -430,6 +430,7 @@ fn run_stage(
                 | "engine02-next-1"
                 | "engine02-third"
                 | "engine02-third-1"
+                | "engine02-msi"
         )
     });
     if prefix && !cfg!(feature = "lab-engine") {

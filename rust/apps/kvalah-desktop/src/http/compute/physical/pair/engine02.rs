@@ -5,23 +5,25 @@ mod delivery;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
-const DESCRIPTORS: [&str; 6] = [
+const DESCRIPTORS: [&str; 7] = [
     "c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
     "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200",
     "366a31924a109d498ba45433435f0d069ec9924acbf8e16a181ad331695362df",
     "e78f6ae56579c667ec1b5201524e9c5607a03ee299e2f8f04eacd84d108d63d6",
     "2712db62a8cf4d122da09fbbe87a97907d297a8850d134e3400a3130babf2255",
     "2dbe84fcb414bfc46bba72713cc74e518ce36b62ea1f751986494824456dcf4e",
+    "65730c7830b05e816bef497432c3ec41820ddce8731f165a7f035ad8c7e211d1",
 ];
-const WIDTHS: [u8; 6] = [76, 96, 96, 72, 96, 83];
+const WIDTHS: [u8; 7] = [76, 96, 96, 72, 96, 83, 82];
 #[cfg(windows)]
-const PREFIXES: [&str; 6] = [
+const PREFIXES: [&str; 7] = [
     "engine02-prefix",
     "engine02-prefix-1",
     "engine02-next",
     "engine02-next-1",
     "engine02-third",
     "engine02-third-1",
+    "engine02-msi",
 ];
 fn activation_bytes(shard: usize) -> usize {
     8 * usize::from(WIDTHS[shard]) * 896 * 2
@@ -51,6 +53,16 @@ enum Profile {
         batch: usize,
     },
 }
+// Slots 0..6 already identify the three remote batches. The local
+// participant has exactly one pinned packet; it never gets a delivery slot.
+fn prefix_index(shard: usize, batch: usize) -> io::Result<usize> {
+    match (shard, batch) {
+        (0..=1, 0..=2) => Ok(shard + 2 * batch),
+        (2, 0) => Ok(6),
+        _ => Err(invalid()),
+    }
+}
+
 impl Profile {
     fn scope(&self) -> io::Result<&'static str> {
         match self {
@@ -64,8 +76,7 @@ impl Profile {
                 shard,
                 batch,
             } if cfg!(windows)
-                && *shard < 2
-                && *batch < 3
+                && prefix_index(*shard, *batch).is_ok()
                 && python.is_absolute()
                 && model.is_absolute()
                 && uuid.starts_with("GPU-") =>
@@ -176,7 +187,7 @@ pub(super) fn command(
             uuid,
             shard,
             batch,
-        } => (python, model, uuid, shard + 2 * batch),
+        } => (python, model, uuid, prefix_index(shard, batch)?),
         Profile::Delivery { registration } => {
             let ctx = delivery::Context {
                 shared: None,
@@ -277,4 +288,22 @@ pub(super) fn command(
         json!({"status":"prefix","bytes":data.len(),"sha256":result["activation"]})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod local_packet {
+    use super::*;
+    #[test]
+    fn only_a_single_msi_packet_can_follow_the_six_delivery_inputs() {
+        for i in 0..6 {
+            assert_eq!(prefix_index(i % 2, i / 2).unwrap(), i);
+        }
+        let msi = prefix_index(2, 0).unwrap();
+        assert_eq!(msi, 6);
+        assert_eq!(activation_bytes(msi), 1_175_552);
+        assert!(!DESCRIPTORS[..6].contains(&DESCRIPTORS[msi]));
+        for (shard, batch) in [(0, 3), (2, 1), (2, usize::MAX), (3, 0), (usize::MAX, 1)] {
+            assert!(prefix_index(shard, batch).is_err());
+        }
+    }
 }
