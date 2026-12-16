@@ -3,6 +3,8 @@
 use super::*;
 use kvalah_coordinator::paired::engine01::adam::{Adam, BYTES, bytes};
 use std::io::Seek;
+#[cfg(any(test, target_os = "macos"))]
+mod metal_cache;
 pub(in super::super::super) mod review;
 mod runtime;
 
@@ -495,7 +497,14 @@ pub(in super::super::super) fn compute(
         "consumed.json",
         &json!({"assignment":assignment,"time":deadline}),
     )?;
-    let mut command = spec.command(&t, remote)?;
+    #[cfg(target_os = "macos")]
+    let mut compiler = metal_cache::Scratch::new()?;
+    let mut command = spec.command(
+        &t,
+        remote,
+        #[cfg(target_os = "macos")]
+        &compiler,
+    )?;
     fresh(
         d,
         "stage-start.json",
@@ -588,11 +597,19 @@ pub(in super::super::super) fn compute(
         permit.quiesced()?;
     }
     #[cfg(target_os = "macos")]
+    compiler.dispatch();
+    #[cfg(target_os = "macos")]
     monitor.execute_observed(path, command, "train", false, false, |success| {
         // Sandbox forbids fork. The original group was retired and waited
         // for and the Governor persisted its charge even on a failed step.
         permit.quiesced()?;
-        record_drained(path, d, true, success)
+        record_drained(path, d, true, success)?;
+        compiler.retire()?;
+        fresh(
+            d,
+            "metal-retired.json",
+            &json!({"assignment":assignment,"private_frontend_removed":true}),
+        )
     })?;
     Ok(())
 }

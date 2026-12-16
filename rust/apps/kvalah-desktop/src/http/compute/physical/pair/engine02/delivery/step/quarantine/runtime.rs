@@ -179,7 +179,12 @@ impl Spec {
         check(digest(&self.python)? == self.runtime_digest)?;
         Ok(())
     }
-    pub(super) fn command(&self, t: &Ticket, remote: bool) -> io::Result<Command> {
+    pub(super) fn command(
+        &self,
+        t: &Ticket,
+        remote: bool,
+        #[cfg(target_os = "macos")] compiler: &super::metal_cache::Scratch,
+    ) -> io::Result<Command> {
         self.validate()?;
         let root = self.rx.join("en-pack");
         let packet = json!({"assignment":t.assignment,"root":root,"activation":t.input.activation,
@@ -198,13 +203,14 @@ impl Spec {
         let mut cmd = {
             let _ = BOX;
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            let policy = self.sandbox(&root)?;
+            let mut policy = self.sandbox(&root)?;
+            c.env_clear();
+            compiler.configure(&mut c, &mut policy)?;
             c.arg("-p")
                 .arg(policy)
                 .arg(&self.python)
                 .args(["-I", "-B", "-S", "-u", "-c"])
                 .current_dir(&root)
-                .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &root)
                 .env("TMPDIR", &root)
