@@ -126,7 +126,9 @@ impl Trace {
         }
         let bound = self.until.get();
         if utc.saturating_add(if bound.is_some() { 5 } else { 0 }) >= until
-            || bound.is_some_and(|v| Instant::now() >= v)
+            || bound.is_some_and(|v| {
+                v.saturating_duration_since(Instant::now()) <= Duration::from_secs(5)
+            })
         {
             self.phase("expired");
             return Err(io::ErrorKind::TimedOut.into());
