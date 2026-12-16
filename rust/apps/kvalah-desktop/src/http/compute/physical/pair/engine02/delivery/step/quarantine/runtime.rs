@@ -229,44 +229,94 @@ impl Spec {
             .and_then(Path::parent)
             .ok_or_else(invalid)?;
         let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(invalid)?);
-        let mut rules = String::from(
-            "(version 1)(deny default)(import \"system.sb\")(deny network*)(deny process-fork)(allow sysctl-read)(allow file-read-metadata)(allow file-read* (literal \"/dev/urandom\")(literal \"/dev/random\")(literal \"/dev/null\"))",
-        );
-        rules.push_str(&format!(
-            "(deny file-read-data file-write* (subpath {}))",
-            json!(home)
-        ));
-        for f in [&py, &app] {
-            rules.push_str(&format!("(allow process-exec (literal {}))", json!(f)));
-        }
-        for p in [
-            framework,
-            env,
-            Path::new("/System"),
-            Path::new("/usr/lib"),
-            Path::new("/usr/share"),
-            Path::new("/Library/Apple"),
-        ] {
-            check(
-                p.is_absolute()
-                    && p != home
-                    && p.parent().is_some()
-                    && self.excluded.iter().all(|f| !f.starts_with(p)),
-            )?;
-            rules.push_str(&format!(
-                "(allow file-read* file-map-executable (subpath {}))",
-                json!(p)
-            ));
-        }
-        rules.push_str(&format!("(allow file-read* (subpath {}))", json!(root)));
-        for p in &self.excluded {
-            rules.push_str(&format!(
-                "(deny file-read* file-write* (literal {}))",
-                json!(p)
-            ));
-        }
-        Ok(rules)
+        check(
+            env.join("pyvenv.cfg").is_file()
+                && env.join("lib/python3.12/site-packages").is_dir()
+                && env.canonicalize()? == env
+                && root.canonicalize()? == root
+                && home.canonicalize()? == home
+                && self.excluded.iter().all(|path| {
+                    path.canonicalize()
+                        .as_ref()
+                        .is_ok_and(|resolved| resolved == path)
+                }),
+        )?;
+        sandbox_rules(&home, env, root, &py, &app, &self.excluded)
     }
+}
+
+// Keep policy construction available to non-Apple contract tests.
+#[cfg(any(test, target_os = "macos"))]
+fn sandbox_rules(
+    home: &Path,
+    env: &Path,
+    root: &Path,
+    py: &Path,
+    app: &Path,
+    excluded: &[PathBuf; 3],
+) -> io::Result<String> {
+    let framework = py.parent().and_then(Path::parent).ok_or_else(invalid)?;
+    check(
+        home.is_absolute()
+            && home.parent().is_some()
+            && env.starts_with(home)
+            && env != home
+            && root.starts_with(home)
+            && root != home
+            && !root.starts_with(env)
+            && !env.starts_with(root)
+            && root.file_name().is_some_and(|name| name == "en-pack")
+            && framework.is_absolute()
+            && !framework.starts_with(home)
+            && excluded.iter().all(|p| !p.starts_with(root)),
+    )?;
+    let mut rules = String::from(
+        "(version 1)(deny default)(import \"system.sb\")(deny network*)(deny process-fork)(allow sysctl-read)(allow file-read-metadata)(allow file-read* (literal \"/dev/urandom\")(literal \"/dev/random\")(literal \"/dev/null\"))",
+    );
+    // A home-wide deny also matches later read grants on Darwin. Keep
+    // writes forbidden, and exclude only the two verified read roots.
+    rules.push_str(&format!(
+            "(deny file-write* (subpath {0}))(deny file-read-data (require-all (subpath {0})(require-not (subpath {1}))(require-not (subpath {2}))))",
+            json!(home), json!(env), json!(root)
+        ));
+    // Restrict the hardware grant to Metal's accelerator and surfaces.
+    // No WindowServer, network, preference or general IOKit access.
+    rules.push_str(concat!(
+            "(allow iokit-open-service (iokit-registry-entry-class \"IOAccelerator\" \"IOSurfaceRoot\"))",
+            "(allow iokit-open-user-client (iokit-connection \"IOAccelerator\")",
+            "(iokit-user-client-class \"IOAccelerationUserClient\" \"IOSurfaceAcceleratorClient\" ",
+            "\"IOSurfaceRootUserClient\" \"IOSurfaceSendRight\"))"
+        ));
+    for f in [py, app] {
+        rules.push_str(&format!("(allow process-exec (literal {}))", json!(f)));
+    }
+    for p in [
+        framework,
+        env,
+        Path::new("/System"),
+        Path::new("/usr/lib"),
+        Path::new("/usr/share"),
+        Path::new("/Library/Apple"),
+    ] {
+        check(
+            p.has_root()
+                && p != home
+                && p.parent().is_some()
+                && excluded.iter().all(|f| !f.starts_with(p)),
+        )?;
+        rules.push_str(&format!(
+            "(allow file-read* file-map-executable (subpath {}))",
+            json!(p)
+        ));
+    }
+    rules.push_str(&format!("(allow file-read* (subpath {}))", json!(root)));
+    for p in excluded {
+        rules.push_str(&format!(
+            "(deny file-read* file-write* (literal {}))",
+            json!(p)
+        ));
+    }
+    Ok(rules)
 }
 
 pub(super) struct Workspace {
@@ -327,6 +377,57 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn metal_reads_only_disjoint_lab_roots_under_home() {
+        use std::path::Path;
+        let base = std::env::temp_dir();
+        let home = base.join("qa");
+        let env = home.join("venv");
+        let pack = home.join("job/en-pack");
+        let py = base.join("runtime/bin/python");
+        let app = base.join("runtime/app");
+        let denied = [
+            home.join("snapshot"),
+            home.join("enrollment"),
+            home.join("policy"),
+        ];
+        let build =
+            |v: &Path, data: &Path| super::sandbox_rules(&home, v, data, &py, &app, &denied);
+        let policy = build(&env, &pack).unwrap();
+        for p in [&env, &pack] {
+            assert!(policy.contains(&format!("(require-not (subpath {}))", serde_json::json!(p))));
+        }
+        for p in &denied {
+            assert!(policy.contains(&format!(
+                "(deny file-read* file-write* (literal {}))",
+                serde_json::json!(p)
+            )));
+        }
+        for rule in [
+            "(deny default)",
+            "(deny network*)",
+            "(deny process-fork)",
+            "(deny file-write* (subpath",
+            "IOAccelerator",
+            "IOSurfaceRoot",
+        ] {
+            assert!(policy.contains(rule));
+        }
+        for bad in [
+            "(allow file-write",
+            "(allow network",
+            "(allow mach-lookup",
+            "(allow iokit-open)",
+        ] {
+            assert!(!policy.contains(bad));
+        }
+        assert!(build(&home, &pack).is_err());
+        assert!(build(&env, &env.join("en-pack")).is_err());
+        assert!(build(&env, &home).is_err());
+        assert!(build(&base, &pack).is_err());
+        assert!(build(&denied[0], &pack).is_err());
+    }
+
     #[test]
     fn embedded_tail_has_no_snapshot_or_external_inputs() {
         let src = super::kernel().unwrap();
