@@ -162,7 +162,7 @@ impl Sender {
     fn wrote(&mut self, n: usize) -> io::Result<()> {
         valid(n > 0 && n <= self.room())?;
         self.sent += n;
-        if self.sent == self.part.len || self.sent % BLOCK == 0 {
+        if self.sent == self.part.len || self.sent.is_multiple_of(BLOCK) {
             self.queue.push_back(Pending {
                 kind: ACK,
                 at: self.sent,
@@ -351,7 +351,7 @@ impl<T: Stream> Pump<'_, '_, T> {
             self.metrics.put(self.s, &chunk)?;
             self.metrics.frames += 1;
             tx.wrote(n)?;
-            if tx.sent == data.len() || tx.sent % BLOCK == 0 {
+            if tx.sent == data.len() || tx.sent.is_multiple_of(BLOCK) {
                 self.metrics.mark(self.origin, tx.sent, "sent");
             }
         }

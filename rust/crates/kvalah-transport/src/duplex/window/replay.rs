@@ -21,7 +21,7 @@ impl Write for Wire<'_> {
         let (reply, delay) = if kind == DATA {
             self.at += usize::from(n);
             assert_eq!(&buf[HEADER..], &self.data[pos..self.at]);
-            if self.at != self.data.len() && self.at % BLOCK != 0 {
+            if self.at != self.data.len() && !self.at.is_multiple_of(BLOCK) {
                 return Ok(buf.len());
             }
             (self.part.frame(ACK, self.at, 0), self.ack)

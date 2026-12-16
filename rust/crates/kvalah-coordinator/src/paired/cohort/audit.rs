@@ -20,9 +20,11 @@ pub struct Norms {
 fn vector(bytes: &[u8], limit: f32) -> io::Result<Vec<f32>> {
     ensure(bytes.len() == 4 * N, "wrong FP32 size")?;
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|a| {
-            let x = f32::from_le_bytes([a[0], a[1], a[2], a[3]]);
+            let x = f32::from_le_bytes(*a);
             if x.abs() < limit {
                 Ok(x)
             } else {
