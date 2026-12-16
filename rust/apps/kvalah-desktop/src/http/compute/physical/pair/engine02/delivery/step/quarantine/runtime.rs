@@ -183,7 +183,7 @@ impl Spec {
         self.validate()?;
         let root = self.rx.join("en-pack");
         let packet = json!({"assignment":t.assignment,"root":root,"activation":t.input.activation,
-            "batch":t.input.packet,"a":A,"manifest":tail::MANIFEST,"device":device(remote)});
+            "batch_pin":lab::digest(&encode(&t.input.packet)?),"a":A,"manifest":tail::MANIFEST,"device":device(remote,t.shard)});
         #[cfg(windows)]
         let mut cmd = {
             let mut c = Command::new(kvalah_platform::interpreter(&self.python)?);
@@ -271,7 +271,7 @@ impl Spec {
 
 pub(super) struct Workspace {
     root: PathBuf,
-    files: [String; 3],
+    files: [String; 4],
 }
 impl Workspace {
     pub(super) fn stage(
@@ -288,10 +288,12 @@ impl Workspace {
             "manifest.json".into(),
             "tail.safetensors".into(),
             format!("x{}.bin", t.input.packet.indices[0]),
+            "batch.json".into(),
         ];
         let create = |i: usize| File::create_new(root.join(&files[i]));
         create(0)?.write_all(manifest)?;
         create(2)?.write_all(data)?;
+        create(3)?.write_all(&encode(&t.input.packet)?)?;
         let mut f = create(1)?;
         weights.rewind()?;
         let mut h = Sha256::new();

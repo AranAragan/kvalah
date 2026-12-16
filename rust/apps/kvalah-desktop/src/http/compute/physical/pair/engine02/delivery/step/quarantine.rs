@@ -3,6 +3,7 @@
 use super::*;
 use kvalah_coordinator::paired::engine01::adam::{Adam, BYTES, bytes};
 use std::io::Seek;
+pub(in super::super) mod review;
 mod runtime;
 
 const A: &str = "66cd019f9ecc5b8ccbbc5f1d14a1b772351bb495dfa7275a6aa4c0af7c9f67e9";
@@ -105,7 +106,7 @@ impl Control {
         let signed = sign_device(d, &state.identity()?, false, &body)?;
         state.live()?;
         fresh(d, "assigned.json", &signed)?;
-        state.dispatch(input, self.shard, files, now + 120)
+        state.dispatch(input, self.shard, files, now + 120, Instant::now())
     }
 }
 pub(super) fn remote(
@@ -114,6 +115,7 @@ pub(super) fn remote(
     g: Grant,
     deadline: u64,
     spec: &Spec,
+    offline: Instant,
 ) -> io::Result<()> {
     qa.check()?;
     check(!qa.config.issuer && ctx.registration.slot == qa.config.slot)?;
@@ -132,7 +134,7 @@ pub(super) fn remote(
         remote: true,
     };
     check(state.session.generation == qa.session.generation)?;
-    state.dispatch(g.prefix, qa.config.slot - 1, files, deadline)
+    state.dispatch(g.prefix, qa.config.slot - 1, files, deadline, offline)
 }
 
 struct JobState<'a> {
@@ -163,12 +165,12 @@ impl JobState<'_> {
         shard: usize,
         mut files: [File; 3],
         deadline: u64,
+        anchor: Instant,
     ) -> io::Result<()> {
         let lock = self.d.lock_file("pair.lock").map_err(io::Error::other)?;
         lock.try_lock().map_err(io::Error::other)?;
         let expiry = deadline.min(self.session.expires);
         self.live()?;
-        let anchor = Instant::now();
         let start = now()?;
         check(
             expiry > start + 55
@@ -296,6 +298,12 @@ impl JobState<'_> {
         let mut verified = verify_result(t, &output, self.remote)?;
         verified["elapsed_us"] = json!(started.elapsed().as_micros());
         verified["stage"] = json!(stage.verified_stage.take().ok_or_else(invalid)?);
+        self.d
+            .create(
+                "sample.json",
+                &stage.first_envelope.take().ok_or_else(invalid)?,
+            )
+            .map_err(io::Error::other)?;
         check(started.elapsed() < remaining && now()? + 20 < t.expires)?;
         Ok(verified)
     }
@@ -319,10 +327,15 @@ fn verify_result(t: &Ticket, v: &Value, remote: bool) -> io::Result<Value> {
             && v["seed"] == 39017
             && v["frozen"] == true
             && v["isolation_checks"] == 3
-            && v["backend"] == if cfg!(windows) { "CUDA" } else { "MLX" }
+            && v["backend"]
+                == if remote && t.shard == 1 {
+                    "MLX"
+                } else {
+                    "CUDA"
+                }
             && v["device"]
                 .as_str()
-                .is_some_and(|x| x.contains(device(remote)))
+                .is_some_and(|x| x.contains(device(remote, t.shard)))
             && v["pid"].as_u64().is_some_and(|n| n > 0)
             && v["peak_bytes"].as_u64().is_some_and(|n| n > 0)
             && v["step_us"].as_u64().is_some_and(|n| n > 0)
@@ -352,8 +365,8 @@ fn verify_result(t: &Ticket, v: &Value, remote: bool) -> io::Result<Value> {
         "peak_bytes":v["peak_bytes"],"step_us":v["step_us"],"logits":v["logits"],"loss":v["loss"]}}),
     )
 }
-fn device(remote: bool) -> &'static str {
-    if cfg!(target_os = "macos") {
+fn device(remote: bool, shard: usize) -> &'static str {
+    if remote && shard == 1 {
         "M1 Pro"
     } else if remote {
         "RTX 2070"

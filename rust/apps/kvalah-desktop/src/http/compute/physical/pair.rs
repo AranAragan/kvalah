@@ -81,6 +81,7 @@ pub(super) fn enabled(path: &Path) -> io::Result<()> {
 }
 struct Stage {
     verified_stage: Option<String>,
+    first_envelope: Option<Vec<u8>>,
     process: Child,
     input: Option<ChildStdin>,
     reader: BufReader<ChildStdout>,
@@ -116,6 +117,7 @@ impl Stage {
             input: Some(input),
             reader,
             verified_stage: None,
+            first_envelope: None,
             key: None,
             session: Value::Null,
             seq: 0,
@@ -191,6 +193,9 @@ impl Stage {
         // Preserve the digest of the bytes actually verified. A round trip
         // through a JSON number can change their representation.
         self.verified_stage = Some(lab::digest(&raw));
+        if self.seq == 0 && self.role == "train" && cfg!(feature = "lab-engine") {
+            self.first_envelope = Some(line);
+        }
         result["_sample"] = receipt;
         self.seq += 1;
         Ok(result)

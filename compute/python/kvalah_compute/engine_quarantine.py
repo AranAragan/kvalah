@@ -73,7 +73,7 @@ def execute_one():
     global W, A, root, packets
     packet = json.loads(sys.argv[1])
     root = Path(packet["root"])
-    p = packet["batch"]
+    p = json.loads(checked("batch.json", packet["batch_pin"], 2048))
     idx = p["indices"]
     p.update(n=max(p["lengths"]), sha=packet["activation"])
     packets = {str(idx[0]): p}

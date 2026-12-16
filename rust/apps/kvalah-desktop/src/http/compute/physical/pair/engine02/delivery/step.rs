@@ -16,6 +16,8 @@ pub(in super::super) struct Policy {
     coordinator_binary: String,
     #[serde(default)]
     executor: Option<quarantine::Spec>,
+    #[serde(default)]
+    reference: Option<quarantine::review::Reference>,
 }
 impl Policy {
     pub(in super::super) fn identity(&self, d: &Directory) -> io::Result<()> {
@@ -48,6 +50,11 @@ impl Policy {
                 && (!self.issuer
                     || (cfg!(windows) && self.local_binary == self.coordinator_binary)),
         )?;
+        if let Some(reference) = &self.reference {
+            check(self.issuer && self.executor.is_none())?;
+            reference.validate()?;
+            return Ok("en-step-audit/1");
+        }
         if let Some(spec) = &self.executor {
             check(!self.issuer)?;
             spec.validate()?;
@@ -324,6 +331,9 @@ impl Policy {
         let _lock = cache.lock_file("delivery.lock").map_err(io::Error::other)?;
         _lock.try_lock().map_err(io::Error::other)?;
         let (g, grant, receipt) = package(&ctx, &qa)?;
+        if let Some(reference) = &self.reference {
+            reference.local(self.slot - 1, &self.local_binary)?;
+        }
         if inspect {
             println!(
                 "{}",
@@ -348,11 +358,18 @@ impl Policy {
             )
         };
         active()?;
+        let review = self.reference.is_some() || self.executor.is_some();
+        let request_version = if review {
+            "kvalah.en.step-request/2"
+        } else {
+            REQUEST
+        };
+        let version = if review { "kvalah.en.step/2" } else { ONE };
         let request: Signed = if self.issuer {
             recv(&mut socket)?
         } else {
             let q = ctx.sign(&Request {
-                version: REQUEST.into(),
+                version: request_version.into(),
                 binding: binding.clone(),
                 receipt: receipt.clone(),
                 generation: qa.session.generation,
@@ -368,7 +385,7 @@ impl Policy {
         };
         let q: Request = request.verify(&r.members[r.slot], true)?;
         check(
-            q.version == REQUEST
+            q.version == request_version
                 && q.member == r.members[r.slot]
                 && q.generation > 0
                 && q.receipt == receipt
@@ -395,7 +412,7 @@ impl Policy {
                 .min(ctx.session.expires);
             check(expires > issued + 55)?;
             ctx.sign(&One {
-                version: ONE.into(),
+                version: version.into(),
                 request: digest.clone(),
                 grant: grant.clone(),
                 receipt: receipt.clone(),
@@ -414,7 +431,7 @@ impl Policy {
         active()?;
         let ttl = a.expires.checked_sub(a.issued).ok_or_else(invalid)?;
         check(
-            a.version == ONE
+            a.version == version
                 && a.request == digest
                 && a.receipt == receipt
                 && a.grant == grant
@@ -454,10 +471,15 @@ impl Policy {
             send(&mut socket, &code)?;
         }
         drop(socket);
+        let offline = Instant::now();
         active()?;
-        if let Some(spec) = &self.executor {
-            check(!self.issuer && a.terms["apply"] == false && a.terms["count"] == 1)?;
-            return quarantine::remote(&qa, &ctx, g, a.expires, spec);
+        if review {
+            check(a.terms["apply"] == false && a.terms["count"] == 1)?;
+            if let Some(spec) = &self.executor {
+                check(!self.issuer)?;
+                quarantine::remote(&qa, &ctx, g, a.expires, spec, offline)?;
+            }
+            return quarantine::review::exchange(&qa, &ctx, &q, &a, &code, offline);
         }
         // Earlier enrollments never acquire execution rights retroactively.
         d.create(
