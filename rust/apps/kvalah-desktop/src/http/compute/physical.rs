@@ -264,8 +264,10 @@ impl Monitor {
             }
             let released = self.started.elapsed().as_micros();
             let start = preparation::moment(self.started);
+            let mut private = Vec::new();
             let res: Value = if let Some(x) = exchange {
-                let (mut value, steps) = x.run(self, &messages, &mut input)?;
+                let (mut value, steps, local) = x.run(self, &messages, &mut input)?;
+                private = local;
                 value["result"]["engine"] = steps;
                 value
             } else if queue && seq > 0 {
@@ -336,12 +338,12 @@ impl Monitor {
                 "budget":budget,"stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
             };
             let mut out = io::stdout().lock();
-            writeln!(
-                out,
-                "{}",
-                json!({"receipt":STANDARD.encode(&receipt),
-                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),"key":STANDARD.encode(signer.public_key().as_ref())})
-            )?;
+            let mut envelope = json!({"receipt":STANDARD.encode(&receipt),
+                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),"key":STANDARD.encode(signer.public_key().as_ref())});
+            if !private.is_empty() {
+                envelope["local_steps"] = json!(private);
+            }
+            writeln!(out, "{envelope}")?;
             out.flush()?;
         }
         Err(invalid())

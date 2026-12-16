@@ -25,6 +25,7 @@ fn digest(v: &[u8]) -> String {
 
 pub(super) struct Exchange {
     adam: Adam,
+    audit: kvalah_coordinator::paired::cohort::audit::Chain,
     parent: String,
     count: u32,
     round: u32,
@@ -57,6 +58,7 @@ impl Exchange {
         let parent = digest(&data);
         Ok(Self {
             adam: Adam::new(&data, &parent)?,
+            audit: kvalah_coordinator::paired::cohort::audit::Chain::start(&data, &parent)?,
             parent,
             count,
             round,
@@ -69,8 +71,9 @@ impl Exchange {
         monitor: &mut Monitor,
         rx: &Receiver<Vec<u8>>,
         tx: &mut impl Write,
-    ) -> io::Result<(Value, Value)> {
+    ) -> io::Result<(Value, Value, Vec<String>)> {
         let mut log = Vec::new();
+        let mut local = Vec::new();
         let mut child = String::new();
         for i in 1..=self.count {
             let frame = monitor.receive(rx)?;
@@ -85,7 +88,10 @@ impl Exchange {
             {
                 return Err(invalid());
             }
-            let gradient = STANDARD.decode(g.gradient).map_err(|_| invalid())?;
+            let gradient = STANDARD.decode(&g.gradient).map_err(|_| invalid())?;
+            if self.count > 1 {
+                local.push(g.gradient);
+            }
             let start = Instant::now();
             self.adam.step(i, &gradient)?;
             let us = start.elapsed().as_micros();
@@ -93,13 +99,16 @@ impl Exchange {
             let updated = bytes(b);
             child = digest(&updated);
             let moments = [digest(&bytes(m)), digest(&bytes(v))];
+            let checked = self
+                .audit
+                .verify(i, &gradient, &child, [&moments[0], &moments[1]])?;
             let mut line = serde_json::to_vec(
                 &json!({"step":i,"seq":self.seq,"child":child,"b":STANDARD.encode(&updated)}),
             )?;
             line.push(b'\n');
             tx.write_all(&line)?;
             tx.flush()?;
-            log.push(json!({"step":i,"child":child,"moments":moments,"in_bytes":frame.len(),"out_bytes":line.len(),"math_us":us,"service_us":at.elapsed().as_micros()}));
+            log.push(json!({"step":i,"gradient_sha256":digest(&gradient),"norm":checked.before,"clipped_norm":checked.after,"child":child,"moments":moments,"in_bytes":frame.len(),"out_bytes":line.len(),"math_us":us,"service_us":at.elapsed().as_micros()}));
         }
         let frame = monitor.receive(rx)?;
         let v: Value = serde_json::from_slice(&frame)?;
@@ -107,6 +116,6 @@ impl Exchange {
         if r["child"] != child || r.get("engine").is_some() || r["step"] != self.count {
             return Err(invalid());
         }
-        Ok((v, json!(log)))
+        Ok((v, json!(log), local))
     }
 }

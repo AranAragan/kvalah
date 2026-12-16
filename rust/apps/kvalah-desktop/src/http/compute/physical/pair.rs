@@ -137,7 +137,7 @@ impl Stage {
         if line.len() > 2 * LIMIT || !line.ends_with(b"\n") {
             return Err(io::Error::other("stage closed without signed result"));
         }
-        let v: Value = serde_json::from_slice(&line)?;
+        let mut v: Value = serde_json::from_slice(&line)?;
         let field = |k: &str| {
             STANDARD
                 .decode(v[k].as_str().ok_or_else(invalid)?)
@@ -165,7 +165,27 @@ impl Stage {
         if !result.is_object() {
             return Err(invalid());
         }
-        self.log.write_all(&line)?;
+        // Only step digests are part of the signed log. The supervisor
+        // checks the transient bytes against those digests before use.
+        if result.get("_steps").is_some() {
+            return Err(invalid());
+        }
+        let local = v.as_object_mut().ok_or_else(invalid)?.remove("local_steps");
+        if let Some(steps) = local {
+            let count = steps.as_array().ok_or_else(invalid)?.len();
+            if count != 0 {
+                if count != 4
+                    || self.role != "train"
+                    || result["engine"].as_array().is_none_or(|a| a.len() != 4)
+                {
+                    return Err(invalid());
+                }
+                result["_steps"] = steps;
+            }
+            writeln!(self.log, "{v}")?;
+        } else {
+            self.log.write_all(&line)?;
+        }
         result["_sample"] = receipt;
         self.seq += 1;
         Ok(result)
