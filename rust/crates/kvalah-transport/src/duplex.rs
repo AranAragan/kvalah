@@ -209,6 +209,7 @@ impl Pair {
             return Err(invalid(()));
         }
         let mode = KeyExchange::Required;
+        observe("tls_identity");
         let peer = tls::parse_certificate_pin(pin).map_err(invalid)?;
         let cert = CertificateDer::from(certificate);
         let key = PrivateKeyDer::try_from(key).map_err(invalid)?;
@@ -228,6 +229,7 @@ impl Pair {
         let start = Instant::now();
         let binding;
         let stream: Box<dyn Duplex> = if let Some(ip) = worker {
+            observe("tls_server_config");
             let provider = tls::provider(mode);
             let cfg = ServerConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(mode.versions())
@@ -277,7 +279,9 @@ impl Pair {
                 .set_read_timeout(Some(Duration::from_secs(timeout)))?;
             Box::new(StreamOwned::new(tls, sock))
         } else {
+            observe("tls_client_config");
             let cfg = tls::client_config(pin, mode, Some((cert, key))).map_err(invalid)?;
+            observe("tls_client_session");
             let mut tls =
                 ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
                     .map_err(invalid)?;
@@ -328,5 +332,30 @@ impl Write for Pair {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn missing_identity_is_diagnosed_before_any_dial() {
+        let stages = RefCell::new(Vec::new());
+        let result = Pair::open_delivery_observed(
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1024),
+            None,
+            Vec::new(),
+            Vec::new(),
+            &"a".repeat(64),
+            || Ok(()),
+            |event| match event {
+                DeliveryEvent::Stage(stage) => stages.borrow_mut().push(stage),
+                _ => panic!("unexpected connection"),
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(stages.into_inner(), ["tls_identity"]);
     }
 }
