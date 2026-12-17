@@ -4,7 +4,7 @@ use super::{Path, Value, json, read};
 use dioxus::prelude::*;
 
 pub(super) fn profile(root: &Path) -> Value {
-    if !root.join(".kvalah-desktop-lab").is_file() {
+    if !cfg!(feature = "lab-engine") || !root.join(".kvalah-desktop-lab").is_file() {
         return Value::Null;
     }
     let cfg = read(root, "pair.json");
@@ -49,6 +49,30 @@ pub(super) fn profile(root: &Path) -> Value {
 
 pub(super) fn status(value: &Value, running: bool, ru: bool) -> &'static str {
     let r = &value["report"];
+    if value["engine"]["guarded"] == true {
+        return if value["revoked"] == true {
+            [
+                "Stop requested, verify release",
+                "Запрошена остановка. Проверьте освобождение",
+            ]
+        } else {
+            [
+                "Lab permission unavailable",
+                "Лабораторный допуск недоступен",
+            ]
+        }[usize::from(ru)];
+    }
+    if value["engine"]["delivery"] == true {
+        return if r["state"] == "recorded" {
+            ["Local record saved", "Результат записан"]
+        } else if running {
+            ["In progress", "Выполняется"]
+        } else if r["state"] == "inspect" {
+            ["Check session", "Требуется сверка"]
+        } else {
+            ["Ready", "Готово"]
+        }[usize::from(ru)];
+    }
     let complete = r["state"] == "completed" && !running;
     let msg = if complete
         && r["result"]["passes"].as_array().is_some_and(|passes| {

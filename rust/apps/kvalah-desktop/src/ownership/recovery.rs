@@ -206,16 +206,22 @@ pub(crate) mod windows {
     }
 
     pub(crate) fn guardian(path: &Path, role: &str, cut: u64) -> io::Result<()> {
+        if guardian_outcome(path, role, cut)? {
+            Ok(())
+        } else {
+            Err(io::Error::other("compute stage interrupted"))
+        }
+    }
+
+    /// Ok(false) means the observed root failed but its job is empty and
+    /// any matching recovery record has been settled by this supervisor.
+    pub(crate) fn guardian_outcome(path: &Path, role: &str, cut: u64) -> io::Result<bool> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(path)
             .arg("--pair-compute")
             .arg(role)
             .arg(cut.to_string());
-        if supervise(path, cmd)? {
-            Ok(())
-        } else {
-            Err(io::Error::other("compute stage interrupted"))
-        }
+        supervise(path, cmd)
     }
 
     #[cfg(debug_assertions)]

@@ -3,6 +3,7 @@
 //! numerical probes and receipts. The frozen base stays on each host.
 use super::*;
 use rounds::Journal;
+pub mod audit;
 mod barrier;
 mod schedule;
 use schedule::{Recipe, Scheduler};
@@ -129,6 +130,65 @@ fn validate(r: &Value, q: &Value) -> io::Result<Vec<u8>> {
                 }),
             "invalid native step proof",
         )?;
+        // Probe gradients already belong to the signed result. A local
+        // fit provides the remaining steps only through the private IPC pipe.
+        ensure(seed == 39017, "unknown adapter")?;
+        let initial = if probe {
+            ensure(
+                q["round"] == 0
+                    && q["shard"] == 0
+                    && r["parent"].is_null()
+                    && q["parent"].is_null()
+                    && r.get("_steps").is_none(),
+                "probe lineage",
+            )?;
+            vec![0u8; SIZE]
+        } else {
+            let data = tensor(&q["delta"])?;
+            ensure(
+                hash(&data) == q["parent"]
+                    && r["_steps"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == proof.len()),
+                "missing private step evidence",
+            )?;
+            data
+        };
+        let mut replay = audit::Chain::start(&initial, &hash(&initial))?;
+        for (offset, fields) in proof.iter().enumerate() {
+            let input = if probe {
+                &r["grad"]
+            } else {
+                &r["_steps"][offset]
+            };
+            let data = decode(input)?;
+            ensure(
+                Some(STANDARD.encode(&data).as_str()) == input.as_str()
+                    && ((probe && fields.get("gradient_sha256").is_none())
+                        || fields["gradient_sha256"] == hash(&data)),
+                "gradient representation",
+            )?;
+            let moments = &fields["moments"];
+            let checked = replay.verify(
+                (offset + 1) as u32,
+                &data,
+                string(fields, "child")?,
+                [
+                    moments[0].as_str().ok_or_else(|| reject("missing m"))?,
+                    moments[1].as_str().ok_or_else(|| reject("missing v"))?,
+                ],
+            )?;
+            if !probe || fields.get("norm").is_some() {
+                for (key, norm) in [("norm", checked.before), ("clipped_norm", checked.after)] {
+                    ensure(
+                        fields[key]
+                            .as_f64()
+                            .is_some_and(|x| (x - norm).abs() <= norm * 1e-12),
+                        "gradient norm",
+                    )?;
+                }
+            }
+        }
     } else {
         ensure(r.get("engine").is_none(), "unsolicited optimizer")?;
     }
@@ -395,6 +455,12 @@ pub fn run(
         "membership",
     )?;
     let recipe = Recipe::parse(job, n)?;
+    // Before opening a GPU stage or publishing an assignment, refuse
+    // legacy native training which cannot provide replayable steps.
+    ensure(
+        !recipe.native || n == 1,
+        "legacy native fit lacks authorized gradient replay",
+    )?;
     let (data, ids) = pins(job, recipe, false);
     let version = if job.engine01() {
         "engine01-v1"
@@ -473,6 +539,9 @@ pub fn run(
                 let combined = barrier::reduce(&parts, x)?;
                 let reduced = now.elapsed().as_micros();
                 for a in &mut answers {
+                    a.as_object_mut()
+                        .ok_or_else(|| reject("result"))?
+                        .remove("_steps");
                     a.as_object_mut()
                         .ok_or_else(|| reject("result"))?
                         .remove("delta");
@@ -787,5 +856,69 @@ mod tests {
         ] {
             assert_ne!(a, operation(c, s, r, p).unwrap());
         }
+    }
+}
+
+// The original probes are signed and private. Unit tests in hosted builds
+// cover denial only. Run replay locally with the approved evidence directory.
+#[cfg(test)]
+mod checked_steps {
+    use super::*;
+    #[test]
+    fn a_missing_native_witness_cannot_pass() {
+        let q = json!({"optimizer":"adam-v1","op":"probe","seed":39017,"round":0,"shard":0});
+        assert!(validate(&json!({}), &q).is_err());
+    }
+    #[test]
+    fn replay_operator_probes_or_reject_missing_bytes() {
+        let mut q = probe(39017);
+        q["optimizer"] = json!("adam-v1");
+        let Some(root) = std::env::var_os("KVALAH_ADAM_REPLAY") else {
+            assert!(audit::Chain::start(&[], "").is_err());
+            return;
+        };
+        let mut n = 0;
+        for f in std::fs::read_dir(root).unwrap() {
+            let f = f.unwrap();
+            if !f.file_name().to_string_lossy().starts_with("aud-") {
+                continue;
+            }
+            let r: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+            let first = validate(&r, &q).unwrap();
+            for variant in 0..10 {
+                let mut x = r.clone();
+                match variant {
+                    0 => x["engine"][0]["moments"].as_array_mut().unwrap().reverse(),
+                    1 => x["engine"][0]["step"] = json!(2),
+                    2 => x["engine"] = json!([]),
+                    3 => x["engine"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(r["engine"][0].clone()),
+                    4 => x["grad"] = r["delta"].clone(),
+                    5 => x["parent"] = r["child"].clone(),
+                    6 => x["shard"] = json!(1),
+                    7 => x["grad"] = Value::Null,
+                    8 => {
+                        let mut b = decode(&r["grad"]).unwrap();
+                        b[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                        x["grad"] = json!(STANDARD.encode(b));
+                    }
+                    _ => {
+                        let mut b = first.clone();
+                        b[0] ^= 1;
+                        let pin = hash(&b);
+                        x["child"] = json!(pin);
+                        x["engine"][0]["child"] = json!(pin);
+                        x["delta"] = json!(STANDARD.encode(b));
+                    }
+                }
+                assert!(validate(&x, &q).is_err(), "accepted mutation {variant}");
+            }
+            assert_eq!(first, validate(&r, &q).unwrap());
+            n += 1;
+        }
+        assert_eq!(n, 6);
+        println!("signed source replays={n}, rejected mutations={}", n * 10);
     }
 }

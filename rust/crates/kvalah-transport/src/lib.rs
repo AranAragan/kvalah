@@ -6,7 +6,7 @@ mod error;
 pub mod lifecycle;
 pub mod server;
 mod tls;
-pub use tls::parse_certificate_pin;
+pub use tls::{paired_receipt_key, parse_certificate_pin};
 pub mod traffic;
 pub use client::{Channel, Client, Limits, PART_READ_LIMIT, Reply, RequestBody, Timings};
 pub use error::{Diagnostic, Phase, TransportError, response_error};

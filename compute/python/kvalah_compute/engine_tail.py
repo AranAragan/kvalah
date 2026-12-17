@@ -68,3 +68,43 @@ def tail_batch(indices):
     x = np.frombuffer(raw, dtype="<f2").reshape(8, n, 896).copy()
     check(np.isfinite(x).all())
     return [[0]*k for k in lengths], targets, tensor(x)
+
+
+def checked_en02(pin):
+    p = work / "en02.json"
+    check(p.is_file() and not p.is_symlink())
+    with p.open("rb") as f:
+        raw = f.read((1 << 20)+1)
+    check(len(raw) <= 1 << 20 and sha(raw) == pin)
+    return raw
+
+
+def export_en02():
+    import os
+    slot = prefix_plans.index(plan)
+    ordinal, shard = (0, 2) if slot == 6 else divmod(slot, 2)
+    indexes = en_data["schedule"][shard][ordinal]
+    check(len(indexes) == 8 and len(set(indexes)) == (7 if (shard, ordinal) == (1, 2) else 8))
+    check(all(en_data["train"][i]["shard"] == shard for i in indexes))
+    sequences = [rows[i][0]+rows[i][1][:1] for i in indexes]
+    packet = dict(indices=indexes, lengths=list(map(len, sequences)),
+                  labels=[rows[i][1] for i in indexes], masks=digest([rows[i] for i in indexes]))
+    pins02 = ("c75175d5f89863913af915e6390dc90552487beb3ab14ef1ef87f2cdb566eb86",
+              "311eaafca119a1a98028b3205ba96330091e5badfe646c167d58ae48c8310200",
+              "366a31924a109d498ba45433435f0d069ec9924acbf8e16a181ad331695362df",
+              "e78f6ae56579c667ec1b5201524e9c5607a03ee299e2f8f04eacd84d108d63d6",
+              "2712db62a8cf4d122da09fbbe87a97907d297a8850d134e3400a3130babf2255",
+              "2dbe84fcb414bfc46bba72713cc74e518ce36b62ea1f751986494824456dcf4e",
+              "65730c7830b05e816bef497432c3ec41820ddce8731f165a7f035ad8c7e211d1")
+    check(digest(packet) == pins02[slot])
+    with xp.inference_mode():
+        hidden = forward(None, batch(sequences), None)
+        check(hidden.is_cuda and hidden.shape == (8, (76, 96, 96, 72, 96, 83, 82)[slot], 896))
+        buf = np.asarray(cpu(hidden), dtype="<f2")
+    check(np.isfinite(buf).all())
+    raw = buf.tobytes()
+    with (work / "x02.bin").open("xb") as dest:
+        dest.write(raw)
+        dest.flush()
+        os.fsync(dest.fileno())
+    return dict(en_batch=packet, activation=sha(raw))

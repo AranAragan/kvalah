@@ -66,6 +66,7 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 }
 
 struct Monitor {
+    one_shot: Option<Box<dyn Fn() -> io::Result<()>>>,
     started: Instant,
     governor: Governor,
     #[cfg(windows)]
@@ -93,6 +94,7 @@ impl Monitor {
             uuid: _uuid.to_owned(),
             #[cfg(windows)]
             device: None,
+            one_shot: None,
             revoked: enrolled.then(|| path.join("revoked")),
         })
     }
@@ -140,10 +142,11 @@ impl Monitor {
         Ok(())
     }
     fn ready(&mut self, initial: bool) -> io::Result<bool> {
-        if let Some(flag) = &self.revoked
-            && flag.try_exists()?
-        {
-            return Err(io::Error::other("session cancelled"));
+        if let Some(poll) = &self.one_shot {
+            poll()?;
+        }
+        if let Some(flag) = &self.revoked {
+            pair::enabled(flag.parent().ok_or_else(invalid)?)?;
         }
         #[cfg(windows)]
         let host = {
@@ -266,8 +269,10 @@ impl Monitor {
             }
             let released = self.started.elapsed().as_micros();
             let start = preparation::moment(self.started);
+            let mut private = Vec::new();
             let res: Value = if let Some(x) = exchange {
-                let (mut value, steps) = x.run(self, &messages, &mut input)?;
+                let (mut value, steps, local) = x.run(self, &messages, &mut input)?;
+                private = local;
                 value["result"]["engine"] = steps;
                 value
             } else if queue && seq > 0 {
@@ -338,12 +343,12 @@ impl Monitor {
                 "budget":budget,"stage_us":[queued,arrived,released,received],"wall_ms":wall,"rest_ms":rest.as_millis()}))?
             };
             let mut out = io::stdout().lock();
-            writeln!(
-                out,
-                "{}",
-                json!({"receipt":STANDARD.encode(&receipt),
-                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),"key":STANDARD.encode(signer.public_key().as_ref())})
-            )?;
+            let mut envelope = json!({"receipt":STANDARD.encode(&receipt),
+                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),"key":STANDARD.encode(signer.public_key().as_ref())});
+            if !private.is_empty() {
+                envelope["local_steps"] = json!(private);
+            }
+            writeln!(out, "{envelope}")?;
             out.flush()?;
         }
         Err(invalid())
@@ -416,6 +421,21 @@ fn run_stage(
     let subset = plan
         .first()
         .and_then(|p| kvalah_coordinator::paired::engine01::tail::fingerprint(p));
+    let prefix = plan.first().is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "engine02-prefix"
+                | "engine02-prefix-1"
+                | "engine02-next"
+                | "engine02-next-1"
+                | "engine02-third"
+                | "engine02-third-1"
+                | "engine02-msi"
+        )
+    });
+    if prefix && !cfg!(feature = "lab-engine") {
+        return Err(invalid());
+    }
     let export = plan.first().is_some_and(|p| p == "engine01-export");
     let native = subset.is_some()
         || export
@@ -423,7 +443,7 @@ fn run_stage(
             .first()
             .is_some_and(|v| matches!(v.as_str(), "engine01-r2" | "engine01-r3"));
     let queue = plan.first().is_some_and(|x| x == "queue01");
-    let engine = queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
+    let engine = prefix || queue || native || plan.first().is_some_and(|v| v == "engine01-r1");
     if engine {
         use kvalah_coordinator::paired::engine01::Plan;
         #[cfg(windows)]
@@ -465,14 +485,14 @@ fn run_stage(
         )?;
     }
     let mut adapter_plan = plan.to_vec();
-    if engine && !native && !queue {
+    if engine && !native && !queue && !prefix {
         adapter_plan[0] = "tickets".into();
     }
     // R3 changes only placement. Keep exactly the R2 adapter contract.
     if adapter_plan.first().is_some_and(|p| p == "engine01-r3") {
         adapter_plan[0] = "engine01-r2".into();
     }
-    let code = if subset.is_some() || export {
+    let code = if prefix || subset.is_some() || export {
         concat!(
             include_str!("../../../../../../compute/python/kvalah_compute/engine_tail.py"),
             "\n",
@@ -529,32 +549,64 @@ fn run_stage(
         cmd.arg(limit.to_string());
     }
     permit.before_dispatch()?;
-    let mut child = OwnedProcess::spawn(cmd)?;
-    // On cancellation, telemetry loss or transport failure, drop the owned
-    // job immediately. Only the retained outer supervisor may settle it.
-    let result = monitor.drive(&mut child, role, native, queue);
-    #[cfg(windows)]
-    {
-        result?;
-        let wait = Instant::now();
-        while child.try_wait()?.is_none() {
-            if wait.elapsed() > Duration::from_secs(8) {
-                return Err(io::Error::other("stage shutdown timed out"));
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        child.drain_after_exit(Duration::from_secs(4))?;
-    }
-    #[cfg(not(windows))]
-    child.terminate()?;
-    monitor
-        .governor
-        .settle_local_elapsed(preparation::moment(monitor.started));
-    preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
+    monitor.execute(path, cmd, role, native, queue)?;
     permit.quiesced()?;
-    #[cfg(not(windows))]
-    result?;
     Ok(())
+}
+impl Monitor {
+    fn execute(
+        &mut self,
+        path: &Path,
+        cmd: Command,
+        role: &str,
+        native: bool,
+        queue: bool,
+    ) -> io::Result<()> {
+        self.execute_observed(path, cmd, role, native, queue, |_| Ok(()))
+    }
+
+    // The callback is never reached when the child group or ledger is uncertain.
+    fn execute_observed(
+        &mut self,
+        path: &Path,
+        cmd: Command,
+        role: &str,
+        native: bool,
+        queue: bool,
+        drained: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let monitor = self;
+        let mut child = OwnedProcess::spawn(cmd)?;
+        // On cancellation, telemetry loss or transport failure, drop the owned
+        // job immediately. Only the retained outer supervisor may settle it.
+        let result = monitor.drive(&mut child, role, native, queue);
+        #[cfg(windows)]
+        {
+            result?;
+            let wait = Instant::now();
+            while child.try_wait()?.is_none() {
+                if wait.elapsed() > Duration::from_secs(8) {
+                    return Err(io::Error::other("stage shutdown timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            child.drain_after_exit(Duration::from_secs(4))?;
+        }
+        #[cfg(not(windows))]
+        child.terminate()?.ok_or_else(invalid)?;
+        monitor
+            .governor
+            .settle_local_elapsed(preparation::moment(monitor.started));
+        preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
+        #[cfg(not(windows))]
+        {
+            drained(result.is_ok())?;
+            result?;
+        }
+        #[cfg(windows)]
+        drained(true)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

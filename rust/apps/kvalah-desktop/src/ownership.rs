@@ -3,6 +3,8 @@
 pub(crate) mod budget;
 mod domain;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) mod lab;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
 pub(crate) mod recovery;
 use domain::Domain;
@@ -472,6 +474,41 @@ impl WorkerOwner {
     }
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+impl WorkerPermit {
+    /// Recover only a training reservation we still hold, before the dispatch transition.
+    /// A failed transition to Dispatching must never enter this path.
+    pub(crate) fn cancel_unstarted(mut self) -> io::Result<()> {
+        let mut active = self.owner.active.lock().map_err(|_| resource_busy())?;
+        let worker = active.as_mut().ok_or_else(resource_busy)?;
+        if worker.unconfirmed
+            || self.workload != Workload::Training
+            || worker.lanes.transfer.is_some()
+            || worker.lanes.compute != Some((self.workload, self.generation))
+        {
+            return Err(resource_busy());
+        }
+        let lease = &mut worker.lease;
+        let mut saved = load(&lease.directory)?;
+        lease.directory.verify_source(&saved)?;
+        let operation = saved.recovery.as_ref().ok_or_else(resource_busy)?;
+        if saved.generation != self.generation
+            || operation.phase != recovery::Phase::Reserved
+            || operation.generation != self.generation
+            || !lease.fence.recovery.as_ref().is_some_and(|op| {
+                op.operation == operation.operation && op.phase == recovery::Phase::Reserved
+            })
+        {
+            return Err(resource_busy());
+        }
+        recovery::resume(&lease.directory, &mut saved)?;
+        lease.fence = saved;
+        self.finished = true;
+        *active = None;
+        Ok(())
+    }
+}
+
 impl kvalah_worker::ExecutionPermit for WorkerPermit {
     fn before_dispatch(&mut self) -> io::Result<()> {
         let mut active = self.owner.active.lock().map_err(|_| resource_busy())?;
@@ -696,6 +733,37 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_training_never_settles_an_unknown_dispatch() {
+        use kvalah_worker::ExecutionPermit as _;
+        let tmp = kvalah_platform::private_tempdir().unwrap();
+        let path = tmp.path();
+        let worker = WorkerOwnership::with_source(path.into(), Some("desktop".into()));
+        let profile = Directory::open(path).unwrap();
+        let permit = worker.take(Workload::Training).unwrap();
+        assert!(lock_quiescent(&profile).is_err());
+        let g = permit.generation;
+        permit.cancel_unstarted().unwrap();
+        let host = Domain::open(Directory::open(path).unwrap()).unwrap();
+        let saved = load(&host).unwrap();
+        assert_eq!(saved.recovered_generation, Some(g));
+        assert!(saved.owner.is_none() && saved.recovery.is_none());
+        let receipt = || host.read("compute-budget-v1.json", 65536).unwrap().unwrap();
+        let first = receipt();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&first).unwrap()["worker_receipt"][0],
+            g
+        );
+        drop(lock_quiescent(&profile).unwrap());
+        let mut next = worker.take(Workload::Training).unwrap();
+        next.before_dispatch().unwrap();
+        assert!(next.cancel_unstarted().is_err());
+        drop(worker);
+        assert!(lock_quiescent(&profile).is_err());
+        assert!(Lease::take(path, Workload::Training).is_err());
+        assert_eq!(receipt(), first);
+    }
 
     #[test]
     fn worker_lanes_publish_and_release_independent_owners_under_the_original_lock() {

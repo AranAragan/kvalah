@@ -528,7 +528,15 @@ impl TrafficController {
                 ordered = None;
             }
             let start = Instant::now();
-            sleep(wait).await;
+            // A fractional token deficit can round to zero nanoseconds. Do
+            // not spin at one instant or forgive the deficit. Recheck after
+            // at least one timer tick, including the per-peer bucket.
+            sleep(if wait.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                wait
+            })
+            .await;
             if self.is_automatic() {
                 let mut bucket = self.bucket.lock().expect("traffic bucket");
                 bucket.pacing_wait_us = bucket
@@ -1487,6 +1495,53 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn two_delivery_slots_share_credit_and_cancel_independently() {
+        let clock = Instant::now();
+        let budget = TrafficController::automatic();
+        let mut workers = Vec::new();
+        for (source, delay) in [("slot1", 12), ("slot2", 141)] {
+            budget.observe_control_from(source, Duration::from_millis(delay));
+            let lane = budget.clone();
+            workers.push(tokio::spawn(async move {
+                let _active = lane.track_body_for(source);
+                for _ in 0..128 {
+                    lane.send_to(source, 1024).await;
+                }
+            }));
+        }
+        sleep(Duration::from_millis(515)).await;
+        let snapshot = || {
+            let b = budget.bucket.lock().unwrap();
+            let p = &b.references;
+            assert_eq!(p.len(), 2);
+            assert_eq!(p[0].minimum, Some(Duration::from_millis(12)));
+            assert_eq!(p[1].minimum, Some(Duration::from_millis(141)));
+            assert_eq!(b.released, p[0].released + p[1].released);
+            assert!(
+                u128::from(b.released) * 1_000_000
+                    <= u128::from(INITIAL_RATE) * clock.elapsed().as_micros()
+            );
+            [p[0].released, p[1].released]
+        };
+        let first = snapshot();
+        assert!(first.iter().all(|x| *x > 1024));
+        let cancelled = workers.pop().unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        let stopped = snapshot();
+        tokio::time::timeout(Duration::from_secs(3), workers.pop().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let end = snapshot();
+        assert_eq!(end, [128 * 1024, stopped[1]]);
+        println!(
+            "two-slot-pacing {}",
+            json!({"first":first,"cancelled":stopped,"final":end,"us":clock.elapsed().as_micros()})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelling_a_waiting_frame_keeps_other_senders_live() {
         let pacer = TrafficController::automatic();
         let pending = tokio::spawn({
@@ -1533,6 +1588,16 @@ mod tests {
             pacer.bucket.lock().unwrap().references[0].minimum,
             Some(Duration::from_millis(80))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fractional_debt_waits_without_spinning_or_minting_credit() {
+        let t = TrafficController::automatic();
+        let start = Instant::now();
+        t.bucket.lock().unwrap().tokens = 1024.0 - 1e-9;
+        t.send(1024).await;
+        assert!(start.elapsed() >= Duration::from_millis(1));
+        assert_eq!(t.bucket.lock().unwrap().released, 1024);
     }
 
     #[test]
