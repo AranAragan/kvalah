@@ -160,7 +160,7 @@ impl Monitor {
         self.governor.set_sensors(sensors);
         let at = preparation::moment(self.started);
         let decision = if let Some(runtime) = self.coexist.as_mut() {
-            runtime.observe(None, self.governor.policy())?;
+            runtime.observe(None, self.governor.policy(), false)?;
             if !runtime.cpu_available() {
                 return Err(io::Error::other("MT01 storage CPU capacity exhausted"));
             }
@@ -210,6 +210,10 @@ impl Monitor {
         let host = super::mlx_preflight::Memory::sample()
             .and_then(|s| s.for_stage(self.governor.policy(), initial))
             .map_err(|_| io::Error::other("unified memory reserve or pressure"))?;
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        let real_idle = host.idle_s.is_some_and(|value| {
+            value.is_finite() && value >= self.governor.policy().idle_minutes * 60.0
+        });
         self.governor.set_sensors(host);
         let at = preparation::moment(self.started);
         let phase = if initial {
@@ -227,7 +231,7 @@ impl Monitor {
             } else {
                 LabRole::Score
             };
-            runtime.observe(Some(_device_busy), self.governor.policy())?;
+            runtime.observe(Some(_device_busy), self.governor.policy(), real_idle)?;
             runtime.gate(role, false, at, &mut self.governor)?
         } else {
             self.governor.decide(at, phase, true, None)

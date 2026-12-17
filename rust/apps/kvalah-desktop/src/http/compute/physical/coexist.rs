@@ -24,6 +24,7 @@ pub(super) struct Runtime {
     cpu_pct: Option<(Instant, u8)>,
     gpu: u8,
     raised: Instant,
+    idle_last: Option<bool>,
     cpu: bool,
 }
 
@@ -51,11 +52,17 @@ impl Runtime {
             cpu_pct: None,
             gpu: 0,
             raised: now,
+            idle_last: None,
             cpu: false,
         }))
     }
 
-    pub(super) fn observe(&mut self, gpu_busy: Option<u32>, limits: &Policy) -> io::Result<()> {
+    pub(super) fn observe(
+        &mut self,
+        gpu_busy: Option<u32>,
+        limits: &Policy,
+        real_idle: bool,
+    ) -> io::Result<()> {
         if self.cpu_pct.is_none() {
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -91,13 +98,18 @@ impl Runtime {
             } else {
                 0
             };
-            if target < self.gpu {
-                self.gpu = target;
-                self.raised = now;
-            } else if self.gpu == 0 || self.raised.elapsed() >= Duration::from_secs(1) {
-                self.gpu = target.min(self.gpu.saturating_add(5));
+            let share = next_gpu_share(
+                self.gpu,
+                target,
+                self.idle_last,
+                real_idle,
+                self.raised.elapsed(),
+            );
+            if share != self.gpu {
+                self.gpu = share;
                 self.raised = now;
             }
+            self.idle_last = Some(real_idle);
         }
         Ok(())
     }
@@ -149,5 +161,47 @@ impl Runtime {
             .find(|(op, _, _)| *op == role)
             .ok_or_else(unavailable)?;
         Ok(governor.interactive(at, &self.owner, &self.workspace, operation, grant))
+    }
+}
+
+// Preserve the ordinary cold-start share after a fresh idle observation.
+// Activity appearing during a run immediately re-enters the conservative ramp.
+fn next_gpu_share(
+    previous: u8,
+    target: u8,
+    was_idle: Option<bool>,
+    idle: bool,
+    elapsed: Duration,
+) -> u8 {
+    if was_idle.is_none() && idle {
+        return target;
+    }
+    if was_idle == Some(true) && !idle {
+        return target.min(5);
+    }
+    if target <= previous {
+        return target;
+    }
+    if previous == 0 || elapsed >= Duration::from_secs(1) {
+        return target.min(previous.saturating_add(5));
+    }
+    previous
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cold_idle_uses_observed_room_and_real_activity_reduces_it() {
+        let start = Duration::ZERO;
+        assert_eq!(next_gpu_share(0, 25, None, true, start), 25);
+        assert_eq!(next_gpu_share(0, 25, None, false, start), 5);
+        assert_eq!(next_gpu_share(25, 25, Some(true), false, start), 5);
+        assert_eq!(next_gpu_share(5, 25, Some(false), true, start), 5);
+        assert_eq!(
+            next_gpu_share(5, 25, Some(false), true, Duration::from_secs(1)),
+            10
+        );
+        assert_eq!(next_gpu_share(20, 2, Some(true), true, start), 2);
     }
 }
