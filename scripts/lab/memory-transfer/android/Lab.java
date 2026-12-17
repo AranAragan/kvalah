@@ -1,144 +1,90 @@
 package lab.kvalah.mt01;
 
 import android.app.Activity;
-import android.content.*;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
 import android.graphics.Typeface;
-import android.net.*;
-import android.os.Handler;
-import android.os.Looper;
+import android.graphics.drawable.Icon;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
-import android.view.*;
-import android.widget.*;
-import java.io.*;
+import android.os.SystemClock;
+import android.util.AtomicFile;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.Inet4Address;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONObject;
 
-/** No background service, analytics, external storage, discovery or cellular fallback. */
+/** One owner-approved, finite LAN transfer. No automatic restart. */
 public final class Lab extends Activity {
-    private final AtomicBoolean running = new AtomicBoolean();
-    private volatile Process endpoint;
-    private volatile boolean closing;
-    private volatile String last = "";
+    private static final String START = "lab.kvalah.mt01.START";
+    private static final String STOP = "lab.kvalah.mt01.STOP";
+    private static final String READY = "Согласие нужно для каждой сессии";
+    private static volatile String status = READY;
+    private static volatile boolean running;
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView message;
     private Button start;
-    private String service;
-    private File home;
-    private ConnectivityManager cm;
-    private PowerManager power;
-    private Network selected;
-    private String local;
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable poll = new Runnable() {
+    private boolean identityReady;
+    private final Runnable refresh = new Runnable() {
         @Override public void run() {
-            if (!running.get()) return;
-            try {
-                String stats = available(false);
-                Process p = endpoint;
-                if (p != null && p.isAlive()) {
-                    p.getOutputStream().write('+');
-                    p.getOutputStream().flush();
-                }
-                message.setText(stats + "\n" + last);
-                handler.postDelayed(this, 700);
-            } catch (Exception e) { stop("Допуск утрачен. Соединение закрыто."); }
+            message.setText(status);
+            start.setEnabled(identityReady && !running);
+            ui.postDelayed(this, 300);
         }
     };
 
-    private TextView line(LinearLayout box, String value, int size) {
-        TextView t = new TextView(this);
-        t.setTextSize(size);
-        t.setText(value);
-        t.setPadding(0, 12, 0, 12);
-        box.addView(t);
-        return t;
+    private static File store(Context context) {
+        return context.getNoBackupFilesDir();
     }
 
-    private String available(boolean first) throws Exception {
-        Network n = cm.getActiveNetwork();
-        NetworkCapabilities c = n == null ? null : cm.getNetworkCapabilities(n);
-        if (c == null || !c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-            || c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-            || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-            || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            || !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))
-            throw new IOException("Wi-Fi");
-        LinkProperties link = cm.getLinkProperties(n);
-        String ip = null;
-        if (link != null) for (LinkAddress a : link.getLinkAddresses()) {
-            if (a.getAddress() instanceof Inet4Address && a.getAddress().isSiteLocalAddress()) {
-                if (ip != null) throw new IOException("interface");
-                ip = a.getAddress().getHostAddress();
-            }
-        }
-        if (ip == null || (!first && (!n.equals(selected) || !ip.equals(local)))) throw new IOException("network changed");
-        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (bat == null) throw new IOException("no battery telemetry");
-        int temp = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
-        int level = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-        int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-        int state = power.getCurrentThermalStatus();
-        if (bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) == 0 || scale <= 0 || level * 2 < scale
-            || temp < 0 || temp >= 400 || state < 0 || state >= PowerManager.THERMAL_STATUS_MODERATE
-            || power.isPowerSaveMode() || home.getUsableSpace() < (2L << 30)) throw new IOException("power");
-        if (first) { selected = n; local = ip; }
-        return "Wi-Fi · " + local + " · " + (temp / 10.0) + " °C · " + (100 * level / scale) + "%";
-    }
-
-    private Process child(String... args) throws IOException {
-        String[] cmd = new String[args.length+1];
-        cmd[0] = service;
+    private static Process child(Context context, String... args) throws IOException {
+        String[] cmd = new String[args.length + 1];
+        cmd[0] = new File(context.getApplicationInfo().nativeLibraryDir, "libkvmt.so").getPath();
         System.arraycopy(args, 0, cmd, 1, args.length);
-        return new ProcessBuilder(cmd).directory(home).redirectErrorStream(true).start();
+        return new ProcessBuilder(cmd).directory(store(context)).redirectErrorStream(true).start();
     }
 
-    private void stop(String status) {
-        closing = true;
-        handler.removeCallbacks(poll);
-        Process p = endpoint;
-        if (p != null) p.destroyForcibly();
-        if (message != null) message.setText(status);
+    private TextView line(LinearLayout box, String text, int size) {
+        TextView view = new TextView(this);
+        view.setTextSize(size);
+        view.setText(text);
+        view.setPadding(0, 12, 0, 12);
+        box.addView(view);
+        return view;
     }
 
-    private void session() {
-        String result = "Сессия прервана";
-        Process p = null;
-        try {
-            if (closing) return;
-            p = child("serve", local + ":45891", Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT);
-            endpoint = p;
-            if (closing) { p.destroyForcibly(); return; }
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.startsWith("{") && line.length() < 320) last = line;
-                }
-            }
-            int code = p.waitFor();
-            result = code == 0 ? "Завершено\n" + last : "Остановлено, код " + code;
-        } catch (Exception e) {
-            if (p != null) p.destroyForcibly();
-        } finally {
-            endpoint = null;
-            final String note = result;
-            runOnUiThread(() -> {
-                handler.removeCallbacks(poll);
-                cm.bindProcessToNetwork(null);
-                if (!closing) message.setText(note);
-                running.set(false);
-                start.setEnabled(true);
-            });
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        File directory = store(this);
+        if (!directory.isDirectory() && !directory.mkdir()) {
+            finish();
+            return;
         }
-    }
-
-    @Override public void onCreate(Bundle b) {
-        super.onCreate(b);
-        home = getNoBackupFilesDir();
-        service = getApplicationInfo().nativeLibraryDir + "/libkvmt.so";
-        cm = getSystemService(ConnectivityManager.class);
-        power = getSystemService(PowerManager.class);
         ScrollView scroll = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -147,7 +93,10 @@ public final class Lab extends Activity {
         setContentView(scroll);
         line(box, "Kvalah · Memory Transfer", 24).setTypeface(Typeface.DEFAULT_BOLD);
         line(box, "Лабораторный узел S21", 19);
-        line(box, "Разрешить приём и выдачу фрагментов памяти только этому MSI на одну сессию до 15 минут. До 96 МиБ данных в закрытом кэше. Только безлимитный Wi-Fi при внешнем питании, заряде от 50% и температуре батареи ниже 40 °C. При блокировке экрана сессия может продолжаться.", 16);
+        line(box, "Выдача фрагментов только этому MSI в течение одной сессии до 15 минут. "
+                + "До 96 МиБ в кэше. Нужны безлимитный Wi-Fi, внешнее питание, заряд от 50% "
+                + "и температура батареи ниже 40 °C. При выключенном экране сессия может продолжаться. "
+                + "Остановить её можно здесь или в уведомлении.", 16);
         line(box, "Отпечаток MSI\n" + Enrollment.PIN, 14);
         TextView pin = line(box, "Проверка устройства…", 14);
         pin.setTypeface(Typeface.MONOSPACE);
@@ -158,38 +107,326 @@ public final class Lab extends Activity {
         Button off = new Button(this);
         off.setText("Остановить");
         box.addView(off);
-        message = line(box, "Ожидание разрешения", 16);
-        off.setOnClickListener(v -> stop("Остановка запрошена"));
-        start.setOnClickListener(v -> {
-            if (running.get()) return;
+        message = line(box, READY, 16);
+        if (!running && status.equals(READY)) {
+            AtomicFile journal = new AtomicFile(new File(directory, "session-outcome.json"));
             try {
-                String stats = available(true);
-                if (!cm.bindProcessToNetwork(selected)) throw new IOException();
-                message.setText(stats);
-                closing = false;
-                running.set(true);
-                last = "Ожидание MSI";
+                byte[] bytes = journal.readFully();
+                if (bytes.length > 2048) throw new IOException();
+                JSONObject savedRun = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                String event = savedRun.getString("event");
+                if (event.equals("terminal")) {
+                    status = "Предыдущая сессия завершена";
+                } else {
+                    String code = savedRun.optString("native_reason");
+                    if (code.isEmpty()) code = savedRun.optString("reason");
+                    if (!code.matches("[a-z_]{1,48}")) code = "unknown";
+                    status = "Предыдущая сессия · " + event + " · " + code
+                            + " · " + savedRun.getInt("exit");
+                }
+            } catch (Exception absent) {
+                // An absent or unreadable history grants no permission.
+            }
+        }
+        off.setOnClickListener(v -> {
+            if (running) startService(new Intent(this, SessionService.class).setAction(STOP));
+        });
+        start.setOnClickListener(v -> {
+            if (!identityReady || running) return;
+            try {
+                status = "Ожидание запуска Kvalah";
+                startForegroundService(new Intent(this, SessionService.class).setAction(START));
                 start.setEnabled(false);
-                new Thread(this::session).start();
-                handler.post(poll);
-            } catch (Exception e) {
-                message.setText("Нужны питание, свободная память, безопасная температура и подходящий Wi-Fi.");
+            } catch (RuntimeException blocked) {
+                status = "Android не разрешил запустить сессию.";
             }
         });
         new Thread(() -> {
             try {
-                Process p = child(new File(home, "identity.pk8").exists() ? "pin" : "init");
-                BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
-                String fingerprint = reader.readLine();
-                if (p.waitFor()!=0 || fingerprint==null || !fingerprint.matches("[0-9a-f]{64}")) throw new IOException();
-                runOnUiThread(() -> {pin.setText("Отпечаток S21\n"+fingerprint); start.setEnabled(true);});
-            } catch (Exception e) {
+                Process process = child(this, new File(directory, "identity.pk8").exists() ? "pin" : "init");
+                String verified;
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    verified = reader.readLine();
+                }
+                if (process.waitFor() != 0 || verified == null || !verified.matches("[0-9a-f]{64}")) {
+                    throw new IOException();
+                }
+                runOnUiThread(() -> {
+                    pin.setText("Отпечаток S21\n" + verified);
+                    identityReady = true;
+                });
+            } catch (Exception unavailable) {
                 runOnUiThread(() -> pin.setText("Исполнитель ARM64 недоступен"));
             }
-        }).start();
+        }, "mt01-identity").start();
     }
-    @Override public void onDestroy() {
-        stop("Выход");
-        super.onDestroy();
+
+    @Override public void onStart() {
+        super.onStart();
+        ui.post(refresh);
+    }
+
+    @Override public void onStop() {
+        ui.removeCallbacks(refresh);
+        super.onStop();
+    }
+
+    public static final class SessionService extends Service {
+        private static final int NOTIFICATION = 1;
+        private static final String CHANNEL = "mt01-transfer";
+        private static final long LIMIT_MS = 900_000;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final Handler watchdog = new Handler(Looper.getMainLooper());
+        private ConnectivityManager connection;
+        private PowerManager power;
+        private Network wifi;
+        private String local;
+        private volatile Process endpoint;
+        private volatile boolean closing;
+        private volatile String last = "";
+        private volatile boolean nativeTerminal;
+        private volatile String nativeReason = "";
+        private String stopReason = "";
+        private long started;
+        private long lastHeartbeat;
+        private int startId;
+
+        private String allowed(boolean initial) throws IOException {
+            Network actual = connection.getActiveNetwork();
+            NetworkCapabilities capability = actual == null ? null : connection.getNetworkCapabilities(actual);
+            if (capability == null || !capability.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || capability.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    || !capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    || !capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    || !capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) {
+                throw new IOException("wifi_unavailable");
+            }
+            LinkProperties properties = connection.getLinkProperties(actual);
+            String ipv4 = null;
+            if (properties != null) for (LinkAddress addr : properties.getLinkAddresses()) {
+                if (addr.getAddress() instanceof Inet4Address && addr.getAddress().isSiteLocalAddress()) {
+                    if (ipv4 != null) throw new IOException("ambiguous_wifi");
+                    ipv4 = addr.getAddress().getHostAddress();
+                }
+            }
+            if (ipv4 == null || (!initial && (!actual.equals(wifi) || !ipv4.equals(local)))) {
+                throw new IOException("wifi_changed");
+            }
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery == null) throw new IOException("battery_unavailable");
+            int temperature = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+            int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            int thermal = power.getCurrentThermalStatus();
+            if (battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) == 0 || scale <= 0
+                    || level < 0 || level * 2 < scale || power.isPowerSaveMode()) {
+                throw new IOException("power");
+            }
+            if (temperature < 0 || temperature >= 400
+                    || thermal < 0 || thermal >= PowerManager.THERMAL_STATUS_MODERATE) {
+                throw new IOException("thermal");
+            }
+            android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
+            getSystemService(android.app.ActivityManager.class).getMemoryInfo(memory);
+            if (memory.lowMemory || memory.availMem <= memory.threshold
+                    || store(this).getUsableSpace() < (2L << 30)) {
+                throw new IOException("capacity");
+            }
+            if (initial) {
+                wifi = actual;
+                local = ipv4;
+            }
+            return "Wi-Fi · " + local + " · " + (temperature / 10.0) + " °C · "
+                + (100 * level / scale) + "%";
+        }
+
+        private final Runnable pulse = new Runnable() {
+            @Override public void run() {
+                if (closing) return;
+                try {
+                    if (SystemClock.elapsedRealtime() - started >= LIMIT_MS) {
+                        requestStop("session_deadline");
+                        return;
+                    }
+                    String measured = allowed(false);
+                    Process child = endpoint;
+                    if (child != null && child.isAlive()) {
+                        child.getOutputStream().write('+');
+                        child.getOutputStream().flush();
+                        lastHeartbeat = SystemClock.elapsedRealtime();
+                    }
+                    status = measured + "\n" + last;
+                    watchdog.postDelayed(this, 700);
+                } catch (IOException denied) {
+                    String reason = denied.getMessage();
+                    requestStop(reason != null && reason.matches("[a-z_]+") ? reason : "heartbeat_io");
+                } catch (RuntimeException unavailable) {
+                    requestStop("sensor_error");
+                }
+            }
+        };
+
+        private Notification notification() {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            manager.createNotificationChannel(new NotificationChannel(CHANNEL,
+                    "Лабораторная передача памяти", NotificationManager.IMPORTANCE_LOW));
+            PendingIntent show = PendingIntent.getActivity(this, 0, new Intent(this, Lab.class),
+                    PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent cancel = PendingIntent.getService(this, 1, new Intent(this, SessionService.class)
+                    .setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+            Notification.Action stop = new Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "Остановить", cancel).build();
+            return new Notification.Builder(this, CHANNEL)
+                    .setContentTitle("Kvalah Memory Lab")
+                    .setContentText("Разовая передача фрагментов по Wi-Fi")
+                    .setSmallIcon(android.R.drawable.stat_sys_upload)
+                    .setContentIntent(show)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true)
+                    .addAction(stop)
+                    .build();
+        }
+
+        // A single atomic record contains counters and stop reasons only.
+        private void record(String event, int exit) {
+            AtomicFile journal = new AtomicFile(new File(store(this), "session-outcome.json"));
+            FileOutputStream out = null;
+            try {
+                JSONObject row = new JSONObject().put("event", event)
+                        .put("elapsed_realtime_ms", SystemClock.elapsedRealtime())
+                        .put("started_ms", started).put("last_heartbeat_ms", lastHeartbeat)
+                        .put("exit", exit).put("reason", stopReason).put("native_reason", nativeReason);
+                out = journal.startWrite();
+                out.write(row.toString().getBytes(StandardCharsets.UTF_8));
+                journal.finishWrite(out);
+            } catch (Exception failed) {
+                if (out != null) journal.failWrite(out);
+                android.util.Log.w("KvalahMT01", "Could not persist session outcome");
+            }
+        }
+
+        private void requestStop(String reason) {
+            if (closing) return;
+            closing = true;
+            stopReason = reason;
+            watchdog.removeCallbacks(pulse);
+            Process child = endpoint;
+            if (child != null) child.destroyForcibly();
+            status = "Остановка · " + reason;
+            record("stop_requested", -1);
+        }
+
+        private void runTransfer() {
+            int code = -1;
+            Process process = null;
+            try {
+                if (closing) return;
+                process = child(this, "serve", local + ":45891",
+                        Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT);
+                endpoint = process;
+                if (closing) process.destroyForcibly();
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.startsWith("{") && line.length() < 320) {
+                            JSONObject observed = new JSONObject(line);
+                            if (observed.has("native_stop")) {
+                                nativeReason = observed.getString("native_stop");
+                            } else if (observed.has("operations")) {
+                                last = line;
+                                nativeTerminal = observed.optBoolean("end");
+                            }
+                        }
+                    }
+                }
+                code = process.waitFor();
+            } catch (Exception failed) {
+                if (process != null) {
+                    process.destroyForcibly();
+                    try { code = process.waitFor(); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                }
+            } finally {
+                final int exit = code;
+                main.post(() -> finishTransfer(exit));
+            }
+        }
+
+        private void finishTransfer(int exit) {
+            endpoint = null;
+            watchdog.removeCallbacks(pulse);
+            connection.bindProcessToNetwork(null);
+            if (nativeReason.isEmpty()) {
+                switch (exit) {
+                    case 75: nativeReason = "heartbeat_pipe_closed"; break;
+                    case 76: nativeReason = "heartbeat_stale"; break;
+                    case 77: nativeReason = "native_deadline"; break;
+                    default: break;
+                }
+            }
+            boolean clean = exit == 0 && !closing && nativeTerminal;
+            status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
+                    + (stopReason.isEmpty() ? "" : " · " + stopReason);
+            record(clean ? "terminal" : "stopped", exit);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            running = false;
+            stopSelf(startId);
+        }
+
+        @Override public IBinder onBind(Intent intent) { return null; }
+
+        @Override public int onStartCommand(Intent intent, int flags, int id) {
+            startId = id;
+            String action = intent == null ? null : intent.getAction();
+            if (STOP.equals(action)) {
+                if (running) requestStop("local_stop"); else stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            if (!START.equals(action)) {
+                if (!running) stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            if (running) return START_NOT_STICKY;
+            closing = false;
+            stopReason = "";
+            nativeReason = "";
+            nativeTerminal = false;
+            last = "Ожидание MSI";
+            started = SystemClock.elapsedRealtime();
+            lastHeartbeat = 0;
+            connection = getSystemService(ConnectivityManager.class);
+            power = getSystemService(PowerManager.class);
+            try {
+                if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification(),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                else startForeground(NOTIFICATION, notification());
+                String measured = allowed(true);
+                if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
+                running = true;
+                status = measured + "\n" + last;
+                record("started", -1);
+                new Thread(this::runTransfer, "mt01-transfer").start();
+                watchdog.post(pulse);
+            } catch (IOException blocked) {
+                stopReason = blocked.getMessage();
+                finishTransfer(-1);
+            } catch (RuntimeException blocked) {
+                stopReason = "foreground_or_telemetry_denied";
+                finishTransfer(-1);
+            }
+            return START_NOT_STICKY;
+        }
+
+        @Override public void onTaskRemoved(Intent intent) {
+            if (running) requestStop("task_removed");
+        }
+
+        @Override public void onDestroy() {
+            if (running) requestStop("service_destroyed");
+            super.onDestroy();
+        }
     }
 }

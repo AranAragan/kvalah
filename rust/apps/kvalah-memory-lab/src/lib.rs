@@ -374,9 +374,11 @@ pub fn cli() -> io::Result<()> {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let now = t.elapsed().as_secs();
-            if now >= 900
-                || (cfg!(target_os = "android")
-                    && now.saturating_sub(BEAT.load(std::sync::atomic::Ordering::Acquire)) >= 3)
+            if now >= 900 {
+                std::process::exit(77);
+            }
+            if cfg!(target_os = "android")
+                && now.saturating_sub(BEAT.load(std::sync::atomic::Ordering::Acquire)) >= 3
             {
                 std::process::exit(76);
             }
