@@ -1135,6 +1135,7 @@ dependencies = [
  "kvalah-fusion",
  "kvalah-governor",
  "kvalah-inference",
+ "kvalah-memory-lab",
  "kvalah-offload",
  "kvalah-platform",
  "kvalah-protocol",

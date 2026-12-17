@@ -1,4 +1,6 @@
 //! Operator-enrolled preview. Local configuration is never read from a network frame.
+#[cfg(feature = "memory-transfer-lab")]
+mod cache;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod memory;
 use super::*;
@@ -312,6 +314,10 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     if mode.to_str().is_some_and(|m| m.starts_with("--memory-")) {
         return memory::command(path, mode, &args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if mode.to_str().is_some_and(|m| m.starts_with("--cache-")) {
+        return cache::command(path, mode, &args);
     }
     enabled(path)?;
     if mode == "--lab-limits" {

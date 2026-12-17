@@ -7,9 +7,10 @@ license-file.workspace = true
 publish.workspace = true
 
 [features]
-memory-transfer-lab = []
+memory-transfer-lab = ["dep:kvalah-memory-lab"]
 
 [dependencies]
+kvalah-memory-lab = { path = "../kvalah-memory-lab", optional = true }
 base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
