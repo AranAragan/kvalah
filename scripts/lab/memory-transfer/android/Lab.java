@@ -44,18 +44,25 @@ import org.json.JSONObject;
 /** One owner-approved, finite LAN transfer. No automatic restart. */
 public final class Lab extends Activity {
     private static final String START = "lab.kvalah.mt01.START";
+    private static final String START_QUOTA = "lab.kvalah.mt01.START_QUOTA";
     private static final String STOP = "lab.kvalah.mt01.STOP";
     private static final String READY = "Согласие нужно для каждой сессии";
     private static volatile String status = READY;
+    private static volatile String quotaStatus = "";
     private static volatile boolean running;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView message;
     private Button start;
+    private Button quota;
+    private TextView quotaMessage;
     private boolean identityReady;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             message.setText(status);
             start.setEnabled(identityReady && !running);
+            quota.setEnabled(identityReady && !running);
+            quotaMessage.setText(quotaStatus);
+            quotaMessage.setVisibility(quotaStatus.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
             ui.postDelayed(this, 300);
         }
     };
@@ -106,16 +113,24 @@ public final class Lab extends Activity {
         start.setText("Разрешить одну сессию");
         start.setEnabled(false);
         box.addView(start);
+        quota = new Button(this);
+        quota.setText("Проверить квоту 256 КиБ");
+        quota.setEnabled(false);
+        box.addView(quota);
         Button off = new Button(this);
         off.setText("Остановить");
         box.addView(off);
         message = line(box, READY, 16);
+        quotaMessage = line(box, "", 14);
+        quotaMessage.setVisibility(android.view.View.GONE);
         if (!running && status.equals(READY)) {
             AtomicFile journal = new AtomicFile(new File(directory, "session-outcome.json"));
             try {
                 byte[] bytes = journal.readFully();
                 if (bytes.length > 2048) throw new IOException();
                 JSONObject savedRun = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                JSONObject savedQuota = savedRun.optJSONObject("quota");
+                if (savedQuota != null) quotaStatus = savedQuota.toString();
                 String event = savedRun.getString("event");
                 if (event.equals("terminal")) {
                     status = "Предыдущая сессия завершена";
@@ -133,16 +148,8 @@ public final class Lab extends Activity {
         off.setOnClickListener(v -> {
             if (running) startService(new Intent(this, SessionService.class).setAction(STOP));
         });
-        start.setOnClickListener(v -> {
-            if (!identityReady || running) return;
-            try {
-                status = "Ожидание запуска Kvalah";
-                startForegroundService(new Intent(this, SessionService.class).setAction(START));
-                start.setEnabled(false);
-            } catch (RuntimeException blocked) {
-                status = "Android не разрешил запустить сессию.";
-            }
-        });
+        start.setOnClickListener(v -> approve(START));
+        quota.setOnClickListener(v -> approve(START_QUOTA));
         new Thread(() -> {
             try {
                 Process process = child(this, new File(directory, "identity.pk8").exists() ? "pin" : "init");
@@ -164,6 +171,19 @@ public final class Lab extends Activity {
         }, "mt01-identity").start();
     }
 
+    private void approve(String action) {
+        if (!identityReady || running) return;
+        try {
+            status = "Ожидание запуска Kvalah";
+            quotaStatus = "";
+            startForegroundService(new Intent(this, SessionService.class).setAction(action));
+            start.setEnabled(false);
+            quota.setEnabled(false);
+        } catch (RuntimeException blocked) {
+            status = "Android не разрешил запустить сессию.";
+        }
+    }
+
     @Override public void onStart() {
         super.onStart();
         ui.post(refresh);
@@ -174,46 +194,101 @@ public final class Lab extends Activity {
         super.onStop();
     }
 
-    // The service is the only local authority. Keep a precharged upper bound
-    // across device, process, or pipe loss. Only a closed child can return credit.
-    private static final class TrafficBudget {
-        // Same decimal-MB units as the default Desktop traffic policy.
-        private static final long DAILY_BYTES = 1_024_000_000L;
-        // Native protocol limit including handshake and all bidirectional records.
-        private static final long SESSION_BYTES = (1L << 20) + (65_536L * (2 * 3_072 + 512));
+    // Physical QA has a smaller ceiling inside the same daily budget. A
+    // byte recorded by QA still spends the ordinary allowance exactly once.
+    static final class TrafficAccount {
+        static final long DAILY_BYTES = 1_024_000_000L;
+        static final long SESSION_BYTES = (1L << 20) + (65_536L * (2 * 3_072 + 512));
+        static final long QA_BYTES = 262_144;
         private static final long SESSION_MS = 900_000;
+        long day;
+        long used;
+        long held;
+        long deadline;
+        long qaUsed;
+        boolean qaHeld;
+
+        void validate() throws IOException {
+            if (day <= 0 || used < 0 || used > DAILY_BYTES || held < 0 || held > used
+                    || qaUsed < 0 || qaUsed > QA_BYTES || qaUsed > used
+                    || (held == 0 && (deadline != 0 || qaHeld))
+                    || (held > 0 && deadline <= 0) || (qaHeld && held > qaUsed)) {
+                throw new IOException("traffic_budget");
+            }
+        }
+
+        private void roll(long today) throws IOException {
+            if (today < day) throw new IOException("traffic_budget");
+            if (today > day) {
+                day = today;
+                used = held;
+                qaUsed = qaHeld ? held : 0;
+            }
+        }
+
+        long reserve(long today, long now, boolean qa) throws IOException {
+            if (held > 0 && now < deadline) throw new IOException("traffic_budget");
+            roll(today);
+            long available = Math.min(SESSION_BYTES, DAILY_BYTES - used);
+            if (qa) available = Math.min(available, QA_BYTES - qaUsed);
+            if (available <= 0) throw new IOException("traffic_quota");
+            held = available;
+            qaHeld = qa;
+            deadline = now + SESSION_MS;
+            used += held;
+            if (qa) qaUsed += held;
+            validate();
+            return held;
+        }
+
+        void finish(long today, long reservation, long measured, boolean qa) throws IOException {
+            if (held == 0 || held != reservation || qaHeld != qa || measured < -1 || measured > held) {
+                throw new IOException("traffic_budget");
+            }
+            roll(today);
+            if (measured >= 0) {
+                used -= held - measured;
+                if (qa) qaUsed -= held - measured;
+            }
+            held = deadline = 0;
+            qaHeld = false;
+            validate();
+        }
+    }
+
+    // The service keeps a precharged bound across process or pipe loss.
+    private static final class TrafficBudget {
         private final AtomicFile journal;
-        private long day;
-        private long used;
-        private long held;
-        private long deadline;
+        private TrafficAccount account;
 
         TrafficBudget(Context context) {
             journal = new AtomicFile(new File(store(context), "traffic-budget-v1.json"));
         }
 
-        private void load() throws Exception {
+        private TrafficAccount load() throws Exception {
+            TrafficAccount result = new TrafficAccount();
             try {
                 byte[] raw = journal.readFully();
                 if (raw.length > 1024) throw new IOException("traffic_budget");
                 JSONObject row = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-                day = row.getLong("day");
-                used = row.getLong("used");
-                held = row.getLong("held");
-                deadline = row.getLong("deadline");
-                if (day <= 0 || used < 0 || used > DAILY_BYTES || held < 0 || held > used
-                        || (held == 0 && deadline != 0) || (held > 0 && deadline <= 0)) {
-                    throw new IOException("traffic_budget");
-                }
+                result.day = row.getLong("day");
+                result.used = row.getLong("used");
+                result.held = row.getLong("held");
+                result.deadline = row.getLong("deadline");
+                if (row.has("qa_used") != row.has("qa_held")) throw new IOException("traffic_budget");
+                if (row.has("qa_used")) result.qaUsed = row.getLong("qa_used");
+                if (row.has("qa_held")) result.qaHeld = row.getBoolean("qa_held");
+                result.validate();
             } catch (FileNotFoundException absent) {
                 if (journal.getBaseFile().exists()) throw absent;
-                day = used = held = deadline = 0;
             }
+            return result;
         }
 
-        private void commit() throws Exception {
-            byte[] raw = new JSONObject().put("day", day).put("used", used)
-                    .put("held", held).put("deadline", deadline)
+        private void commit(TrafficAccount next) throws Exception {
+            byte[] raw = new JSONObject().put("day", next.day).put("used", next.used)
+                    .put("held", next.held).put("deadline", next.deadline)
+                    .put("qa_used", next.qaUsed).put("qa_held", next.qaHeld)
                     .toString().getBytes(StandardCharsets.UTF_8);
             FileOutputStream output = journal.startWrite();
             try {
@@ -222,43 +297,34 @@ public final class Lab extends Activity {
                 if (!java.util.Arrays.equals(journal.readFully(), raw)) {
                     throw new IOException("traffic_budget");
                 }
+                account = next;
             } catch (Exception failed) {
                 journal.failWrite(output);
                 throw failed;
             }
         }
 
-        long reserve() throws Exception {
-            load();
-            long today = LocalDate.now().toEpochDay();
-            long now = System.currentTimeMillis();
-            if (today < day || (held > 0 && now < deadline)) throw new IOException("traffic_budget");
-            if (today > day) {
-                day = today;
-                used = held;
-            }
-            held = Math.min(SESSION_BYTES, DAILY_BYTES - used);
-            if (held <= 0) throw new IOException("traffic_quota");
-            deadline = now + SESSION_MS;
-            used += held;
-            commit();
+        long reserve(boolean qa) throws Exception {
+            account = load();
+            TrafficAccount next = load();
+            long held = next.reserve(LocalDate.now().toEpochDay(), System.currentTimeMillis(), qa);
+            commit(next);
             return held;
         }
 
-        void finish(long reservation, long measured) throws Exception {
-            load();
-            if (held != reservation || measured > held) throw new IOException("traffic_budget");
-            // Use the original reservation day, and charge a cross-day
-            // session again against the new day's allowance.
-            long today = LocalDate.now().toEpochDay();
-            if (today < day) throw new IOException("traffic_budget");
-            if (today > day) {
-                day = today;
-                used = held;
-            }
-            if (measured >= 0) used -= held - measured;
-            held = deadline = 0;
-            commit();
+        void finish(long reservation, long measured, boolean qa) throws Exception {
+            TrafficAccount next = load();
+            next.finish(LocalDate.now().toEpochDay(), reservation, measured, qa);
+            commit(next);
+        }
+
+        JSONObject qaReceipt(String event, String reason, long reservation, long measured) throws Exception {
+            if (account == null) return null;
+            return new JSONObject().put("event", event).put("reason", reason)
+                    .put("limit", TrafficAccount.QA_BYTES).put("reserved", reservation)
+                    .put("measured", measured < 0 ? JSONObject.NULL : measured)
+                    .put("used", account.qaUsed).put("held", account.qaHeld ? account.held : 0)
+                    .put("daily_used", account.used).put("day", account.day);
         }
     }
 
@@ -277,6 +343,7 @@ public final class Lab extends Activity {
         private volatile String last = "";
         private volatile boolean nativeTerminal;
         private TrafficBudget traffic;
+        private boolean qa;
         private long reservation;
         private long wireBytes;
         private boolean duplicateWire;
@@ -394,9 +461,13 @@ public final class Lab extends Activity {
                         .put("exit", exit).put("reason", stopReason).put("native_reason", nativeReason)
                         .put("wire_reserved", reservation).put("wire_measured",
                                 duplicateWire || wireBytes < 0 ? JSONObject.NULL : wireBytes);
+                JSONObject quota = qa && traffic != null
+                        ? traffic.qaReceipt(event, stopReason, reservation, duplicateWire ? -1 : wireBytes) : null;
+                if (quota != null) row.put("quota", quota);
                 out = journal.startWrite();
                 out.write(row.toString().getBytes(StandardCharsets.UTF_8));
                 journal.finishWrite(out);
+                if (quota != null) quotaStatus = quota.toString();
             } catch (Exception failed) {
                 if (out != null) journal.failWrite(out);
                 android.util.Log.w("KvalahMT01", "Could not persist session outcome");
@@ -471,7 +542,7 @@ public final class Lab extends Activity {
             }
             if (reservation > 0) {
                 try {
-                    traffic.finish(reservation, duplicateWire ? -1 : wireBytes);
+                    traffic.finish(reservation, duplicateWire ? -1 : wireBytes, qa);
                 } catch (Exception failed) {
                     stopReason = "traffic_settlement";
                 }
@@ -495,11 +566,13 @@ public final class Lab extends Activity {
                 if (running) requestStop("local_stop"); else stopSelf(id);
                 return START_NOT_STICKY;
             }
-            if (!START.equals(action)) {
+            if (!START.equals(action) && !START_QUOTA.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
+            qa = START_QUOTA.equals(action);
+            traffic = null;
             closing = false;
             stopReason = "";
             nativeReason = "";
@@ -520,7 +593,10 @@ public final class Lab extends Activity {
                 if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 traffic = new TrafficBudget(this);
                 try {
-                    reservation = traffic.reserve();
+                    reservation = traffic.reserve(qa);
+                } catch (IOException denied) {
+                    throw new IOException("traffic_quota".equals(denied.getMessage())
+                            ? "traffic_quota" : "traffic_budget", denied);
                 } catch (Exception failed) {
                     throw new IOException("traffic_budget", failed);
                 }

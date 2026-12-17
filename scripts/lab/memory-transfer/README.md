@@ -92,6 +92,8 @@ remains charged. A cache hit never charges another connection read.
 The isolated test profile can pin a smaller `traffic_limit_bytes` in its
 approved route or cache manifest. This ceiling is applied to the host's shared
 daily MT01 ledger across sessions. The native protocol also bounds each connection.
+The Android QA consent button applies a 262,144-byte daily ceiling to the tested session. QA traffic also spends the same ordinary daily allowance. The app rejects an exhausted QA allowance before starting the native listener. The app displays the reserved, measured and durable QA counters for audit. Compile and run TrafficAccountCheck.java on the host JVM with android.jar to test rollover, uncertainty and settlement.
+
 A signed fixture and a restart are needed to validate the physical budget path. Android keeps its traffic allowance in the app service
 journal and checks it before starting the native endpoint.
 
