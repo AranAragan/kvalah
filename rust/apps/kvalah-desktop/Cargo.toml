@@ -6,6 +6,9 @@ rust-version.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+memory-transfer-lab = []
+
 [dependencies]
 base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

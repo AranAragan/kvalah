@@ -1,0 +1,312 @@
+//! One consumed grant per offline MT01 phase. Execution and recovery stay in
+//! the Desktop supervisor. No free-form interpreter code is supplied by a job.
+use super::*;
+use crate::ownership::lab;
+use std::{collections::BTreeMap, fs};
+
+const PROTOCOL: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
+const RUNTIME: &str = "acb7b904f1f6040afd9afecaf6e04960c9a8f215671c1b80af1ff822b9677ae5";
+const PYTHON: &str = "0b471133e110cfb53a061cad528ce8e517d7b9ac41a0a396c39ad795a487fc14";
+const DONOR: &str = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945";
+const RECIPIENT: &str = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe";
+const LAUNCH: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/lab/memory-transfer/launch.py"
+));
+const KERNEL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/lab/memory-transfer/kernel.py"
+));
+
+fn check(value: bool) -> io::Result<()> {
+    value.then_some(()).ok_or_else(invalid)
+}
+fn pin(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Packet {
+    mode: String,
+    n: usize,
+    files: BTreeMap<String, String>,
+    protocol: String,
+    root: PathBuf,
+}
+impl Packet {
+    fn validate(&self) -> io::Result<()> {
+        let (rows, model) = match (self.mode.as_str(), self.n) {
+            ("extract", 256) => (
+                "20b2221a4e2775f8c83e0944423f44f9bd22e0262b6995fcf38dfee2ac58d5f3",
+                DONOR,
+            ),
+            ("fit", 256) => (
+                "22697ee9a91e712d9e6cd509138c1c0906ba76fe3454fb2d0c0ff26e8f9cc399",
+                RECIPIENT,
+            ),
+            ("score-donor", 64) => (
+                "6f8b235fc603cae0488fbdcbd89b559beed2941b6ec4b565c932cd42b09227b4",
+                DONOR,
+            ),
+            ("score-target", 64) => (
+                "e681a8ae377d07388f72f7e91201ca47c84fea70d6dd8173808f10cbf9b5642f",
+                RECIPIENT,
+            ),
+            ("score-donor", 128) => (
+                "4a3faf5cc73cd4f9c466dcbcb7b8e66e21f35b218f2d8a4c21fa4506e011c52c",
+                DONOR,
+            ),
+            ("score-target", 128) => (
+                "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1",
+                RECIPIENT,
+            ),
+            _ => return Err(invalid()),
+        };
+        let mut required = vec!["rows.json", "model.safetensors"];
+        if model == RECIPIENT {
+            required.extend(["table.safetensors", "keys.json"]);
+            if self.mode != "fit" {
+                required.extend(["matched.safetensors", "memory.safetensors"]);
+            }
+        }
+        check(
+            self.protocol == PROTOCOL
+                && self.root.is_absolute()
+                && self.files.len() == required.len()
+                && required
+                    .iter()
+                    .all(|&k| self.files.get(k).is_some_and(|x| pin(x)))
+                && self.files["rows.json"] == rows
+                && self.files["model.safetensors"] == model,
+        )
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    python: PathBuf,
+    uuid: String,
+    runtime: PathBuf,
+    package: String,
+    sid: String,
+    excluded: [PathBuf; 3],
+    packet: Packet,
+}
+
+pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let d = Directory::open(path).map_err(io::Error::other)?;
+    let raw = required(&d, "memory.json")?;
+    let plan: Spec = serde_json::from_slice(&raw)?;
+    let pinning = lab::digest(&raw);
+    let scope = format!("mt01-{}", plan.packet.mode);
+    if mode == "--memory-stop" {
+        check(args.is_empty())?;
+        lab::check(path, &pinning, &scope, true)?;
+        return d.create("revoked", b"mt01").map_err(io::Error::other);
+    }
+    enabled(path)?;
+    plan.packet.validate()?;
+    check(
+        plan.package
+            .strip_prefix("Kvalah.MT01.")
+            .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            && plan.runtime.is_absolute()
+            && plan.python.is_absolute()
+            && pin(&plan.sid)
+            && plan.excluded.iter().all(|p| {
+                p.is_absolute()
+                    && !p.starts_with(&plan.runtime)
+                    && !p.starts_with(&plan.packet.root)
+            })
+            && plan.uuid.strip_prefix("GPU-").is_some_and(|s| {
+                s.len() == 36 && s.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+            }),
+    )?;
+    if mode == "--memory-consent" {
+        return lab::enroll(path, &pinning, &scope, args);
+    }
+    check(args.is_empty())?;
+    let session = lab::check(path, &pinning, &scope, false)?;
+    if mode == "--memory-run" {
+        check(!windows::attached()?)?;
+        let mut owned = Command::new(std::env::current_exe()?);
+        owned.arg(path).arg("--memory-owned");
+        return check(windows::supervise(path, owned)?);
+    }
+    check(mode == "--memory-owned" && windows::attached()?)?;
+    let location = path.to_owned();
+    let live = move || {
+        let current = lab::check(&location, &pinning, &scope, false)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_secs();
+        check(
+            session.generation == current.generation
+                && current.expires == session.expires
+                && now + 15 < current.expires,
+        )
+    };
+    live()?;
+    let python = kvalah_platform::interpreter(&plan.python)?;
+    check(lab::digest(&fs::read(&python)?) == PYTHON)?;
+    check(runtime_pin(&plan.runtime, &live)? == RUNTIME)?;
+    let mut monitor = Monitor::new(path, &plan.uuid, true)?;
+    monitor.memory_guard = Some(Box::new(live));
+    monitor.check(true)?;
+    let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
+    let donor = plan.packet.files["model.safetensors"] == DONOR;
+    let required = if donor {
+        3554214621u64 - 2 * 466747392 + (1625 + 4) * 3072 + (768u64 << 20)
+    } else {
+        988097824 + (768u64 << 20)
+    };
+    if monitor.sample()?.free_bytes < reserve + required {
+        return Err(io::Error::other("MT01 placement exceeds available VRAM"));
+    }
+    let policy = monitor.governor.policy();
+    check(
+        policy.gpu_target_pct <= 25
+            && policy.cpu_target_pct <= 25
+            && monitor.governor.remaining_wall_ms() > 120000,
+    )?;
+    let train = plan.packet.mode == "fit";
+    let role = if train { "train" } else { "evaluate" };
+    let mut cmd = Command::new(python);
+    cmd.args([
+        "-I",
+        "-B",
+        "-S",
+        "-u",
+        "-c",
+        LAUNCH,
+        &plan.package,
+        &plan.sid,
+    ])
+    .arg(&plan.runtime)
+    .arg(KERNEL)
+    .arg(serde_json::to_string(&plan.packet)?)
+    .arg(role)
+    .args(&plan.excluded)
+    .env("CUDA_VISIBLE_DEVICES", &plan.uuid)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
+    let mut permit = Box::new(owner.take(if train {
+        Workload::Training
+    } else {
+        Workload::Evaluation
+    })?);
+    monitor.check(true)?;
+    d.create("consumed", session.generation.to_string().as_bytes())
+        .map_err(io::Error::other)?;
+    permit.before_dispatch()?;
+    let mut child = OwnedProcess::spawn(cmd)?;
+    monitor.drive(&mut child, role)?;
+    let then = Instant::now();
+    let exit = loop {
+        if let Some(end) = child.try_wait()? {
+            break end;
+        }
+        check(then.elapsed() < Duration::from_secs(8))?;
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    child.drain_after_exit(Duration::from_secs(5))?;
+    monitor
+        .governor
+        .settle_local_elapsed(preparation::moment(monitor.started));
+    preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
+    permit.quiesced()?;
+    check(exit.success())?;
+    d.create("terminal", session.generation.to_string().as_bytes())
+        .map_err(io::Error::other)
+}
+
+fn runtime_pin(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for e in fs::read_dir(dir)? {
+            let p = e?.path();
+            let ty = p.symlink_metadata()?.file_type();
+            use std::os::windows::fs::MetadataExt;
+            check(!ty.is_symlink() && p.symlink_metadata()?.file_attributes() & 0x400 == 0)?;
+            if ty.is_dir() {
+                pending.push(p);
+            } else {
+                check(ty.is_file())?;
+                let key = p
+                    .strip_prefix(root)
+                    .map_err(|_| invalid())?
+                    .to_str()
+                    .ok_or_else(invalid)?
+                    .replace('\\', "/");
+                files.insert(key, p);
+            }
+            check(files.len() + pending.len() < 6000)?;
+        }
+    }
+    check(files.len() == 4644)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    for (i, (k, p)) in files.into_iter().enumerate() {
+        if i % 128 == 0 {
+            poll()?;
+        }
+        h.update(k.as_bytes());
+        h.update([0]);
+        let mut f = File::open(p)?;
+        let mut part = Sha256::new();
+        let mut total = 0;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            part.update(&buf[..n]);
+            total += n;
+            if total > 32 << 20 {
+                poll()?;
+                total = 0;
+            }
+        }
+        h.update(part.finalize());
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_scoring_rows_in_extraction() {
+        let mut p = Packet {
+            mode: "extract".into(),
+            n: 256,
+            protocol: PROTOCOL.into(),
+            root: std::env::current_dir().unwrap(),
+            files: BTreeMap::from([
+                ("model.safetensors".into(), DONOR.into()),
+                (
+                    "rows.json".into(),
+                    "20b2221a4e2775f8c83e0944423f44f9bd22e0262b6995fcf38dfee2ac58d5f3".into(),
+                ),
+            ]),
+        };
+        p.validate().unwrap();
+        p.files.insert(
+            "rows.json".into(),
+            "4a3faf5cc73cd4f9c466dcbcb7b8e66e21f35b218f2d8a4c21fa4506e011c52c".into(),
+        );
+        assert!(p.validate().is_err());
+        p.n = 128;
+        assert!(p.validate().is_err());
+        p.mode = "score-donor".into();
+        p.validate().unwrap();
+        p.files.insert("labels.json".into(), DONOR.into());
+        assert!(p.validate().is_err());
+        p.mode = "score-four".into();
+        assert!(p.validate().is_err());
+    }
+}

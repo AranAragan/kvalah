@@ -65,6 +65,8 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 }
 
 struct Monitor {
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
     started: Instant,
     governor: Governor,
     #[cfg(windows)]
@@ -77,6 +79,8 @@ impl Monitor {
     fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
         Ok(Self {
             started: Instant::now(),
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            memory_guard: None,
             governor: preparation::local_governor(
                 path,
                 if enrolled {
@@ -139,6 +143,10 @@ impl Monitor {
         Ok(())
     }
     fn ready(&mut self, initial: bool) -> io::Result<bool> {
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if let Some(guard) = &self.memory_guard {
+            guard()?;
+        }
         if let Some(flag) = &self.revoked
             && flag.try_exists()?
         {

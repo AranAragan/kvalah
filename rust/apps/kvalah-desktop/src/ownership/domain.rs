@@ -20,7 +20,7 @@ impl Deref for Domain {
     }
 }
 
-fn root(profile: &Directory) -> io::Result<Directory> {
+pub(super) fn root(profile: &Directory) -> io::Result<Directory> {
     // Unit tests each own an isolated simulated host. Executables always use
     // the principal root or an explicitly marked, private laboratory host.
     if cfg!(test) {
