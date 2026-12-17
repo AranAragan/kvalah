@@ -303,6 +303,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-run"
                     | "--memory-stop"
                     | "--memory-route-authority"
+                    | "--memory-traffic-reserve"
+                    | "--memory-traffic-finish"
             )
         ) {
             return http::pair::command(&path, &mode, args.collect());

@@ -376,7 +376,29 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     permit.before_dispatch()?;
     let mut child = OwnedProcess::spawn(cmd)?;
     drop(dispatch);
-    monitor.drive(&mut child, role)?;
+    if let Err(error) = monitor.drive(&mut child, role) {
+        if let Some(duty) = &mut monitor.duty
+            && duty.has_pending_dispatch()
+        {
+            let stopped = child.terminate().and_then(|status| check(status.is_some()));
+            let charged = stopped.and_then(|()| duty.account_drained_dispatch(Instant::now()));
+            match charged {
+                Ok(units) => eprintln!(
+                    "{}",
+                    json!({"event":"mt01_duty_settled_after_drain","tree_empty":true,
+                          "remaining_percent_ms":units}),
+                ),
+                Err(cleanup) => {
+                    return Err(io::Error::other(format!(
+                        "{error}. Duty settlement: {cleanup}"
+                    )));
+                }
+            }
+        }
+        // The outer job supervisor keeps responsibility for the daily debit
+        // and the resource fence, including errors during termination.
+        return Err(error);
+    }
     let then = Instant::now();
     let exit = loop {
         if let Some(end) = child.try_wait()? {

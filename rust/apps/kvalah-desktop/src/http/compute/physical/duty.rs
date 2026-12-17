@@ -3,7 +3,7 @@
 
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, time::Instant};
 
 const BOOK: &str = "mt01-duty-v1.json";
 const LOCK: &str = ".mt01-duty-lock";
@@ -76,6 +76,7 @@ pub(super) struct Duty {
     authority: Directory,
     generation: u64,
     pending: Option<u32>,
+    dispatched_at: Option<Instant>,
     credit: Credit,
 }
 
@@ -107,6 +108,7 @@ impl Duty {
             authority: root,
             generation,
             pending: None,
+            dispatched_at: None,
             credit: Credit::new(remaining),
         })
     }
@@ -140,6 +142,7 @@ impl Duty {
         if self.pending.is_some() || self.remaining() != 0 {
             return Err(invalid());
         }
+        let before_dispatch = Instant::now();
         self.persist(|state| {
             if state.completed.is_some_and(|prior| sequence <= prior) {
                 return Err(invalid());
@@ -149,6 +152,7 @@ impl Duty {
             Ok(())
         })?;
         self.pending = Some(sequence);
+        self.dispatched_at = Some(before_dispatch);
         Ok(())
     }
 
@@ -163,8 +167,28 @@ impl Duty {
             Ok(())
         })?;
         self.pending = None;
+        self.dispatched_at = None;
         self.credit = Credit::new(remaining);
         Ok(())
+    }
+
+    pub(super) fn has_pending_dispatch(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Replace the reservation only after the caller has proved that the same
+    /// owned job is empty. Charge this dispatch's entire observed lifetime at
+    /// 100 units per millisecond. Previously settled frames are outside it.
+    pub(super) fn account_drained_dispatch(&mut self, ended: Instant) -> io::Result<u64> {
+        let sequence = self.pending.ok_or_else(invalid)?;
+        let began = self.dispatched_at.ok_or_else(invalid)?;
+        let duration = ended.checked_duration_since(began).ok_or_else(invalid)?;
+        let millis = duration.as_nanos().div_ceil(1_000_000).max(1);
+        let units = millis
+            .saturating_mul(100)
+            .min(u128::from(DISPATCH_RESERVATION)) as u64;
+        self.complete(sequence, units)?;
+        Ok(units)
     }
 
     pub(super) fn checkpoint(&self) -> io::Result<()> {
@@ -197,6 +221,30 @@ mod tests {
         assert_eq!(credit.remaining, owed);
         assert!(credit.observe(3_999, 25).is_err());
         assert!(credit.observe(4_001, 26).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn known_termination_charges_only_this_dispatchs_upper_bound() -> io::Result<()> {
+        let work = tempfile::tempdir()?;
+        let open = || Directory::open(work.path()).map_err(io::Error::other);
+        let mut duty = Duty::take(open()?, 1)?;
+        duty.reserve(0)?;
+        let began = duty.dispatched_at.ok_or_else(invalid)?;
+        assert!(
+            duty.account_drained_dispatch(began - std::time::Duration::from_millis(1))
+                .is_err()
+        );
+        assert_eq!(
+            read(&open()?)?.expect("reserved checkpoint").remaining,
+            DISPATCH_RESERVATION,
+        );
+        assert_eq!(
+            duty.account_drained_dispatch(began + std::time::Duration::from_micros(3_001))?,
+            400,
+        );
+        assert!(!duty.has_pending_dispatch());
+        assert_eq!(Duty::take(open()?, 2)?.remaining(), 400);
         Ok(())
     }
 
