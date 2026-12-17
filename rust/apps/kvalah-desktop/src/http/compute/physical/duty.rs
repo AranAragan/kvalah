@@ -17,7 +17,7 @@ fn invalid() -> io::Error {
     io::Error::other("MT01 duty checkpoint conflict")
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     generation: u64,
@@ -69,6 +69,110 @@ impl Credit {
         }
         self.previous = Some((at_ms, cap));
         Ok(())
+    }
+}
+
+// These samples own no GPU lease. A generation change invalidates all
+// unpublished credit, including a job that both enters and exits between
+// observations. Competing observers compare the same persistent checkpoint.
+#[derive(Default)]
+pub(super) struct IdleDuty {
+    sample: Option<IdleSample>,
+}
+
+struct IdleSample {
+    fence: u64,
+    saved: Checkpoint,
+    credit: Credit,
+    checkpoint_at: u64,
+}
+
+pub(super) struct IdleProgress {
+    pub fence: u64,
+    pub remaining: u64,
+    pub credited: u64,
+}
+
+impl IdleDuty {
+    pub(super) fn poll(
+        &mut self,
+        root: &Directory,
+        now: u64,
+        cap: Option<u8>,
+    ) -> io::Result<Option<IdleProgress>> {
+        // Do not create the book or its initialization marker before the
+        // first real scoring owner. A missing initialized book is an error.
+        if read(root)?.is_none() {
+            if root.read(LOCK, LIMIT).map_err(io::Error::other)?.is_some() {
+                return Err(invalid());
+            }
+            return Ok(Some(IdleProgress {
+                fence: 0,
+                remaining: 0,
+                credited: 0,
+            }));
+        }
+
+        let progress = crate::ownership::memory_idle_observation(root, |fence| {
+            let current = read(root)?.ok_or_else(invalid)?;
+            if current.pending.is_some() || current.generation > fence {
+                return Err(invalid());
+            }
+
+            let sample = self
+                .sample
+                .get_or_insert_with(|| IdleSample::new(fence, current.clone(), now));
+            if sample.fence != fence || sample.saved != current {
+                *sample = IdleSample::new(fence, current, now);
+            }
+            if let Some(cap) = cap {
+                sample.credit.observe(now, cap)?;
+            }
+            let remaining = sample.credit.remaining;
+            let mut credited = 0;
+            if remaining < sample.saved.remaining
+                && (cap.is_none()
+                    || remaining == 0
+                    || now.saturating_sub(sample.checkpoint_at) >= 2_000)
+            {
+                let lock = root.lock_file(LOCK).map_err(io::Error::other)?;
+                lock.lock()?;
+                let durable = read(root)?.ok_or_else(invalid)?;
+                if durable != sample.saved {
+                    return Err(invalid());
+                }
+                credited = durable.remaining - remaining;
+                let next = Checkpoint {
+                    remaining,
+                    ..durable
+                };
+                let bytes = serde_json::to_vec(&next)?;
+                root.replace(BOOK, &bytes).map_err(io::Error::other)?;
+                sample.saved = next;
+                sample.checkpoint_at = now;
+            }
+            Ok(IdleProgress {
+                fence,
+                remaining,
+                credited,
+            })
+        })?;
+        if progress.is_none() {
+            self.sample = None;
+        }
+        Ok(progress)
+    }
+}
+
+impl IdleSample {
+    fn new(fence: u64, saved: Checkpoint, now: u64) -> Self {
+        let credit = Credit::new(saved.remaining);
+        Self {
+            fence,
+            saved,
+            credit,
+            checkpoint_at: now,
+        }
     }
 }
 
@@ -208,6 +312,82 @@ impl Duty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_fixture() -> io::Result<(tempfile::TempDir, Directory)> {
+        let work = tempfile::tempdir()?;
+        let lease =
+            crate::ownership::Lease::take(work.path(), kvalah_scheduler::Workload::Evaluation)?;
+        lease.quiesced()?;
+        let open = || Directory::open(work.path()).map_err(io::Error::other);
+        let mut old = Duty::take(open()?, 1)?;
+        old.reserve(0)?;
+        old.complete(0, 100_000)?;
+        let root = open()?;
+        Ok((work, root))
+    }
+
+    #[test]
+    fn idle_sampling_commits_once_across_competing_observers() -> io::Result<()> {
+        let (_work, root) = idle_fixture()?;
+        let mut first = IdleDuty::default();
+        let mut second = IdleDuty::default();
+        for time in [0, 250, 500, 750, 1000] {
+            first.poll(&root, time, Some(25))?;
+            second.poll(&root, time, Some(25))?;
+        }
+        assert_eq!(read(&root)?.unwrap().remaining, 100_000);
+        assert_eq!(first.poll(&root, 1000, None)?.unwrap().credited, 25_000);
+        assert_eq!(second.poll(&root, 1000, None)?.unwrap().credited, 0);
+        assert_eq!(read(&root)?.unwrap().remaining, 75_000);
+
+        let mut resumed = IdleDuty::default();
+        resumed.poll(&root, 5000, Some(25))?;
+        resumed.poll(&root, 5500, Some(25))?;
+        assert_eq!(resumed.poll(&root, 5500, None)?.unwrap().credited, 12_500);
+        assert_eq!(read(&root)?.unwrap().remaining, 62_500);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_sampling_discards_unpublished_credit_across_an_owner() -> io::Result<()> {
+        let (work, root) = idle_fixture()?;
+        let mut idle = IdleDuty::default();
+        idle.poll(&root, 0, Some(25))?;
+        idle.poll(&root, 300, Some(25))?;
+        let another =
+            crate::ownership::Lease::take(work.path(), kvalah_scheduler::Workload::ModelTransfer)?;
+        // Even a checkpoint racing with the owner grants no credit.
+        assert!(idle.poll(&root, 400, None)?.is_none());
+        another.quiesced()?;
+        assert_eq!(idle.poll(&root, 500, None)?.unwrap().credited, 0);
+        assert_eq!(read(&root)?.unwrap().remaining, 100_000);
+
+        idle.poll(&root, 600, Some(25))?;
+        idle.poll(&root, 700, Some(25))?;
+        crate::ownership::Lease::take(work.path(), kvalah_scheduler::Workload::Evaluation)?
+            .quiesced()?;
+        // A job entered and left between samples. There was no visible
+        // contention at either endpoint, but the fence changed.
+        assert_eq!(idle.poll(&root, 800, None)?.unwrap().credited, 0);
+        assert_eq!(read(&root)?.unwrap().remaining, 100_000);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_sampling_does_not_discount_a_pending_dispatch() -> io::Result<()> {
+        let work = tempfile::tempdir()?;
+        crate::ownership::Lease::take(work.path(), kvalah_scheduler::Workload::Evaluation)?
+            .quiesced()?;
+        let open = || Directory::open(work.path()).map_err(io::Error::other);
+        let mut duty = Duty::take(open()?, 1)?;
+        duty.reserve(0)?;
+        let mut idle = IdleDuty::default();
+        assert!(idle.poll(&open()?, 100, Some(25)).is_err());
+        let old = read(&open()?)?.unwrap();
+        assert_eq!(old.pending, Some(0));
+        assert_eq!(old.remaining, DISPATCH_RESERVATION);
+        Ok(())
+    }
 
     #[test]
     fn changing_cap_credits_only_the_observed_interval() -> io::Result<()> {

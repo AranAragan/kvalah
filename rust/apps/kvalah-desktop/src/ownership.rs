@@ -483,6 +483,28 @@ impl WorkerOwner {
 }
 
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
+pub(crate) fn memory_idle_observation<T>(
+    authority: &Directory,
+    observe: impl FnOnce(u64) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let lock = authority
+        .lock_file(".resource-lock")
+        .map_err(io::Error::other)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let _lock = ResourceLock(lock);
+    let fence = load(authority)?;
+    if fence.owner.is_some() || fence.recovery.is_some() {
+        return Ok(None);
+    }
+    budget::check_free(authority, fence.generation)?;
+    observe(fence.generation).map(Some)
+}
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
 impl WorkerPermit {
     pub(crate) fn memory_score_authority(&self) -> io::Result<(Directory, u64)> {
         let active = self.owner.active.lock().map_err(|_| resource_busy())?;

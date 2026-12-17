@@ -261,7 +261,21 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
         return Ok(());
     }
-    check(args.is_empty())?;
+    let observe_only = if mode == "--memory-observe-duty" {
+        let [seconds] = args else {
+            return Err(invalid());
+        };
+        check(plan.packet.mode.starts_with("score-") && !path.join("consumed").try_exists()?)?;
+        let seconds = seconds
+            .to_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| (1..=1_500).contains(value))
+            .ok_or_else(invalid)?;
+        Some(Duration::from_secs(seconds))
+    } else {
+        check(args.is_empty())?;
+        None
+    };
     let session = lab::check(path, &pinning, &scope, false)?;
     if mode == "--memory-run" {
         check(!windows::attached()?)?;
@@ -269,7 +283,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         owned.arg(path).arg("--memory-owned");
         return check(windows::supervise(path, owned)?);
     }
-    check(mode == "--memory-owned" && windows::attached()?)?;
+    check(observe_only.is_some() || (mode == "--memory-owned" && windows::attached()?))?;
     let activity = coexist::Runtime::new(&session, &pinning)?;
     let location = path.to_owned();
     let live = move || {
@@ -286,12 +300,21 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     };
     live()?;
-    let python = kvalah_platform::interpreter(&plan.python)?;
-    check(lab::digest(&fs::read(&python)?) == PYTHON)?;
-    check(runtime_pin(&plan.runtime, &live)? == RUNTIME)?;
     let mut monitor = Monitor::new(path, &plan.uuid, true)?;
     monitor.memory_guard = Some(Box::new(live));
     monitor.coexist = activity;
+    if plan.packet.mode.starts_with("score-") {
+        let authority = lab::traffic_root(path)?;
+        observe_duty_window(&mut monitor, &authority, observe_only)?;
+    }
+    if observe_only.is_some() {
+        return Ok(());
+    }
+
+    let python = kvalah_platform::interpreter(&plan.python)?;
+    check(lab::digest(&fs::read(&python)?) == PYTHON)?;
+    let guard = monitor.memory_guard.as_ref().ok_or_else(invalid)?;
+    check(runtime_pin(&plan.runtime, guard)? == RUNTIME)?;
     monitor.next_share(true)?;
     let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
     let donor = plan.packet.files["model.safetensors"] == DONOR;
@@ -345,8 +368,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let prepare = (|| {
         if plan.packet.mode.starts_with("score-") {
             let (authority, generation) = permit.memory_score_authority()?;
-            monitor.duty = Some(duty::Duty::take(authority, generation)?);
-            monitor.wait_duty(true)?;
+            let debt = duty::Duty::take(authority, generation)?;
+            if debt.remaining() != 0 {
+                // Another job may have entered between our last idle sample
+                // and acquiring this owner. The new balance remains binding.
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "MT01 duty changed before admission",
+                ));
+            }
+            monitor.duty = Some(debt);
         }
         let commit = transition_lock(&d)?;
         monitor.check(true)?;
@@ -418,6 +449,80 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     d.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
+}
+
+fn observe_duty_window(
+    monitor: &mut Monitor,
+    authority: &Directory,
+    observe_only: Option<Duration>,
+) -> io::Result<()> {
+    let window = observe_only.unwrap_or(Duration::from_secs(1_500));
+    let at = |monitor: &Monitor| preparation::moment(monitor.started).monotonic_ms;
+    let mut observer = duty::IdleDuty::default();
+    let initial = observer.poll(authority, at(monitor), None)?;
+    if initial.as_ref().is_some_and(|state| state.remaining == 0) && observe_only.is_none() {
+        return Ok(());
+    }
+    eprintln!(
+        "{}",
+        json!({"event":"mt01_idle_duty_started","owner_acquired":false,
+               "remaining_percent_ms":initial.map(|state|state.remaining)})
+    );
+    let mut samples = 0u64;
+    let mut credited = 0u64;
+    let result = (|| {
+        while monitor.started.elapsed() < window {
+            let cap = if monitor.ready(true)? {
+                monitor.current_duty_share()
+            } else {
+                0
+            };
+            if let Some(state) = observer.poll(authority, at(monitor), Some(cap))? {
+                samples += 1;
+                credited += state.credited;
+                if state.credited != 0 {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"mt01_idle_duty_checkpoint","fence_generation":state.fence,
+                               "credited_percent_ms":state.credited,"remaining_percent_ms":state.remaining,
+                               "sample_cap":cap})
+                    );
+                }
+                if state.remaining == 0 {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        if observe_only.is_some() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MT01 duty needs another authorized window",
+            ))
+        }
+    })();
+    let final_observation = observer.poll(authority, at(monitor), None);
+    match final_observation {
+        Ok(end) => {
+            if let Some(state) = &end {
+                credited += state.credited;
+            }
+            eprintln!(
+                "{}",
+                json!({"event":"mt01_idle_duty_finished","owner_acquired":false,"samples":samples,
+                       "credited_percent_ms":credited,"remaining_percent_ms":end.map(|state|state.remaining)})
+            );
+            result
+        }
+        Err(checkpoint) => match result {
+            Ok(()) => Err(checkpoint),
+            Err(error) => Err(io::Error::other(format!(
+                "{error}. Duty checkpoint: {checkpoint}"
+            ))),
+        },
+    }
 }
 
 fn traffic_route(
