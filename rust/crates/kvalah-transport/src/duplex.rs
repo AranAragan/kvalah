@@ -177,7 +177,10 @@ impl Pair {
             let mut tls = ServerConnection::new(Arc::new(cfg)).map_err(invalid)?;
             if polled {
                 let deadline = Instant::now() + Duration::from_secs(15);
-                poll_io(&mut check, deadline, || tls.complete_io(&mut sock))?;
+                poll_handshake(&mut check, deadline, || {
+                    let transferred = tls.complete_io(&mut sock)?;
+                    Ok((transferred, !tls.is_handshaking()))
+                })?;
             } else {
                 tls.complete_io(&mut sock)?;
             }
@@ -206,7 +209,10 @@ impl Pair {
             };
             if polled {
                 let deadline = Instant::now() + Duration::from_secs(15);
-                poll_io(&mut check, deadline, || tls.complete_io(&mut sock))?;
+                poll_handshake(&mut check, deadline, || {
+                    let transferred = tls.complete_io(&mut sock)?;
+                    Ok((transferred, !tls.is_handshaking()))
+                })?;
             } else {
                 tls.complete_io(&mut sock)?;
             }
@@ -229,6 +235,23 @@ impl Pair {
         })
     }
 }
+fn poll_handshake(
+    guard: &mut impl FnMut() -> io::Result<()>,
+    deadline: Instant,
+    mut advance: impl FnMut() -> io::Result<((usize, usize), bool)>,
+) -> io::Result<()> {
+    poll_io(guard, deadline, || {
+        // A successful complete_io can report partial progress on a timed socket.
+        // Handshake state, rather than the byte count, governs admission.
+        let ((read, written), complete) = advance()?;
+        match (complete, read, written) {
+            (true, _, _) => Ok(()),
+            (false, 0, 0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            (false, _, _) => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    })
+}
+
 /// Retry a no-progress syscall, never a decoded response or a partial write.
 pub fn poll_io<T>(
     guard: &mut impl FnMut() -> io::Result<()>,
@@ -270,6 +293,58 @@ impl Write for Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polled_handshake_waits_for_completion_after_partial_progress() {
+        let mut steps = [((700, 900), false), ((110, 0), true)].into_iter();
+        let mut checks = 0;
+        poll_handshake(
+            &mut || {
+                checks += 1;
+                Ok(())
+            },
+            Instant::now() + Duration::from_secs(1),
+            || Ok(steps.next().expect("handshake step")),
+        )
+        .unwrap();
+        assert_eq!(checks, 2);
+        assert!(steps.next().is_none());
+    }
+
+    #[test]
+    fn polled_handshake_checks_revocation_after_partial_progress() {
+        let mut checks = 0;
+        let mut steps = 0;
+        let error = poll_handshake(
+            &mut || {
+                checks += 1;
+                if checks == 2 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            },
+            Instant::now() + Duration::from_secs(1),
+            || {
+                steps += 1;
+                Ok(((700, 900), false))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(steps, 1);
+    }
+
+    #[test]
+    fn incomplete_tls_without_progress_closes_the_socket() {
+        let error = poll_handshake(
+            &mut || Ok(()),
+            Instant::now() + Duration::from_secs(1),
+            || Ok(((0, 0), false)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn stalled_io_checks_revocation_before_retry() {
