@@ -65,7 +65,10 @@ def launch(sid, exe, args, dest, role, start):
             "SystemDrive", "SystemRoot", "windir", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
             "ProgramFiles", "ProgramData", "TMP", "TEMP", "PROCESSOR_ARCHITECTURE",
             "NUMBER_OF_PROCESSORS", "OS", "CUDA_VISIBLE_DEVICES")}
-        fields.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+        # AdamW imports Inductor during construction. Its default cache path queries
+        # the interactive account. Keep all scratch data inside this container.
+        fields.update(TORCHINDUCTOR_CACHE_DIR=str(dest / "inductor"), TMP=str(dest), TEMP=str(dest),
+                      OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
                       PATH=fields["SystemRoot"] + "\\System32")
         env = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in
                                               sorted(fields.items(), key=lambda x: x[0].lower())))
