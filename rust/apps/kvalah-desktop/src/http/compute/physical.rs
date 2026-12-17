@@ -261,10 +261,21 @@ impl Monitor {
         #[cfg(all(windows, feature = "memory-transfer-lab"))]
         if self.coexist.is_some() {
             let wait = Instant::now();
+            let mut waiting_reported = false;
             loop {
                 self.check(initial)?;
                 if let Some(cap) = self.coexist.as_ref().and_then(coexist::Runtime::gpu_share) {
                     return Ok(cap);
+                }
+                if initial && self.memory_guard.is_some() && !waiting_reported {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "state": "waiting-governor",
+                            "elapsed_ms": self.started.elapsed().as_millis(),
+                        })
+                    );
+                    waiting_reported = true;
                 }
                 if wait.elapsed() >= Duration::from_secs(30)
                     || self.started.elapsed() >= Duration::from_secs(1500)

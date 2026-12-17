@@ -232,22 +232,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 && !path.join("consumed").try_exists()?,
         )?;
         let session = lab::check(path, &pinning, &scope, false)?;
-        if let Some(active) = &session.active {
+        if let Some(active) = &session.active
+            && plan.packet.mode != "score-local"
+        {
             use lab::LabRole;
             let mut monitor = Monitor::new(path, &plan.uuid, true)?;
             monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
-            if plan.packet.mode == "score-local" {
-                monitor.next_share(true)?;
-            } else {
-                active.includes(LabRole::Read, monitor.governor.policy())?;
-                let route = required(&d, "route.json")?;
-                check(lab::digest(&route) == route_pin)?;
-                let opts: Value = serde_json::from_slice(&route)?;
-                if opts["seed_policy"] != "already_placed" {
-                    active.includes(LabRole::Write, monitor.governor.policy())?;
-                }
-                monitor.cache_gate(LabRole::Preflight)?;
+            active.includes(LabRole::Read, monitor.governor.policy())?;
+            let route = required(&d, "route.json")?;
+            check(lab::digest(&route) == route_pin)?;
+            let opts: Value = serde_json::from_slice(&route)?;
+            if opts["seed_policy"] != "already_placed" {
+                active.includes(LabRole::Write, monitor.governor.policy())?;
             }
+            monitor.cache_gate(LabRole::Preflight)?;
         }
         let authority = required(&d, "memory-consent-v2.json")?;
         let limit_digest = lab::traffic_root(path)?
@@ -344,16 +342,34 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Workload::Evaluation
     })?);
     drop(dispatch);
-    if plan.packet.mode.starts_with("score-") {
-        let (authority, generation) = permit.memory_score_authority()?;
-        monitor.duty = Some(duty::Duty::take(authority, generation)?);
-        monitor.wait_duty(true)?;
-    }
-    let dispatch = transition_lock(&d)?;
-    monitor.check(true)?;
-    let cap = monitor.current_duty_share();
+    // No child or dispatch marker can exist until these observed waits finish.
+    // A cancelled wait therefore has a positive proof of local quiescence.
+    let prepare = (|| {
+        if plan.packet.mode.starts_with("score-") {
+            let (authority, generation) = permit.memory_score_authority()?;
+            monitor.duty = Some(duty::Duty::take(authority, generation)?);
+            monitor.wait_duty(true)?;
+        }
+        let commit = transition_lock(&d)?;
+        monitor.check(true)?;
+        let cap = monitor.current_duty_share();
+        if monitor.duty.is_some() {
+            check(cap > 0)?;
+        }
+        Ok::<_, io::Error>((commit, cap))
+    })();
+    let (dispatch, cap) = match prepare {
+        Ok(value) => value,
+        Err(error) => {
+            if let Err(release) = permit.quiesced() {
+                return Err(io::Error::other(format!(
+                    "{error}. Pre-dispatch release: {release}"
+                )));
+            }
+            return Err(error);
+        }
+    };
     if let Some(duty) = &mut monitor.duty {
-        check(cap > 0)?;
         duty.reserve(0)?;
         monitor.initial_dispatch = Some(cap);
     }

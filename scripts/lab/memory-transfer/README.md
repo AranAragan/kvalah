@@ -78,3 +78,24 @@ verdict. A verifier must corroborate the facts with the primary evidence.
 For historical version 1 records, identify the producer before interpreting
 its `status` field. A stopped or refused experiment can pass its expected
 negative check without delivering a result.
+
+## MT01.2 traffic and outcomes
+
+A scoped peer transfer holds a durable allowance against the host MT01 ledger
+before opening TLS. The meter counts TCP socket bytes used by TLS in both
+directions, including handshakes, partial reads, writes and retries. Application
+payload, cache hits and TCP/IP overhead have separate meanings. Completed
+clients report the measured bytes with the enrolled signature, peer identity,
+run and consent generation. If the final report is lost, the full allowance
+remains charged. A cache hit never charges another connection read.
+
+The isolated test profile can pin a smaller `traffic_limit_bytes` in its
+approved route or cache manifest. This bounds a connection and still draws from
+the same daily limit. A signed fixture and a restart are needed to validate the
+physical budget path. Android keeps its traffic allowance in the app service
+journal and checks it before starting the native endpoint.
+
+The driver emits schema 2 outcomes. An independent verifier must assess the
+delivered result, quiescence and resource release. Treat the exit codes of the
+driver, the supervised executor and Stop separately. Use `python -I -B
+scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.
