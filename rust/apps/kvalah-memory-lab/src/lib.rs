@@ -58,7 +58,9 @@ fn read_limited(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
 }
 fn vector(data: &[u8], id: &Hash) -> io::Result<()> {
     check(
-        data.len() == LEN && hash(data) == *id && data.chunks_exact(2).all(|x| x[1] & 0x7c != 0x7c),
+        data.len() == LEN
+            && hash(data) == *id
+            && data.as_chunks::<2>().0.iter().all(|x| x[1] & 0x7c != 0x7c),
     )
 }
 
