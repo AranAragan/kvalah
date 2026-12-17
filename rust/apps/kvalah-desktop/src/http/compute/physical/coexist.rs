@@ -10,6 +10,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const MAX_CPU_AGE: Duration = Duration::from_secs(1);
+const CPU_POLL: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(1)
+} else {
+    Duration::from_millis(250)
+};
+const FIRST_CPU_INTERVAL: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(1050)
+} else {
+    Duration::from_millis(80)
+};
+
 fn unavailable() -> io::Error {
     io::Error::other("fresh MT01 host load unavailable")
 }
@@ -20,8 +32,9 @@ pub(super) struct Runtime {
     workspace: String,
     grants: Vec<(LabRole, Grant, u64)>,
     expires: Instant,
-    sample: (Instant, CpuTicks),
-    cpu_pct: Option<(Instant, u8)>,
+    sample: CpuTicks,
+    last_cpu_poll: Instant,
+    cpu_pct: (Instant, u8),
     gpu: u8,
     raised: Instant,
     idle_last: Option<bool>,
@@ -40,16 +53,34 @@ impl Runtime {
             .checked_sub(wall)
             .filter(|value| !value.is_zero())
             .ok_or_else(unavailable)?;
+        let expires = Instant::now() + remaining;
+        // Two different kernel samples are required before any local
+        // execution starts. macOS can legitimately repeat a cached sample.
+        let mut measured = sample()?;
+        let mut cpu_pct = None;
+        for _ in 0..2 {
+            std::thread::sleep(FIRST_CPU_INTERVAL);
+            if Instant::now() >= expires {
+                return Err(unavailable());
+            }
+            let next = sample()?;
+            if next != measured {
+                cpu_pct = next.busy_percent_since(&measured);
+                measured = next;
+                break;
+            }
+        }
+        let cpu_pct = cpu_pct.ok_or_else(unavailable)?;
         let now = Instant::now();
-        let ticks = sample()?;
         Ok(Some(Self {
             policy,
             owner: LocalSession::default(),
             workspace: format!("mt01/{config_pin}/{}", session.generation),
             grants: Vec::with_capacity(4),
-            expires: now + remaining,
-            sample: (now, ticks),
-            cpu_pct: None,
+            expires,
+            sample: measured,
+            last_cpu_poll: now,
+            cpu_pct: (now, cpu_pct),
             gpu: 0,
             raised: now,
             idle_last: None,
@@ -63,23 +94,23 @@ impl Runtime {
         limits: &Policy,
         real_idle: bool,
     ) -> io::Result<()> {
-        if self.cpu_pct.is_none() {
-            std::thread::sleep(Duration::from_millis(80));
+        if self.last_cpu_poll.elapsed() >= CPU_POLL {
+            let ticks = sample()?;
+            self.last_cpu_poll = Instant::now();
+            // A repeated kernel snapshot never refreshes our timestamp.
+            if ticks != self.sample {
+                let measured = ticks
+                    .busy_percent_since(&self.sample)
+                    .ok_or_else(unavailable)?;
+                self.sample = ticks;
+                self.cpu_pct = (self.last_cpu_poll, measured);
+            }
+        }
+        if self.cpu_pct.0.elapsed() >= MAX_CPU_AGE {
+            return Err(unavailable());
         }
         let now = Instant::now();
-        if self.cpu_pct.is_none() || self.sample.0.elapsed() >= Duration::from_millis(250) {
-            let ticks = sample()?;
-            let percent = ticks
-                .busy_percent_since(&self.sample.1)
-                .ok_or_else(unavailable)?;
-            self.sample = (now, ticks);
-            self.cpu_pct = Some((now, percent));
-        }
-        let busy = self
-            .cpu_pct
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(1))
-            .map(|(_, busy)| busy)
-            .ok_or_else(unavailable)?;
+        let busy = self.cpu_pct.1;
         // Count all observed utilization as unavailable. The conservative
         // margin absorbs sampling delay and the next submitted batch.
         let remaining = |observed: u8| 80u8.saturating_sub(observed);

@@ -1,6 +1,7 @@
 //! Host CPU counters sampled only by the opt-in memory lab.
 use std::io;
 
+#[derive(PartialEq, Eq)]
 pub struct CpuTicks {
     busy: u64,
     total: u64,
