@@ -1217,6 +1217,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvalah-memory-lab"
+version = "0.1.0"
+dependencies = [
+ "kvalah-transport",
+ "ring",
+ "serde_json",
+ "sha2",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "kvalah-offload"
 version = "0.1.0"
 dependencies = [
