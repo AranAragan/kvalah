@@ -97,10 +97,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .traffic_remaining(Some(kvalah_governor::Network::Lan));
     let network = lab::traffic_root(path)?;
     let operation = format!("cache/{:016x}", session.generation);
-    let request = req
-        .traffic_limit_bytes
-        .unwrap_or(kvalah_memory_lab::STORAGE_WIRE_WINDOW)
-        .min(kvalah_memory_lab::STORAGE_WIRE_WINDOW);
+    let available = available.min(req.traffic_limit_bytes.unwrap_or(u64::MAX));
+    let request = kvalah_memory_lab::STORAGE_WIRE_WINDOW;
     let mut checked = [None::<Instant>; 3];
     let started = Instant::now();
     let mut guard = |action| {

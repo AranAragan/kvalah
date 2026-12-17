@@ -205,10 +205,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let available = monitor
             .governor
             .traffic_remaining(Some(kvalah_governor::Network::Lan));
-        let request = options["traffic_limit_bytes"]
-            .as_u64()
-            .unwrap_or(kvalah_memory_lab::STORAGE_WIRE_WINDOW)
-            .min(kvalah_memory_lab::STORAGE_WIRE_WINDOW);
+        let available = available.min(options["traffic_limit_bytes"].as_u64().unwrap_or(u64::MAX));
+        let request = kvalah_memory_lab::STORAGE_WIRE_WINDOW;
         let key = format!(
             "client/{:016x}/{}",
             session.generation,

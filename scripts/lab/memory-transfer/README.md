@@ -90,9 +90,9 @@ run and consent generation. If the final report is lost, the full allowance
 remains charged. A cache hit never charges another connection read.
 
 The isolated test profile can pin a smaller `traffic_limit_bytes` in its
-approved route or cache manifest. This bounds a connection and still draws from
-the same daily limit. A signed fixture and a restart are needed to validate the
-physical budget path. Android keeps its traffic allowance in the app service
+approved route or cache manifest. This ceiling is applied to the host's shared
+daily MT01 ledger across sessions. The native protocol also bounds each connection.
+A signed fixture and a restart are needed to validate the physical budget path. Android keeps its traffic allowance in the app service
 journal and checks it before starting the native endpoint.
 
 The driver emits schema 2 outcomes. An independent verifier must assess the

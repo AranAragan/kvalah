@@ -52,13 +52,22 @@ impl WireQuota {
             return Ok(0);
         }
         let requested = requested as u64;
-        let old = self
-            .remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                (value > 0).then(|| value.saturating_sub(requested))
-            })
-            .map_err(|_| quota_exhausted())?;
-        Ok(requested.min(old) as usize)
+        let mut available = self.remaining.load(Ordering::Acquire);
+        loop {
+            let grant = available.min(requested);
+            if grant == 0 {
+                return Err(quota_exhausted());
+            }
+            match self.remaining.compare_exchange_weak(
+                available,
+                available - grant,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(grant as usize),
+                Err(observed) => available = observed,
+            }
+        }
     }
 
     fn finish(&self, requested: usize, actual: usize, read: bool) {
@@ -503,6 +512,31 @@ mod wire_quota_tests {
         assert_eq!(allowance.traffic(), (2, 3));
         assert!(allowance.reserve(1).is_err());
         assert_eq!(allowance.reserve(0)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_reads_and_writes_never_exceed_one_reservation() -> io::Result<()> {
+        const LIMIT: u64 = 4_099;
+        const PARALLEL: usize = 8;
+        let allowance = WireQuota::new(LIMIT)?;
+        let ready = std::sync::Barrier::new(PARALLEL);
+        std::thread::scope(|scope| {
+            for index in 0..PARALLEL {
+                let ready = &ready;
+                let allowance = &allowance;
+                scope.spawn(move || {
+                    ready.wait();
+                    if let Ok(grant) = allowance.reserve(1_024) {
+                        allowance.finish(grant, grant, index % 2 == 0);
+                    }
+                });
+            }
+        });
+        let (rx, tx) = allowance.traffic();
+        assert!(rx > 0 && tx > 0);
+        assert_eq!(rx + tx, LIMIT);
+        assert!(allowance.reserve(1).is_err());
         Ok(())
     }
 
