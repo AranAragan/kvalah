@@ -303,16 +303,21 @@ export async function begin(profile,packet,routePin,authority = null) {
           const keys=Array.from(unique);
           if (node === "msi") {
             for (const id of keys) pages.set(node+id,body(join(config.home,"fragments"),id));
-            remote[node] = keys.length;
+            remote[node] = (remote[node] ?? 0) + keys.length;
           } else {
             const batch = await peers[node].get(keys, inject);
-            keys.forEach((id,i)=>pages.set(node+id,batch.items[i].data));
-            remote[node] = batch.items.filter(item=>!item.cached).length;
-            groups[node] = {wire_us:batch.wire_us, local_verify_us:batch.local_verify_us};
-            provenance[node] = keys.map((id,i)=>{
-              const {run,sequence,cached}=batch.items[i];
-              return {id,run,sequence,cached};
-            });
+            const history = provenance[node] ??= [];
+            let reads = 0;
+            for (const [i, id] of keys.entries()) {
+              const {data, run, sequence, cached} = batch.items[i];
+              pages.set(node+id, data);
+              history.push({id,run,sequence,cached});
+              if (!cached) reads++;
+            }
+            remote[node] = (remote[node] ?? 0) + reads;
+            const timing = groups[node] ??= {wire_us: 0, local_verify_us: 0};
+            timing.wire_us += batch.wire_us;
+            timing.local_verify_us += batch.local_verify_us;
           }
         }
         let request = assignments();
