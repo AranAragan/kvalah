@@ -299,7 +299,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         Workload::Evaluation
     })?);
+    drop(dispatch);
+    if plan.packet.mode.starts_with("score-") {
+        let (authority, generation) = permit.memory_score_authority()?;
+        monitor.duty = Some(duty::Duty::take(authority, generation)?);
+        monitor.wait_duty(true)?;
+    }
+    let dispatch = transition_lock(&d)?;
     monitor.check(true)?;
+    let cap = monitor.current_duty_share();
+    if let Some(duty) = &mut monitor.duty {
+        check(cap > 0)?;
+        duty.reserve(0)?;
+        monitor.initial_dispatch = Some(cap);
+    }
     d.create("consumed", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)?;
     permit.before_dispatch()?;

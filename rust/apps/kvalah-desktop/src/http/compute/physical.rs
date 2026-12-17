@@ -2,6 +2,8 @@
 //! Private pairs use a separate, mutually pinned coordinator connection.
 #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
 mod coexist;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod duty;
 pub(crate) mod pair;
 #[cfg(windows)]
 use super::windows_preflight;
@@ -69,6 +71,9 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    duty: Option<duty::Duty>,
+    initial_dispatch: Option<u8>,
     started: Instant,
     governor: Governor,
     #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
@@ -85,6 +90,9 @@ impl Monitor {
             started: Instant::now(),
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             memory_guard: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            duty: None,
+            initial_dispatch: None,
             #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
             coexist: None,
             governor: preparation::local_governor(
@@ -272,12 +280,67 @@ impl Monitor {
         Ok(self.governor.policy().gpu_target_pct)
     }
 
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    fn current_duty_share(&self) -> u8 {
+        self.coexist
+            .as_ref()
+            .map_or(self.governor.policy().gpu_target_pct, |runtime| {
+                runtime.gpu_share().unwrap_or(0)
+            })
+    }
+
+    fn observe_duty(&mut self) -> io::Result<()> {
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        {
+            let at = preparation::moment(self.started).monotonic_ms;
+            let share = self.current_duty_share();
+            if let Some(duty) = &mut self.duty {
+                duty.observe(at, share)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    fn wait_duty(&mut self, initial: bool) -> io::Result<()> {
+        let settled = (|| {
+            while self.duty.as_ref().is_some_and(|duty| duty.remaining() > 0) {
+                self.check(initial)?;
+                self.observe_duty()?;
+                if self.started.elapsed() >= Duration::from_secs(1500) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "MT01 duty deadline",
+                    ));
+                }
+                if self.duty.as_ref().is_some_and(|duty| duty.remaining() > 0) {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(cause) = settled {
+            // A finite window can end before a crash reservation is paid.
+            // Retain only the credit already observed before permission ended.
+            if let Some(duty) = &self.duty
+                && let Err(checkpoint) = duty.checkpoint()
+            {
+                return Err(io::Error::other(format!(
+                    "{cause}. Duty checkpoint: {checkpoint}"
+                )));
+            }
+            return Err(cause);
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, rx: &Receiver<Vec<u8>>) -> io::Result<Vec<u8>> {
         let since = Instant::now();
         while since.elapsed() < Duration::from_secs(125)
             && self.started.elapsed() < Duration::from_secs(1500)
         {
             self.check(false)?;
+            self.observe_duty()?;
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(data) => return Ok(data),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -301,7 +364,10 @@ impl Monitor {
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| invalid())?;
         let session = getrandom::u64().map_err(|_| invalid())?.to_string();
         let mut allowed = Instant::now();
-        let mut dispatch_target = self.next_share(true)?;
+        let mut dispatch_target = match self.initial_dispatch.take() {
+            Some(target) => target,
+            None => self.next_share(true)?,
+        };
         for seq in 0..=512u32 {
             let queued = self.started.elapsed().as_micros();
             let mut arrived = queued;
@@ -313,11 +379,17 @@ impl Monitor {
                     return Err(invalid());
                 }
                 if req["op"] == "close" {
+                    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                    if let Some(duty) = &self.duty {
+                        duty.checkpoint()?;
+                    }
                     return Ok(());
                 }
                 // Settle already completed frame gaps once, including required idle time.
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
+                #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                self.wait_duty(false)?;
                 while Instant::now() < allowed {
                     std::thread::sleep(Duration::from_millis(60));
                     self.check(false)?;
@@ -326,6 +398,10 @@ impl Monitor {
                     .settle_local_elapsed(preparation::moment(self.started));
                 self.check(false)?;
                 dispatch_target = self.next_share(false)?;
+                #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                if let Some(duty) = &mut self.duty {
+                    duty.reserve(seq)?;
+                }
                 input.write_all(&frame)?;
                 input.flush()?;
             }
@@ -362,8 +438,23 @@ impl Monitor {
             if rest > Duration::from_secs(1500) {
                 return Err(io::Error::other("rest exceeds physical session"));
             }
-            // Time spent awaiting another device counts towards the required idle interval.
+            // Legacy scopes use the fixed wait after each step.
             allowed = Instant::now() + rest;
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            let rest = if let Some(duty) = &mut self.duty {
+                let units = (delay.ceil() as u64)
+                    .checked_mul(target)
+                    .and_then(|amount| {
+                        amount.checked_add(active.saturating_sub(charged).checked_mul(100)?)
+                    })
+                    .ok_or_else(invalid)?;
+                duty.complete(seq, units)?;
+                // Actual payment is based on new samples during permitted idle intervals.
+                allowed = Instant::now();
+                Duration::from_millis(units.div_ceil(target))
+            } else {
+                rest
+            };
             let remaining = self.governor.remaining_wall_ms();
             let policy = self.governor.policy();
             let gpu_floor = if cfg!(windows) {
@@ -375,6 +466,14 @@ impl Monitor {
                 "memory_floor":gpu_floor,"gpu_target_pct":policy.gpu_target_pct,
                 "daily_hours":policy.daily_hours,"cpu_target_pct":policy.cpu_target_pct,
                 "revision":policy.revision,"dispatch_gpu_pct":dispatch_target});
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            let budget = if let Some(duty) = &self.duty {
+                let mut value = budget;
+                value["duty_debt_percent_ms"] = json!(duty.remaining());
+                value
+            } else {
+                budget
+            };
             #[cfg(windows)]
             let reading = self.sample()?;
             #[cfg(windows)]

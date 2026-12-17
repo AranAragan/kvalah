@@ -477,6 +477,27 @@ impl WorkerOwner {
     }
 }
 
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+impl WorkerPermit {
+    pub(crate) fn memory_score_authority(&self) -> io::Result<(Directory, u64)> {
+        let active = self.owner.active.lock().map_err(|_| resource_busy())?;
+        let owner = active.as_ref().ok_or_else(resource_busy)?;
+        if self.finished
+            || owner.unconfirmed
+            || self.workload != Workload::Evaluation
+            || owner.lanes.compute != Some((Workload::Evaluation, self.generation))
+        {
+            return Err(resource_busy());
+        }
+        let directory = owner
+            .lease
+            .directory
+            .try_clone()
+            .map_err(io::Error::other)?;
+        Ok((directory, self.generation))
+    }
+}
+
 impl kvalah_worker::ExecutionPermit for WorkerPermit {
     fn before_dispatch(&mut self) -> io::Result<()> {
         let mut active = self.owner.active.lock().map_err(|_| resource_busy())?;
