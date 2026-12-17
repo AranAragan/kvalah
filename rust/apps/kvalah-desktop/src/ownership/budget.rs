@@ -13,7 +13,7 @@ use std::{
 
 const FILE: &str = "compute-budget-v1.json";
 const LIMIT: usize = 65536;
-fn local_day(at: u64) -> io::Result<u32> {
+pub(super) fn local_day(at: u64) -> io::Result<u32> {
     kvalah_platform::calendar::local(at)
         .map(|v| v.0)
         .ok_or_else(|| io::Error::other("local calendar unavailable"))

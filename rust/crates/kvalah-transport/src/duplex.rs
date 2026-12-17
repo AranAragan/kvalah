@@ -19,21 +19,97 @@ fn invalid<T>(_: T) -> io::Error {
     io::Error::other("pair handshake rejected")
 }
 type Bytes = Arc<AtomicU64>;
+
+/// Finite authority reservation for measured TLS record bytes in both directions.
+/// The holder can inspect a partial charge even if opening the pair fails.
+pub struct WireQuota {
+    remaining: AtomicU64,
+    rx: AtomicU64,
+    tx: AtomicU64,
+}
+
+impl WireQuota {
+    pub fn new(limit: u64) -> io::Result<Arc<Self>> {
+        if limit == 0 {
+            return Err(quota_exhausted());
+        }
+        Ok(Arc::new(Self {
+            remaining: AtomicU64::new(limit),
+            rx: AtomicU64::new(0),
+            tx: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn traffic(&self) -> (u64, u64) {
+        (
+            self.rx.load(Ordering::Acquire),
+            self.tx.load(Ordering::Acquire),
+        )
+    }
+
+    fn reserve(&self, requested: usize) -> io::Result<usize> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        let requested = requested as u64;
+        let old = self
+            .remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value > 0).then(|| value.saturating_sub(requested))
+            })
+            .map_err(|_| quota_exhausted())?;
+        Ok(requested.min(old) as usize)
+    }
+
+    fn finish(&self, requested: usize, actual: usize, read: bool) {
+        let total = if read { &self.rx } else { &self.tx };
+        total.fetch_add(actual as u64, Ordering::Release);
+        self.remaining
+            .fetch_add((requested - actual) as u64, Ordering::Release);
+    }
+}
+
+fn quota_exhausted() -> io::Error {
+    io::Error::other("TLS wire byte quota exhausted")
+}
+
+struct Admission<'a> {
+    guard: Option<&'a mut dyn FnMut() -> io::Result<()>>,
+    quota: Option<Arc<WireQuota>>,
+}
+
 struct Meter {
     socket: TcpStream,
     rx: Bytes,
     tx: Bytes,
+    quota: Option<Arc<WireQuota>>,
 }
 impl Read for Meter {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        let n = self.socket.read(b)?;
+        let requested = match &self.quota {
+            Some(quota) => quota.reserve(b.len())?,
+            None => b.len(),
+        };
+        let observed = self.socket.read(&mut b[..requested]);
+        if let Some(quota) = &self.quota {
+            quota.finish(requested, observed.as_ref().copied().unwrap_or(0), true);
+        }
+        let n = observed?;
         self.rx.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
 }
 impl Write for Meter {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let n = self.socket.write(b)?;
+        let requested = match &self.quota {
+            Some(quota) => quota.reserve(b.len())?,
+            None => b.len(),
+        };
+        let observed = self.socket.write(&b[..requested]);
+        if let Some(quota) = &self.quota {
+            quota.finish(requested, observed.as_ref().copied().unwrap_or(0), false);
+        }
+        let n = observed?;
         self.tx.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -69,7 +145,18 @@ impl Pair {
         key: Vec<u8>,
         pin: &str,
     ) -> io::Result<Self> {
-        Self::connect(endpoint, worker, rendezvous, certificate, key, pin, None)
+        Self::connect(
+            endpoint,
+            worker,
+            rendezvous,
+            certificate,
+            key,
+            pin,
+            Admission {
+                guard: None,
+                quota: None,
+            },
+        )
     }
 
     /// The caller owns the deadline and cancellation policy; TLS still pins both peers.
@@ -90,7 +177,34 @@ impl Pair {
             certificate,
             key,
             pin,
-            Some(guard),
+            Admission {
+                guard: Some(guard),
+                quota: None,
+            },
+        )
+    }
+
+    pub fn open_bounded(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        rendezvous: bool,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        admission: (&mut dyn FnMut() -> io::Result<()>, Arc<WireQuota>),
+    ) -> io::Result<Self> {
+        let (guard, quota) = admission;
+        Self::connect(
+            endpoint,
+            worker,
+            rendezvous,
+            certificate,
+            key,
+            pin,
+            Admission {
+                guard: Some(guard),
+                quota: Some(quota),
+            },
         )
     }
 
@@ -101,8 +215,9 @@ impl Pair {
         certificate: Vec<u8>,
         key: Vec<u8>,
         pin: &str,
-        mut guard: Option<&mut dyn FnMut() -> io::Result<()>>,
+        admission: Admission<'_>,
     ) -> io::Result<Self> {
+        let Admission { mut guard, quota } = admission;
         let polled = guard.is_some();
         let mut check = || match guard.as_mut() {
             Some(guard) => guard(),
@@ -134,6 +249,7 @@ impl Pair {
                 socket,
                 rx: rx.clone(),
                 tx: tx.clone(),
+                quota: quota.clone(),
             })
         };
         let label = b"EXPORTER-Kvalah-pair-v1";
@@ -367,5 +483,38 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod wire_quota_tests {
+    use super::*;
+
+    #[test]
+    fn both_directions_share_one_finite_quota() -> io::Result<()> {
+        let allowance = WireQuota::new(5)?;
+        let first = allowance.reserve(8)?;
+        assert_eq!(first, 5);
+        assert!(allowance.reserve(1).is_err());
+        allowance.finish(first, 2, true);
+        let last = Arc::clone(&allowance).reserve(100)?;
+        assert_eq!(last, 3);
+        allowance.finish(last, 3, false);
+        assert_eq!(allowance.traffic(), (2, 3));
+        assert!(allowance.reserve(1).is_err());
+        assert_eq!(allowance.reserve(0)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_syscall_returns_only_proven_unused_bytes() -> io::Result<()> {
+        let allowance = WireQuota::new(16)?;
+        let consumed = allowance.reserve(12)?;
+        allowance.finish(consumed, 8, true);
+        let retry = allowance.reserve(8)?;
+        allowance.finish(retry, 0, true);
+        assert_eq!(allowance.traffic(), (8, 0));
+        assert_eq!(allowance.reserve(64)?, 8);
+        Ok(())
     }
 }

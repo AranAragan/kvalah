@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 mod identity;
 use identity::Identity;
-use kvalah_transport::duplex::{Pair, poll_io};
+use kvalah_transport::duplex::{Pair, WireQuota, poll_io};
 use ring::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -24,6 +25,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 const LEN: usize = 1536 * 2;
 const MAX_FILES: usize = 32768;
 const OPS: u32 = 65536;
+// Room for requests, replies, TLS records and the handshake on the bounded protocol.
+pub const STORAGE_WIRE_WINDOW: u64 = 1024 * 1024 + OPS as u64 * (2 * LEN as u64 + 512);
 const MAGIC: &[u8] = b"KVM01";
 type Hash = [u8; 32];
 fn bad() -> io::Error {
@@ -488,20 +491,21 @@ pub fn storage(
     rendezvous: bool,
     pin: &str,
     protocol: &str,
+    quota: Arc<WireQuota>,
     guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
     guard(StorageAction::Setup)?;
     let context = parse_id(protocol)?;
     let me = Identity::load(false)?;
     let store = Store::open("fragments".into())?;
-    let pair = Pair::open_polled(
+    let pair = Pair::open_bounded(
         endpoint,
         Some(peer),
         rendezvous,
         me.cert.clone(),
         me.key.to_vec(),
         pin,
-        &mut || guard(StorageAction::Setup),
+        (&mut || guard(StorageAction::Setup), quota),
     )?;
     serve(
         StorageLink {
@@ -513,6 +517,83 @@ pub fn storage(
         context,
         store,
     )
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireReceipt {
+    pub run: String,
+    pub consent: String,
+    pub peer: String,
+    pub protocol: String,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignedWireReceipt {
+    receipt: WireReceipt,
+    signature: Vec<u8>,
+}
+
+fn usage_message(receipt: &WireReceipt) -> io::Result<Vec<u8>> {
+    let mut message = b"Kvalah-MT01-wire-receipt/v1\0".to_vec();
+    message.extend_from_slice(&serde_json::to_vec(receipt)?);
+    Ok(message)
+}
+
+pub fn verify_wire_receipt(cert: &[u8], envelope: &[u8]) -> io::Result<WireReceipt> {
+    check(envelope.len() <= 2048)?;
+    let wire: SignedWireReceipt = serde_json::from_slice(envelope)?;
+    let (tail, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
+    check(tail.is_empty() && wire.signature.len() <= 72)?;
+    let public = cert.public_key().subject_public_key.data.as_ref();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public)
+        .verify(&usage_message(&wire.receipt)?, &wire.signature)
+        .map_err(|_| bad())?;
+    Ok(wire.receipt)
+}
+
+#[cfg(test)]
+mod wire_receipt_tests {
+    use super::*;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    #[test]
+    fn wire_receipt_binds_counts_and_session_to_the_enrolled_identity() -> io::Result<()> {
+        let rng = SystemRandom::new();
+        let scheme = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let private = EcdsaKeyPair::generate_pkcs8(scheme, &rng).map_err(|_| bad())?;
+        let key = EcdsaKeyPair::from_pkcs8(scheme, private.as_ref(), &rng).map_err(|_| bad())?;
+        let cert = identity::certificate(&key)?;
+        let receipt = WireReceipt {
+            run: "a".repeat(16),
+            consent: "19".into(),
+            peer: "b".repeat(64),
+            protocol: "c".repeat(64),
+            rx: 1869,
+            tx: 1650,
+        };
+        let signature = key
+            .sign(&rng, &usage_message(&receipt)?)
+            .map_err(|_| bad())?;
+        let mut wire = SignedWireReceipt {
+            receipt,
+            signature: signature.as_ref().to_vec(),
+        };
+        let verified = verify_wire_receipt(&cert, &serde_json::to_vec(&wire)?)?;
+        assert_eq!(
+            (verified.rx, verified.tx, verified.consent.as_str()),
+            (1869, 1650, "19")
+        );
+        wire.receipt.rx -= 1;
+        assert!(verify_wire_receipt(&cert, &serde_json::to_vec(&wire)?).is_err());
+        wire.receipt.rx += 1;
+        wire.receipt.consent = "20".into();
+        assert!(verify_wire_receipt(&cert, &serde_json::to_vec(&wire)?).is_err());
+        Ok(())
+    }
 }
 
 pub fn cli() -> io::Result<()> {
@@ -538,7 +619,6 @@ pub fn cli() -> io::Result<()> {
         _ => return Err(bad()),
     };
     if cfg!(target_os = "android") {
-        check(tail.is_empty())?;
         // A missing heartbeat, EOF or the finite lifetime closes a blocked TLS read too.
         std::thread::spawn(|| {
             let mut buf = [0; 1];
@@ -571,61 +651,118 @@ pub fn cli() -> io::Result<()> {
     });
     let store = Store::open("fragments".into())?;
     if worker.is_some() {
-        let mut no_op = |_| Ok(());
-        let pair = Pair::open_polled(
-            endpoint,
-            worker,
-            false,
-            me.cert.clone(),
-            me.key.to_vec(),
-            pin,
-            &mut || Ok(()),
-        )?;
-        serve(
-            StorageLink {
-                pair,
-                guard: &mut no_op,
-                action: StorageAction::Setup,
-            },
-            me,
-            context,
-            store,
-        )
+        let [limit] = tail else {
+            return Err(bad());
+        };
+        let maximum: u64 = limit.parse().map_err(|_| bad())?;
+        check(maximum <= STORAGE_WIRE_WINDOW)?;
+        let quota = WireQuota::new(maximum)?;
+        let result = (|| {
+            let mut no_op = |_| Ok(());
+            let pair = Pair::open_bounded(
+                endpoint,
+                worker,
+                false,
+                me.cert.clone(),
+                me.key.to_vec(),
+                pin,
+                (&mut || Ok(()), Arc::clone(&quota)),
+            )?;
+            serve(
+                StorageLink {
+                    pair,
+                    guard: &mut no_op,
+                    action: StorageAction::Setup,
+                },
+                me,
+                context,
+                store,
+            )
+        })();
+        let (rx, tx) = quota.traffic();
+        println!("{}", json!({"wire_closed":true,"wire_rx":rx,"wire_tx":tx}));
+        result
     } else {
         let (send, input) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let pipe = Arc::clone(&stopping);
         std::thread::spawn(move || read_client_commands(io::stdin().lock(), &send, &pipe));
         let mut guard = |_| check_client_stop(&stopping);
-        let pair = Pair::open_polled(
-            endpoint,
-            worker,
-            false,
-            me.cert.clone(),
-            me.key.to_vec(),
-            pin,
-            &mut || guard(StorageAction::Setup),
-        )?;
-        // Downloaded bytes never come from the source staging directory.
-        // A delivery gets a fresh directory even when a previous run succeeded.
-        let [run] = tail else {
-            return Err(bad());
+        let (run, ticket) = match tail {
+            [run] => (run, None),
+            [run, limit, consent] => {
+                let max: u64 = limit.parse().map_err(|_| bad())?;
+                check(max <= STORAGE_WIRE_WINDOW)?;
+                check(
+                    consent
+                        .parse::<u64>()
+                        .is_ok_and(|value| value > 0 && value.to_string() == *consent),
+                )?;
+                (run, Some((WireQuota::new(max)?, consent)))
+            }
+            _ => return Err(bad()),
         };
         check(run.len() == 16 && run.bytes().all(|c| c.is_ascii_hexdigit()))?;
-        let dest = PathBuf::from(format!("received-{run}"));
-        fs::create_dir(&dest)?;
-        client(
-            StorageLink {
-                pair,
-                guard: &mut guard,
-                action: StorageAction::Setup,
-            },
-            pin,
-            context,
-            store,
-            Store::open(dest)?,
-            &input,
-        )
+        let result = (|| {
+            let pair = if let Some((quota, _)) = &ticket {
+                Pair::open_bounded(
+                    endpoint,
+                    worker,
+                    false,
+                    me.cert.clone(),
+                    me.key.to_vec(),
+                    pin,
+                    (&mut || guard(StorageAction::Setup), quota.clone()),
+                )?
+            } else {
+                Pair::open_polled(
+                    endpoint,
+                    worker,
+                    false,
+                    me.cert.clone(),
+                    me.key.to_vec(),
+                    pin,
+                    &mut || guard(StorageAction::Setup),
+                )?
+            };
+            // A transfer accepts downloaded bytes only into a new receive directory.
+            let dest = PathBuf::from(format!("received-{run}"));
+            fs::create_dir(&dest)?;
+            client(
+                StorageLink {
+                    pair,
+                    guard: &mut guard,
+                    action: StorageAction::Setup,
+                },
+                pin,
+                context,
+                store,
+                Store::open(dest)?,
+                &input,
+            )
+        })();
+        if let Some((quota, consent)) = ticket {
+            let (rx, tx) = quota.traffic();
+            let receipt = WireReceipt {
+                run: run.clone(),
+                consent: consent.clone(),
+                peer: pin.clone(),
+                protocol: root.clone(),
+                rx,
+                tx,
+            };
+            let signature = me
+                .signer
+                .sign(&SystemRandom::new(), &usage_message(&receipt)?)
+                .map_err(|_| bad())?;
+            println!(
+                "{}",
+                json!({"wire_usage": SignedWireReceipt {
+                    receipt, signature: signature.as_ref().to_vec(),
+                }})
+            );
+        }
+        result
     }
 }
 static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

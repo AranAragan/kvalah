@@ -146,6 +146,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
         return Ok(());
     }
+    if mode == "--memory-traffic-finish" {
+        return finish_traffic(path, &d, &plan, &pinning, &scope, args);
+    }
     enabled(path)?;
     plan.packet.validate()?;
     check(
@@ -183,6 +186,42 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             host::platform_default_policy(),
         );
     }
+    if mode == "--memory-traffic-reserve" {
+        let [route, peer, run] = args else {
+            return Err(invalid());
+        };
+        let (options, _) = traffic_route(&d, &plan, route, peer, run)?;
+        check(!path.join("consumed").try_exists()?)?;
+        let session = lab::check(path, &pinning, &scope, false)?;
+        let mut monitor = Monitor::new(path, &plan.uuid, true)?;
+        monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
+        if let Some(active) = &session.active {
+            active.includes(lab::LabRole::Read, monitor.governor.policy())?;
+            if options["seed_policy"] != "already_placed" {
+                active.includes(lab::LabRole::Write, monitor.governor.policy())?;
+            }
+        }
+        monitor.cache_gate(lab::LabRole::Preflight)?;
+        let available = monitor
+            .governor
+            .traffic_remaining(Some(kvalah_governor::Network::Lan));
+        let request = options["traffic_limit_bytes"]
+            .as_u64()
+            .unwrap_or(kvalah_memory_lab::STORAGE_WIRE_WINDOW)
+            .min(kvalah_memory_lab::STORAGE_WIRE_WINDOW);
+        let key = format!(
+            "client/{:016x}/{}",
+            session.generation,
+            run.to_str().ok_or_else(invalid)?
+        );
+        let root = lab::traffic_root(path)?;
+        let limit = crate::ownership::lab_traffic::reserve(&root, &key, available, request)?;
+        println!(
+            "{}",
+            json!({"wire_limit":limit,"generation":session.generation.to_string()})
+        );
+        return Ok(());
+    }
     if mode == "--memory-route-authority" {
         let [route] = args else {
             return Err(invalid());
@@ -211,12 +250,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }
         }
         let authority = required(&d, "memory-consent-v2.json")?;
+        let limit_digest = lab::traffic_root(path)?
+            .read("lab-compute-limits-v1.json", 2048)
+            .map_err(io::Error::other)?
+            .map(|bytes| lab::digest(&bytes));
         println!(
             "{}",
             json!({
                 "generation": session.generation.to_string(),
                 "expires": session.expires,
                 "consent_sha256": lab::digest(&authority),
+                "limits_sha256": limit_digest,
             })
         );
         return Ok(());
@@ -338,6 +382,72 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     d.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
+}
+
+fn traffic_route(
+    dir: &Directory,
+    plan: &Spec,
+    route: &OsStr,
+    peer: &OsStr,
+    run: &OsStr,
+) -> io::Result<(Value, String)> {
+    let route = route.to_str().ok_or_else(invalid)?;
+    let peer = peer.to_str().ok_or_else(invalid)?;
+    let run = run.to_str().ok_or_else(invalid)?;
+    check(
+        plan.route_sha256.as_deref() == Some(route)
+            && run.len() == 16
+            && run.bytes().all(|b| b.is_ascii_hexdigit()),
+    )?;
+    check(match plan.packet.mode.as_str() {
+        "score-three" => matches!(peer, "mac" | "rog"),
+        "score-four" | "score-drop" => matches!(peer, "mac" | "rog" | "s21"),
+        "score-phone" => peer == "s21",
+        _ => false,
+    })?;
+    let payload = required(dir, "route.json")?;
+    check(lab::digest(&payload) == route)?;
+    let options: Value = serde_json::from_slice(&payload)?;
+    let peer_pin = options[peer]["pin"]
+        .as_str()
+        .ok_or_else(invalid)?
+        .to_owned();
+    check(pin(&peer_pin))?;
+    if let Some(limit) = options.get("traffic_limit_bytes") {
+        check(limit.as_u64().is_some_and(|value| value > 0))?;
+    }
+    Ok((options, peer_pin))
+}
+
+fn finish_traffic(
+    path: &Path,
+    dir: &Directory,
+    plan: &Spec,
+    config: &str,
+    scope: &str,
+    args: &[OsString],
+) -> io::Result<()> {
+    let [route, peer, run, body] = args else {
+        return Err(invalid());
+    };
+    let (_, expected_peer) = traffic_route(dir, plan, route, peer, run)?;
+    let session = lab::check(path, config, scope, true)?;
+    let run = run.to_str().ok_or_else(invalid)?;
+    let key = format!("client/{:016x}/{run}", session.generation);
+    let root = lab::traffic_root(path)?;
+    let body = body.to_str().ok_or_else(invalid)?;
+    if body == "-" {
+        return crate::ownership::lab_traffic::finish_uncertain(&root, &key);
+    }
+    let raw = kvalah_memory_lab::verify_wire_receipt(&required(dir, "leaf.der")?, body.as_bytes())?;
+    check(
+        raw.run == run
+            && raw.consent == session.generation.to_string()
+            && raw.peer == expected_peer
+            && raw.protocol == plan.packet.protocol,
+    )?;
+    let bytes = raw.rx.checked_add(raw.tx).ok_or_else(invalid)?;
+    crate::ownership::lab_traffic::finish(&root, &key, bytes)
 }
 
 fn transition_lock(dir: &Directory) -> io::Result<fs::File> {

@@ -7,6 +7,11 @@ mod domain;
     any(windows, all(target_os = "macos", target_arch = "aarch64"))
 ))]
 pub(crate) mod lab;
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod lab_traffic;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
 pub(crate) mod recovery;

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 kvalah-transport = { path = "../../crates/kvalah-transport" }
 ring = "0.17"
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zeroize = "1"

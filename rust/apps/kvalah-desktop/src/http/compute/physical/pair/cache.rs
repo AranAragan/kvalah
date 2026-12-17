@@ -3,6 +3,7 @@ use super::*;
 use crate::ownership::{
     Lease,
     lab::{self, LabRole},
+    lab_traffic,
 };
 use kvalah_memory_lab::StorageAction;
 
@@ -15,6 +16,8 @@ struct Request {
     pin: String,
     protocol: String,
     uuid: String,
+    #[serde(default)]
+    traffic_limit_bytes: Option<u64>,
 }
 
 impl Request {
@@ -57,7 +60,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .to_str()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(invalid)?;
-        return crate::ownership::reconcile_cache(dir, expected);
+        let authority = lab::traffic_root(path)?;
+        crate::ownership::reconcile_cache(dir, expected)?;
+        return lab_traffic::finish_uncertain(
+            &authority,
+            &format!("cache/{:016x}", session.generation),
+        );
     }
     enabled(path)?;
     let req: Request = serde_json::from_slice(&bytes)?;
@@ -83,6 +91,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     {
         return Err(invalid());
     }
+    let revision = policy.revision;
+    let available = monitor
+        .governor
+        .traffic_remaining(Some(kvalah_governor::Network::Lan));
+    let network = lab::traffic_root(path)?;
+    let operation = format!("cache/{:016x}", session.generation);
+    let request = req
+        .traffic_limit_bytes
+        .unwrap_or(kvalah_memory_lab::STORAGE_WIRE_WINDOW)
+        .min(kvalah_memory_lab::STORAGE_WIRE_WINDOW);
     let mut checked = [None::<Instant>; 3];
     let started = Instant::now();
     let mut guard = |action| {
@@ -105,7 +123,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         };
         if checked[slot].is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
             let current = lab::check(path, &digest, SCOPE, false)?;
-            if current.expires != session.expires
+            let configured =
+                crate::ownership::limits::policy(path, host::platform_default_policy())?;
+            if configured.revision != revision
+                || current.expires != session.expires
                 || current.generation != session.generation
                 || current.active != session.active
                 || lab::digest(&required(&dir, "cache.json")?) != digest
@@ -122,14 +143,36 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .map_err(io::Error::other)?;
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let result = lease.start_meter().and_then(|()| {
-        kvalah_memory_lab::storage(
+        let limit = lab_traffic::reserve(&network, &operation, available, request)?;
+        let quota = kvalah_transport::duplex::WireQuota::new(limit)?;
+        let result = kvalah_memory_lab::storage(
             req.endpoint,
             req.peer,
             req.rendezvous,
             &req.pin,
             &req.protocol,
+            quota.clone(),
             &mut guard,
-        )
+        );
+        let (rx, tx) = quota.traffic();
+        let outcome = lab_traffic::finish(
+            &network,
+            &operation,
+            rx.checked_add(tx).ok_or_else(invalid)?,
+        );
+        println!(
+            "{}",
+            json!({"wire_budget":limit,"wire_rx":rx,"wire_tx":tx,
+                              "consent_generation":session.generation.to_string(),
+                              "settled":outcome.is_ok()})
+        );
+        match (result, outcome) {
+            (Err(error), Err(settlement)) => Err(io::Error::other(format!(
+                "{error}. Traffic settlement: {settlement}"
+            ))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     });
     // All network I/O and file writes are synchronous. storage has dropped
     // its sockets and store on either result before the meter is stopped.
@@ -151,6 +194,7 @@ mod tests {
             rendezvous: false,
             pin: "a".repeat(64),
             uuid: String::new(),
+            traffic_limit_bytes: None,
             protocol: "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51".into(),
         };
         r.validate().unwrap();

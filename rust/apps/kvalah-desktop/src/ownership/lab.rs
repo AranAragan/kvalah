@@ -157,6 +157,10 @@ fn roots(path: &Path) -> io::Result<(Directory, Directory, Vec<u8>)> {
     Ok((profile, host, binding))
 }
 
+pub(crate) fn traffic_root(path: &Path) -> io::Result<Directory> {
+    roots(path).map(|(_, host, _)| host)
+}
+
 fn active(profile: &Directory, host: &Directory) -> io::Result<()> {
     for d in [profile, host] {
         if d.read("revoked", 64).map_err(|_| denied())?.is_some() {

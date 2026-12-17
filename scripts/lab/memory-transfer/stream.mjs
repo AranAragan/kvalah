@@ -37,11 +37,8 @@ function body(dir,id){
   check(b.length===3072&&sha(b)===id,"row mismatch");
   return b;
 }
-export async function readAuthority(exe, profile, approvedRoute, routePin) {
-  check(/^[0-9a-f]{64}$/.test(approvedRoute) && approvedRoute === routePin, "unapproved route");
-  const host = process.env.KVALAH_LAB_AUTHORITY_DIR;
-  check(typeof host === "string" && isAbsolute(host), "missing local authority");
-  const processResult = spawn(exe, [profile, "--memory-route-authority", approvedRoute], {
+async function authorityCommand(exe, args) {
+  const processResult = spawn(exe, args, {
     shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
   });
   const closed = once(processResult, "close");
@@ -51,7 +48,7 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
   try {
     for await (const part of processResult.stdout) {
       output += part.toString("utf8");
-      check(output.length <= 2048, "route authorization response");
+      check(output.length <= 2048, "local authority response");
     }
     const [code] = await closed;
     check(code === 0, "local route authorization denied");
@@ -62,9 +59,19 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
   } finally {
     clearTimeout(timer);
   }
-  const proof = JSON.parse(output);
+  return output;
+}
+
+export async function readAuthority(exe, profile, approvedRoute, routePin) {
+  check(/^[0-9a-f]{64}$/.test(approvedRoute) && approvedRoute === routePin, "unapproved route");
+  const host = process.env.KVALAH_LAB_AUTHORITY_DIR;
+  check(typeof host === "string" && isAbsolute(host), "missing local authority");
+  const proof = JSON.parse(await authorityCommand(exe, [profile, "--memory-route-authority", approvedRoute]));
   check(/^[1-9][0-9]{0,19}$/.test(proof.generation) &&
     Number.isSafeInteger(proof.expires) && /^[0-9a-f]{64}$/.test(proof.consent_sha256), "route authorization schema");
+  check(proof.limits_sha256 === null || /^[0-9a-f]{64}$/.test(proof.limits_sha256),
+    "resource policy authorization");
+  const limits = join(host, "lab-compute-limits-v1.json");
   const endWall = proof.expires * 1000;
   const duration = endWall - Date.now();
   check(duration > 0 && duration <= 1_500_000, "route grant window");
@@ -75,25 +82,81 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
     check(currentWall >= initialWall && currentWall < endWall && us(begin) < duration * 1000 &&
       !existsSync(join(host, "revoked")) && !existsSync(join(profile, "revoked")) &&
       sha(read(join(profile, "memory-consent-v2.json"))) === proof.consent_sha256 &&
-      sha(read(join(profile, "route.json"))) === approvedRoute, "route authority lost");
+      sha(read(join(profile, "route.json"))) === approvedRoute &&
+      (existsSync(limits) ? sha(read(limits)) : null) === proof.limits_sha256,
+      "route authority lost");
   }
   validate();
-  return { validate, generation: proof.generation };
+  return {
+    validate, generation: proof.generation,
+    async reserve(peer, run) {
+      validate();
+      const ticket = JSON.parse(await authorityCommand(exe,
+        [profile, "--memory-traffic-reserve", approvedRoute, peer, run]));
+      check(ticket.generation === proof.generation && Number.isSafeInteger(ticket.wire_limit) &&
+        ticket.wire_limit > 0, "traffic reservation");
+      return ticket.wire_limit;
+    },
+    finish(peer, run, receipt) {
+      return authorityCommand(exe, [profile, "--memory-traffic-finish", approvedRoute, peer, run, receipt ?? "-"]);
+    }
+  };
 }
 
 class PeerEnded extends Error {
   constructor(kind) { super("MT01 peer connection ended"); this.kind = kind; }
 }
 
-function channel(conf,peer,dir,name,validate,cacheLimit) {
+async function channel(conf,peer,dir,name,validate,cacheLimit,authority) {
   validate();
   const run=randomBytes(8).toString("hex");
   const rx=join(conf.home,"received-"+run);
   const file=join(dir,name+".ndjson");
   check(!existsSync(rx)&&!existsSync(file)&&/^[0-9a-f]{64}$/.test(peer.pin),"fresh store");
-  const proc=spawn(conf.app,["pull",peer.address,"-",peer.pin,protocol,run],
-    {cwd:conf.home,stdio:["pipe","pipe","pipe"],windowsHide:true});
-  const lines=createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+  const limit = authority ? await authority.reserve(name,run) : null;
+  let proc;
+  try {
+    validate();
+    const flags = authority ? [String(limit), authority.generation] : [];
+    proc=spawn(conf.app,["pull",peer.address,"-",peer.pin,protocol,run,...flags],
+      {cwd:conf.home,stdio:["pipe","pipe","pipe"],windowsHide:true});
+  } catch (error) {
+    if (authority) {
+      try { await authority.finish(name,run,null); }
+      catch (settlement) {
+        throw new AggregateError([error, settlement], "peer startup and traffic settlement failed");
+      }
+    }
+    throw error;
+  }
+  const reader = createInterface({input:proc.stdout});
+  const lines=reader[Symbol.asyncIterator]();
+  let wireReport = null;
+  let repeatedReport = false;
+  reader.on("line", line => {
+    if (!line.startsWith('{"wire_usage":')) return;
+    if (wireReport !== null || line.length > 2064) repeatedReport = true;
+    wireReport = line;
+  });
+  let settled;
+  const settle = () => {
+    settled ??= (async () => {
+      if (!authority) return;
+      let receipt = null;
+      if (!repeatedReport && wireReport !== null) {
+        try {
+          const value = JSON.parse(wireReport).wire_usage;
+          if (value) receipt = JSON.stringify(value);
+        } catch {
+          repeatedReport = true;
+        }
+      }
+      await authority.finish(name,run,receipt);
+      const record = JSON.stringify({limit, run, receipt, settled:true});
+      appendFileSync(join(dir,name+"-wire.ndjson"),record+"\n");
+    })();
+    return settled;
+  };
   proc.stderr.on("data",b=>appendFileSync(join(dir,name+".log"),b));
   const entries=[];
   const end=once(proc,"close");
@@ -109,6 +172,7 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
     if (stopping) throw Error("local MT01 transfer cancelled");
     check(!line.done&&line.value.length<8192,"closed "+name);
     const v=JSON.parse(line.value);
+    if (v.wire_usage !== undefined) return receive();
     if (v.test_partial !== undefined) {
       check(v.test_partial === 1536 && /^[0-9a-f]{64}$/.test(v.id) &&
         Number.isSafeInteger(v.seq) && v.seq === entries.length-1 &&
@@ -193,7 +257,8 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
       await batch("X",["0".repeat(64)]);
       proc.stdin.end();
       const [exit]=await end;
-      check(exit===0,"close");
+      await settle();
+      check(exit===0 && (!authority || wireReport !== null && !repeatedReport),"close");
       cache.clear();
       const stats=checkTranscript(entries,peer.pin,rx);
       write(join(dir,name+"-checked.json"),JSON.stringify(stats),{flag:"wx"});
@@ -203,6 +268,7 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
       cache.clear();
       proc.stdin.destroy();
       const [exit] = await end;
+      await settle();
       check(exit !== 0, "interrupted client falsely reported success");
     },
     abort() {
@@ -211,7 +277,11 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
         cache.clear();
         if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end("cancel\n");
       }
-      return end;
+      return end.then(settle, async error => {
+        try { await settle(); }
+        catch (settlement) { throw new AggregateError([error, settlement], "peer exit and traffic settlement failed"); }
+        throw error;
+      });
     }
   };
 }
@@ -274,7 +344,12 @@ export async function begin(profile,packet,routePin,authority = null) {
   try {
     const opening=now();
     for(const name of ["rog","mac","s21"].filter(n=>n in sends)){
-      peers[name]=channel(config,config[name],profile,name,validate,cacheLimit);
+      const peer = await channel(config,config[name],profile,name,validate,cacheLimit,authority);
+      if (stopped) {
+        await peer.abort();
+        throw Error("local MT01 transfer cancelled before peer admission");
+      }
+      peers[name]=peer;
     }
     await Promise.all(Object.values(peers).map(c=>c.open()));
     if (seedPolicy === "populate") {
