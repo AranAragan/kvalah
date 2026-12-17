@@ -15,6 +15,7 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
+LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop"}
 
 
 def require(ok):
@@ -296,15 +297,30 @@ def execute(mode, rows, model, inp, out):
             save_file({k: v.detach().cpu() for k, v in state.items()}, out / (name + ".safetensors"))
         return
     donor = mode == "score-donor"
-    require(donor or mode in {"score-target", "score-three", "score-four"})
+    require(donor or mode == "score-target" or mode in LIVE)
     outputs = {}
-    if not donor:
+    if mode in LIVE:
+        states = [None, load_file(inp / "memory.safetensors", device="cuda")]
+        manifest = json.loads((inp / "bank.json").read_bytes())["ids"]
+    elif not donor:
         states = [load_file(inp / (name + ".safetensors"), device="cuda") for name in ("matched", "memory")]
         bank = bank_at(inp)
     for i, r in enumerate(rows):
         start = time.perf_counter_ns()
         hits = 0
-        if not donor:
+        digest = None
+        if mode in LIVE:
+            ids = [next((manifest[k] for k in group if k in manifest), None) for group in r["query"]]
+            ids = [k for k in ids if k]
+            hits = len(ids)
+            page = inp / ("page-" + str(i))
+            require(hits <= 192 and page.stat().st_size == hits * 3072)
+            raw = page.read_bytes()
+            digest = sha(raw)
+            require([sha(raw[j:j+3072]) for j in range(0, len(raw), 3072)] == ids)
+            m = torch.frombuffer(bytearray(raw), dtype=torch.float16).view(-1, 1536).float().mean(0, keepdim=True) if hits else torch.zeros(1, 1536)
+            require(bool(torch.isfinite(m).all()))
+        elif not donor:
             m, n = retrieve([r["query"]], bank)
             hits = n[0]
             if mode == "score-target":
@@ -322,7 +338,7 @@ def execute(mode, rows, model, inp, out):
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
-        yield {"row": i, "hits": hits}
+        yield {"row": i, "hits": hits, "digest": digest}
     require(len(outputs) == len(rows))
     write_output(out / "predictions.json", outputs)
 
@@ -367,11 +383,12 @@ def run():
     cfg = json.loads(packet)
     inp = Path(cfg["root"])
     mode = cfg["mode"]
-    require(cfg["protocol"] == PROTOCOL and mode in {
-        "extract", "fit", "score-donor", "score-target", "score-three", "score-four"})
+    require(cfg["protocol"] == PROTOCOL and mode in LIVE | {"extract", "fit", "score-donor", "score-target"})
     donor = mode in {"extract", "score-donor"}
     allowed = {"rows.json", "model.safetensors"}
-    if not donor:
+    if mode in LIVE:
+        allowed.update(("bank.json", "memory.safetensors"))
+    elif not donor:
         allowed.update(("keys.json", "table.safetensors"))
         if mode != "fit":
             allowed.update(("matched.safetensors", "memory.safetensors"))

@@ -1,4 +1,5 @@
 // Local signed supervisor protocol. No control connection to a Worker.
+import {begin,online} from "./stream.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -22,6 +23,8 @@ const journal=value=>{
   fsyncSync(fd);
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
+const broker=online(mode)?await begin(profile,config.packet,process.argv[6]):null;
+let request,row;
 const child=spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
 const done=new Promise((resolve,reject)=>{child.once("error",reject);child.once("exit",resolve)});
 let session,pk,seq=0,terminal;
@@ -50,7 +53,16 @@ try {
     check(Date.now()-started<1500000 && msg.budget.wall_ms>0,"window");
     terminal=msg.payload.data.terminal;
     check(Boolean(terminal)===(seq===expected),"unexpected terminal");
-    journal({seq,envelope});
+    const arrival=process.hrtime.bigint();
+    if(broker&&seq>0&&!terminal){
+      const r=msg.payload.data.data;
+      check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
+    }
+    journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
+    if(broker&&seq<n){
+      request=process.hrtime.bigint();
+      row=await broker.supply(seq);
+    }
     seq+=1;
     child.stdin.write(JSON.stringify({seq,session,op:terminal?"close":"next"})+"\n");
     if(terminal)child.stdin.end();
@@ -58,6 +70,7 @@ try {
   const status=await done;
   check(status===0&&terminal?.frozen===true&&existsSync(join(profile,"terminal")),"unconfirmed");
   check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
+  if(broker)await broker.close();
   journal({end:Date.now(),state:"closed",seq,terminal,status,session});
   console.log(JSON.stringify({approved,recipe,mode,seq,session,status,elapsed:Date.now()-started}));
 } catch(err) {
@@ -67,6 +80,7 @@ try {
   journal({state:"reconcile",seq,exit:await done.catch(()=>null)});
   throw err;
 } finally {
+  if(broker)broker.stop();
   closeSync(errors);
   closeSync(fd);
 }

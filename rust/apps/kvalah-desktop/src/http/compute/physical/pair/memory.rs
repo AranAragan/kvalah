@@ -56,14 +56,29 @@ impl Packet {
                 "4a3faf5cc73cd4f9c466dcbcb7b8e66e21f35b218f2d8a4c21fa4506e011c52c",
                 DONOR,
             ),
-            ("score-target", 128) => (
+            (
+                "score-target" | "score-local" | "score-three" | "score-four" | "score-phone"
+                | "score-drop",
+                128,
+            ) => (
                 "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1",
                 RECIPIENT,
             ),
             _ => return Err(invalid()),
         };
         let mut required = vec!["rows.json", "model.safetensors"];
-        if model == RECIPIENT {
+        if self.mode.starts_with("score-")
+            && !matches!(self.mode.as_str(), "score-target" | "score-donor")
+        {
+            required.extend(["bank.json", "memory.safetensors"]);
+            check(
+                self.files.get("bank.json").is_some_and(|x| {
+                    x == "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681"
+                }) && self.files.get("memory.safetensors").is_some_and(|x| {
+                    x == "37b02b12bbc0e5ea1d800ba11b4401410157fa962019114c8dfc7458ffec0c2b"
+                }),
+            )?;
+        } else if model == RECIPIENT {
             required.extend(["table.safetensors", "keys.json"]);
             if self.mode != "fit" {
                 required.extend(["matched.safetensors", "memory.safetensors"]);
@@ -307,6 +322,27 @@ mod tests {
         p.files.insert("labels.json".into(), DONOR.into());
         assert!(p.validate().is_err());
         p.mode = "score-four".into();
+        assert!(p.validate().is_err());
+        p.files = BTreeMap::from([
+            (
+                "rows.json".into(),
+                "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1".into(),
+            ),
+            ("model.safetensors".into(), RECIPIENT.into()),
+            (
+                "bank.json".into(),
+                "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681".into(),
+            ),
+            (
+                "memory.safetensors".into(),
+                "37b02b12bbc0e5ea1d800ba11b4401410157fa962019114c8dfc7458ffec0c2b".into(),
+            ),
+        ]);
+        p.validate().unwrap();
+        p.files.insert("table.safetensors".into(), RECIPIENT.into());
+        assert!(p.validate().is_err());
+        p.files.remove("table.safetensors");
+        p.files.insert("bank.json".into(), DONOR.into());
         assert!(p.validate().is_err());
     }
 }
