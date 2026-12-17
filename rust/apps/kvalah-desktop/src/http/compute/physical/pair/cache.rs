@@ -38,6 +38,23 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         lab::check(path, &digest, SCOPE, true)?;
         return dir.create("revoked", b"cache").map_err(io::Error::other);
     }
+    if mode == "--cache-reconcile" {
+        let [generation] = args else {
+            return Err(invalid());
+        };
+        let session = lab::check(path, &digest, SCOPE, true)?;
+        if required(&dir, "consumed")? != session.generation.to_string().as_bytes()
+            || required(&dir, "revoked")? != b"cache"
+            || path.join("terminal").try_exists()?
+        {
+            return Err(invalid());
+        }
+        let expected = generation
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        return crate::ownership::reconcile_cache(dir, expected);
+    }
     enabled(path)?;
     let req: Request = serde_json::from_slice(&bytes)?;
     req.validate()?;

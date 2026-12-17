@@ -290,7 +290,7 @@ async fn main() -> io::Result<()> {
         #[cfg(feature = "memory-transfer-lab")]
         if matches!(
             mode.to_str(),
-            Some("--cache-consent" | "--cache-run" | "--cache-stop")
+            Some("--cache-consent" | "--cache-run" | "--cache-stop" | "--cache-reconcile")
         ) {
             return http::pair::command(&path, &mode, args.collect());
         }
