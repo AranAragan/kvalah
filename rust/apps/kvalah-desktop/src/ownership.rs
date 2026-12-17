@@ -2,6 +2,11 @@
 //! EOF before quiescence preserves an unconfirmed owner across process crashes.
 pub(crate) mod budget;
 mod domain;
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod lab;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
 pub(crate) mod recovery;
@@ -562,6 +567,38 @@ fn retained(fence: &Fence) -> Option<RetainedExecution> {
     })
 }
 
+/// A revoked MT01 session ran the transfer in this process, without children.
+/// Recover only this profile and generation after an exclusive OS exit proof.
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) fn reconcile_cache(profile: Directory, expected: u64) -> io::Result<()> {
+    let dir = Domain::open(profile)?;
+    let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
+    lock.try_lock().map_err(|_| resource_busy())?;
+    let _lock = ResourceLock(lock);
+    let mut fence = load(&dir)?;
+    dir.verify_source(&fence)?;
+    if expected == 0
+        || fence.generation != expected
+        || fence.owner != Some(Workload::ModelTransfer)
+        || fence.profile != Some(dir.id)
+        || fence.worker_lanes.is_some()
+        || fence.recovery.is_some()
+        || fence.provider_dispatch.is_some()
+        || fence.provider_execution.is_some()
+    {
+        return Err(io::Error::other("ambiguous transfer owner"));
+    }
+    reconcile_local_transfer(&mut fence)?;
+    budget::settle_cache(&dir, expected)?;
+    // No enrollment or new execution. Retain the accounting generation.
+    fence.owner = None;
+    fence.local_transfer_pid = None;
+    write(&dir, &fence)
+}
+
 fn reconcile_local_transfer(fence: &mut Fence) -> io::Result<()> {
     if fence.owner.is_none() {
         return Ok(());
@@ -696,6 +733,58 @@ pub fn serve(path: &Path, workload: Workload) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(
+        feature = "memory-transfer-lab",
+        any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
+    fn cache_owner_requires_exact_exit_and_charges_once() {
+        let temp = kvalah_platform::private_tempdir().unwrap();
+        let open = || Directory::open(temp.path()).unwrap();
+        let mut lease = Lease::take(temp.path(), Workload::ModelTransfer).unwrap();
+        let g = lease.fence.generation;
+        lease.start_meter().unwrap();
+        assert!(reconcile_cache(open(), g).is_err());
+        let domain = Domain::open(open()).unwrap();
+        drop(lease);
+        assert!(reconcile_cache(open(), g).is_err()); // owner PID still exists
+        let mut f = load(&domain).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        f.local_transfer_pid = Some(child.id());
+        write(&domain, &f).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(reconcile_cache(open(), g + 1).is_err());
+        assert!(budget::check_free(&domain, g).is_err());
+        reconcile_cache(open(), g).unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(
+                &open()
+                    .read("compute-budget-v1.json", 65536)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let after = read();
+        assert!(
+            after["pending"].is_null()
+                && after["settled"] == g
+                && after["provider_ms"].as_u64().unwrap() > 0
+        );
+        assert!(reconcile_cache(open(), g).is_err());
+        assert_eq!(after, read());
+        let saved = load(&domain).unwrap();
+        assert_eq!(saved.recovered_generation, Some(g));
+        assert!(saved.owner.is_none());
+        Lease::take(temp.path(), Workload::ModelTransfer)
+            .unwrap()
+            .quiesced()
+            .unwrap();
+    }
 
     #[test]
     fn worker_lanes_publish_and_release_independent_owners_under_the_original_lock() {

@@ -225,7 +225,7 @@ pub(crate) mod windows {
         supervise(path, cmd)
     }
 
-    pub(super) fn supervise(path: &Path, mut cmd: Command) -> io::Result<bool> {
+    pub(crate) fn supervise(path: &Path, mut cmd: Command) -> io::Result<bool> {
         let supervisor = (std::process::id(), current_process_birth()?);
         let session = nonce()?;
         cmd.env(SESSION, serde_json::to_string(&(session, supervisor))?);

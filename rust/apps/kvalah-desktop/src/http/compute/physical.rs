@@ -1,5 +1,7 @@
 //! Windows two-stage lab. Only the pinned, embedded sidecar can be dispatched.
 //! Private pairs use a separate, mutually pinned coordinator connection.
+#[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
+mod coexist;
 pub(crate) mod pair;
 #[cfg(windows)]
 use super::windows_preflight;
@@ -65,8 +67,12 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
 }
 
 struct Monitor {
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
     started: Instant,
     governor: Governor,
+    #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
+    coexist: Option<coexist::Runtime>,
     #[cfg(windows)]
     uuid: String,
     #[cfg(windows)]
@@ -77,6 +83,10 @@ impl Monitor {
     fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
         Ok(Self {
             started: Instant::now(),
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            memory_guard: None,
+            #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
+            coexist: None,
             governor: preparation::local_governor(
                 path,
                 if enrolled {
@@ -132,6 +142,38 @@ impl Monitor {
         }
         Err(invalid())
     }
+    #[cfg(all(feature = "memory-transfer-lab", any(windows, target_os = "macos")))]
+    fn cache_gate(&mut self, role: crate::ownership::lab::LabRole) -> io::Result<()> {
+        #[cfg(windows)]
+        let sensors = {
+            // Retain thermal observations previously supplied by NVML. A storage
+            // transfer makes no allocation in the CUDA memory pool.
+            let gpu = self.sample()?;
+            let mut sensors = windows_preflight::host_sensors().map_err(|_| invalid())?;
+            sensors.temperature_c = Some(f64::from(gpu.temperature_c));
+            sensors
+        };
+        #[cfg(target_os = "macos")]
+        let sensors = super::mlx_preflight::Memory::sample()
+            .and_then(|s| s.for_stage(self.governor.policy(), false))
+            .map_err(|_| io::Error::other("unified memory reserve or pressure"))?;
+        self.governor.set_sensors(sensors);
+        let at = preparation::moment(self.started);
+        let decision = if let Some(runtime) = self.coexist.as_mut() {
+            runtime.observe(None, self.governor.policy(), false)?;
+            if !runtime.cpu_available() {
+                return Err(io::Error::other("MT01 storage CPU capacity exhausted"));
+            }
+            runtime.gate(role, true, at, &mut self.governor)?
+        } else {
+            self.governor.local_lab_transfer_decision(at, 4 << 20)
+        };
+        if !decision.run || self.governor.budget_fault() {
+            return Err(io::Error::other(format!("Governor {:?}", decision.reason)));
+        }
+        Ok(())
+    }
+
     fn check(&mut self, initial: bool) -> io::Result<()> {
         if !self.ready(initial)? {
             return Err(io::Error::other("Governor UserActive"));
@@ -139,13 +181,17 @@ impl Monitor {
         Ok(())
     }
     fn ready(&mut self, initial: bool) -> io::Result<bool> {
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if let Some(guard) = &self.memory_guard {
+            guard()?;
+        }
         if let Some(flag) = &self.revoked
             && flag.try_exists()?
         {
             return Err(io::Error::other("session cancelled"));
         }
         #[cfg(windows)]
-        let host = {
+        let (host, _device_busy) = {
             let gpu = self.sample()?;
             let mut host = windows_preflight::host_sensors().map_err(|_| invalid())?;
             let policy = self.governor.policy();
@@ -158,34 +204,74 @@ impl Monitor {
             host.temperature_c = Some(f64::from(gpu.temperature_c));
             host.vram_total_bytes = Some(gpu.total_bytes);
             host.vram_used_bytes = Some(gpu.total_bytes - gpu.free_bytes);
-            host
+            (host, gpu.utilization_pct)
         };
         #[cfg(not(windows))]
         let host = super::mlx_preflight::Memory::sample()
             .and_then(|s| s.for_stage(self.governor.policy(), initial))
             .map_err(|_| io::Error::other("unified memory reserve or pressure"))?;
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        let real_idle = host.idle_s.is_some_and(|value| {
+            value.is_finite() && value >= self.governor.policy().idle_minutes * 60.0
+        });
         self.governor.set_sensors(host);
         let at = preparation::moment(self.started);
-        let d = self.governor.decide(
-            at,
-            if initial {
-                Phase::Preflight
+        let phase = if initial {
+            Phase::Preflight
+        } else {
+            Phase::Compute
+        };
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        let active = self.coexist.as_mut();
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        let decision = if let Some(runtime) = active {
+            use crate::ownership::lab::LabRole;
+            let role = if initial {
+                LabRole::Preflight
             } else {
-                Phase::Compute
-            },
-            true,
-            None,
-        );
+                LabRole::Score
+            };
+            runtime.observe(Some(_device_busy), self.governor.policy(), real_idle)?;
+            runtime.gate(role, false, at, &mut self.governor)?
+        } else {
+            self.governor.decide(at, phase, true, None)
+        };
+        #[cfg(not(all(windows, feature = "memory-transfer-lab")))]
+        let decision = self.governor.decide(at, phase, true, None);
         if !self.governor.budget_fault()
-            && matches!(d.reason, Some(kvalah_governor::Reason::UserActive))
+            && matches!(decision.reason, Some(kvalah_governor::Reason::UserActive))
         {
             return Ok(false);
         }
-        if !d.run || self.governor.budget_fault() {
-            return Err(io::Error::other(format!("Governor {:?}", d.reason)));
+        if !decision.run || self.governor.budget_fault() {
+            return Err(io::Error::other(format!("Governor {:?}", decision.reason)));
         }
         Ok(true)
     }
+
+    fn next_share(&mut self, initial: bool) -> io::Result<u8> {
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if self.coexist.is_some() {
+            let wait = Instant::now();
+            loop {
+                self.check(initial)?;
+                if let Some(cap) = self.coexist.as_ref().and_then(coexist::Runtime::gpu_share) {
+                    return Ok(cap);
+                }
+                if wait.elapsed() >= Duration::from_secs(30)
+                    || self.started.elapsed() >= Duration::from_secs(1500)
+                {
+                    return Err(io::Error::other(
+                        "MT01 load leaves no additional GPU capacity",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        let _ = initial;
+        Ok(self.governor.policy().gpu_target_pct)
+    }
+
     fn receive(&mut self, rx: &Receiver<Vec<u8>>) -> io::Result<Vec<u8>> {
         let since = Instant::now();
         while since.elapsed() < Duration::from_secs(125)
@@ -215,6 +301,7 @@ impl Monitor {
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| invalid())?;
         let session = getrandom::u64().map_err(|_| invalid())?.to_string();
         let mut allowed = Instant::now();
+        let mut dispatch_target = self.next_share(true)?;
         for seq in 0..=512u32 {
             let queued = self.started.elapsed().as_micros();
             let mut arrived = queued;
@@ -238,6 +325,7 @@ impl Monitor {
                 self.governor
                     .settle_local_elapsed(preparation::moment(self.started));
                 self.check(false)?;
+                dispatch_target = self.next_share(false)?;
                 input.write_all(&frame)?;
                 input.flush()?;
             }
@@ -257,12 +345,12 @@ impl Monitor {
             self.governor.account(at, wall, charged, 0, 0, None);
             let delay = self
                 .governor
-                .after_step(charged, start.monotonic_ms, at)
+                .after_step_with_cap(charged, start.monotonic_ms, at, dispatch_target)
                 .map_err(|_| invalid())?;
             if !delay.is_finite() || self.governor.budget_fault() {
                 return Err(invalid());
             }
-            let target = u64::from(self.governor.policy().gpu_target_pct);
+            let target = u64::from(dispatch_target);
             if target == 0 {
                 return Err(invalid());
             }
@@ -286,7 +374,7 @@ impl Monitor {
             let budget = json!({"wall_ms":remaining,"ram_floor":policy.ram_reserve_bytes(),
                 "memory_floor":gpu_floor,"gpu_target_pct":policy.gpu_target_pct,
                 "daily_hours":policy.daily_hours,"cpu_target_pct":policy.cpu_target_pct,
-                "revision":policy.revision});
+                "revision":policy.revision,"dispatch_gpu_pct":dispatch_target});
             #[cfg(windows)]
             let reading = self.sample()?;
             #[cfg(windows)]

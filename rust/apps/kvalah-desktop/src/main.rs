@@ -287,6 +287,27 @@ async fn main() -> io::Result<()> {
     let mut inference_only = false;
     if let Some(mode) = mode {
         #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(feature = "memory-transfer-lab")]
+        if matches!(
+            mode.to_str(),
+            Some("--cache-consent" | "--cache-run" | "--cache-stop" | "--cache-reconcile")
+        ) {
+            return http::pair::command(&path, &mode, args.collect());
+        }
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if matches!(
+            mode.to_str(),
+            Some(
+                "--memory-consent"
+                    | "--memory-owned"
+                    | "--memory-run"
+                    | "--memory-stop"
+                    | "--memory-route-authority"
+            )
+        ) {
+            return http::pair::command(&path, &mode, args.collect());
+        }
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
         if mode == "--lab-limits"
             || mode == "--pair-proof"
             || mode == "--cohort-eval"

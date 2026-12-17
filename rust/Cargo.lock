@@ -1135,6 +1135,7 @@ dependencies = [
  "kvalah-fusion",
  "kvalah-governor",
  "kvalah-inference",
+ "kvalah-memory-lab",
  "kvalah-offload",
  "kvalah-platform",
  "kvalah-protocol",
@@ -1213,6 +1214,18 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "kvalah-memory-lab"
+version = "0.1.0"
+dependencies = [
+ "kvalah-transport",
+ "ring",
+ "serde_json",
+ "sha2",
+ "x509-parser",
  "zeroize",
 ]
 

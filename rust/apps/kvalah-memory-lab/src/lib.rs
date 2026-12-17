@@ -1,0 +1,544 @@
+//! Isolated MT01 lab endpoint. This never accepts a path, prompt or program from the wire.
+#![forbid(unsafe_code)]
+mod identity;
+use identity::Identity;
+use kvalah_transport::duplex::{Pair, poll_io};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+const LEN: usize = 1536 * 2;
+const MAX_FILES: usize = 32768;
+const OPS: u32 = 65536;
+const MAGIC: &[u8] = b"KVM01";
+type Hash = [u8; 32];
+fn bad() -> io::Error {
+    io::Error::other("memory lab rejected")
+}
+fn check(ok: bool) -> io::Result<()> {
+    if ok { Ok(()) } else { Err(bad()) }
+}
+fn hash(data: &[u8]) -> Hash {
+    Sha256::digest(data).into()
+}
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn parse_id(text: &str) -> io::Result<Hash> {
+    check(text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    kvalah_transport::parse_certificate_pin(text).map_err(|_| bad())
+}
+fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut out = options.open(path)?;
+    out.write_all(data)?;
+    out.sync_all()
+}
+fn read_limited(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    check(path.symlink_metadata()?.is_file())?;
+    let mut result = Vec::new();
+    File::open(path)?.take(cap + 1).read_to_end(&mut result)?;
+    check(result.len() as u64 <= cap)?;
+    Ok(result)
+}
+fn vector(data: &[u8], id: &Hash) -> io::Result<()> {
+    check(
+        data.len() == LEN
+            && hash(data) == *id
+            && data.as_chunks::<2>().0.iter().all(|x| x[1] & 0x7c != 0x7c),
+    )
+}
+
+struct Store {
+    root: PathBuf,
+    count: usize,
+}
+impl Store {
+    fn open(root: PathBuf) -> io::Result<Self> {
+        if !root.try_exists()? {
+            fs::create_dir(&root)?;
+        }
+        check(root.symlink_metadata()?.is_dir())?;
+        let mut count = 0;
+        for entry in fs::read_dir(&root)? {
+            let e = entry?;
+            check(e.file_type()?.is_file() && e.metadata()?.len() <= LEN as u64)?;
+            count += 1;
+            check(count <= MAX_FILES)?;
+        }
+        Ok(Self { root, count })
+    }
+    fn get(&self, id: &Hash) -> io::Result<Option<Vec<u8>>> {
+        let p = self.root.join(hex(id));
+        if !p.try_exists()? {
+            return Ok(None);
+        }
+        let b = read_limited(&p, LEN as u64)?;
+        vector(&b, id)?;
+        Ok(Some(b))
+    }
+    fn put(&mut self, id: &Hash, data: &[u8]) -> io::Result<bool> {
+        vector(data, id)?;
+        if self.get(id)?.is_some() {
+            return Ok(false);
+        }
+        check(self.count < MAX_FILES)?;
+        let dest = self.root.join(hex(id));
+        // A crash before rename leaves just a bounded private partial file.
+        let temp = dest.with_extension("part");
+        if temp.try_exists()? {
+            check(temp.symlink_metadata()?.is_file() && temp.metadata()?.len() <= LEN as u64)?;
+            fs::remove_file(&temp)?;
+            self.count = self.count.checked_sub(1).ok_or_else(bad)?;
+        }
+        save(&temp, data)?;
+        fs::rename(temp, dest)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        self.count += 1;
+        check(self.get(id)?.is_some())?;
+        Ok(true)
+    }
+}
+
+fn head(seq: u32, op: u8, context: &Hash, id: &Hash) -> Vec<u8> {
+    [MAGIC, &seq.to_be_bytes(), &[op], context, id].concat()
+}
+fn signed(binding: &Hash, request: &[u8], status: u8) -> Vec<u8> {
+    [
+        b"Kvalah-MT01-ack/v1".as_slice(),
+        binding,
+        request,
+        &[status],
+    ]
+    .concat()
+}
+fn receive<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut b = [0; N];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+fn header(data: &[u8; 74], seq: u32, context: &Hash) -> io::Result<(u8, Hash)> {
+    let id = data[42..].try_into().map_err(|_| bad())?;
+    let op = data[9];
+    check(
+        matches!(op, b'H' | b'G' | b'P' | b'X') && data.as_slice() == head(seq, op, context, &id),
+    )?;
+    Ok((op, id))
+}
+#[derive(Clone, Copy)]
+pub enum StorageAction {
+    Setup,
+    Read,
+    Write,
+}
+
+struct StorageLink<'a, G> {
+    pair: Pair,
+    guard: &'a mut G,
+    action: StorageAction,
+}
+
+impl<G: FnMut(StorageAction) -> io::Result<()>> Read for StorageLink<'_, G> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(180),
+            || self.pair.read(bytes),
+        )
+    }
+}
+
+impl<G: FnMut(StorageAction) -> io::Result<()>> Write for StorageLink<'_, G> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(15),
+            || self.pair.write(bytes),
+        )
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(15),
+            || self.pair.flush(),
+        )
+    }
+}
+
+fn serve(
+    mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
+    me: Identity,
+    context: Hash,
+    mut store: Store,
+) -> io::Result<()> {
+    (link.guard)(StorageAction::Setup)?;
+    link.write_all(&(me.cert.len() as u16).to_be_bytes())?;
+    link.write_all(&me.cert)?;
+    link.flush()?;
+    let mut written = 0;
+    let mut served = 0;
+    for seq in 0..OPS {
+        let q = receive::<74>(&mut link)?;
+        let (op, id) = header(&q, seq, &context)?;
+        link.action = match op {
+            b'H' | b'G' => StorageAction::Read,
+            b'P' => StorageAction::Write,
+            _ => StorageAction::Setup,
+        };
+        (link.guard)(link.action)?;
+        let mut reply = None;
+        let status = match op {
+            b'H' => u8::from(store.get(&id)?.is_some()),
+            b'G' => {
+                reply = store.get(&id)?;
+                served += usize::from(reply.is_some());
+                u8::from(reply.is_some())
+            }
+            b'P' => {
+                let data = receive::<LEN>(&mut link)?;
+                (link.guard)(link.action)?;
+                let new = store.put(&id, &data)?;
+                written += usize::from(new);
+                1 + u8::from(new)
+            }
+            _ => 1,
+        };
+        let sig = me
+            .signer
+            .sign(
+                &SystemRandom::new(),
+                &signed(&link.pair.binding(), &q, status),
+            )
+            .map_err(|_| bad())?;
+        // Construct one bounded record rather than flushing status, signature
+        // and body as separate small writes.
+        let data = reply.as_deref().unwrap_or_default();
+        let mut response = Vec::with_capacity(2 + sig.as_ref().len() + data.len());
+        response.extend_from_slice(&[status, sig.as_ref().len() as u8]);
+        response.extend_from_slice(sig.as_ref());
+        response.extend_from_slice(data);
+        link.write_all(&response)?;
+        link.flush()?;
+        link.action = StorageAction::Setup;
+        if seq % 32 == 0 || op == b'X' {
+            println!(
+                "{}",
+                json!({"operations":seq+1,"written":written,"served":served,
+                "cache_rows":store.count,"tls":link.pair.traffic(),"end":op==b'X'})
+            );
+        }
+        if op == b'X' {
+            return Ok(());
+        }
+    }
+    Err(bad())
+}
+
+// One bounded issue window. The wire format is unchanged. Every item is
+// verified separately in order, including the session binding and sequence.
+fn window(line: &str, seq: u32) -> io::Result<(&str, Vec<Hash>)> {
+    check(line.ends_with('\n'))?;
+    let (op, rest) = line.trim_end().split_once(' ').ok_or_else(bad)?;
+    check(matches!(op, "H" | "P" | "G" | "X"))?;
+    let ids = rest
+        .split(' ')
+        .map(parse_id)
+        .collect::<io::Result<Vec<_>>>()?;
+    check(
+        (1..=16).contains(&ids.len())
+            && seq + ids.len() as u32 <= OPS
+            && (op != "X" || ids.len() == 1),
+    )?;
+    for (i, id) in ids.iter().enumerate() {
+        check(!ids[..i].contains(id))?;
+    }
+    Ok((op, ids))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    #[test]
+    fn finite_ordered_commands_only() {
+        let ids = (0..17).map(|i| format!("{i:064x}")).collect::<Vec<_>>();
+        let command = |op: &str, n: usize| format!("{op} {}\n", ids[..n].join(" "));
+        assert!(window(&command("P", 16), OPS - 16).is_ok());
+        assert!(window(&command("H", 17), 0).is_err());
+        assert!(window(&command("G", 2), OPS - 1).is_err());
+        assert!(window(&command("X", 2), 0).is_err());
+        assert!(window(&format!("P {0} {0}\n", ids[0]), 0).is_err());
+        assert!(window(command("H", 1).trim_end(), 0).is_err());
+    }
+}
+#[derive(Debug)]
+struct PeerEnded(io::ErrorKind);
+
+impl std::fmt::Display for PeerEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+impl std::error::Error for PeerEnded {}
+
+fn peer_io(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock => io::Error::new(error.kind(), PeerEnded(error.kind())),
+        _ => error,
+    }
+}
+
+/// Only failures originating in an established peer read may select a replica.
+pub fn observed_peer_end(error: &io::Error) -> Option<io::ErrorKind> {
+    error
+        .get_ref()?
+        .downcast_ref::<PeerEnded>()
+        .map(|failure| failure.0)
+}
+
+fn client(
+    mut link: Pair,
+    pin: &str,
+    context: Hash,
+    store: Store,
+    mut received: Store,
+) -> io::Result<()> {
+    let n = u16::from_be_bytes(receive(&mut link)?) as usize;
+    check((200..=1024).contains(&n))?;
+    let mut cert = vec![0; n];
+    link.read_exact(&mut cert)?;
+    check(hash(&cert) == parse_id(pin)?)?;
+    let (rest, c) = X509Certificate::from_der(&cert).map_err(|_| bad())?;
+    check(rest.is_empty())?;
+    let public = c.public_key().subject_public_key.data.as_ref();
+    let peer = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public);
+    println!(
+        "{}",
+        json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.binding()),"tls":link.traffic()})
+    );
+    let mut stdin = io::stdin().lock();
+    let mut first = 0;
+    while first < OPS {
+        let mut line = String::new();
+        stdin.by_ref().take(1050).read_line(&mut line)?;
+        // A local QA-only command sends an ordinary G request. The receiver
+        // closes its own connection after a partial body, before any write.
+        let (fault, line) = if let Some(value) = line.strip_prefix("test-short-read ") {
+            (true, format!("G {value}"))
+        } else {
+            (false, line)
+        };
+        let (op, ids) = window(&line, first)?;
+        check(!fault || ids.len() == 1)?;
+        let mut commands = Vec::with_capacity(ids.len());
+        let mut bytes = Vec::with_capacity(ids.len() * (LEN + 74));
+        let t = Instant::now();
+        for (n, id) in ids.iter().enumerate() {
+            let seq = first + n as u32;
+            let q = head(seq, op.as_bytes()[0], &context, id);
+            bytes.extend_from_slice(&q);
+            if op == "P" {
+                bytes.extend_from_slice(&store.get(id)?.ok_or_else(bad)?);
+            }
+            commands.push((seq, q, id));
+        }
+        link.write_all(&bytes)?;
+        link.flush()?;
+        for (seq, q, id) in commands {
+            let [status, sig_len] = receive(&mut link).map_err(peer_io)?;
+            check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
+            let mut sig = vec![0; sig_len as usize];
+            link.read_exact(&mut sig).map_err(peer_io)?;
+            peer.verify(&signed(&link.binding(), &q, status), &sig)
+                .map_err(|_| bad())?;
+            let body = if status == 1 && op == "G" {
+                if fault {
+                    let partial = receive::<{ LEN / 2 }>(&mut link).map_err(peer_io)?;
+                    println!(
+                        "{}",
+                        json!({"test_partial":partial.len(),"seq":seq,
+                        "id":hex(id),"tls":link.traffic()})
+                    );
+                    return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
+                }
+                let b = receive::<LEN>(&mut link).map_err(peer_io)?;
+                vector(&b, id)?;
+                if received.put(id, &b)? {
+                    "stored"
+                } else {
+                    "existing"
+                }
+            } else {
+                "none"
+            };
+            println!(
+                "{}",
+                json!({"op":op,"seq":seq,"id":hex(id),"status":status,"signature":hex(&sig),
+                "body":body,"elapsed_us":t.elapsed().as_micros(),"tls":link.traffic(),
+                "first":first,"count":ids.len()})
+            );
+        }
+        if op == "X" {
+            return Ok(());
+        }
+        first += ids.len() as u32;
+    }
+    Err(bad())
+}
+
+/// A locally admitted storage peer serving exactly one enrolled MSI.
+pub fn storage(
+    endpoint: SocketAddrV4,
+    peer: Ipv4Addr,
+    rendezvous: bool,
+    pin: &str,
+    protocol: &str,
+    guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
+) -> io::Result<()> {
+    guard(StorageAction::Setup)?;
+    let context = parse_id(protocol)?;
+    let me = Identity::load(false)?;
+    let store = Store::open("fragments".into())?;
+    let pair = Pair::open_polled(
+        endpoint,
+        Some(peer),
+        rendezvous,
+        me.cert.clone(),
+        me.key.to_vec(),
+        pin,
+        &mut || guard(StorageAction::Setup),
+    )?;
+    serve(
+        StorageLink {
+            pair,
+            guard,
+            action: StorageAction::Setup,
+        },
+        me,
+        context,
+        store,
+    )
+}
+
+pub fn cli() -> io::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag] = args.as_slice()
+        && matches!(flag.as_str(), "init" | "pin")
+    {
+        let me = Identity::load(flag == "init")?;
+        println!("{}", hex(&hash(&me.cert)));
+        return Ok(());
+    }
+    let [mode, endpoint, peer, pin, root, tail @ ..] = args.as_slice() else {
+        return Err(bad());
+    };
+    let endpoint: SocketAddrV4 = endpoint.parse().map_err(|_| bad())?;
+    let context = parse_id(root)?;
+    let me = Identity::load(false)?;
+    let worker = match mode.as_str() {
+        "serve" if cfg!(target_os = "android") => {
+            Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
+        }
+        "pull" if !cfg!(target_os = "android") && peer == "-" => None,
+        _ => return Err(bad()),
+    };
+    if cfg!(target_os = "android") {
+        check(tail.is_empty())?;
+        // A missing heartbeat, EOF or the finite lifetime closes a blocked TLS read too.
+        std::thread::spawn(|| {
+            let mut buf = [0; 1];
+            let mut input = io::stdin().lock();
+            loop {
+                if input.read_exact(&mut buf).is_err() || buf[0] != b'+' {
+                    std::process::exit(75);
+                }
+                BEAT.store(
+                    CLOCK.get_or_init(Instant::now).elapsed().as_secs(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        });
+    }
+    std::thread::spawn(|| {
+        let t = CLOCK.get_or_init(Instant::now);
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let now = t.elapsed().as_secs();
+            if now >= 900 {
+                std::process::exit(77);
+            }
+            if cfg!(target_os = "android")
+                && now.saturating_sub(BEAT.load(std::sync::atomic::Ordering::Acquire)) >= 3
+            {
+                std::process::exit(76);
+            }
+        }
+    });
+    let store = Store::open("fragments".into())?;
+    if worker.is_some() {
+        let mut no_op = |_| Ok(());
+        let pair = Pair::open_polled(
+            endpoint,
+            worker,
+            false,
+            me.cert.clone(),
+            me.key.to_vec(),
+            pin,
+            &mut || Ok(()),
+        )?;
+        serve(
+            StorageLink {
+                pair,
+                guard: &mut no_op,
+                action: StorageAction::Setup,
+            },
+            me,
+            context,
+            store,
+        )
+    } else {
+        let pair = Pair::open(
+            endpoint,
+            worker,
+            false,
+            me.cert.clone(),
+            me.key.to_vec(),
+            pin,
+        )?;
+        // Downloaded bytes never come from the source staging directory.
+        // A delivery gets a fresh directory even when a previous run succeeded.
+        let [run] = tail else {
+            return Err(bad());
+        };
+        check(run.len() == 16 && run.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        let dest = PathBuf::from(format!("received-{run}"));
+        fs::create_dir(&dest)?;
+        client(pair, pin, context, store, Store::open(dest)?)
+    }
+}
+static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod tests;
