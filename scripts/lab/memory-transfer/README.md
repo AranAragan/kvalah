@@ -62,3 +62,19 @@ The Android app starts a finite data transfer service only from local consent.
 The notification and activity expose Stop. The service records its last outcome
 in app-private storage and Android can restrict or stop it. A run with the
 screen on cannot establish successful operation with the screen locked.
+
+## Attempt evidence
+
+The driver records the start before authorization and preserves its native
+process exit separately from the verified terminal frame. A peer startup
+failure has no native exit status. Clock durations come from the local
+monotonic clock.
+
+After verifying the signed frames, artifact and resource ownership, archive the
+separate runner result, Stop request and reply, and cleanup proofs. Use
+`python -I -B outcome.py create FACTS OUTPUT` to publish a version 2 attempt
+record once. Use `python -I -B outcome.py verify RECORD` to recompute its
+verdict. A verifier must corroborate the facts with the primary evidence.
+For historical version 1 records, identify the producer before interpreting
+its `status` field. A stopped or refused experiment can pass its expected
+negative check without delivering a result.

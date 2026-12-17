@@ -144,6 +144,7 @@ jobs:
           (cd rust && cargo test --locked -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-desktop.log"
           (cd rust && cargo build --locked --release -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-release.log"
           node --test scripts/lab/memory-transfer/verified-rows.test.mjs | tee "$RUST01_EVIDENCE/mt01-cache.log"
+          python -I -B scripts/lab/memory-transfer/test_outcome.py 2>&1 | tee "$RUST01_EVIDENCE/mt01-outcome.log"
       - name: Node and Rust fixture replay
         env:
           CTL: ${{ matrix.binary }}

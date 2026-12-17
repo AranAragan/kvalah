@@ -24,18 +24,29 @@ const journal=value=>{
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
 const routePin = process.argv[6];
-const authority = config.route_sha256 != null
-  ? await readAuthority(exe, profile, config.route_sha256, routePin)
-  : null;
-const broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
-let request,row;
-const child=spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
-const done=new Promise((resolve,reject)=>{child.once("error",reject);child.once("exit",resolve)});
-let session,pk,seq=0,terminal;
-const expected=mode==="extract"?34:mode==="fit"?49:n+1;
-const started=Date.now();
-journal({start:started,approved,recipe,mode,n,pid:child.pid});
+let broker, child, done, request, row, session, pk, terminal;
+let seq = 0;
+let phase = "checking-authority";
+let verifiedTerminal = false;
+const expected = mode === "extract" ? 34 : mode === "fit" ? 49 : n + 1;
+const started = process.hrtime.bigint();
+journal({schema:2,start:Date.now(),approved,recipe,mode,n});
 try {
+  const authority = config.route_sha256 != null
+    ? await readAuthority(exe, profile, config.route_sha256, routePin)
+    : null;
+  phase = "opening-peers";
+  broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
+  phase = "starting-native";
+  child = spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
+  done = new Promise(resolve => {
+    let spawnFailed = false;
+    child.once("error", () => { spawnFailed = true; });
+    child.once("close", (code, signal) => resolve({code,signal,spawnFailed}));
+  });
+  child.stdin.on("error", () => {});
+  journal({state:"native-launch",pid:child.pid ?? null});
+  phase = "receiving-frames";
   const stream=createInterface({input:child.stdout,crlfDelay:Infinity});
   for await (const line of stream){
     check(line.length<16384 && !terminal && seq<=expected,"frame boundary");
@@ -54,7 +65,7 @@ try {
     check(msg.session===session&&msg.payload.seq===seq&&msg.payload.role===(mode==="fit"?"train":"evaluate"),"out of order");
     check(msg.budget.gpu_target_pct<=25&&msg.budget.cpu_target_pct<=25&&msg.budget.daily_hours<=24,"limits");
     check(msg.free_bytes>=msg.budget.memory_floor&&msg.ram_available>=msg.budget.ram_floor,"reserve");
-    check(Date.now()-started<1500000 && msg.budget.wall_ms>0,"window");
+    check(process.hrtime.bigint()-started<1500000000000n && msg.budget.wall_ms>0,"window");
     terminal=msg.payload.data.terminal;
     check(Boolean(terminal)===(seq===expected),"unexpected terminal");
     const arrival=process.hrtime.bigint();
@@ -65,23 +76,37 @@ try {
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){
       request=process.hrtime.bigint();
+      phase = "waiting-for-pages";
       row=await broker.supply(seq);
+      phase = "receiving-frames";
     }
     seq+=1;
-    child.stdin.write(JSON.stringify({seq,session,op:terminal?"close":"next"})+"\n");
+    const message = JSON.stringify({seq,session,op:terminal?"close":"next"})+"\n";
+    await new Promise((resolve, reject) => {
+      child.stdin.write(message, error => error ? reject(error) : resolve());
+    });
     if(terminal)child.stdin.end();
   }
-  const status=await done;
-  check(status===0&&terminal?.frozen===true&&existsSync(join(profile,"terminal")),"unconfirmed");
+  phase = "validating-terminal";
+  const native = await done;
+  check(native.code===0 && native.signal===null && !native.spawnFailed &&
+    terminal?.frozen===true && existsSync(join(profile,"terminal")),"unconfirmed");
   check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
+  verifiedTerminal = true;
+  phase = "closing-peers";
   if(broker)await broker.close();
-  journal({end:Date.now(),state:"closed",seq,terminal,status,session});
-  console.log(JSON.stringify({approved,recipe,mode,seq,session,status,elapsed:Date.now()-started}));
+  const elapsed = Number((process.hrtime.bigint() - started) / 1000000n);
+  journal({end:Date.now(),state:"closed",seq,terminal,status:native.code,native,verifiedTerminal,session,elapsed});
+  console.log(JSON.stringify({approved,recipe,mode,seq,session,status:native.code,elapsed}));
 } catch(err) {
-  // Closing stdin does not clear an ambiguous dispatch. Only the Desktop
-  // supervisor can prove the process tree drained and settle the debit.
-  child.stdin.destroy();
-  journal({state:"reconcile",seq,exit:await done.catch(()=>null)});
+  // The Desktop supervisor retains responsibility for draining and settlement.
+  child?.stdin.destroy();
+  try {
+    const native = done ? await done : null;
+    journal({state:"reconcile",phase,seq,exit:native?.code ?? null,native,verifiedTerminal});
+  } catch (journalError) {
+    throw new AggregateError([err, journalError], "attempt and journal failed");
+  }
   throw err;
 } finally {
   if(broker)broker.stop();
