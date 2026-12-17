@@ -163,20 +163,28 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let [route] = args else {
             return Err(invalid());
         };
+        let route_pin = route.to_str().ok_or_else(invalid)?;
         check(
-            plan.route_sha256.as_deref() == route.to_str()
-                && plan.route_sha256.is_some()
+            plan.route_sha256.as_deref() == Some(route_pin)
                 && !path.join("consumed").try_exists()?,
         )?;
         let session = lab::check(path, &pinning, &scope, false)?;
         if let Some(active) = &session.active {
             use lab::LabRole;
             let mut monitor = Monitor::new(path, &plan.uuid, true)?;
-            for role in [LabRole::Preflight, LabRole::Read, LabRole::Write] {
-                active.includes(role, monitor.governor.policy())?;
-            }
             monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
-            monitor.cache_gate(LabRole::Preflight)?;
+            if plan.packet.mode == "score-local" {
+                monitor.next_share(true)?;
+            } else {
+                active.includes(LabRole::Read, monitor.governor.policy())?;
+                let route = required(&d, "route.json")?;
+                check(lab::digest(&route) == route_pin)?;
+                let opts: Value = serde_json::from_slice(&route)?;
+                if opts["seed_policy"] != "already_placed" {
+                    active.includes(LabRole::Write, monitor.governor.policy())?;
+                }
+                monitor.cache_gate(LabRole::Preflight)?;
+            }
         }
         let authority = required(&d, "memory-consent-v2.json")?;
         println!(
