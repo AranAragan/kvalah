@@ -1,7 +1,7 @@
 //! One consumed grant per offline MT01 phase. Execution and recovery stay in
 //! the Desktop supervisor. No free-form interpreter code is supplied by a job.
 use super::*;
-use crate::http::compute::physical::coexist;
+use crate::http::compute::physical::{MemoryReserve, coexist};
 use crate::ownership::lab;
 use std::{collections::BTreeMap, fs};
 
@@ -451,6 +451,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .map_err(io::Error::other)
 }
 
+fn duty_memory_sample(result: io::Result<bool>) -> io::Result<Option<bool>> {
+    match result {
+        Ok(eligible) => Ok(Some(eligible)),
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<MemoryReserve>()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn observe_duty_window(
     monitor: &mut Monitor,
     authority: &Directory,
@@ -470,9 +484,22 @@ fn observe_duty_window(
     );
     let mut samples = 0u64;
     let mut credited = 0u64;
+    let mut waiting_for_memory = false;
     let result = (|| {
         while monitor.started.elapsed() < window {
-            let cap = if monitor.ready(true)? {
+            let capacity = duty_memory_sample(monitor.ready(true))?;
+            let unavailable = capacity.is_none();
+            if unavailable != waiting_for_memory {
+                waiting_for_memory = unavailable;
+                eprintln!(
+                    "{}",
+                    json!({"event":"mt01_idle_duty_memory",
+                           "reserve_available":!unavailable,"owner_acquired":false})
+                );
+            }
+            // A failed reserve check contributes a real zero sample. Keep the
+            // original consent window and do not acquire the compute owner.
+            let cap = if capacity == Some(true) {
                 monitor.current_duty_share()
             } else {
                 0
@@ -664,6 +691,23 @@ fn runtime_pin(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_memory_reserve_denial_is_observed_without_admission() -> io::Result<()> {
+        assert_eq!(duty_memory_sample(Ok(true))?, Some(true));
+        assert_eq!(duty_memory_sample(Ok(false))?, Some(false));
+        assert_eq!(
+            duty_memory_sample(Err(io::Error::other(MemoryReserve)))?,
+            None
+        );
+        let stopped = io::Error::new(io::ErrorKind::PermissionDenied, "session cancelled");
+        assert_eq!(
+            duty_memory_sample(Err(stopped)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(duty_memory_sample(Err(io::Error::other("memory reserve"))).is_err());
+        Ok(())
+    }
+
     #[test]
     fn no_scoring_rows_in_extraction() {
         let mut p = Packet {

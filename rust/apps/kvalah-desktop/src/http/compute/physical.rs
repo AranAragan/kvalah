@@ -68,6 +68,20 @@ fn frames(r: impl Read + Send + 'static, commands: bool) -> Receiver<Vec<u8>> {
     rx
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct MemoryReserve;
+
+#[cfg(windows)]
+impl std::fmt::Display for MemoryReserve {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("memory reserve")
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for MemoryReserve {}
+
 struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
@@ -207,7 +221,7 @@ impl Monitor {
             if gpu.free_bytes < (policy.min_free_vram_gib * 1073741824.0).ceil() as u64 + spare
                 || host.ram_available_bytes.unwrap_or_default() < policy.ram_reserve_bytes() + spare
             {
-                return Err(io::Error::other("memory reserve"));
+                return Err(io::Error::other(MemoryReserve));
             }
             host.temperature_c = Some(f64::from(gpu.temperature_c));
             host.vram_total_bytes = Some(gpu.total_bytes);
