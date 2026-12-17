@@ -197,6 +197,42 @@ fn serve(
     Err(bad())
 }
 
+// One bounded issue window. The wire format is unchanged. Every item is
+// verified separately in order, including the session binding and sequence.
+fn window(line: &str, seq: u32) -> io::Result<(&str, Vec<Hash>)> {
+    check(line.ends_with('\n'))?;
+    let (op, rest) = line.trim_end().split_once(' ').ok_or_else(bad)?;
+    check(matches!(op, "H" | "P" | "G" | "X"))?;
+    let ids = rest
+        .split(' ')
+        .map(parse_id)
+        .collect::<io::Result<Vec<_>>>()?;
+    check(
+        (1..=16).contains(&ids.len())
+            && seq + ids.len() as u32 <= OPS
+            && (op != "X" || ids.len() == 1),
+    )?;
+    for (i, id) in ids.iter().enumerate() {
+        check(!ids[..i].contains(id))?;
+    }
+    Ok((op, ids))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    #[test]
+    fn finite_ordered_commands_only() {
+        let ids = (0..17).map(|i| format!("{i:064x}")).collect::<Vec<_>>();
+        let command = |op: &str, n: usize| format!("{op} {}\n", ids[..n].join(" "));
+        assert!(window(&command("P", 16), OPS - 16).is_ok());
+        assert!(window(&command("H", 17), 0).is_err());
+        assert!(window(&command("G", 2), OPS - 1).is_err());
+        assert!(window(&command("X", 2), 0).is_err());
+        assert!(window(&format!("P {0} {0}\n", ids[0]), 0).is_err());
+        assert!(window(command("H", 1).trim_end(), 0).is_err());
+    }
+}
 fn client(
     mut link: Pair,
     pin: &str,
@@ -218,46 +254,54 @@ fn client(
         json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.binding()),"tls":link.traffic()})
     );
     let mut stdin = io::stdin().lock();
-    for seq in 0..OPS {
-        let t = Instant::now();
+    let mut first = 0;
+    while first < OPS {
         let mut line = String::new();
-        stdin.by_ref().take(96).read_line(&mut line)?;
-        check(line.ends_with('\n'))?;
-        let (op, id) = line.trim().split_once(' ').ok_or_else(bad)?;
-        check(matches!(op, "G" | "P" | "H" | "X"))?;
-        let id = parse_id(id)?;
-        let q = head(seq, op.as_bytes()[0], &context, &id);
-        let sent = t.elapsed();
-        link.write_all(&q)?;
-        if op == "P" {
-            link.write_all(&store.get(&id)?.ok_or_else(bad)?)?;
-        }
-        link.flush()?;
-        let [status, sig_len] = receive(&mut link)?;
-        check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
-        let mut sig = vec![0; sig_len as usize];
-        link.read_exact(&mut sig)?;
-        peer.verify(&signed(&link.binding(), &q, status), &sig)
-            .map_err(|_| bad())?;
-        let body = if status == 1 && op == "G" {
-            let b = receive::<LEN>(&mut link)?;
-            vector(&b, &id)?;
-            if received.put(&id, &b)? {
-                "stored"
-            } else {
-                "existing"
+        stdin.by_ref().take(1050).read_line(&mut line)?;
+        let (op, ids) = window(&line, first)?;
+        let mut commands = Vec::with_capacity(ids.len());
+        let mut bytes = Vec::with_capacity(ids.len() * (LEN + 74));
+        let t = Instant::now();
+        for (n, id) in ids.iter().enumerate() {
+            let seq = first + n as u32;
+            let q = head(seq, op.as_bytes()[0], &context, id);
+            bytes.extend_from_slice(&q);
+            if op == "P" {
+                bytes.extend_from_slice(&store.get(id)?.ok_or_else(bad)?);
             }
-        } else {
-            "none"
-        };
-        println!(
-            "{}",
-            json!({"op":op,"seq":seq,"id":hex(&id),"status":status,"signature":hex(&sig),
-            "body":body,"elapsed_us":(t.elapsed()-sent).as_micros(),"tls":link.traffic()})
-        );
+            commands.push((seq, q, id));
+        }
+        link.write_all(&bytes)?;
+        link.flush()?;
+        for (seq, q, id) in commands {
+            let [status, sig_len] = receive(&mut link)?;
+            check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
+            let mut sig = vec![0; sig_len as usize];
+            link.read_exact(&mut sig)?;
+            peer.verify(&signed(&link.binding(), &q, status), &sig)
+                .map_err(|_| bad())?;
+            let body = if status == 1 && op == "G" {
+                let b = receive::<LEN>(&mut link)?;
+                vector(&b, id)?;
+                if received.put(id, &b)? {
+                    "stored"
+                } else {
+                    "existing"
+                }
+            } else {
+                "none"
+            };
+            println!(
+                "{}",
+                json!({"op":op,"seq":seq,"id":hex(id),"status":status,"signature":hex(&sig),
+                "body":body,"elapsed_us":t.elapsed().as_micros(),"tls":link.traffic(),
+                "first":first,"count":ids.len()})
+            );
+        }
         if op == "X" {
             return Ok(());
         }
+        first += ids.len() as u32;
     }
     Err(bad())
 }

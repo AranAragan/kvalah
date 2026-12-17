@@ -30,7 +30,15 @@ export function checkTranscript(packets,pin,root) {
     const r=ops[i];
     assert(r.seq===i&&Number.isInteger(r.status)&&Number.isSafeInteger(r.elapsed_us)&&r.elapsed_us>=0,"sequence");
     assert((r.op==="X")===(i===ops.length-1)&&["G","H","P","X"].includes(r.op),"unexpected operation");
-    assert(Array.isArray(r.tls)&&r.tls.length===2&&r.tls.every((v,j)=>Number.isSafeInteger(v)&&v>last[j]),"meter");
+    const first=r.first??i,count=r.count??1;
+    assert(Number.isInteger(count)&&count>=1&&count<=16&&Number.isInteger(first)&&first>=0&&
+      first<=i&&i<first+count&&first+count<=ops.length,"window bounds");
+    const prev=ops[i-1];
+    assert(first===i?(!prev||((prev.first??(i-1))+(prev.count??1)===i)):
+      prev?.first===first&&prev.count===count&&prev.op===r.op,"window order");
+    assert(r.op!=="X"||count===1,"single close");
+    assert(Array.isArray(r.tls)&&r.tls.length===2&&r.tls.every((v,j)=>Number.isSafeInteger(v)&&
+      (first===i?v>last[j]:v>=last[j])),"meter");
     const seq=Buffer.alloc(4);seq.writeUInt32BE(i);
     const msg=Buffer.concat([Buffer.from("Kvalah-MT01-ack/v1"),binding,Buffer.from("KVM01"),seq,
       Buffer.from(r.op),id(protocol),id(r.id),Buffer.from([r.status])]);

@@ -12,7 +12,7 @@ const us=t=>Number((now()-t)/1000n);
 const sha=b=>createHash("sha256").update(b).digest("hex");
 const check=(ok,msg)=>{ if(!ok) throw Error(msg) };
 const protocol="728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
-const appPin="60b78557c346636ada757fc6f1b9dfcb29abb98bd2bba15d3637926e09bf301c";
+const appPin="ce6edc5eabfcf9233446cc15abe11d0cf4462f9ed00b16a317b0bc48cef74f13";
 const bankPin="9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681";
 const permitted=["score-local","score-three","score-four","score-phone","score-drop"];
 const reader=(path,pin)=>{
@@ -54,12 +54,19 @@ function channel(conf,peer,dir,name) {
     appendFileSync(file,line.value+"\n");entries.push(v);
     return v;
   }
-  async function op(kind,id){
-    const i=entries.length-1;
-    proc.stdin.write(kind+" "+id+"\n");
-    const p=await receive();
-    check(p.op===kind&&p.seq===i&&p.id===id,"receipt pairing");
-    return p;
+  async function batch(kind,ids){
+    const result=[];
+    for(let i=0;i<ids.length;i+=16){
+      const chunk=ids.slice(i,i+16);
+      const start=entries.length-1;
+      proc.stdin.write(kind+" "+chunk.join(" ")+"\n");
+      for(const [j,id] of chunk.entries()){
+        const p=await receive();
+        check(p.op===kind&&p.seq===start+j&&p.id===id&&p.first===start&&p.count===chunk.length,"receipt pairing");
+        result.push(p);
+      }
+    }
+    return result;
   }
   return {
     async open(){
@@ -68,17 +75,22 @@ function channel(conf,peer,dir,name) {
       check(v.paired===peer.pin,"server");
       write(join(dir,name+"-link.json"),JSON.stringify({run,pin:peer.pin,open_us:us(start)}),{flag:"wx"});
     },
-    async put(id){
-      const prior=await op("H",id);
-      if(prior.status===0)check((await op("P",id)).status===2,"new object");
+    async seed(sources){
+      const ids=Array.from(sources);
+      for(let i=0;i<ids.length;i+=16){
+        const exists=await batch("H",ids.slice(i,i+16));
+        const fresh=exists.filter(p=>p.status===0).map(p=>p.id);
+        const stored=await batch("P",fresh);
+        check(stored.every(p=>p.status===2),"new object");
+      }
     },
-    async get(id){
-      const p=await op("G",id);
-      check(p.status===1&&["stored","existing"].includes(p.body),"miss");
-      return body(rx,id);
+    async get(ids){
+      const reads=await batch("G",ids);
+      check(reads.every(p=>p.status===1&&["stored","existing"].includes(p.body)),"miss");
+      return ids.map(id=>body(rx,id));
     },
     async close(){
-      await op("X","0".repeat(64));
+      await batch("X",["0".repeat(64)]);
       proc.stdin.end();
       const [exit]=await end;
       check(exit===0,"close");
@@ -113,9 +125,7 @@ export async function begin(profile,packet,routePin) {
       peers[name]=channel(config,config[name],profile,name);
     }
     await Promise.all(Object.values(peers).map(c=>c.open()));
-    for(const [name,node] of Object.entries(peers)){
-      for(const id of sends[name])await node.put(id);
-    }
+    await Promise.all(Object.entries(peers).map(([name,node])=>node.seed(sends[name])));
     write(log,JSON.stringify({mode,prepare_us:us(opening),sources:Object.keys(peers)})+"\n",{flag:"wx"});
     return {
       async supply(i){
@@ -124,7 +134,7 @@ export async function begin(profile,packet,routePin) {
           await peers.s21.close();delete peers.s21;
         }
         const start=now();
-        const seen=new Map(), remote={};
+        const requests=new Map(),remote={};
         const refs=[];
         for(const group of rows[i].query){
           const key=group.find(k=>Object.hasOwn(ids,k));
@@ -132,14 +142,18 @@ export async function begin(profile,packet,routePin) {
           const rank=route(key,mode);
           const node=mode==="score-drop"&&i>=64&&rank[0]==="s21"?rank[1]:rank[0];
           const id=ids[key];
-          const ref=node+id;
-          if(!seen.has(ref)){
-            seen.set(ref,node==="msi"?body(join(config.home,"fragments"),id):await peers[node].get(id));
-            remote[node]=(remote[node]||0)+1;
-          }
-          refs.push(seen.get(ref));
+          if(!requests.has(node))requests.set(node,new Set());
+          requests.get(node).add(id);
+          refs.push(node+id);
         }
-        const blob=Buffer.concat(refs);
+        const pages=new Map();
+        await Promise.all(Array.from(requests,async([node,unique])=>{
+          const keys=Array.from(unique);
+          const data=node==="msi"?keys.map(id=>body(join(config.home,"fragments"),id)):await peers[node].get(keys);
+          keys.forEach((id,i)=>pages.set(node+id,data[i]));
+          remote[node]=keys.length;
+        }));
+        const blob=Buffer.concat(refs.map(ref=>pages.get(ref)));
         write(join(root,"page-"+i),blob,{flag:"wx"});
         const item={i,remote,bytes:blob.length,row_digest:sha(blob),lookup_us:us(start)};
         appendFileSync(log,JSON.stringify(item)+"\n");
