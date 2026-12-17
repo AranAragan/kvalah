@@ -339,6 +339,7 @@ public final class Lab extends Activity {
         private Network wifi;
         private String local;
         private volatile Process endpoint;
+        private Process stopSignalled;
         private volatile boolean closing;
         private volatile String last = "";
         private volatile boolean nativeTerminal;
@@ -480,9 +481,28 @@ public final class Lab extends Activity {
             stopReason = reason;
             watchdog.removeCallbacks(pulse);
             Process child = endpoint;
-            if (child != null) child.destroyForcibly();
+            if (child != null) stopEndpoint(child);
             status = "Остановка · " + reason;
             record("stop_requested", -1);
+        }
+
+        private void stopEndpoint(Process child) {
+            if (stopSignalled == child || endpoint != child || !child.isAlive()) return;
+            stopSignalled = child;
+            if (!"local_stop".equals(stopReason)) {
+                child.destroyForcibly();
+                return;
+            }
+            try {
+                child.getOutputStream().write('-');
+                child.getOutputStream().flush();
+            } catch (IOException broken) {
+                // The server may be writing its final meter after closing its input.
+                // The bounded fallback below handles an unresponsive process.
+            }
+            watchdog.postDelayed(() -> {
+                if (endpoint == child && child.isAlive()) child.destroyForcibly();
+            }, 1_000);
         }
 
         private void runTransfer() {
@@ -493,7 +513,10 @@ public final class Lab extends Activity {
                 process = child(this, "serve", local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
                 endpoint = process;
-                if (closing) process.destroyForcibly();
+                if (closing) {
+                    final Process launched = process;
+                    main.post(() -> stopEndpoint(launched));
+                }
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
@@ -530,6 +553,7 @@ public final class Lab extends Activity {
 
         private void finishTransfer(int exit) {
             endpoint = null;
+            stopSignalled = null;
             watchdog.removeCallbacks(pulse);
             connection.bindProcessToNetwork(null);
             if (nativeReason.isEmpty()) {

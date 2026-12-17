@@ -596,6 +596,52 @@ mod wire_receipt_tests {
     }
 }
 
+fn android_control(mut input: impl Read, mut heartbeat: impl FnMut()) -> io::Result<()> {
+    let mut byte = [0];
+    loop {
+        input.read_exact(&mut byte)?;
+        match byte[0] {
+            b'+' => heartbeat(),
+            b'-' => return Ok(()),
+            _ => return Err(io::Error::other("invalid Android control byte")),
+        }
+    }
+}
+
+fn android_transfer_open(stopping: &AtomicBool) -> io::Result<()> {
+    if stopping.load(Ordering::Acquire) {
+        Err(io::Error::other("Android memory server stopped locally"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod android_stop_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn android_cooperative_stop_refuses_further_io() {
+        let signal = AtomicBool::new(false);
+        assert!(android_transfer_open(&signal).is_ok());
+        let mut beats = 0;
+        let mut input = Cursor::new(b"++-+");
+        android_control(&mut input, || beats += 1).unwrap();
+        signal.store(true, Ordering::Release);
+        assert_eq!(beats, 2);
+        assert_eq!(input.position(), 3);
+        assert!(android_transfer_open(&signal).is_err());
+    }
+
+    #[test]
+    fn lost_or_invalid_android_control_is_not_acknowledged_stop() {
+        for input in [b"+".as_slice(), b"+?".as_slice()] {
+            assert!(android_control(Cursor::new(input), || {}).is_err());
+        }
+    }
+}
+
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let [flag] = args.as_slice()
@@ -618,20 +664,23 @@ pub fn cli() -> io::Result<()> {
         "pull" if !cfg!(target_os = "android") && peer == "-" => None,
         _ => return Err(bad()),
     };
+    let android_stop = Arc::new(AtomicBool::new(false));
     if cfg!(target_os = "android") {
-        // A missing heartbeat, EOF or the finite lifetime closes a blocked TLS read too.
-        std::thread::spawn(|| {
-            let mut buf = [0; 1];
-            let mut input = io::stdin().lock();
-            loop {
-                if input.read_exact(&mut buf).is_err() || buf[0] != b'+' {
-                    std::process::exit(75);
-                }
+        // EOF or an invalid byte is a lost owner. A deliberate Stop lets the
+        // guarded server unwind and report its final local wire count.
+        let stopping = Arc::clone(&android_stop);
+        std::thread::spawn(move || {
+            if android_control(io::stdin().lock(), || {
                 BEAT.store(
                     CLOCK.get_or_init(Instant::now).elapsed().as_secs(),
-                    std::sync::atomic::Ordering::Release,
+                    Ordering::Release,
                 );
+            })
+            .is_err()
+            {
+                std::process::exit(75);
             }
+            stopping.store(true, Ordering::Release);
         });
     }
     std::thread::spawn(|| {
@@ -658,7 +707,8 @@ pub fn cli() -> io::Result<()> {
         check(maximum <= STORAGE_WIRE_WINDOW)?;
         let quota = WireQuota::new(maximum)?;
         let result = (|| {
-            let mut no_op = |_| Ok(());
+            let mut ready = || android_transfer_open(&android_stop);
+            ready()?;
             let pair = Pair::open_bounded(
                 endpoint,
                 worker,
@@ -666,12 +716,12 @@ pub fn cli() -> io::Result<()> {
                 me.cert.clone(),
                 me.key.to_vec(),
                 pin,
-                (&mut || Ok(()), Arc::clone(&quota)),
+                (&mut ready, Arc::clone(&quota)),
             )?;
             serve(
                 StorageLink {
                     pair,
-                    guard: &mut no_op,
+                    guard: &mut |_| ready(),
                     action: StorageAction::Setup,
                 },
                 me,
@@ -681,6 +731,9 @@ pub fn cli() -> io::Result<()> {
         })();
         let (rx, tx) = quota.traffic();
         println!("{}", json!({"wire_closed":true,"wire_rx":rx,"wire_tx":tx}));
+        if android_stop.load(Ordering::Acquire) {
+            println!("{}", json!({"native_stop":"local_stop"}));
+        }
         result
     } else {
         let (send, input) = mpsc::sync_channel(1);
