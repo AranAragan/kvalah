@@ -102,9 +102,11 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
   const cache = new VerifiedRows(cacheLimit);
   const faultJournal = join(dir,name+"-interruption.ndjson");
   let interrupted = false;
+  let stopping = false;
   proc.stdin.on("error", () => {});
   async function receive(){
     const line=await lines.next();
+    if (stopping) throw Error("local MT01 transfer cancelled");
     check(!line.done&&line.value.length<8192,"closed "+name);
     const v=JSON.parse(line.value);
     if (v.test_partial !== undefined) {
@@ -203,7 +205,14 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
       const [exit] = await end;
       check(exit !== 0, "interrupted client falsely reported success");
     },
-    abort(){cache.clear();proc.stdin.destroy();if(proc.exitCode===null)proc.kill();}
+    abort() {
+      if (!stopping) {
+        stopping = true;
+        cache.clear();
+        if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end("cancel\n");
+      }
+      return end;
+    }
   };
 }
 
@@ -246,14 +255,19 @@ export async function begin(profile,packet,routePin,authority = null) {
   const keepAlive = authority ? setInterval(() => {
     try { validate(); }
     catch {
-      clearInterval(keepAlive);
-      for (const peer of Object.values(peers)) peer.abort();
+      stop().catch(() => {});
     }
   }, 250) : null;
   keepAlive?.unref();
-  const stop=()=>{
+  let stopped;
+  const stop = () => {
     if (keepAlive) clearInterval(keepAlive);
-    Object.values(peers).forEach(p=>p.abort());
+    stopped ??= Promise.allSettled(Object.values(peers).map(peer => peer.abort()))
+      .then(results => {
+        const failed = results.filter(result => result.status === "rejected");
+        if (failed.length) throw new AggregateError(failed.map(result => result.reason), "peer cleanup failed");
+      });
+    return stopped;
   };
   let next=0;
   let switched = false;
@@ -354,5 +368,12 @@ export async function begin(profile,packet,routePin,authority = null) {
       },
       stop
     };
-  } catch(e){stop();throw e;}
+  } catch (error) {
+    try {
+      await stop();
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "peer setup and cleanup failed");
+    }
+    throw error;
+  }
 }

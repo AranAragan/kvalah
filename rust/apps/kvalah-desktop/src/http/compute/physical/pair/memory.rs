@@ -119,8 +119,32 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let scope = format!("mt01-{}", plan.packet.mode);
     if mode == "--memory-stop" {
         check(args.is_empty())?;
-        lab::check(path, &pinning, &scope, true)?;
-        return d.create("revoked", b"mt01").map_err(io::Error::other);
+        let lock = transition_lock(&d)?;
+        let session = lab::check(path, &pinning, &scope, true)?;
+        let generation = session.generation.to_string();
+        let consumed = marker_matches(&d, "consumed", &generation)?;
+        let terminal = marker_matches(&d, "terminal", &generation)?;
+        check(!terminal || consumed)?;
+        let duplicate = match d.read("revoked", 64).map_err(io::Error::other)? {
+            Some(bytes) => {
+                check(bytes == b"mt01")?;
+                true
+            }
+            None => {
+                d.create("revoked", b"mt01").map_err(io::Error::other)?;
+                false
+            }
+        };
+        drop(lock);
+        println!(
+            "{}",
+            json!({
+                "generation": session.generation.to_string(),
+                "observed": if terminal { "terminal" } else if consumed { "dispatched" } else { "before-dispatch" },
+                "already_requested": duplicate,
+            })
+        );
+        return Ok(());
     }
     enabled(path)?;
     plan.packet.validate()?;
@@ -268,6 +292,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
+    let dispatch = transition_lock(&d)?;
+    monitor.check(true)?;
     let mut permit = Box::new(owner.take(if train {
         Workload::Training
     } else {
@@ -278,6 +304,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .map_err(io::Error::other)?;
     permit.before_dispatch()?;
     let mut child = OwnedProcess::spawn(cmd)?;
+    drop(dispatch);
     monitor.drive(&mut child, role)?;
     let then = Instant::now();
     let exit = loop {
@@ -294,8 +321,27 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     preparation::save_ledger(path, &monitor.governor).map_err(|_| invalid())?;
     permit.quiesced()?;
     check(exit.success())?;
+    let _commit = transition_lock(&d)?;
+    monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     d.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
+}
+
+fn transition_lock(dir: &Directory) -> io::Result<fs::File> {
+    let lock = dir
+        .lock_file(".memory-transition-lock")
+        .map_err(io::Error::other)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn marker_matches(dir: &Directory, name: &str, generation: &str) -> io::Result<bool> {
+    let marker = dir.read(name, 64).map_err(io::Error::other)?;
+    if let Some(marker) = marker {
+        check(marker == generation.as_bytes())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn runtime_pin(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<String> {

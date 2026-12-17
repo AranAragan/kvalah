@@ -13,6 +13,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+};
 use std::time::{Duration, Instant};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -317,12 +322,82 @@ pub fn observed_peer_end(error: &io::Error) -> Option<io::ErrorKind> {
         .map(|failure| failure.0)
 }
 
+fn read_client_commands(
+    mut input: impl BufRead,
+    commands: &SyncSender<io::Result<String>>,
+    stopping: &AtomicBool,
+) {
+    loop {
+        let mut line = String::new();
+        match input.by_ref().take(1050).read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line == "cancel\n" => {
+                stopping.store(true, Ordering::Release);
+                break;
+            }
+            Ok(_) if commands.send(Ok(line)).is_ok() => {}
+            Err(error) => {
+                let _ = commands.send(Err(error));
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn check_client_stop(stopping: &AtomicBool) -> io::Result<()> {
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::other("local memory client cancelled"));
+    }
+    Ok(())
+}
+
+fn next_client_command(commands: &Receiver<io::Result<String>>) -> io::Result<String> {
+    commands
+        .recv_timeout(Duration::from_secs(180))
+        .map_err(|error| match error {
+            RecvTimeoutError::Disconnected => io::ErrorKind::UnexpectedEof,
+            RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+        })?
+}
+
+#[cfg(test)]
+mod client_stop_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn local_cancel_is_never_an_authorized_replica_reason() {
+        let (sender, commands) = mpsc::sync_channel(2);
+        let stopping = AtomicBool::new(false);
+        read_client_commands(
+            Cursor::new(b"G first\ncancel\nG late\n"),
+            &sender,
+            &stopping,
+        );
+        assert_eq!(next_client_command(&commands).unwrap(), "G first\n");
+        assert!(commands.try_recv().is_err());
+        let error = check_client_stop(&stopping).unwrap_err();
+        assert!(observed_peer_end(&peer_io(error)).is_none());
+    }
+
+    #[test]
+    fn local_eof_preserves_a_queued_final_command() {
+        let (sender, commands) = mpsc::sync_channel(1);
+        let stopping = AtomicBool::new(false);
+        read_client_commands(Cursor::new(b"X close\n"), &sender, &stopping);
+        assert_eq!(next_client_command(&commands).unwrap(), "X close\n");
+        assert!(check_client_stop(&stopping).is_ok());
+    }
+}
+
 fn client(
-    mut link: Pair,
+    mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
     pin: &str,
     context: Hash,
     store: Store,
     mut received: Store,
+    input: &Receiver<io::Result<String>>,
 ) -> io::Result<()> {
     let n = u16::from_be_bytes(receive(&mut link)?) as usize;
     check((200..=1024).contains(&n))?;
@@ -335,13 +410,11 @@ fn client(
     let peer = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public);
     println!(
         "{}",
-        json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.binding()),"tls":link.traffic()})
+        json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.pair.binding()),"tls":link.pair.traffic()})
     );
-    let mut stdin = io::stdin().lock();
     let mut first = 0;
     while first < OPS {
-        let mut line = String::new();
-        stdin.by_ref().take(1050).read_line(&mut line)?;
+        let line = next_client_command(input)?;
         // A local QA-only command sends an ordinary G request. The receiver
         // closes its own connection after a partial body, before any write.
         let (fault, line) = if let Some(value) = line.strip_prefix("test-short-read ") {
@@ -370,7 +443,7 @@ fn client(
             check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
             let mut sig = vec![0; sig_len as usize];
             link.read_exact(&mut sig).map_err(peer_io)?;
-            peer.verify(&signed(&link.binding(), &q, status), &sig)
+            peer.verify(&signed(&link.pair.binding(), &q, status), &sig)
                 .map_err(|_| bad())?;
             let body = if status == 1 && op == "G" {
                 if fault {
@@ -378,11 +451,12 @@ fn client(
                     println!(
                         "{}",
                         json!({"test_partial":partial.len(),"seq":seq,
-                        "id":hex(id),"tls":link.traffic()})
+                        "id":hex(id),"tls":link.pair.traffic()})
                     );
                     return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
                 }
                 let b = receive::<LEN>(&mut link).map_err(peer_io)?;
+                (link.guard)(StorageAction::Read)?;
                 vector(&b, id)?;
                 if received.put(id, &b)? {
                     "stored"
@@ -395,7 +469,7 @@ fn client(
             println!(
                 "{}",
                 json!({"op":op,"seq":seq,"id":hex(id),"status":status,"signature":hex(&sig),
-                "body":body,"elapsed_us":t.elapsed().as_micros(),"tls":link.traffic(),
+                "body":body,"elapsed_us":t.elapsed().as_micros(),"tls":link.pair.traffic(),
                 "first":first,"count":ids.len()})
             );
         }
@@ -518,13 +592,19 @@ pub fn cli() -> io::Result<()> {
             store,
         )
     } else {
-        let pair = Pair::open(
+        let (send, input) = mpsc::sync_channel(1);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let pipe = Arc::clone(&stopping);
+        std::thread::spawn(move || read_client_commands(io::stdin().lock(), &send, &pipe));
+        let mut guard = |_| check_client_stop(&stopping);
+        let pair = Pair::open_polled(
             endpoint,
             worker,
             false,
             me.cert.clone(),
             me.key.to_vec(),
             pin,
+            &mut || guard(StorageAction::Setup),
         )?;
         // Downloaded bytes never come from the source staging directory.
         // A delivery gets a fresh directory even when a previous run succeeded.
@@ -534,7 +614,18 @@ pub fn cli() -> io::Result<()> {
         check(run.len() == 16 && run.bytes().all(|c| c.is_ascii_hexdigit()))?;
         let dest = PathBuf::from(format!("received-{run}"));
         fs::create_dir(&dest)?;
-        client(pair, pin, context, store, Store::open(dest)?)
+        client(
+            StorageLink {
+                pair,
+                guard: &mut guard,
+                action: StorageAction::Setup,
+            },
+            pin,
+            context,
+            store,
+            Store::open(dest)?,
+            &input,
+        )
     }
 }
 static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

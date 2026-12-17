@@ -24,7 +24,7 @@ const journal=value=>{
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
 const routePin = process.argv[6];
-let broker, child, done, request, row, session, pk, terminal;
+let broker, child, done, request, row, session, pk, terminal, primaryError;
 let seq = 0;
 let phase = "checking-authority";
 let verifiedTerminal = false;
@@ -99,17 +99,25 @@ try {
   journal({end:Date.now(),state:"closed",seq,terminal,status:native.code,native,verifiedTerminal,session,elapsed});
   console.log(JSON.stringify({approved,recipe,mode,seq,session,status:native.code,elapsed}));
 } catch(err) {
+  primaryError = err;
   // The Desktop supervisor retains responsibility for draining and settlement.
   child?.stdin.destroy();
   try {
     const native = done ? await done : null;
     journal({state:"reconcile",phase,seq,exit:native?.code ?? null,native,verifiedTerminal});
   } catch (journalError) {
-    throw new AggregateError([err, journalError], "attempt and journal failed");
+    primaryError = new AggregateError([err, journalError], "attempt and journal failed");
+    throw primaryError;
   }
   throw err;
 } finally {
-  if(broker)broker.stop();
-  closeSync(errors);
-  closeSync(fd);
+  try {
+    if (broker) await broker.stop();
+  } catch (cleanup) {
+    if (primaryError) throw new AggregateError([primaryError, cleanup], "attempt and peer cleanup failed");
+    throw cleanup;
+  } finally {
+    closeSync(errors);
+    closeSync(fd);
+  }
 }
