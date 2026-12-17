@@ -1,6 +1,7 @@
 //! One consumed grant per offline MT01 phase. Execution and recovery stay in
 //! the Desktop supervisor. No free-form interpreter code is supplied by a job.
 use super::*;
+use crate::http::compute::physical::coexist;
 use crate::ownership::lab;
 use std::{collections::BTreeMap, fs};
 
@@ -150,7 +151,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )?;
     }
     if mode == "--memory-consent" {
-        return lab::enroll(path, &pinning, &scope, args);
+        return lab::enroll(
+            path,
+            &pinning,
+            &scope,
+            args,
+            host::platform_default_policy(),
+        );
     }
     if mode == "--memory-route-authority" {
         let [route] = args else {
@@ -162,6 +169,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 && !path.join("consumed").try_exists()?,
         )?;
         let session = lab::check(path, &pinning, &scope, false)?;
+        if let Some(active) = &session.active {
+            use lab::LabRole;
+            let mut monitor = Monitor::new(path, &plan.uuid, true)?;
+            for role in [LabRole::Preflight, LabRole::Read, LabRole::Write] {
+                active.includes(role, monitor.governor.policy())?;
+            }
+            monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
+            monitor.cache_gate(LabRole::Preflight)?;
+        }
         let authority = required(&d, "memory-consent-v2.json")?;
         println!(
             "{}",
@@ -182,6 +198,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return check(windows::supervise(path, owned)?);
     }
     check(mode == "--memory-owned" && windows::attached()?)?;
+    let activity = coexist::Runtime::new(&session, &pinning)?;
     let location = path.to_owned();
     let live = move || {
         let current = lab::check(&location, &pinning, &scope, false)?;
@@ -192,6 +209,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(
             session.generation == current.generation
                 && current.expires == session.expires
+                && current.active == session.active
                 && now + 15 < current.expires,
         )
     };
@@ -201,7 +219,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     check(runtime_pin(&plan.runtime, &live)? == RUNTIME)?;
     let mut monitor = Monitor::new(path, &plan.uuid, true)?;
     monitor.memory_guard = Some(Box::new(live));
-    monitor.check(true)?;
+    monitor.coexist = activity;
+    monitor.next_share(true)?;
     let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
     let donor = plan.packet.files["model.safetensors"] == DONOR;
     let required = if donor {

@@ -69,6 +69,46 @@ impl Pair {
         key: Vec<u8>,
         pin: &str,
     ) -> io::Result<Self> {
+        Self::connect(endpoint, worker, rendezvous, certificate, key, pin, None)
+    }
+
+    /// The caller owns the deadline and cancellation policy; TLS still pins both peers.
+    /// Established I/O returns to the caller after a bounded socket wait.
+    pub fn open_polled(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        rendezvous: bool,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        guard: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::connect(
+            endpoint,
+            worker,
+            rendezvous,
+            certificate,
+            key,
+            pin,
+            Some(guard),
+        )
+    }
+
+    fn connect(
+        endpoint: SocketAddrV4,
+        worker: Option<Ipv4Addr>,
+        rendezvous: bool,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        mut guard: Option<&mut dyn FnMut() -> io::Result<()>>,
+    ) -> io::Result<Self> {
+        let polled = guard.is_some();
+        let mut check = || match guard.as_mut() {
+            Some(guard) => guard(),
+            None => Ok(()),
+        };
+        check()?;
         if !endpoint.ip().is_private()
             || endpoint.port() < 1024
             || worker.is_some_and(|w| !w.is_private() || w == *endpoint.ip())
@@ -83,8 +123,13 @@ impl Pair {
         let meter = |socket: TcpStream| -> io::Result<Meter> {
             socket.set_nonblocking(false)?;
             socket.set_nodelay(true)?;
-            socket.set_read_timeout(Some(Duration::from_secs(15)))?;
-            socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+            let timeout = if polled {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(15)
+            };
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
             Ok(Meter {
                 socket,
                 rx: rx.clone(),
@@ -113,6 +158,7 @@ impl Pair {
                 let listener = TcpListener::bind(endpoint)?;
                 listener.set_nonblocking(true)?;
                 let sock = loop {
+                    check()?;
                     if start.elapsed() > Duration::from_secs(150) {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
@@ -129,14 +175,21 @@ impl Pair {
                 sock
             };
             let mut tls = ServerConnection::new(Arc::new(cfg)).map_err(invalid)?;
-            tls.complete_io(&mut sock)?;
+            if polled {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                poll_io(&mut check, deadline, || tls.complete_io(&mut sock))?;
+            } else {
+                tls.complete_io(&mut sock)?;
+            }
             mode.check(&tls, "coordinator", start.elapsed())
                 .map_err(invalid)?;
             binding = tls
                 .export_keying_material([0; 32], label, None)
                 .map_err(invalid)?;
-            sock.socket
-                .set_read_timeout(Some(Duration::from_secs(180)))?;
+            if !polled {
+                sock.socket
+                    .set_read_timeout(Some(Duration::from_secs(180)))?;
+            }
             Box::new(StreamOwned::new(tls, sock))
         } else {
             let cfg = tls::client_config(pin, mode, Some((cert, key))).map_err(invalid)?;
@@ -144,20 +197,28 @@ impl Pair {
                 ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
                     .map_err(invalid)?;
             let mut sock = loop {
+                check()?;
                 match TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5)) {
                     Ok(s) => break meter(s)?,
                     Err(e) if start.elapsed() >= Duration::from_secs(90) => return Err(e),
                     Err(_) => std::thread::sleep(Duration::from_millis(600)),
                 }
             };
-            tls.complete_io(&mut sock)?;
+            if polled {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                poll_io(&mut check, deadline, || tls.complete_io(&mut sock))?;
+            } else {
+                tls.complete_io(&mut sock)?;
+            }
             mode.check(&tls, "worker", start.elapsed())
                 .map_err(invalid)?;
             binding = tls
                 .export_keying_material([0; 32], label, None)
                 .map_err(invalid)?;
-            sock.socket
-                .set_read_timeout(Some(Duration::from_secs(180)))?;
+            if !polled {
+                sock.socket
+                    .set_read_timeout(Some(Duration::from_secs(180)))?;
+            }
             Box::new(StreamOwned::new(tls, sock))
         };
         Ok(Self {
@@ -168,6 +229,30 @@ impl Pair {
         })
     }
 }
+/// Retry a no-progress syscall, never a decoded response or a partial write.
+pub fn poll_io<T>(
+    guard: &mut impl FnMut() -> io::Result<()>,
+    deadline: Instant,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        guard()?;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match operation() {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            result => return result,
+        }
+    }
+}
+
 impl Read for Pair {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         self.stream.read(b)
@@ -179,5 +264,33 @@ impl Write for Pair {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_io_checks_revocation_before_retry() {
+        let mut checked = 0;
+        let mut calls = 0;
+        let result = poll_io(
+            &mut || {
+                checked += 1;
+                if checked == 2 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            },
+            Instant::now() + Duration::from_secs(1),
+            || {
+                calls += 1;
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
     }
 }

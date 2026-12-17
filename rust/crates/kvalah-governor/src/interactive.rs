@@ -10,6 +10,26 @@ use std::sync::{
 pub enum Operation {
     InteractiveOffload,
     InteractivePreflight,
+    MemoryLabPreflight,
+    MemoryLabScore,
+    MemoryLabRead,
+    MemoryLabWrite,
+}
+
+impl Operation {
+    fn controls_memory_lab(self) -> bool {
+        !matches!(self, Self::InteractiveOffload | Self::InteractivePreflight)
+    }
+
+    fn phase(self) -> Phase {
+        match self {
+            Self::InteractiveOffload | Self::InteractivePreflight | Self::MemoryLabPreflight => {
+                Phase::Preflight
+            }
+            Self::MemoryLabScore => Phase::Compute,
+            Self::MemoryLabRead | Self::MemoryLabWrite => Phase::Network,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +103,14 @@ impl Governor {
                 .monotonic_ms
                 .checked_sub(grant.start.monotonic_ms)
                 .is_some_and(|dt| dt < grant.lifetime_ms)
-            && at.monotonic_ms >= self.throttle_until;
+            && (op.phase() == Phase::Network
+                || op.controls_memory_lab()
+                || at.monotonic_ms >= self.throttle_until)
+            && (!op.controls_memory_lab()
+                || self
+                    .sensors
+                    .idle_s
+                    .is_some_and(|idle| idle.is_finite() && idle >= 0.0));
         if !scoped {
             self.broker.revoke_compute();
             self.state = State::Paused;
@@ -92,7 +119,31 @@ impl Governor {
                 reason: Some(Reason::UserActive),
             };
         }
-        self.decide_inner(at, Phase::Preflight, true, None, true)
+        if op.phase() == Phase::Network {
+            let gate = self.decide_inner(at, Phase::Network, true, Some(Network::Lan), true);
+            let reason = gate.reason.or_else(|| {
+                if self.admin_pause {
+                    Some(Reason::AdminPause)
+                } else if self.policy.strict_activity {
+                    Some(Reason::StrictOperationUnbounded)
+                } else if self.sensors.memory_pressure
+                    == Some(kvalah_scheduler::MemoryPressure::Warning)
+                {
+                    Some(Reason::MemoryWarning)
+                } else {
+                    self.ram_floor(
+                        at,
+                        self.policy.storage_reserve_bytes().saturating_add(4 << 20),
+                    )
+                }
+            });
+            Decision {
+                run: reason.is_none(),
+                reason,
+            }
+        } else {
+            self.decide_inner(at, op.phase(), true, None, true)
+        }
     }
 }
 
@@ -186,5 +237,70 @@ fn no_idle_exception_leaks_into_other_authorities() {
     assert_eq!(
         g.interactive(at, &session, "one", op, &grant).reason,
         Some(Reason::UserActive)
+    );
+}
+
+#[test]
+fn lab_network_right_never_grants_compute_or_bypasses_metering() {
+    let policy = Policy {
+        gpu_target_pct: 0,
+        ..Policy::default()
+    };
+    let mut governor = Governor::new(policy.clone(), Ledger::default()).unwrap();
+    let owner = LocalSession::default();
+    let at = Moment {
+        wall_ms: 10,
+        monotonic_ms: 10,
+        day: 1,
+        minute: 30,
+    };
+    let read = Operation::MemoryLabRead;
+    let grant = owner
+        .approve("scoped-network", read, &policy, at, 120_000)
+        .unwrap();
+    governor.set_sensors(Sensors {
+        idle_s: Some(0.0),
+        game: Some(false),
+        on_battery: Some(false),
+        ram_available_bytes: Some(8 << 30),
+        ram_observed_at: Some(at.wall_ms),
+        ..Sensors::default()
+    });
+    assert!(
+        governor
+            .interactive(at, &owner, "scoped-network", read, &grant)
+            .run
+    );
+    assert!(
+        !governor
+            .interactive(
+                at,
+                &owner,
+                "scoped-network",
+                Operation::MemoryLabScore,
+                &grant
+            )
+            .run
+    );
+    governor.sensors.metered = true;
+    assert_eq!(
+        governor
+            .interactive(at, &owner, "scoped-network", read, &grant)
+            .reason,
+        Some(Reason::MeteredNetwork)
+    );
+    governor.sensors.metered = false;
+    governor.sensors.idle_s = None;
+    assert!(
+        !governor
+            .interactive(at, &owner, "scoped-network", read, &grant)
+            .run
+    );
+    grant.revoke();
+    governor.sensors.idle_s = Some(0.0);
+    assert!(
+        !governor
+            .interactive(at, &owner, "scoped-network", read, &grant)
+            .run
     );
 }

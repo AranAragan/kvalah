@@ -24,7 +24,7 @@ const journal=value=>{
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
 const routePin = process.argv[6];
-const authority = config.route_sha256 !== undefined
+const authority = config.route_sha256 != null
   ? await readAuthority(exe, profile, config.route_sha256, routePin)
   : null;
 const broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;

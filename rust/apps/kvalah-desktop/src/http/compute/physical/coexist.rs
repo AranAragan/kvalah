@@ -1,0 +1,153 @@
+//! Short local MT01 rights derived from one finite, already enrolled profile.
+use crate::ownership::lab::{ActiveConsent, LabRole, Session};
+use kvalah_governor::{
+    Decision, Governor, Moment, Policy,
+    interactive::{Grant, LocalSession, Operation},
+};
+use kvalah_platform::cpu_load::{CpuTicks, sample};
+use std::{
+    io,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn unavailable() -> io::Error {
+    io::Error::other("fresh MT01 host load unavailable")
+}
+
+pub(super) struct Runtime {
+    policy: ActiveConsent,
+    owner: LocalSession,
+    workspace: String,
+    grants: Vec<(LabRole, Grant, u64)>,
+    expires: Instant,
+    sample: (Instant, CpuTicks),
+    cpu_pct: Option<(Instant, u8)>,
+    gpu: u8,
+    raised: Instant,
+    cpu: bool,
+}
+
+impl Runtime {
+    pub(super) fn new(session: &Session, config_pin: &str) -> io::Result<Option<Self>> {
+        let Some(policy) = session.active.clone() else {
+            return Ok(None);
+        };
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| unavailable())?;
+        let remaining = Duration::from_secs(session.expires)
+            .checked_sub(wall)
+            .filter(|value| !value.is_zero())
+            .ok_or_else(unavailable)?;
+        let now = Instant::now();
+        let ticks = sample()?;
+        Ok(Some(Self {
+            policy,
+            owner: LocalSession::default(),
+            workspace: format!("mt01/{config_pin}/{}", session.generation),
+            grants: Vec::with_capacity(4),
+            expires: now + remaining,
+            sample: (now, ticks),
+            cpu_pct: None,
+            gpu: 0,
+            raised: now,
+            cpu: false,
+        }))
+    }
+
+    pub(super) fn observe(&mut self, gpu_busy: Option<u32>, limits: &Policy) -> io::Result<()> {
+        if self.cpu_pct.is_none() {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let now = Instant::now();
+        if self.cpu_pct.is_none() || self.sample.0.elapsed() >= Duration::from_millis(250) {
+            let ticks = sample()?;
+            let percent = ticks
+                .busy_percent_since(&self.sample.1)
+                .ok_or_else(unavailable)?;
+            self.sample = (now, ticks);
+            self.cpu_pct = Some((now, percent));
+        }
+        let busy = self
+            .cpu_pct
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(1))
+            .map(|(_, busy)| busy)
+            .ok_or_else(unavailable)?;
+        // Count all observed utilization as unavailable. The conservative
+        // margin absorbs sampling delay and the next submitted batch.
+        let remaining = |observed: u8| 80u8.saturating_sub(observed);
+        let logical_cpus = std::thread::available_parallelism()
+            .map_err(|_| unavailable())?
+            .get();
+        let process_share = 100usize.div_ceil(logical_cpus) as u8;
+        self.cpu = limits.cpu_target_pct.min(remaining(busy)) >= process_share;
+        if let Some(current) = gpu_busy {
+            let current = u8::try_from(current)
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(unavailable)?;
+            let target = if self.cpu {
+                limits.gpu_target_pct.min(remaining(current))
+            } else {
+                0
+            };
+            if target < self.gpu {
+                self.gpu = target;
+                self.raised = now;
+            } else if self.gpu == 0 || self.raised.elapsed() >= Duration::from_secs(1) {
+                self.gpu = target.min(self.gpu.saturating_add(5));
+                self.raised = now;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cpu_available(&self) -> bool {
+        self.cpu
+    }
+
+    #[cfg(windows)]
+    pub(super) fn gpu_share(&self) -> Option<u8> {
+        (self.gpu > 0).then_some(self.gpu)
+    }
+
+    pub(super) fn gate(
+        &mut self,
+        role: LabRole,
+        network: bool,
+        at: Moment,
+        governor: &mut Governor,
+    ) -> io::Result<Decision> {
+        self.policy.includes(role, governor.policy())?;
+        let remaining = self
+            .expires
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(unavailable)?;
+        let operation = match (network, role) {
+            (true, LabRole::Write) => Operation::MemoryLabWrite,
+            (true, LabRole::Preflight | LabRole::Read) => Operation::MemoryLabRead,
+            (false, LabRole::Preflight) => Operation::MemoryLabPreflight,
+            (false, LabRole::Score) => Operation::MemoryLabScore,
+            _ => return Err(unavailable()),
+        };
+        // Callers verify the unchanged local consent and revocation first.
+        // No wire message can create or renew this in-process right.
+        self.grants.retain(|(_, _, until)| *until > at.monotonic_ms);
+        if !self.grants.iter().any(|(op, _, _)| *op == role) {
+            let ttl = (remaining.as_millis() as u64).min(90_000);
+            let grant = self
+                .owner
+                .approve(&self.workspace, operation, governor.policy(), at, ttl)
+                .ok_or_else(unavailable)?;
+            self.grants
+                .push((role, grant, at.monotonic_ms.saturating_add(ttl)));
+        }
+        let (_, grant, _) = self
+            .grants
+            .iter()
+            .find(|(op, _, _)| *op == role)
+            .ok_or_else(unavailable)?;
+        Ok(governor.interactive(at, &self.owner, &self.workspace, operation, grant))
+    }
+}

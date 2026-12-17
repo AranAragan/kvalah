@@ -625,6 +625,7 @@ impl Governor {
     pub fn transfer_decision(&mut self, at: Moment, buffer_bytes: u64) -> Decision {
         self.transfer_with_ram(
             at,
+            false,
             self.policy.ram_reserve_bytes().saturating_add(buffer_bytes),
         )
     }
@@ -632,14 +633,27 @@ impl Governor {
     pub fn signed_storage_decision(&mut self, at: Moment, extra_bytes: u64) -> Decision {
         self.transfer_with_ram(
             at,
+            false,
             self.policy
                 .storage_reserve_bytes()
                 .saturating_add(extra_bytes),
         )
     }
 
-    fn transfer_with_ram(&mut self, at: Moment, required: u64) -> Decision {
-        let gate = self.decide(at, Phase::Network, false, Some(Network::Lan));
+    /// The lab entry point has already authenticated the local profile.
+    /// Normal background and remotely assigned transfers cannot use this path.
+    pub fn local_lab_transfer_decision(&mut self, at: Moment, extra_bytes: u64) -> Decision {
+        self.transfer_with_ram(
+            at,
+            true,
+            self.policy
+                .storage_reserve_bytes()
+                .saturating_add(extra_bytes),
+        )
+    }
+
+    fn transfer_with_ram(&mut self, at: Moment, local: bool, required: u64) -> Decision {
+        let gate = self.decide(at, Phase::Network, local, Some(Network::Lan));
         let reason = gate.reason.or_else(|| {
             if self.admin_pause {
                 Some(Reason::AdminPause)
@@ -1006,6 +1020,18 @@ impl Governor {
     }
 
     pub fn after_step(&mut self, active_ms: u64, started_ms: u64, at: Moment) -> Result<f64> {
+        self.after_step_with_cap(active_ms, started_ms, at, self.policy.gpu_target_pct)
+    }
+
+    /// A per-step resource observation may only narrow the configured duty cycle.
+    pub fn after_step_with_cap(
+        &mut self,
+        active_ms: u64,
+        started_ms: u64,
+        at: Moment,
+        observed_cap_pct: u8,
+    ) -> Result<f64> {
+        let cap = self.policy.gpu_target_pct.min(observed_cap_pct);
         let end = at.monotonic_ms;
         if active_ms > end.saturating_sub(started_ms)
             || end < started_ms
@@ -1031,7 +1057,7 @@ impl Governor {
             end,
             active: active_ms,
         });
-        let f = f64::from(self.policy.gpu_target_pct) / 100.0;
+        let f = f64::from(cap) / 100.0;
         if f == 0.0 {
             self.throttle_until = u64::MAX;
             self.revoke(State::Throttled);

@@ -32,6 +32,95 @@ struct Consent {
     generation: u64,
     issued: u64,
     expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<ActiveConsent>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LabRole {
+    Preflight,
+    Score,
+    Read,
+    Write,
+}
+
+fn allows(scope: &str, role: LabRole) -> bool {
+    match scope {
+        "mt01-cache" => matches!(role, LabRole::Preflight | LabRole::Read | LabRole::Write),
+        "mt01-score-local" => matches!(role, LabRole::Preflight | LabRole::Score),
+        "mt01-score-three" | "mt01-score-four" | "mt01-score-phone" | "mt01-score-drop" => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActiveConsent {
+    policy: String,
+    roles: Vec<LabRole>,
+}
+
+impl ActiveConsent {
+    fn valid(&self, scope: &str) -> bool {
+        !self.roles.is_empty()
+            && self.roles.len() <= 4
+            && self
+                .roles
+                .iter()
+                .enumerate()
+                .all(|(i, &role)| allows(scope, role) && !self.roles[..i].contains(&role))
+    }
+
+    pub(crate) fn includes(
+        &self,
+        role: LabRole,
+        policy: &kvalah_governor::Policy,
+    ) -> io::Result<()> {
+        if self.roles.contains(&role) && self.policy == digest(&serde_json::to_vec(policy)?) {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+}
+
+fn new_active(
+    host: &Directory,
+    scope: &str,
+    permission: &str,
+    base: kvalah_governor::Policy,
+) -> io::Result<Option<ActiveConsent>> {
+    if permission == scope {
+        return Ok(None);
+    }
+    let (name, list) = permission.split_once(":active:").ok_or_else(denied)?;
+    if name != scope || list.len() > 60 {
+        return Err(denied());
+    }
+    let roles = list
+        .split(',')
+        .map(|role| match role {
+            "preflight" => Ok(LabRole::Preflight),
+            "score" => Ok(LabRole::Score),
+            "read" => Ok(LabRole::Read),
+            "write" => Ok(LabRole::Write),
+            _ => Err(denied()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    // The explicit policy revision comes from the existing device authority.
+    let policy = super::limits::read(host, base)?;
+    if policy.revision == 0 || policy.cpu_target_pct > 25 || policy.gpu_target_pct > 25 {
+        return Err(denied());
+    }
+    let consent = ActiveConsent {
+        policy: digest(&serde_json::to_vec(&policy)?),
+        roles,
+    };
+    if !consent.valid(scope) {
+        return Err(denied());
+    }
+    Ok(Some(consent))
 }
 
 fn time() -> io::Result<u64> {
@@ -82,6 +171,7 @@ pub(crate) fn enroll(
     config: &str,
     scope: &str,
     args: &[std::ffi::OsString],
+    base: kvalah_governor::Policy,
 ) -> io::Result<()> {
     let [grant, identity, permission, seconds] = args else {
         return Err(denied());
@@ -94,16 +184,14 @@ pub(crate) fn enroll(
     let (profile, host, binding) = roots(path)?;
     active(&profile, &host)?;
     let local = digest(&read(&profile, "leaf.der", 16384)?);
-    if grant.to_str() != Some(config)
-        || identity.to_str() != Some(&local)
-        || permission.to_str() != Some(scope)
-    {
+    if grant.to_str() != Some(config) || identity.to_str() != Some(&local) {
         return Err(denied());
     }
+    let coexist = new_active(&host, scope, permission.to_str().ok_or_else(denied)?, base)?;
     let issued = time()?;
     let generation = getrandom::u64().map_err(|_| denied())?.max(1);
     let permit = Consent {
-        version: 2,
+        version: if coexist.is_some() { 3 } else { 2 },
         binding: digest(&binding),
         config: config.into(),
         identity: local,
@@ -111,6 +199,7 @@ pub(crate) fn enroll(
         generation,
         issued,
         expires: issued.checked_add(ttl).ok_or_else(denied)?,
+        active: coexist,
     };
     // Require a pre-existing, readable ledger. Never use a fresh profile to reset it.
     super::load(&host)?;
@@ -129,6 +218,7 @@ pub(crate) fn enroll(
 pub(crate) struct Session {
     pub generation: u64,
     pub expires: u64,
+    pub active: Option<ActiveConsent>,
 }
 
 /// Stop needs proof of local ownership and the same exact target. Expiry and
@@ -136,8 +226,10 @@ pub(crate) struct Session {
 pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::Result<Session> {
     let (profile, host, binding) = roots(path)?;
     let p: Consent = serde_json::from_slice(&read(&profile, SESSION, 2048)?)?;
-    if p.version != 2
-        || p.generation == 0
+    if !match &p.active {
+        None => p.version == 2,
+        Some(active) => p.version == 3 && active.valid(scope),
+    } || p.generation == 0
         || p.scope != scope
         || p.config != config
         || p.binding != digest(&binding)
@@ -156,5 +248,6 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
     Ok(Session {
         generation: p.generation,
         expires: p.expires,
+        active: p.active,
     })
 }

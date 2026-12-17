@@ -29,3 +29,36 @@ An interrupted in-process cache transfer remains protected. The --cache-reconcil
 For the page experiment bind the donor table with layout.py bind and preserve the key-to-digest manifest. The evaluation container receives only the recipient, the frozen reader, held-out token IDs without labels, and a pinned digest index. There is no table in this packet. Stage source rows in the coordinator's private content store. Pass frames.mjs the absolute Desktop path, profile, Desktop SHA-256, memory.json digest and private route.json digest. The route pins the client executable, coordinator identity directory and enrolled storage nodes. A fresh receive directory prevents a staged upload from satisfying a download. Each request selects the longest matching suffix. Only digest keys go on the wire. Check one signed reply per sequence, the delivered bytes and order, then the signed digest of the page actually consumed by the model. Use receipts.mjs check with the transcript, separately trusted peer pin and received store. The signed device frames prove origin within the session. Check the resulting four logits separately against the locked local memory trace for every question.
 
 Compare score-local with score-three and score-four. A two-node score-phone diagnostic and the deliberate midpoint outage in score-drop are separate tests. Count distinct keys, distinct content objects and actual bytes separately. The host TTFT clock starts before lookup and ends when the host receives the signed result of a one-token constrained answer. It includes waiting for duty-cycle admission. Report setup and whole-session throughput separately. Do not interpret this as free-text decoding speed or a fraction of knowledge transferred.
+
+## MT01.1 session controls
+
+Use the laboratory feature only in newly enrolled profiles. An unchanged consent
+keeps the existing idle requirement. An operator can explicitly authorize
+selected MT01 roles in the consent scope, for example
+`mt01-cache:active:preflight,read,write` or
+`mt01-score-phone:active:preflight,score,read,write`. The latter authorizes
+scoring, authorized downloads, and optional uploads in that one profile.
+Preflight permission alone cannot authorize a fragment read, write, or a score.
+Training and unrelated profiles still require their own original policies.
+
+For a new broker configuration set `route_sha256` in the one-use memory recipe
+before granting consent. The Windows Desktop verifies the route digest and
+enrollment before the Node broker starts transferring. The broker stops when
+the checked consent changes, expires, or is revoked. Set
+`verified_cache_rows` to a bounded number from 0 to 512 per connection.
+Each hit refers to the first signed delivery on that connection. A new
+connection begins with an empty in-process cache. With `seed_policy` set to
+`already_placed`, the broker reads from the approved stores without sending
+a copy of the bank first. A missing fragment fails closed.
+
+A QA `score-drop` route can set `s21_failover` to `replica` or `none`.
+The optional `s21_test_drop_at` is a zero-based question index. It asks the
+local test client to close its own TLS connection after receiving half of one
+uncached fragment and before saving the object. Use a fresh receive directory.
+Check the interruption and page journals. A transport failure can select an
+already authorized replica. Signature and integrity failures remain errors.
+
+The Android app starts a finite data transfer service only from local consent.
+The notification and activity expose Stop. The service records its last outcome
+in app-private storage and Android can restrict or stop it. A run with the
+screen on cannot establish successful operation with the screen locked.

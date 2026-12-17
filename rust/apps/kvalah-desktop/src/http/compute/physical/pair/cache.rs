@@ -1,6 +1,10 @@
 //! In-process MT01 storage lease. No CUDA work, no shell dispatch.
 use super::*;
-use crate::ownership::{Lease, lab};
+use crate::ownership::{
+    Lease,
+    lab::{self, LabRole},
+};
+use kvalah_memory_lab::StorageAction;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,13 +68,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Err(invalid());
     }
     if mode == "--cache-consent" {
-        return lab::enroll(path, &digest, SCOPE, args);
+        return lab::enroll(path, &digest, SCOPE, args, host::platform_default_policy());
     }
     if mode != "--cache-run" || !args.is_empty() {
         return Err(invalid());
     }
     let session = lab::check(path, &digest, SCOPE, false)?;
     let mut monitor = Monitor::new(path, &req.uuid, true)?;
+    monitor.coexist = crate::http::compute::physical::coexist::Runtime::new(&session, &digest)?;
     let policy = monitor.governor.policy();
     if policy.cpu_target_pct > 25
         || policy.gpu_target_pct > 25
@@ -78,24 +83,41 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     {
         return Err(invalid());
     }
-    let mut checked = None::<Instant>;
+    let mut checked = [None::<Instant>; 3];
     let started = Instant::now();
-    let mut guard = || {
-        let current = lab::check(path, &digest, SCOPE, false)?;
+    let mut guard = |action| {
+        let role = match action {
+            StorageAction::Setup => LabRole::Preflight,
+            StorageAction::Read => LabRole::Read,
+            StorageAction::Write => LabRole::Write,
+        };
+        let authority = std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").ok_or_else(invalid)?;
         if started.elapsed() >= Duration::from_secs(890)
-            || current.expires != session.expires
-            || current.generation != session.generation
-            || lab::digest(&required(&dir, "cache.json")?) != digest
+            || path.join("revoked").try_exists()?
+            || Path::new(&authority).join("revoked").try_exists()?
         {
             return Err(invalid());
         }
-        if checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
-            monitor.check(false)?;
-            checked = Some(Instant::now());
+        let slot = match action {
+            StorageAction::Setup => 0,
+            StorageAction::Read => 1,
+            StorageAction::Write => 2,
+        };
+        if checked[slot].is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
+            let current = lab::check(path, &digest, SCOPE, false)?;
+            if current.expires != session.expires
+                || current.generation != session.generation
+                || current.active != session.active
+                || lab::digest(&required(&dir, "cache.json")?) != digest
+            {
+                return Err(invalid());
+            }
+            monitor.cache_gate(role)?;
+            checked[slot] = Some(Instant::now());
         }
         Ok(())
     };
-    guard()?;
+    guard(StorageAction::Setup)?;
     dir.create("consumed", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)?;
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
@@ -113,7 +135,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     // its sockets and store on either result before the meter is stopped.
     lease.quiesced()?;
     result?;
-    guard()?;
+    guard(StorageAction::Setup)?;
     dir.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
 }

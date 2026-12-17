@@ -45,6 +45,7 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
     shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
   });
   const closed = once(processResult, "close");
+  closed.catch(() => {});
   let output = "";
   const timer = setTimeout(() => processResult.kill(), 10_000);
   try {
@@ -80,6 +81,10 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
   return { validate, generation: proof.generation };
 }
 
+class PeerEnded extends Error {
+  constructor(kind) { super("MT01 peer connection ended"); this.kind = kind; }
+}
+
 function channel(conf,peer,dir,name,validate,cacheLimit) {
   validate();
   const run=randomBytes(8).toString("hex");
@@ -95,21 +100,39 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
   // Keep the rejection observed even if the caller is waiting on stdout.
   end.catch(() => {});
   const cache = new VerifiedRows(cacheLimit);
+  const faultJournal = join(dir,name+"-interruption.ndjson");
+  let interrupted = false;
+  proc.stdin.on("error", () => {});
   async function receive(){
     const line=await lines.next();
     check(!line.done&&line.value.length<8192,"closed "+name);
     const v=JSON.parse(line.value);
+    if (v.test_partial !== undefined) {
+      check(v.test_partial === 1536 && /^[0-9a-f]{64}$/.test(v.id) &&
+        Number.isSafeInteger(v.seq) && v.seq === entries.length-1 &&
+        !existsSync(join(rx,v.id)), "partial body must never enter the receive store");
+      appendFileSync(faultJournal,line.value+"\n");
+      return receive();
+    }
+    if (v.peer_ended !== undefined) {
+      check(["UnexpectedEof","ConnectionReset","ConnectionAborted","BrokenPipe",
+        "TimedOut","WouldBlock"].includes(v.peer_ended), "unknown transport failure");
+      appendFileSync(faultJournal,line.value+"\n");
+      interrupted = true;
+      throw new PeerEnded(v.peer_ended);
+    }
     appendFileSync(file,line.value+"\n");entries.push(v);
     return v;
   }
-  async function batch(kind,ids){
+  async function batch(kind,ids, fault = false){
     const result=[];
     for(let i=0;i<ids.length;i+=16){
       const chunk=ids.slice(i,i+16);
       const start=entries.length-1;
       validate();
       await new Promise((resolve, reject) => proc.stdin.write(
-        kind+" "+chunk.join(" ")+"\n", error => error ? reject(error) : resolve(),
+        (fault ? "test-short-read" : kind)+" "+chunk.join(" ")+"\n",
+        error => error ? reject(error) : resolve(),
       ));
       for(const [j,id] of chunk.entries()){
         const p=await receive();
@@ -135,7 +158,7 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
         check(stored.every(p=>p.status===2),"new object");
       }
     },
-    async get(ids){
+    async get(ids, inject = false){
       validate();
       const found = new Map();
       const missing = [];
@@ -145,6 +168,11 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
         else missing.push(id);
       }
       const receivedAt = now();
+      if (inject) {
+        check(missing.length > 0, "interruption needs a real uncached read");
+        await batch("G", [missing[0]], true);
+        throw new Error("short-read probe unexpectedly succeeded");
+      }
       const reads = await batch("G", missing);
       const wire_us = us(receivedAt);
       check(reads.every(p=>p.status===1&&["stored","existing"].includes(p.body)),"miss");
@@ -168,6 +196,13 @@ function channel(conf,peer,dir,name,validate,cacheLimit) {
       const stats=checkTranscript(entries,peer.pin,rx);
       write(join(dir,name+"-checked.json"),JSON.stringify(stats),{flag:"wx"});
     },
+    async drainInterrupted(){
+      check(interrupted, "unexplained peer termination");
+      cache.clear();
+      proc.stdin.destroy();
+      const [exit] = await end;
+      check(exit !== 0, "interrupted client falsely reported success");
+    },
     abort(){cache.clear();proc.stdin.destroy();if(proc.exitCode===null)proc.kill();}
   };
 }
@@ -181,6 +216,13 @@ export async function begin(profile,packet,routePin,authority = null) {
   const cacheLimit = config.verified_cache_rows ?? 0;
   const seedPolicy = config.seed_policy ?? "populate";
   const clientDigest = config.client_sha256 ?? appPin;
+  const failover = config.s21_failover ?? "planned";
+  const testDrop = config.s21_test_drop_at;
+  check(["planned","replica","none"].includes(failover) &&
+    (failover === "planned" || (authority && mode === "score-drop")) &&
+    (testDrop === undefined || (failover !== "planned" &&
+      Number.isSafeInteger(testDrop) && testDrop >= 0 && testDrop < 128)),
+  "unapproved S21 failure scenario");
   const validate = authority ? authority.validate : () => {};
   check(isAbsolute(config.home) && isAbsolute(config.app) &&
     /^[0-9a-f]{64}$/.test(clientDigest) &&
@@ -195,13 +237,26 @@ export async function begin(profile,packet,routePin,authority = null) {
   const sends={};
   for(const [key,id] of Object.entries(ids)){
     const rank=route(key,mode);
-    for(const node of rank.slice(0,mode==="score-drop"&&rank[0]==="s21"?2:1)){
+    const replica = mode === "score-drop" && rank[0] === "s21" && failover !== "none";
+    for(const node of rank.slice(0,replica?2:1)){
       if(node!=="msi")(sends[node]??=new Set()).add(id);
     }
   }
   const log=join(profile,"route.ndjson");
-  const stop=()=>Object.values(peers).forEach(p=>p.abort());
+  const keepAlive = authority ? setInterval(() => {
+    try { validate(); }
+    catch {
+      clearInterval(keepAlive);
+      for (const peer of Object.values(peers)) peer.abort();
+    }
+  }, 250) : null;
+  keepAlive?.unref();
+  const stop=()=>{
+    if (keepAlive) clearInterval(keepAlive);
+    Object.values(peers).forEach(p=>p.abort());
+  };
   let next=0;
+  let switched = false;
   try {
     const opening=now();
     for(const name of ["rog","mac","s21"].filter(n=>n in sends)){
@@ -212,35 +267,45 @@ export async function begin(profile,packet,routePin,authority = null) {
       await Promise.all(Object.entries(peers).map(([name,node])=>node.seed(sends[name])));
     }
     write(log,JSON.stringify({mode,prepare_us:us(opening),sources:Object.keys(peers),
-      ...(authority ? {generation:authority.generation,cache_rows_per_peer:cacheLimit,seed_policy:seedPolicy} : {})})+"\n",{flag:"wx"});
+      ...(authority ? {generation:authority.generation,cache_rows_per_peer:cacheLimit,
+        seed_policy:seedPolicy,s21_failover:failover} : {})})+"\n",{flag:"wx"});
     return {
       async supply(i){
         validate();
         check(i===next++&&i<128,"row order");
-        if(i===64&&mode==="score-drop"){
+        if(i===64&&mode==="score-drop"&&failover==="planned"){
           await peers.s21.close();delete peers.s21;
         }
         const start=now();
-        const requests=new Map(),remote={};
-        const refs=[];
+        const remote={};
+        const needs=[];
+        const assignments = () => {
+          const groups = new Map();
+          const refs = [];
+          for (const {rank,id} of needs) {
+            const substitute = mode === "score-drop" && rank[0] === "s21" &&
+              ((failover === "planned" && i >= 64) || switched);
+            const node = substitute ? rank[1] : rank[0];
+            if (!groups.has(node)) groups.set(node,new Set());
+            groups.get(node).add(id);
+            refs.push(node+id);
+          }
+          return {groups,refs};
+        };
         for(const group of rows[i].query){
           const key=group.find(k=>Object.hasOwn(ids,k));
           if(!key)continue;
           const rank=route(key,mode);
-          const node=mode==="score-drop"&&i>=64&&rank[0]==="s21"?rank[1]:rank[0];
-          const id=ids[key];
-          if(!requests.has(node))requests.set(node,new Set());
-          requests.get(node).add(id);
-          refs.push(node+id);
+          needs.push({rank,id:ids[key]});
         }
         const pages=new Map(), provenance={}, groups={};
-        await Promise.all(Array.from(requests,async([node,unique])=>{
+        async function fetch([node,unique], inject = false) {
           const keys=Array.from(unique);
           if (node === "msi") {
             for (const id of keys) pages.set(node+id,body(join(config.home,"fragments"),id));
             remote[node] = keys.length;
           } else {
-            const batch = await peers[node].get(keys);
+            const batch = await peers[node].get(keys, inject);
             keys.forEach((id,i)=>pages.set(node+id,batch.items[i].data));
             remote[node] = batch.items.filter(item=>!item.cached).length;
             groups[node] = {wire_us:batch.wire_us, local_verify_us:batch.local_verify_us};
@@ -249,9 +314,29 @@ export async function begin(profile,packet,routePin,authority = null) {
               return {id,run,sequence,cached};
             });
           }
-        }));
+        }
+        let request = assignments();
+        if (i === testDrop) check(request.groups.has("s21"), "no phone read at the chosen input");
+        const attempt = await Promise.allSettled(Array.from(request.groups,
+          item=>fetch(item, item[0]==="s21" && i===testDrop)));
+        const failed = attempt.flatMap((result,index)=>result.status==="rejected"
+          ? [{peer:Array.from(request.groups.keys())[index],error:result.reason}] : []);
+        if (failed.length > 0) {
+          check(failed.length === 1 && failed[0].peer === "s21" &&
+            failed[0].error instanceof PeerEnded && failover !== "planned", "page input not verified");
+          validate();
+          await peers.s21.drainInterrupted();
+          delete peers.s21;
+          const failure = {i,peer:"s21",kind:failed[0].error.kind,replica:failover==="replica"};
+          appendFileSync(join(profile,"failover.ndjson"),JSON.stringify(failure)+"\n");
+          check(failover==="replica","no authorized replica");
+          switched = true;
+          request = assignments();
+          await Promise.all(Array.from(request.groups,([node,ids])=>fetch([node,
+            new Set(Array.from(ids).filter(id=>!pages.has(node+id)))])));
+        }
         validate();
-        const blob=Buffer.concat(refs.map(ref=>pages.get(ref)));
+        const blob=Buffer.concat(request.refs.map(ref=>pages.get(ref)));
         write(join(root,"page-"+i),blob,{flag:"wx"});
         const item={i,remote,bytes:blob.length,row_digest:sha(blob),lookup_us:us(start),
           ...(authority ? {groups,provenance} : {})};

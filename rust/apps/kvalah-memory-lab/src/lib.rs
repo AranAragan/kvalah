@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 mod identity;
 use identity::Identity;
-use kvalah_transport::duplex::Pair;
+use kvalah_transport::duplex::{Pair, poll_io};
 use ring::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
@@ -139,14 +139,54 @@ fn header(data: &[u8; 74], seq: u32, context: &Hash) -> io::Result<(u8, Hash)> {
     )?;
     Ok((op, id))
 }
+#[derive(Clone, Copy)]
+pub enum StorageAction {
+    Setup,
+    Read,
+    Write,
+}
+
+struct StorageLink<'a, G> {
+    pair: Pair,
+    guard: &'a mut G,
+    action: StorageAction,
+}
+
+impl<G: FnMut(StorageAction) -> io::Result<()>> Read for StorageLink<'_, G> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(180),
+            || self.pair.read(bytes),
+        )
+    }
+}
+
+impl<G: FnMut(StorageAction) -> io::Result<()>> Write for StorageLink<'_, G> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(15),
+            || self.pair.write(bytes),
+        )
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        poll_io(
+            &mut || (self.guard)(self.action),
+            Instant::now() + Duration::from_secs(15),
+            || self.pair.flush(),
+        )
+    }
+}
+
 fn serve(
-    mut link: Pair,
+    mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
     me: Identity,
     context: Hash,
     mut store: Store,
-    guard: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    guard()?;
+    (link.guard)(StorageAction::Setup)?;
     link.write_all(&(me.cert.len() as u16).to_be_bytes())?;
     link.write_all(&me.cert)?;
     link.flush()?;
@@ -155,7 +195,12 @@ fn serve(
     for seq in 0..OPS {
         let q = receive::<74>(&mut link)?;
         let (op, id) = header(&q, seq, &context)?;
-        guard()?;
+        link.action = match op {
+            b'H' | b'G' => StorageAction::Read,
+            b'P' => StorageAction::Write,
+            _ => StorageAction::Setup,
+        };
+        (link.guard)(link.action)?;
         let mut reply = None;
         let status = match op {
             b'H' => u8::from(store.get(&id)?.is_some()),
@@ -166,7 +211,7 @@ fn serve(
             }
             b'P' => {
                 let data = receive::<LEN>(&mut link)?;
-                guard()?;
+                (link.guard)(link.action)?;
                 let new = store.put(&id, &data)?;
                 written += usize::from(new);
                 1 + u8::from(new)
@@ -175,19 +220,26 @@ fn serve(
         };
         let sig = me
             .signer
-            .sign(&SystemRandom::new(), &signed(&link.binding(), &q, status))
+            .sign(
+                &SystemRandom::new(),
+                &signed(&link.pair.binding(), &q, status),
+            )
             .map_err(|_| bad())?;
-        link.write_all(&[status, sig.as_ref().len() as u8])?;
-        link.write_all(sig.as_ref())?;
-        if let Some(b) = reply {
-            link.write_all(&b)?;
-        }
+        // Construct one bounded record rather than flushing status, signature
+        // and body as separate small writes.
+        let data = reply.as_deref().unwrap_or_default();
+        let mut response = Vec::with_capacity(2 + sig.as_ref().len() + data.len());
+        response.extend_from_slice(&[status, sig.as_ref().len() as u8]);
+        response.extend_from_slice(sig.as_ref());
+        response.extend_from_slice(data);
+        link.write_all(&response)?;
         link.flush()?;
+        link.action = StorageAction::Setup;
         if seq % 32 == 0 || op == b'X' {
             println!(
                 "{}",
                 json!({"operations":seq+1,"written":written,"served":served,
-                "cache_rows":store.count,"tls":link.traffic(),"end":op==b'X'})
+                "cache_rows":store.count,"tls":link.pair.traffic(),"end":op==b'X'})
             );
         }
         if op == b'X' {
@@ -233,6 +285,36 @@ mod window_tests {
         assert!(window(command("H", 1).trim_end(), 0).is_err());
     }
 }
+#[derive(Debug)]
+struct PeerEnded(io::ErrorKind);
+
+impl std::fmt::Display for PeerEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+impl std::error::Error for PeerEnded {}
+
+fn peer_io(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock => io::Error::new(error.kind(), PeerEnded(error.kind())),
+        _ => error,
+    }
+}
+
+/// Only failures originating in an established peer read may select a replica.
+pub fn observed_peer_end(error: &io::Error) -> Option<io::ErrorKind> {
+    error
+        .get_ref()?
+        .downcast_ref::<PeerEnded>()
+        .map(|failure| failure.0)
+}
+
 fn client(
     mut link: Pair,
     pin: &str,
@@ -258,7 +340,15 @@ fn client(
     while first < OPS {
         let mut line = String::new();
         stdin.by_ref().take(1050).read_line(&mut line)?;
+        // A local QA-only command sends an ordinary G request. The receiver
+        // closes its own connection after a partial body, before any write.
+        let (fault, line) = if let Some(value) = line.strip_prefix("test-short-read ") {
+            (true, format!("G {value}"))
+        } else {
+            (false, line)
+        };
         let (op, ids) = window(&line, first)?;
+        check(!fault || ids.len() == 1)?;
         let mut commands = Vec::with_capacity(ids.len());
         let mut bytes = Vec::with_capacity(ids.len() * (LEN + 74));
         let t = Instant::now();
@@ -274,14 +364,23 @@ fn client(
         link.write_all(&bytes)?;
         link.flush()?;
         for (seq, q, id) in commands {
-            let [status, sig_len] = receive(&mut link)?;
+            let [status, sig_len] = receive(&mut link).map_err(peer_io)?;
             check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
             let mut sig = vec![0; sig_len as usize];
-            link.read_exact(&mut sig)?;
+            link.read_exact(&mut sig).map_err(peer_io)?;
             peer.verify(&signed(&link.binding(), &q, status), &sig)
                 .map_err(|_| bad())?;
             let body = if status == 1 && op == "G" {
-                let b = receive::<LEN>(&mut link)?;
+                if fault {
+                    let partial = receive::<{ LEN / 2 }>(&mut link).map_err(peer_io)?;
+                    println!(
+                        "{}",
+                        json!({"test_partial":partial.len(),"seq":seq,
+                        "id":hex(id),"tls":link.traffic()})
+                    );
+                    return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
+                }
+                let b = receive::<LEN>(&mut link).map_err(peer_io)?;
                 vector(&b, id)?;
                 if received.put(id, &b)? {
                     "stored"
@@ -313,21 +412,31 @@ pub fn storage(
     rendezvous: bool,
     pin: &str,
     protocol: &str,
-    guard: &mut impl FnMut() -> io::Result<()>,
+    guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
-    guard()?;
+    guard(StorageAction::Setup)?;
     let context = parse_id(protocol)?;
     let me = Identity::load(false)?;
     let store = Store::open("fragments".into())?;
-    let pair = Pair::open(
+    let pair = Pair::open_polled(
         endpoint,
         Some(peer),
         rendezvous,
         me.cert.clone(),
         me.key.to_vec(),
         pin,
+        &mut || guard(StorageAction::Setup),
     )?;
-    serve(pair, me, context, store, guard)
+    serve(
+        StorageLink {
+            pair,
+            guard,
+            action: StorageAction::Setup,
+        },
+        me,
+        context,
+        store,
+    )
 }
 
 pub fn cli() -> io::Result<()> {
@@ -385,17 +494,36 @@ pub fn cli() -> io::Result<()> {
         }
     });
     let store = Store::open("fragments".into())?;
-    let pair = Pair::open(
-        endpoint,
-        worker,
-        false,
-        me.cert.clone(),
-        me.key.to_vec(),
-        pin,
-    )?;
     if worker.is_some() {
-        serve(pair, me, context, store, &mut || Ok(()))
+        let mut no_op = |_| Ok(());
+        let pair = Pair::open_polled(
+            endpoint,
+            worker,
+            false,
+            me.cert.clone(),
+            me.key.to_vec(),
+            pin,
+            &mut || Ok(()),
+        )?;
+        serve(
+            StorageLink {
+                pair,
+                guard: &mut no_op,
+                action: StorageAction::Setup,
+            },
+            me,
+            context,
+            store,
+        )
     } else {
+        let pair = Pair::open(
+            endpoint,
+            worker,
+            false,
+            me.cert.clone(),
+            me.key.to_vec(),
+            pin,
+        )?;
         // Downloaded bytes never come from the source staging directory.
         // A delivery gets a fresh directory even when a previous run succeeded.
         let [run] = tail else {
