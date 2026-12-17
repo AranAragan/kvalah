@@ -297,7 +297,13 @@ async fn main() -> io::Result<()> {
         #[cfg(all(windows, feature = "memory-transfer-lab"))]
         if matches!(
             mode.to_str(),
-            Some("--memory-consent" | "--memory-owned" | "--memory-run" | "--memory-stop")
+            Some(
+                "--memory-consent"
+                    | "--memory-owned"
+                    | "--memory-run"
+                    | "--memory-stop"
+                    | "--memory-route-authority"
+            )
         ) {
             return http::pair::command(&path, &mode, args.collect());
         }

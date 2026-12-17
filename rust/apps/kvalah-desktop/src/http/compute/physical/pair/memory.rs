@@ -106,6 +106,8 @@ struct Spec {
     sid: String,
     excluded: [PathBuf; 3],
     packet: Packet,
+    #[serde(default)]
+    route_sha256: Option<String>,
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
@@ -137,8 +139,39 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 s.len() == 36 && s.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
             }),
     )?;
+    if let Some(route) = &plan.route_sha256 {
+        check(
+            pin(route)
+                && matches!(
+                    plan.packet.mode.as_str(),
+                    "score-local" | "score-three" | "score-four" | "score-phone" | "score-drop"
+                )
+                && lab::digest(&required(&d, "route.json")?) == *route,
+        )?;
+    }
     if mode == "--memory-consent" {
         return lab::enroll(path, &pinning, &scope, args);
+    }
+    if mode == "--memory-route-authority" {
+        let [route] = args else {
+            return Err(invalid());
+        };
+        check(
+            plan.route_sha256.as_deref() == route.to_str()
+                && plan.route_sha256.is_some()
+                && !path.join("consumed").try_exists()?,
+        )?;
+        let session = lab::check(path, &pinning, &scope, false)?;
+        let authority = required(&d, "memory-consent-v2.json")?;
+        println!(
+            "{}",
+            json!({
+                "generation": session.generation.to_string(),
+                "expires": session.expires,
+                "consent_sha256": lab::digest(&authority),
+            })
+        );
+        return Ok(());
     }
     check(args.is_empty())?;
     let session = lab::check(path, &pinning, &scope, false)?;

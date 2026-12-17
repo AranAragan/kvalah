@@ -1,5 +1,5 @@
 // Local signed supervisor protocol. No control connection to a Worker.
-import {begin,online} from "./stream.mjs";
+import {begin,online,readAuthority} from "./stream.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -23,7 +23,11 @@ const journal=value=>{
   fsyncSync(fd);
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
-const broker=online(mode)?await begin(profile,config.packet,process.argv[6]):null;
+const routePin = process.argv[6];
+const authority = config.route_sha256 !== undefined
+  ? await readAuthority(exe, profile, config.route_sha256, routePin)
+  : null;
+const broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
 let request,row;
 const child=spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
 const done=new Promise((resolve,reject)=>{child.once("error",reject);child.once("exit",resolve)});
