@@ -124,6 +124,54 @@ class Frozen:
         return self.norm(x, w["model.norm.weight"])
 
 
+def parity(model, row):
+    # Test the first training sequence only. Independent GQA expansion, masking,
+    # position rotation and residual path. Never run on holdout inputs.
+    t = row.get("question", row.get("prompt"))
+    primary = model.encode([t])[0].float()
+    ids = t if model.remap is None else [model.remap[i] for i in t]
+    x = model.embed[ids]
+    w, d = model.w, model.dim
+    n = len(t)
+    freq = torch.arange(d//2, device="cuda", dtype=torch.float64)
+    freq = (10000. if d == 128 else 1000000.) ** (-2 * freq/d)
+    r = torch.arange(n, device="cuda")[:, None] * freq
+    c, s = r.cos().bfloat16(), r.sin().bfloat16()
+    mask = torch.ones(n, n, dtype=torch.bool, device="cuda").triu(1)
+
+    def rotate(a):
+        u, v = a.split(d//2, -1)
+        return torch.cat([u*c-v*s, v*c+u*s], -1)
+
+    def norm(a, name):
+        return F.rms_norm(a.float(), (model.d,), eps=1e-6).bfloat16()*w[name+".weight"]
+
+    for i in range(model.n):
+        p = f"model.layers.{i}."
+        a = norm(x, p+"input_layernorm")
+        qkv = []
+        for name in "qkv":
+            key = p + "self_attn." + name + "_proj."
+            y = F.linear(a, w[key+"weight"], w[key+"bias"])
+            qkv.append(y.view(n, -1, d).transpose(0, 1))
+        q, k, v = qkv
+        k = rotate(k).repeat_interleave(model.h//2, 0)
+        v = v.repeat_interleave(model.h//2, 0)
+        scores = (rotate(q).float() @ k.float().transpose(1, 2)) / math.sqrt(d)
+        att = scores.masked_fill(mask, -torch.inf).softmax(-1) @ v.float()
+        x = x + att.transpose(0, 1).reshape(n, -1).bfloat16() @ w[p+"self_attn.o_proj.weight"].T
+        a = norm(x, p+"post_attention_layernorm")
+        gate = F.silu(a @ w[p+"mlp.gate_proj.weight"].T)
+        x = x + (gate * (a @ w[p+"mlp.up_proj.weight"].T)) @ w[p+"mlp.down_proj.weight"].T
+    ref = norm(x, "model.norm").float()
+    diff = primary - ref
+    rel = float(diff.norm()/ref.norm())
+    cos = float(F.cosine_similarity(primary.flatten(), ref.flatten(), dim=0))
+    gap = float((model.head @ diff[-1]).abs().max())
+    require(rel <= 0.05 and cos >= 0.998 and gap <= 0.5)
+    return dict(train_row=0, tokens=n, rel_l2=rel, cosine=cos, max_logit_delta=gap)
+
+
 def table_rows(rows, model):
     accum, support = {}, {}
     for i in range(0, len(rows), 8):
@@ -351,7 +399,8 @@ def run():
             require(time.monotonic() - t < 120)
             time.sleep(0.008)
     deliver(0, dict(torch=str(torch.__version__), cuda=torch.version.cuda, frozen=len(versions),
-                    container=True, capabilities=0, probes=3))
+                    container=True, capabilities=0, probes=3,
+                    reference=parity(model, rows[0]) if mode in ('extract', 'fit') else None))
     for index, record in enumerate(execute(mode, rows, model, inp, out), 1):
         deliver(index, record)
     require(versions == {k: w._version for k, w in model.w.items()})
