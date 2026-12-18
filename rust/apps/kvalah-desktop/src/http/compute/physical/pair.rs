@@ -1,7 +1,15 @@
 //! Operator-enrolled preview. Local configuration is never read from a network frame.
+#[cfg(feature = "memory-transfer-lab")]
+mod cache;
 mod engine02;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod fragment;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod memory;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod short;
 use super::*;
-use crate::ownership::lab;
+use crate::ownership::lab::engine as lab;
 use kvalah_coordinator::paired::{self, Job, Node};
 use kvalah_storage::Directory;
 use kvalah_transport::duplex::Pair;
@@ -277,6 +285,7 @@ impl Node for Local<'_> {
 // reservation, GPU work or pre-authorized result survives a change in enrollment.
 fn await_admission(path: &Path, d: &Directory, cfg: &Enrollment, record: &[u8]) -> io::Result<()> {
     let mut monitor = Monitor::new(path, &cfg.uuid, true)?;
+    monitor.paired_profile = true;
     let start = Instant::now();
     let mut waited = false;
     loop {
@@ -309,7 +318,9 @@ fn await_admission(path: &Path, d: &Directory, cfg: &Enrollment, record: &[u8]) 
         std::thread::sleep(Duration::from_secs(1));
     }
     enabled(path)?;
-    Monitor::new(path, &cfg.uuid, true)?.check(true)?;
+    let mut monitor = Monitor::new(path, &cfg.uuid, true)?;
+    monitor.paired_profile = true;
+    monitor.check(true)?;
     d.replace("admission.json", b"null")
         .map_err(io::Error::other)?;
     Ok(())
@@ -429,11 +440,28 @@ fn cohort(
 }
 
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode.to_str().is_some_and(|m| m.starts_with("--memory-")) {
+        return memory::command(path, mode, &args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode.to_str().is_some_and(|m| m.starts_with("--fragment-")) {
+        return fragment::command(path, mode, &args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if mode.to_str().is_some_and(|m| m.starts_with("--cache-")) {
+        return cache::command(path, mode, &args);
+    }
+    let command = mode.to_str().ok_or_else(invalid)?;
+    if ["--memory-", "--fragment-", "--cache-"]
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+        || (command.starts_with("--engine-") && !cfg!(feature = "lab-engine"))
+    {
+        return Err(invalid());
+    }
     if mode != "--engine-stop" {
         base_enabled(path)?;
-    }
-    if mode.to_str().is_some_and(|s| s.starts_with("--engine-")) && !cfg!(feature = "lab-engine") {
-        return Err(invalid());
     }
     if mode == "--lab-limits" {
         return crate::ownership::limits::configure(

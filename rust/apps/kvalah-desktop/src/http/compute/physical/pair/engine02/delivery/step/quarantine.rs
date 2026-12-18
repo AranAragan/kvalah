@@ -519,6 +519,7 @@ pub(in super::super::super) fn compute(
     let uuid = spec.uuid.clone();
     let admission = (|| -> io::Result<Monitor> {
         let mut monitor = Monitor::new(path, &uuid, true)?;
+        monitor.paired_profile = true;
         let own = path.to_path_buf();
         let policy = monitor.governor.policy();
         check(

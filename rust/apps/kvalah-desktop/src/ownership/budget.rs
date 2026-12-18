@@ -13,7 +13,7 @@ use std::{
 
 const FILE: &str = "compute-budget-v1.json";
 const LIMIT: usize = 65536;
-fn local_day(at: u64) -> io::Result<u32> {
+pub(super) fn local_day(at: u64) -> io::Result<u32> {
     kvalah_platform::calendar::local(at)
         .map(|v| v.0)
         .ok_or_else(|| io::Error::other("local calendar unavailable"))
@@ -125,6 +125,20 @@ impl State {
         }
         Ok(())
     }
+}
+
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(super) fn settle_cache(dir: &Directory, generation: u64) -> io::Result<()> {
+    transaction(dir, |s| match s.pending {
+        Some((g, _)) if g == generation && s.settled < generation => {
+            s.finish(generation, None, now()?)
+        }
+        None if s.settled == generation => Ok(()),
+        _ => Err(io::Error::other("cache accounting generation mismatch")),
+    })
 }
 
 pub(super) fn check_free(dir: &Directory, generation: u64) -> io::Result<()> {

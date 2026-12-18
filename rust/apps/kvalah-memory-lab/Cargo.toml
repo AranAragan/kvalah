@@ -1,0 +1,19 @@
+[package]
+name = "kvalah-memory-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+kvalah-transport = { path = "../../crates/kvalah-transport" }
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize = "1"
+x509-parser = { version = "0.18", features = ["verify"] }
+
+[lints]
+workspace = true

@@ -9,7 +9,7 @@ const output = process.argv[2];
 if (!output) throw Error('expected output path');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(),'kvalah-fallback-test-'));
 process.env.KVALAH_TEST_ROOT = profile;
-process.env.KVALAH_SMOKE_TEST = '1';
+process.env.KVALAH_SMOKE_TEST = 'fallback';
 app.disableHardwareAcceleration();
 let finished = false;
 const timer = setTimeout(() => { console.error('desktop did not become usable'); app.exit(1); }, 45000);

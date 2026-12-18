@@ -134,8 +134,32 @@ jobs:
       - name: Locked Rust workspace tests
         run: |
           # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
-          (cd rust && cargo test --workspace --locked -- --include-ignored) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          # The ignored real-vector check uses a local private fixture and is run separately.
+          (cd rust && cargo test --workspace --locked -- --include-ignored --skip tests::real_fragment_retry_and_corruption) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
+      - name: MT01 laboratory feature contracts
+        run: |
+          set -o pipefail
+          (cd rust && cargo clippy --locked --all-targets -p kvalah-desktop -p kvalah-memory-lab --features kvalah-desktop/memory-transfer-lab -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/mt01-clippy.log"
+          (cd rust && cargo test --locked -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-desktop.log"
+          (cd rust && cargo build --locked --release -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-release.log"
+          node --test scripts/lab/memory-transfer/verified-rows.test.mjs scripts/lab/memory-transfer/full-run-gate.test.mjs | tee "$RUST01_EVIDENCE/mt01-cache.log"
+          python -I -B scripts/lab/memory-transfer/test_outcome.py 2>&1 | tee "$RUST01_EVIDENCE/mt01-outcome.log"
+      - name: Combined Desktop laboratory feature contracts
+        run: |
+          set -o pipefail
+          (cd rust && cargo clippy --locked --all-targets -p kvalah-desktop -p kvalah-transport --features kvalah-desktop/lab-engine,kvalah-desktop/memory-transfer-lab -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/combined-lab-clippy.log"
+          (cd rust && cargo test --locked -p kvalah-desktop -p kvalah-transport --features kvalah-desktop/lab-engine,kvalah-desktop/memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/combined-lab-tests.log"
+      - name: Desktop consent isolation in each build
+        if: runner.os == 'Windows'
+        run: |
+          set -o pipefail
+          cd rust
+          for features in none lab-engine memory-transfer-lab; do
+            flags=(--no-default-features)
+            if [[ "$features" != none ]]; then flags+=(--features "$features"); fi
+            cargo test --locked -p kvalah-desktop "${flags[@]}" --test lab_feature_authority 2>&1 | tee "$RUST01_EVIDENCE/lab-features-$features.log"
+          done
       - name: Node and Rust fixture replay
         env:
           CTL: ${{ matrix.binary }}

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+from directory_fixture import directory_link
 from protocol import Client, file_sha256, fixture_environment, result_without_elapsed
 
 OPERATIONS = ["search", "outline", "symbols", "references", "deps", "hash", "stats", "todo"]
@@ -120,20 +121,13 @@ def security_and_limits(binary, native, legacy, root, outside):
     (root / "bad-utf.txt").write_bytes(b"\xffbroken")
     os.link(outside / "outside.txt", root / "hard-link.txt")
     link = root / "directory-link"
-    if os.name == "nt":
-        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        command = "$ErrorActionPreference='Stop'\nNew-Item -ItemType Junction -Path $env:KVALAH_TEST_LINK -Target $env:KVALAH_TEST_TARGET | Out-Null"
-        env = dict(os.environ, KVALAH_TEST_LINK=str(link), KVALAH_TEST_TARGET=str(outside))
-        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
-                       check=True, env=env, capture_output=True, timeout=15)
-    else:
-        link.symlink_to(outside, target_is_directory=True)
+    if os.name != "nt":
         (root / "file-link.txt").symlink_to(outside / "outside.txt")
 
     (root / "huge.txt").touch()
     with (root / "huge.txt").open("r+b") as file:
         file.truncate(50_000_001)
-    try:
+    with directory_link(link, outside) as setup:
         alias_env = fixture_environment(outside.parent / "root-alias", native=True)
         for root_arg in (str(link), str(link) + os.sep):
             outcome = subprocess.run([str(binary), "--workspace", root_arg],
@@ -169,16 +163,11 @@ def security_and_limits(binary, native, legacy, root, outside):
             oracle_denials = len(oracle_paths)
             rendered = legacy.operation(op="search",pattern="lab-fixture-value")
             assert rendered["totalMatches"] > 0 and SEALED not in json.dumps(rendered), rendered
-        return {"path_denials":len(expected), "link_kind":"junction" if os.name == "nt" else "symlink",
-                "hardlink":True, "oversize_bytes":50_000_001, "outside_unchanged":True,
-                "root_alias_denials":2,
-                "node_common_path_denials":oracle_denials}
-    finally:
-        if os.name == "nt":
-            os.rmdir(link)  # remove the junction itself, not its target
-        else:
-            link.unlink()
-        assert (outside / "outside.txt").read_text(encoding="utf-8") == OUTSIDE
+    assert (outside / "outside.txt").read_text(encoding="utf-8") == OUTSIDE
+    return {"path_denials":len(expected), "link_kind":"junction" if os.name == "nt" else "symlink",
+            "hardlink":True, "oversize_bytes":50_000_001, "outside_unchanged":True,
+            "root_alias_denials":2, "link_setup_ms":setup,
+            "node_common_path_denials":oracle_denials}
 
 
 def bad_input(native, node):
