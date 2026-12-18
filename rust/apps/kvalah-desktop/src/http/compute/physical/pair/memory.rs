@@ -662,6 +662,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         require_clear_duty(&root)?;
     }
 
+    if protected {
+        short::require_cuda_bind(&plan.packet.root, &plan.packet.mode)?;
+    }
+
     let python = kvalah_platform::interpreter(&plan.python)?;
     check(lab::digest(&fs::read(&python)?) == PYTHON)?;
     let guard = monitor.memory_guard.as_ref().ok_or_else(invalid)?;

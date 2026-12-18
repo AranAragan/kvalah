@@ -7,6 +7,7 @@ mod short_broker;
 pub use fragment::{ReadGrant, ReadSequence, SingleFragment};
 #[cfg(windows)]
 pub use short_broker::{BrokerRequest, PeerProof, verify_page_proof};
+pub mod short_campaign;
 pub mod short_pages;
 #[cfg(windows)]
 pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
