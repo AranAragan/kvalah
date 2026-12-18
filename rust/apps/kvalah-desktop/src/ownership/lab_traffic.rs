@@ -235,6 +235,26 @@ mod tests {
     }
 
     #[test]
+    fn read_only_preflight_respects_pending_and_settled_bytes() -> io::Result<()> {
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let root = Directory::open(temp.path()).map_err(io::Error::other)?;
+        reserve_exact(&root, 10, &[("pending", 6)])?;
+        let before = root.read(FILE, LIMIT as u64).map_err(io::Error::other)?;
+        assert!(check_available(&root, "next", 10, 5).is_err());
+        assert!(check_available(&root, "pending", 10, 1).is_err());
+        check_available(&root, "next", 10, 4)?;
+        assert_eq!(
+            root.read(FILE, LIMIT as u64).map_err(io::Error::other)?,
+            before
+        );
+        finish(&root, "pending", 2)?;
+        check_available(&root, "next", 10, 8)?;
+        assert!(check_available(&root, "next", 10, 9).is_err());
+        reserve_exact(&root, 10, &[("next", 8)])?;
+        Ok(())
+    }
+
+    #[test]
     fn restart_observes_reservation_without_a_final_message() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let open = || Directory::open(temp.path()).map_err(io::Error::other);

@@ -32,10 +32,35 @@ class Process(c.Structure):
     _fields_ = [("proc", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
 
 
+class BasicLimits(c.Structure):
+    _fields_ = [("process_time", c.c_int64), ("job_time", c.c_int64), ("flags", w.DWORD),
+                ("working_low", c.c_size_t), ("working_high", c.c_size_t), ("active", w.DWORD),
+                ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD)]
+
+
+class Limits(c.Structure):
+    _fields_ = [("basic", BasicLimits), ("io", c.c_uint64 * 6), ("memory", c.c_size_t * 4)]
+
+
+class Accounting(c.Structure):
+    _fields_ = [("times", c.c_int64 * 4), ("faults", w.DWORD), ("total", w.DWORD),
+                ("active", w.DWORD), ("terminated", w.DWORD)]
+
+
 kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.CloseHandle.argtypes = [w.HANDLE]
 kernel.LocalFree.argtypes = [w.LPVOID]
 kernel.DeleteProcThreadAttributeList.argtypes = [w.LPVOID]
+kernel.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
+kernel.CreateJobObjectW.restype = w.HANDLE
+kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD]
+kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+kernel.QueryInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPVOID]
+kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+kernel.GetProcessTimes.argtypes = [w.HANDLE]+[c.POINTER(w.FILETIME)]*4
+kernel.ResumeThread.argtypes = [w.HANDLE]
+kernel.ResumeThread.restype = w.DWORD
+kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
 
 
 def require(ok):
@@ -43,11 +68,14 @@ def require(ok):
         raise OSError("isolated launch refused")
 
 
-def launch(sid, exe, args, dest, role, start):
+def launch(sid, exe, args, dest, role, start, short):
     n = c.c_size_t()
     kernel.InitializeProcThreadAttributeList(None, 2, 0, c.byref(n))
     require(0 < n.value < 65536)
     memory = c.create_string_buffer(n.value)
+    job = None
+    handle = None
+    suspended = False
     require(kernel.InitializeProcThreadAttributeList(memory, 2, 0, c.byref(n)))
     try:
         # SECURITY_CAPABILITIES and CHILD_PROCESS_POLICY (restricted).
@@ -74,11 +102,40 @@ def launch(sid, exe, args, dest, role, start):
                                               sorted(fields.items(), key=lambda x: x[0].lower())))
         command = c.create_unicode_buffer(subprocess.list2cmdline(
             [str(exe), "-I", "-B", "-S", "-c", *args]))
-        require(kernel.CreateProcessW(str(exe), command, None, None, False, 0x00080400,
+        require(kernel.CreateProcessW(str(exe), command, None, None, False, 0x0008040c if short else 0x00080400,
                                       env, str(exe.parent), c.byref(info), c.byref(pi)))
-        kernel.CloseHandle(w.HANDLE(pi.thread))
         handle = w.HANDLE(pi.proc)
+        thread = w.HANDLE(pi.thread)
         try:
+            if short:
+                suspended = True
+                bound = int(os.environ["KVALAH_SHORT_CPU_LIMIT"])
+                require(0 < bound <= 25)
+                job = kernel.CreateJobObjectW(None, None)
+                require(job)
+                limits = Limits()
+                limits.basic.flags, limits.basic.active = 0x2108, 1
+                limits.memory[0] = 4 * (1 << 30)
+                require(kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))
+                rate = (w.DWORD * 2)(5, 100 * bound)
+                require(kernel.SetInformationJobObject(job, 15, c.byref(rate), c.sizeof(rate)))
+                require(kernel.AssignProcessToJobObject(job, handle))
+                image = c.create_unicode_buffer(32768)
+                length = w.DWORD(len(image))
+                require(kernel.QueryFullProcessImageNameW(handle, 0, image, c.byref(length)))
+                require(Path(image.value).resolve(strict=True) == exe.resolve(strict=True))
+                times = [w.FILETIME() for _ in range(4)]
+                require(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+                with exe.open("rb") as binary:
+                    identity = hashlib.file_digest(binary, "sha256").hexdigest()
+                created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                print(json.dumps({"short_cuda_job":True,"pid":pi.pid,"parent":os.getpid(),
+                                  "creation_ticks":str(created),"binary_sha256":identity,
+                                  "handles":0,"cpu_pct":bound,"memory_limit_bytes":limits.memory[0],
+                                  "job_member_limit":1,"child_process_policy":"restricted"}),
+                      file=sys.stderr,flush=True)
+                require(kernel.ResumeThread(thread) == 1)
+                suspended = False
             index = 0
             while True:
                 state = kernel.WaitForSingleObject(handle, 8)
@@ -101,10 +158,22 @@ def launch(sid, exe, args, dest, role, start):
             require(kernel.GetExitCodeProcess(handle, c.byref(code)))
             if code.value:
                 raise RuntimeError(f"isolated child status {code.value}")
+            if short:
+                state = Accounting()
+                require(kernel.QueryInformationJobObject(job, 1, c.byref(state), c.sizeof(state), None))
+                require(state.active == 0 and state.total == 1)
+                print(json.dumps({"short_cuda_job_empty":True,"pid":pi.pid,"members":state.active}),
+                      file=sys.stderr,flush=True)
             return pi.pid, index, start
         finally:
+            if suspended:
+                kernel.TerminateProcess(handle, 1)
+                kernel.WaitForSingleObject(handle, 3000)
+            kernel.CloseHandle(thread)
             kernel.CloseHandle(handle)
     finally:
+        if job:
+            kernel.CloseHandle(job)
         kernel.DeleteProcThreadAttributeList(memory)
 
 
@@ -131,7 +200,8 @@ def send(role, index, data, start):
 def main():
     start = time.monotonic_ns()
     name, pin, rx, code, packet, role, *denied = sys.argv[1:]
-    require(len(denied) == 3 and all(Path(f).is_file() for f in denied))
+    short = json.loads(packet)["mode"] in {"score-short", "score-short-four"}
+    require(len(denied) == (4 if short else 3) and all(Path(f).is_file() for f in denied))
     sid = w.LPVOID()
     user = c.WinDLL("userenv", use_last_error=True)
     require(user.DeriveAppContainerSidFromAppContainerName(name, c.byref(sid)) == 0)
@@ -146,7 +216,7 @@ def main():
         result = dest / "mt01"
         result.mkdir()
         pid, seq, at = launch(sid, Path(rx) / "pythonw.exe", [code, packet, text, str(result), *denied],
-                              result, role, start)
+                              result, role, start, short)
         terminal = verified(result / "terminal.json", pid)
         require(terminal["steps"] + 1 == seq and terminal["frozen"])
         send(role, seq, dict(terminal=terminal), at)

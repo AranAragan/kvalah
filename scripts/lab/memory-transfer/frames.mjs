@@ -1,6 +1,6 @@
 // Local signed supervisor protocol. No control connection to a Worker.
 import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
-import {requireFullRun, requireShortRun, requiresFullGate} from "./full-run-gate.mjs";
+import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -16,6 +16,8 @@ const bytes=readFileSync(file);
 check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
+const protectedShort=mode==="score-short"||mode==="score-short-four";
+if(protectedShort)check(n===(mode==="score-short"?1:3),"authorized short row count");
 check(!existsSync(join(profile,"consumed"))&&!existsSync(join(profile,"revoked")),"already used");
 const keyPrefix=Buffer.from("302a300506032b6570032100","hex");
 const fd=openSync(join(profile,"frames.ndjson"),"wx");
@@ -34,23 +36,25 @@ const started = process.hrtime.bigint();
 journal({schema:2,start:Date.now(),approved,recipe,mode,n});
 try {
   phase = "checking-launch";
-  if (requiresFullGate(mode,n) || mode === "score-short") {
+  if (!protectedShort && requiresFullGate(mode,n)) {
     const grant = await readGrantProof(exe,profile,config.route_sha256,routePin,recipe,approved)
       .catch(() => null);
     const attempt = {profile,routePin,approved,authority:grant,packet:config.packet};
-    if (mode === "score-short") requireShortRun(attempt);
-    else requireFullRun(attempt);
+    requireFullRun(attempt);
   }
   phase = "checking-authority";
-  const authority = config.route_sha256 != null
+  const authority = !protectedShort && config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)
     : null;
   phase = "opening-peers";
-  broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
+  broker = !protectedShort && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
   // Assert the original consent and deadline again after preparing the peers.
   authority?.validate();
   phase = "starting-native";
-  child = spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
+  if(protectedShort)check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
+    "protected short route pin");
+  child = spawn(exe,[profile,protectedShort?"--memory-short-run":"--memory-run"],
+    {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
   done = new Promise(resolve => {
     let spawnFailed = false;
     child.once("error", () => { spawnFailed = true; });
@@ -84,7 +88,16 @@ try {
     if(broker&&seq>0&&!terminal){
       const r=msg.payload.data.data;
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
-      if (mode === "score-short") check(r.read_bytes === row.bytes && row.bytes > 0, "short scorer did not read the verified page");
+    }
+    if(protectedShort&&seq>0&&!terminal){
+      const proof=JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
+      const page=proof.pages[seq-1];
+      const r=msg.payload.data.data;
+      check(proof.broker===true&&proof.generation===readFileSync(join(profile,"consumed"),"utf8")&&
+        proof.pages.length===n&&page.i===r.row&&page.source_index===r.source_index&&page.row===r.row_hash&&
+        page.row_digest===r.digest&&page.bytes===r.read_bytes&&r.hits*3072===page.bytes&&
+        r.page_tensor_device==="cuda:0"&&r.compute_device==="cuda:0"&&
+        Array.isArray(r.logits)&&r.logits.length===4&&r.logits.every(Number.isFinite),"verified short CUDA page usage");
     }
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){

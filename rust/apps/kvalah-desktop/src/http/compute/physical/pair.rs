@@ -5,6 +5,8 @@ mod cache;
 mod fragment;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod memory;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod short;
 use super::*;
 use kvalah_coordinator::paired::{self, Job, Node};
 use kvalah_storage::Directory;

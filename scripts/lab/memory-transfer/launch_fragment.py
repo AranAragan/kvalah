@@ -156,7 +156,8 @@ def run(folder, sid, executable, action, digest, cpu_pct):
         job = make_job(None, None)
         require(job, "create own Job")
         limits = Limits()
-        limits.basic.flags, limits.basic.active = 0x2008, 1
+        limits.basic.flags, limits.basic.active = 0x2108, 1
+        limits.memory[0] = 256 * (1 << 20)
         require(set_job(job, 9, c.byref(limits), c.sizeof(limits)), "one-process Job")
         cpu = (w.DWORD * 2)(5, 100 * cpu_pct)
         require(set_job(job, 15, c.byref(cpu), c.sizeof(cpu)), "authorized Job CPU cap")
@@ -178,6 +179,7 @@ def run(folder, sid, executable, action, digest, cpu_pct):
               "creation_ticks": str(started), "binary_sha256": digest,
               "appcontainer_sid_sha256": hashlib.sha256(c.string_at(sid, sid_length)).hexdigest(),
               "capabilities": 0, "handles": 3, "cpu_pct": cpu_pct, "job_member_count": 1,
+              "memory_limit_bytes": limits.memory[0], "action": action,
               "no_child_process_creation": True, "detached": True})
         require(wait(process, 72_000 if action != "init" else 10_000) == 0, "bounded child exit")
         code = w.DWORD()
@@ -226,7 +228,7 @@ def main():
                 "create isolated profile")
         created = True
     else:
-        if phase == "relay":
+        if phase in ("relay", "assemble"):
             require(len(rest) == 1 and rest[0].isdigit() and 0 < int(rest[0]) <= 25, "isolated transport CPU cap")
             cpu_pct = int(rest[0])
         else:
@@ -247,7 +249,8 @@ def main():
             require(not image.exists(), "fresh image")
             shutil.copyfile(origin, image)
         require(pin(image) == digest, "verified AppContainer image")
-        result = run(folder, sid, image, "init" if created else "pull-isolated-fragment", digest, cpu_pct)
+        action = {"prepare": "init", "relay": "pull-isolated-fragment", "assemble": "assemble-short"}[phase]
+        result = run(folder, sid, image, action, digest, cpu_pct)
         if created and result == 0:
             created = False
         return result

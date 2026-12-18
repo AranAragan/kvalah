@@ -6,7 +6,7 @@ use crate::ownership::{
     lab::{self, LabRole},
     lab_traffic,
 };
-use kvalah_memory_lab::{FragmentRead, FragmentReceiver, SingleFragment};
+use kvalah_memory_lab::{FragmentRead, FragmentReceiver, ReadGrant};
 use kvalah_platform::OwnedProcess;
 use kvalah_transport::duplex::WireQuota;
 use std::{
@@ -35,17 +35,17 @@ const LAUNCH: &str = include_str!(concat!(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
-    fragment: SingleFragment,
-    peer: String,
-    endpoint: SocketAddrV4,
-    local_ip: Ipv4Addr,
-    uuid: String,
-    package: String,
-    desktop: String,
-    helper: String,
-    python: PathBuf,
-    denied: [String; 4],
+pub(super) struct Plan {
+    pub fragment: ReadGrant,
+    pub peer: String,
+    pub endpoint: SocketAddrV4,
+    pub local_ip: Ipv4Addr,
+    pub uuid: String,
+    pub package: String,
+    pub desktop: String,
+    pub helper: String,
+    pub python: PathBuf,
+    pub denied: [String; 4],
 }
 
 fn require(condition: bool, stage: &'static str) -> io::Result<()> {
@@ -54,7 +54,7 @@ fn require(condition: bool, stage: &'static str) -> io::Result<()> {
         .ok_or_else(|| io::Error::other(stage))
 }
 
-fn digest_file(path: &Path) -> io::Result<String> {
+pub(super) fn digest_file(path: &Path) -> io::Result<String> {
     let details = path.symlink_metadata()?;
     require(
         details.is_file() && details.len() <= 64 << 20,
@@ -64,7 +64,7 @@ fn digest_file(path: &Path) -> io::Result<String> {
 }
 
 impl Plan {
-    fn validate(&self) -> io::Result<()> {
+    pub(super) fn validate(&self) -> io::Result<()> {
         self.fragment.validate()?;
         let suffix = self
             .package
@@ -87,43 +87,60 @@ impl Plan {
         Ok(())
     }
 
-    fn home(&self) -> io::Result<PathBuf> {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(invalid)?;
-        let base = PathBuf::from(local).join("Packages").canonicalize()?;
-        let mut home = base.clone();
-        let names = [self.package.as_str(), "AC", "Temp"];
-        for name in names {
-            home.push(name);
-            let metadata = home.symlink_metadata()?;
-            require(
-                metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
-                "AppContainer directory is a reparse point or is not a directory",
-            )?;
-        }
-        let actual = home.canonicalize()?;
-        let suffix = actual.strip_prefix(&base).map_err(|_| invalid())?;
-        let components: Vec<_> = suffix.iter().collect();
-        require(
-            components.len() == names.len()
-                && components.iter().zip(names).all(|(found, expected)| {
-                    found
-                        .to_str()
-                        .is_some_and(|found| found.eq_ignore_ascii_case(expected))
-                }),
-            "unexpected AppContainer directory",
-        )?;
-        Ok(actual)
+    pub(super) fn home(&self) -> io::Result<PathBuf> {
+        package_home(&self.package)
     }
 
-    fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
+    pub(super) fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
+        verify_script_launcher(&self.python)?;
         require(
             digest_file(&std::env::current_exe()?)? == self.desktop
-                && digest_file(&self.python)? == PYTHON
                 && digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
                 && fs::read(home.join("identity.der"))? == leaf,
             "fragment supervisor image or receiver identity",
         )
     }
+}
+
+pub(super) fn verify_script_launcher(python: &Path) -> io::Result<()> {
+    require(
+        python.is_absolute() && digest_file(python)? == PYTHON,
+        "short supervisor interpreter image",
+    )
+}
+
+pub(super) fn package_home(package: &str) -> io::Result<PathBuf> {
+    let tail = package.strip_prefix("Kvalah.MT01.").unwrap_or_default();
+    let suffix = tail.strip_prefix("Rx.").unwrap_or(tail);
+    require(
+        suffix.len() == 32 && suffix.bytes().all(|value| value.is_ascii_hexdigit()),
+        "unrecognized AppContainer package",
+    )?;
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(invalid)?;
+    let base = PathBuf::from(local).join("Packages").canonicalize()?;
+    let mut home = base.clone();
+    let names = [package, "AC", "Temp"];
+    for name in names {
+        home.push(name);
+        let metadata = home.symlink_metadata()?;
+        require(
+            metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
+            "AppContainer directory is a reparse point or is not a directory",
+        )?;
+    }
+    let actual = home.canonicalize()?;
+    let suffix = actual.strip_prefix(&base).map_err(|_| invalid())?;
+    let components: Vec<_> = suffix.iter().collect();
+    require(
+        components.len() == names.len()
+            && components.iter().zip(names).all(|(found, expected)| {
+                found
+                    .to_str()
+                    .is_some_and(|found| found.eq_ignore_ascii_case(expected))
+            }),
+        "unexpected AppContainer directory",
+    )?;
+    Ok(actual)
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
@@ -149,6 +166,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     enabled(path)?;
     let plan: Plan = serde_json::from_slice(&raw)?;
     plan.validate()?;
+    require(
+        matches!(plan.fragment, ReadGrant::Single(_)),
+        "short read belongs to the page supervisor",
+    )?;
     let leaf = required(&dir, "leaf.der")?;
     let home = plan.home()?;
     plan.verify_images(&home, &leaf)?;
@@ -165,7 +186,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .map_err(io::Error::other)?
             .is_none()
             && !home
-                .join(format!("received-{}", plan.fragment.run))
+                .join(format!("received-{}", plan.fragment.run()))
                 .try_exists()?,
         "consumed consent or nonempty receive location",
     )?;
@@ -217,7 +238,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         println!(
             "{}",
             json!({"fragment_preflight":true,"wire_window":window,
-            "generation":session.generation.to_string(),"run":plan.fragment.run})
+            "generation":session.generation.to_string(),"run":plan.fragment.run()})
         );
         return Ok(());
     }
@@ -248,6 +269,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         (&session.generation.to_string(), cpu, deadline),
         wire.clone(),
         &mut check,
+        Start::Operator,
     )?;
     let (rx, tx) = wire.traffic();
     let settlement = lab_traffic::finish(
@@ -257,7 +279,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     );
     println!(
         "{}",
-        json!({"fragment_wire":true, "run":plan.fragment.run, "wire_rx":rx,"wire_tx":tx,
+        json!({"fragment_wire":true, "run":plan.fragment.run(), "wire_rx":rx,"wire_tx":tx,
         "wire_budget":window,"settled":settlement.is_ok(),"generation":session.generation.to_string(),
         "tree_empty":true})
     );
@@ -275,11 +297,13 @@ struct Events {
     ready: Option<Value>,
     terminal: Option<Value>,
     witness: Option<FragmentRead>,
+    transcript: Vec<Value>,
 }
 
 impl Events {
-    fn record(&mut self, value: Value, leaf: &[u8]) -> io::Result<()> {
-        println!("{value}");
+    fn record(&mut self, value: Value, leaf: &[u8], start: Start) -> io::Result<()> {
+        start.event(&value);
+        self.transcript.push(value.clone());
         if value.get("appcontainer_launch") == Some(&Value::Bool(true)) {
             require(self.launcher.is_none(), "duplicate fragment launch")?;
             self.launcher = Some(value);
@@ -313,7 +337,7 @@ impl Events {
                 && launcher["no_child_process_creation"] == true
                 && launcher["binary_sha256"] == plan.helper
                 && ready["identity"] == lab::digest(leaf)
-                && ready["run"] == plan.fragment.run
+                && ready["run"] == plan.fragment.run()
                 && ready["denials"].as_array().is_some_and(|rows| {
                     rows.len() == 4
                         && rows
@@ -339,15 +363,16 @@ impl Relay {
         wire: Arc<WireQuota>,
         mut input: std::process::ChildStdin,
         mut output: std::process::ChildStdout,
+        start: Start,
     ) -> io::Result<Self> {
-        println!("{}", json!({"fragment_tcp_attempt":1}));
+        start.event(&json!({"fragment_tcp_attempt":1}));
         let address = endpoint.into();
         let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
         require(
             socket.peer_addr()? == address && socket.local_addr()?.ip() == local_ip,
             "unexpected fragment TCP peer or source interface",
         )?;
-        println!("{}", json!({"fragment_tcp_connected":true}));
+        start.event(&json!({"fragment_tcp_connected":true}));
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
@@ -415,14 +440,31 @@ impl Relay {
 
 /// Operational errors are returned inside the result only once the real tree and both
 /// pumps are drained. An outer error leaves the lease and byte reservation fenced.
-fn supervise(
+#[derive(Clone, Copy)]
+pub(super) enum Start {
+    Operator,
+    Page,
+    CheckOnly,
+}
+
+impl Start {
+    fn event(self, value: &Value) {
+        match self {
+            Self::Operator => println!("{value}"),
+            Self::Page | Self::CheckOnly => eprintln!("{value}"),
+        }
+    }
+}
+
+pub(super) fn supervise(
     plan: &Plan,
     home: &Path,
     leaf: &[u8],
     ticket: (&str, u8, Instant),
     wire: Arc<WireQuota>,
     check: &mut impl FnMut(LabRole) -> io::Result<()>,
-) -> io::Result<io::Result<()>> {
+    start: Start,
+) -> io::Result<io::Result<Vec<Value>>> {
     let (generation, cpu, deadline) = ticket;
     let request = FragmentReceiver {
         target: plan.endpoint,
@@ -489,15 +531,23 @@ fn supervise(
                 break;
             }
             if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
-                facts.record(value?, leaf)?;
+                facts.record(value?, leaf, start)?;
             }
             if bridged.is_none() && facts.isolated(plan, pid, leaf)? {
-                println!(
-                    "{}",
-                    json!({"fragment_ready_to_connect":true, "run":plan.fragment.run})
-                );
-                io::stdout().flush()?;
-                wait_for_start(deadline, check)?;
+                start.event(&json!({"fragment_ready_to_connect":true, "run":plan.fragment.run()}));
+                match start {
+                    Start::Operator => {
+                        io::stdout().flush()?;
+                        wait_for_start(deadline, check)?;
+                    }
+                    Start::Page => (),
+                    Start::CheckOnly => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stopped at verified receiver readiness",
+                        ));
+                    }
+                }
                 check(LabRole::Read)?;
                 let (input, output) = pipes.take().ok_or_else(invalid)?;
                 bridged = Some(Relay::start(
@@ -506,6 +556,7 @@ fn supervise(
                     wire.clone(),
                     input,
                     output,
+                    start,
                 )?);
             }
         }
@@ -527,7 +578,7 @@ fn supervise(
         .map_err(|_| io::Error::other("fragment diagnostics thread panicked"))?;
     let terminal = (|| {
         for row in events.try_iter() {
-            facts.record(row?, leaf)?;
+            facts.record(row?, leaf, start)?;
         }
         result?;
         relay?;
@@ -544,15 +595,22 @@ fn supervise(
                 && terminal["job_active"] == 0
                 && terminal["job_drained"] == true
                 && launch["pid"].as_u64() == Some(u64::from(witness.pid))
-                && witness.run == plan.fragment.run
-                && witness.object == plan.fragment.object
+                && witness.run == plan.fragment.run()
+                && witness.object == plan.fragment.subject()?
+                && match &plan.fragment {
+                    ReadGrant::Single(_) => witness.objects.is_none(),
+                    ReadGrant::Short(_) => {
+                        witness.objects.as_deref() == Some(plan.fragment.reads())
+                    }
+                }
                 && witness.generation == generation
                 && witness.protocol == CONTEXT
                 && witness.peer == plan.peer
-                && witness.bytes == 3072
+                && witness.bytes == 3072 * plan.fragment.reads().len()
                 && (witness.rx, witness.tx) == wire.traffic(),
             "fragment receipt, wire tally or terminal mismatch",
-        )
+        )?;
+        Ok(facts.transcript)
     })();
     Ok(terminal)
 }

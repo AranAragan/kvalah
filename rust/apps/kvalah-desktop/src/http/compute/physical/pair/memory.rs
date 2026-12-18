@@ -1,6 +1,6 @@
 //! One consumed grant per offline MT01 phase. Execution and recovery stay in
 //! the Desktop supervisor. No free-form interpreter code is supplied by a job.
-use super::*;
+use super::{short, *};
 use crate::http::compute::physical::{MemoryReserve, coexist};
 use crate::ownership::lab;
 use std::{
@@ -17,6 +17,7 @@ const RECIPIENT: &str = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210f
 const FROZEN_ROWS: &str = "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1";
 const BANK: &str = "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681";
 const SHORT: &str = "score-short";
+const SHORT_FOUR: &str = "score-short-four";
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
 const LAUNCH: &str = include_str!(concat!(
@@ -36,12 +37,12 @@ fn pin(value: &str) -> bool {
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Packet {
-    mode: String,
-    n: usize,
-    files: BTreeMap<String, String>,
-    protocol: String,
-    root: PathBuf,
+pub(super) struct Packet {
+    pub mode: String,
+    pub n: usize,
+    pub files: BTreeMap<String, String>,
+    pub protocol: String,
+    pub root: PathBuf,
 }
 impl Packet {
     fn validate(&self) -> io::Result<()> {
@@ -71,8 +72,8 @@ impl Packet {
                 | "score-drop",
                 128,
             ) => (FROZEN_ROWS, RECIPIENT),
-            (SHORT, 1) => (
-                self.files.get("rows.json").ok_or_else(invalid)?.as_str(),
+            (SHORT, 1) | (SHORT_FOUR, 3) => (
+                kvalah_memory_lab::short_pages::Selection::parse(&self.mode, self.n)?.input(),
                 RECIPIENT,
             ),
             _ => return Err(invalid()),
@@ -107,23 +108,24 @@ impl Packet {
     }
 
     fn needs_isolated_launcher(&self) -> bool {
-        self.mode == SHORT || (self.mode.starts_with("score-") && self.n >= 128)
+        matches!(self.mode.as_str(), SHORT | SHORT_FOUR)
+            || (self.mode.starts_with("score-") && self.n >= 128)
     }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spec {
+pub(super) struct Spec {
     python: PathBuf,
-    uuid: String,
-    runtime: PathBuf,
-    package: String,
+    pub uuid: String,
+    pub runtime: PathBuf,
+    pub package: String,
     sid: String,
-    excluded: [PathBuf; 3],
-    packet: Packet,
+    excluded: Vec<PathBuf>,
+    pub packet: Packet,
     #[serde(default)]
-    route_sha256: Option<String>,
+    pub route_sha256: Option<String>,
     #[serde(default)]
-    short_source: Option<PathBuf>,
+    pub short_source: Option<PathBuf>,
 }
 
 fn short_row(frozen: &[u8], short: &[u8], short_pin: &str) -> io::Result<Value> {
@@ -241,7 +243,19 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     enabled(path)?;
     plan.packet.validate()?;
-    check((plan.packet.mode == SHORT) == plan.short_source.is_some())?;
+    let protected = matches!(
+        mode.to_str(),
+        Some(
+            "--memory-short-consent"
+                | "--memory-short-run"
+                | "--memory-short-owned"
+                | "--memory-short-probe"
+        )
+    );
+    let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR);
+    check(short_mode == plan.short_source.is_some())?;
+    check(!protected || short_mode)?;
+    check(plan.excluded.len() == if protected { 4 } else { 3 })?;
     check(
         plan.package
             .strip_prefix("Kvalah.MT01.")
@@ -269,9 +283,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                         | "score-phone"
                         | "score-drop"
                         | SHORT
+                        | SHORT_FOUR
                 )
                 && lab::digest(&required(&d, "route.json")?) == *route,
         )?;
+    }
+    if mode == "--memory-short-consent" {
+        short::prepare(path, &d, &plan)?;
+        return lab::enroll(
+            path,
+            &pinning,
+            &scope,
+            args,
+            host::platform_default_policy(),
+        );
     }
     if mode == "--memory-consent" {
         if let Some(source) = &plan.short_source {
@@ -503,10 +528,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
-    if mode == "--memory-run" {
+    if mode == "--memory-run" || mode == "--memory-short-run" {
         check(!windows::attached()?)?;
+        if protected {
+            short::prepare(path, &d, &plan)?;
+        }
         let mut owned = Command::new(std::env::current_exe()?);
-        owned.arg(path).arg("--memory-owned");
+        owned.arg(path).arg(if protected {
+            "--memory-short-owned"
+        } else {
+            "--memory-owned"
+        });
         if !plan.packet.mode.starts_with("score-") {
             return check(windows::supervise(path, owned)?);
         }
@@ -525,7 +557,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             },
         )?);
     }
-    check(observe_only.is_some() || (mode == "--memory-owned" && windows::attached()?))?;
+    let short_probe = mode == "--memory-short-probe";
+    if mode == "--memory-short-owned" {
+        windows::require_verified_parent()?;
+    } else {
+        check(
+            short_probe
+                || observe_only.is_some()
+                || (mode == "--memory-owned" && windows::attached()?),
+        )?;
+    }
     let activity = coexist::Runtime::new(&session, &pinning)?;
     let wall_seconds = || {
         std::time::SystemTime::now()
@@ -557,23 +598,47 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard = Some(Box::new(live));
     monitor.coexist = activity;
     if plan.packet.mode.starts_with("score-") {
-        let authority = root;
+        let authority = &root;
         if observe_only.is_some()
             || matches!(
                 plan.packet.mode.as_str(),
                 "score-local" | "score-target" | "score-donor"
             )
         {
-            observe_duty_window(&mut monitor, &authority, observe_only)?;
+            observe_duty_window(&mut monitor, authority, observe_only)?;
         } else {
             // Peers may already have opened. Do not wait out new debt or keep
             // those sessions alive while the host is unable to admit compute.
-            require_clear_duty(&authority)?;
+            require_clear_duty(authority)?;
             monitor.check(true)?;
         }
     }
     if observe_only.is_some() {
         return Ok(());
+    }
+
+    if protected {
+        let admission = short::prepare(path, &d, &plan)?;
+        let cpu = monitor.governor.policy().cpu_target_pct;
+        let traffic = monitor
+            .governor
+            .traffic_remaining(Some(kvalah_governor::Network::Lan));
+        short::execute(
+            path,
+            &d,
+            admission,
+            &plan,
+            &mut |role| {
+                monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+                monitor.cache_gate(role)
+            },
+            (cpu, traffic),
+            (&session.generation.to_string(), deadline, short_probe),
+        )?;
+        if short_probe {
+            return Ok(());
+        }
+        require_clear_duty(&root)?;
     }
 
     let python = kvalah_platform::interpreter(&plan.python)?;
@@ -599,6 +664,28 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     )?;
     let train = plan.packet.mode == "fit";
     let role = if train { "train" } else { "evaluate" };
+    let kernel = if protected {
+        let file = plan
+            .packet
+            .root
+            .parent()
+            .ok_or_else(invalid)?
+            .join("short-kernel.py");
+        use std::io::Write;
+        let mut output = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&file)?;
+        output.write_all(KERNEL.as_bytes())?;
+        output.sync_all()?;
+        format!(
+            "from pathlib import Path\nimport hashlib\nf = Path({})\nb = f.read_bytes()\nif hashlib.sha256(b).hexdigest() != {:?}: raise RuntimeError('kernel pin')\nexec(compile(b,str(f),'exec'))",
+            serde_json::to_string(&file)?,
+            lab::digest(KERNEL.as_bytes())
+        )
+    } else {
+        KERNEL.to_owned()
+    };
     let mut cmd = Command::new(python);
     cmd.args([
         "-I",
@@ -611,7 +698,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         &plan.sid,
     ])
     .arg(&plan.runtime)
-    .arg(KERNEL)
+    .arg(kernel)
     .arg(serde_json::to_string(&plan.packet)?)
     .arg(role)
     .args(&plan.excluded)
@@ -619,6 +706,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    if protected {
+        cmd.env("KVALAH_SHORT_CPU_LIMIT", policy.cpu_target_pct.to_string());
+    }
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
     let dispatch = transition_lock(&d)?;
     monitor.check(true)?;

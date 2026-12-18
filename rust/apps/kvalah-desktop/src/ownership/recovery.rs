@@ -185,6 +185,11 @@ pub(crate) mod windows {
     pub(crate) fn attached() -> io::Result<bool> {
         Ok(session()?.is_some())
     }
+    #[cfg(feature = "memory-transfer-lab")]
+    pub(crate) fn require_verified_parent() -> io::Result<()> {
+        let tree = session()?.ok_or_else(invalid)?;
+        kvalah_platform::check_supervised_parent(tree.supervisor)
+    }
     pub(super) fn session() -> io::Result<Option<Tree>> {
         let Some(value) = std::env::var_os(SESSION) else {
             return Ok(None);

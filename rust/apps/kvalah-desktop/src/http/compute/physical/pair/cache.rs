@@ -5,7 +5,7 @@ use crate::ownership::{
     lab::{self, LabRole},
     lab_traffic,
 };
-use kvalah_memory_lab::{SingleFragment, StorageAction};
+use kvalah_memory_lab::{ReadGrant, StorageAction};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +19,7 @@ struct Request {
     #[serde(default)]
     traffic_limit_bytes: Option<u64>,
     #[serde(default)]
-    fragment: Option<SingleFragment>,
+    fragment: Option<ReadGrant>,
     #[serde(default)]
     fragment_executable: Option<String>,
 }
@@ -57,10 +57,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let digest = lab::digest(&bytes);
     let req: Request = serde_json::from_slice(&bytes)?;
     req.validate()?;
-    let scope = if req.fragment.is_some() {
-        "mt01-fragment"
-    } else {
-        "mt01-cache"
+    let scope = match req.fragment.as_ref() {
+        Some(ReadGrant::Single(_)) => "mt01-fragment",
+        Some(ReadGrant::Short(_)) => "mt01-short-read",
+        None => "mt01-cache",
     };
     if mode == "--cache-stop" && args.is_empty() {
         lab::check(path, &digest, scope, true)?;
@@ -130,8 +130,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let network = authority;
     let operation = format!("cache/{:016x}", session.generation);
     let available = available.min(req.traffic_limit_bytes.unwrap_or(u64::MAX));
-    let request = if req.fragment.is_some() {
-        kvalah_memory_lab::planned_wire_window(2)?
+    let request = if let Some(fragment) = &req.fragment {
+        kvalah_memory_lab::planned_wire_window((fragment.reads().len() + 1) as u32)?
     } else {
         kvalah_memory_lab::STORAGE_WIRE_WINDOW
     };

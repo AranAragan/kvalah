@@ -15,7 +15,11 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
-LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop", "score-short"}
+SHORT_INPUTS = {
+    "score-short": ("2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5", [0]),
+    "score-short-four": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+}
+LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop", *SHORT_INPUTS}
 
 
 def require(ok):
@@ -336,15 +340,22 @@ def execute(mode, rows, model, inp, out):
                            "memory": adjusted(hidden, m.cuda(), model.head, states[1]),
                            "permuted": adjusted(hidden, shuffled.cuda(), model.head, states[1])}
         else:
-            predictions = {mode: adjusted(hidden, m.cuda(), model.head, states[1])}
+            memory_cuda = m.cuda()
+            require(memory_cuda.is_cuda and hidden.is_cuda and model.head.is_cuda)
+            predictions = {mode: adjusted(hidden, memory_cuda, model.head, states[1])}
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
-        yield {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
+        record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
+        if mode in SHORT_INPUTS:
+            record.update(source_index=SHORT_INPUTS[mode][1][i], row_hash=r["hash"],
+                          logits=logits[mode], page_tensor_device=str(memory_cuda.device),
+                          compute_device=str(hidden.device))
+        yield record
     require(len(outputs) == len(rows))
     write_output(out / "predictions.json", outputs)
 
-def isolation():
+def isolation(short):
     import errno
     import ctypes as c
     from ctypes import wintypes as w
@@ -369,7 +380,21 @@ def isolation():
     finally:
         k.CloseHandle(token)
     denials = []
-    for index, name in enumerate(sys.argv[-3:]):
+    names = sys.argv[4:]
+    require(len(names) == (4 if short else 3))
+    if short:
+        create = k.CreateFileW
+        create.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+        create.restype = w.HANDLE
+        for role, name in zip(("full_source", "alternate_path", "unrelated_file", "wrong_fragment"), names, strict=True):
+            handle = create(name, 0x80000000, 7, None, 3, 0, None)
+            if handle != c.c_void_p(-1).value:
+                k.CloseHandle(handle)
+                raise PermissionError("missing short scorer isolation")
+            require(c.get_last_error() == 5)
+            denials.append(dict(role=role, source="win32", code=5))
+        return denials
+    for index, name in enumerate(names):
         try:
             fd = os.open(name, os.O_RDONLY)
         except OSError as exc:
@@ -385,13 +410,14 @@ def isolation():
 def run():
     packet, _, dest = sys.argv[1:4]
     out = Path(dest)
-    denials = isolation()
     cfg = json.loads(packet)
     inp = Path(cfg["root"])
     mode = cfg["mode"]
+    short = SHORT_INPUTS.get(mode)
+    denials = isolation(short is not None)
     require(cfg["protocol"] == PROTOCOL and mode in LIVE | {"extract", "fit", "score-donor", "score-target"})
     if mode in LIVE:
-        require(cfg["n"] == (1 if mode == "score-short" else 128))
+        require(cfg["n"] == (len(short[1]) if short else 128))
     donor = mode in {"extract", "score-donor"}
     allowed = {"rows.json", "model.safetensors"}
     if mode in LIVE:
@@ -400,7 +426,10 @@ def run():
         allowed.update(("keys.json", "table.safetensors"))
         if mode != "fit":
             allowed.update(("matched.safetensors", "memory.safetensors"))
-    require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == allowed)
+    supplied = allowed | ({"page-"+str(i) for i in range(len(short[1]))} if short else set())
+    require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == supplied)
+    if short:
+        require(cfg["files"]["rows.json"] == short[0])
     require(cfg["files"]["model.safetensors"] == (DONOR if donor else TARGET))
     for name, digest in cfg["files"].items():
         require(file_hash(inp / name) == digest)

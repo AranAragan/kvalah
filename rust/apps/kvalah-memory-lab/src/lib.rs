@@ -2,7 +2,12 @@
 #![forbid(unsafe_code)]
 mod fragment;
 mod identity;
-pub use fragment::SingleFragment;
+#[cfg(windows)]
+mod short_broker;
+pub use fragment::{ReadGrant, ReadSequence, SingleFragment};
+#[cfg(windows)]
+pub use short_broker::{BrokerRequest, PeerProof};
+pub mod short_pages;
 #[cfg(windows)]
 pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
 use identity::Identity;
@@ -210,7 +215,7 @@ fn serve(
     me: Identity,
     context: Hash,
     mut store: Store,
-    fragment: Option<&SingleFragment>,
+    fragment: Option<&ReadGrant>,
 ) -> io::Result<()> {
     (link.guard)(StorageAction::Setup)?;
     link.write_all(&(me.cert.len() as u16).to_be_bytes())?;
@@ -269,7 +274,7 @@ fn serve(
             println!(
                 "{}",
                 json!({
-                    "fragment_source":true, "run":fragment.run, "sequence":seq,
+                    "fragment_source":true, "run":fragment.run(), "sequence":seq,
                     "object":hex(&id), "bytes":data.len(), "binding":hex(&link.pair.binding()),
                     "served":served, "tls":link.pair.traffic(), "end":op==b'X',
                 })
@@ -431,6 +436,7 @@ fn client(
     mut received: Store,
     input: &Receiver<io::Result<String>>,
     output: &mut impl Write,
+    strict_read: bool,
 ) -> io::Result<()> {
     let n = u16::from_be_bytes(receive(&mut link)?) as usize;
     check((200..=1024).contains(&n))?;
@@ -460,6 +466,7 @@ fn client(
         };
         let (op, ids) = window(&line, first)?;
         check(!fault || ids.len() == 1)?;
+        check(!strict_read || (!fault && matches!(op, "G" | "X")))?;
         if op == "P" && upload_store.is_none() {
             upload_store = Some(Store::open("fragments".into())?);
         }
@@ -485,6 +492,7 @@ fn client(
             link.read_exact(&mut sig).map_err(peer_io)?;
             peer.verify(&signed(&link.pair.binding(), &q, status), &sig)
                 .map_err(|_| bad())?;
+            check(!strict_read || status == 1)?;
             let body = if status == 1 && op == "G" {
                 if fault {
                     let partial = receive::<{ LEN / 2 }>(&mut link).map_err(peer_io)?;
@@ -532,7 +540,7 @@ pub fn storage(
     rendezvous: bool,
     pin: &str,
     protocol: &str,
-    admission: (Arc<WireQuota>, Option<&SingleFragment>),
+    admission: (Arc<WireQuota>, Option<&ReadGrant>),
     guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
     let (quota, fragment) = admission;
@@ -542,9 +550,11 @@ pub fn storage(
     let store = Store::open("fragments".into())?;
     if let Some(fragment) = fragment {
         fragment.validate()?;
-        check(
-            !rendezvous && store.count == 1 && store.get(&parse_id(&fragment.object)?)?.is_some(),
-        )?;
+        let required = fragment.unique();
+        check(!rendezvous && store.count == required.len())?;
+        for id in required {
+            check(store.get(&parse_id(id)?)?.is_some())?;
+        }
     }
     let pair = Pair::open_bounded(
         endpoint,
@@ -693,6 +703,10 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if args.as_slice() == ["assemble-short"] {
+        return short_broker::assemble_short();
+    }
     #[cfg(windows)]
     if args.as_slice() == ["pull-isolated-fragment"] {
         return fragment::receive_isolated();
@@ -852,6 +866,7 @@ pub fn cli() -> io::Result<()> {
                 Store::open(dest)?,
                 &input,
                 &mut io::stdout().lock(),
+                false,
             )
         })();
         if let Some((quota, consent)) = ticket {
