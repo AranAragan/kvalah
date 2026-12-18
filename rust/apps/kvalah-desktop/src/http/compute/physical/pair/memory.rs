@@ -11,7 +11,7 @@ use std::{
 
 const PROTOCOL: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
 const RUNTIME: &str = "acb7b904f1f6040afd9afecaf6e04960c9a8f215671c1b80af1ff822b9677ae5";
-const PYTHON: &str = "0b471133e110cfb53a061cad528ce8e517d7b9ac41a0a396c39ad795a487fc14";
+pub(super) const PYTHON: &str = "0b471133e110cfb53a061cad528ce8e517d7b9ac41a0a396c39ad795a487fc14";
 const DONOR: &str = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945";
 const RECIPIENT: &str = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe";
 const FROZEN_ROWS: &str = "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1";

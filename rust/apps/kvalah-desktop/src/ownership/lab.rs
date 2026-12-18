@@ -48,6 +48,7 @@ pub(crate) enum LabRole {
 fn allows(scope: &str, role: LabRole) -> bool {
     match scope {
         "mt01-cache" => matches!(role, LabRole::Preflight | LabRole::Read | LabRole::Write),
+        "mt01-fragment" => matches!(role, LabRole::Preflight | LabRole::Read),
         "mt01-score-local" => matches!(role, LabRole::Preflight | LabRole::Score),
         "mt01-score-short" => matches!(role, LabRole::Preflight | LabRole::Score | LabRole::Read),
         "mt01-score-three" | "mt01-score-four" | "mt01-score-phone" | "mt01-score-drop" => true,
@@ -171,6 +172,10 @@ fn active(profile: &Directory, host: &Directory) -> io::Result<()> {
     Ok(())
 }
 
+fn anchored_scope(scope: &str) -> bool {
+    scope.starts_with("mt01-score-") || scope == "mt01-fragment"
+}
+
 fn host_grant(binding: &str) -> String {
     format!("mt01-score-grant-{binding}.json")
 }
@@ -199,9 +204,9 @@ pub(crate) fn enroll(
     let coexist = new_active(&host, scope, permission.to_str().ok_or_else(denied)?, base)?;
     let issued = time()?;
     let generation = getrandom::u64().map_err(|_| denied())?.max(1);
-    let score = scope.starts_with("mt01-score-");
+    let anchored = anchored_scope(scope);
     let permit = Consent {
-        version: 2 + u8::from(coexist.is_some()) + 2 * u8::from(score),
+        version: 2 + u8::from(coexist.is_some()) + 2 * u8::from(anchored),
         binding: digest(&binding),
         config: config.into(),
         identity: local,
@@ -228,8 +233,8 @@ pub(crate) fn enroll(
         return Err(denied());
     }
     let raw = serde_json::to_vec(&permit)?;
-    if score {
-        // The profile contains a receipt, not the sole source of scoring authority.
+    if anchored {
+        // The profile contains a receipt, not the sole source of authority.
         // A crash between these writes burns the grant without admitting a process.
         domain
             .create(&host_grant(&permit.binding), &raw)
@@ -277,8 +282,9 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
     {
         return Err(denied());
     }
-    if anchored
-        && (!scope.starts_with("mt01-score-") || read(&host, &host_grant(&p.binding), 2048)? != raw)
+    if (scope == "mt01-fragment" && !anchored)
+        || (anchored
+            && (!anchored_scope(scope) || read(&host, &host_grant(&p.binding), 2048)? != raw))
     {
         return Err(denied());
     }

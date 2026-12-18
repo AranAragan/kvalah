@@ -4,7 +4,6 @@
 use super::budget;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
-#[cfg(any(windows, test))]
 use std::collections::BTreeSet;
 use std::{collections::BTreeMap, io};
 
@@ -64,7 +63,6 @@ impl Ledger {
         })
     }
 
-    #[cfg(any(windows, test))]
     fn reserve_exact(&mut self, available: u64, requests: &[(&str, u64)]) -> io::Result<()> {
         let mut ids = BTreeSet::new();
         if requests.is_empty()
@@ -139,13 +137,33 @@ pub(crate) fn reserve(root: &Directory, id: &str, available: u64, request: u64) 
     transaction(root, |book| book.reserve(id, available, request))
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn reserve_exact(
     root: &Directory,
     available: u64,
     requests: &[(&str, u64)],
 ) -> io::Result<()> {
     transaction(root, |book| book.reserve_exact(available, requests))
+}
+
+/// Read the same locally dated budget used by the atomic reservation.
+pub(crate) fn check_available(
+    root: &Directory,
+    id: &str,
+    available: u64,
+    amount: u64,
+) -> io::Result<()> {
+    let lock = root
+        .lock_file(".compute-budget-lock")
+        .map_err(io::Error::other)?;
+    lock.lock()?;
+    let old = root.read(FILE, LIMIT as u64).map_err(io::Error::other)?;
+    let mut snapshot: Ledger = old
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default();
+    snapshot.roll(budget::local_day(budget::now()?)?)?;
+    snapshot.reserve_exact(available, &[(id, amount)])
 }
 
 pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {

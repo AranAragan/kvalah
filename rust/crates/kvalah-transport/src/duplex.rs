@@ -49,6 +49,22 @@ impl WireQuota {
         )
     }
 
+    /// Meter one read by a fixed-peer ciphertext relay.
+    pub fn read_wire(&self, stream: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+        let granted = self.reserve(buffer.len())?;
+        let n = stream.read(&mut buffer[..granted]);
+        self.finish(granted, n.as_ref().copied().unwrap_or(0), true);
+        n
+    }
+
+    /// Meter one write by a fixed-peer ciphertext relay.
+    pub fn write_wire(&self, stream: &mut impl Write, buffer: &[u8]) -> io::Result<usize> {
+        let granted = self.reserve(buffer.len())?;
+        let n = stream.write(&buffer[..granted]);
+        self.finish(granted, n.as_ref().copied().unwrap_or(0), false);
+        n
+    }
+
     fn reserve(&self, requested: usize) -> io::Result<usize> {
         if requested == 0 {
             return Ok(0);
@@ -89,38 +105,28 @@ struct Admission<'a> {
     quota: Option<Arc<WireQuota>>,
 }
 
-struct Meter {
-    socket: TcpStream,
+struct Meter<S> {
+    socket: S,
     rx: Bytes,
     tx: Bytes,
     quota: Option<Arc<WireQuota>>,
 }
-impl Read for Meter {
+impl<S: Read> Read for Meter<S> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        let requested = match &self.quota {
-            Some(quota) => quota.reserve(b.len())?,
-            None => b.len(),
-        };
-        let observed = self.socket.read(&mut b[..requested]);
-        if let Some(quota) = &self.quota {
-            quota.finish(requested, observed.as_ref().copied().unwrap_or(0), true);
-        }
-        let n = observed?;
+        let n = match &self.quota {
+            Some(quota) => quota.read_wire(&mut self.socket, b),
+            None => self.socket.read(b),
+        }?;
         self.rx.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
 }
-impl Write for Meter {
+impl<S: Write> Write for Meter<S> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let requested = match &self.quota {
-            Some(quota) => quota.reserve(b.len())?,
-            None => b.len(),
-        };
-        let observed = self.socket.write(&b[..requested]);
-        if let Some(quota) = &self.quota {
-            quota.finish(requested, observed.as_ref().copied().unwrap_or(0), false);
-        }
-        let n = observed?;
+        let n = match &self.quota {
+            Some(quota) => quota.write_wire(&mut self.socket, b),
+            None => self.socket.write(b),
+        }?;
         self.tx.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -219,6 +225,44 @@ impl Pair {
         )
     }
 
+    /// Establish the same pinned client pair over a dedicated byte stream.
+    /// The local supervisor owns the socket, deadline and cancellation of this
+    /// stream. Only this process holds the TLS identity and sees application data.
+    pub fn open_relayed(
+        stream: impl Read + Write + Send + 'static,
+        endpoint: SocketAddrV4,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        pin: &str,
+        guard: &mut dyn FnMut() -> io::Result<()>,
+        quota: Arc<WireQuota>,
+    ) -> io::Result<Self> {
+        guard()?;
+        if !endpoint.ip().is_private() || endpoint.port() < 1024 {
+            return Err(invalid(()));
+        }
+        let (rx, tx) = (Bytes::default(), Bytes::default());
+        let mut meter = Meter {
+            socket: stream,
+            rx: rx.clone(),
+            tx: tx.clone(),
+            quota: Some(quota),
+        };
+        let cfg = client_tls(
+            endpoint,
+            CertificateDer::from(certificate),
+            PrivateKeyDer::try_from(key).map_err(invalid)?,
+            pin,
+        )?;
+        let (tls, binding) = finish_client_tls(cfg, &mut meter, Some(guard), Instant::now())?;
+        Ok(Self {
+            stream: Box::new(StreamOwned::new(tls, meter)),
+            rx,
+            tx,
+            binding,
+        })
+    }
+
     fn connect(
         endpoint: SocketAddrV4,
         worker: Option<Ipv4Addr>,
@@ -246,7 +290,7 @@ impl Pair {
         let cert = CertificateDer::from(certificate);
         let key = PrivateKeyDer::try_from(key).map_err(invalid)?;
         let (rx, tx) = (Bytes::default(), Bytes::default());
-        let meter = |socket: TcpStream| -> io::Result<Meter> {
+        let meter = |socket: TcpStream| -> io::Result<Meter<TcpStream>> {
             socket.set_nonblocking(false)?;
             socket.set_nodelay(true)?;
             let timeout = if polled {
@@ -322,10 +366,7 @@ impl Pair {
             }
             Box::new(StreamOwned::new(tls, sock))
         } else {
-            let cfg = tls::client_config(pin, mode, Some((cert, key))).map_err(invalid)?;
-            let mut tls =
-                ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
-                    .map_err(invalid)?;
+            let tls = client_tls(endpoint, cert, key, pin)?;
             let mut sock = meter(dial::connect(
                 start,
                 start + Duration::from_secs(90),
@@ -333,20 +374,9 @@ impl Pair {
                 Duration::from_millis(600),
                 |timeout| TcpStream::connect_timeout(&endpoint.into(), timeout),
             )?)?;
-            if polled {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                poll_handshake(&mut check, deadline, || {
-                    let transferred = tls.complete_io(&mut sock)?;
-                    Ok((transferred, !tls.is_handshaking()))
-                })?;
-            } else {
-                tls.complete_io(&mut sock)?;
-            }
-            mode.check(&tls, "worker", start.elapsed())
-                .map_err(invalid)?;
-            binding = tls
-                .export_keying_material([0; 32], label, None)
-                .map_err(invalid)?;
+            let (tls, session_binding) =
+                finish_client_tls(tls, &mut sock, polled.then_some(&mut check), start)?;
+            binding = session_binding;
             if !polled {
                 sock.socket
                     .set_read_timeout(Some(Duration::from_secs(180)))?;
@@ -361,6 +391,39 @@ impl Pair {
         })
     }
 }
+fn client_tls(
+    endpoint: SocketAddrV4,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    pin: &str,
+) -> io::Result<ClientConnection> {
+    let cfg = tls::client_config(pin, KeyExchange::Required, Some((cert, key))).map_err(invalid)?;
+    ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into())).map_err(invalid)
+}
+
+fn finish_client_tls(
+    mut tls: ClientConnection,
+    stream: &mut (impl Read + Write),
+    guard: Option<&mut dyn FnMut() -> io::Result<()>>,
+    start: Instant,
+) -> io::Result<(ClientConnection, [u8; 32])> {
+    if let Some(mut guard) = guard {
+        poll_handshake(&mut guard, Instant::now() + Duration::from_secs(15), || {
+            let transferred = tls.complete_io(stream)?;
+            Ok((transferred, !tls.is_handshaking()))
+        })?;
+    } else {
+        tls.complete_io(stream)?;
+    }
+    KeyExchange::Required
+        .check(&tls, "worker", start.elapsed())
+        .map_err(invalid)?;
+    let binding = tls
+        .export_keying_material([0; 32], b"EXPORTER-Kvalah-pair-v1", None)
+        .map_err(invalid)?;
+    Ok((tls, binding))
+}
+
 fn poll_handshake(
     guard: &mut impl FnMut() -> io::Result<()>,
     deadline: Instant,

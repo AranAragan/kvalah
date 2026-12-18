@@ -1,6 +1,10 @@
 //! Isolated MT01 lab endpoint. This never accepts a path, prompt or program from the wire.
 #![forbid(unsafe_code)]
+mod fragment;
 mod identity;
+pub use fragment::SingleFragment;
+#[cfg(windows)]
+pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
 use identity::Identity;
 use kvalah_transport::duplex::{Pair, WireQuota, poll_io};
 use ring::{
@@ -206,6 +210,7 @@ fn serve(
     me: Identity,
     context: Hash,
     mut store: Store,
+    fragment: Option<&SingleFragment>,
 ) -> io::Result<()> {
     (link.guard)(StorageAction::Setup)?;
     link.write_all(&(me.cert.len() as u16).to_be_bytes())?;
@@ -216,6 +221,9 @@ fn serve(
     for seq in 0..OPS {
         let q = receive::<74>(&mut link)?;
         let (op, id) = header(&q, seq, &context)?;
+        if let Some(fragment) = fragment {
+            fragment.permits(seq, op, id)?;
+        }
         link.action = match op {
             b'H' | b'G' => StorageAction::Read,
             b'P' => StorageAction::Write,
@@ -256,6 +264,17 @@ fn serve(
         link.write_all(&response)?;
         link.flush()?;
         link.action = StorageAction::Setup;
+        if let Some(fragment) = fragment {
+            check(status == 1)?;
+            println!(
+                "{}",
+                json!({
+                    "fragment_source":true, "run":fragment.run, "sequence":seq,
+                    "object":hex(&id), "bytes":data.len(), "binding":hex(&link.pair.binding()),
+                    "served":served, "tls":link.pair.traffic(), "end":op==b'X',
+                })
+            );
+        }
         if seq % 32 == 0 || op == b'X' {
             println!(
                 "{}",
@@ -411,6 +430,7 @@ fn client(
     context: Hash,
     mut received: Store,
     input: &Receiver<io::Result<String>>,
+    output: &mut impl Write,
 ) -> io::Result<()> {
     let n = u16::from_be_bytes(receive(&mut link)?) as usize;
     check((200..=1024).contains(&n))?;
@@ -421,10 +441,12 @@ fn client(
     check(rest.is_empty())?;
     let public = c.public_key().subject_public_key.data.as_ref();
     let peer = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public);
-    println!(
+    writeln!(
+        output,
         "{}",
         json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.pair.binding()),"tls":link.pair.traffic()})
-    );
+    )?;
+    output.flush()?;
     let mut first = 0;
     let mut upload_store = None;
     while first < OPS {
@@ -466,11 +488,13 @@ fn client(
             let body = if status == 1 && op == "G" {
                 if fault {
                     let partial = receive::<{ LEN / 2 }>(&mut link).map_err(peer_io)?;
-                    println!(
+                    writeln!(
+                        output,
                         "{}",
                         json!({"test_partial":partial.len(),"seq":seq,
                         "id":hex(id),"tls":link.pair.traffic()})
-                    );
+                    )?;
+                    output.flush()?;
                     return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
                 }
                 let b = receive::<LEN>(&mut link).map_err(peer_io)?;
@@ -484,12 +508,14 @@ fn client(
             } else {
                 "none"
             };
-            println!(
+            writeln!(
+                output,
                 "{}",
                 json!({"op":op,"seq":seq,"id":hex(id),"status":status,"signature":hex(&sig),
                 "body":body,"elapsed_us":t.elapsed().as_micros(),"tls":link.pair.traffic(),
                 "first":first,"count":ids.len()})
-            );
+            )?;
+            output.flush()?;
         }
         if op == "X" {
             return Ok(());
@@ -506,13 +532,20 @@ pub fn storage(
     rendezvous: bool,
     pin: &str,
     protocol: &str,
-    quota: Arc<WireQuota>,
+    admission: (Arc<WireQuota>, Option<&SingleFragment>),
     guard: &mut impl FnMut(StorageAction) -> io::Result<()>,
 ) -> io::Result<()> {
+    let (quota, fragment) = admission;
     guard(StorageAction::Setup)?;
     let context = parse_id(protocol)?;
     let me = Identity::load(false)?;
     let store = Store::open("fragments".into())?;
+    if let Some(fragment) = fragment {
+        fragment.validate()?;
+        check(
+            !rendezvous && store.count == 1 && store.get(&parse_id(&fragment.object)?)?.is_some(),
+        )?;
+    }
     let pair = Pair::open_bounded(
         endpoint,
         Some(peer),
@@ -531,6 +564,7 @@ pub fn storage(
         me,
         context,
         store,
+        fragment,
     )
 }
 
@@ -660,6 +694,10 @@ mod android_stop_tests {
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(windows)]
+    if args.as_slice() == ["pull-isolated-fragment"] {
+        return fragment::receive_isolated();
+    }
+    #[cfg(windows)]
     if let [flag, object, nonce, denied @ ..] = args.as_slice()
         && flag == "read-proof"
     {
@@ -748,6 +786,7 @@ pub fn cli() -> io::Result<()> {
                 me,
                 context,
                 store,
+                None,
             )
         })();
         let (rx, tx) = quota.traffic();
@@ -812,6 +851,7 @@ pub fn cli() -> io::Result<()> {
                 context,
                 Store::open(dest)?,
                 &input,
+                &mut io::stdout().lock(),
             )
         })();
         if let Some((quota, consent)) = ticket {
@@ -843,27 +883,13 @@ pub fn cli() -> io::Result<()> {
 /// itself supplies read and denial evidence after entering the child process.
 #[cfg(windows)]
 fn isolated_read_proof(object: &str, nonce: &str, denied: &[String]) -> io::Result<()> {
-    let [original, alternative, unrelated, other_fragment] = denied else {
-        return Err(bad());
-    };
     let id = parse_id(object)?;
     parse_id(nonce)?;
     let me = Identity::load(false)?;
     let allowed = PathBuf::from("approved");
     check(allowed.symlink_metadata()?.is_dir())?;
     let bytes = Store::open(allowed)?.get(&id)?.ok_or_else(bad)?;
-    let mut denials = Vec::new();
-    for (role, path) in [
-        ("full_source", original),
-        ("alternate_path", alternative),
-        ("unrelated_file", unrelated),
-        ("wrong_fragment", other_fragment),
-    ] {
-        check(Path::new(path).is_absolute())?;
-        let error = File::open(path).err().ok_or_else(bad)?;
-        check(error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error() == Some(5))?;
-        denials.push(json!({"role":role,"source":"win32","code":5}));
-    }
+    let denials = deny_files(denied)?;
     let payload = serde_json::to_vec(&json!({
         "pid":std::process::id(), "nonce":nonce, "role":"read-helper",
         "read_fragment":{"bytes":bytes.len(),"sha256":hex(&hash(&bytes))},
@@ -879,6 +905,26 @@ fn isolated_read_proof(object: &str, nonce: &str, denied: &[String]) -> io::Resu
         json!({"receipt":hex(&payload),"signature":hex(signature.as_ref())})
     );
     Ok(())
+}
+
+#[cfg(windows)]
+fn deny_files(denied: &[String]) -> io::Result<Vec<serde_json::Value>> {
+    let [original, alternative, unrelated, other_fragment] = denied else {
+        return Err(bad());
+    };
+    let mut denials = Vec::new();
+    for (role, path) in [
+        ("full_source", original),
+        ("alternate_path", alternative),
+        ("unrelated_file", unrelated),
+        ("wrong_fragment", other_fragment),
+    ] {
+        check(Path::new(path).is_absolute())?;
+        let error = File::open(path).err().ok_or_else(bad)?;
+        check(error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error() == Some(5))?;
+        denials.push(json!({"role":role,"source":"win32","code":5}));
+    }
+    Ok(denials)
 }
 
 static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

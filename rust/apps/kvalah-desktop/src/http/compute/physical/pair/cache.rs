@@ -5,7 +5,7 @@ use crate::ownership::{
     lab::{self, LabRole},
     lab_traffic,
 };
-use kvalah_memory_lab::StorageAction;
+use kvalah_memory_lab::{SingleFragment, StorageAction};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +18,10 @@ struct Request {
     uuid: String,
     #[serde(default)]
     traffic_limit_bytes: Option<u64>,
+    #[serde(default)]
+    fragment: Option<SingleFragment>,
+    #[serde(default)]
+    fragment_executable: Option<String>,
 }
 
 impl Request {
@@ -32,25 +36,41 @@ impl Request {
         {
             return Err(invalid());
         }
+        if let Some(fragment) = &self.fragment {
+            if self.rendezvous {
+                return Err(invalid());
+            }
+            fragment.validate()?;
+            let expected = self.fragment_executable.as_deref().ok_or_else(invalid)?;
+            kvalah_transport::parse_certificate_pin(expected).map_err(|_| invalid())?;
+        } else if self.fragment_executable.is_some() {
+            return Err(invalid());
+        }
         Ok(())
     }
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
-    const SCOPE: &str = "mt01-cache";
     let authority = lab::traffic_root(path)?;
     let dir = Directory::open(path).map_err(io::Error::other)?;
     let bytes = required(&dir, "cache.json")?;
     let digest = lab::digest(&bytes);
+    let req: Request = serde_json::from_slice(&bytes)?;
+    req.validate()?;
+    let scope = if req.fragment.is_some() {
+        "mt01-fragment"
+    } else {
+        "mt01-cache"
+    };
     if mode == "--cache-stop" && args.is_empty() {
-        lab::check(path, &digest, SCOPE, true)?;
+        lab::check(path, &digest, scope, true)?;
         return dir.create("revoked", b"cache").map_err(io::Error::other);
     }
     if mode == "--cache-reconcile" {
         let [generation] = args else {
             return Err(invalid());
         };
-        let session = lab::check(path, &digest, SCOPE, true)?;
+        let session = lab::check(path, &digest, scope, true)?;
         if required(&dir, "consumed")? != session.generation.to_string().as_bytes()
             || required(&dir, "revoked")? != b"cache"
             || path.join("terminal").try_exists()?
@@ -68,26 +88,38 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
     }
     enabled(path)?;
-    let req: Request = serde_json::from_slice(&bytes)?;
-    req.validate()?;
     if std::env::current_dir()?.canonicalize()? != path.canonicalize()?
         || required(&dir, "leaf.der")? != required(&dir, "identity.der")?
     {
         return Err(invalid());
     }
-    if mode == "--cache-consent" {
-        return lab::enroll(path, &digest, SCOPE, args, host::platform_default_policy());
+    if let Some(expected) = &req.fragment_executable {
+        let image = std::env::current_exe()?;
+        if std::fs::metadata(&image)?.len() > 64 << 20
+            || lab::digest(&std::fs::read(image)?) != *expected
+        {
+            return Err(invalid());
+        }
     }
-    if mode != "--cache-run" || !args.is_empty() {
+    if mode == "--cache-consent" {
+        return lab::enroll(path, &digest, scope, args, host::platform_default_policy());
+    }
+    let check_only = mode == "--cache-fragment-check" && req.fragment.is_some();
+    if (mode != "--cache-run" && !check_only) || !args.is_empty() {
         return Err(invalid());
     }
-    let session = lab::check(path, &digest, SCOPE, false)?;
+    let session = lab::check(path, &digest, scope, false)?;
     let mut monitor = Monitor::new(path, &req.uuid, true)?;
     monitor.coexist = crate::http::compute::physical::coexist::Runtime::new(&session, &digest)?;
     let policy = monitor.governor.policy();
     if policy.cpu_target_pct > 25
         || policy.gpu_target_pct > 25
-        || monitor.governor.remaining_wall_ms() < 930000
+        || monitor.governor.remaining_wall_ms()
+            < if req.fragment.is_some() {
+                90_000
+            } else {
+                930_000
+            }
     {
         return Err(invalid());
     }
@@ -98,7 +130,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let network = authority;
     let operation = format!("cache/{:016x}", session.generation);
     let available = available.min(req.traffic_limit_bytes.unwrap_or(u64::MAX));
-    let request = kvalah_memory_lab::STORAGE_WIRE_WINDOW;
+    let request = if req.fragment.is_some() {
+        kvalah_memory_lab::planned_wire_window(2)?
+    } else {
+        kvalah_memory_lab::STORAGE_WIRE_WINDOW
+    };
     let mut checked = [None::<Instant>; 3];
     let started = Instant::now();
     let mut guard = |action| {
@@ -108,7 +144,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             StorageAction::Write => LabRole::Write,
         };
         let authority = std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").ok_or_else(invalid)?;
-        if started.elapsed() >= Duration::from_secs(890)
+        if started.elapsed() >= Duration::from_secs(if req.fragment.is_some() { 75 } else { 890 })
             || path.join("revoked").try_exists()?
             || Path::new(&authority).join("revoked").try_exists()?
         {
@@ -120,7 +156,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             StorageAction::Write => 2,
         };
         if checked[slot].is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
-            let current = lab::check(path, &digest, SCOPE, false)?;
+            let current = lab::check(path, &digest, scope, false)?;
             let configured =
                 crate::ownership::limits::policy(path, host::platform_default_policy())?;
             if configured.revision != revision
@@ -137,11 +173,33 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Ok(())
     };
     guard(StorageAction::Setup)?;
+    if check_only {
+        if dir
+            .read("consumed", 64)
+            .map_err(io::Error::other)?
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        guard(StorageAction::Read)?;
+        lab_traffic::check_available(&network, &operation, available, request)?;
+        println!(
+            "{}",
+            json!({"fragment_source_ready":true,"wire_window":request,
+                            "generation":session.generation.to_string()})
+        );
+        return Ok(());
+    }
     dir.create("consumed", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)?;
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let result = lease.start_meter().and_then(|()| {
-        let limit = lab_traffic::reserve(&network, &operation, available, request)?;
+        let limit = if req.fragment.is_some() {
+            lab_traffic::reserve_exact(&network, available, &[(&operation, request)])?;
+            request
+        } else {
+            lab_traffic::reserve(&network, &operation, available, request)?
+        };
         let quota = kvalah_transport::duplex::WireQuota::new(limit)?;
         let result = kvalah_memory_lab::storage(
             req.endpoint,
@@ -149,7 +207,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             req.rendezvous,
             &req.pin,
             &req.protocol,
-            quota.clone(),
+            (quota.clone(), req.fragment.as_ref()),
             &mut guard,
         );
         let (rx, tx) = quota.traffic();
@@ -193,6 +251,8 @@ mod tests {
             pin: "a".repeat(64),
             uuid: String::new(),
             traffic_limit_bytes: None,
+            fragment: None,
+            fragment_executable: None,
             protocol: "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51".into(),
         };
         r.validate().unwrap();

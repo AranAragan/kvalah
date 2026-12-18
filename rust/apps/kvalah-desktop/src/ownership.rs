@@ -238,6 +238,17 @@ impl Lease {
         })
     }
 
+    /// A supervised transfer can own descendants. The in-process PID alone
+    /// must never make this fence recoverable if the controller disappears.
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    pub(crate) fn require_transfer_drain(&mut self) -> io::Result<()> {
+        if self.fence.owner != Some(Workload::ModelTransfer) {
+            return Err(io::Error::other("expected a model transfer lease"));
+        }
+        self.fence.local_transfer_pid = None;
+        write(&self.directory, &self.fence)
+    }
+
     pub(crate) fn start_meter(&mut self) -> io::Result<()> {
         budget::begin(&self.directory, self.fence.generation)?;
         self.metered = Some(Instant::now());

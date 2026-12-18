@@ -290,7 +290,13 @@ async fn main() -> io::Result<()> {
         #[cfg(feature = "memory-transfer-lab")]
         if matches!(
             mode.to_str(),
-            Some("--cache-consent" | "--cache-run" | "--cache-stop" | "--cache-reconcile")
+            Some(
+                "--cache-consent"
+                    | "--cache-run"
+                    | "--cache-stop"
+                    | "--cache-reconcile"
+                    | "--cache-fragment-check"
+            )
         ) {
             return http::pair::command(&path, &mode, args.collect());
         }
@@ -307,6 +313,10 @@ async fn main() -> io::Result<()> {
                     | "--memory-route-authority"
                     | "--memory-traffic-reserve"
                     | "--memory-traffic-finish"
+                    | "--fragment-consent"
+                    | "--fragment-check"
+                    | "--fragment-receive"
+                    | "--fragment-stop"
             )
         ) {
             return http::pair::command(&path, &mode, args.collect());
