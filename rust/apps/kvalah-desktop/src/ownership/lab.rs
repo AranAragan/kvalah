@@ -49,6 +49,7 @@ fn allows(scope: &str, role: LabRole) -> bool {
     match scope {
         "mt01-cache" => matches!(role, LabRole::Preflight | LabRole::Read | LabRole::Write),
         "mt01-score-local" => matches!(role, LabRole::Preflight | LabRole::Score),
+        "mt01-score-short" => matches!(role, LabRole::Preflight | LabRole::Score | LabRole::Read),
         "mt01-score-three" | "mt01-score-four" | "mt01-score-phone" | "mt01-score-drop" => true,
         _ => false,
     }
@@ -170,6 +171,10 @@ fn active(profile: &Directory, host: &Directory) -> io::Result<()> {
     Ok(())
 }
 
+fn host_grant(binding: &str) -> String {
+    format!("mt01-score-grant-{binding}.json")
+}
+
 pub(crate) fn enroll(
     path: &Path,
     config: &str,
@@ -194,8 +199,9 @@ pub(crate) fn enroll(
     let coexist = new_active(&host, scope, permission.to_str().ok_or_else(denied)?, base)?;
     let issued = time()?;
     let generation = getrandom::u64().map_err(|_| denied())?.max(1);
+    let score = scope.starts_with("mt01-score-");
     let permit = Consent {
-        version: if coexist.is_some() { 3 } else { 2 },
+        version: 2 + u8::from(coexist.is_some()) + 2 * u8::from(score),
         binding: digest(&binding),
         config: config.into(),
         identity: local,
@@ -213,9 +219,25 @@ pub(crate) fn enroll(
         return Err(denied());
     }
     active(&domain.profile, &domain)?;
+    if domain
+        .profile
+        .read(SESSION, 2048)
+        .map_err(|_| denied())?
+        .is_some()
+    {
+        return Err(denied());
+    }
+    let raw = serde_json::to_vec(&permit)?;
+    if score {
+        // The profile contains a receipt, not the sole source of scoring authority.
+        // A crash between these writes burns the grant without admitting a process.
+        domain
+            .create(&host_grant(&permit.binding), &raw)
+            .map_err(io::Error::other)?;
+    }
     domain
         .profile
-        .create(SESSION, &serde_json::to_vec(&permit)?)
+        .create(SESSION, &raw)
         .map_err(io::Error::other)
 }
 
@@ -223,22 +245,40 @@ pub(crate) struct Session {
     pub generation: u64,
     pub expires: u64,
     pub active: Option<ActiveConsent>,
+    #[cfg(windows)]
+    pub issued: u64,
+    #[cfg(windows)]
+    pub binding: String,
+    #[cfg(windows)]
+    pub identity: String,
+    #[cfg(windows)]
+    pub receipt: String,
+    #[cfg(windows)]
+    pub anchored: bool,
 }
 
 /// Stop needs proof of local ownership and the same exact target. Expiry and
 /// revocation only remove the right to compute, export or dispatch.
 pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::Result<Session> {
     let (profile, host, binding) = roots(path)?;
-    let p: Consent = serde_json::from_slice(&read(&profile, SESSION, 2048)?)?;
+    let raw = read(&profile, SESSION, 2048)?;
+    let p: Consent = serde_json::from_slice(&raw)?;
+    let anchored = matches!(p.version, 4 | 5);
+    let version = p.version - 2 * u8::from(anchored);
     if !match &p.active {
-        None => p.version == 2,
-        Some(active) => p.version == 3 && active.valid(scope),
+        None => version == 2,
+        Some(active) => version == 3 && active.valid(scope),
     } || p.generation == 0
         || p.scope != scope
         || p.config != config
         || p.binding != digest(&binding)
         || read(&profile, "host-binding-v1.json", 512)? != binding
         || p.identity != digest(&read(&profile, "leaf.der", 16384)?)
+    {
+        return Err(denied());
+    }
+    if anchored
+        && (!scope.starts_with("mt01-score-") || read(&host, &host_grant(&p.binding), 2048)? != raw)
     {
         return Err(denied());
     }
@@ -253,5 +293,15 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
         generation: p.generation,
         expires: p.expires,
         active: p.active,
+        #[cfg(windows)]
+        issued: p.issued,
+        #[cfg(windows)]
+        binding: p.binding,
+        #[cfg(windows)]
+        identity: p.identity,
+        #[cfg(windows)]
+        receipt: digest(&raw),
+        #[cfg(windows)]
+        anchored,
     })
 }

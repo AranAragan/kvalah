@@ -7,6 +7,7 @@ import {isAbsolute, join} from "node:path";
 import {once} from "node:events";
 import {checkTranscript} from "./receipts.mjs";
 import {VerifiedRows} from "./verified-rows.mjs";
+import {generation} from "./session-readiness.mjs";
 
 const now=()=>process.hrtime.bigint();
 const us=t=>Number((now()-t)/1000n);
@@ -15,7 +16,9 @@ const check=(ok,msg)=>{ if(!ok) throw Error(msg) };
 const protocol="728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
 const appPin="ce6edc5eabfcf9233446cc15abe11d0cf4462f9ed00b16a317b0bc48cef74f13";
 const bankPin="9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681";
-const permitted=["score-local","score-three","score-four","score-phone","score-drop"];
+const rowsPin="bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1";
+const permitted=["score-local","score-three","score-four","score-phone","score-drop","score-short"];
+const routeAuthorities = new WeakSet();
 const reader=(path,pin)=>{
   const bytes=read(path);
   check(sha(bytes)===pin,"input digest");
@@ -62,12 +65,43 @@ async function authorityCommand(exe, args) {
   return output;
 }
 
+export async function readGrantProof(exe, profile, approvedRoute, routePin, recipe, approved) {
+  check(/^[0-9a-f]{64}$/.test(approvedRoute) && approvedRoute === routePin, "unapproved route");
+  const host = process.env.KVALAH_LAB_AUTHORITY_DIR;
+  check(typeof host === "string" && isAbsolute(host), "missing local authority");
+  const proof = JSON.parse(await authorityCommand(exe, [profile, "--memory-grant-proof", approvedRoute]));
+  check(generation(proof.generation) && Number.isSafeInteger(proof.issued) &&
+    Number.isSafeInteger(proof.expires) && proof.expires - proof.issued <= 1500 &&
+    /^[0-9a-f]{64}$/.test(proof.profile) && proof.config === recipe &&
+    proof.route === routePin && proof.desktop === approved, "grant proof");
+  const limits = join(host, "lab-compute-limits-v1.json");
+  const stored = join(host, "mt01-score-grant-"+proof.profile+".json");
+  const initialWall = Date.now();
+  const start = now();
+  function validate() {
+    const wall = Date.now();
+    check(wall >= initialWall && wall >= proof.issued * 1000 && wall < proof.expires * 1000 &&
+      us(start) < (proof.expires * 1000 - initialWall) * 1000 &&
+      !existsSync(join(host, "revoked")) && !existsSync(join(profile, "revoked")) &&
+      !existsSync(join(profile, "consumed")) && !existsSync(join(profile, "terminal")) &&
+      !existsSync(join(profile, "wire-request-v2.json")) &&
+      sha(read(join(profile, "memory-consent-v2.json"))) === proof.consent_sha256 &&
+      sha(read(stored)) === proof.consent_sha256 &&
+      sha(read(join(profile, "host-binding-v1.json"))) === proof.profile &&
+      sha(read(join(profile, "memory.json"))) === recipe &&
+      (existsSync(limits) ? sha(read(limits)) : null) === proof.limits &&
+      sha(read(join(profile, "route.json"))) === routePin, "grant proof lost");
+  }
+  validate();
+  return {...proof, validate};
+}
+
 export async function readAuthority(exe, profile, approvedRoute, routePin) {
   check(/^[0-9a-f]{64}$/.test(approvedRoute) && approvedRoute === routePin, "unapproved route");
   const host = process.env.KVALAH_LAB_AUTHORITY_DIR;
   check(typeof host === "string" && isAbsolute(host), "missing local authority");
   const proof = JSON.parse(await authorityCommand(exe, [profile, "--memory-route-authority", approvedRoute]));
-  check(/^[1-9][0-9]{0,19}$/.test(proof.generation) &&
+  check(generation(proof.generation) &&
     Number.isSafeInteger(proof.expires) && /^[0-9a-f]{64}$/.test(proof.consent_sha256), "route authorization schema");
   check(proof.limits_sha256 === null || /^[0-9a-f]{64}$/.test(proof.limits_sha256),
     "resource policy authorization");
@@ -87,8 +121,9 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
       "route authority lost");
   }
   validate();
-  return {
+  const authority = Object.freeze({
     validate, generation: proof.generation, consentDigest: proof.consent_sha256,
+    input: proof.input,
     async reserve(requests) {
       validate();
       const ticket = JSON.parse(await authorityCommand(exe,
@@ -100,7 +135,9 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
     finish(peer, run, receipt) {
       return authorityCommand(exe, [profile, "--memory-traffic-finish", approvedRoute, peer, run, receipt ?? "-"]);
     }
-  };
+  });
+  routeAuthorities.add(authority);
+  return authority;
 }
 
 class PeerEnded extends Error {
@@ -272,16 +309,22 @@ function channel(conf,peer,dir,name,validate,cacheLimit,authority,run,limit) {
 }
 
 export async function begin(profile,packet,routePin,authority = null) {
-  const {mode,root,files}=packet;
+  const {mode,n,root,files}=packet;
+  const short = mode === "score-short";
   check(online(mode)&&packet.protocol===protocol&&files["bank.json"]===bankPin,"contract");
+  check(n === (short ? 1 : 128), "row count");
+  check(routeAuthorities.has(authority), "native route authority");
+  if (short) check(authority?.input === files["rows.json"], "one-row grant");
   const config=reader(join(profile,"route.json"),routePin);
   const {ids}=reader(join(root,"bank.json"),bankPin);
-  const rows=reader(join(root,"rows.json"),"bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1");
+  const rows=reader(join(root,"rows.json"),short ? files["rows.json"] : rowsPin);
   const cacheLimit = config.verified_cache_rows ?? 0;
   const seedPolicy = config.seed_policy ?? "populate";
   const clientDigest = config.client_sha256 ?? appPin;
   const failover = config.s21_failover ?? "planned";
   const testDrop = config.s21_test_drop_at;
+  if (short) check(cacheLimit === 0 && seedPolicy === "already_placed" &&
+    testDrop === undefined && config.s21_failover === undefined, "short read-only route");
   check(["planned","replica","none"].includes(failover) &&
     (failover === "planned" || (authority && mode === "score-drop")) &&
     (testDrop === undefined || (failover !== "planned" &&
@@ -291,7 +334,7 @@ export async function begin(profile,packet,routePin,authority = null) {
   const validate = authority ? authority.validate : () => {};
   check(isAbsolute(config.home) && isAbsolute(config.app) &&
     /^[0-9a-f]{64}$/.test(clientDigest) &&
-    Object.keys(ids).length===1200 && rows.length===128 &&
+    Object.keys(ids).length===1200 && rows.length===n &&
     sha(read(config.app))===clientDigest, "pinned plan");
   check(Number.isSafeInteger(cacheLimit) && cacheLimit >= 0 && cacheLimit <= 512 &&
     (seedPolicy === "populate" || seedPolicy === "already_placed") &&
@@ -300,22 +343,28 @@ export async function begin(profile,packet,routePin,authority = null) {
   validate();
   const peers={};
   const sends={};
-  for(const [key,id] of Object.entries(ids)){
+  const hits = row => row.query.map(group => group.find(key => Object.hasOwn(ids,key))).filter(Boolean);
+  const keys = short ? new Set(hits(rows[0])) : Object.keys(ids);
+  for(const key of keys){
     const rank=route(key,mode);
     const replica = mode === "score-drop" && rank[0] === "s21" && failover !== "none";
     for(const node of rank.slice(0,replica?2:1)){
-      if(node!=="msi")(sends[node]??=new Set()).add(id);
+      if(node!=="msi")(sends[node]??=new Set()).add(ids[key]);
     }
   }
   const names=["rog","mac","s21"].filter(node=>node in sends);
+  if (short) {
+    check(names.length > 0 && Object.keys(config.short_reads ?? {}).length === names.length &&
+      names.every(role => Array.isArray(config.short_reads[role]) &&
+        JSON.stringify([...config.short_reads[role]].sort()) === JSON.stringify([...sends[role]].sort())),
+    "one-row fragment plan");
+  }
   const plan=names.map(peer=>({peer,run:randomBytes(8).toString("hex"),
     commands:1+(seedPolicy==="populate"?2*sends[peer].size:0)}));
   const requested=new Map(plan.map(item=>[item.peer,item]));
   for(const row of rows){
     const reads=new Map();
-    for(const group of row.query){
-      const key=group.find(k=>Object.hasOwn(ids,k));
-      if(!key)continue;
+    for(const key of hits(row)){
       const rank=route(key,mode);
       const copies=mode==="score-drop"&&rank[0]==="s21"&&failover!=="none"?2:1;
       for(const peer of rank.slice(0,copies)){
@@ -369,7 +418,7 @@ export async function begin(profile,packet,routePin,authority = null) {
     return {
       async supply(i){
         validate();
-        check(i===next++&&i<128,"row order");
+        check(i===next++&&i<n,"row order");
         if(i===64&&mode==="score-drop"&&failover==="planned"){
           await peers.s21.close();delete peers.s21;
         }
@@ -389,9 +438,7 @@ export async function begin(profile,packet,routePin,authority = null) {
           }
           return {groups,refs};
         };
-        for(const group of rows[i].query){
-          const key=group.find(k=>Object.hasOwn(ids,k));
-          if(!key)continue;
+        for(const key of hits(rows[i])){
           const rank=route(key,mode);
           needs.push({rank,id:ids[key]});
         }
@@ -446,7 +493,7 @@ export async function begin(profile,packet,routePin,authority = null) {
         return item;
       },
       async close(){
-        check(next===128,"partial run");
+        check(next===n,"partial run");
         for(const c of Object.values(peers))await c.close();
       },
       stop

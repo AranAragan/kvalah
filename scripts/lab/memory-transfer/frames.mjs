@@ -1,6 +1,6 @@
 // Local signed supervisor protocol. No control connection to a Worker.
-import {begin,online,readAuthority} from "./stream.mjs";
-import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
+import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
+import {requireFullRun, requireShortRun, requiresFullGate} from "./full-run-gate.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -33,11 +33,18 @@ const expected = mode === "extract" ? 34 : mode === "fit" ? 49 : n + 1;
 const started = process.hrtime.bigint();
 journal({schema:2,start:Date.now(),approved,recipe,mode,n});
 try {
+  phase = "checking-launch";
+  if (requiresFullGate(mode,n) || mode === "score-short") {
+    const grant = await readGrantProof(exe,profile,config.route_sha256,routePin,recipe,approved)
+      .catch(() => null);
+    const attempt = {profile,routePin,approved,authority:grant,packet:config.packet};
+    if (mode === "score-short") requireShortRun(attempt);
+    else requireFullRun(attempt);
+  }
+  phase = "checking-authority";
   const authority = config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)
     : null;
-  phase = "checking-full-run";
-  if(requiresFullGate(mode,n))requireFullRun({profile,routePin,approved,authority});
   phase = "opening-peers";
   broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
   // Assert the original consent and deadline again after preparing the peers.
@@ -77,6 +84,7 @@ try {
     if(broker&&seq>0&&!terminal){
       const r=msg.payload.data.data;
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
+      if (mode === "score-short") check(r.read_bytes === row.bytes && row.bytes > 0, "short scorer did not read the verified page");
     }
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){

@@ -659,6 +659,12 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if let [flag, object, nonce, denied @ ..] = args.as_slice()
+        && flag == "read-proof"
+    {
+        return isolated_read_proof(object, nonce, denied);
+    }
     if let [flag] = args.as_slice()
         && matches!(flag.as_str(), "init" | "pin")
     {
@@ -832,6 +838,49 @@ pub fn cli() -> io::Result<()> {
         result
     }
 }
+
+/// The launcher checks the Windows token and Job before release. The helper
+/// itself supplies read and denial evidence after entering the child process.
+#[cfg(windows)]
+fn isolated_read_proof(object: &str, nonce: &str, denied: &[String]) -> io::Result<()> {
+    let [original, alternative, unrelated, other_fragment] = denied else {
+        return Err(bad());
+    };
+    let id = parse_id(object)?;
+    parse_id(nonce)?;
+    let me = Identity::load(false)?;
+    let allowed = PathBuf::from("approved");
+    check(allowed.symlink_metadata()?.is_dir())?;
+    let bytes = Store::open(allowed)?.get(&id)?.ok_or_else(bad)?;
+    let mut denials = Vec::new();
+    for (role, path) in [
+        ("full_source", original),
+        ("alternate_path", alternative),
+        ("unrelated_file", unrelated),
+        ("wrong_fragment", other_fragment),
+    ] {
+        check(Path::new(path).is_absolute())?;
+        let error = File::open(path).err().ok_or_else(bad)?;
+        check(error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error() == Some(5))?;
+        denials.push(json!({"role":role,"source":"win32","code":5}));
+    }
+    let payload = serde_json::to_vec(&json!({
+        "pid":std::process::id(), "nonce":nonce, "role":"read-helper",
+        "read_fragment":{"bytes":bytes.len(),"sha256":hex(&hash(&bytes))},
+        "denials":denials,
+    }))?;
+    let message = [b"Kvalah-MT01-read-proof/v1\0".as_slice(), &payload].concat();
+    let signature = me
+        .signer
+        .sign(&SystemRandom::new(), &message)
+        .map_err(|_| bad())?;
+    println!(
+        "{}",
+        json!({"receipt":hex(&payload),"signature":hex(signature.as_ref())})
+    );
+    Ok(())
+}
+
 static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

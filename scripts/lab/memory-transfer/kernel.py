@@ -15,7 +15,7 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
-LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop"}
+LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop", "score-short"}
 
 
 def require(ok):
@@ -309,6 +309,7 @@ def execute(mode, rows, model, inp, out):
         start = time.perf_counter_ns()
         hits = 0
         digest = None
+        read_bytes = 0
         if mode in LIVE:
             ids = [next((manifest[k] for k in group if k in manifest), None) for group in r["query"]]
             ids = [k for k in ids if k]
@@ -316,6 +317,7 @@ def execute(mode, rows, model, inp, out):
             page = inp / ("page-" + str(i))
             require(hits <= 192 and page.stat().st_size == hits * 3072)
             raw = page.read_bytes()
+            read_bytes = len(raw)
             digest = sha(raw)
             require([sha(raw[j:j+3072]) for j in range(0, len(raw), 3072)] == ids)
             m = torch.frombuffer(bytearray(raw), dtype=torch.float16).view(-1, 1536).float().mean(0, keepdim=True) if hits else torch.zeros(1, 1536)
@@ -338,7 +340,7 @@ def execute(mode, rows, model, inp, out):
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
-        yield {"row": i, "hits": hits, "digest": digest}
+        yield {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
     require(len(outputs) == len(rows))
     write_output(out / "predictions.json", outputs)
 
@@ -366,24 +368,30 @@ def isolation():
         require(k.IsProcessInJob(w.HANDLE(-1), None, c.byref(job)) and job.value)
     finally:
         k.CloseHandle(token)
-    for name in sys.argv[-3:]:
+    denials = []
+    for index, name in enumerate(sys.argv[-3:]):
         try:
             fd = os.open(name, os.O_RDONLY)
         except OSError as exc:
             require(exc.errno in (errno.EPERM, errno.EACCES))
+            denials.append(dict(probe=index, source="python_errno", code=exc.errno,
+                                winerror=getattr(exc, "winerror", None)))
         else:
             os.close(fd)
             raise PermissionError("missing isolation")
+    return denials
 
 
 def run():
     packet, _, dest = sys.argv[1:4]
     out = Path(dest)
-    isolation()
+    denials = isolation()
     cfg = json.loads(packet)
     inp = Path(cfg["root"])
     mode = cfg["mode"]
     require(cfg["protocol"] == PROTOCOL and mode in LIVE | {"extract", "fit", "score-donor", "score-target"})
+    if mode in LIVE:
+        require(cfg["n"] == (1 if mode == "score-short" else 128))
     donor = mode in {"extract", "score-donor"}
     allowed = {"rows.json", "model.safetensors"}
     if mode in LIVE:
@@ -416,7 +424,7 @@ def run():
             require(time.monotonic() - t < 120)
             time.sleep(0.008)
     deliver(0, dict(torch=str(torch.__version__), cuda=torch.version.cuda, frozen=len(versions),
-                    container=True, capabilities=0, probes=3,
+                    container=True, capabilities=0, probes=len(denials), access_denials=denials,
                     reference=parity(model, rows[0]) if mode in ('extract', 'fit') else None))
     for index, record in enumerate(execute(mode, rows, model, inp, out), 1):
         deliver(index, record)

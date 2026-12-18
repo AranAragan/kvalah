@@ -303,6 +303,7 @@ async fn main() -> io::Result<()> {
                     | "--memory-run"
                     | "--memory-stop"
                     | "--memory-observe-duty"
+                    | "--memory-grant-proof"
                     | "--memory-route-authority"
                     | "--memory-traffic-reserve"
                     | "--memory-traffic-finish"

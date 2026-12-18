@@ -3,13 +3,22 @@
 use super::*;
 use crate::http::compute::physical::{MemoryReserve, coexist};
 use crate::ownership::lab;
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+};
 
 const PROTOCOL: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
 const RUNTIME: &str = "acb7b904f1f6040afd9afecaf6e04960c9a8f215671c1b80af1ff822b9677ae5";
 const PYTHON: &str = "0b471133e110cfb53a061cad528ce8e517d7b9ac41a0a396c39ad795a487fc14";
 const DONOR: &str = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945";
 const RECIPIENT: &str = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe";
+const FROZEN_ROWS: &str = "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1";
+const BANK: &str = "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681";
+const SHORT: &str = "score-short";
+const PEERS: [&str; 3] = ["rog", "mac", "s21"];
+const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
 const LAUNCH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../scripts/lab/memory-transfer/launch.py"
@@ -61,8 +70,9 @@ impl Packet {
                 "score-target" | "score-local" | "score-three" | "score-four" | "score-phone"
                 | "score-drop",
                 128,
-            ) => (
-                "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1",
+            ) => (FROZEN_ROWS, RECIPIENT),
+            (SHORT, 1) => (
+                self.files.get("rows.json").ok_or_else(invalid)?.as_str(),
                 RECIPIENT,
             ),
             _ => return Err(invalid()),
@@ -73,11 +83,10 @@ impl Packet {
         {
             required.extend(["bank.json", "memory.safetensors"]);
             check(
-                self.files.get("bank.json").is_some_and(|x| {
-                    x == "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681"
-                }) && self.files.get("memory.safetensors").is_some_and(|x| {
-                    x == "37b02b12bbc0e5ea1d800ba11b4401410157fa962019114c8dfc7458ffec0c2b"
-                }),
+                self.files.get("bank.json").is_some_and(|x| x == BANK)
+                    && self.files.get("memory.safetensors").is_some_and(|x| {
+                        x == "37b02b12bbc0e5ea1d800ba11b4401410157fa962019114c8dfc7458ffec0c2b"
+                    }),
             )?;
         } else if model == RECIPIENT {
             required.extend(["table.safetensors", "keys.json"]);
@@ -96,6 +105,10 @@ impl Packet {
                 && self.files["model.safetensors"] == model,
         )
     }
+
+    fn needs_isolated_launcher(&self) -> bool {
+        self.mode == SHORT || (self.mode.starts_with("score-") && self.n >= 128)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +122,80 @@ struct Spec {
     packet: Packet,
     #[serde(default)]
     route_sha256: Option<String>,
+    #[serde(default)]
+    short_source: Option<PathBuf>,
+}
+
+fn short_row(frozen: &[u8], short: &[u8], short_pin: &str) -> io::Result<Value> {
+    check(lab::digest(frozen) == FROZEN_ROWS && lab::digest(short) == short_pin)?;
+    let all: Vec<Value> = serde_json::from_slice(frozen)?;
+    let [one]: [Value; 1] = serde_json::from_slice(short)?;
+    check(
+        all.len() == 128
+            && one == all[0]
+            && one.get("label").is_none()
+            && one["hash"].as_str().is_some_and(pin),
+    )?;
+    Ok(one)
+}
+
+type ShortReads = BTreeMap<String, BTreeSet<String>>;
+
+fn short_reads(row: &Value, raw: &[u8]) -> io::Result<ShortReads> {
+    check(lab::digest(raw) == BANK)?;
+    let bank: Value = serde_json::from_slice(raw)?;
+    let ids = bank["ids"]
+        .as_object()
+        .filter(|ids| ids.len() == 1200)
+        .ok_or_else(invalid)?;
+    let groups: Vec<Vec<String>> = serde_json::from_value(row["query"].clone())?;
+    check(groups.len() <= 192)?;
+    let protocol = kvalah_transport::parse_certificate_pin(PROTOCOL).map_err(|_| invalid())?;
+    let mut reads = ShortReads::new();
+    for key in groups
+        .iter()
+        .filter_map(|group| group.iter().find(|key| ids.contains_key(*key)))
+    {
+        let key_bytes = kvalah_transport::parse_certificate_pin(key).map_err(|_| invalid())?;
+        let role = ["msi", "rog", "mac", "s21"]
+            .into_iter()
+            .max_by_key(|role| {
+                lab::digest(
+                    &[
+                        b"MT01/placement/v1".as_slice(),
+                        &protocol,
+                        &key_bytes,
+                        role.as_bytes(),
+                    ]
+                    .concat(),
+                )
+            })
+            .ok_or_else(invalid)?;
+        if role != "msi" {
+            let id = ids[key].as_str().filter(|id| pin(id)).ok_or_else(invalid)?;
+            reads.entry(role.into()).or_default().insert(id.into());
+        }
+    }
+    check(!reads.is_empty())?;
+    Ok(reads)
+}
+
+fn read_rows(file: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(file)?;
+    let mut raw = Vec::new();
+    file.take(max + 1).read_to_end(&mut raw)?;
+    check(raw.len() as u64 <= max)?;
+    Ok(raw)
+}
+
+fn require_isolated_launcher(packet: &Packet) -> io::Result<()> {
+    if packet.needs_isolated_launcher() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            LAUNCHER_DENIAL,
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
@@ -154,6 +241,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     enabled(path)?;
     plan.packet.validate()?;
+    check((plan.packet.mode == SHORT) == plan.short_source.is_some())?;
     check(
         plan.package
             .strip_prefix("Kvalah.MT01.")
@@ -175,12 +263,44 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             pin(route)
                 && matches!(
                     plan.packet.mode.as_str(),
-                    "score-local" | "score-three" | "score-four" | "score-phone" | "score-drop"
+                    "score-local"
+                        | "score-three"
+                        | "score-four"
+                        | "score-phone"
+                        | "score-drop"
+                        | SHORT
                 )
                 && lab::digest(&required(&d, "route.json")?) == *route,
         )?;
     }
     if mode == "--memory-consent" {
+        if let Some(source) = &plan.short_source {
+            check(
+                source.is_absolute()
+                    && !source.starts_with(&plan.packet.root)
+                    && plan.route_sha256.is_some(),
+            )?;
+            let options: Value = serde_json::from_slice(&required(&d, "route.json")?)?;
+            check(
+                options["seed_policy"] == "already_placed"
+                    && options["verified_cache_rows"].as_u64() == Some(0)
+                    && options.get("s21_test_drop_at").is_none()
+                    && options.get("s21_failover").is_none(),
+            )?;
+            let row = short_row(
+                &read_rows(source, 8 * 1024 * 1024)?,
+                &read_rows(&plan.packet.root.join("rows.json"), 256 * 1024)?,
+                &plan.packet.files["rows.json"],
+            )?;
+            let reads: ShortReads = serde_json::from_value(options["short_reads"].clone())?;
+            check(
+                reads
+                    == short_reads(
+                        &row,
+                        &read_rows(&plan.packet.root.join("bank.json"), 512 * 1024)?,
+                    )?,
+            )?;
+        }
         return lab::enroll(
             path,
             &pinning,
@@ -188,6 +308,52 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             args,
             host::platform_default_policy(),
         );
+    }
+    if mode == "--memory-grant-proof" {
+        let [route] = args else {
+            return Err(invalid());
+        };
+        check(
+            plan.packet.needs_isolated_launcher() && route.to_str() == plan.route_sha256.as_deref(),
+        )?;
+        let session = lab::check(path, &pinning, &scope, false)?;
+        let generation = session.generation.to_string();
+        check(
+            session.anchored
+                && !marker_matches(&d, "consumed", &generation)?
+                && !marker_matches(&d, "terminal", &generation)?
+                && d.read("wire-request-v2.json", 512)
+                    .map_err(io::Error::other)?
+                    .is_none(),
+        )?;
+        let desktop = lab::digest(&fs::read(std::env::current_exe()?)?);
+        let limits = root
+            .read("lab-compute-limits-v1.json", 2048)
+            .map_err(io::Error::other)?
+            .map(|bytes| lab::digest(&bytes));
+        println!(
+            "{}",
+            json!({
+                "generation": generation, "issued": session.issued, "expires": session.expires,
+                "profile": session.binding, "identity": session.identity, "consent_sha256": session.receipt,
+                "config": pinning, "route": plan.route_sha256, "action": plan.packet.mode, "rows": plan.packet.n,
+                "input": plan.packet.files["rows.json"], "desktop": desktop, "limits": limits,
+                "launcher_denial": require_isolated_launcher(&plan.packet).err().map(|error| error.to_string())
+            })
+        );
+        return Ok(());
+    }
+    if matches!(
+        mode.to_str(),
+        Some(
+            "--memory-run"
+                | "--memory-owned"
+                | "--memory-route-authority"
+                | "--memory-traffic-reserve"
+        )
+    ) {
+        // A direct CLI or broker call cannot bypass the launcher's isolation requirement.
+        require_isolated_launcher(&plan.packet)?;
     }
     if mode == "--memory-traffic-reserve" {
         let [route, request] = args else {
@@ -198,10 +364,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .filter(|value| value.len() <= 512)
             .ok_or_else(invalid)?;
         let peers: Vec<WireRequest> = serde_json::from_str(request)?;
-        let expected = match plan.packet.mode.as_str() {
-            "score-three" => &["rog", "mac"][..],
-            "score-four" | "score-drop" => &["rog", "mac", "s21"][..],
-            "score-phone" => &["s21"][..],
+        let short = if plan.packet.mode == SHORT {
+            let options: Value = serde_json::from_slice(&required(&d, "route.json")?)?;
+            serde_json::from_value::<ShortReads>(options["short_reads"].clone())?
+        } else {
+            ShortReads::new()
+        };
+        let expected: Vec<_> = match plan.packet.mode.as_str() {
+            "score-three" => vec!["rog", "mac"],
+            "score-four" | "score-drop" => PEERS.to_vec(),
+            "score-phone" => vec!["s21"],
+            SHORT => PEERS
+                .into_iter()
+                .filter(|name| short.contains_key(*name))
+                .collect(),
             _ => return Err(invalid()),
         };
         check(
@@ -210,6 +386,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 .map(|item| item.peer.as_str())
                 .eq(expected.iter().copied()),
         )?;
+        if plan.packet.mode == SHORT {
+            check(
+                peers
+                    .iter()
+                    .all(|p| short[&p.peer].len() + 1 == p.commands as usize),
+            )?;
+        }
         let previous = lab::check(path, &pinning, &scope, false)?;
         let _transition = transition_lock(&d)?;
         check(!path.join("consumed").try_exists()?)?;
@@ -299,6 +482,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 "expires": session.expires,
                 "consent_sha256": lab::digest(&authority),
                 "limits_sha256": limit_digest,
+                "input": plan.packet.files["rows.json"],
             })
         );
         return Ok(());
@@ -722,15 +906,21 @@ fn traffic_route(
             && run.len() == 16
             && run.bytes().all(|b| b.is_ascii_hexdigit()),
     )?;
+    let payload = required(dir, "route.json")?;
+    check(lab::digest(&payload) == route)?;
+    let options: Value = serde_json::from_slice(&payload)?;
     check(match plan.packet.mode.as_str() {
         "score-three" => matches!(peer, "mac" | "rog"),
         "score-four" | "score-drop" => matches!(peer, "mac" | "rog" | "s21"),
         "score-phone" => peer == "s21",
+        SHORT => {
+            PEERS.contains(&peer)
+                && options["short_reads"][peer]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+        }
         _ => false,
     })?;
-    let payload = required(dir, "route.json")?;
-    check(lab::digest(&payload) == route)?;
-    let options: Value = serde_json::from_slice(&payload)?;
     let peer_pin = options[peer]["pin"]
         .as_str()
         .ok_or_else(invalid)?
