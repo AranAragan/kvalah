@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod dial;
+
 fn invalid<T>(_: T) -> io::Error {
     io::Error::other("pair handshake rejected")
 }
@@ -324,14 +326,13 @@ impl Pair {
             let mut tls =
                 ClientConnection::new(cfg, ServerName::IpAddress((*endpoint.ip()).into()))
                     .map_err(invalid)?;
-            let mut sock = loop {
-                check()?;
-                match TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(5)) {
-                    Ok(s) => break meter(s)?,
-                    Err(e) if start.elapsed() >= Duration::from_secs(90) => return Err(e),
-                    Err(_) => std::thread::sleep(Duration::from_millis(600)),
-                }
-            };
+            let mut sock = meter(dial::connect(
+                start,
+                start + Duration::from_secs(90),
+                &mut check,
+                Duration::from_millis(600),
+                |timeout| TcpStream::connect_timeout(&endpoint.into(), timeout),
+            )?)?;
             if polled {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 poll_handshake(&mut check, deadline, || {

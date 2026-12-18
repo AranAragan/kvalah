@@ -38,6 +38,7 @@ impl Request {
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
     const SCOPE: &str = "mt01-cache";
+    let authority = lab::traffic_root(path)?;
     let dir = Directory::open(path).map_err(io::Error::other)?;
     let bytes = required(&dir, "cache.json")?;
     let digest = lab::digest(&bytes);
@@ -60,7 +61,6 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .to_str()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(invalid)?;
-        let authority = lab::traffic_root(path)?;
         crate::ownership::reconcile_cache(dir, expected)?;
         return lab_traffic::finish_uncertain(
             &authority,
@@ -95,7 +95,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let available = monitor
         .governor
         .traffic_remaining(Some(kvalah_governor::Network::Lan));
-    let network = lab::traffic_root(path)?;
+    let network = authority;
     let operation = format!("cache/{:016x}", session.generation);
     let available = available.min(req.traffic_limit_bytes.unwrap_or(u64::MAX));
     let request = kvalah_memory_lab::STORAGE_WIRE_WINDOW;

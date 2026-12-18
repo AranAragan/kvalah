@@ -4,6 +4,8 @@
 use super::budget;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use std::collections::BTreeSet;
 use std::{collections::BTreeMap, io};
 
 const FILE: &str = "mt01-lab-traffic-v1.json";
@@ -44,17 +46,50 @@ impl Ledger {
         if self.operations.contains_key(id) || request == 0 {
             return Err(denied());
         }
-        let charged = self.operations.values().try_fold(0_u64, |total, entry| {
+        let reserved = available.saturating_sub(self.charged()?).min(request);
+        if reserved == 0 {
+            return Err(io::Error::other("MT01 local daily traffic quota exhausted"));
+        }
+        self.hold(id, reserved);
+        Ok(reserved)
+    }
+
+    fn charged(&self) -> io::Result<u64> {
+        self.operations.values().try_fold(0_u64, |total, entry| {
             let bytes = entry.settled.unwrap_or(entry.reserved);
             if entry.reserved == 0 || bytes > entry.reserved {
                 return Err(denied());
             }
             total.checked_add(bytes).ok_or_else(denied)
-        })?;
-        let reserved = available.saturating_sub(charged).min(request);
-        if reserved == 0 {
-            return Err(io::Error::other("MT01 local daily traffic quota exhausted"));
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    fn reserve_exact(&mut self, available: u64, requests: &[(&str, u64)]) -> io::Result<()> {
+        let mut ids = BTreeSet::new();
+        if requests.is_empty()
+            || requests.iter().any(|&(id, bytes)| {
+                bytes == 0 || self.operations.contains_key(id) || !ids.insert(id)
+            })
+        {
+            return Err(denied());
         }
+        let requested = requests
+            .iter()
+            .try_fold(0u64, |sum, &(_, amount)| sum.checked_add(amount))
+            .ok_or_else(denied)?;
+        if requested > available.saturating_sub(self.charged()?) {
+            return Err(io::Error::other(
+                "MT01 aggregate traffic reservation exceeds remaining quota",
+            ));
+        }
+        for &(id, bytes) in requests {
+            self.hold(id, bytes);
+        }
+        Ok(())
+    }
+
+    fn hold(&mut self, id: &str, reserved: u64) {
         self.operations.insert(
             id.into(),
             Charge {
@@ -62,7 +97,6 @@ impl Ledger {
                 settled: None,
             },
         );
-        Ok(reserved)
     }
 
     fn finish(&mut self, id: &str, actual: Option<u64>) -> io::Result<()> {
@@ -103,6 +137,15 @@ fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>
 
 pub(crate) fn reserve(root: &Directory, id: &str, available: u64, request: u64) -> io::Result<u64> {
     transaction(root, |book| book.reserve(id, available, request))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn reserve_exact(
+    root: &Directory,
+    available: u64,
+    requests: &[(&str, u64)],
+) -> io::Result<()> {
+    transaction(root, |book| book.reserve_exact(available, requests))
 }
 
 pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {
@@ -154,6 +197,22 @@ mod tests {
         assert_eq!(ledger.reserve("new", 10, 10)?, 3);
         ledger.finish("pending", None)?;
         assert!(ledger.reserve("over", 10, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_reservation_is_atomic_across_restart_and_competing_requests() -> io::Result<()> {
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let root = Directory::open(temp.path()).map_err(io::Error::other)?;
+        assert!(reserve_exact(&root, 10, &[("rog", 4), ("mac", 4), ("s21", 3)]).is_err());
+        assert!(reserve_exact(&root, 10, &[("rog", 1), ("rog", 1)]).is_err());
+        reserve_exact(&root, 10, &[("rog", 4), ("mac", 3), ("s21", 3)])?;
+        let reopened = Directory::open(temp.path()).map_err(io::Error::other)?;
+        assert!(reserve_exact(&reopened, 10, &[("competing", 1)]).is_err());
+        finish(&root, "rog", 3)?;
+        finish(&reopened, "rog", 3)?;
+        assert!(finish(&reopened, "rog", 2).is_err());
+        reserve_exact(&reopened, 10, &[("competing", 1)])?;
         Ok(())
     }
 

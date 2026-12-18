@@ -26,7 +26,18 @@ const LEN: usize = 1536 * 2;
 const MAX_FILES: usize = 32768;
 const OPS: u32 = 65536;
 // Room for requests, replies, TLS records and the handshake on the bounded protocol.
-pub const STORAGE_WIRE_WINDOW: u64 = 1024 * 1024 + OPS as u64 * (2 * LEN as u64 + 512);
+pub const STORAGE_WIRE_WINDOW: u64 = wire_window(OPS);
+
+const fn wire_window(commands: u32) -> u64 {
+    1024 * 1024 + commands as u64 * (2 * LEN as u64 + 512)
+}
+
+/// Allow the existing handshake and per-command overhead only for the planned
+/// request window. Neither the total hard cap nor WireQuota is widened.
+pub fn planned_wire_window(commands: u32) -> io::Result<u64> {
+    check((1..=OPS).contains(&commands))?;
+    Ok(wire_window(commands))
+}
 const MAGIC: &[u8] = b"KVM01";
 type Hash = [u8; 32];
 fn bad() -> io::Error {
@@ -398,7 +409,6 @@ fn client(
     mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
     pin: &str,
     context: Hash,
-    store: Store,
     mut received: Store,
     input: &Receiver<io::Result<String>>,
 ) -> io::Result<()> {
@@ -416,6 +426,7 @@ fn client(
         json!({"paired":pin,"certificate":hex(&cert),"binding":hex(&link.pair.binding()),"tls":link.pair.traffic()})
     );
     let mut first = 0;
+    let mut upload_store = None;
     while first < OPS {
         let line = next_client_command(input)?;
         // A local QA-only command sends an ordinary G request. The receiver
@@ -427,6 +438,9 @@ fn client(
         };
         let (op, ids) = window(&line, first)?;
         check(!fault || ids.len() == 1)?;
+        if op == "P" && upload_store.is_none() {
+            upload_store = Some(Store::open("fragments".into())?);
+        }
         let mut commands = Vec::with_capacity(ids.len());
         let mut bytes = Vec::with_capacity(ids.len() * (LEN + 74));
         let t = Instant::now();
@@ -435,7 +449,8 @@ fn client(
             let q = head(seq, op.as_bytes()[0], &context, id);
             bytes.extend_from_slice(&q);
             if op == "P" {
-                bytes.extend_from_slice(&store.get(id)?.ok_or_else(bad)?);
+                let source = upload_store.as_ref().ok_or_else(bad)?;
+                bytes.extend_from_slice(&source.get(id)?.ok_or_else(bad)?);
             }
             commands.push((seq, q, id));
         }
@@ -698,8 +713,8 @@ pub fn cli() -> io::Result<()> {
             }
         }
     });
-    let store = Store::open("fragments".into())?;
     if worker.is_some() {
+        let store = Store::open("fragments".into())?;
         let [limit] = tail else {
             return Err(bad());
         };
@@ -789,7 +804,6 @@ pub fn cli() -> io::Result<()> {
                 },
                 pin,
                 context,
-                store,
                 Store::open(dest)?,
                 &input,
             )

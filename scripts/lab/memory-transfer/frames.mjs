@@ -1,5 +1,6 @@
 // Local signed supervisor protocol. No control connection to a Worker.
 import {begin,online,readAuthority} from "./stream.mjs";
+import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -35,8 +36,12 @@ try {
   const authority = config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)
     : null;
+  phase = "checking-full-run";
+  if(requiresFullGate(mode,n))requireFullRun({profile,routePin,approved,authority});
   phase = "opening-peers";
   broker = online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
+  // Assert the original consent and deadline again after preparing the peers.
+  authority?.validate();
   phase = "starting-native";
   child = spawn(exe,[profile,"--memory-run"],{stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
   done = new Promise(resolve => {

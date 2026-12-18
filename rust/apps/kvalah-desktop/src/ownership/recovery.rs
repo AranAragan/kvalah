@@ -174,7 +174,11 @@ pub(crate) mod windows {
     use crate::ownership::load;
     use kvalah_platform::{OwnedProcess, current_process_birth};
     use kvalah_storage::Directory;
-    use std::{path::Path, process::Command, time::Duration};
+    use std::{
+        path::Path,
+        process::Command,
+        time::{Duration, Instant},
+    };
 
     const SESSION: &str = "KVALAH_DESKTOP_OWNED_TREE_V1";
 
@@ -225,10 +229,19 @@ pub(crate) mod windows {
         supervise(path, cmd)
     }
 
-    pub(crate) fn supervise(path: &Path, mut cmd: Command) -> io::Result<bool> {
+    pub(crate) fn supervise(path: &Path, cmd: Command) -> io::Result<bool> {
+        supervise_with_recovery(path, cmd, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn supervise_with_recovery(
+        path: &Path,
+        mut cmd: Command,
+        reconcile: impl FnOnce(&Directory, u64, Option<Duration>) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let supervisor = (std::process::id(), current_process_birth()?);
         let session = nonce()?;
         cmd.env(SESSION, serde_json::to_string(&(session, supervisor))?);
+        let started = Instant::now();
         let mut child = OwnedProcess::spawn(cmd)?;
         let tree = Tree {
             session,
@@ -242,6 +255,7 @@ pub(crate) mod windows {
             std::thread::sleep(Duration::from_millis(40));
         };
         let drained = child.drain_after_exit(Duration::from_secs(8))?;
+        let job_lifetime = started.elapsed();
         let dir = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
         let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
         lock.try_lock().map_err(|_| invalid())?;
@@ -254,6 +268,11 @@ pub(crate) mod windows {
             return Err(invalid());
         }
         let generation = op.generation;
+        reconcile(
+            &dir,
+            generation,
+            (op.phase != Phase::Reserved).then_some(job_lifetime),
+        )?;
         if matches!(op.phase, Phase::Dispatching | Phase::Running) {
             let elapsed = budget::now()?
                 .checked_sub(op.started)

@@ -112,6 +112,7 @@ struct Spec {
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let root = lab::traffic_root(path)?;
     let d = Directory::open(path).map_err(io::Error::other)?;
     let raw = required(&d, "memory.json")?;
     let plan: Spec = serde_json::from_slice(&raw)?;
@@ -119,8 +120,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let scope = format!("mt01-{}", plan.packet.mode);
     if mode == "--memory-stop" {
         check(args.is_empty())?;
+        let previous = lab::check(path, &pinning, &scope, true)?;
         let lock = transition_lock(&d)?;
         let session = lab::check(path, &pinning, &scope, true)?;
+        check(previous.generation == session.generation)?;
         let generation = session.generation.to_string();
         let consumed = marker_matches(&d, "consumed", &generation)?;
         let terminal = marker_matches(&d, "terminal", &generation)?;
@@ -187,36 +190,75 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
     }
     if mode == "--memory-traffic-reserve" {
-        let [route, peer, run] = args else {
+        let [route, request] = args else {
             return Err(invalid());
         };
-        let (options, _) = traffic_route(&d, &plan, route, peer, run)?;
+        let request = request
+            .to_str()
+            .filter(|value| value.len() <= 512)
+            .ok_or_else(invalid)?;
+        let peers: Vec<WireRequest> = serde_json::from_str(request)?;
+        let expected = match plan.packet.mode.as_str() {
+            "score-three" => &["rog", "mac"][..],
+            "score-four" | "score-drop" => &["rog", "mac", "s21"][..],
+            "score-phone" => &["s21"][..],
+            _ => return Err(invalid()),
+        };
+        check(
+            peers
+                .iter()
+                .map(|item| item.peer.as_str())
+                .eq(expected.iter().copied()),
+        )?;
+        let previous = lab::check(path, &pinning, &scope, false)?;
+        let _transition = transition_lock(&d)?;
         check(!path.join("consumed").try_exists()?)?;
         let session = lab::check(path, &pinning, &scope, false)?;
+        check(previous.generation == session.generation)?;
         let mut monitor = Monitor::new(path, &plan.uuid, true)?;
         monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
-        if let Some(active) = &session.active {
-            active.includes(lab::LabRole::Read, monitor.governor.policy())?;
-            if options["seed_policy"] != "already_placed" {
-                active.includes(lab::LabRole::Write, monitor.governor.policy())?;
-            }
-        }
+        require_clear_duty(&root)?;
+        monitor.check(true)?;
         monitor.cache_gate(lab::LabRole::Preflight)?;
-        let available = monitor
+        let mut available = monitor
             .governor
             .traffic_remaining(Some(kvalah_governor::Network::Lan));
-        let available = available.min(options["traffic_limit_bytes"].as_u64().unwrap_or(u64::MAX));
-        let request = kvalah_memory_lab::STORAGE_WIRE_WINDOW;
-        let key = format!(
-            "client/{:016x}/{}",
-            session.generation,
-            run.to_str().ok_or_else(invalid)?
-        );
-        let root = lab::traffic_root(path)?;
-        let limit = crate::ownership::lab_traffic::reserve(&root, &key, available, request)?;
+        let mut limits = BTreeMap::new();
+        let mut charges = Vec::with_capacity(peers.len());
+        for item in &peers {
+            let (options, _) = traffic_route(
+                &d,
+                &plan,
+                route,
+                OsStr::new(&item.peer),
+                OsStr::new(&item.run),
+            )?;
+            if let Some(active) = &session.active {
+                active.includes(lab::LabRole::Read, monitor.governor.policy())?;
+                if options["seed_policy"] != "already_placed" {
+                    active.includes(lab::LabRole::Write, monitor.governor.policy())?;
+                }
+            }
+            available = available.min(options["traffic_limit_bytes"].as_u64().unwrap_or(u64::MAX));
+            let limit = kvalah_memory_lab::planned_wire_window(item.commands)?;
+            limits.insert(&item.peer, limit);
+            charges.push((
+                traffic_key(session.generation, &item.peer, &item.run),
+                limit,
+            ));
+        }
+        let charges: Vec<_> = charges
+            .iter()
+            .map(|(key, bytes)| (key.as_str(), *bytes))
+            .collect();
+        // This profile issues a single batch. If recording the aggregate fails
+        // after this marker, the attempt stays closed and no ticket is sent.
+        d.create("wire-request-v2.json", request.as_bytes())
+            .map_err(io::Error::other)?;
+        crate::ownership::lab_traffic::reserve_exact(&root, available, &charges)?;
         println!(
             "{}",
-            json!({"wire_limit":limit,"generation":session.generation.to_string()})
+            json!({"limits":limits,"generation":session.generation.to_string()})
         );
         return Ok(());
     }
@@ -230,18 +272,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 && !path.join("consumed").try_exists()?,
         )?;
         let session = lab::check(path, &pinning, &scope, false)?;
-        if let Some(active) = &session.active
-            && plan.packet.mode != "score-local"
-        {
+        if plan.packet.mode != "score-local" {
+            require_clear_duty(&root)?;
             use lab::LabRole;
             let mut monitor = Monitor::new(path, &plan.uuid, true)?;
             monitor.coexist = coexist::Runtime::new(&session, &pinning)?;
-            active.includes(LabRole::Read, monitor.governor.policy())?;
-            let route = required(&d, "route.json")?;
-            check(lab::digest(&route) == route_pin)?;
-            let opts: Value = serde_json::from_slice(&route)?;
-            if opts["seed_policy"] != "already_placed" {
-                active.includes(LabRole::Write, monitor.governor.policy())?;
+            monitor.check(true)?;
+            if let Some(active) = &session.active {
+                let opts: Value = serde_json::from_slice(&required(&d, "route.json")?)?;
+                active.includes(LabRole::Read, monitor.governor.policy())?;
+                if opts["seed_policy"] != "already_placed" {
+                    active.includes(LabRole::Write, monitor.governor.policy())?;
+                }
             }
             monitor.cache_gate(LabRole::Preflight)?;
         }
@@ -281,19 +323,46 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(!windows::attached()?)?;
         let mut owned = Command::new(std::env::current_exe()?);
         owned.arg(path).arg("--memory-owned");
-        return check(windows::supervise(path, owned)?);
+        if !plan.packet.mode.starts_with("score-") {
+            return check(windows::supervise(path, owned)?);
+        }
+        return check(windows::supervise_with_recovery(
+            path,
+            owned,
+            |authority, generation, lifetime| {
+                if let Some(units) = duty::reconcile_drained(authority, generation, lifetime)? {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"mt01_duty_reconciled_by_supervisor","generation":generation,
+                           "tree_empty":true,"remaining_percent_ms":units})
+                    );
+                }
+                Ok(())
+            },
+        )?);
     }
     check(observe_only.is_some() || (mode == "--memory-owned" && windows::attached()?))?;
     let activity = coexist::Runtime::new(&session, &pinning)?;
+    let wall_seconds = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|epoch| epoch.as_secs())
+            .map_err(|_| invalid())
+    };
+    let remaining = session
+        .expires
+        .checked_sub(wall_seconds()?)
+        .ok_or_else(invalid)?;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(remaining))
+        .ok_or_else(invalid)?;
     let location = path.to_owned();
     let live = move || {
         let current = lab::check(&location, &pinning, &scope, false)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| invalid())?
-            .as_secs();
+        let now = wall_seconds()?;
         check(
-            session.generation == current.generation
+            Instant::now() < deadline
+                && session.generation == current.generation
                 && current.expires == session.expires
                 && current.active == session.active
                 && now + 15 < current.expires,
@@ -304,8 +373,20 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard = Some(Box::new(live));
     monitor.coexist = activity;
     if plan.packet.mode.starts_with("score-") {
-        let authority = lab::traffic_root(path)?;
-        observe_duty_window(&mut monitor, &authority, observe_only)?;
+        let authority = root;
+        if observe_only.is_some()
+            || matches!(
+                plan.packet.mode.as_str(),
+                "score-local" | "score-target" | "score-donor"
+            )
+        {
+            observe_duty_window(&mut monitor, &authority, observe_only)?;
+        } else {
+            // Peers may already have opened. Do not wait out new debt or keep
+            // those sessions alive while the host is unable to admit compute.
+            require_clear_duty(&authority)?;
+            monitor.check(true)?;
+        }
     }
     if observe_only.is_some() {
         return Ok(());
@@ -387,25 +468,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         }
         Ok::<_, io::Error>((commit, cap))
     })();
-    let (dispatch, cap) = match prepare {
-        Ok(value) => value,
-        Err(error) => {
-            if let Err(release) = permit.quiesced() {
-                return Err(io::Error::other(format!(
-                    "{error}. Pre-dispatch release: {release}"
-                )));
-            }
-            return Err(error);
-        }
-    };
-    if let Some(duty) = &mut monitor.duty {
-        duty.reserve(0)?;
-        monitor.initial_dispatch = Some(cap);
-    }
-    d.create("consumed", session.generation.to_string().as_bytes())
-        .map_err(io::Error::other)?;
-    permit.before_dispatch()?;
-    let mut child = OwnedProcess::spawn(cmd)?;
+    // The outer supervisor releases a reserved owner after checking its Job.
+    let (dispatch, cap) = prepare?;
+    let mut child = start_process(
+        || {
+            d.create("consumed", session.generation.to_string().as_bytes())
+                .map_err(io::Error::other)
+        },
+        || permit.before_dispatch(),
+        monitor.duty.as_mut(),
+        || OwnedProcess::spawn(cmd),
+    )?;
+    monitor.initial_dispatch = monitor.duty.as_ref().map(|_| cap);
     drop(dispatch);
     if let Err(error) = monitor.drive(&mut child, role) {
         if let Some(duty) = &mut monitor.duty
@@ -449,6 +523,62 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     d.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
+}
+
+fn start_process<T>(
+    consume: impl FnOnce() -> io::Result<()>,
+    dispatch: impl FnOnce() -> io::Result<()>,
+    duty: Option<&mut duty::Duty>,
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    consume()?;
+    dispatch()?;
+    if let Some(duty) = duty {
+        duty.reserve(0)?;
+    }
+    spawn()
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_the_launch_boundary_can_leave_a_duty_reservation() -> io::Result<()> {
+        for fail_at in 0..3 {
+            let temp = tempfile::tempdir()?;
+            let open = || Directory::open(temp.path()).map_err(io::Error::other);
+            let mut duty = duty::Duty::take(open()?, 1)?;
+            let next = Cell::new(0);
+            let stage = || {
+                let current = next.get();
+                next.set(current + 1);
+                if current == fail_at {
+                    Err(io::Error::other("injected startup failure"))
+                } else {
+                    Ok(())
+                }
+            };
+            assert!(start_process(stage, stage, Some(&mut duty), stage).is_err());
+            assert_eq!(next.get(), fail_at + 1);
+            assert_eq!(duty.has_pending_dispatch(), fail_at == 2);
+            drop(duty);
+            if fail_at == 2 {
+                assert!(duty::Duty::take(open()?, 2).is_err());
+                assert_eq!(
+                    duty::reconcile_drained(&open()?, 1, Some(Duration::from_millis(5)))?,
+                    Some(500)
+                );
+                assert_eq!(duty::reconcile_drained(&open()?, 1, None)?, None);
+            }
+            assert_eq!(
+                duty::Duty::take(open()?, 2)?.remaining(),
+                if fail_at == 2 { 500 } else { 0 }
+            );
+        }
+        Ok(())
+    }
 }
 
 fn duty_memory_sample(result: io::Result<bool>) -> io::Result<Option<bool>> {
@@ -552,6 +682,31 @@ fn observe_duty_window(
     }
 }
 
+fn require_clear_duty(authority: &Directory) -> io::Result<()> {
+    if duty::IdleDuty::default()
+        .poll(authority, 0, None)?
+        .is_some_and(|state| state.remaining == 0)
+    {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "MT01 duty or ownership prevents network preparation",
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRequest {
+    peer: String,
+    run: String,
+    commands: u32,
+}
+
+fn traffic_key(generation: u64, peer: &str, run: &str) -> String {
+    format!("client/{generation:016x}/{peer}/{run}")
+}
+
 fn traffic_route(
     dir: &Directory,
     plan: &Spec,
@@ -599,9 +754,16 @@ fn finish_traffic(
         return Err(invalid());
     };
     let (_, expected_peer) = traffic_route(dir, plan, route, peer, run)?;
+    let peer = peer.to_str().ok_or_else(invalid)?;
     let session = lab::check(path, config, scope, true)?;
     let run = run.to_str().ok_or_else(invalid)?;
-    let key = format!("client/{:016x}/{run}", session.generation);
+    let issued: Vec<WireRequest> = serde_json::from_slice(&required(dir, "wire-request-v2.json")?)?;
+    check(
+        issued
+            .iter()
+            .any(|request| request.peer == peer && request.run == run),
+    )?;
+    let key = traffic_key(session.generation, peer, run);
     let root = lab::traffic_root(path)?;
     let body = body.to_str().ok_or_else(invalid)?;
     if body == "-" {

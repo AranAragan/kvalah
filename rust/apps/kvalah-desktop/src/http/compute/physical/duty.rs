@@ -3,7 +3,10 @@
 
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 const BOOK: &str = "mt01-duty-v1.json";
 const LOCK: &str = ".mt01-duty-lock";
@@ -75,6 +78,43 @@ impl Credit {
 // These samples own no GPU lease. A generation change invalidates all
 // unpublished credit, including a job that both enters and exits between
 // observations. Competing observers compare the same persistent checkpoint.
+/// Called while the resource lock is held, after the matching supervisor has
+/// proved its Windows Job is empty. The lifetime is an upper bound on any
+/// pending frame. Without a dispatch the reserved phase proves zero work.
+pub(super) fn reconcile_drained(
+    root: &Directory,
+    generation: u64,
+    lifetime: Option<Duration>,
+) -> io::Result<Option<u64>> {
+    let lock = root.lock_file(LOCK).map_err(io::Error::other)?;
+    lock.lock()?;
+    let Some(mut state) = read(root)? else {
+        return Ok(None);
+    };
+    let Some(sequence) = state.pending else {
+        return Ok(None);
+    };
+    if state.generation != generation || lifetime.is_none() && sequence != 0 {
+        return Err(invalid());
+    }
+    let units = lifetime.map_or(0, upper_bound);
+    state.pending = None;
+    state.completed = Some(sequence);
+    state.remaining = units;
+    root.replace(BOOK, &serde_json::to_vec(&state)?)
+        .map_err(io::Error::other)?;
+    Ok(Some(units))
+}
+
+fn upper_bound(duration: Duration) -> u64 {
+    duration
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .max(1)
+        .saturating_mul(100)
+        .min(u128::from(DISPATCH_RESERVATION)) as u64
+}
+
 #[derive(Default)]
 pub(super) struct IdleDuty {
     sample: Option<IdleSample>,
@@ -191,7 +231,9 @@ impl Duty {
         lock.lock()?;
         let old = read(&root)?;
         if generation == 0
-            || old.as_ref().is_some_and(|s| generation <= s.generation)
+            || old
+                .as_ref()
+                .is_some_and(|s| generation <= s.generation || s.pending.is_some())
             || initialized && old.is_none()
         {
             return Err(invalid());
@@ -287,10 +329,7 @@ impl Duty {
         let sequence = self.pending.ok_or_else(invalid)?;
         let began = self.dispatched_at.ok_or_else(invalid)?;
         let duration = ended.checked_duration_since(began).ok_or_else(invalid)?;
-        let millis = duration.as_nanos().div_ceil(1_000_000).max(1);
-        let units = millis
-            .saturating_mul(100)
-            .min(u128::from(DISPATCH_RESERVATION)) as u64;
+        let units = upper_bound(duration);
         self.complete(sequence, units)?;
         Ok(units)
     }
@@ -429,6 +468,20 @@ mod tests {
     }
 
     #[test]
+    fn predispatch_proof_cannot_release_a_later_frame() -> io::Result<()> {
+        let work = tempfile::tempdir()?;
+        let root = Directory::open(work.path()).map_err(io::Error::other)?;
+        let mut duty = Duty::take(root.try_clone().map_err(io::Error::other)?, 1)?;
+        duty.reserve(0)?;
+        assert_eq!(reconcile_drained(&root, 1, None)?, Some(0));
+        let mut duty = Duty::take(root.try_clone().map_err(io::Error::other)?, 2)?;
+        duty.reserve(1)?;
+        assert!(reconcile_drained(&root, 2, None).is_err());
+        assert_eq!(read(&root)?.unwrap().pending, Some(1));
+        Ok(())
+    }
+
+    #[test]
     fn restart_preserves_pending_and_verified_debt() -> io::Result<()> {
         let work = tempfile::tempdir()?;
         let open = || Directory::open(work.path()).map_err(io::Error::other);
@@ -438,13 +491,19 @@ mod tests {
         assert!(first.complete(1, 120).is_err());
         drop(first);
 
+        assert!(Duty::take(open()?, 2).is_err());
+        assert!(reconcile_drained(&open()?, 2, Some(Duration::from_secs(1))).is_err());
+        assert_eq!(read(&open()?)?.unwrap().remaining, DISPATCH_RESERVATION);
+        assert_eq!(
+            reconcile_drained(&open()?, 1, Some(Duration::from_millis(125)))?,
+            Some(12_500)
+        );
+        assert_eq!(reconcile_drained(&open()?, 1, None)?, None);
         let mut second = Duty::take(open()?, 2)?;
-        assert_eq!(second.remaining(), DISPATCH_RESERVATION);
+        assert_eq!(second.remaining(), 12_500);
         assert!(second.reserve(0).is_err());
         assert!(Duty::take(open()?, 2).is_err());
-
-        // Test the ordinary persisted transition with a known, completed frame.
-        for sample in 0..=12_000 {
+        for sample in 0..=2 {
             second.observe(sample * 500, 25)?;
         }
         assert_eq!(second.remaining(), 0);

@@ -88,14 +88,14 @@ export async function readAuthority(exe, profile, approvedRoute, routePin) {
   }
   validate();
   return {
-    validate, generation: proof.generation,
-    async reserve(peer, run) {
+    validate, generation: proof.generation, consentDigest: proof.consent_sha256,
+    async reserve(requests) {
       validate();
       const ticket = JSON.parse(await authorityCommand(exe,
-        [profile, "--memory-traffic-reserve", approvedRoute, peer, run]));
-      check(ticket.generation === proof.generation && Number.isSafeInteger(ticket.wire_limit) &&
-        ticket.wire_limit > 0, "traffic reservation");
-      return ticket.wire_limit;
+        [profile, "--memory-traffic-reserve", approvedRoute, JSON.stringify(requests)]));
+      check(ticket.generation === proof.generation && requests.every(({peer}) =>
+        Number.isSafeInteger(ticket.limits?.[peer]) && ticket.limits[peer] > 0), "traffic reservation");
+      return ticket.limits;
     },
     finish(peer, run, receipt) {
       return authorityCommand(exe, [profile, "--memory-traffic-finish", approvedRoute, peer, run, receipt ?? "-"]);
@@ -107,28 +107,13 @@ class PeerEnded extends Error {
   constructor(kind) { super("MT01 peer connection ended"); this.kind = kind; }
 }
 
-async function channel(conf,peer,dir,name,validate,cacheLimit,authority) {
+function channel(conf,peer,dir,name,validate,cacheLimit,authority,run,limit) {
   validate();
-  const run=randomBytes(8).toString("hex");
   const rx=join(conf.home,"received-"+run);
   const file=join(dir,name+".ndjson");
   check(!existsSync(rx)&&!existsSync(file)&&/^[0-9a-f]{64}$/.test(peer.pin),"fresh store");
-  const limit = authority ? await authority.reserve(name,run) : null;
-  let proc;
-  try {
-    validate();
-    const flags = authority ? [String(limit), authority.generation] : [];
-    proc=spawn(conf.app,["pull",peer.address,"-",peer.pin,protocol,run,...flags],
-      {cwd:conf.home,stdio:["pipe","pipe","pipe"],windowsHide:true});
-  } catch (error) {
-    if (authority) {
-      try { await authority.finish(name,run,null); }
-      catch (settlement) {
-        throw new AggregateError([error, settlement], "peer startup and traffic settlement failed");
-      }
-    }
-    throw error;
-  }
+  const proc=spawn(conf.app,["pull",peer.address,"-",peer.pin,protocol,run,
+    String(limit),authority.generation],{cwd:conf.home,stdio:["pipe","pipe","pipe"],windowsHide:true});
   const reader = createInterface({input:proc.stdout});
   const lines=reader[Symbol.asyncIterator]();
   let wireReport = null;
@@ -302,6 +287,7 @@ export async function begin(profile,packet,routePin,authority = null) {
     (testDrop === undefined || (failover !== "planned" &&
       Number.isSafeInteger(testDrop) && testDrop >= 0 && testDrop < 128)),
   "unapproved S21 failure scenario");
+  check(mode === "score-local" || authority, "distributed route authority");
   const validate = authority ? authority.validate : () => {};
   check(isAbsolute(config.home) && isAbsolute(config.app) &&
     /^[0-9a-f]{64}$/.test(clientDigest) &&
@@ -320,6 +306,30 @@ export async function begin(profile,packet,routePin,authority = null) {
     for(const node of rank.slice(0,replica?2:1)){
       if(node!=="msi")(sends[node]??=new Set()).add(id);
     }
+  }
+  const names=["rog","mac","s21"].filter(node=>node in sends);
+  const plan=names.map(peer=>({peer,run:randomBytes(8).toString("hex"),
+    commands:1+(seedPolicy==="populate"?2*sends[peer].size:0)}));
+  const requested=new Map(plan.map(item=>[item.peer,item]));
+  for(const row of rows){
+    const reads=new Map();
+    for(const group of row.query){
+      const key=group.find(k=>Object.hasOwn(ids,k));
+      if(!key)continue;
+      const rank=route(key,mode);
+      const copies=mode==="score-drop"&&rank[0]==="s21"&&failover!=="none"?2:1;
+      for(const peer of rank.slice(0,copies)){
+        if(!requested.has(peer))continue;
+        if(!reads.has(peer))reads.set(peer,new Set());
+        reads.get(peer).add(ids[key]);
+      }
+    }
+    for(const [peer,objects] of reads)requested.get(peer).commands+=objects.size;
+  }
+  for(const {peer,run} of plan){
+    check(/^[0-9a-f]{64}$/.test(config[peer]?.pin) &&
+      !existsSync(join(config.home,"received-"+run)) &&
+      !existsSync(join(profile,peer+".ndjson")), "fresh route");
   }
   const log=join(profile,"route.ndjson");
   const keepAlive = authority ? setInterval(() => {
@@ -343,13 +353,11 @@ export async function begin(profile,packet,routePin,authority = null) {
   let switched = false;
   try {
     const opening=now();
-    for(const name of ["rog","mac","s21"].filter(n=>n in sends)){
-      const peer = await channel(config,config[name],profile,name,validate,cacheLimit,authority);
-      if (stopped) {
-        await peer.abort();
-        throw Error("local MT01 transfer cancelled before peer admission");
-      }
-      peers[name]=peer;
+    const limits = plan.length ? await authority.reserve(plan) : {};
+    for(const {peer,run} of plan){
+      check(!stopped, "local MT01 transfer cancelled before peer admission");
+      peers[peer]=channel(config,config[peer],profile,peer,validate,cacheLimit,authority,run,limits[peer]);
+      requested.delete(peer);
     }
     await Promise.all(Object.values(peers).map(c=>c.open()));
     if (seedPolicy === "populate") {
@@ -445,7 +453,14 @@ export async function begin(profile,packet,routePin,authority = null) {
     };
   } catch (error) {
     try {
-      await stop();
+      // A ticket cannot be charged before Desktop writes its one-use marker.
+      // If the command failed after that write, reconcile the named operations.
+      const unstarted = existsSync(join(profile,"wire-request-v2.json"))
+        ? Array.from(requested.values(), ({peer,run}) => authority.finish(peer,run,null))
+        : [];
+      const retired = await Promise.allSettled([stop(),...unstarted]);
+      const failures = retired.filter(result=>result.status==="rejected");
+      if(failures.length)throw new AggregateError(failures.map(result=>result.reason), "peer reconciliation");
     } catch (cleanup) {
       throw new AggregateError([error, cleanup], "peer setup and cleanup failed");
     }
