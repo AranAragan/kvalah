@@ -551,7 +551,10 @@ pub fn storage(
     if let Some(fragment) = fragment {
         fragment.validate()?;
         let required = fragment.unique();
-        check(!rendezvous && store.count == required.len())?;
+        check(
+            !(rendezvous && matches!(fragment, ReadGrant::Single(_)))
+                && store.count == required.len(),
+        )?;
         for id in required {
             check(store.get(&parse_id(id)?)?.is_some())?;
         }

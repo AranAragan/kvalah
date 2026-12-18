@@ -74,7 +74,9 @@ impl Plan {
             suffix.len() == 32
                 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
                 && self.endpoint.ip().is_private()
-                && self.endpoint.port() == 45891
+                && (self.endpoint.port() == 45891
+                    || (self.endpoint.port() == 47542
+                        && matches!(self.fragment, ReadGrant::Short(_))))
                 && self.local_ip.is_private()
                 && self.local_ip != *self.endpoint.ip()
                 && self.python.is_absolute()

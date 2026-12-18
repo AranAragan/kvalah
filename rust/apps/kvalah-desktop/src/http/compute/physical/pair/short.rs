@@ -171,8 +171,20 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
     let mut targets = BTreeSet::new();
     let mut receivers = BTreeMap::new();
     for (&role, config) in &route.peers {
+        let fixed_endpoint = match role {
+            Role::Rog => {
+                config.endpoint.port() == 47542
+                    && route
+                        .peers
+                        .get(&Role::Mac)
+                        .is_some_and(|mac| mac.endpoint.ip() == config.endpoint.ip())
+            }
+            Role::Mac | Role::S21 => config.endpoint.port() == 45891,
+            Role::Msi => false,
+        };
         ensure(
-            matches!(config.fragment, ReadGrant::Short(_))
+            fixed_endpoint
+                && matches!(config.fragment, ReadGrant::Short(_))
                 && config.fragment.reads() == plan.reads(role)
                 && config.uuid == recipe.uuid
                 && packages.insert(config.package.to_ascii_lowercase())

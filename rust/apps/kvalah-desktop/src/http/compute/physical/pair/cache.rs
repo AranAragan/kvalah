@@ -37,7 +37,7 @@ impl Request {
             return Err(invalid());
         }
         if let Some(fragment) = &self.fragment {
-            if self.rendezvous {
+            if self.rendezvous && matches!(fragment, ReadGrant::Single(_)) {
                 return Err(invalid());
             }
             fragment.validate()?;

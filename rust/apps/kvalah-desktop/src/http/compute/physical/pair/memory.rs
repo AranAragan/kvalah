@@ -216,6 +216,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let generation = session.generation.to_string();
         let consumed = marker_matches(&d, "consumed", &generation)?;
         let terminal = marker_matches(&d, "terminal", &generation)?;
+        let prepared = marker_matches(&d, "short-network-consumed", &generation)?;
         check(!terminal || consumed)?;
         let duplicate = match d.read("revoked", 64).map_err(io::Error::other)? {
             Some(bytes) => {
@@ -232,7 +233,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             "{}",
             json!({
                 "generation": session.generation.to_string(),
-                "observed": if terminal { "terminal" } else if consumed { "dispatched" } else { "before-dispatch" },
+                "observed": if terminal { "terminal" } else if consumed { "dispatched" } else if prepared { "page-preparation" } else { "before-dispatch" },
                 "already_requested": duplicate,
             })
         );
@@ -250,6 +251,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-run"
                 | "--memory-short-owned"
                 | "--memory-short-probe"
+                | "--memory-short-observe"
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR);
@@ -512,11 +514,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
         return Ok(());
     }
-    let observe_only = if mode == "--memory-observe-duty" {
+    let observe_only = if mode == "--memory-observe-duty" || mode == "--memory-short-observe" {
         let [seconds] = args else {
             return Err(invalid());
         };
         check(plan.packet.mode.starts_with("score-") && !path.join("consumed").try_exists()?)?;
+        if protected {
+            short::prepare(path, &d, &plan)?;
+        }
         let seconds = seconds
             .to_str()
             .and_then(|value| value.parse::<u64>().ok())
