@@ -152,7 +152,7 @@ fn certified_reads(
 }
 
 fn unhex(text: &str, max: usize) -> io::Result<Vec<u8>> {
-    check(text.len() % 2 == 0 && text.len() <= max * 2 && text.is_ascii())?;
+    check(text.len().is_multiple_of(2) && text.len() <= max * 2 && text.is_ascii())?;
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| bad()))

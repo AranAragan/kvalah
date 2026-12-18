@@ -223,8 +223,13 @@ impl Plan {
         for page in &self.pages {
             let bytes = bodies.next().ok_or_else(bad)?;
             let digest = hex(&hash(&bytes));
-            check(digest == page.digest && bytes.len() == page.positions.len() * LEN)?;
-            for (position, fragment) in page.positions.iter().zip(bytes.chunks_exact(LEN)) {
+            let (fragments, trailing) = bytes.as_chunks::<LEN>();
+            check(
+                digest == page.digest
+                    && trailing.is_empty()
+                    && fragments.len() == page.positions.len(),
+            )?;
+            for (position, fragment) in page.positions.iter().zip(fragments) {
                 vector(fragment, &parse_id(&position.object)?)?;
             }
             verified.push(digest);
@@ -280,6 +285,18 @@ mod tests {
         };
         assert_eq!(page.assemble(read)?, expected);
         assert!(page.assemble(|_, _| Ok(vec![0; LEN - 1])).is_err());
+        let mut proof = Plan {
+            selection: Selection::ScoreShort,
+            pages: vec![page.clone()],
+        };
+        assert_eq!(proof.page_proof([expected.clone()])?, [page.digest.clone()]);
+        let mut trailing = expected;
+        trailing.push(0);
+        proof.pages[0].digest = hex(&hash(&trailing));
+        assert!(proof.page_proof([trailing]).is_err());
+        let swapped = [&b[..], &a[..], &a[..]].concat();
+        proof.pages[0].digest = hex(&hash(&swapped));
+        assert!(proof.page_proof([swapped]).is_err());
         page.positions[0].role = Role::Mac;
         assert!(page.assemble(read).is_err());
         page.positions[0].role = Role::Rog;
