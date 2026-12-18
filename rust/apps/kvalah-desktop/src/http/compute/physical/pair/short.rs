@@ -547,7 +547,7 @@ pub(super) fn execute(
                     .map_err(io::Error::other)?;
                 dir.create("short-pages-sealed.json", &seal)
                     .map_err(io::Error::other)?;
-                if plan.selection == Selection::ScoreShort {
+                if plan.plan.selection == Selection::ScoreShort {
                     let identity = lab::digest(&plan.broker_certificate);
                     let receipt = short_campaign::one_receipt_bytes(&proof, &identity)?;
                     dir.create("one-receipt.json", &receipt)
