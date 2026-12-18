@@ -1,0 +1,266 @@
+//! In-process MT01 storage lease. No CUDA work, no shell dispatch.
+use super::*;
+use crate::ownership::{
+    Lease,
+    lab::{self, LabRole},
+    lab_traffic,
+};
+use kvalah_memory_lab::{ReadGrant, StorageAction};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    endpoint: SocketAddrV4,
+    peer: Ipv4Addr,
+    rendezvous: bool,
+    pin: String,
+    protocol: String,
+    uuid: String,
+    #[serde(default)]
+    traffic_limit_bytes: Option<u64>,
+    #[serde(default)]
+    fragment: Option<ReadGrant>,
+    #[serde(default)]
+    fragment_executable: Option<String>,
+}
+
+impl Request {
+    fn validate(&self) -> io::Result<()> {
+        if self.protocol != "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
+            || !self.endpoint.ip().is_private()
+            || *self.endpoint.ip() == self.peer
+            || !self.peer.is_private()
+            || self.endpoint.port() != if self.rendezvous { 47542 } else { 45891 }
+            || self.pin.len() != 64
+            || !self.pin.bytes().all(|v| v.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        if let Some(fragment) = &self.fragment {
+            if self.rendezvous && matches!(fragment, ReadGrant::Single(_)) {
+                return Err(invalid());
+            }
+            fragment.validate()?;
+            let expected = self.fragment_executable.as_deref().ok_or_else(invalid)?;
+            kvalah_transport::parse_certificate_pin(expected).map_err(|_| invalid())?;
+        } else if self.fragment_executable.is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let authority = lab::traffic_root(path)?;
+    let dir = Directory::open(path).map_err(io::Error::other)?;
+    let bytes = required(&dir, "cache.json")?;
+    let digest = lab::digest(&bytes);
+    let req: Request = serde_json::from_slice(&bytes)?;
+    req.validate()?;
+    let scope = match req.fragment.as_ref() {
+        Some(ReadGrant::Single(_)) => "mt01-fragment",
+        Some(ReadGrant::Short(_)) => "mt01-short-read",
+        None => "mt01-cache",
+    };
+    if mode == "--cache-stop" && args.is_empty() {
+        lab::check(path, &digest, scope, true)?;
+        return dir.create("revoked", b"cache").map_err(io::Error::other);
+    }
+    if mode == "--cache-reconcile" {
+        let [generation] = args else {
+            return Err(invalid());
+        };
+        let session = lab::check(path, &digest, scope, true)?;
+        if required(&dir, "consumed")? != session.generation.to_string().as_bytes()
+            || required(&dir, "revoked")? != b"cache"
+            || path.join("terminal").try_exists()?
+        {
+            return Err(invalid());
+        }
+        let expected = generation
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        crate::ownership::reconcile_cache(dir, expected)?;
+        return lab_traffic::finish_uncertain(
+            &authority,
+            &format!("cache/{:016x}", session.generation),
+        );
+    }
+    base_enabled(path)?;
+    if std::env::current_dir()?.canonicalize()? != path.canonicalize()?
+        || required(&dir, "leaf.der")? != required(&dir, "identity.der")?
+    {
+        return Err(invalid());
+    }
+    if let Some(expected) = &req.fragment_executable {
+        let image = std::env::current_exe()?;
+        if std::fs::metadata(&image)?.len() > 64 << 20
+            || lab::digest(&std::fs::read(image)?) != *expected
+        {
+            return Err(invalid());
+        }
+    }
+    if mode == "--cache-consent" {
+        return lab::enroll(path, &digest, scope, args, host::platform_default_policy());
+    }
+    let check_only = mode == "--cache-fragment-check" && req.fragment.is_some();
+    if (mode != "--cache-run" && !check_only) || !args.is_empty() {
+        return Err(invalid());
+    }
+    let session = lab::check(path, &digest, scope, false)?;
+    let mut monitor = Monitor::new(path, &req.uuid, true)?;
+    monitor.coexist = crate::http::compute::physical::coexist::Runtime::new(&session, &digest)?;
+    let policy = monitor.governor.policy();
+    if policy.cpu_target_pct > 25
+        || policy.gpu_target_pct > 25
+        || monitor.governor.remaining_wall_ms()
+            < if req.fragment.is_some() {
+                90_000
+            } else {
+                930_000
+            }
+    {
+        return Err(invalid());
+    }
+    let revision = policy.revision;
+    let available = monitor
+        .governor
+        .traffic_remaining(Some(kvalah_governor::Network::Lan));
+    let network = authority;
+    let operation = format!("cache/{:016x}", session.generation);
+    let available = available.min(req.traffic_limit_bytes.unwrap_or(u64::MAX));
+    let request = if let Some(fragment) = &req.fragment {
+        kvalah_memory_lab::planned_wire_window((fragment.reads().len() + 1) as u32)?
+    } else {
+        kvalah_memory_lab::STORAGE_WIRE_WINDOW
+    };
+    let mut checked = [None::<Instant>; 3];
+    let started = Instant::now();
+    let mut guard = |action| {
+        let role = match action {
+            StorageAction::Setup => LabRole::Preflight,
+            StorageAction::Read => LabRole::Read,
+            StorageAction::Write => LabRole::Write,
+        };
+        let authority = std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").ok_or_else(invalid)?;
+        if started.elapsed() >= Duration::from_secs(if req.fragment.is_some() { 75 } else { 890 })
+            || path.join("revoked").try_exists()?
+            || Path::new(&authority).join("revoked").try_exists()?
+        {
+            return Err(invalid());
+        }
+        let slot = match action {
+            StorageAction::Setup => 0,
+            StorageAction::Read => 1,
+            StorageAction::Write => 2,
+        };
+        if checked[slot].is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
+            let current = lab::check(path, &digest, scope, false)?;
+            let configured =
+                crate::ownership::limits::policy(path, host::platform_default_policy())?;
+            if configured.revision != revision
+                || current.expires != session.expires
+                || current.generation != session.generation
+                || current.active != session.active
+                || lab::digest(&required(&dir, "cache.json")?) != digest
+            {
+                return Err(invalid());
+            }
+            monitor.cache_gate(role)?;
+            checked[slot] = Some(Instant::now());
+        }
+        Ok(())
+    };
+    guard(StorageAction::Setup)?;
+    if check_only {
+        if dir
+            .read("consumed", 64)
+            .map_err(io::Error::other)?
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        guard(StorageAction::Read)?;
+        lab_traffic::check_available(&network, &operation, available, request)?;
+        println!(
+            "{}",
+            json!({"fragment_source_ready":true,"wire_window":request,
+                            "generation":session.generation.to_string()})
+        );
+        return Ok(());
+    }
+    dir.create("consumed", session.generation.to_string().as_bytes())
+        .map_err(io::Error::other)?;
+    let mut lease = Lease::take(path, Workload::ModelTransfer)?;
+    let result = lease.start_meter().and_then(|()| {
+        let limit = if req.fragment.is_some() {
+            lab_traffic::reserve_exact(&network, available, &[(&operation, request)])?;
+            request
+        } else {
+            lab_traffic::reserve(&network, &operation, available, request)?
+        };
+        let quota = kvalah_transport::duplex::WireQuota::new(limit)?;
+        let result = kvalah_memory_lab::storage(
+            req.endpoint,
+            req.peer,
+            req.rendezvous,
+            &req.pin,
+            &req.protocol,
+            (quota.clone(), req.fragment.as_ref()),
+            &mut guard,
+        );
+        let (rx, tx) = quota.traffic();
+        let outcome = lab_traffic::finish(
+            &network,
+            &operation,
+            rx.checked_add(tx).ok_or_else(invalid)?,
+        );
+        println!(
+            "{}",
+            json!({"wire_budget":limit,"wire_rx":rx,"wire_tx":tx,
+                              "consent_generation":session.generation.to_string(),
+                              "settled":outcome.is_ok()})
+        );
+        match (result, outcome) {
+            (Err(error), Err(settlement)) => Err(io::Error::other(format!(
+                "{error}. Traffic settlement: {settlement}"
+            ))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    });
+    // All network I/O and file writes are synchronous. storage has dropped
+    // its sockets and store on either result before the meter is stopped.
+    lease.quiesced()?;
+    result?;
+    guard(StorageAction::Setup)?;
+    dir.create("terminal", session.generation.to_string().as_bytes())
+        .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bound_to_private_role_and_exact_context() {
+        let mut r = Request {
+            endpoint: "10.1.2.3:45891".parse().unwrap(),
+            peer: "10.1.2.4".parse().unwrap(),
+            rendezvous: false,
+            pin: "a".repeat(64),
+            uuid: String::new(),
+            traffic_limit_bytes: None,
+            fragment: None,
+            fragment_executable: None,
+            protocol: "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51".into(),
+        };
+        r.validate().unwrap();
+        r.rendezvous = true;
+        assert!(r.validate().is_err());
+        r.endpoint.set_port(47542);
+        r.validate().unwrap();
+        r.protocol.clear();
+        assert!(r.validate().is_err());
+    }
+}

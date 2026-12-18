@@ -1,0 +1,317 @@
+//! Assemble authorized pages inside the no-capability broker process.
+use crate::{
+    LEN, bad, check, deny_files, hash, head, hex, parse_id, read_limited,
+    short_pages::{Plan, Role, Selection},
+    signed, verify_fragment_read,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerProof {
+    pub run: String,
+    pub pin: String,
+    pub generation: String,
+    pub receiver: String,
+    pub transcript: Vec<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerRequest {
+    pub selection: Selection,
+    pub generation: String,
+    pub route: String,
+    pub denied: [String; 4],
+    pub peers: BTreeMap<Role, PeerProof>,
+}
+
+fn page_message(receipt: &Value) -> io::Result<Vec<u8>> {
+    let mut message = b"Kvalah-MT01-short-page/v1\0".to_vec();
+    message.extend(serde_json::to_vec(receipt)?);
+    Ok(message)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignedPageProof {
+    receipt: Value,
+    signature: Vec<u8>,
+}
+
+pub fn verify_page_proof(cert: &[u8], bytes: &[u8]) -> io::Result<Value> {
+    check(bytes.len() <= 128 * 1024)?;
+    let proof: SignedPageProof = serde_json::from_slice(bytes)?;
+    let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
+    check(rest.is_empty() && proof.signature.len() <= 72)?;
+    UnparsedPublicKey::new(
+        &ECDSA_P256_SHA256_ASN1,
+        cert.public_key().subject_public_key.data.as_ref(),
+    )
+    .verify(&page_message(&proof.receipt)?, &proof.signature)
+    .map_err(|_| bad())?;
+    Ok(proof.receipt)
+}
+
+pub fn plain(path: &Path, directory: bool) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    check(meta.file_attributes() & 0x400 == 0 && meta.is_dir() == directory)?;
+    check(directory || meta.is_file())
+}
+
+fn certified_reads(
+    plan: &Plan,
+    role: Role,
+    expected: &PeerProof,
+    root: &Path,
+) -> io::Result<Vec<Value>> {
+    let objects = plan.reads(role);
+    check(!objects.is_empty() && expected.transcript.len() <= 25)?;
+    let one = |key: &str| {
+        let mut found = expected
+            .transcript
+            .iter()
+            .filter(|item| item.get(key).is_some());
+        let value = found.next().ok_or_else(bad)?;
+        check(found.next().is_none())?;
+        Ok::<_, io::Error>(value)
+    };
+    let leaf = root.join("receiver.der");
+    plain(&leaf, false)?;
+    let leaf = read_limited(&leaf, 1024)?;
+    check(hex(&hash(&leaf)) == expected.receiver)?;
+    let report = verify_fragment_read(&leaf, &serde_json::to_vec(one("fragment_read")?)?)?;
+    check(
+        report.run == expected.run
+            && report.generation == expected.generation
+            && report.protocol == crate::short_pages::PROTOCOL
+            && report.peer == expected.pin
+            && report.objects.as_deref() == Some(objects.as_slice())
+            && report.bytes == objects.len() * LEN,
+    )?;
+    let pair = one("paired")?;
+    let binding = parse_id(&report.binding)?;
+    check(pair["binding"] == report.binding && pair["paired"] == report.peer)?;
+    let certificate = pair["certificate"].as_str().ok_or_else(bad)?;
+    let cert = unhex(certificate, 1024)?;
+    check(hex(&hash(&cert)) == expected.pin)?;
+    let (rest, parsed) = X509Certificate::from_der(&cert).map_err(|_| bad())?;
+    check(rest.is_empty())?;
+    let peer = UnparsedPublicKey::new(
+        &ECDSA_P256_SHA256_ASN1,
+        parsed.public_key().subject_public_key.data.as_ref(),
+    );
+    let acks: Vec<_> = expected
+        .transcript
+        .iter()
+        .filter(|v| v.get("op").is_some())
+        .collect();
+    check(acks.len() == objects.len() + 1)?;
+    let context = parse_id(crate::short_pages::PROTOCOL)?;
+    for (n, ack) in acks.iter().enumerate() {
+        let (op, object) = match objects.get(n) {
+            Some(id) => ("G", parse_id(id)?),
+            None => ("X", [0; 32]),
+        };
+        check(
+            ack["seq"].as_u64() == Some(n as u64)
+                && ack["op"] == op
+                && ack["id"] == hex(&object)
+                && ack["status"] == 1,
+        )?;
+        check(if op == "G" {
+            matches!(ack["body"].as_str(), Some("stored" | "existing"))
+        } else {
+            ack["body"] == "none" && ack["tls"] == json!([report.rx, report.tx])
+        })?;
+        let q = head(n as u32, op.as_bytes()[0], &context, &object);
+        let sig = unhex(ack["signature"].as_str().ok_or_else(bad)?, 72)?;
+        peer.verify(&signed(&binding, &q, 1), &sig)
+            .map_err(|_| bad())?;
+    }
+    Ok(acks[..objects.len()]
+        .iter()
+        .map(|item| {
+            json!({"run":expected.run, "generation":expected.generation,
+               "sequence":item["seq"], "object":item["id"], "binding":report.binding})
+        })
+        .collect())
+}
+
+fn unhex(text: &str, max: usize) -> io::Result<Vec<u8>> {
+    check(text.len().is_multiple_of(2) && text.len() <= max * 2 && text.is_ascii())?;
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| bad()))
+        .collect()
+}
+
+fn atomic_part(path: PathBuf, data: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+pub(crate) fn assemble_short() -> io::Result<()> {
+    let request: BrokerRequest =
+        serde_json::from_slice(&read_limited(Path::new("short-broker.json"), 64 * 1024)?)?;
+    let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
+    check(generation != 0 && generation.to_string() == request.generation)?;
+    parse_id(&request.route)?;
+    let denials = deny_files(&request.denied)?;
+    let input = Path::new("inputs");
+    plain(input, true)?;
+    let plan = request.selection.plan(
+        &read_limited(&input.join("rows.json"), 256 * 1024)?,
+        &read_limited(&input.join("bank.json"), 512 * 1024)?,
+    )?;
+    let objects_root = Path::new("handoff");
+    plain(objects_root, true)?;
+    let mut sources = BTreeMap::new();
+    for role in Role::ALL {
+        let expected = plan.reads(role);
+        if expected.is_empty() {
+            check(
+                !request.peers.contains_key(&role)
+                    && !objects_root.join(role.name()).try_exists()?,
+            )?;
+            continue;
+        }
+        let root = objects_root.join(role.name());
+        plain(&root, true)?;
+        if role != Role::Msi {
+            sources.insert(
+                role,
+                certified_reads(
+                    &plan,
+                    role,
+                    request.peers.get(&role).ok_or_else(bad)?,
+                    &root,
+                )?,
+            );
+        }
+    }
+    let out = Path::new("pages-staged");
+    fs::create_dir(out)?;
+    let mut prepared = Vec::new();
+    let mut offsets = BTreeMap::<Role, usize>::new();
+    for (local_index, page) in plan.pages.iter().enumerate() {
+        let bytes = page.assemble(|role, id| {
+            let path = objects_root.join(role.name()).join(hex(&id));
+            plain(&path, false)?;
+            read_limited(&path, LEN as u64)
+        })?;
+        let mut provenance = Vec::new();
+        let mut by_role = BTreeMap::new();
+        for role in Role::ALL {
+            let ids = page.ordered_reads(role);
+            if ids.is_empty() {
+                continue;
+            }
+            let records = if role == Role::Msi {
+                ids.iter()
+                    .map(|id| json!({"object":id,"local_verified":true}))
+                    .collect::<Vec<_>>()
+            } else {
+                let start = offsets.entry(role).or_default();
+                let limit = *start + ids.len();
+                let all = sources.get(&role).ok_or_else(bad)?;
+                let records = all.get(*start..limit).ok_or_else(bad)?.to_vec();
+                *start = limit;
+                check(records.iter().zip(ids).all(|(row, id)| row["object"] == id))?;
+                records
+            };
+            by_role.insert(role, records);
+        }
+        for (position, entry) in page.positions.iter().enumerate() {
+            let read = by_role[&entry.role]
+                .iter()
+                .find(|row| row["object"] == entry.object)
+                .ok_or_else(bad)?;
+            provenance.push(
+                json!({"position":position,"role":entry.role,"object":entry.object,"read":read}),
+            );
+        }
+        atomic_part(out.join(format!("page-{local_index}")), &bytes)?;
+        prepared.push(
+            json!({"i":local_index,"source_index":page.source_index,"row":page.row,
+                             "row_digest":page.digest,"bytes":bytes.len(),"positions":provenance}),
+        );
+    }
+    for (role, list) in sources {
+        check(offsets.get(&role) == Some(&list.len()))?;
+    }
+    let proof = json!({"broker":true,"pid":std::process::id(),"generation":request.generation,
+                       "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared});
+    let signer = crate::Identity::load(false)?;
+    let signature = signer
+        .signer
+        .sign(&SystemRandom::new(), &page_message(&proof)?)
+        .map_err(|_| bad())?;
+    atomic_part(
+        out.join("proof.json"),
+        &serde_json::to_vec(&SignedPageProof {
+            receipt: proof.clone(),
+            signature: signature.as_ref().to_vec(),
+        })?,
+    )?;
+    fs::rename(out, "pages-ready")?;
+    eprintln!("{proof}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    #[test]
+    fn page_signature_rejects_changes_to_session_route_and_body() -> io::Result<()> {
+        let random = SystemRandom::new();
+        let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let private = EcdsaKeyPair::generate_pkcs8(algorithm, &random).map_err(|_| bad())?;
+        let key =
+            EcdsaKeyPair::from_pkcs8(algorithm, private.as_ref(), &random).map_err(|_| bad())?;
+        let cert = crate::identity::certificate(&key)?;
+        let receipt = json!({
+            "generation":u64::MAX.to_string(),"route":"first",
+            "pages":[{"row_digest":"frozen-page"}]
+        });
+        let signature = key
+            .sign(&random, &page_message(&receipt)?)
+            .map_err(|_| bad())?;
+        let mut seal = SignedPageProof {
+            receipt: receipt.clone(),
+            signature: signature.as_ref().to_vec(),
+        };
+        assert_eq!(
+            verify_page_proof(&cert, &serde_json::to_vec(&seal)?)?,
+            receipt
+        );
+        for field in ["generation", "route", "pages"] {
+            seal.receipt = receipt.clone();
+            seal.receipt[field] = json!("substituted");
+            assert!(verify_page_proof(&cert, &serde_json::to_vec(&seal)?).is_err());
+        }
+        seal.receipt = receipt;
+        seal.signature[0] ^= 1;
+        assert!(verify_page_proof(&cert, &serde_json::to_vec(&seal)?).is_err());
+        Ok(())
+    }
+}

@@ -287,11 +287,63 @@ async fn main() -> io::Result<()> {
     let mut inference_only = false;
     if let Some(mode) = mode {
         #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+        #[cfg(feature = "memory-transfer-lab")]
+        if matches!(
+            mode.to_str(),
+            Some(
+                "--cache-consent"
+                    | "--cache-run"
+                    | "--cache-stop"
+                    | "--cache-reconcile"
+                    | "--cache-fragment-check"
+            )
+        ) {
+            return http::pair::command(&path, &mode, args.collect());
+        }
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if matches!(
+            mode.to_str(),
+            Some(
+                "--memory-consent"
+                    | "--memory-owned"
+                    | "--memory-run"
+                    | "--memory-stop"
+                    | "--memory-observe-duty"
+                    | "--memory-grant-proof"
+                    | "--memory-route-authority"
+                    | "--memory-traffic-reserve"
+                    | "--memory-traffic-finish"
+                    | "--memory-short-consent"
+                    | "--memory-short-run"
+                    | "--memory-short-owned"
+                    | "--memory-short-probe"
+                    | "--memory-short-deliver"
+                    | "--memory-short-preflight"
+                    | "--memory-short-observe"
+                    | "--fragment-consent"
+                    | "--fragment-check"
+                    | "--fragment-receive"
+                    | "--fragment-stop"
+            )
+        ) {
+            return http::pair::command(&path, &mode, args.collect());
+        }
+        #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
         if mode == "--lab-limits"
             || mode == "--pair-proof"
             || mode == "--cohort-eval"
             || mode == "--pair-revoke"
             || mode == "--pair-run"
+            || mode == "--engine-worker"
+            || mode == "--engine-stop"
+            || mode == "--engine-boundary"
+            || mode == "--engine-plan"
+            || mode == "--engine-consent"
+            || mode == "--engine-status"
+            || mode == "--engine-prefix"
+            || mode == "--engine-deliver"
+            || mode == "--engine-transfer"
+            || mode == "--engine-inspect"
             || mode == "--pair-chat"
             || mode == "--pair-guardian"
             || mode == "--pair-compute"
