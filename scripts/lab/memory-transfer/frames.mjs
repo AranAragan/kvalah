@@ -1,6 +1,7 @@
 // Local signed supervisor protocol. No control connection to a Worker.
 import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
 import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
+import {assertFourTransition, assertVerifiedCudaUse} from "./short-transition.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -53,6 +54,14 @@ try {
   phase = "starting-native";
   if(protectedShort)check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
     "protected short route pin");
+  if(mode==="score-short-four"){
+    const readBounded=(name,max)=>{
+      const bytes=readFileSync(join(profile,name));
+      check(bytes.length<=max,"short record bound");
+      return JSON.parse(bytes.toString("utf8"));
+    };
+    assertFourTransition(readBounded("one-receipt.json",8192), readBounded("s21-readiness.json",4096));
+  }
   child = spawn(exe,[profile,protectedShort?"--memory-short-run":"--memory-run"],
     {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
   done = new Promise(resolve => {
@@ -91,13 +100,7 @@ try {
     }
     if(protectedShort&&seq>0&&!terminal){
       const proof=JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
-      const page=proof.pages[seq-1];
-      const r=msg.payload.data.data;
-      check(proof.broker===true&&proof.generation===readFileSync(join(profile,"consumed"),"utf8")&&
-        proof.pages.length===n&&page.i===r.row&&page.source_index===r.source_index&&page.row===r.row_hash&&
-        page.row_digest===r.digest&&page.bytes===r.read_bytes&&r.hits*3072===page.bytes&&
-        r.page_tensor_device==="cuda:0"&&r.compute_device==="cuda:0"&&
-        Array.isArray(r.logits)&&r.logits.length===4&&r.logits.every(Number.isFinite),"verified short CUDA page usage");
+      assertVerifiedCudaUse(proof, readFileSync(join(profile,"consumed"),"utf8"), n, msg.payload.data.data);
     }
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){

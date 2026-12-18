@@ -40,6 +40,31 @@ def canonical(row):
     return (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
+def verify_page_bind(root, count):
+    """Refuse to place a page on CUDA unless the bind names those exact bytes and grants nothing."""
+    path = Path(root) / "cuda-page-bind.json"
+    require(path.is_file() and 0 < path.stat().st_size <= 8192)
+    bind = json.loads(path.read_bytes())
+    require(
+        bind.get("schema") == 1
+        and bind.get("grants") is False
+        and bind.get("model_started_by_bind") is False
+        and bind.get("opens_connection") is False
+        and bind.get("quota_debited") is False
+    )
+    pages = bind.get("pages")
+    require(isinstance(pages, list) and len(pages) == count)
+    for index, page in enumerate(pages):
+        raw = (Path(root) / f"page-{index}").read_bytes()
+        require(isinstance(page, dict) and page.get("digest") == sha(raw) and page.get("bytes") == len(raw))
+        require(len(raw) == count_page_bytes(raw))
+
+
+def count_page_bytes(raw):
+    require(len(raw) > 0 and len(raw) % 3072 == 0)
+    return len(raw)
+
+
 def load_backend():
     global torch, F, safe_open, load_file, save_file
     sys.path.insert(0, str(Path(sys.executable).parent / "Lib" / "site-packages"))
@@ -427,7 +452,11 @@ def run():
         if mode != "fit":
             allowed.update(("matched.safetensors", "memory.safetensors"))
     supplied = allowed | ({"page-"+str(i) for i in range(len(short[1]))} if short else set())
+    if short:
+        supplied.add("cuda-page-bind.json")
     require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == supplied)
+    if short:
+        verify_page_bind(inp, len(short[1]))
     if short:
         require(cfg["files"]["rows.json"] == short[0])
     require(cfg["files"]["model.safetensors"] == (DONOR if donor else TARGET))

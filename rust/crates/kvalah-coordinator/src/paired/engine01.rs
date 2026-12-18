@@ -1,6 +1,7 @@
 //! Closed laboratory contract. Unknown tasks fail on pre-engine workers too.
 pub mod adam;
 pub mod placement;
+pub mod sync_continue;
 pub mod tail;
 use super::{Job, ensure, io};
 

@@ -2,6 +2,7 @@
 //! historical Job, and no model paths, scripts or role selection on the wire.
 use super::*;
 mod delivery;
+use kvalah_coordinator::paired::engine01::sync_continue;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
@@ -35,6 +36,10 @@ enum Profile {
     #[serde(rename = "en-a0/1")]
     Round {
         round: delivery::step::quarantine::review::round::Round,
+    },
+    #[serde(rename = "en-a0-continue/1")]
+    Continue {
+        continuation: sync_continue::Request,
     },
     #[serde(rename = "en-control/1")]
     Control {
@@ -73,6 +78,10 @@ impl Profile {
             Self::Delivery { registration } => registration.scope(),
             Self::Control { control } => control.scope(),
             Self::Round { round } => round.scope(),
+            Self::Continue { continuation } => {
+                sync_continue::admit(continuation)?;
+                Ok("en-a0-continue/1")
+            }
             Self::Step { policy } => policy.scope(),
             Self::Prefix {
                 python,
@@ -150,7 +159,10 @@ pub(super) fn command(
         match &cfg {
             Profile::Delivery { registration } => registration.local_identity(d)?,
             Profile::Step { policy } => policy.identity(d)?,
-            Profile::Control { .. } | Profile::Prefix { .. } | Profile::Round { .. } => {}
+            Profile::Control { .. }
+            | Profile::Prefix { .. }
+            | Profile::Round { .. }
+            | Profile::Continue { .. } => {}
         }
     }
     let pin = lab::digest(raw);
@@ -183,6 +195,24 @@ pub(super) fn command(
                 return Err(invalid());
             }
             return round.run(path, d, &pin, session, mode);
+        }
+        Profile::Continue { continuation } => {
+            let decision = sync_continue::admit(&continuation)?;
+            if decision.apply
+                || decision.gpu_dispatched
+                || decision.moments_mixed
+                || continuation.generation != session.generation
+                || continuation.expires > session.expires
+            {
+                return Err(invalid());
+            }
+            if mode == "--engine-inspect" && args.is_empty() {
+                println!("{}", serde_json::to_string(&decision)?);
+                return Ok(());
+            }
+            return Err(io::Error::other(
+                "en-a0-continue/1 admits a signed parent and does not dispatch GPU",
+            ));
         }
         Profile::Control { control } if args.is_empty() => {
             return control.run(path, d, pin, session, mode);

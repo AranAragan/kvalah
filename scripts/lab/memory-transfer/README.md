@@ -79,6 +79,16 @@ For historical version 1 records, identify the producer before interpreting
 its `status` field. A stopped or refused experiment can pass its expected
 negative check without delivering a result.
 
+## Short page bind, transition and configuration check
+
+A verified fragment read is not a page, and a page file is not CUDA use. After the signed broker proof, Desktop writes `cuda-page-bind.json` beside `page-0` and the following pages. The bind names each page digest, sets `grants`, `model_started_by_bind`, `opens_connection` and `quota_debited` to false, and is required before `kernel.py` moves a page tensor to `cuda:0`. A digest mismatch, a non-finite fragment or a bind that grants anything stops before that transfer.
+
+`score-short-four` is a separate step. It requires `one-receipt.json` from a verified `score-short` page and `s21-readiness.json` for the same identity. A fresh matching one-receipt is already complete: resume uses the sealed page and does not run that step again. A receipt whose generation or route does not match is rejected. `screen_observed: false` stops the transition. A missing screen observation stays `not-observed` and is not a physical result.
+
+`node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+
+Bounded preparation of `score-short` (1 row) and `score-short-four` (3 rows) keeps `launcher_denial` equal to `isolated_distributed_launcher_unavailable`. `FULL_RUN_ALLOWED` stays false. A 128-row packet and a 16-run series are refused by that same denial. A successful short portion does not remove it.
+
 ## MT01.2 traffic and outcomes
 
 A scoped peer transfer holds a durable allowance against the host MT01 ledger

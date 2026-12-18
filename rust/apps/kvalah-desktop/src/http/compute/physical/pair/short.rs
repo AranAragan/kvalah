@@ -6,7 +6,7 @@ use crate::ownership::{
     lab_traffic,
 };
 use kvalah_memory_lab::{
-    BrokerRequest, PeerProof, ReadGrant, planned_wire_window,
+    BrokerRequest, PeerProof, ReadGrant, planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
     verify_page_proof,
 };
@@ -153,6 +153,22 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         8 * 1024 * 1024,
     )?;
     let plan = selection.authorize(&frozen, &rows, &bank)?;
+    if plan.selection == Selection::ScoreShortFour {
+        let receipt = read_regular(&path.join("one-receipt.json"), 8192)?;
+        let ready = read_regular(&path.join("s21-readiness.json"), 4096)?;
+        let transition = short_campaign::require_four(&receipt, &ready)?;
+        eprintln!(
+            "{}",
+            json!({
+                "short_transition": transition.step,
+                "repeat_completed": transition.repeat_completed,
+                "screen": transition.screen,
+                "granted": transition.granted,
+                "quota_debited": transition.quota_debited,
+                "physical": "NOT_RUN",
+            })
+        );
+    }
     let assigned: Vec<_> = [Role::Rog, Role::Mac, Role::S21]
         .into_iter()
         .filter(|&role| !plan.reads(role).is_empty())
@@ -286,10 +302,24 @@ impl Admission {
         recipe: &Spec,
         generation: &str,
     ) -> io::Result<bool> {
+        let record = if self.plan.selection == Selection::ScoreShort {
+            dir.read("one-receipt.json", 8192)
+                .map_err(io::Error::other)?
+        } else {
+            None
+        };
+        if let Some(record) = &record {
+            short_campaign::require_reusable_one(record, generation, &self.route_pin)?;
+        }
         let Some(sealed) = dir
             .read("short-pages-sealed.json", MAX_PROOF)
             .map_err(io::Error::other)?
         else {
+            if record.is_some() {
+                return Err(io::Error::other(
+                    "completed short step has no sealed page to resume",
+                ));
+            }
             return Ok(false);
         };
         let proof = verify_page_proof(&self.broker_certificate, &sealed)?;
@@ -305,6 +335,28 @@ impl Admission {
         self.check_pages(&proof, generation, &recipe.packet.root)?;
         Ok(true)
     }
+}
+
+pub(super) fn require_cuda_bind(root: &Path, mode: &str) -> io::Result<()> {
+    let selection = Selection::parse(
+        mode,
+        if mode == "score-short" {
+            1
+        } else if mode == "score-short-four" {
+            3
+        } else {
+            return Err(invalid());
+        },
+    )?;
+    let bind = read_regular(&root.join("cuda-page-bind.json"), 8192)?;
+    let mut pages = Vec::with_capacity(selection.indices().len());
+    for ordinal in 0..selection.indices().len() {
+        pages.push(read_regular(
+            &root.join(format!("page-{ordinal}")),
+            192 * SIZE,
+        )?);
+    }
+    short_campaign::verify_cuda_bind(&bind, &pages)
 }
 
 struct TransferPlan {
@@ -489,10 +541,19 @@ pub(super) fn execute(
         Ok(result) => {
             let publication = result.and_then(|(proof, seal)| {
                 guard(LabRole::Read)?;
+                let bind = short_campaign::cuda_bind_bytes(&proof)?;
+                exclusive(&recipe.packet.root.join("cuda-page-bind.json"), &bind)?;
                 dir.create("short-pages.json", &serde_json::to_vec(&proof)?)
                     .map_err(io::Error::other)?;
                 dir.create("short-pages-sealed.json", &seal)
-                    .map_err(io::Error::other)
+                    .map_err(io::Error::other)?;
+                if plan.plan.selection == Selection::ScoreShort {
+                    let identity = lab::digest(&plan.broker_certificate);
+                    let receipt = short_campaign::one_receipt_bytes(&proof, &identity)?;
+                    dir.create("one-receipt.json", &receipt)
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
             });
             lease.quiesced()?;
             publication
