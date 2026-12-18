@@ -25,6 +25,9 @@ use std::{
 
 const SCOPE: &str = "mt01-fragment";
 const CONTEXT: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
+// The installed interpreter runs in the supervised PID. The venv redirector
+// used by scoring creates another interpreter process and is not a launcher.
+const PYTHON: &str = "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a";
 const LAUNCH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../scripts/lab/memory-transfer/launch_fragment.py"
@@ -115,7 +118,7 @@ impl Plan {
     fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
         require(
             digest_file(&std::env::current_exe()?)? == self.desktop
-                && digest_file(&self.python)? == super::memory::PYTHON
+                && digest_file(&self.python)? == PYTHON
                 && digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
                 && fs::read(home.join("identity.der"))? == leaf,
             "fragment supervisor image or receiver identity",
