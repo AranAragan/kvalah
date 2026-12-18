@@ -140,7 +140,15 @@ origin within this trust domain. It cannot attest remote hardware or prevent a
 privileged peer from copying hidden states. See the private evidence for the
 exact code revisions and physical coverage.
 
-### Interrupted weight bodies
+### Synchronous continuation from an accepted checkpoint
+
+A0 `en-a0/1` still requires `parent` to be the SHA-256 of the zero buffer of the pinned FP32 parameter, not merely a digest of the same length. That first-step check is unchanged.
+
+`en-a0-continue/1` admits one later synchronous step. `parent` and `sealed_child` must be the same digest, and that digest must be the child of the last accepted non-zero checkpoint. The generation must increase, the assignment must be fresh, and its lifetime is at most 120 seconds. Adam moments stay with `moments_owner`. That field must equal `participant`; a foreign moment state is rejected. `carry_moments: false` starts a new local step for that same participant. `carry_moments: true` keeps that participant's own moments. Neither case mixes moments across nodes, applies the update, or dispatches a GPU.
+
+`--engine-inspect` prints the admission with `apply: false` and `gpu_dispatched: false`. `--engine-deliver` on this contract returns an error and does not dispatch. Delivery of weights still does not authorize training. A physical continuation needs a later window and the same Governor, consent and fencing checks as A0.
+
+## Interrupted weight bodies
 
 The v2.1 supervisor can spend one of the existing nine attempts on a
 transport interruption inside a non-final weight part after the two planned

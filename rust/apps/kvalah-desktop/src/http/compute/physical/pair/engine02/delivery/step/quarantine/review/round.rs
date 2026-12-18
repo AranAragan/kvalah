@@ -73,7 +73,11 @@ impl Round {
                 && hex(&self.binary, 64)
                 && hex(&self.signer, 64)
                 && hex(&self.nonce, 64)
-                && self.parent == lab::digest(&vec![0; BYTES]),
+                && self.parent == lab::digest(&vec![0; BYTES])
+                && kvalah_coordinator::paired::engine01::sync_continue::require_first_parent(
+                    &self.parent,
+                )
+                .is_ok(),
         )?;
         for (i, r) in self.roles.iter().enumerate() {
             check(
