@@ -28,7 +28,7 @@ pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, 
 #[cfg(windows)]
 mod job_guard;
 #[cfg(windows)]
-pub use job_guard::current_process_birth;
+pub use job_guard::{check_supervised_parent, current_process_birth};
 #[cfg(all(windows, debug_assertions))]
 pub fn kernel_uptime_ms() -> u64 {
     // SAFETY: this read-only Windows API takes no arguments or buffers.

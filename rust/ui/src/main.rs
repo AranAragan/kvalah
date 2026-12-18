@@ -204,6 +204,7 @@ fn window_config() -> Config {
         .with_close_behaviour(WindowCloseBehaviour::ApplicationDecides)
         .with_disable_context_menu(!cfg!(debug_assertions))
         .with_window(WindowBuilder::new().with_title("Kvalah")
+            .with_focused(config.test_port.is_none())
             .with_inner_size(LogicalSize::new(1220,820)).with_min_inner_size(LogicalSize::new(515,475)))
         .with_custom_head(format!("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{}</style>", include_str!("workspace.css")))
         .with_data_directory(webview);

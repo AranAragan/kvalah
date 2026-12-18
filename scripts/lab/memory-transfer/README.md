@@ -62,3 +62,43 @@ The Android app starts a finite data transfer service only from local consent.
 The notification and activity expose Stop. The service records its last outcome
 in app-private storage and Android can restrict or stop it. A run with the
 screen on cannot establish successful operation with the screen locked.
+
+## Attempt evidence
+
+The driver records the start before authorization and preserves its native
+process exit separately from the verified terminal frame. A peer startup
+failure has no native exit status. Clock durations come from the local
+monotonic clock.
+
+After verifying the signed frames, artifact and resource ownership, archive the
+separate runner result, Stop request and reply, and cleanup proofs. Use
+`python -I -B outcome.py create FACTS OUTPUT` to publish a version 2 attempt
+record once. Use `python -I -B outcome.py verify RECORD` to recompute its
+verdict. A verifier must corroborate the facts with the primary evidence.
+For historical version 1 records, identify the producer before interpreting
+its `status` field. A stopped or refused experiment can pass its expected
+negative check without delivering a result.
+
+## MT01.2 traffic and outcomes
+
+A scoped peer transfer holds a durable allowance against the host MT01 ledger
+before opening TLS. The meter counts TCP socket bytes used by TLS in both
+directions, including handshakes, partial reads, writes and retries. Application
+payload, cache hits and TCP/IP overhead have separate meanings. Completed
+clients report the measured bytes with the enrolled signature, peer identity,
+run and consent generation. If the final report is lost, the full allowance
+remains charged. A cache hit never charges another connection read.
+
+The isolated test profile can pin a smaller `traffic_limit_bytes` in its
+approved route or cache manifest. This ceiling is applied to the host's shared
+daily MT01 ledger across sessions. The native protocol also bounds each connection.
+The Android local Stop asks the native process to close its guarded transport and produce its final meter. It is forcibly stopped after one second if still alive. A missing meter keeps the reserved debit. Other existing protective stops still terminate immediately.
+The Android QA consent button applies a 262,144-byte daily ceiling to the tested session. QA traffic also spends the same ordinary daily allowance. The app rejects an exhausted QA allowance before starting the native listener. The app displays the reserved, measured and durable QA counters for audit. Compile and run TrafficAccountCheck.java on the host JVM with android.jar to test rollover, uncertainty and settlement.
+
+A signed fixture and a restart are needed to validate the physical budget path. Android keeps its traffic allowance in the app service
+journal and checks it before starting the native endpoint.
+
+The driver emits schema 2 outcomes. An independent verifier must assess the
+delivered result, quiescence and resource release. Treat the exit codes of the
+driver, the supervised executor and Stop separately. Use `python -I -B
+scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.

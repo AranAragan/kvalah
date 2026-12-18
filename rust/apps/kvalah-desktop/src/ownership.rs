@@ -7,6 +7,11 @@ mod domain;
     any(windows, all(target_os = "macos", target_arch = "aarch64"))
 ))]
 pub(crate) mod lab;
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(test, windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod lab_traffic;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
 pub(crate) mod recovery;
@@ -231,6 +236,17 @@ impl Lease {
             metered: None,
             fence,
         })
+    }
+
+    /// A supervised transfer can own descendants. The in-process PID alone
+    /// must never make this fence recoverable if the controller disappears.
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    pub(crate) fn require_transfer_drain(&mut self) -> io::Result<()> {
+        if self.fence.owner != Some(Workload::ModelTransfer) {
+            return Err(io::Error::other("expected a model transfer lease"));
+        }
+        self.fence.local_transfer_pid = None;
+        write(&self.directory, &self.fence)
     }
 
     pub(crate) fn start_meter(&mut self) -> io::Result<()> {
@@ -474,6 +490,49 @@ impl WorkerOwner {
         self.lease.fence = record;
         self.lanes = lanes;
         Ok(())
+    }
+}
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+pub(crate) fn memory_idle_observation<T>(
+    authority: &Directory,
+    observe: impl FnOnce(u64) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let lock = authority
+        .lock_file(".resource-lock")
+        .map_err(io::Error::other)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let _lock = ResourceLock(lock);
+    let fence = load(authority)?;
+    if fence.owner.is_some() || fence.recovery.is_some() {
+        return Ok(None);
+    }
+    budget::check_free(authority, fence.generation)?;
+    observe(fence.generation).map(Some)
+}
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+impl WorkerPermit {
+    pub(crate) fn memory_score_authority(&self) -> io::Result<(Directory, u64)> {
+        let active = self.owner.active.lock().map_err(|_| resource_busy())?;
+        let owner = active.as_ref().ok_or_else(resource_busy)?;
+        if self.finished
+            || owner.unconfirmed
+            || self.workload != Workload::Evaluation
+            || owner.lanes.compute != Some((Workload::Evaluation, self.generation))
+        {
+            return Err(resource_busy());
+        }
+        let directory = owner
+            .lease
+            .directory
+            .try_clone()
+            .map_err(io::Error::other)?;
+        Ok((directory, self.generation))
     }
 }
 

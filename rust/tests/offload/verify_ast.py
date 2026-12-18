@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import subprocess
 import tempfile
 import time
 
+from directory_fixture import directory_link
 from protocol import Client, file_sha256, result_without_elapsed
 
 FIXTURE = Path(__file__).with_name("fixtures") / "node-ast-oracle.json"
@@ -141,17 +141,6 @@ def reject(client, code=None, **arguments):
     return True
 
 
-def junction_or_symlink(path, target):
-    if not WINDOWS:
-        path.symlink_to(target, target_is_directory=True)
-        return
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    env = dict(os.environ, KVALAH_QA_AST_LINK=str(path), KVALAH_QA_AST_TARGET=str(target))
-    command = "$ErrorActionPreference='Stop'\nNew-Item -ItemType Junction -Path $env:KVALAH_QA_AST_LINK -Target $env:KVALAH_QA_AST_TARGET | Out-Null"
-    subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", command],
-                   env=env, capture_output=True, check=True, timeout=15)
-
-
 def safety(client, root, sandbox):
     outside = sandbox / "outside"
     foreign = write(outside, "flag.ts", f"export const {OUTSIDE.replace('-', '_')} = 1;\n")
@@ -160,9 +149,8 @@ def safety(client, root, sandbox):
     assert client.operation(op="outline", path="replaced/flag.ts")["symbols"][0]["name"] == "inside"
     inside.parent.rename(root / "moved-inside")
     reparse = root / "replaced"
-    junction_or_symlink(reparse, outside)
     os.link(foreign, root / "hard.ts")
-    try:
+    with directory_link(reparse, outside) as setup:
         reject(client, "LINK_DENIED", op="outline", path="replaced/flag.ts")
         reject(client, "LINK_DENIED", op="outline", path="hard.ts")
         reject(client, "INVALID_PATH", op="outline", path="../outside/flag.ts")
@@ -170,11 +158,6 @@ def safety(client, root, sandbox):
         for op, args in [("symbols", {}), ("references", {"name":"flag"}), ("deps", {"full":True})]:
             value = client.operation(op=op, glob="replaced/**", **args)
             assert "replaced/" not in json.dumps(value), value
-    finally:
-        if WINDOWS:
-            os.rmdir(reparse)
-        else:
-            reparse.unlink()
     assert foreign.read_bytes() == original
 
     write(root, ".env.qa.js", "export const hidden = 'fixture';\n")
@@ -224,7 +207,7 @@ def safety(client, root, sandbox):
     refs = client.operation(op="references", glob="cases/line.ts", name="TextualTail")
     assert refs["lineTruncated"] and not refs["complete"] and refs["totalMatches"] == 0
 
-    return {"link_kind":"junction" if WINDOWS else "symlink","directory_replacement":True,
+    return {"link_kind":"junction" if WINDOWS else "symlink","directory_replacement":True,"link_setup_ms":setup,
             "hardlink":True,"decoded_secret_redacted":True,"oversize_file":True,
             "scope_unchanged":True,"config_alias_and_dynamic":True,"escaped_and_unknown_config":True,
             "base_url_and_extends":True,"text_line_limit":True}

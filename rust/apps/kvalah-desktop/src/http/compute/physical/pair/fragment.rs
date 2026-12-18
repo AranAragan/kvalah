@@ -1,0 +1,643 @@
+//! One owner-authorized MT01 read. The Desktop relay handles only TLS ciphertext.
+
+use super::*;
+use crate::ownership::{
+    Lease,
+    lab::{self, LabRole},
+    lab_traffic,
+};
+use kvalah_memory_lab::{FragmentRead, FragmentReceiver, ReadGrant};
+use kvalah_platform::OwnedProcess;
+use kvalah_transport::duplex::WireQuota;
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, Read, Write},
+    net::{Shutdown, TcpStream},
+    os::windows::fs::MetadataExt,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread::{self, JoinHandle},
+};
+
+const SCOPE: &str = "mt01-fragment";
+const CONTEXT: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
+// The installed interpreter runs in the supervised PID. The venv redirector
+// used by scoring creates another interpreter process and is not a launcher.
+const PYTHON: &str = "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a";
+const LAUNCH: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../scripts/lab/memory-transfer/launch_fragment.py"
+));
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    pub fragment: ReadGrant,
+    pub peer: String,
+    pub endpoint: SocketAddrV4,
+    pub local_ip: Ipv4Addr,
+    pub uuid: String,
+    pub package: String,
+    pub desktop: String,
+    pub helper: String,
+    pub python: PathBuf,
+    pub denied: [String; 4],
+}
+
+fn require(condition: bool, stage: &'static str) -> io::Result<()> {
+    condition
+        .then_some(())
+        .ok_or_else(|| io::Error::other(stage))
+}
+
+pub(super) fn digest_file(path: &Path) -> io::Result<String> {
+    let details = path.symlink_metadata()?;
+    require(
+        details.is_file() && details.len() <= 64 << 20,
+        "fragment executable metadata",
+    )?;
+    Ok(lab::digest(&fs::read(path)?))
+}
+
+impl Plan {
+    pub(super) fn validate(&self) -> io::Result<()> {
+        self.fragment.validate()?;
+        let suffix = self
+            .package
+            .strip_prefix("Kvalah.MT01.Rx.")
+            .unwrap_or_default();
+        require(
+            suffix.len() == 32
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.endpoint.ip().is_private()
+                && (self.endpoint.port() == 45891
+                    || (self.endpoint.port() == 47542
+                        && matches!(self.fragment, ReadGrant::Short(_))))
+                && self.local_ip.is_private()
+                && self.local_ip != *self.endpoint.ip()
+                && self.python.is_absolute()
+                && self.denied.iter().all(|s| Path::new(s).is_absolute()),
+            "fragment configuration",
+        )?;
+        kvalah_transport::parse_certificate_pin(&self.peer).map_err(|_| invalid())?;
+        kvalah_transport::parse_certificate_pin(&self.desktop).map_err(|_| invalid())?;
+        kvalah_transport::parse_certificate_pin(&self.helper).map_err(|_| invalid())?;
+        Ok(())
+    }
+
+    pub(super) fn home(&self) -> io::Result<PathBuf> {
+        package_home(&self.package)
+    }
+
+    pub(super) fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
+        verify_script_launcher(&self.python)?;
+        require(
+            digest_file(&std::env::current_exe()?)? == self.desktop
+                && digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
+                && fs::read(home.join("identity.der"))? == leaf,
+            "fragment supervisor image or receiver identity",
+        )
+    }
+}
+
+pub(super) fn verify_script_launcher(python: &Path) -> io::Result<()> {
+    require(
+        python.is_absolute() && digest_file(python)? == PYTHON,
+        "short supervisor interpreter image",
+    )
+}
+
+pub(super) fn package_home(package: &str) -> io::Result<PathBuf> {
+    let tail = package.strip_prefix("Kvalah.MT01.").unwrap_or_default();
+    let suffix = tail.strip_prefix("Rx.").unwrap_or(tail);
+    require(
+        suffix.len() == 32 && suffix.bytes().all(|value| value.is_ascii_hexdigit()),
+        "unrecognized AppContainer package",
+    )?;
+    let local = std::env::var_os("LOCALAPPDATA").ok_or_else(invalid)?;
+    let base = PathBuf::from(local).join("Packages").canonicalize()?;
+    let mut home = base.clone();
+    let names = [package, "AC", "Temp"];
+    for name in names {
+        home.push(name);
+        let metadata = home.symlink_metadata()?;
+        require(
+            metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
+            "AppContainer directory is a reparse point or is not a directory",
+        )?;
+    }
+    let actual = home.canonicalize()?;
+    let suffix = actual.strip_prefix(&base).map_err(|_| invalid())?;
+    let components: Vec<_> = suffix.iter().collect();
+    require(
+        components.len() == names.len()
+            && components.iter().zip(names).all(|(found, expected)| {
+                found
+                    .to_str()
+                    .is_some_and(|found| found.eq_ignore_ascii_case(expected))
+            }),
+        "unexpected AppContainer directory",
+    )?;
+    Ok(actual)
+}
+
+pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let authority = lab::traffic_root(path)?;
+    let dir = Directory::open(path).map_err(io::Error::other)?;
+    let raw = required(&dir, "fragment.json")?;
+    let pin = lab::digest(&raw);
+    if mode == "--fragment-stop" && args.is_empty() {
+        let session = lab::check(path, &pin, SCOPE, true)?;
+        match dir.read("revoked", 64).map_err(io::Error::other)? {
+            Some(data) => require(data == b"fragment", "fragment Stop marker")?,
+            None => dir
+                .create("revoked", b"fragment")
+                .map_err(io::Error::other)?,
+        }
+        println!(
+            "{}",
+            json!({"fragment_stop":true,"generation":session.generation.to_string()})
+        );
+        return Ok(());
+    }
+
+    enabled(path)?;
+    let plan: Plan = serde_json::from_slice(&raw)?;
+    plan.validate()?;
+    require(
+        matches!(plan.fragment, ReadGrant::Single(_)),
+        "short read belongs to the page supervisor",
+    )?;
+    let leaf = required(&dir, "leaf.der")?;
+    let home = plan.home()?;
+    plan.verify_images(&home, &leaf)?;
+    if mode == "--fragment-consent" {
+        return lab::enroll(path, &pin, SCOPE, args, host::platform_default_policy());
+    }
+    let check_only = mode == "--fragment-check";
+    require(
+        (check_only || mode == "--fragment-receive") && args.is_empty(),
+        "fragment command",
+    )?;
+    require(
+        dir.read("consumed", 64)
+            .map_err(io::Error::other)?
+            .is_none()
+            && !home
+                .join(format!("received-{}", plan.fragment.run()))
+                .try_exists()?,
+        "consumed consent or nonempty receive location",
+    )?;
+    let session = lab::check(path, &pin, SCOPE, false)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| invalid())?;
+    let remaining = session.expires.saturating_sub(now.as_secs());
+    require((5..=120).contains(&remaining), "fragment consent deadline")?;
+    let deadline = Instant::now() + Duration::from_secs(remaining.min(65) - 1);
+    let mut monitor = Monitor::new(path, &plan.uuid, true)?;
+    monitor.coexist = super::super::coexist::Runtime::new(&session, &pin)?;
+    let policy = monitor.governor.policy();
+    require(
+        policy.cpu_target_pct > 0
+            && policy.cpu_target_pct <= 25
+            && policy.gpu_target_pct <= 25
+            && monitor.governor.remaining_wall_ms() > 90_000,
+        "fragment policy capacity",
+    )?;
+    let available = monitor
+        .governor
+        .traffic_remaining(Some(kvalah_governor::Network::Lan));
+    let revision = policy.revision;
+    let cpu = policy.cpu_target_pct;
+    let operation = format!("fragment/{:016x}", session.generation);
+    let window = kvalah_memory_lab::planned_wire_window(2)?;
+    let mut check = |role| {
+        require(Instant::now() < deadline, "fragment absolute deadline")?;
+        require(
+            lab::digest(&required(&dir, "fragment.json")?) == pin,
+            "fragment route changed",
+        )?;
+        let current = lab::check(path, &pin, SCOPE, false)?;
+        let policy = crate::ownership::limits::policy(path, host::platform_default_policy())?;
+        require(
+            current.generation == session.generation
+                && current.expires == session.expires
+                && current.active == session.active
+                && policy.revision == revision,
+            "fragment consent or policy changed",
+        )?;
+        monitor.cache_gate(role)
+    };
+    check(LabRole::Preflight)?;
+    check(LabRole::Read)?;
+    lab_traffic::check_available(&authority, &operation, available, window)?;
+    if check_only {
+        println!(
+            "{}",
+            json!({"fragment_preflight":true,"wire_window":window,
+            "generation":session.generation.to_string(),"run":plan.fragment.run()})
+        );
+        return Ok(());
+    }
+
+    let mut lease = Lease::take(path, Workload::ModelTransfer)?;
+    // The parent process dying is insufficient proof that every pipe peer has exited.
+    if let Err(error) = lease.require_transfer_drain() {
+        lease.quiesced()?;
+        return Err(error);
+    }
+    let setup = (|| {
+        check(LabRole::Preflight)?;
+        dir.create("consumed", session.generation.to_string().as_bytes())
+            .map_err(io::Error::other)?;
+        lease.start_meter()?;
+        lab_traffic::reserve_exact(&authority, available, &[(&operation, window)])
+    })();
+    if let Err(error) = setup {
+        lease.quiesced()?;
+        return Err(error);
+    }
+
+    let wire = WireQuota::new(window)?;
+    let result = supervise(
+        &plan,
+        &home,
+        &leaf,
+        (&session.generation.to_string(), cpu, deadline),
+        wire.clone(),
+        &mut check,
+        Start::Operator,
+    )?;
+    let (rx, tx) = wire.traffic();
+    let settlement = lab_traffic::finish(
+        &authority,
+        &operation,
+        rx.checked_add(tx).ok_or_else(invalid)?,
+    );
+    println!(
+        "{}",
+        json!({"fragment_wire":true, "run":plan.fragment.run(), "wire_rx":rx,"wire_tx":tx,
+        "wire_budget":window,"settled":settlement.is_ok(),"generation":session.generation.to_string(),
+        "tree_empty":true})
+    );
+    settlement?;
+    lease.quiesced()?;
+    result?;
+    check(LabRole::Preflight)?;
+    dir.create("terminal", session.generation.to_string().as_bytes())
+        .map_err(io::Error::other)
+}
+
+#[derive(Default)]
+struct Events {
+    launcher: Option<Value>,
+    ready: Option<Value>,
+    terminal: Option<Value>,
+    witness: Option<FragmentRead>,
+    transcript: Vec<Value>,
+}
+
+impl Events {
+    fn record(&mut self, value: Value, leaf: &[u8], start: Start) -> io::Result<()> {
+        start.event(&value);
+        self.transcript.push(value.clone());
+        if value.get("appcontainer_launch") == Some(&Value::Bool(true)) {
+            require(self.launcher.is_none(), "duplicate fragment launch")?;
+            self.launcher = Some(value);
+        } else if value.get("fragment_receiver_ready") == Some(&Value::Bool(true)) {
+            require(self.ready.is_none(), "duplicate fragment readiness")?;
+            self.ready = Some(value);
+        } else if value.get("appcontainer_terminal") == Some(&Value::Bool(true)) {
+            require(self.terminal.is_none(), "duplicate fragment terminal")?;
+            self.terminal = Some(value);
+        } else if value.get("fragment_read").is_some() {
+            require(self.witness.is_none(), "duplicate fragment receipt")?;
+            self.witness = Some(kvalah_memory_lab::verify_fragment_read(
+                leaf,
+                &serde_json::to_vec(&value)?,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn isolated(&self, plan: &Plan, launcher_pid: u32, leaf: &[u8]) -> io::Result<bool> {
+        let (Some(launcher), Some(ready)) = (&self.launcher, &self.ready) else {
+            return Ok(false);
+        };
+        require(
+            launcher["parent"].as_u64() == Some(u64::from(launcher_pid))
+                && launcher["pid"].as_u64().is_some_and(|id| id > 0)
+                && launcher["pid"] == ready["pid"]
+                && launcher["capabilities"] == 0
+                && launcher["handles"] == 3
+                && launcher["job_member_count"] == 1
+                && launcher["no_child_process_creation"] == true
+                && launcher["binary_sha256"] == plan.helper
+                && ready["identity"] == lab::digest(leaf)
+                && ready["run"] == plan.fragment.run()
+                && ready["denials"].as_array().is_some_and(|rows| {
+                    rows.len() == 4
+                        && rows
+                            .iter()
+                            .all(|row| row["source"] == "win32" && row["code"] == 5)
+                }),
+            "unconfirmed fragment isolation",
+        )?;
+        Ok(true)
+    }
+}
+
+struct Relay {
+    socket: TcpStream,
+    stopped: Arc<AtomicBool>,
+    workers: [JoinHandle<io::Result<()>>; 2],
+}
+
+impl Relay {
+    fn start(
+        endpoint: SocketAddrV4,
+        local_ip: Ipv4Addr,
+        wire: Arc<WireQuota>,
+        mut input: std::process::ChildStdin,
+        mut output: std::process::ChildStdout,
+        start: Start,
+    ) -> io::Result<Self> {
+        start.event(&json!({"fragment_tcp_attempt":1}));
+        let address = endpoint.into();
+        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+        require(
+            socket.peer_addr()? == address && socket.local_addr()?.ip() == local_ip,
+            "unexpected fragment TCP peer or source interface",
+        )?;
+        start.event(&json!({"fragment_tcp_connected":true}));
+        socket.set_nodelay(true)?;
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(200)))?;
+        let (mut reader, mut writer) = (socket.try_clone()?, socket.try_clone()?);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (stop_read, stop_write) = (stopped.clone(), stopped.clone());
+        let outbound = wire.clone();
+        let rx = thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while !stop_read.load(Ordering::Acquire) {
+                match wire.read_wire(&mut reader, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => input.write_all(&buffer[..n])?,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        });
+        let tx = thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while !stop_write.load(Ordering::Acquire) {
+                let n = output.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                let mut sent = 0;
+                while sent < n {
+                    require(
+                        !stop_write.load(Ordering::Acquire),
+                        "fragment socket cancelled",
+                    )?;
+                    let bytes = outbound.write_wire(&mut writer, &buffer[sent..n])?;
+                    require(bytes != 0, "empty fragment socket write")?;
+                    sent += bytes;
+                }
+            }
+            let _ = writer.shutdown(Shutdown::Write);
+            Ok(())
+        });
+        Ok(Self {
+            socket,
+            stopped,
+            workers: [rx, tx],
+        })
+    }
+
+    fn stop(self) -> io::Result<io::Result<()>> {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        let mut result = Ok(());
+        for worker in self.workers {
+            let ended = worker
+                .join()
+                .map_err(|_| io::Error::other("fragment relay thread panicked"))?;
+            result = result.and(ended);
+        }
+        Ok(result)
+    }
+}
+
+/// Operational errors are returned inside the result only once the real tree and both
+/// pumps are drained. An outer error leaves the lease and byte reservation fenced.
+#[derive(Clone, Copy)]
+pub(super) enum Start {
+    Operator,
+    Page,
+    CheckOnly,
+}
+
+impl Start {
+    fn event(self, value: &Value) {
+        match self {
+            Self::Operator => println!("{value}"),
+            Self::Page | Self::CheckOnly => eprintln!("{value}"),
+        }
+    }
+}
+
+pub(super) fn supervise(
+    plan: &Plan,
+    home: &Path,
+    leaf: &[u8],
+    ticket: (&str, u8, Instant),
+    wire: Arc<WireQuota>,
+    check: &mut impl FnMut(LabRole) -> io::Result<()>,
+    start: Start,
+) -> io::Result<io::Result<Vec<Value>>> {
+    let (generation, cpu, deadline) = ticket;
+    let request = FragmentReceiver {
+        target: plan.endpoint,
+        peer: plan.peer.clone(),
+        identity: lab::digest(leaf),
+        protocol: CONTEXT.into(),
+        generation: generation.into(),
+        fragment: plan.fragment.clone(),
+        denied: plan.denied.clone(),
+    };
+    let config = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(home.join("fragment-receiver.json"))?;
+        file.write_all(&serde_json::to_vec(&request)?)?;
+        file.sync_all()
+    })();
+    if let Err(error) = config {
+        return Ok(Err(error));
+    }
+    if let Err(error) = check(LabRole::Read).and_then(|_| plan.verify_images(home, leaf)) {
+        return Ok(Err(error));
+    }
+    let mut command = Command::new(&plan.python);
+    command
+        .args([
+            "-I",
+            "-B",
+            "-S",
+            "-c",
+            LAUNCH,
+            "relay",
+            &plan.package,
+            &plan.helper,
+            &cpu.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = OwnedProcess::spawn(command)?;
+    let pid = process.id().ok_or_else(invalid)?;
+    let (input, output, log) = process.take_pipes()?;
+    let mut pipes = Some((input, output));
+    let mut bridged = None;
+    let (sender, events) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(log.take(32_768)).lines() {
+            let value = line.map(|line| {
+                serde_json::from_str::<Value>(&line)
+                    .unwrap_or_else(|_| json!({"fragment_child_diagnostic":line}))
+            });
+            if sender.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    let mut facts = Events::default();
+    let result: io::Result<()> = (|| {
+        loop {
+            check(LabRole::Read)?;
+            if let Some(status) = process.try_wait()? {
+                require(status.success(), "isolated fragment child failed")?;
+                break;
+            }
+            if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
+                facts.record(value?, leaf, start)?;
+            }
+            if bridged.is_none() && facts.isolated(plan, pid, leaf)? {
+                start.event(&json!({"fragment_ready_to_connect":true, "run":plan.fragment.run()}));
+                match start {
+                    Start::Operator => {
+                        io::stdout().flush()?;
+                        wait_for_start(deadline, check)?;
+                    }
+                    Start::Page => (),
+                    Start::CheckOnly => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "stopped at verified receiver readiness",
+                        ));
+                    }
+                }
+                check(LabRole::Read)?;
+                let (input, output) = pipes.take().ok_or_else(invalid)?;
+                bridged = Some(Relay::start(
+                    plan.endpoint,
+                    plan.local_ip,
+                    wire.clone(),
+                    input,
+                    output,
+                    start,
+                )?);
+            }
+        }
+        Ok(())
+    })();
+    let tree = if process.try_wait()?.is_some() {
+        process.drain_after_exit(Duration::from_secs(5))
+    } else {
+        process.terminate().map(|_| 0)
+    };
+    tree?;
+    drop(pipes);
+    let relay = match bridged {
+        Some(relay) => relay.stop()?,
+        None => Ok(()),
+    };
+    reader
+        .join()
+        .map_err(|_| io::Error::other("fragment diagnostics thread panicked"))?;
+    let terminal = (|| {
+        for row in events.try_iter() {
+            facts.record(row?, leaf, start)?;
+        }
+        result?;
+        relay?;
+        require(
+            facts.isolated(plan, pid, leaf)?,
+            "fragment receiver proof missing",
+        )?;
+        let witness = facts.witness.ok_or_else(invalid)?;
+        let launch = facts.launcher.ok_or_else(invalid)?;
+        let terminal = facts.terminal.ok_or_else(invalid)?;
+        require(
+            terminal["pid"] == launch["pid"]
+                && terminal["exit"] == 0
+                && terminal["job_active"] == 0
+                && terminal["job_drained"] == true
+                && launch["pid"].as_u64() == Some(u64::from(witness.pid))
+                && witness.run == plan.fragment.run()
+                && witness.object == plan.fragment.subject()?
+                && match &plan.fragment {
+                    ReadGrant::Single(_) => witness.objects.is_none(),
+                    ReadGrant::Short(_) => {
+                        witness.objects.as_deref() == Some(plan.fragment.reads())
+                    }
+                }
+                && witness.generation == generation
+                && witness.protocol == CONTEXT
+                && witness.peer == plan.peer
+                && witness.bytes == 3072 * plan.fragment.reads().len()
+                && (witness.rx, witness.tx) == wire.traffic(),
+            "fragment receipt, wire tally or terminal mismatch",
+        )?;
+        Ok(facts.transcript)
+    })();
+    Ok(terminal)
+}
+
+fn wait_for_start(
+    deadline: Instant,
+    check: &mut impl FnMut(LabRole) -> io::Result<()>,
+) -> io::Result<()> {
+    let (send, input): (_, Receiver<io::Result<String>>) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut command = String::new();
+        let result = BufReader::new(io::stdin().take(6))
+            .read_line(&mut command)
+            .map(|_| command);
+        let _ = send.send(result);
+    });
+    loop {
+        require(Instant::now() < deadline, "fragment start deadline")?;
+        check(LabRole::Read)?;
+        match input.recv_timeout(Duration::from_millis(100)) {
+            Ok(command) => {
+                return require(command? == "start\n", "fragment launcher start refused");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(invalid()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}

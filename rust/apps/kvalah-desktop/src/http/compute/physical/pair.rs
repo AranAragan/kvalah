@@ -2,7 +2,11 @@
 #[cfg(feature = "memory-transfer-lab")]
 mod cache;
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod fragment;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
 mod memory;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod short;
 use super::*;
 use kvalah_coordinator::paired::{self, Job, Node};
 use kvalah_storage::Directory;
@@ -314,6 +318,10 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     if mode.to_str().is_some_and(|m| m.starts_with("--memory-")) {
         return memory::command(path, mode, &args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode.to_str().is_some_and(|m| m.starts_with("--fragment-")) {
+        return fragment::command(path, mode, &args);
     }
     #[cfg(feature = "memory-transfer-lab")]
     if mode.to_str().is_some_and(|m| m.starts_with("--cache-")) {
