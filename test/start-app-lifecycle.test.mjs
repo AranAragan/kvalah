@@ -38,7 +38,7 @@ test('a startup deadline reaps the isolated server before rejection', {timeout:3
   busy.listen(0, '127.0.0.1');
   await once(busy, 'listening');
   t.after(() => new Promise(resolve => busy.close(resolve)));
-  // Reproduce the gap between freePort() and listen() without a timing race.
+  // An explicit fixed-port conflict must still be reported and reaped.
   await assert.rejects(startApp({...fixture, env:{KVALAH_PORT:String(busy.address().port)}}),
     /server did not start/);
   assert.equal(fixture.children.size, 1);
@@ -46,6 +46,21 @@ test('a startup deadline reaps the isolated server before rejection', {timeout:3
   assert.ok(child.exitCode !== null || child.signalCode !== null, 'startup left an owned child alive');
   assert.equal(child.connected, false);
   assert.equal(busy.listening, true);
+});
+
+test('the ready event and HTTP policy use the OS-assigned port', {timeout:10000}, async t => {
+  const fixture = await isolated(t);
+  const app = await startApp({...fixture, env:{KVALAH_PORT:'0'}});
+  try {
+    const address = new URL(app.origin);
+    assert.equal(address.hostname, '127.0.0.1');
+    assert.ok(Number(address.port) > 0);
+    assert.equal((await app.api('/api/state')).status, 200);
+    const denied = await app.api('/api/state', {}, {headers:{Origin:'http://127.0.0.1:0'}});
+    assert.equal(denied.status, 403);
+  } finally {
+    await app.stop();
+  }
 });
 
 test('shutdown joins the same exit on repeated calls and allows restart', {timeout:10000}, async t => {

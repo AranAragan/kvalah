@@ -154,11 +154,10 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           set -o pipefail
-          cd rust
           for features in none lab-engine memory-transfer-lab; do
             flags=(--no-default-features)
             if [[ "$features" != none ]]; then flags+=(--features "$features"); fi
-            cargo test --locked -p kvalah-desktop "${flags[@]}" --test lab_feature_authority 2>&1 | tee "$RUST01_EVIDENCE/lab-features-$features.log"
+            (cd rust && cargo test --locked -p kvalah-desktop "${flags[@]}" --test lab_feature_authority) 2>&1 | tee "$RUST01_EVIDENCE/lab-features-$features.log"
           done
       - name: Node and Rust fixture replay
         env:
