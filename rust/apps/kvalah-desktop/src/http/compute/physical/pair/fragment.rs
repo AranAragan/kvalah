@@ -13,6 +13,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, Read, Write},
     net::{Shutdown, TcpStream},
+    os::windows::fs::MetadataExt,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -86,12 +87,29 @@ impl Plan {
     fn home(&self) -> io::Result<PathBuf> {
         let local = std::env::var_os("LOCALAPPDATA").ok_or_else(invalid)?;
         let base = PathBuf::from(local).join("Packages").canonicalize()?;
-        let home = base.join(&self.package).join("AC").join("Temp");
+        let mut home = base.clone();
+        let names = [self.package.as_str(), "AC", "Temp"];
+        for name in names {
+            home.push(name);
+            let metadata = home.symlink_metadata()?;
+            require(
+                metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
+                "AppContainer directory is a reparse point or is not a directory",
+            )?;
+        }
+        let actual = home.canonicalize()?;
+        let suffix = actual.strip_prefix(&base).map_err(|_| invalid())?;
+        let components: Vec<_> = suffix.iter().collect();
         require(
-            home.canonicalize()? == home,
+            components.len() == names.len()
+                && components.iter().zip(names).all(|(found, expected)| {
+                    found
+                        .to_str()
+                        .is_some_and(|found| found.eq_ignore_ascii_case(expected))
+                }),
             "unexpected AppContainer directory",
         )?;
-        Ok(home)
+        Ok(actual)
     }
 
     fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
