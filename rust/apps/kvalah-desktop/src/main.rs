@@ -317,6 +317,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-run"
                     | "--memory-short-owned"
                     | "--memory-short-probe"
+                    | "--memory-short-deliver"
+                    | "--memory-short-preflight"
                     | "--memory-short-observe"
                     | "--fragment-consent"
                     | "--fragment-check"

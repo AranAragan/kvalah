@@ -4,7 +4,10 @@ use crate::{
     short_pages::{Plan, Role, Selection},
     signed, verify_fragment_read,
 };
-use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -31,8 +34,36 @@ pub struct PeerProof {
 pub struct BrokerRequest {
     pub selection: Selection,
     pub generation: String,
+    pub route: String,
     pub denied: [String; 4],
     pub peers: BTreeMap<Role, PeerProof>,
+}
+
+fn page_message(receipt: &Value) -> io::Result<Vec<u8>> {
+    let mut message = b"Kvalah-MT01-short-page/v1\0".to_vec();
+    message.extend(serde_json::to_vec(receipt)?);
+    Ok(message)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignedPageProof {
+    receipt: Value,
+    signature: Vec<u8>,
+}
+
+pub fn verify_page_proof(cert: &[u8], bytes: &[u8]) -> io::Result<Value> {
+    check(bytes.len() <= 128 * 1024)?;
+    let proof: SignedPageProof = serde_json::from_slice(bytes)?;
+    let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
+    check(rest.is_empty() && proof.signature.len() <= 72)?;
+    UnparsedPublicKey::new(
+        &ECDSA_P256_SHA256_ASN1,
+        cert.public_key().subject_public_key.data.as_ref(),
+    )
+    .verify(&page_message(&proof.receipt)?, &proof.signature)
+    .map_err(|_| bad())?;
+    Ok(proof.receipt)
 }
 
 pub fn plain(path: &Path, directory: bool) -> io::Result<()> {
@@ -142,6 +173,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         serde_json::from_slice(&read_limited(Path::new("short-broker.json"), 64 * 1024)?)?;
     let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
     check(generation != 0 && generation.to_string() == request.generation)?;
+    parse_id(&request.route)?;
     let denials = deny_files(&request.denied)?;
     let input = Path::new("inputs");
     plain(input, true)?;
@@ -226,9 +258,60 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         check(offsets.get(&role) == Some(&list.len()))?;
     }
     let proof = json!({"broker":true,"pid":std::process::id(),"generation":request.generation,
-                       "denials":denials,"pages":prepared});
-    atomic_part(out.join("proof.json"), &serde_json::to_vec(&proof)?)?;
+                       "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared});
+    let signer = crate::Identity::load(false)?;
+    let signature = signer
+        .signer
+        .sign(&SystemRandom::new(), &page_message(&proof)?)
+        .map_err(|_| bad())?;
+    atomic_part(
+        out.join("proof.json"),
+        &serde_json::to_vec(&SignedPageProof {
+            receipt: proof.clone(),
+            signature: signature.as_ref().to_vec(),
+        })?,
+    )?;
     fs::rename(out, "pages-ready")?;
     eprintln!("{proof}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+    #[test]
+    fn page_signature_rejects_changes_to_session_route_and_body() -> io::Result<()> {
+        let random = SystemRandom::new();
+        let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let private = EcdsaKeyPair::generate_pkcs8(algorithm, &random).map_err(|_| bad())?;
+        let key =
+            EcdsaKeyPair::from_pkcs8(algorithm, private.as_ref(), &random).map_err(|_| bad())?;
+        let cert = crate::identity::certificate(&key)?;
+        let receipt = json!({
+            "generation":u64::MAX.to_string(),"route":"first",
+            "pages":[{"row_digest":"frozen-page"}]
+        });
+        let signature = key
+            .sign(&random, &page_message(&receipt)?)
+            .map_err(|_| bad())?;
+        let mut seal = SignedPageProof {
+            receipt: receipt.clone(),
+            signature: signature.as_ref().to_vec(),
+        };
+        assert_eq!(
+            verify_page_proof(&cert, &serde_json::to_vec(&seal)?)?,
+            receipt
+        );
+        for field in ["generation", "route", "pages"] {
+            seal.receipt = receipt.clone();
+            seal.receipt[field] = json!("substituted");
+            assert!(verify_page_proof(&cert, &serde_json::to_vec(&seal)?).is_err());
+        }
+        seal.receipt = receipt;
+        seal.signature[0] ^= 1;
+        assert!(verify_page_proof(&cert, &serde_json::to_vec(&seal)?).is_err());
+        Ok(())
+    }
 }

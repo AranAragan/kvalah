@@ -251,6 +251,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-run"
                 | "--memory-short-owned"
                 | "--memory-short-probe"
+                | "--memory-short-deliver"
+                | "--memory-short-preflight"
                 | "--memory-short-observe"
         )
     );
@@ -563,11 +565,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )?);
     }
     let short_probe = mode == "--memory-short-probe";
+    let short_preflight = mode == "--memory-short-preflight";
+    let transfer_only = short_probe || short_preflight || mode == "--memory-short-deliver";
     if mode == "--memory-short-owned" {
         windows::require_verified_parent()?;
     } else {
         check(
-            short_probe
+            transfer_only
                 || observe_only.is_some()
                 || (mode == "--memory-owned" && windows::attached()?),
         )?;
@@ -615,7 +619,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             // Peers may already have opened. Do not wait out new debt or keep
             // those sessions alive while the host is unable to admit compute.
             require_clear_duty(authority)?;
-            monitor.check(true)?;
+            if transfer_only {
+                monitor.cache_gate(lab::LabRole::Preflight)?;
+            } else {
+                monitor.check(true)?;
+            }
         }
     }
     if observe_only.is_some() {
@@ -624,23 +632,31 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
 
     if protected {
         let admission = short::prepare(path, &d, &plan)?;
-        let cpu = monitor.governor.policy().cpu_target_pct;
-        let traffic = monitor
-            .governor
-            .traffic_remaining(Some(kvalah_governor::Network::Lan));
-        short::execute(
-            path,
-            &d,
-            admission,
-            &plan,
-            &mut |role| {
+        let generation = session.generation.to_string();
+        monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+        if transfer_only || !admission.reuse(&d, &plan, &generation)? {
+            let cpu = monitor.governor.policy().cpu_target_pct;
+            let traffic = monitor
+                .governor
+                .traffic_remaining(Some(kvalah_governor::Network::Lan));
+            let mut guard = |role| {
                 monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
                 monitor.cache_gate(role)
-            },
-            (cpu, traffic),
-            (&session.generation.to_string(), deadline, short_probe),
-        )?;
-        if short_probe {
+            };
+            if short_preflight {
+                return short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation);
+            }
+            short::execute(
+                path,
+                &d,
+                admission,
+                &plan,
+                &mut guard,
+                (cpu, traffic),
+                (&generation, deadline, short_probe),
+            )?;
+        }
+        if transfer_only {
             return Ok(());
         }
         require_clear_duty(&root)?;

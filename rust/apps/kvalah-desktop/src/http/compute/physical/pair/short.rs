@@ -8,6 +8,7 @@ use crate::ownership::{
 use kvalah_memory_lab::{
     BrokerRequest, PeerProof, ReadGrant, planned_wire_window,
     short_pages::{self, Role, Selection},
+    verify_page_proof,
 };
 use kvalah_platform::OwnedProcess;
 use kvalah_transport::duplex::WireQuota;
@@ -22,6 +23,7 @@ use std::{
 };
 
 const SIZE: u64 = 3072;
+const MAX_PROOF: u64 = 128 * 1024;
 const LAUNCH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../scripts/lab/memory-transfer/launch_fragment.py"
@@ -42,21 +44,25 @@ struct Route {
 struct Broker {
     package: String,
     helper: String,
+    pin: String,
     python: PathBuf,
     denied: [String; 4],
 }
 
 impl Broker {
-    fn verify(&self, home: &Path) -> io::Result<()> {
+    fn certificate(&self, home: &Path) -> io::Result<Vec<u8>> {
         fragment::verify_script_launcher(&self.python)?;
+        let certificate = read_regular(&home.join("identity.der"), 1024)?;
         ensure(
             fragment::digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
+                && lab::digest(&certificate) == self.pin
                 && self
                     .denied
                     .iter()
                     .all(|name| Path::new(name).is_absolute() && Path::new(name).is_file()),
-            "broker helper or its existing denial controls changed",
-        )
+            "broker identity, helper or its existing denial controls changed",
+        )?;
+        Ok(certificate)
     }
 }
 
@@ -118,6 +124,7 @@ pub(super) struct Admission {
     plan: short_pages::Plan,
     receivers: BTreeMap<Role, Sandbox>,
     broker: PathBuf,
+    broker_certificate: Vec<u8>,
     rows: Vec<u8>,
     bank: Vec<u8>,
     route_pin: String,
@@ -161,7 +168,7 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         "compute packet outside its isolated runtime workspace",
     )?;
     let broker = fragment::package_home(&route.broker.package)?;
-    route.broker.verify(&broker)?;
+    let broker_certificate = route.broker.certificate(&broker)?;
     ensure(
         broker != scorer,
         "broker and scorer must use distinct AppContainer workspaces",
@@ -193,14 +200,6 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
             "short read list, peer identity, package or placement changed",
         )?;
         let sandbox = Sandbox::inspect(config, &desktop)?;
-        ensure(
-            !sandbox
-                .home
-                .join(format!("received-{}", config.fragment.run()))
-                .try_exists()?
-                && !sandbox.home.join("fragment-receiver.json").try_exists()?,
-            "short network store is not fresh",
-        )?;
         receivers.insert(role, sandbox);
     }
     let locals = path.join("local-fragments");
@@ -228,6 +227,7 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         plan,
         receivers,
         broker,
+        broker_certificate,
         rows,
         bank,
         route_pin,
@@ -235,22 +235,109 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
     })
 }
 
-pub(super) fn execute(
+impl Admission {
+    fn check_pages(
+        &self,
+        proof: &Value,
+        generation: &str,
+        directory: &Path,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        let pages = proof["pages"].as_array().ok_or_else(invalid)?;
+        ensure(
+            proof["broker"] == true
+                && proof["generation"] == generation
+                && proof["route"] == self.route_pin
+                && proof["selection"] == serde_json::to_value(self.plan.selection)?
+                && pages.len() == self.plan.pages.len(),
+            "short page proof differs from the current grant or plan",
+        )?;
+        let mut bodies = Vec::new();
+        for (i, (page, expected)) in pages.iter().zip(&self.plan.pages).enumerate() {
+            let body = read_regular(&directory.join(format!("page-{i}")), 192 * SIZE)?;
+            let positions = page["positions"].as_array().ok_or_else(invalid)?;
+            ensure(
+                page["i"] == i
+                    && page["source_index"] == expected.source_index
+                    && page["row"] == expected.row
+                    && page["row_digest"] == expected.digest
+                    && page["bytes"] == body.len()
+                    && positions.len() == expected.positions.len(),
+                "short broker page receipt mismatch",
+            )?;
+            for (position, (actual, entry)) in positions.iter().zip(&expected.positions).enumerate()
+            {
+                ensure(
+                    actual["position"] == position
+                        && actual["role"] == entry.role.name()
+                        && actual["object"] == entry.object
+                        && actual["read"]["object"] == entry.object,
+                    "short broker position receipt mismatch",
+                )?;
+            }
+            bodies.push(body);
+        }
+        self.plan.page_proof(bodies.iter().cloned())?;
+        Ok(bodies)
+    }
+
+    pub(super) fn reuse(
+        &self,
+        dir: &Directory,
+        recipe: &Spec,
+        generation: &str,
+    ) -> io::Result<bool> {
+        let Some(sealed) = dir
+            .read("short-pages-sealed.json", MAX_PROOF)
+            .map_err(io::Error::other)?
+        else {
+            return Ok(false);
+        };
+        let proof = verify_page_proof(&self.broker_certificate, &sealed)?;
+        ensure(
+            required(dir, "short-network-consumed")? == generation.as_bytes()
+                && serde_json::from_slice::<Value>(
+                    &dir.read("short-pages.json", MAX_PROOF)
+                        .map_err(io::Error::other)?
+                        .ok_or_else(invalid)?,
+                )? == proof,
+            "short page handoff differs from the consumed grant or signed proof",
+        )?;
+        self.check_pages(&proof, generation, &recipe.packet.root)?;
+        Ok(true)
+    }
+}
+
+struct TransferPlan {
+    authority: Directory,
+    requests: Vec<(Role, String, u64)>,
+}
+
+fn transfer_plan(
     path: &Path,
-    dir: &Directory,
-    plan: Admission,
-    recipe: &Spec,
+    plan: &Admission,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
-    attempt: (&str, Instant, bool),
-) -> io::Result<()> {
-    let (generation, deadline, probe) = attempt;
+    generation: &str,
+) -> io::Result<TransferPlan> {
     let (cpu, available) = budget;
     ensure((1..=25).contains(&cpu), "short process CPU limit")?;
     ensure(
         !path.join("short-network-consumed").try_exists()?,
         "short transfer permission already consumed",
     )?;
+    for (&role, sandbox) in &plan.receivers {
+        ensure(
+            !sandbox
+                .home
+                .join(format!(
+                    "received-{}",
+                    plan.route.peers[&role].fragment.run()
+                ))
+                .try_exists()?
+                && !sandbox.home.join("fragment-receiver.json").try_exists()?,
+            "short network store is not fresh",
+        )?;
+    }
     let authority = lab::traffic_root(path)?;
     let requests: Vec<_> = plan
         .route
@@ -267,10 +354,6 @@ pub(super) fn execute(
     let total = requests.iter().try_fold(0_u64, |sum, (_, _, amount)| {
         sum.checked_add(*amount).ok_or_else(invalid)
     })?;
-    let reservations: Vec<_> = requests
-        .iter()
-        .map(|(_, key, amount)| (key.as_str(), *amount))
-        .collect();
     guard(LabRole::Preflight)?;
     guard(LabRole::Read)?;
     lab_traffic::check_available(
@@ -279,6 +362,51 @@ pub(super) fn execute(
         available,
         total,
     )?;
+    Ok(TransferPlan {
+        authority,
+        requests,
+    })
+}
+
+pub(super) fn preflight(
+    path: &Path,
+    plan: &Admission,
+    guard: &mut impl FnMut(LabRole) -> io::Result<()>,
+    budget: (u8, u64),
+    generation: &str,
+) -> io::Result<()> {
+    let prepared = transfer_plan(path, plan, guard, budget, generation)?;
+    let reservations = prepared
+        .requests
+        .into_iter()
+        .map(|(role, _, amount)| (role, amount))
+        .collect::<BTreeMap<_, _>>();
+    println!(
+        "{}",
+        json!({"short_transfer_ready":true,"generation":generation,"parallel_reservations":reservations})
+    );
+    Ok(())
+}
+
+pub(super) fn execute(
+    path: &Path,
+    dir: &Directory,
+    plan: Admission,
+    recipe: &Spec,
+    guard: &mut impl FnMut(LabRole) -> io::Result<()>,
+    budget: (u8, u64),
+    attempt: (&str, Instant, bool),
+) -> io::Result<()> {
+    let (generation, deadline, probe) = attempt;
+    let (cpu, available) = budget;
+    let TransferPlan {
+        authority,
+        requests,
+    } = transfer_plan(path, &plan, guard, budget, generation)?;
+    let reservations: Vec<_> = requests
+        .iter()
+        .map(|(_, key, amount)| (key.as_str(), *amount))
+        .collect();
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let setup = (|| {
         lease.require_transfer_drain()?;
@@ -359,15 +487,21 @@ pub(super) fn execute(
         // If the broker cannot prove its Job state, retain the fence.
         Err(error) => Err(error),
         Ok(result) => {
+            let publication = result.and_then(|(proof, seal)| {
+                guard(LabRole::Read)?;
+                dir.create("short-pages.json", &serde_json::to_vec(&proof)?)
+                    .map_err(io::Error::other)?;
+                dir.create("short-pages-sealed.json", &seal)
+                    .map_err(io::Error::other)
+            });
             lease.quiesced()?;
-            let proof = result?;
-            dir.create("short-pages.json", &serde_json::to_vec(&proof)?)
-                .map_err(io::Error::other)
+            publication
         }
     }
 }
 
 type PeerTranscripts = BTreeMap<Role, Vec<Value>>;
+type SealedPage = (Value, Vec<u8>);
 
 fn assemble(
     recipe: &Spec,
@@ -376,7 +510,7 @@ fn assemble(
     cpu: u8,
     generation: &str,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
-) -> io::Result<io::Result<Value>> {
+) -> io::Result<io::Result<SealedPage>> {
     let broker = &run.broker;
     let make_inputs = (|| {
         guard(LabRole::Read)?;
@@ -426,6 +560,7 @@ fn assemble(
                 selection: run.plan.selection,
                 denied: run.route.broker.denied.clone(),
                 generation: generation.into(),
+                route: run.route_pin.clone(),
                 peers,
             })?,
         )
@@ -433,7 +568,10 @@ fn assemble(
     if let Err(error) = make_inputs {
         return Ok(Err(error));
     }
-    run.route.broker.verify(broker)?;
+    ensure(
+        run.route.broker.certificate(broker)? == run.broker_certificate,
+        "broker certificate changed before launch",
+    )?;
     let mut command = Command::new(&run.route.broker.python);
     command
         .args([
@@ -514,34 +652,18 @@ fn assemble(
                     .is_some_and(|list| list.len() == 4 && list.iter().all(|e| e["code"] == 5)),
             "short broker isolation or lifecycle is unproved",
         )?;
-        let pages = proof["pages"].as_array().ok_or_else(invalid)?;
+        let directory = broker.join("pages-ready");
+        let seal = read_regular(&directory.join("proof.json"), MAX_PROOF)?;
         ensure(
-            pages.len() == run.plan.pages.len(),
-            "short broker returned the wrong number of pages",
+            verify_page_proof(&run.broker_certificate, &seal)? == *proof,
+            "published page proof differs from the isolated broker output",
         )?;
-        let mut bodies = Vec::new();
-        for (i, page) in pages.iter().enumerate() {
-            guard(LabRole::Read)?;
-            let expected = &run.plan.pages[i];
-            let body = read_regular(
-                &broker.join("pages-ready").join(format!("page-{i}")),
-                192 * SIZE,
-            )?;
-            ensure(
-                page["i"] == i
-                    && page["source_index"] == expected.source_index
-                    && page["row"] == expected.row
-                    && page["row_digest"] == expected.digest
-                    && page["bytes"] == body.len(),
-                "short broker page receipt mismatch",
-            )?;
-            bodies.push(body);
-        }
-        run.plan.page_proof(bodies.iter().cloned())?;
+        let bodies = run.check_pages(proof, generation, &directory)?;
         // No scoring process has started. Publishing all validated pages is a prerequisite.
         for (i, bytes) in bodies.iter().enumerate() {
+            guard(LabRole::Read)?;
             exclusive(&recipe.packet.root.join(format!("page-{i}")), bytes)?;
         }
-        Ok(proof.clone())
+        Ok((proof.clone(), seal))
     })())
 }
