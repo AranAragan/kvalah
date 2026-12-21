@@ -38,7 +38,30 @@ fn apk_path(value: &str) -> io::Result<&str> {
     Ok(path)
 }
 
-fn unlocked(power: &str, keyguard: &str, trust: &str) -> bool {
+fn default_display_on(display: &str) -> bool {
+    let mut defaults = display
+        .split("Display Power Controller:")
+        .skip(1)
+        .filter(|controller| {
+            let mut ids = controller
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("mDisplayId="))
+                .map(str::trim)
+                .peekable();
+            ids.peek().is_some() && ids.all(|id| id == "0")
+        });
+    let Some(controller) = defaults.next() else {
+        return false;
+    };
+    let mut states = controller
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("mScreenState="))
+        .map(str::trim)
+        .peekable();
+    defaults.next().is_none() && states.peek().is_some() && states.all(|state| state == "ON")
+}
+
+fn unlocked(power: &str, display: &str, keyguard: &str, trust: &str) -> bool {
     let mut showing = keyguard
         .lines()
         .map(str::trim)
@@ -46,10 +69,7 @@ fn unlocked(power: &str, keyguard: &str, trust: &str) -> bool {
     let mut current = trust
         .lines()
         .filter(|line| line.contains("(current)") && line.contains("deviceLocked="));
-    power
-        .lines()
-        .map(str::trim)
-        .any(|line| line == "Display Power: state=ON")
+    default_display_on(display)
         && power
             .lines()
             .map(str::trim)
@@ -57,8 +77,10 @@ fn unlocked(power: &str, keyguard: &str, trust: &str) -> bool {
         && showing.next() == Some("showing=false")
         && showing.next().is_none()
         && current.next().is_some_and(|line| {
-            line.split_ascii_whitespace()
-                .any(|part| part == "deviceLocked=0")
+            let mut locks = line
+                .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | '(' | ')'))
+                .filter(|field| field.starts_with("deviceLocked="));
+            locks.next() == Some("deviceLocked=0") && locks.next().is_none()
         })
         && current.next().is_none()
 }
@@ -221,8 +243,9 @@ pub(super) fn observe(
     let trust = shell(&["dumpsys", "trust"])?;
     let keyguard = shell(&["dumpsys", "window", "policy"])?;
     let power = shell(&["dumpsys", "power"])?;
+    let display = shell(&["dumpsys", "display"])?;
     ensure(
-        unlocked(&power, &keyguard, &trust),
+        unlocked(&power, &display, &keyguard, &trust),
         "S21 display or keyguard state is locked or unknown",
     )?;
     let now = std::time::SystemTime::now()
@@ -253,12 +276,36 @@ mod tests {
 
     #[test]
     fn screen_on_does_not_establish_keyguard_state() {
-        let display = "Display Power: state=ON\n  mWakefulness=Awake\n";
-        let current = "User 0 (current): trusted=0 deviceLocked=0\n";
-        assert!(unlocked(display, "   showing=false\n", current));
-        assert!(!unlocked(display, "", current));
-        assert!(!unlocked(display, "   showing=true\n", current));
-        assert!(!unlocked(display, "   showing=false\n", ""));
-        assert!(!unlocked(display, "showing=false\nshowing=true\n", current));
+        let power = "  mWakefulness=Awake\n";
+        let phone = "Display Power Controller:\n  mDisplayId=0\n  mScreenState=ON\n";
+        let current = "User 0 (current): trusted=0, deviceLocked=0, strongAuthRequired=0\n";
+        assert!(unlocked(power, phone, "   showing=false\n", current));
+        assert!(!unlocked(power, phone, "", current));
+        assert!(!unlocked(power, phone, "   showing=true\n", current));
+        assert!(!unlocked(power, phone, "   showing=false\n", ""));
+        assert!(!unlocked(
+            power,
+            phone,
+            "showing=false\nshowing=true\n",
+            current
+        ));
+        assert!(!unlocked(
+            power,
+            "mCommittedState=ON\n",
+            "showing=false\n",
+            current
+        ));
+        assert!(!unlocked(
+            power,
+            &phone.replace("mDisplayId=0", "mDisplayId=1"),
+            "showing=false\n",
+            current
+        ));
+        assert!(!unlocked(
+            power,
+            &phone.replace("ON", "DOZE"),
+            "showing=false\n",
+            current
+        ));
     }
 }
