@@ -30,7 +30,7 @@ pub(super) struct Runtime {
     policy: ActiveConsent,
     owner: LocalSession,
     workspace: String,
-    grants: Vec<(LabRole, Grant, u64)>,
+    grants: Vec<(Operation, Grant, u64)>,
     expires: Instant,
     sample: CpuTicks,
     last_cpu_poll: Instant,
@@ -177,19 +177,21 @@ impl Runtime {
         // Callers verify the unchanged local consent and revocation first.
         // No wire message can create or renew this in-process right.
         self.grants.retain(|(_, _, until)| *until > at.monotonic_ms);
-        if !self.grants.iter().any(|(op, _, _)| *op == role) {
+        // Preflight can authorize either local preparation or a network read.
+        // The role check above still applies when an operation grant is reused.
+        if !self.grants.iter().any(|(op, _, _)| *op == operation) {
             let ttl = (remaining.as_millis() as u64).min(90_000);
             let grant = self
                 .owner
                 .approve(&self.workspace, operation, governor.policy(), at, ttl)
                 .ok_or_else(unavailable)?;
             self.grants
-                .push((role, grant, at.monotonic_ms.saturating_add(ttl)));
+                .push((operation, grant, at.monotonic_ms.saturating_add(ttl)));
         }
         let (_, grant, _) = self
             .grants
             .iter()
-            .find(|(op, _, _)| *op == role)
+            .find(|(op, _, _)| *op == operation)
             .ok_or_else(unavailable)?;
         Ok(governor.interactive(at, &self.owner, &self.workspace, operation, grant))
     }
@@ -222,6 +224,73 @@ fn next_gpu_share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_and_network_preflight_require_their_own_operations() {
+        use kvalah_governor::{Ledger, Sensors};
+
+        let now = Instant::now();
+        let at = Moment {
+            day: 1,
+            minute: 30,
+            wall_ms: 10,
+            monotonic_ms: 10,
+        };
+        let policy = Policy::default();
+        let permission = serde_json::from_value(serde_json::json!({
+            "policy": crate::ownership::lab::digest(&serde_json::to_vec(&policy).unwrap()),
+            "roles": ["preflight"],
+        }))
+        .unwrap();
+        let mut runtime = Runtime {
+            policy: permission,
+            owner: LocalSession::default(),
+            workspace: "mt01/test".into(),
+            grants: Vec::new(),
+            expires: now + Duration::from_secs(30),
+            sample: sample().unwrap(),
+            last_cpu_poll: now,
+            cpu_pct: (now, 0),
+            gpu: 0,
+            raised: now,
+            idle_last: None,
+            cpu: false,
+        };
+        let mut governor = Governor::new(policy, Ledger::default()).unwrap();
+        governor.enable_locally(true);
+        governor.set_sensors(Sensors {
+            ram_available_bytes: Some(8 << 30),
+            ram_observed_at: Some(at.wall_ms),
+            idle_s: Some(0.0),
+            game: Some(false),
+            on_battery: Some(false),
+            vram_total_bytes: Some(8 << 30),
+            vram_used_bytes: Some(0),
+            ..Sensors::default()
+        });
+        assert!(
+            runtime
+                .gate(LabRole::Preflight, false, at, &mut governor)
+                .unwrap()
+                .run
+        );
+        assert!(
+            runtime
+                .gate(LabRole::Preflight, true, at, &mut governor)
+                .unwrap()
+                .run
+        );
+        assert!(
+            runtime
+                .gate(LabRole::Read, true, at, &mut governor)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .gate(LabRole::Score, false, at, &mut governor)
+                .is_err()
+        );
+    }
     #[test]
     fn cold_idle_uses_observed_room_and_real_activity_reduces_it() {
         let start = Duration::ZERO;
