@@ -1145,6 +1145,7 @@ dependencies = [
  "kvalah-storage",
  "kvalah-transport",
  "kvalah-worker",
+ "libc",
  "lopdf",
  "quick-xml",
  "regex",
