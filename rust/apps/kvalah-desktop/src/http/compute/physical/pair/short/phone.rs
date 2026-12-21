@@ -4,12 +4,6 @@ use std::net::{SocketAddrV4, TcpStream};
 
 const PACKAGE: &str = "lab.kvalah.mt01";
 const MAX_OUTPUT: u64 = 256 * 1024;
-// The display service includes OEM history unrelated to display power. Keep all
-// controller headers and fields used by the parser, including conflicting ones.
-const DISPLAY_POWER_QUERY: &str = concat!(
-    "set -o pipefail; dumpsys display | grep -E ",
-    "'Display Power Controller:|^[[:space:]]*m(DisplayId|ScreenState)='"
-);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,25 +40,33 @@ fn apk_path(value: &str) -> io::Result<&str> {
 
 fn default_display_on(display: &str) -> bool {
     let mut defaults = display
-        .split("Display Power Controller:")
-        .skip(1)
-        .filter(|controller| {
-            let mut ids = controller
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("mDisplayId="))
-                .map(str::trim)
-                .peekable();
-            ids.peek().is_some() && ids.all(|id| id == "0")
-        });
-    let Some(controller) = defaults.next() else {
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Display id 0:"));
+    let Some(primary) = defaults.next() else {
         return false;
     };
-    let mut states = controller
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("mScreenState="))
-        .map(str::trim)
-        .peekable();
-    defaults.next().is_none() && states.peek().is_some() && states.all(|state| state == "ON")
+    if defaults.next().is_some() || !primary.ends_with("}, isValid=true") {
+        return false;
+    }
+    let Some((info, _)) = primary
+        .strip_prefix(" DisplayInfo{\"")
+        .and_then(|row| row.rsplit_once("}, DisplayMetrics{"))
+    else {
+        return false;
+    };
+    let Some((_, fields)) = info.split_once("\", ") else {
+        return false;
+    };
+    let has = |name, expected| {
+        let mut values = fields
+            .split(", ")
+            .filter_map(|field| field.strip_prefix(name));
+        values.next() == Some(expected) && values.next().is_none()
+    };
+    has("displayId ", "0")
+        && has("type ", "INTERNAL")
+        && has("state ", "ON")
+        && has("committedState ", "ON")
 }
 
 fn unlocked(power: &str, display: &str, keyguard: &str, trust: &str) -> bool {
@@ -249,7 +251,8 @@ pub(super) fn observe(
     let trust = shell(&["dumpsys", "trust"])?;
     let keyguard = shell(&["dumpsys", "window", "policy"])?;
     let power = shell(&["dumpsys", "power"])?;
-    let display = shell(&[DISPLAY_POWER_QUERY])?;
+    // This returns one DisplayInfo record per display without vendor dump history.
+    let display = shell(&["cmd", "display", "get-displays"])?;
     ensure(
         unlocked(&power, &display, &keyguard, &trust),
         "S21 display or keyguard state is locked or unknown",
@@ -280,54 +283,62 @@ pub(super) fn observe(
 mod tests {
     use super::*;
 
+    const PRIMARY: &str = concat!(
+        "  Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0, ",
+        "state ON, committedState ON, type INTERNAL}, DisplayMetrics{}, isValid=true\n"
+    );
+
     #[test]
     fn screen_on_does_not_establish_keyguard_state() {
         let power = "  mWakefulness=Awake\n";
-        let phone = "Display Power Controller:\n  mDisplayId=0\n  mScreenState=ON\n";
         let current = "User 0 (current): trusted=0, deviceLocked=0, strongAuthRequired=0\n";
-        assert!(unlocked(power, phone, "   showing=false\n", current));
-        assert!(!unlocked(power, phone, "", current));
-        assert!(!unlocked(power, phone, "   showing=true\n", current));
-        assert!(!unlocked(power, phone, "   showing=false\n", ""));
+        assert!(unlocked(power, PRIMARY, "   showing=false\n", current));
+        assert!(!unlocked(power, PRIMARY, "", current));
+        assert!(!unlocked(power, PRIMARY, "   showing=true\n", current));
+        assert!(!unlocked(power, PRIMARY, "   showing=false\n", ""));
         assert!(!unlocked(
             power,
-            phone,
+            PRIMARY,
             "showing=false\nshowing=true\n",
             current
         ));
         assert!(!unlocked(
             power,
-            "mCommittedState=ON\n",
-            "showing=false\n",
-            current
-        ));
-        assert!(!unlocked(
-            power,
-            &phone.replace("mDisplayId=0", "mDisplayId=1"),
-            "showing=false\n",
-            current
-        ));
-        assert!(!unlocked(
-            power,
-            &phone.replace("ON", "DOZE"),
+            "committedState ON\n",
             "showing=false\n",
             current
         ));
     }
 
     #[test]
-    fn compact_display_observation_keeps_controller_boundaries() {
-        let primary = "Display Power Controller:\n  mDisplayId=0\n   mScreenState=ON\n";
-        let secondary = "Display Power Controller:\n  mDisplayId=1\n   mScreenState=OFF\n";
-        assert!(default_display_on(&format!("{primary}{secondary}")));
-        assert!(!default_display_on(&format!(
-            "{secondary}{primary}{primary}"
-        )));
-        assert!(!default_display_on(&format!(
-            "{primary}   mScreenState=DOZE\n{secondary}"
-        )));
-        assert!(!default_display_on(&format!(
-            "{secondary}   mScreenState=ON\n"
-        )));
+    fn requires_one_valid_internal_default_display_with_both_states_on() {
+        let secondary = PRIMARY
+            .replace("Display id 0", "Display id 1")
+            .replace("displayId 0", "displayId 1")
+            .replace("type INTERNAL", "type EXTERNAL");
+        assert!(default_display_on(&format!("{secondary}{PRIMARY}")));
+        assert!(!default_display_on(&secondary));
+        assert!(!default_display_on(&format!("{PRIMARY}{PRIMARY}")));
+        assert!(!default_display_on(
+            &PRIMARY.replace("displayId 0", "displayId 1")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("type INTERNAL", "type EXTERNAL")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("state ON,", "state DOZE,")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("committedState ON", "committedState OFF")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("committedState ON, ", "")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("state ON,", "state OFF, state ON,")
+        ));
+        assert!(!default_display_on(
+            &PRIMARY.replace("isValid=true", "isValid=false")
+        ));
     }
 }
