@@ -6,19 +6,10 @@ import {join} from "node:path";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
 import {
-  LAUNCHER_DENIAL, ONE_INPUT, PAGE0, assertFourTransition, assertVerifiedCudaUse,
+  LAUNCHER_DENIAL, ONE_INPUT, PAGE0, assertAcceptedShort, assertVerifiedCudaUse,
   assessPortion, checkConfiguration,
 } from "./short-transition.mjs";
 
-const id = "ab".repeat(32);
-const receipt = {
-  schema: 1, generation: "7", profile: id, route: "cd".repeat(32), identity: id,
-  input: ONE_INPUT, page_digest: PAGE0, logits: 4, fresh: true,
-};
-const ready = {
-  schema: 1, identity: id, identity_matches: true, artifact_present: true,
-  contract_compatible: true, screen_observed: null,
-};
 const proof = {
   broker: true, generation: "7", pages: [{
     i: 0, source_index: 0, row: ONE_INPUT, row_digest: PAGE0, bytes: 21504,
@@ -38,18 +29,13 @@ test("cuda use must name the sealed page on cuda:0", () => {
   assert.throws(() => assertVerifiedCudaUse(proof, "8", 1, 0, record), /verified short CUDA page usage/);
 });
 
-test("four waits for a verified one receipt and does not repeat it", () => {
-  const transition = assertFourTransition(receipt, ready);
-  assert.equal(transition.step, "run-four");
-  assert.equal(transition.repeat_completed, false);
-  assert.equal(transition.screen, "not-observed");
-  assert.equal(transition.granted, false);
-  assert.equal(transition.quota_debited, false);
-  assert.equal(transition.physical, "NOT_RUN");
-  assert.throws(() => assertFourTransition({...receipt, fresh: false}, ready), /verified one receipt/);
-  assert.throws(() => assertFourTransition(receipt, {...ready, artifact_present: false}), /S21 readiness/);
-  assert.throws(() => assertFourTransition(receipt, {...ready, screen_observed: false}), /screen lock/);
-  assert.equal(assertFourTransition(receipt, {...ready, screen_observed: true}).screen, "on");
+test("native acceptance is required after closing frames", () => {
+  const accepted = {format:"kvalah.mt012.short-accepted/1",generation:"7",row_count:1,
+    sha256:"ab".repeat(32),replayed:true,gpu_dispatched:false,network_opened:false};
+  assertAcceptedShort(accepted,"7",1);
+  assert.throws(() => assertAcceptedShort(accepted,"8",1), /unconfirmed/);
+  assert.throws(() => assertAcceptedShort(accepted,"7",3), /unconfirmed/);
+  assert.throws(() => assertAcceptedShort({schema:1,logits:4,fresh:true},"7",1), /unconfirmed/);
 });
 
 test("configuration check grants nothing", () => {
@@ -84,7 +70,7 @@ test("configuration check grants nothing", () => {
 test("a prepared short portion keeps the full-run denial", () => {
   const base = {
     mode: "score-short", rows: 1, runs: 1, ordered: true, isolation_proven: true,
-    verified_cache_rows: 0, separate_quota: true, generation: 4, previous_generation: 3,
+    verified_cache_rows: 0, separate_quota: true, generation: "4", previous_generation: "18446744073709551614",
     identity_proven: true, receipt_fresh: true,
   };
   const prepared = assessPortion(base);

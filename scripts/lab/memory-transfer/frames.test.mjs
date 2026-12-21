@@ -6,7 +6,6 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
-import {ONE_INPUT, PAGE0} from "./short-transition.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const frames = fileURLToPath(new URL("./frames.mjs", import.meta.url));
@@ -18,9 +17,13 @@ const {readFileSync, writeFileSync} = require("node:fs");
 const {join} = require("node:path");
 const {generateKeyPairSync, sign} = require("node:crypto");
 const {createInterface} = require("node:readline");
-if (process.argv[2] !== "--memory-short-run") process.exit(2);
 const read = name => readFileSync(join(__dirname, name), "utf8");
 const input = JSON.parse(read("fixture.json"));
+if (process.argv[2] === "--memory-short-result") {
+  console.log(read("fixture-accepted.json"));
+  process.exit(0);
+}
+if (process.argv[2] !== "--memory-short-run") process.exit(2);
 const {publicKey, privateKey} = generateKeyPairSync("ed25519");
 const key = publicKey.export({format:"der", type:"spki"}).subarray(-32).toString("base64");
 writeFileSync(join(__dirname, "consumed"), input.generation, {flag:"wx"});
@@ -42,6 +45,10 @@ controls.on("line", line => {
   const {seq, op} = JSON.parse(line);
   if (op === "close") {
     writeFileSync(join(__dirname,"terminal"),input.generation,{flag:"wx"});
+    if (!input.dropAcceptance) writeFileSync(join(__dirname,"fixture-accepted.json"),JSON.stringify({
+      format:"kvalah.mt012.short-accepted/1",generation:input.generation,row_count:3,
+      sha256:"ab".repeat(32),replayed:true,gpu_dispatched:false,network_opened:false
+    }),{flag:"wx"});
   } else if (seq <= input.rows.length) {
     emit(seq,input.rows[seq-1]);
   } else if (input.eof) {
@@ -68,28 +75,34 @@ function trial(t, {order = [0, 1, 2], ...options} = {}) {
       hits:p.bytes/3072,page_tensor_device:"cuda:0",compute_device:"cuda:0",logits:[0,1,-1,0.25],
       ...options.replaceAt?.[i]};
   });
-  const broker = "ad".repeat(32);
   for(const [name,value] of Object.entries({
     "memory.json":config,"route.json":route,"package.json":'{"main":"fixture.cjs"}',"fixture.cjs":fixture,
     "short-pages.json":JSON.stringify({broker:true,generation:options.proofGeneration??generation,pages}),
     "fixture.json":JSON.stringify({generation,rows,badSignatureAt:options.badSignatureAt,
-      badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof}),
-    "one-receipt.json":JSON.stringify({schema:1,generation:"7",profile:broker,identity:broker,
-      route:routePin,input:ONE_INPUT,page_digest:PAGE0,logits:4,fresh:true}),
-    "s21-readiness.json":JSON.stringify({schema:1,identity:broker,identity_matches:true,
-      artifact_present:true,contract_compatible:true,screen_observed:true}),
+      badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof,dropAcceptance:options.dropAcceptance}),
   })) writeFileSync(join(profile,name),value);
-  const native = spawnSync(process.execPath,[frames,process.execPath,profile,binary,sha(config),routePin],{
+  const invoke = () => spawnSync(process.execPath,[frames,process.execPath,profile,binary,sha(config),routePin],{
     encoding:"utf8",timeout:15000,windowsHide:true,
   });
+  const native=invoke();
   assert.ifError(native.error);
-  return native;
+  return {native,invoke,profile};
 }
 
 test("signed frame driver accepts exactly three pages in their sealed order",t=>{
-  const native=trial(t);
+  const {native}=trial(t);
   assert.equal(native.status,0,native.stderr);
   assert.equal(JSON.parse(native.stdout).seq,5);
+});
+
+test("an accepted result replays through the native read-only entry point",t=>{
+  const {native,invoke,profile}=trial(t);
+  assert.equal(native.status,0,native.stderr);
+  const journal=readFileSync(join(profile,"frames.ndjson"));
+  const replay=invoke();
+  assert.equal(replay.status,0,replay.stderr);
+  assert.equal(JSON.parse(replay.stdout).replayed,true);
+  assert.ok(readFileSync(join(profile,"frames.ndjson")).equals(journal));
 });
 
 for(const [label,options,reason] of [
@@ -110,9 +123,10 @@ for(const [label,options,reason] of [
   ["foreign generation",{proofGeneration:"8"},/verified short CUDA page usage/],
   ["foreign session",{badSessionAt:2},/out of order/],
   ["invalid frame signature",{badSignatureAt:2},/signature/],
+  ["terminal without accepted result",{dropAcceptance:true},/native short result is unconfirmed/],
 ]){
   test("signed frame driver rejects "+label,t=>{
-    const native=trial(t,options);
+    const {native}=trial(t,options);
     assert.notEqual(native.status,0,native.stdout);
     assert.match(native.stderr,reason);
   });

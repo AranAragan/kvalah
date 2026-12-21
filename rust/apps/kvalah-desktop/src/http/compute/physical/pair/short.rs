@@ -1,5 +1,7 @@
 //! Protected MT01.2 preparation. The scorer never opens a storage socket.
 use super::{fragment, memory::Spec, *};
+mod phone;
+mod receipt;
 use crate::ownership::{
     Lease,
     lab::{self, LabRole},
@@ -12,6 +14,7 @@ use kvalah_memory_lab::{
 };
 use kvalah_platform::OwnedProcess;
 use kvalah_transport::duplex::WireQuota;
+pub(super) use receipt::{Prior, binding, publish, replay, write_scored};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -153,22 +156,6 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         8 * 1024 * 1024,
     )?;
     let plan = selection.authorize(&frozen, &rows, &bank)?;
-    if plan.selection == Selection::ScoreShortFour {
-        let receipt = read_regular(&path.join("one-receipt.json"), 8192)?;
-        let ready = read_regular(&path.join("s21-readiness.json"), 4096)?;
-        let transition = short_campaign::require_four(&receipt, &ready)?;
-        eprintln!(
-            "{}",
-            json!({
-                "short_transition": transition.step,
-                "repeat_completed": transition.repeat_completed,
-                "screen": transition.screen,
-                "granted": transition.granted,
-                "quota_debited": transition.quota_debited,
-                "physical": "NOT_RUN",
-            })
-        );
-    }
     let assigned: Vec<_> = [Role::Rog, Role::Mac, Role::S21]
         .into_iter()
         .filter(|&role| !plan.reads(role).is_empty())
@@ -252,6 +239,34 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
 }
 
 impl Admission {
+    pub(super) fn predecessor(&self, authority: &Directory, recipe: &Spec) -> io::Result<()> {
+        if let Some(prior) = &recipe.short_prior {
+            receipt::require_prior(authority, prior, &self.route, &recipe.packet, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize(
+        &self,
+        authority: &Directory,
+        recipe: &Spec,
+        session: &lab::Session,
+    ) -> io::Result<()> {
+        if let Some(prior) = &recipe.short_prior {
+            receipt::require_prior(authority, prior, &self.route, &recipe.packet, Some(session))?;
+        }
+        if let Some(phone) = self.route.peers.get(&Role::S21) {
+            phone::observe(
+                authority,
+                phone,
+                &self.route_pin,
+                &recipe.packet.protocol,
+                session,
+            )?;
+        }
+        Ok(())
+    }
+
     fn check_pages(
         &self,
         proof: &Value,
@@ -301,26 +316,12 @@ impl Admission {
         dir: &Directory,
         recipe: &Spec,
         generation: &str,
-    ) -> io::Result<bool> {
-        let record = if self.plan.selection == Selection::ScoreShort {
-            dir.read("one-receipt.json", 8192)
-                .map_err(io::Error::other)?
-        } else {
-            None
-        };
-        if let Some(record) = &record {
-            short_campaign::require_reusable_one(record, generation, &self.route_pin)?;
-        }
+    ) -> io::Result<Option<Value>> {
         let Some(sealed) = dir
             .read("short-pages-sealed.json", MAX_PROOF)
             .map_err(io::Error::other)?
         else {
-            if record.is_some() {
-                return Err(io::Error::other(
-                    "completed short step has no sealed page to resume",
-                ));
-            }
-            return Ok(false);
+            return Ok(None);
         };
         let proof = verify_page_proof(&self.broker_certificate, &sealed)?;
         ensure(
@@ -333,7 +334,16 @@ impl Admission {
             "short page handoff differs from the consumed grant or signed proof",
         )?;
         self.check_pages(&proof, generation, &recipe.packet.root)?;
-        Ok(true)
+        let actual_bind = read_regular(&recipe.packet.root.join("cuda-page-bind.json"), 8192)?;
+        ensure(
+            actual_bind == short_campaign::cuda_bind_bytes(&proof)?,
+            "short CUDA bind differs from the verified broker proof",
+        )?;
+        Ok(Some(proof))
+    }
+
+    pub(super) fn references(&self, authority: &Directory) -> io::Result<Vec<[f64; 4]>> {
+        receipt::references(authority, &self.plan)
     }
 }
 
@@ -443,7 +453,7 @@ pub(super) fn preflight(
 pub(super) fn execute(
     path: &Path,
     dir: &Directory,
-    plan: Admission,
+    plan: &Admission,
     recipe: &Spec,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
@@ -454,7 +464,7 @@ pub(super) fn execute(
     let TransferPlan {
         authority,
         requests,
-    } = transfer_plan(path, &plan, guard, budget, generation)?;
+    } = transfer_plan(path, plan, guard, budget, generation)?;
     let reservations: Vec<_> = requests
         .iter()
         .map(|(_, key, amount)| (key.as_str(), *amount))
@@ -534,7 +544,7 @@ pub(super) fn execute(
         return Ok(());
     }
 
-    let assembled = assemble(recipe, &plan, transcripts, cpu, generation, guard);
+    let assembled = assemble(recipe, plan, transcripts, cpu, generation, guard);
     match assembled {
         // If the broker cannot prove its Job state, retain the fence.
         Err(error) => Err(error),
@@ -547,12 +557,6 @@ pub(super) fn execute(
                     .map_err(io::Error::other)?;
                 dir.create("short-pages-sealed.json", &seal)
                     .map_err(io::Error::other)?;
-                if plan.plan.selection == Selection::ScoreShort {
-                    let identity = lab::digest(&plan.broker_certificate);
-                    let receipt = short_campaign::one_receipt_bytes(&proof, &identity)?;
-                    dir.create("one-receipt.json", &receipt)
-                        .map_err(io::Error::other)?;
-                }
                 Ok(())
             });
             lease.quiesced()?;

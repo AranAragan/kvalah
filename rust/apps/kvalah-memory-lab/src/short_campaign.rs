@@ -6,6 +6,8 @@ use crate::{
     short_pages::{Role, Selection},
     vector,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
@@ -208,128 +210,233 @@ pub fn admit_cuda_use(
     })
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct OneReceipt {
-    schema: u32,
+pub struct ScoredRows {
+    pub session: String,
+    pub pid: u32,
+    pub rows: Vec<Value>,
+    pub terminal: Value,
+    pub frames: Vec<Value>,
+}
+
+impl ScoredRows {
+    pub fn verify_frames(&self) -> io::Result<()> {
+        check(self.frames.len() == self.rows.len() + 2)?;
+        let public = self
+            .frames
+            .first()
+            .and_then(|frame| frame["key"].as_str())
+            .ok_or_else(bad)?;
+        let key_bytes = STANDARD.decode(public).map_err(|_| bad())?;
+        check(key_bytes.len() == 32)?;
+        let key = UnparsedPublicKey::new(&ED25519, key_bytes);
+        for (seq, frame) in self.frames.iter().enumerate() {
+            check(frame["key"] == public)?;
+            let receipt = STANDARD
+                .decode(frame["receipt"].as_str().ok_or_else(bad)?)
+                .map_err(|_| bad())?;
+            let signature = STANDARD
+                .decode(frame["signature"].as_str().ok_or_else(bad)?)
+                .map_err(|_| bad())?;
+            key.verify(&receipt, &signature).map_err(|_| bad())?;
+            let signed: Value = serde_json::from_slice(&receipt)?;
+            check(
+                signed["session"] == self.session
+                    && signed["payload"]["role"] == "evaluate"
+                    && signed["payload"]["seq"] == seq,
+            )?;
+            let event = &signed["payload"]["data"];
+            if seq == 0 {
+                check(
+                    event["index"] == 0
+                        && event["pid"] == self.pid
+                        && event["data"]["container"] == true,
+                )?;
+            } else if let Some(row) = self.rows.get(seq - 1) {
+                check(event["index"] == seq && event["pid"] == self.pid && &event["data"] == row)?;
+            } else {
+                check(event["terminal"] == self.terminal)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Receives observations from the contained child through the Desktop's signed
+/// frame producer. An ordinal comes from that producer, never from the row.
+pub struct ScoreFrames {
+    proof: Value,
     generation: String,
-    profile: String,
     route: String,
-    identity: String,
-    input: String,
-    page_digest: String,
-    logits: u32,
-    fresh: bool,
+    selection: Selection,
+    references: Vec<[f64; 4]>,
+    result: ScoredRows,
+    closed: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct S21Readiness {
-    schema: u32,
-    identity: String,
-    identity_matches: bool,
-    artifact_present: bool,
-    contract_compatible: bool,
-    screen_observed: Option<bool>,
-}
-
-fn parse_one(bytes: &[u8]) -> io::Result<OneReceipt> {
-    check(bytes.len() <= 8192)?;
-    let receipt: OneReceipt = serde_json::from_slice(bytes)?;
-    let (_, digest, count) = Selection::ScoreShort.source_page(0)?;
-    check(
-        receipt.schema == 1
-            && receipt.fresh
-            && receipt.logits == 4
-            && receipt.input == Selection::ScoreShort.input()
-            && receipt.page_digest == digest
-            && receipt.profile == receipt.identity,
-    )?;
-    generation_of(&Value::String(receipt.generation.clone()))?;
-    hex_id(&receipt.route)?;
-    hex_id(&receipt.identity)?;
-    check(count == 7)?;
-    Ok(receipt)
-}
-
-/// Receipt written after a verified `one` page. It does not authorize `[1,2,3]`.
-pub fn one_receipt_bytes(proof: &Value, identity: &str) -> io::Result<Vec<u8>> {
-    check(selection_of(proof)? == Selection::ScoreShort)?;
-    let generation = generation_of(&proof["generation"])?;
-    let route = proof["route"].as_str().ok_or_else(bad)?;
-    hex_id(route)?;
-    hex_id(identity)?;
-    let pages = proof["pages"].as_array().ok_or_else(bad)?;
-    let (source_index, digest, count) = Selection::ScoreShort.source_page(0)?;
-    check(
-        pages.len() == 1
-            && pages[0]["source_index"] == source_index
-            && pages[0]["row_digest"] == digest
-            && pages[0]["bytes"] == count * LEN,
-    )?;
-    let receipt = OneReceipt {
-        schema: 1,
-        generation: generation.to_owned(),
-        profile: identity.to_owned(),
-        route: route.to_owned(),
-        identity: identity.to_owned(),
-        input: Selection::ScoreShort.input().to_owned(),
-        page_digest: digest.to_owned(),
-        logits: 4,
-        fresh: true,
-    };
-    Ok(serde_json::to_vec(&receipt)?)
-}
-
-/// A matching fresh receipt means the one-step is already complete.
-/// The caller must resume from the sealed page and must not run it again.
-pub fn require_reusable_one(record: &[u8], generation: &str, route: &str) -> io::Result<()> {
-    let receipt = parse_one(record)?;
-    if receipt.generation != generation || receipt.route != route {
-        return Err(deny(
-            "completed one receipt is stale or does not match this generation",
-        ));
+impl ScoreFrames {
+    pub fn new(proof: Value, references: Vec<[f64; 4]>) -> io::Result<Self> {
+        cuda_bind_bytes(&proof)?;
+        let generation = generation_of(&proof["generation"])?.to_owned();
+        let route = proof["route"].as_str().ok_or_else(bad)?.to_owned();
+        let selection = selection_of(&proof)?;
+        check(
+            references.len() == selection.indices().len()
+                && references.iter().flatten().all(|score| score.is_finite()),
+        )?;
+        Ok(Self {
+            proof,
+            generation,
+            route,
+            selection,
+            references,
+            result: ScoredRows {
+                session: String::new(),
+                pid: 0,
+                rows: Vec::new(),
+                terminal: Value::Null,
+                frames: Vec::new(),
+            },
+            closed: false,
+        })
     }
-    Ok(())
-}
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Transition {
-    pub step: &'static str,
-    pub repeat_completed: bool,
-    pub screen: &'static str,
-    pub granted: bool,
-    pub quota_debited: bool,
-}
+    pub fn observe(&mut self, seq: u32, session: &str, data: &Value) -> io::Result<()> {
+        let ordinal = seq as usize;
+        check(!self.closed && self.result.terminal.is_null())?;
+        if seq == 0 {
+            let event = data;
+            let pid = event["pid"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(bad)?;
+            let denials = event["data"]["access_denials"].as_array().ok_or_else(bad)?;
+            check(
+                self.result.pid == 0
+                    && !session.is_empty()
+                    && pid > 0
+                    && event["index"] == 0
+                    && event["mode"] == self.proof["selection"]
+                    && event["data"]["container"] == true
+                    && event["data"]["capabilities"] == 0
+                    && denials.len() == 4
+                    && [
+                        "full_source",
+                        "alternate_path",
+                        "unrelated_file",
+                        "wrong_fragment",
+                    ]
+                    .into_iter()
+                    .zip(denials)
+                    .all(|(key, denial)| {
+                        denial["role"] == key && denial["source"] == "win32" && denial["code"] == 5
+                    }),
+            )?;
+            self.result.session = session.into();
+            self.result.pid = pid;
+            return Ok(());
+        }
+        check(
+            self.result.pid > 0
+                && self.result.session == session
+                && ordinal == self.result.rows.len() + 1,
+        )?;
+        if let Some(reference) = self.references.get(ordinal - 1) {
+            let event = data;
+            let record = &event["data"];
+            check(
+                event["pid"] == self.result.pid
+                    && event["index"] == seq
+                    && event["mode"] == self.proof["selection"]
+                    && data.get("terminal").is_none(),
+            )?;
+            let text = |field: &str| record[field].as_str().map(str::to_owned).ok_or_else(bad);
+            let number = |field: &str| {
+                record[field]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(bad)
+            };
+            let seen = CudaObservation {
+                generation: self.generation.clone(),
+                route: self.route.clone(),
+                selection: self.selection,
+                row: number("row")?,
+                source_index: number("source_index")?,
+                row_hash: text("row_hash")?,
+                digest: text("digest")?,
+                read_bytes: number("read_bytes")?,
+                hits: number("hits")?,
+                page_tensor_device: text("page_tensor_device")?,
+                compute_device: text("compute_device")?,
+                logits: serde_json::from_value(record["logits"].clone())?,
+            };
+            check(seen.row == ordinal - 1 && seen.logits == reference.as_slice())?;
+            let page = &self.proof["pages"][seen.row];
+            let mut objects = std::collections::BTreeSet::new();
+            let mut reads = Vec::new();
+            for position in page["positions"].as_array().ok_or_else(bad)? {
+                let role = serde_json::from_value(position["role"].clone())?;
+                let object = position["read"]["object"]
+                    .as_str()
+                    .ok_or_else(bad)?
+                    .to_owned();
+                if role == Role::Msi {
+                    check(position["read"]["local_verified"] == true)?;
+                }
+                // The isolated broker has verified an entire fixed-size vector per position.
+                let bytes = LEN;
+                if objects.insert((role, object.clone())) {
+                    reads.push(VerifiedRead {
+                        role,
+                        object,
+                        generation: self.generation.clone(),
+                        bytes,
+                    });
+                }
+            }
+            admit_cuda_use(&self.proof, &reads, &seen)?;
+            self.result.rows.push(record.clone());
+            return Ok(());
+        }
 
-/// Admit `[1,2,3]` only after a verified `one` receipt and S21 readiness.
-/// This does not repeat the completed one-step and does not grant resources.
-pub fn require_four(receipt: &[u8], readiness: &[u8]) -> io::Result<Transition> {
-    check(readiness.len() <= 4096)?;
-    let receipt = parse_one(receipt)?;
-    let ready: S21Readiness = serde_json::from_slice(readiness)?;
-    if ready.schema != 1
-        || ready.identity != receipt.identity
-        || !ready.identity_matches
-        || !ready.artifact_present
-        || !ready.contract_compatible
-    {
-        return Err(deny(
-            "score-short-four requires a verified one receipt and S21 readiness",
-        ));
+        let end = &data["terminal"];
+        check(
+            end["frozen"] == true
+                && end["pid"] == self.result.pid
+                && end["steps"] == self.references.len(),
+        )?;
+        hex_id(
+            end["outputs"]["predictions.json"]
+                .as_str()
+                .ok_or_else(bad)?,
+        )?;
+        self.result.terminal = end.clone();
+        Ok(())
     }
-    let screen = match ready.screen_observed {
-        Some(false) => return Err(deny("S21 screen lock was observed")),
-        Some(true) => "on",
-        None => "not-observed",
-    };
-    Ok(Transition {
-        step: "run-four",
-        repeat_completed: false,
-        screen,
-        granted: false,
-        quota_debited: false,
-    })
+
+    pub fn close(&mut self, seq: u32, session: &str) -> io::Result<()> {
+        check(
+            !self.closed
+                && !self.result.terminal.is_null()
+                && self.result.session == session
+                && self.result.rows.len() == self.references.len()
+                && seq as usize == self.references.len() + 2,
+        )?;
+        self.closed = true;
+        Ok(())
+    }
+
+    pub fn signed_frame(&mut self, envelope: Value) {
+        self.result.frames.push(envelope);
+    }
+
+    pub fn finish(self) -> io::Result<ScoredRows> {
+        check(self.closed)?;
+        self.result.verify_frames()?;
+        Ok(self.result)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -467,7 +574,7 @@ pub fn assess_portion(request: &Portion) -> PortionDecision {
     if request.generation == 0
         || request
             .previous_generation
-            .is_some_and(|previous| previous == 0 || request.generation <= previous)
+            .is_some_and(|previous| previous == 0 || request.generation == previous)
     {
         return portion(false, "generation");
     }
@@ -535,7 +642,7 @@ mod tests {
             verified_cache_rows: 0,
             separate_quota: true,
             generation: 4,
-            previous_generation: Some(3),
+            previous_generation: Some(u64::MAX),
             identity_proven: true,
             receipt_fresh: true,
         }
@@ -634,45 +741,74 @@ mod tests {
     }
 
     #[test]
-    fn four_follows_a_verified_one_receipt_without_repeating_it() {
+    fn verified_delivery_needs_observed_scores_and_a_closing_frame() {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
         let ids = objects();
-        let proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        let identity = "ee".repeat(32);
-        let receipt = one_receipt_bytes(&proof, &identity).unwrap();
-        require_reusable_one(&receipt, "7", &"ab".repeat(32)).unwrap();
-        assert!(require_reusable_one(&receipt, "8", &"ab".repeat(32)).is_err());
-        let mut stale: Value = serde_json::from_slice(&receipt).unwrap();
-        stale["fresh"] = json!(false);
-        assert!(
-            require_reusable_one(&serde_json::to_vec(&stale).unwrap(), "7", &"ab".repeat(32))
-                .is_err()
-        );
-        let ready = json!({
-            "schema": 1,
-            "identity": identity,
-            "identity_matches": true,
-            "artifact_present": true,
-            "contract_compatible": true,
-            "screen_observed": null,
-        });
-        let transition = require_four(&receipt, &serde_json::to_vec(&ready).unwrap()).unwrap();
-        assert_eq!(
-            transition,
-            Transition {
-                step: "run-four",
-                repeat_completed: false,
-                screen: "not-observed",
-                granted: false,
-                quota_debited: false,
+        let mut proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        for item in proof["pages"][0]["positions"].as_array_mut().unwrap() {
+            if item["role"] == "msi" {
+                item["read"]["local_verified"] = json!(true);
             }
-        );
-        assert!(require_four(&[], &serde_json::to_vec(&ready).unwrap()).is_err());
-        let mut locked = ready.clone();
-        locked["screen_observed"] = json!(false);
-        assert!(require_four(&receipt, &serde_json::to_vec(&locked).unwrap()).is_err());
-        let mut other = ready.clone();
-        other["identity_matches"] = json!(false);
-        assert!(require_four(&receipt, &serde_json::to_vec(&other).unwrap()).is_err());
+        }
+        let scores = [0.0, 1.0, -1.0, 0.5];
+        let denials = [
+            "full_source",
+            "alternate_path",
+            "unrelated_file",
+            "wrong_fragment",
+        ]
+        .map(|role| json!({"role":role,"source":"win32","code":5}));
+        let start = json!({"pid": 21, "index": 0, "mode": "score-short", "data": {
+            "container": true, "capabilities": 0,
+            "access_denials": denials
+        }});
+        let mut trial = ScoreFrames::new(proof.clone(), vec![scores]).unwrap();
+        assert!(trial.close(3, "stream").is_err());
+        assert!(trial.finish().is_err());
+        let mut trial = ScoreFrames::new(proof.clone(), vec![scores]).unwrap();
+        trial.observe(0, "stream", &start).unwrap();
+        let (index, digest, count) = Selection::ScoreShort.source_page(0).unwrap();
+        let result = json!({"pid":21,"index":1,"mode":"score-short","data":{
+            "row":0,"source_index":index,"row_hash":proof["pages"][0]["row"],
+            "digest":digest,"read_bytes":count*LEN,"hits":count,"page_tensor_device":"cuda:0",
+            "compute_device":"cuda:0","logits":scores
+        }});
+        let end = json!({"terminal":{"frozen":true,"pid":21,"steps":1,
+            "outputs":{"predictions.json":"ee".repeat(32)}}});
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let signed = |seq: usize, content: &Value| {
+            let receipt = serde_json::to_vec(&json!({"session":"stream",
+                "payload":{"seq":seq,"role":"evaluate","data":content}}))
+            .unwrap();
+            json!({"key":STANDARD.encode(signer.public_key().as_ref()),
+                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),
+                "receipt":STANDARD.encode(receipt)})
+        };
+        assert!(trial.observe(2, "stream", &end).is_err());
+        assert!(trial.observe(1, "other", &result).is_err());
+        let mut bad = result.clone();
+        bad["data"]["logits"][0] = json!(1.);
+        assert!(trial.observe(1, "stream", &bad).is_err());
+        trial.observe(1, "stream", &result).unwrap();
+        assert!(trial.observe(1, "stream", &result).is_err());
+        trial.observe(2, "stream", &end).unwrap();
+        trial.signed_frame(signed(0, &start));
+        trial.signed_frame(signed(1, &result));
+        trial.signed_frame(signed(2, &end));
+        assert!(trial.close(3, "other").is_err());
+        trial.close(3, "stream").unwrap();
+        let accepted = trial.finish().unwrap();
+        assert_eq!(accepted.rows.len(), 1);
+        let mut corrupt = accepted.clone();
+        corrupt.rows[0]["logits"][0] = json!(12.0);
+        assert!(corrupt.verify_frames().is_err());
+        let mut corrupt = accepted;
+        corrupt.frames[1]["signature"] = json!(STANDARD.encode([0; 64]));
+        assert!(corrupt.verify_frames().is_err());
     }
 
     #[test]

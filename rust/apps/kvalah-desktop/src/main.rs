@@ -320,6 +320,7 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-deliver"
                     | "--memory-short-preflight"
                     | "--memory-short-observe"
+                    | "--memory-short-result"
                     | "--fragment-consent"
                     | "--fragment-check"
                     | "--fragment-receive"

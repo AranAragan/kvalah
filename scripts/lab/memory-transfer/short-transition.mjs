@@ -26,27 +26,13 @@ export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordin
   }
 }
 
-export function assertFourTransition(receipt, readiness) {
-  if (!(receipt?.schema === 1 && receipt.fresh === true && receipt.logits === 4 &&
-    receipt.input === ONE_INPUT && receipt.page_digest === PAGE0 &&
-    hex64(receipt.identity) && hex64(receipt.route) && receipt.profile === receipt.identity &&
-    generation(receipt.generation))) {
-    throw Error("four requires a verified one receipt");
+export function assertAcceptedShort(receipt, expectedGeneration, rows) {
+  if (!(generation(expectedGeneration) && receipt?.format === "kvalah.mt012.short-accepted/1" &&
+    receipt.generation === expectedGeneration && receipt.row_count === rows &&
+    hex64(receipt.sha256) && receipt.replayed === true &&
+    receipt.gpu_dispatched === false && receipt.network_opened === false)) {
+    throw Error("native short result is unconfirmed");
   }
-  if (!(readiness?.schema === 1 && readiness.identity === receipt.identity &&
-    readiness.identity_matches === true && readiness.artifact_present === true &&
-    readiness.contract_compatible === true)) {
-    throw Error("four requires S21 readiness");
-  }
-  if (readiness.screen_observed === false) throw Error("S21 screen lock observed");
-  return {
-    step: "run-four",
-    repeat_completed: false,
-    screen: readiness.screen_observed === true ? "on" : "not-observed",
-    granted: false,
-    quota_debited: false,
-    physical: "NOT_RUN",
-  };
 }
 
 export function checkConfiguration(manifest) {
@@ -97,10 +83,8 @@ export function assessPortion(request) {
   if (request.isolation_proven !== true) return finish("isolation");
   if (request.verified_cache_rows !== 0) return finish("cache");
   if (request.separate_quota !== true) return finish("quota");
-  if (!(Number.isSafeInteger(request.generation) && request.generation > 0) ||
-    (request.previous_generation != null &&
-      !(Number.isSafeInteger(request.previous_generation) && request.previous_generation > 0 &&
-        request.generation > request.previous_generation))) {
+  if (!generation(request.generation) || (request.previous_generation != null &&
+      (!generation(request.previous_generation) || request.generation === request.previous_generation))) {
     return finish("generation");
   }
   if (request.identity_proven !== true) return finish("identity");

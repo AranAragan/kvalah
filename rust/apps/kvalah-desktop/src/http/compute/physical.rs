@@ -89,6 +89,8 @@ struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    short_score: Option<kvalah_memory_lab::short_campaign::ScoreFrames>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
     duty: Option<duty::Duty>,
     initial_dispatch: Option<u8>,
     started: Instant,
@@ -107,6 +109,8 @@ impl Monitor {
             started: Instant::now(),
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             memory_guard: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            short_score: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             duty: None,
             initial_dispatch: None,
@@ -431,10 +435,18 @@ impl Monitor {
                 }
                 if req["op"] == "close" {
                     #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                    if let Some(score) = &mut self.short_score {
+                        score.close(seq, &session)?;
+                    }
+                    #[cfg(all(windows, feature = "memory-transfer-lab"))]
                     if let Some(duty) = &self.duty {
                         duty.checkpoint()?;
                     }
                     return Ok(());
+                }
+                #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                if self.short_score.is_some() && req["op"] != "next" {
+                    return Err(invalid());
                 }
                 // Settle already completed frame gaps once, including required idle time.
                 self.governor
@@ -477,6 +489,10 @@ impl Monitor {
             };
             if res["seq"] != seq || res["role"] != role {
                 return Err(invalid());
+            }
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            if let Some(score) = &mut self.short_score {
+                score.observe(seq, &session, &res["data"])?;
             }
             let received = self.started.elapsed().as_micros();
             let at = preparation::moment(self.started);
@@ -565,6 +581,10 @@ impl Monitor {
                 "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),"key":STANDARD.encode(signer.public_key().as_ref())});
             if !private.is_empty() {
                 envelope["local_steps"] = json!(private);
+            }
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            if let Some(score) = &mut self.short_score {
+                score.signed_frame(envelope.clone());
             }
             writeln!(out, "{envelope}")?;
             out.flush()?;
