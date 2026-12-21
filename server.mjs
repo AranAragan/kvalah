@@ -282,6 +282,7 @@ function runShell(command,cwd,run,send,timeoutSeconds=300){
 async function verifyProject(args,run,send,permit,denied){
   const root=run.conf.workspace;
   assertReadyToEdit(run.chat);
+  if(args.launchArtifact&&process.platform!=='win32')throw Error(tr('srv.windowsArtifactLaunch'));
   if(isReadOnlyCommand(prepareCommand(args.command)))throw Error('A version/location check or read-only command is not a test or build.');
   const result=await execute({function:{name:'run_shell',arguments:{command:args.command,cwd:root,timeoutSeconds:900}}},run,send);
   if(result.denied)return result;
