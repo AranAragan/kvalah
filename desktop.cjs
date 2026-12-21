@@ -21,6 +21,8 @@ if(prepareWorkspace&&!nativeProduct&&!importNodeWorkspace)
   throw Error('Select the existing Native Storage or Native Preview shell');
 const nativeSwitch=nativePreview?'--rust-native-preview':'--rust-storage';
 const TEST_ROOT=process.env.KVALAH_TEST_ROOT?path.resolve(process.env.KVALAH_TEST_ROOT):null;
+const smokeTest=process.env.KVALAH_SMOKE_TEST;
+const hideSmokeWindow=smokeTest==='1'||Boolean(TEST_ROOT&&smokeTest==='fallback');
 const requestedProfile=app.commandLine.getSwitchValue('user-data-dir');
 if(requestedProfile&&!path.isAbsolute(requestedProfile))throw Error('Desktop profile directory must be absolute');
 const explicitProfile=TEST_ROOT||(requestedProfile&&path.resolve(requestedProfile));
@@ -190,8 +192,15 @@ function nativeExecutable(){
   const binary=process.platform==='win32'?'kvalah-desktop.exe':'kvalah-desktop';
   const executable=app.isPackaged?path.join(process.resourcesPath,'native',binary)
     :process.env.KVALAH_RUST_DESKTOP_BINARY;
-  if(!executable||!path.isAbsolute(executable)||!fs.statSync(executable).isFile())
-    throw Error('The Native Storage runtime is missing from this build');
+  if(!executable||!path.isAbsolute(executable))throw Error(L('desktop.nativeRuntimeUnconfigured'));
+  try{
+    if(!fs.statSync(executable).isFile())throw Error(L('desktop.nativeRuntimeMissing'));
+    if(process.platform!=='win32')fs.accessSync(executable,fs.constants.X_OK);
+  }catch(error){
+    if(error.code==='ENOENT'||error.code==='ENOTDIR')throw Error(L('desktop.nativeRuntimeMissing'));
+    if(error.code==='EACCES'||error.code==='EPERM')throw Error(L('desktop.nativeRuntimeDenied'));
+    throw error;
+  }
   return executable;
 }
 
@@ -445,10 +454,10 @@ async function start(){
   });
   if(app.isPackaged&&!explicitProfile&&!nativeProduct&&process.platform==='win32')app.setAsDefaultProtocolClient('kvalah-compute');
   installMenu();
-  win.once('ready-to-show',()=>{if(process.env.KVALAH_SMOKE_TEST!=='1')win.show();});
+  win.once('ready-to-show',()=>{if(!hideSmokeWindow)win.show();});
   win.on('page-title-updated',event=>{event.preventDefault();win.setTitle(appTitle);});
   await win.loadURL(origin);
-  if(TEST_ROOT&&process.env.KVALAH_SMOKE_TEST==='1'){
+  if(TEST_ROOT&&smokeTest==='1'){
     await new Promise(resolve=>setTimeout(resolve,2000));
     if(process.env.KVALAH_SMOKE_UPDATE)win.webContents.send('kvalah:update',{state:'ready',mode:'install',version:process.env.KVALAH_SMOKE_UPDATE});
     const result=await win.webContents.executeJavaScript(`(async()=>{for(let i=0;i<150&&!document.querySelector('.history-item');i++)await new Promise(r=>setTimeout(r,100));if(document.querySelector('.history-item'))await showProject();return {title:document.title,review:!!document.querySelector('.project-review'),composer:!!document.querySelector('#prompt'),projectPanel:!!document.querySelector('.workflow-phase'),htmlLang:document.documentElement.lang,uiLanguage:kvI18n.lang,missing:document.body.innerText.includes('\u27e6'),body:document.body.innerText.slice(0,1000)};})()`);

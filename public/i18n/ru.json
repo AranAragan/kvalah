@@ -1,4 +1,5 @@
 {
+  "srv.windowsArtifactLaunch": "Проверка запуска Windows EXE доступна только в Windows.",
   "history.building": "Подготавливаем историю разговоров…",
   "history.failed": "Не удалось построить каталог. Существующие разговоры сохранены.",
   "history.recordBudget": "Разговор превышает лимит памяти для этой операции.",
@@ -429,6 +430,9 @@
   "desktop.backendStopped": "Локальный сервер остановлен. Перезапустите приложение. Код: {code}",
   "desktop.backendTimeout": "Сервер не запустился за 30 секунд. Журнал: {path}",
   "desktop.backendExited": "Сервер завершился при запуске. Журнал: {path}",
+  "desktop.nativeRuntimeUnconfigured": "Укажите абсолютный путь к исполняемому файлу Native Storage.",
+  "desktop.nativeRuntimeMissing": "Исполняемый файл Native Storage не найден.",
+  "desktop.nativeRuntimeDenied": "Нет доступа к исполняемому файлу Native Storage.",
   "desktop.createShortcuts": "Создать ярлыки на рабочем столе и в «Пуск»",
   "desktop.shortcutsDetail": "Мастерок отображается на рабочем столе и в меню «Пуск».",
   "desktop.shortcuts": "Ярлыки",

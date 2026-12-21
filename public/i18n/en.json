@@ -1,4 +1,5 @@
 {
+  "srv.windowsArtifactLaunch": "Windows EXE startup checks are only available on Windows.",
   "history.building": "Preparing conversation history…",
   "history.failed": "Conversation history could not be indexed. Existing conversations are preserved.",
   "history.recordBudget": "This conversation exceeds the memory limit for this operation.",
@@ -419,6 +420,9 @@
   "desktop.backendStopped": "The local server stopped. Restart the app. Code: {code}",
   "desktop.backendTimeout": "The server did not start within 30 seconds. Log: {path}",
   "desktop.backendExited": "The server exited during startup. Log: {path}",
+  "desktop.nativeRuntimeUnconfigured": "Configure the Native Storage runtime with an absolute path.",
+  "desktop.nativeRuntimeMissing": "The Native Storage runtime file could not be found.",
+  "desktop.nativeRuntimeDenied": "The Native Storage runtime file cannot be accessed.",
   "desktop.createShortcuts": "Create desktop and Start menu shortcuts",
   "desktop.shortcutsDetail": "The trowel icon now appears on the desktop and in the Start menu.",
   "desktop.shortcuts": "Shortcuts",

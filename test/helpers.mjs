@@ -47,8 +47,7 @@ export async function mockModel(handler){
   return {url:'http://127.0.0.1:'+server.address().port,requests,close:()=>new Promise(r=>server.close(r))};
 }
 export async function startApp({modelUrl,data,workspace,env}){
-  const port=await freePort();
-  const child=spawn(process.execPath,[path.join(APP,'server.mjs')],{cwd:APP,env:{...process.env,KVALAH_DATA_DIR:data,KVALAH_PORT:String(port),KVALAH_WORKSPACE:workspace,OLLAMA_URL:modelUrl,KVALAH_DESKTOP:path.join(workspace,'Desktop'),KVALAH_LANG:'ru',...(env||{})},stdio:['ignore','pipe','pipe','ipc']});
+  const child=spawn(process.execPath,[path.join(APP,'server.mjs')],{cwd:APP,env:{...process.env,KVALAH_DATA_DIR:data,KVALAH_PORT:'0',KVALAH_WORKSPACE:workspace,OLLAMA_URL:modelUrl,KVALAH_DESKTOP:path.join(workspace,'Desktop'),KVALAH_LANG:'ru',...(env||{})},stdio:['ignore','pipe','pipe','ipc']});
   let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);
   // A failed start has no app handle for t.after(). Own the child from spawn
   // and let retries/teardown observe the same close, even if it already fired.

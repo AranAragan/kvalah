@@ -1,4 +1,5 @@
 //! Direct loopback Desktop API. The Electron shell owns only the renderer and OS dialogs.
+mod accept;
 mod agent;
 mod agent_children;
 mod attachments;
@@ -981,15 +982,22 @@ async fn serve_mode(
     let mut draining = 0u64;
     let mut failed = 0u64;
     let mut jobs = tokio::task::JoinSet::new();
-    loop {
+    let mut backoff = accept::Backoff::default();
+    let accept_result = loop {
         tokio::select! {
             biased;
-            ()=app.shutdown.cancelled()=>break,
+            ()=app.shutdown.cancelled()=>break Ok(()),
             Some(result)=jobs.join_next(),if !jobs.is_empty()=>{
                 if !matches!(result,Ok(true)){failed+=1;}
             },
-            accepted=server.accept(),if jobs.len()<LIMIT_CONNECTIONS=>{
-                let (tcp,_)=accepted?;
+            accepted=backoff.accept(|| server.accept()),if jobs.len()<LIMIT_CONNECTIONS=>{
+                let (tcp,_)=match accepted {
+                    Ok(connection)=>connection,
+                    Err(error)=>{
+                        eprintln!("Desktop TCP accept failed: {error}");
+                        break Err(error);
+                    },
+                };
                 accepted_count+=1;
                 peak=peak.max(jobs.len()+1);
                 // Bound idle keep-alive occupancy during a burst. Established
@@ -1005,7 +1013,8 @@ async fn serve_mode(
                 });
             }
         }
-    }
+    };
+    app.shutdown.cancel();
     if std::env::var("KVALAH_HTTP_TRACE").as_deref() == Ok("1") {
         eprintln!(
             "{}",
@@ -1048,11 +1057,12 @@ async fn serve_mode(
         devices.shutdown(&app).await?;
     }
     app.compute.shutdown().await?;
-    if recoverable {
-        Ok(())
-    } else {
+    accept_result?;
+    if !recoverable {
         Err(io::Error::other(
             "Native workspace closed without a durable terminal checkpoint",
         ))
+    } else {
+        Ok(())
     }
 }

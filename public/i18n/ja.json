@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "Native Storage の実行ファイルを絶対パスで指定してください。",
+  "desktop.nativeRuntimeMissing": "Native Storage の実行ファイルが見つかりません。",
+  "desktop.nativeRuntimeDenied": "Native Storage の実行ファイルにアクセスできません。",
+  "srv.windowsArtifactLaunch": "Windows EXE の起動は Windows でのみ確認できます。",
   "history.building": "会話履歴を準備しています…",
   "history.failed": "履歴のインデックスを作成できませんでした。既存の会話は保持されています。",
   "history.recordBudget": "この会話は操作のメモリ上限を超えています。",

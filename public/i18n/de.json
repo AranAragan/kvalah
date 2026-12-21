@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "Geben Sie den absoluten Pfad zur Native-Storage-Laufzeit an.",
+  "desktop.nativeRuntimeMissing": "Die Programmdatei für Native Storage wurde nicht gefunden.",
+  "desktop.nativeRuntimeDenied": "Auf die Programmdatei für Native Storage kann nicht zugegriffen werden.",
+  "srv.windowsArtifactLaunch": "Der Start einer Windows-EXE kann nur unter Windows geprüft werden.",
   "history.building": "Unterhaltungsverlauf wird vorbereitet…",
   "history.failed": "Der Verlauf konnte nicht indiziert werden. Vorhandene Unterhaltungen bleiben erhalten.",
   "history.recordBudget": "Diese Unterhaltung überschreitet das Speicherlimit für diesen Vorgang.",

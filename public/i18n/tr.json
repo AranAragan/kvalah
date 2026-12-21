@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "Native Storage yürütülebilir dosyasının mutlak yolunu belirtin.",
+  "desktop.nativeRuntimeMissing": "Native Storage yürütülebilir dosyası bulunamadı.",
+  "desktop.nativeRuntimeDenied": "Native Storage yürütülebilir dosyasına erişilemiyor.",
+  "srv.windowsArtifactLaunch": "Windows EXE başlatma denetimi yalnızca Windows’ta yapılabilir.",
   "history.building": "Sohbet geçmişi hazırlanıyor…",
   "history.failed": "Geçmiş dizine eklenemedi. Mevcut sohbetler korundu.",
   "history.recordBudget": "Bu sohbet, işlem için bellek sınırını aşıyor.",

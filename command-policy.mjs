@@ -38,28 +38,30 @@ export function isReadOnlyCommand(command){
 }
 // Prefix rule used for "always allow in this project": the program and up to two following
 // words (options included), e.g. "npm.cmd run build", "dotnet test", "node --check app.js".
-export function commandRule(command){
-  const tokens=prepareCommand(command).trim().split(/\s+/),rule=[tokens[0]];
+export function commandRule(command,platform=process.platform){
+  const tokens=prepareCommand(command,platform).trim().split(/\s+/),rule=[tokens[0]];
   for(const t of tokens.slice(1,3)){if(/["'`$]/.test(t))break;rule.push(t);}
   return rule.join(' ');
 }
-export function matchesRule(command,rule){
-  const text=prepareCommand(command).trim();
+export function matchesRule(command,rule,platform=process.platform){
+  const text=prepareCommand(command,platform).trim();
   if(!rule||hasShellMeta(text)||dangerousFlags(text))return false;
-  const a=text.split(/\s+/),b=String(rule).trim().split(/\s+/);
+  const a=text.split(/\s+/),b=prepareCommand(rule,platform).trim().split(/\s+/);
   if(b.length>a.length)return false;
-  return b.every((t,i)=>i===0?t.toLowerCase()===a[i].toLowerCase():t===a[i]);
+  return b.every((t,i)=>i===0&&platform==='win32'?t.toLowerCase()===a[i].toLowerCase():t===a[i]);
 }
-export function commandPolicy(command,{mode='ask',rules=[]}={}){
-  const text=String(command).trim(),readOnly=isReadOnlyCommand(text);
+export function commandPolicy(command,{mode='ask',rules=[],platform=process.platform}={}){
+  const text=prepareCommand(command,platform).trim(),readOnly=isReadOnlyCommand(text);
   if(versionCheck(text))return {automatic:true,readOnly:true,reason:/version/i.test(text)?'Проверка версии установленного инструмента':'Текущая рабочая папка'};
   if(mode==='full')return {automatic:true,readOnly,reason:'Полный автоматический режим: команды выполняются без подтверждения'};
   if(mode==='auto'&&readOnly)return {automatic:true,readOnly,reason:'Команда только читает данные проекта'};
-  const rule=rules.find(r=>matchesRule(text,r));
+  const rule=rules.find(r=>matchesRule(text,r,platform));
   if(rule)return {automatic:true,readOnly,reason:'Разрешено правилом проекта: '+rule,rule};
-  return {automatic:false,readOnly,reason:readOnly?'Команда только читает данные, но режим «Спрашивать» требует подтверждения':'Команда может запускать код или изменять систему; требуется подтверждение',suggestedRule:hasShellMeta(text)?null:commandRule(text)};
+  return {automatic:false,readOnly,reason:readOnly?'Команда только читает данные, но режим «Спрашивать» требует подтверждения':'Команда может запускать код или изменять систему; требуется подтверждение',suggestedRule:hasShellMeta(text)?null:commandRule(text,platform)};
 }
-export function prepareCommand(command){
+export function prepareCommand(command,platform=process.platform){
+  const text=String(command);
+  if(platform!=='win32')return text;
   // Explicit .cmd avoids the PowerShell npm.ps1 execution-policy conflict.
-  return String(command).replace(/^(\s*)(npm|npx|pnpm|yarn)(?=\s|$)/i,(_,space,name)=>space+name+'.cmd');
+  return text.replace(/^(\s*)(npm|npx|pnpm|yarn)(?=\s|$)/i,(_,space,name)=>space+name+'.cmd');
 }

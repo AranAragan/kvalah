@@ -1,0 +1,902 @@
+//! Software gate from a verified fragment read to a page and its CUDA use.
+//! Nothing here grants consent, starts a model, opens a product connection,
+//! or debits quota. A stand check is readiness, never a physical PASS.
+use crate::{
+    LEN, bad, check, hash, hex, parse_id,
+    short_pages::{Role, Selection},
+    vector,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io;
+
+pub const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
+
+const PAGE0_ROLES: [Role; 7] = [
+    Role::Rog,
+    Role::Rog,
+    Role::Mac,
+    Role::Msi,
+    Role::Mac,
+    Role::Rog,
+    Role::Msi,
+];
+
+fn deny(detail: &'static str) -> io::Error {
+    io::Error::other(detail)
+}
+
+fn hex_id(value: &str) -> io::Result<()> {
+    parse_id(value).map(|_| ())
+}
+
+fn selection_of(proof: &Value) -> io::Result<Selection> {
+    match proof["selection"].as_str() {
+        Some("score-short") => Ok(Selection::ScoreShort),
+        Some("score-short-four") => Ok(Selection::ScoreShortFour),
+        _ => Err(bad()),
+    }
+}
+
+fn generation_of(value: &Value) -> io::Result<&str> {
+    let text = value.as_str().ok_or_else(bad)?;
+    let parsed = text.parse::<u64>().map_err(|_| bad())?;
+    check(parsed > 0 && parsed.to_string() == text)?;
+    Ok(text)
+}
+
+/// Build the only page list a short CUDA process is allowed to read.
+/// The caller must already have verified the broker signature.
+pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
+    check(proof["broker"] == true)?;
+    let selection = selection_of(proof)?;
+    hex_id(proof["route"].as_str().ok_or_else(bad)?)?;
+    generation_of(&proof["generation"])?;
+    let pages = proof["pages"].as_array().ok_or_else(bad)?;
+    check(pages.len() == selection.indices().len())?;
+    let mut listed = Vec::with_capacity(pages.len());
+    for (ordinal, page) in pages.iter().enumerate() {
+        let (source_index, digest, count) = selection.source_page(ordinal)?;
+        let positions = page["positions"].as_array().ok_or_else(bad)?;
+        check(
+            page["i"] == ordinal
+                && page["source_index"] == source_index
+                && page["row_digest"] == digest
+                && page["bytes"] == count * LEN
+                && positions.len() == count,
+        )?;
+        let mut roles = Vec::with_capacity(count);
+        for (index, position) in positions.iter().enumerate() {
+            check(position["position"] == index)?;
+            hex_id(position["object"].as_str().ok_or_else(bad)?)?;
+            let role: Role = serde_json::from_value(position["role"].clone()).map_err(|_| bad())?;
+            roles.push(role);
+        }
+        if source_index == 0 {
+            check(roles.as_slice() == PAGE0_ROLES.as_slice())?;
+        }
+        listed.push(json!({"digest": digest, "bytes": count * LEN}));
+    }
+    Ok(serde_json::to_vec(&json!({
+        "schema": 1,
+        "grants": false,
+        "model_started_by_bind": false,
+        "opens_connection": false,
+        "quota_debited": false,
+        "generation": proof["generation"],
+        "route": proof["route"],
+        "selection": proof["selection"],
+        "pages": listed,
+    }))?)
+}
+
+/// Confirm the bytes about to be applied are exactly the bound pages.
+pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
+    check(bind.len() <= 8192 && !pages.is_empty() && pages.len() <= 3)?;
+    let value: Value = serde_json::from_slice(bind)?;
+    let listed = value["pages"].as_array().ok_or_else(bad)?;
+    check(
+        value["schema"] == 1
+            && value["grants"] == false
+            && value["model_started_by_bind"] == false
+            && value["opens_connection"] == false
+            && value["quota_debited"] == false
+            && listed.len() == pages.len(),
+    )?;
+    generation_of(&value["generation"])?;
+    hex_id(value["route"].as_str().ok_or_else(bad)?)?;
+    selection_of(&value)?;
+    for (item, page) in listed.iter().zip(pages) {
+        let (fragments, trailing) = page.as_chunks::<LEN>();
+        check(
+            trailing.is_empty()
+                && !fragments.is_empty()
+                && item["bytes"] == page.len()
+                && item["digest"] == hex(&hash(page)),
+        )?;
+        for fragment in fragments {
+            vector(fragment, &hash(fragment))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PageUse {
+    pub bound: bool,
+    pub quota_debited: bool,
+    pub model_started: bool,
+    pub connection_opened: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedRead {
+    pub role: Role,
+    pub object: String,
+    pub generation: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CudaObservation {
+    pub generation: String,
+    pub route: String,
+    pub selection: Selection,
+    pub row: usize,
+    pub source_index: usize,
+    pub row_hash: String,
+    pub digest: String,
+    pub read_bytes: usize,
+    pub hits: usize,
+    pub page_tensor_device: String,
+    pub compute_device: String,
+    pub logits: Vec<f64>,
+}
+
+/// Bind one CUDA observation to the signed page and the fragment reads that built it.
+/// An ambiguous or mismatched page is not a CUDA admission.
+pub fn admit_cuda_use(
+    proof: &Value,
+    reads: &[VerifiedRead],
+    observation: &CudaObservation,
+) -> io::Result<PageUse> {
+    check(proof["broker"] == true && proof["generation"] == observation.generation)?;
+    check(proof["route"] == observation.route)?;
+    let selection = selection_of(proof)?;
+    check(selection == observation.selection)?;
+    let pages = proof["pages"].as_array().ok_or_else(bad)?;
+    check(pages.len() == selection.indices().len())?;
+    let mut matched = pages.iter().filter(|page| page["i"] == observation.row);
+    let page = matched.next().ok_or_else(bad)?;
+    check(matched.next().is_none())?;
+    let (source_index, digest, count) = selection.source_page(observation.row)?;
+    check(
+        page["source_index"] == source_index
+            && observation.source_index == source_index
+            && page["row"] == observation.row_hash
+            && page["row_digest"] == digest
+            && observation.digest == digest
+            && page["bytes"] == observation.read_bytes
+            && observation.read_bytes == count * LEN
+            && observation.hits == count
+            && observation.hits * LEN == observation.read_bytes
+            && observation.page_tensor_device == "cuda:0"
+            && observation.compute_device == "cuda:0"
+            && observation.logits.len() == 4
+            && observation.logits.iter().all(|value| value.is_finite()),
+    )?;
+    let positions = page["positions"].as_array().ok_or_else(bad)?;
+    check(positions.len() == count)?;
+    for (index, position) in positions.iter().enumerate() {
+        let role: Role = serde_json::from_value(position["role"].clone()).map_err(|_| bad())?;
+        let object = position["object"].as_str().ok_or_else(bad)?;
+        hex_id(object)?;
+        check(position["position"] == index && position["read"]["object"] == object)?;
+        let mut found = reads.iter().filter(|read| {
+            read.role == role && read.object == object && read.generation == observation.generation
+        });
+        let read = found
+            .next()
+            .ok_or_else(|| deny("CUDA page is not bound to a verified fragment read"))?;
+        check(found.next().is_none() && read.bytes == LEN)?;
+    }
+    Ok(PageUse {
+        bound: true,
+        quota_debited: false,
+        model_started: false,
+        connection_opened: false,
+    })
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoredRows {
+    pub session: String,
+    pub pid: u32,
+    pub rows: Vec<Value>,
+    pub terminal: Value,
+    pub frames: Vec<Value>,
+}
+
+impl ScoredRows {
+    pub fn verify_frames(&self) -> io::Result<()> {
+        check(self.frames.len() == self.rows.len() + 2)?;
+        let public = self
+            .frames
+            .first()
+            .and_then(|frame| frame["key"].as_str())
+            .ok_or_else(bad)?;
+        let key_bytes = STANDARD.decode(public).map_err(|_| bad())?;
+        check(key_bytes.len() == 32)?;
+        let key = UnparsedPublicKey::new(&ED25519, key_bytes);
+        for (seq, frame) in self.frames.iter().enumerate() {
+            check(frame["key"] == public)?;
+            let receipt = STANDARD
+                .decode(frame["receipt"].as_str().ok_or_else(bad)?)
+                .map_err(|_| bad())?;
+            let signature = STANDARD
+                .decode(frame["signature"].as_str().ok_or_else(bad)?)
+                .map_err(|_| bad())?;
+            key.verify(&receipt, &signature).map_err(|_| bad())?;
+            let signed: Value = serde_json::from_slice(&receipt)?;
+            check(
+                signed["session"] == self.session
+                    && signed["payload"]["role"] == "evaluate"
+                    && signed["payload"]["seq"] == seq,
+            )?;
+            let event = &signed["payload"]["data"];
+            if seq == 0 {
+                check(
+                    event["index"] == 0
+                        && event["pid"] == self.pid
+                        && event["data"]["container"] == true,
+                )?;
+            } else if let Some(row) = self.rows.get(seq - 1) {
+                check(event["index"] == seq && event["pid"] == self.pid && &event["data"] == row)?;
+            } else {
+                check(event["terminal"] == self.terminal)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Receives observations from the contained child through the Desktop's signed
+/// frame producer. An ordinal comes from that producer, never from the row.
+pub struct ScoreFrames {
+    proof: Value,
+    generation: String,
+    route: String,
+    selection: Selection,
+    references: Vec<[f64; 4]>,
+    result: ScoredRows,
+    closed: bool,
+}
+
+impl ScoreFrames {
+    pub fn new(proof: Value, references: Vec<[f64; 4]>) -> io::Result<Self> {
+        cuda_bind_bytes(&proof)?;
+        let generation = generation_of(&proof["generation"])?.to_owned();
+        let route = proof["route"].as_str().ok_or_else(bad)?.to_owned();
+        let selection = selection_of(&proof)?;
+        check(
+            references.len() == selection.indices().len()
+                && references.iter().flatten().all(|score| score.is_finite()),
+        )?;
+        Ok(Self {
+            proof,
+            generation,
+            route,
+            selection,
+            references,
+            result: ScoredRows {
+                session: String::new(),
+                pid: 0,
+                rows: Vec::new(),
+                terminal: Value::Null,
+                frames: Vec::new(),
+            },
+            closed: false,
+        })
+    }
+
+    pub fn observe(&mut self, seq: u32, session: &str, data: &Value) -> io::Result<()> {
+        let ordinal = seq as usize;
+        check(!self.closed && self.result.terminal.is_null())?;
+        if seq == 0 {
+            let event = data;
+            let pid = event["pid"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(bad)?;
+            let denials = event["data"]["access_denials"].as_array().ok_or_else(bad)?;
+            check(
+                self.result.pid == 0
+                    && !session.is_empty()
+                    && pid > 0
+                    && event["index"] == 0
+                    && event["mode"] == self.proof["selection"]
+                    && event["data"]["container"] == true
+                    && event["data"]["capabilities"] == 0
+                    && denials.len() == 4
+                    && [
+                        "full_source",
+                        "alternate_path",
+                        "unrelated_file",
+                        "wrong_fragment",
+                    ]
+                    .into_iter()
+                    .zip(denials)
+                    .all(|(key, denial)| {
+                        denial["role"] == key && denial["source"] == "win32" && denial["code"] == 5
+                    }),
+            )?;
+            self.result.session = session.into();
+            self.result.pid = pid;
+            return Ok(());
+        }
+        check(
+            self.result.pid > 0
+                && self.result.session == session
+                && ordinal == self.result.rows.len() + 1,
+        )?;
+        if let Some(reference) = self.references.get(ordinal - 1) {
+            let event = data;
+            let record = &event["data"];
+            check(
+                event["pid"] == self.result.pid
+                    && event["index"] == seq
+                    && event["mode"] == self.proof["selection"]
+                    && data.get("terminal").is_none(),
+            )?;
+            let text = |field: &str| record[field].as_str().map(str::to_owned).ok_or_else(bad);
+            let number = |field: &str| {
+                record[field]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(bad)
+            };
+            let seen = CudaObservation {
+                generation: self.generation.clone(),
+                route: self.route.clone(),
+                selection: self.selection,
+                row: number("row")?,
+                source_index: number("source_index")?,
+                row_hash: text("row_hash")?,
+                digest: text("digest")?,
+                read_bytes: number("read_bytes")?,
+                hits: number("hits")?,
+                page_tensor_device: text("page_tensor_device")?,
+                compute_device: text("compute_device")?,
+                logits: serde_json::from_value(record["logits"].clone())?,
+            };
+            check(seen.row == ordinal - 1 && seen.logits == reference.as_slice())?;
+            let page = &self.proof["pages"][seen.row];
+            let mut objects = std::collections::BTreeSet::new();
+            let mut reads = Vec::new();
+            for position in page["positions"].as_array().ok_or_else(bad)? {
+                let role = serde_json::from_value(position["role"].clone())?;
+                let object = position["read"]["object"]
+                    .as_str()
+                    .ok_or_else(bad)?
+                    .to_owned();
+                if role == Role::Msi {
+                    check(position["read"]["local_verified"] == true)?;
+                }
+                // The isolated broker has verified an entire fixed-size vector per position.
+                let bytes = LEN;
+                if objects.insert((role, object.clone())) {
+                    reads.push(VerifiedRead {
+                        role,
+                        object,
+                        generation: self.generation.clone(),
+                        bytes,
+                    });
+                }
+            }
+            admit_cuda_use(&self.proof, &reads, &seen)?;
+            self.result.rows.push(record.clone());
+            return Ok(());
+        }
+
+        let end = &data["terminal"];
+        check(
+            end["frozen"] == true
+                && end["pid"] == self.result.pid
+                && end["steps"] == self.references.len(),
+        )?;
+        hex_id(
+            end["outputs"]["predictions.json"]
+                .as_str()
+                .ok_or_else(bad)?,
+        )?;
+        self.result.terminal = end.clone();
+        Ok(())
+    }
+
+    pub fn close(&mut self, seq: u32, session: &str) -> io::Result<()> {
+        check(
+            !self.closed
+                && !self.result.terminal.is_null()
+                && self.result.session == session
+                && self.result.rows.len() == self.references.len()
+                && seq as usize == self.references.len() + 2,
+        )?;
+        self.closed = true;
+        Ok(())
+    }
+
+    pub fn signed_frame(&mut self, envelope: Value) {
+        self.result.frames.push(envelope);
+    }
+
+    pub fn finish(self) -> io::Result<ScoredRows> {
+        check(self.closed)?;
+        self.result.verify_frames()?;
+        Ok(self.result)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NodeExpect {
+    pub role: Role,
+    pub device_present: bool,
+    pub artifact_present: bool,
+    pub contract_compatible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gap {
+    pub role: String,
+    pub missing: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigReport {
+    pub kind: &'static str,
+    pub physical: &'static str,
+    pub granted: bool,
+    pub model_started: bool,
+    pub product_connection_opened: bool,
+    pub quota_debited: bool,
+    pub missing: Vec<Gap>,
+}
+
+/// Configuration check. It never grants, starts, connects, or debits.
+pub fn check_configuration(nodes: &[NodeExpect]) -> ConfigReport {
+    let mut missing = Vec::new();
+    if nodes.is_empty() {
+        missing.push(Gap {
+            role: "roster".into(),
+            missing: "roster".into(),
+        });
+    }
+    let mut seen = Vec::new();
+    for node in nodes {
+        let role = node.role.name();
+        if seen.contains(&role) {
+            missing.push(Gap {
+                role: role.into(),
+                missing: "roster".into(),
+            });
+            continue;
+        }
+        seen.push(role);
+        for (present, kind) in [
+            (node.device_present, "device"),
+            (node.artifact_present, "artifact"),
+            (node.contract_compatible, "contract"),
+        ] {
+            if !present {
+                missing.push(Gap {
+                    role: role.into(),
+                    missing: kind.into(),
+                });
+            }
+        }
+    }
+    missing.sort();
+    ConfigReport {
+        kind: "stand-readiness",
+        physical: "NOT_RUN",
+        granted: false,
+        model_started: false,
+        product_connection_opened: false,
+        quota_debited: false,
+        missing,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Portion {
+    pub mode: String,
+    pub rows: usize,
+    pub runs: u32,
+    pub ordered: bool,
+    pub isolation_proven: bool,
+    pub verified_cache_rows: u32,
+    pub separate_quota: bool,
+    pub generation: u64,
+    pub previous_generation: Option<u64>,
+    pub identity_proven: bool,
+    pub receipt_fresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortionDecision {
+    pub portion_prepared: bool,
+    pub full_run_allowed: bool,
+    pub full_run_started: bool,
+    pub launcher_denial: &'static str,
+    pub reason: &'static str,
+}
+
+fn portion(prepared: bool, reason: &'static str) -> PortionDecision {
+    PortionDecision {
+        portion_prepared: prepared,
+        full_run_allowed: false,
+        full_run_started: false,
+        launcher_denial: LAUNCHER_DENIAL,
+        reason,
+    }
+}
+
+/// Prepare one bounded short portion. The 128-row launcher denial stays in place.
+pub fn assess_portion(request: &Portion) -> PortionDecision {
+    if request.runs != 1 {
+        return portion(false, "series");
+    }
+    if request.rows >= 128 {
+        return portion(false, "full-run");
+    }
+    let expected = match request.mode.as_str() {
+        "score-short" => Some(1),
+        "score-short-four" => Some(3),
+        _ => None,
+    };
+    if expected != Some(request.rows) {
+        return portion(false, "row-count");
+    }
+    if !request.ordered {
+        return portion(false, "unordered");
+    }
+    if !request.isolation_proven {
+        return portion(false, "isolation");
+    }
+    if request.verified_cache_rows != 0 {
+        return portion(false, "cache");
+    }
+    if !request.separate_quota {
+        return portion(false, "quota");
+    }
+    if request.generation == 0
+        || request
+            .previous_generation
+            .is_some_and(|previous| previous == 0 || request.generation == previous)
+    {
+        return portion(false, "generation");
+    }
+    if !request.identity_proven {
+        return portion(false, "identity");
+    }
+    if !request.receipt_fresh {
+        return portion(false, "stale");
+    }
+    portion(true, "prepared")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finite() -> Vec<u8> {
+        vec![0; LEN]
+    }
+
+    fn proof_one(objects: &[&str]) -> Value {
+        let (source_index, digest, count) = Selection::ScoreShort.source_page(0).unwrap();
+        let positions: Vec<_> = objects
+            .iter()
+            .enumerate()
+            .map(|(position, object)| {
+                json!({
+                    "position": position,
+                    "role": PAGE0_ROLES[position],
+                    "object": object,
+                    "read": {"object": object},
+                })
+            })
+            .collect();
+        assert_eq!(positions.len(), count);
+        json!({
+            "broker": true,
+            "generation": "7",
+            "route": "ab".repeat(32),
+            "selection": "score-short",
+            "pages": [{
+                "i": 0,
+                "source_index": source_index,
+                "row": "cd".repeat(32),
+                "row_digest": digest,
+                "bytes": count * LEN,
+                "positions": positions,
+            }],
+        })
+    }
+
+    fn objects() -> Vec<String> {
+        (0..7)
+            .map(|index| format!("{index:02x}{}", "11".repeat(31)))
+            .collect()
+    }
+
+    fn ready_portion() -> Portion {
+        Portion {
+            mode: "score-short".into(),
+            rows: 1,
+            runs: 1,
+            ordered: true,
+            isolation_proven: true,
+            verified_cache_rows: 0,
+            separate_quota: true,
+            generation: 4,
+            previous_generation: Some(u64::MAX),
+            identity_proven: true,
+            receipt_fresh: true,
+        }
+    }
+
+    fn bind_for(page: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "grants": false,
+            "model_started_by_bind": false,
+            "opens_connection": false,
+            "quota_debited": false,
+            "generation": "7",
+            "route": "ab".repeat(32),
+            "selection": "score-short",
+            "pages": [{"digest": hex(&hash(page)), "bytes": page.len()}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn bind_rejects_a_swapped_or_non_finite_page_and_grants_nothing() {
+        let ids = objects();
+        let proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let pinned = cuda_bind_bytes(&proof).unwrap();
+        let document: Value = serde_json::from_slice(&pinned).unwrap();
+        let (_, digest, _) = Selection::ScoreShort.source_page(0).unwrap();
+        assert_eq!(document["pages"][0]["digest"], digest);
+        assert_eq!(document["grants"], false);
+        assert_eq!(document["quota_debited"], false);
+        let page = finite().repeat(7);
+        let bind = bind_for(&page);
+        verify_cuda_bind(&bind, std::slice::from_ref(&page)).unwrap();
+        let mut swapped = page.clone();
+        swapped[0] = 1;
+        assert!(verify_cuda_bind(&bind, &[swapped]).is_err());
+        let mut non_finite = page.clone();
+        non_finite[1] = 0x7c;
+        assert!(verify_cuda_bind(&bind, &[non_finite]).is_err());
+        let mut granted: Value = serde_json::from_slice(&bind).unwrap();
+        granted["grants"] = json!(true);
+        assert!(verify_cuda_bind(&serde_json::to_vec(&granted).unwrap(), &[page]).is_err());
+        let mut wrong_length = proof.clone();
+        wrong_length["pages"][0]["row_digest"] = json!("ab".repeat(32));
+        assert!(cuda_bind_bytes(&wrong_length).is_err());
+    }
+
+    #[test]
+    fn cuda_use_requires_the_verified_reads_and_exact_page() {
+        let ids = objects();
+        let proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let (_, digest, count) = Selection::ScoreShort.source_page(0).unwrap();
+        let reads: Vec<_> = ids
+            .iter()
+            .zip(PAGE0_ROLES)
+            .map(|(object, role)| VerifiedRead {
+                role,
+                object: object.clone(),
+                generation: "7".into(),
+                bytes: LEN,
+            })
+            .collect();
+        let observation = CudaObservation {
+            generation: "7".into(),
+            route: "ab".repeat(32),
+            selection: Selection::ScoreShort,
+            row: 0,
+            source_index: 0,
+            row_hash: "cd".repeat(32),
+            digest: digest.into(),
+            read_bytes: count * LEN,
+            hits: count,
+            page_tensor_device: "cuda:0".into(),
+            compute_device: "cuda:0".into(),
+            logits: vec![0.0, 1.0, -1.0, 0.5],
+        };
+        let used = admit_cuda_use(&proof, &reads, &observation).unwrap();
+        assert!(used.bound);
+        assert!(!used.quota_debited && !used.model_started && !used.connection_opened);
+        let mut other = observation.clone();
+        other.digest = "ff".repeat(32);
+        assert!(admit_cuda_use(&proof, &reads, &other).is_err());
+        let mut device = observation.clone();
+        device.page_tensor_device = "cpu".into();
+        assert!(admit_cuda_use(&proof, &reads, &device).is_err());
+        let mut logit = observation.clone();
+        logit.logits[0] = f64::NAN;
+        assert!(admit_cuda_use(&proof, &reads, &logit).is_err());
+        let mut short = reads.clone();
+        short.pop();
+        assert!(admit_cuda_use(&proof, &short, &observation).is_err());
+        let mut duplicate = proof.clone();
+        let extra = duplicate["pages"][0].clone();
+        duplicate["pages"].as_array_mut().unwrap().push(extra);
+        assert!(admit_cuda_use(&duplicate, &reads, &observation).is_err());
+    }
+
+    #[test]
+    fn verified_delivery_needs_observed_scores_and_a_closing_frame() {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        let ids = objects();
+        let mut proof = proof_one(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        for item in proof["pages"][0]["positions"].as_array_mut().unwrap() {
+            if item["role"] == "msi" {
+                item["read"]["local_verified"] = json!(true);
+            }
+        }
+        let scores = [0.0, 1.0, -1.0, 0.5];
+        let denials = [
+            "full_source",
+            "alternate_path",
+            "unrelated_file",
+            "wrong_fragment",
+        ]
+        .map(|role| json!({"role":role,"source":"win32","code":5}));
+        let start = json!({"pid": 21, "index": 0, "mode": "score-short", "data": {
+            "container": true, "capabilities": 0,
+            "access_denials": denials
+        }});
+        let mut trial = ScoreFrames::new(proof.clone(), vec![scores]).unwrap();
+        assert!(trial.close(3, "stream").is_err());
+        assert!(trial.finish().is_err());
+        let mut trial = ScoreFrames::new(proof.clone(), vec![scores]).unwrap();
+        trial.observe(0, "stream", &start).unwrap();
+        let (index, digest, count) = Selection::ScoreShort.source_page(0).unwrap();
+        let result = json!({"pid":21,"index":1,"mode":"score-short","data":{
+            "row":0,"source_index":index,"row_hash":proof["pages"][0]["row"],
+            "digest":digest,"read_bytes":count*LEN,"hits":count,"page_tensor_device":"cuda:0",
+            "compute_device":"cuda:0","logits":scores
+        }});
+        let end = json!({"terminal":{"frozen":true,"pid":21,"steps":1,
+            "outputs":{"predictions.json":"ee".repeat(32)}}});
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let signed = |seq: usize, content: &Value| {
+            let receipt = serde_json::to_vec(&json!({"session":"stream",
+                "payload":{"seq":seq,"role":"evaluate","data":content}}))
+            .unwrap();
+            json!({"key":STANDARD.encode(signer.public_key().as_ref()),
+                "signature":STANDARD.encode(signer.sign(&receipt).as_ref()),
+                "receipt":STANDARD.encode(receipt)})
+        };
+        assert!(trial.observe(2, "stream", &end).is_err());
+        assert!(trial.observe(1, "other", &result).is_err());
+        let mut bad = result.clone();
+        bad["data"]["logits"][0] = json!(1.);
+        assert!(trial.observe(1, "stream", &bad).is_err());
+        trial.observe(1, "stream", &result).unwrap();
+        assert!(trial.observe(1, "stream", &result).is_err());
+        trial.observe(2, "stream", &end).unwrap();
+        trial.signed_frame(signed(0, &start));
+        trial.signed_frame(signed(1, &result));
+        trial.signed_frame(signed(2, &end));
+        assert!(trial.close(3, "other").is_err());
+        trial.close(3, "stream").unwrap();
+        let accepted = trial.finish().unwrap();
+        assert_eq!(accepted.rows.len(), 1);
+        let mut corrupt = accepted.clone();
+        corrupt.rows[0]["logits"][0] = json!(12.0);
+        assert!(corrupt.verify_frames().is_err());
+        let mut corrupt = accepted;
+        corrupt.frames[1]["signature"] = json!(STANDARD.encode([0; 64]));
+        assert!(corrupt.verify_frames().is_err());
+    }
+
+    #[test]
+    fn configuration_check_grants_nothing_and_is_not_a_physical_pass() {
+        let report = check_configuration(&[NodeExpect {
+            role: Role::Rog,
+            device_present: false,
+            artifact_present: true,
+            contract_compatible: false,
+        }]);
+        assert_eq!(report.kind, "stand-readiness");
+        assert_eq!(report.physical, "NOT_RUN");
+        assert!(!report.granted && !report.model_started);
+        assert!(!report.product_connection_opened && !report.quota_debited);
+        assert_eq!(
+            report.missing,
+            vec![
+                Gap {
+                    role: "rog".into(),
+                    missing: "contract".into(),
+                },
+                Gap {
+                    role: "rog".into(),
+                    missing: "device".into(),
+                },
+            ]
+        );
+        let ready = check_configuration(&[
+            NodeExpect {
+                role: Role::Msi,
+                device_present: true,
+                artifact_present: true,
+                contract_compatible: true,
+            },
+            NodeExpect {
+                role: Role::S21,
+                device_present: true,
+                artifact_present: true,
+                contract_compatible: true,
+            },
+        ]);
+        assert!(ready.missing.is_empty());
+        assert_eq!(ready.physical, "NOT_RUN");
+        assert!(!ready.granted);
+        assert_eq!(check_configuration(&[]).missing[0].missing, "roster");
+    }
+
+    #[test]
+    fn bounded_portion_keeps_the_full_run_denial() {
+        let prepared = assess_portion(&ready_portion());
+        assert!(prepared.portion_prepared);
+        assert!(!prepared.full_run_allowed && !prepared.full_run_started);
+        assert_eq!(prepared.launcher_denial, LAUNCHER_DENIAL);
+        let mut full = ready_portion();
+        full.rows = 128;
+        full.mode = "score-local".into();
+        let denied = assess_portion(&full);
+        assert!(!denied.portion_prepared && !denied.full_run_allowed);
+        assert_eq!(denied.launcher_denial, LAUNCHER_DENIAL);
+        assert_eq!(denied.reason, "full-run");
+        let mut series = ready_portion();
+        series.runs = 16;
+        assert_eq!(assess_portion(&series).reason, "series");
+        assert!(!assess_portion(&series).full_run_started);
+        let mut stale = ready_portion();
+        stale.receipt_fresh = false;
+        assert_eq!(assess_portion(&stale).reason, "stale");
+        let mut unknown = ready_portion();
+        unknown.identity_proven = false;
+        assert_eq!(assess_portion(&unknown).reason, "identity");
+        let mut cache = ready_portion();
+        cache.verified_cache_rows = 1;
+        assert_eq!(assess_portion(&cache).reason, "cache");
+        let mut rolled = ready_portion();
+        rolled.previous_generation = Some(4);
+        assert_eq!(assess_portion(&rolled).reason, "generation");
+        let mut unordered = ready_portion();
+        unordered.ordered = false;
+        assert_eq!(assess_portion(&unordered).reason, "unordered");
+        let mut four = ready_portion();
+        four.mode = "score-short-four".into();
+        four.rows = 3;
+        assert!(assess_portion(&four).portion_prepared);
+        four.rows = 128;
+        assert_eq!(assess_portion(&four).reason, "full-run");
+        assert_eq!(
+            assess_portion(&four).launcher_denial,
+            "isolated_distributed_launcher_unavailable"
+        );
+    }
+}

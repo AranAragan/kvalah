@@ -87,6 +87,80 @@ pub fn current_process_birth() -> io::Result<u64> {
     birth(unsafe { GetCurrentProcess() })
 }
 
+/// Verify the protected launch boundary with process and Job facts from Windows.
+pub fn check_supervised_parent(expected: (u32, u64)) -> io::Result<()> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            JobObjects::IsProcessInJob,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+    };
+    let failure = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected supervisor process not confirmed",
+        )
+    };
+    let mut member = 0;
+    // SAFETY: the current pseudo-handle and writable output are valid for this call.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), ptr::null_mut(), &mut member) } == 0
+        || member == 0
+    {
+        return Err(failure());
+    }
+    // SAFETY: this operation creates a new snapshot handle, with no borrowed pointer.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful creation transfers ownership of this snapshot.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut item = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the snapshot and initialized structure remain valid through enumeration.
+    let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut item) };
+    while present != 0 && item.th32ProcessID != std::process::id() {
+        // SAFETY: same live snapshot and correctly sized output as above.
+        present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut item) };
+    }
+    if present == 0 || item.th32ParentProcessID != expected.0 {
+        return Err(failure());
+    }
+    // SAFETY: this asks for query access only and returns a new owned handle on success.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, expected.0) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ownership was transferred by OpenProcess.
+    let parent = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if birth(parent.as_raw_handle())? != expected.1 {
+        return Err(failure());
+    }
+    let mut path = vec![0; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: the requested capacity fits the live, writable UTF-16 buffer.
+    if unsafe { QueryFullProcessImageNameW(parent.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let image = PathBuf::from(OsString::from_wide(&path[..len as usize])).canonicalize()?;
+    if image != std::env::current_exe()?.canonicalize()? {
+        return Err(failure());
+    }
+    Ok(())
+}
+
 impl super::OwnedProcess {
     /// Read creation time from the handle retained at spawn, never by reopening a PID.
     pub fn process_birth(&self) -> io::Result<u64> {

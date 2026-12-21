@@ -18,6 +18,8 @@ pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 #[cfg(windows)]
 pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
 mod activity;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod cpu_load;
 mod memory;
 #[cfg(target_os = "macos")]
 pub use activity::background_thermal_ready;
@@ -26,7 +28,7 @@ pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, 
 #[cfg(windows)]
 mod job_guard;
 #[cfg(windows)]
-pub use job_guard::current_process_birth;
+pub use job_guard::{check_supervised_parent, current_process_birth};
 #[cfg(all(windows, debug_assertions))]
 pub fn kernel_uptime_ms() -> u64 {
     // SAFETY: this read-only Windows API takes no arguments or buffers.

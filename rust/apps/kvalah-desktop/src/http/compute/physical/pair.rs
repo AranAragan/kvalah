@@ -1,5 +1,15 @@
 //! Operator-enrolled preview. Local configuration is never read from a network frame.
+#[cfg(feature = "memory-transfer-lab")]
+mod cache;
+mod engine02;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod fragment;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod memory;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod short;
 use super::*;
+use crate::ownership::lab::engine as lab;
 use kvalah_coordinator::paired::{self, Job, Node};
 use kvalah_storage::Directory;
 use kvalah_transport::duplex::Pair;
@@ -41,14 +51,45 @@ fn required(d: &Directory, name: &str) -> io::Result<Vec<u8>> {
         .map_err(io::Error::other)?
         .ok_or_else(invalid)
 }
-fn enabled(path: &Path) -> io::Result<()> {
+fn base_enabled(path: &Path) -> io::Result<()> {
     if path.join("revoked").try_exists()? || std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").is_none()
     {
         return Err(invalid());
     }
     Ok(())
 }
+fn scope(cfg: &Enrollment) -> &'static str {
+    if cfg.holdout {
+        "evaluation"
+    } else if cfg.job.queue01() {
+        "queue"
+    } else if cfg.job.prompt == "engine01-export" {
+        "export"
+    } else {
+        "train"
+    }
+}
+pub(super) fn enabled(path: &Path) -> io::Result<()> {
+    base_enabled(path)?;
+    let d = Directory::open(path).map_err(io::Error::other)?;
+    if let Some(raw) = d.read("engine02.json", 16384).map_err(io::Error::other)? {
+        return engine02::active(path, &raw);
+    }
+    let raw = required(&d, "pair.json")?;
+    let cfg: Enrollment = serde_json::from_slice(&raw)?;
+    if cfg.job.engine01()
+        || cfg.job.queue01()
+        || d.read("engine-consent-v2.json", 2048)
+            .map_err(io::Error::other)?
+            .is_some()
+    {
+        lab::check(path, &lab::digest(&raw), scope(&cfg), false)?;
+    }
+    Ok(())
+}
 struct Stage {
+    verified_stage: Option<String>,
+    first_envelope: Option<Vec<u8>>,
     process: Child,
     input: Option<ChildStdin>,
     reader: BufReader<ChildStdout>,
@@ -83,6 +124,8 @@ impl Stage {
             process,
             input: Some(input),
             reader,
+            verified_stage: None,
+            first_envelope: None,
             key: None,
             session: Value::Null,
             seq: 0,
@@ -106,7 +149,7 @@ impl Stage {
         if line.len() > 2 * LIMIT || !line.ends_with(b"\n") {
             return Err(io::Error::other("stage closed without signed result"));
         }
-        let v: Value = serde_json::from_slice(&line)?;
+        let mut v: Value = serde_json::from_slice(&line)?;
         let field = |k: &str| {
             STANDARD
                 .decode(v[k].as_str().ok_or_else(invalid)?)
@@ -134,7 +177,33 @@ impl Stage {
         if !result.is_object() {
             return Err(invalid());
         }
-        self.log.write_all(&line)?;
+        // Only step digests are part of the signed log. The supervisor
+        // checks the transient bytes against those digests before use.
+        if result.get("_steps").is_some() {
+            return Err(invalid());
+        }
+        let local = v.as_object_mut().ok_or_else(invalid)?.remove("local_steps");
+        if let Some(steps) = local {
+            let count = steps.as_array().ok_or_else(invalid)?.len();
+            if count != 0 {
+                if count != 4
+                    || self.role != "train"
+                    || result["engine"].as_array().is_none_or(|a| a.len() != 4)
+                {
+                    return Err(invalid());
+                }
+                result["_steps"] = steps;
+            }
+            writeln!(self.log, "{v}")?;
+        } else {
+            self.log.write_all(&line)?;
+        }
+        // Preserve the digest of the bytes actually verified. A round trip
+        // through a JSON number can change their representation.
+        self.verified_stage = Some(lab::digest(&raw));
+        if self.seq == 0 && self.role == "train" && cfg!(feature = "lab-engine") {
+            self.first_envelope = Some(line);
+        }
         result["_sample"] = receipt;
         self.seq += 1;
         Ok(result)
@@ -151,6 +220,8 @@ struct Local<'a> {
     path: &'a Path,
     stage: Option<Stage>,
     enrollment: &'a [u8],
+    engine: bool,
+    backend: Option<String>,
 }
 impl Node for Local<'_> {
     fn call(&mut self, req: Value) -> io::Result<Value> {
@@ -176,6 +247,14 @@ impl Node for Local<'_> {
                         return Err(invalid());
                     }
                 }
+                if self.backend.is_some() {
+                    directory
+                        .replace(
+                            "progress.json",
+                            &serde_json::to_vec(&json!({"op":"stop","backend":self.backend}))?,
+                        )
+                        .map_err(io::Error::other)?;
+                }
                 return Ok(json!({"stopped":true}));
             }
             "decode" | "encode" | "clear" | "init" | "step" | "update" | "measure"
@@ -185,8 +264,17 @@ impl Node for Local<'_> {
             _ => return Err(invalid()),
         }
         let res = self.stage.as_mut().ok_or_else(invalid)?.read()?;
-        let progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
+        if self.engine && req_op == "start" {
+            self.backend = res["backend"]
+                .as_str()
+                .filter(|b| matches!(*b, "CUDA" | "MLX"))
+                .map(str::to_owned);
+        }
+        let mut progress = json!({"op":req_op,"step":res["step"],"round":res["round"],"loss":res["loss"],"offset":res["offset"],
    "gpu":res["_sample"]["utilization_pct"],"free":res["_sample"]["free_bytes"],"kv":res["kv_bytes"]});
+        if self.engine {
+            progress["backend"] = json!(self.backend);
+        }
         Directory::open(self.path)
             .and_then(|d| d.replace("progress.json", &serde_json::to_vec(&progress).unwrap()))
             .map_err(io::Error::other)?;
@@ -197,6 +285,7 @@ impl Node for Local<'_> {
 // reservation, GPU work or pre-authorized result survives a change in enrollment.
 fn await_admission(path: &Path, d: &Directory, cfg: &Enrollment, record: &[u8]) -> io::Result<()> {
     let mut monitor = Monitor::new(path, &cfg.uuid, true)?;
+    monitor.paired_profile = true;
     let start = Instant::now();
     let mut waited = false;
     loop {
@@ -229,7 +318,9 @@ fn await_admission(path: &Path, d: &Directory, cfg: &Enrollment, record: &[u8]) 
         std::thread::sleep(Duration::from_secs(1));
     }
     enabled(path)?;
-    Monitor::new(path, &cfg.uuid, true)?.check(true)?;
+    let mut monitor = Monitor::new(path, &cfg.uuid, true)?;
+    monitor.paired_profile = true;
+    monitor.check(true)?;
     d.replace("admission.json", b"null")
         .map_err(io::Error::other)?;
     Ok(())
@@ -242,13 +333,13 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
         .iter()
         .position(|p| p == id)
         .ok_or_else(invalid)?;
-    if cfg.job.task != format!("cohort-{n}")
+    if cfg.job.cohort_size() != Some(n)
         || cfg.coordinator != (index == 0)
         || (index == 2
             || index == 1
                 && n == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac"))
+                && (matches!(cfg.job.task.as_str(), "queue01-2m" | "engine01-2m")
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac")))
             != cfg!(target_os = "macos")
         || cfg.third.is_some() != (index == 0 && n == 3)
         || cfg.members.iter().enumerate().any(|(i, p)| {
@@ -259,7 +350,7 @@ fn member(cfg: &Enrollment, id: &str) -> io::Result<usize> {
                 || cfg.members[..i].contains(p)
         })
         || (n > 1 && cfg.pin != cfg.members[usize::from(index == 0)])
-        || (index == 2 && cfg.rendezvous)
+        || (index == 2 && cfg.rendezvous && !cfg.job.queue01())
     {
         return Err(invalid());
     }
@@ -274,13 +365,55 @@ fn cohort(
     local: &mut Local<'_>,
 ) -> io::Result<Value> {
     let index = member(cfg, id)?;
+    if cfg.job.queue01() {
+        use paired::queue01::{Fleet, coordinate, serve};
+        let enrollment = local.enrollment;
+        let connect = |slot: usize| {
+            enabled(path)?;
+            if slot == 0
+                || slot >= cfg.members.len()
+                || (index != 0 && slot != index)
+                || required(d, "pair.json")? != enrollment
+            {
+                return Err(invalid());
+            }
+            let apple = slot == 2 || cfg.job.task == "queue01-2m";
+            let endpoint = if index == 0 && slot == 2 {
+                cfg.third.ok_or_else(invalid)?
+            } else {
+                cfg.endpoint
+            };
+            // Both peers initiate outbound connections to the enrolled owner's
+            // passive rendezvous. TLS roles do not assign application authority.
+            let server = (index == 0) != apple;
+            Pair::open(
+                endpoint,
+                server.then_some(cfg.worker),
+                server,
+                certificate.to_vec(),
+                required(d, "key.der")?,
+                &cfg.members[if index == 0 { slot } else { 0 }],
+            )
+        };
+        let fleet = Fleet {
+            dir: path,
+            job: &cfg.job,
+            members: &cfg.members,
+            connect: &connect,
+        };
+        return if index == 0 {
+            coordinate(&fleet, local)
+        } else {
+            serve(&fleet, index, local)
+        };
+    }
     let mut links = vec![];
     if cfg.members.len() > 1 {
         links.push(Pair::open(
             cfg.endpoint,
             (if cfg.members.len() == 2
-                && cfg.job.prompt.starts_with("perf-")
-                && cfg.job.prompt.ends_with("-mac")
+                && (cfg.job.task == "engine01-2m"
+                    || cfg.job.prompt.starts_with("perf-") && cfg.job.prompt.ends_with("-mac"))
             {
                 index == 1
             } else {
@@ -307,7 +440,29 @@ fn cohort(
 }
 
 pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Result<()> {
-    enabled(path)?;
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode.to_str().is_some_and(|m| m.starts_with("--memory-")) {
+        return memory::command(path, mode, &args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode.to_str().is_some_and(|m| m.starts_with("--fragment-")) {
+        return fragment::command(path, mode, &args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if mode.to_str().is_some_and(|m| m.starts_with("--cache-")) {
+        return cache::command(path, mode, &args);
+    }
+    let command = mode.to_str().ok_or_else(invalid)?;
+    if ["--memory-", "--fragment-", "--cache-"]
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+        || (command.starts_with("--engine-") && !cfg!(feature = "lab-engine"))
+    {
+        return Err(invalid());
+    }
+    if mode != "--engine-stop" {
+        base_enabled(path)?;
+    }
     if mode == "--lab-limits" {
         return crate::ownership::limits::configure(
             path,
@@ -316,6 +471,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         );
     }
     let d = Directory::open(path).map_err(io::Error::other)?;
+    if let Some(raw) = d.read("engine02.json", 16384).map_err(io::Error::other)? {
+        return engine02::command(path, &d, &raw, mode, &args);
+    }
     let record = required(&d, "pair.json")?;
     let mut cfg: Enrollment = serde_json::from_slice(&record)?;
     cfg.job.validate()?;
@@ -346,13 +504,166 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
     if cohort_mode {
         member(&cfg, &id)?;
     }
+    let experimental = cfg.job.engine01() || cfg.job.queue01();
+    if !experimental
+        && d.read("engine-consent-v2.json", 2048)
+            .map_err(io::Error::other)?
+            .is_some()
+    {
+        return Err(invalid());
+    }
+    if experimental {
+        let config = lab::digest(&record);
+        if mode == "--engine-consent" {
+            return lab::enroll(path, &config, scope(&cfg), &args);
+        }
+        let session = lab::check(path, &config, scope(&cfg), mode == "--engine-stop")?;
+        if mode == "--engine-status" && args.is_empty() {
+            println!(
+                "{}",
+                json!({"generation":session.generation,"expires":session.expires})
+            );
+            return Ok(());
+        }
+    } else if mode.to_str().is_some_and(|s| s.starts_with("--engine-")) {
+        return Err(invalid());
+    }
+    if mode == "--engine-boundary" {
+        let [scope, producer, pin] = args.as_slice() else {
+            return Err(invalid());
+        };
+        if !cfg.coordinator
+            || !cfg.job.engine01()
+            || cfg.job.prompt != "engine01-export"
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let scope = scope.to_str().ok_or_else(invalid)?;
+        let producer = producer.to_str().ok_or_else(invalid)?;
+        let lock = d.lock_file("pair.lock").map_err(io::Error::other)?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let bytes = d
+            .read("result.json", 1 << 20)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let checksum = |raw: &[u8]| {
+            Sha256::digest(raw)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        if pin.to_str() != Some(checksum(&bytes).as_str()) {
+            return Err(invalid());
+        }
+        let report: Value = serde_json::from_slice(&bytes)?;
+        if report["job"] != json!(cfg.job) || required(&d, "pair.json")? != record {
+            return Err(invalid());
+        }
+        let manifest = paired::engine01::tail::partition(&report, scope, producer)?;
+        enabled(path)?;
+        d.create(&format!("boundary-{scope}.json"), &manifest)
+            .map_err(io::Error::other)?;
+        println!("{}", checksum(&manifest));
+        return Ok(());
+    }
+    if mode == "--engine-stop" {
+        if !args.is_empty() || !(cfg.job.engine01() || cfg.job.queue01()) || cfg.holdout {
+            return Err(invalid());
+        }
+        // No lock takeover. The monitor still owns teardown and accounting.
+        if d.read("revoked", 64).map_err(io::Error::other)?.is_some() {
+            return Ok(());
+        }
+        return d.create("revoked", b"requested").map_err(io::Error::other);
+    }
+    if mode == "--engine-plan"
+        || (cfg.coordinator && cfg.job.prompt == "engine01-r3" && mode == "--pair-run")
+    {
+        if !cfg.coordinator
+            || !(cfg.job.engine01() || cfg.job.queue01())
+            || !args.is_empty()
+            || cfg.holdout
+        {
+            return Err(invalid());
+        }
+        let forecast: paired::engine01::placement::Request =
+            serde_json::from_slice(&required(&d, "calibration.json")?)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_millis();
+        let choice = forecast.choose(now.try_into().map_err(|_| invalid())?, cfg.job.engine01())?;
+        if choice.members.first() != Some(&id) {
+            return Err(invalid());
+        }
+        if mode == "--engine-plan" {
+            println!("{}", serde_json::to_string(&choice)?);
+            return Ok(());
+        }
+        if choice.members != cfg.members {
+            return Err(io::Error::other(
+                "enroll the selected participants before dispatch",
+            ));
+        }
+        enabled(path)?;
+        d.replace("forecast.json", &serde_json::to_vec(&choice)?)
+            .map_err(io::Error::other)?;
+    }
     let evaluating = mode == "--cohort-eval";
     if cfg.holdout
         && (!cohort_mode || !cfg.coordinator || cfg.job.prompt == "ns-042" || mode == "--pair-run")
     {
         return Err(invalid());
     }
-    if cfg.job.ticket_trial() && evaluating && !cfg.holdout {
+    if cfg.job.queue01() && (evaluating || cfg.holdout) {
+        return Err(invalid());
+    }
+    if cfg.job.ticket_data() && evaluating && !cfg.holdout {
+        return Err(invalid());
+    }
+    if mode == "--engine-worker" {
+        if !cfg.job.queue01() || cfg.coordinator || !args.is_empty() {
+            return Err(invalid());
+        }
+        // One scoped supervisor. Only the bounded recovery profile may ask
+        // for a second process, after an observed clean exit with an outbox.
+        let guard = d.lock_file("supervisor.lock").map_err(io::Error::other)?;
+        guard.try_lock().map_err(io::Error::other)?;
+        for attempt in 0..2 {
+            enabled(path)?;
+            if required(&d, "pair.json")? != record {
+                return Err(invalid());
+            }
+            let mut process = Command::new(std::env::current_exe()?)
+                .arg(path)
+                .arg("--pair-run")
+                .stdin(Stdio::null())
+                .spawn()?;
+            let process_id = process.id();
+            if !process.wait()?.success() {
+                return Err(io::Error::other("unreconciled worker exit"));
+            }
+            let result: Value = serde_json::from_slice(&required(&d, "result.json")?)?;
+            if result["state"] == "completed" {
+                return Ok(());
+            }
+            if result["state"] != "pending_reconciliation"
+                || !matches!(cfg.job.prompt.as_str(), "queue01-t3f" | "queue01-recovery")
+                || attempt != 0
+                || !path.join("pending.json").is_file()
+            {
+                return Err(invalid());
+            }
+            d.create(
+                "previous-worker.json",
+                &serde_json::to_vec(&json!({"pid":process_id,"state":result}))?,
+            )
+            .map_err(io::Error::other)?;
+            std::thread::sleep(Duration::from_millis(
+                100 + getrandom::u64().map_err(|_| invalid())? % 150,
+            ));
+        }
         return Err(invalid());
     }
     if evaluating && !(cohort_mode && cfg.coordinator) {
@@ -394,7 +705,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(invalid)?;
         let valid = match cfg.job.task.as_str() {
-            _ if cfg.job.ticket_trial() => {
+            _ if cfg.job.queue01() => cut == 24 && role == "evaluate",
+            _ if cfg.job.ticket_data() => {
                 cut == 24
                     && if cfg.holdout {
                         role == "evaluate" && cfg.coordinator
@@ -432,6 +744,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         if !windows::attached()? {
             return Err(invalid());
         }
+        enabled(path)?;
         return run_stage(
             path,
             &cfg.python,
@@ -439,9 +752,20 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             role,
             &cfg.uuid,
             &[
-                if cfg.job.ticket_trial() {
+                if cfg.job.queue01() {
+                    "queue01"
+                } else if cfg.job.ticket_data() {
                     if cfg.holdout {
                         "tickets-test"
+                    } else if cfg.job.engine01() {
+                        if paired::engine01::tail::fingerprint(&cfg.job.prompt).is_some()
+                            && cfg.members.len() > 1
+                            && !cfg!(target_os = "macos")
+                        {
+                            "engine01-r2"
+                        } else {
+                            cfg.job.prompt.as_str()
+                        }
                     } else {
                         "tickets"
                     }
@@ -469,6 +793,8 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         path,
         stage: None,
         enrollment: &record,
+        engine: cfg.job.engine01() || cfg.job.queue01(),
+        backend: None,
     };
     if evaluating {
         let prior = d
@@ -489,6 +815,7 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
             .map_err(io::Error::other);
     }
     // A failed connection, process exit or power loss must never expose a stale success.
+    enabled(path)?;
     let attempt = getrandom::u64().map_err(|_| invalid())?.to_string();
     // Invalidate transient views under the single-session lock, before publishing
     // a new prompt. Durable rounds, ledger, receipts and artifacts are retained.
@@ -589,6 +916,9 @@ pub(crate) fn command(path: &Path, mode: &OsStr, args: Vec<OsString>) -> io::Res
         }
     };
     let summary = match &result {
+        Ok(r) if cfg.job.queue01() && r.get("pending_reconciliation").is_some() => {
+            json!({"attempt":attempt,"state":"pending_reconciliation","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
+        }
         Ok(r) => {
             json!({"attempt":attempt,"state":"completed","job":cfg.job,"result":r,"wall_ms":started.elapsed().as_millis()})
         }

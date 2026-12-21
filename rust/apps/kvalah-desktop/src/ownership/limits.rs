@@ -51,7 +51,7 @@ fn lab(path: &Path) -> io::Result<Domain> {
     Domain::open(Directory::open(path).map_err(io::Error::other)?)
 }
 
-fn read(host: &Directory, base: Policy) -> io::Result<Policy> {
+pub(super) fn read(host: &Directory, base: Policy) -> io::Result<Policy> {
     let Some(bytes) = host.read(FILE, 512).map_err(io::Error::other)? else {
         return Ok(base);
     };

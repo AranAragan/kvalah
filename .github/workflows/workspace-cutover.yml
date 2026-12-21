@@ -119,6 +119,12 @@ jobs:
         run: |
           cargo +1.100.1 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-desktop
           cargo +1.100.1 build --release --locked --manifest-path rust/ui/Cargo.toml
+      - name: Opt-in lab-engine Desktop and UI without private replay inputs
+        run: |
+          cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop --features lab-engine
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-desktop --features lab-engine
+          cargo +1.100.1 build --locked --manifest-path rust/ui/Cargo.toml --features lab-engine
+          cargo +1.100.1 test --locked --manifest-path rust/ui/Cargo.toml --features lab-engine
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: runner.os == 'Windows' && always()
         with:

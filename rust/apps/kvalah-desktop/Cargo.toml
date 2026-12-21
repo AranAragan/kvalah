@@ -6,7 +6,13 @@ rust-version.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+lab-engine = []
+memory-transfer-lab = ["dep:kvalah-memory-lab"]
+
 [dependencies]
+kvalah-memory-lab = { path = "../kvalah-memory-lab", optional = true }
 base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
@@ -44,6 +50,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 url.workspace = true
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.23"

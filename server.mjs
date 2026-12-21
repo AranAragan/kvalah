@@ -10,6 +10,7 @@ import {safePath,validateCall} from './core.mjs';
 import {extractAttachment} from './extract.mjs';
 import {accessPath,contains} from './permissions.mjs';
 import {commandPolicy,prepareCommand,isReadOnlyCommand,APPROVAL_MODES} from './command-policy.mjs';
+import {runShell} from './shell-runner.mjs';
 import {createProject,compactMessages,predictTokens,repeatBlocked,rememberResult,estimate} from './agent-state.mjs';
 import {taskFor,saveWorkflow,inspectProject,updatePlan,writeFile,editFile,appendFile,applyPatch,undoChange,inspectArtifacts,finishTask,dirty,assertReadyToEdit,hash,sourceSnapshot,applicableRules,rulesBase} from './workflow.mjs';
 import {parseTextToolCalls,normalizeName,normalizeArgs,textToolPrompt,toolCallSchema,toTextProtocol} from './toolcalls.mjs';
@@ -31,9 +32,9 @@ import {createFusionLab} from './compute/fusion/lab.mjs';
 const ROOT=path.dirname(fileURLToPath(import.meta.url));
 const VERSION=(()=>{try{return JSON.parse(readFileSync(path.join(ROOT,'package.json'),'utf8')).version;}catch{return '0.0.0';}})();
 const DATA=path.resolve(process.env.KVALAH_DATA_DIR||process.env.LOCAL_CODEX_DATA||path.join(ROOT,'data'));
-const PORT=Number(process.env.KVALAH_PORT||process.env.LOCAL_CODEX_PORT||4317);
+let port=Number(process.env.KVALAH_PORT||process.env.LOCAL_CODEX_PORT||4317);
 const TOKEN=randomBytes(24).toString('hex');
-const ORIGIN='http://127.0.0.1:'+PORT;
+let origin='http://127.0.0.1:'+port;
 await fs.mkdir(DATA,{recursive:true});
 // Offline profile import must be able to see a live Node writer before it
 // reads the settings, chat store or attachments.
@@ -255,33 +256,10 @@ function askApproval(run,send,name,args){
     send('approval',{id,runId:run.id,name,args});
   });
 }
-function runShell(command,cwd,run,send,timeoutSeconds=300){
-  return new Promise((resolve,reject)=>{
-    let child;
-    if(process.platform==='win32'){
-      const encoded=Buffer.from('[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n$ErrorActionPreference="Stop"\n$global:LASTEXITCODE=0\n'+command+'\nif($LASTEXITCODE -ne 0){exit $LASTEXITCODE}','utf16le').toString('base64');
-      child=spawn('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-OutputFormat','Text','-EncodedCommand',encoded],{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']});
-    }else child=spawn('/bin/sh',['-c',command],{cwd,stdio:['ignore','pipe','pipe'],detached:true});
-    run.child=child;let output='',settled=false,bytes=0,forced=null,killTimer=null;
-    function terminate(reason){
-      if(forced)return;
-      forced=reason;
-      if(process.platform==='win32'&&child.pid){const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.on('error',()=>child.kill());killer.on('close',code=>{if(code!==0)child.kill();});}
-      else{try{process.kill(-child.pid,'SIGTERM');}catch{child.kill('SIGTERM');}}
-      killTimer=setTimeout(()=>{child.kill();child.stdout.destroy();child.stderr.destroy();finish(null,null);},3000);
-    }
-    const timeout=setTimeout(()=>terminate('Превышено время команды: '+timeoutSeconds+' секунд. Сборка не считается завершённой.'),timeoutSeconds*1000);
-    const abort=()=>terminate('Команда остановлена пользователем');
-    run.controller.signal.addEventListener('abort',abort,{once:true});
-    function capture(chunk,kind){const text=chunk.toString('utf8');bytes+=chunk.length;if(bytes<200000){output+=text;send('terminal',{kind,text});}else if(!forced)terminate('Вывод превысил 200 КБ');}
-    child.stdout.on('data',c=>capture(c,'stdout'));child.stderr.on('data',c=>capture(c,'stderr'));
-    function finish(error,code){if(settled)return;settled=true;clearTimeout(timeout);clearTimeout(killTimer);run.controller.signal.removeEventListener('abort',abort);run.child=null;if(error)reject(error);else resolve({exitCode:code,output:output.slice(-40000),error:forced});}
-    child.on('error',e=>finish(e));child.on('close',code=>finish(null,code));
-  });
-}
 async function verifyProject(args,run,send,permit,denied){
   const root=run.conf.workspace;
   assertReadyToEdit(run.chat);
+  if(args.launchArtifact&&process.platform!=='win32')throw Error(tr('srv.windowsArtifactLaunch'));
   if(isReadOnlyCommand(prepareCommand(args.command)))throw Error('A version/location check or read-only command is not a test or build.');
   const result=await execute({function:{name:'run_shell',arguments:{command:args.command,cwd:root,timeoutSeconds:900}}},run,send);
   if(result.denied)return result;
@@ -800,13 +778,13 @@ const server=http.createServer(async(req,res)=>{
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'");
   try{
-    if(!['127.0.0.1:'+PORT,'localhost:'+PORT].includes(req.headers.host))return json(res,{error:'Invalid host'},403);
-    const url=new URL(req.url,ORIGIN),route=url.pathname;
+    if(!['127.0.0.1:'+port,'localhost:'+port].includes(req.headers.host))return json(res,{error:'Invalid host'},403);
+    const url=new URL(req.url,origin),route=url.pathname;
     // Every API call (including GET) needs the session token. The token is never served over HTTP:
     // the desktop shell passes it through preload IPC, the browser receives it in the URL fragment.
     if(route.startsWith('/api/')){
       if(!validToken(req.headers['x-local-token']))return json(res,{error:tr('srv.sessionExpired')},403);
-      if((req.method==='POST'||req.method==='DELETE')&&![ORIGIN,'http://localhost:'+PORT].includes(req.headers.origin))return json(res,{error:tr('srv.badOrigin')},403);
+      if((req.method==='POST'||req.method==='DELETE')&&![origin,'http://localhost:'+port].includes(req.headers.origin))return json(res,{error:tr('srv.badOrigin')},403);
     }
     if(route==='/api/project'&&req.method==='GET'){
       const chat=chats.find(c=>c.id===url.searchParams.get('chatId'));if(!chat)throw Error(tr('srv.chatNotFound'));
@@ -1034,8 +1012,7 @@ const server=http.createServer(async(req,res)=>{
     json(res,{error:tr('srv.notFound')},404);
   }catch(e){if(!res.headersSent)json(res,{error:e.message},400);else res.end();}
 });
-const BROWSER_URL=ORIGIN+'/#token='+TOKEN;
-async function openWindow(){
+async function openWindow(browserUrl){
   if(process.platform!=='win32')return;
   const candidates=[
     path.join(process.env.ProgramFiles||'C:\\Program Files','Google','Chrome','Application','chrome.exe'),
@@ -1043,14 +1020,17 @@ async function openWindow(){
     path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local'),'Google','Chrome','Application','chrome.exe')
   ];
   for(const exe of candidates){
-    try{await fs.access(exe);const child=spawn(exe,['--app='+BROWSER_URL],{windowsHide:false,stdio:'ignore',detached:true});child.on('error',()=>{});child.unref();return;}catch{}
+    try{await fs.access(exe);const child=spawn(exe,['--app='+browserUrl],{windowsHide:false,stdio:'ignore',detached:true});child.on('error',()=>{});child.unref();return;}catch{}
   }
-  const child=spawn('rundll32.exe',['url.dll,FileProtocolHandler',BROWSER_URL],{windowsHide:true,stdio:'ignore'});child.on('error',()=>{});
+  const child=spawn('rundll32.exe',['url.dll,FileProtocolHandler',browserUrl],{windowsHide:true,stdio:'ignore'});child.on('error',()=>{});
 }
-server.listen(PORT,'127.0.0.1',()=>{
-  if(process.send)process.send({type:'ready',origin:ORIGIN,token:TOKEN});
-  else console.log('\nkvalah — '+BROWSER_URL+'\n'+tr('srv.consoleWorkspace',{path:settings.workspace})+'\n'+tr('srv.consoleKeepOpen')+'\n');
-  if(process.argv.includes('--open'))openWindow();
+server.listen(port,'127.0.0.1',()=>{
+  port=server.address().port;
+  origin='http://127.0.0.1:'+port;
+  const browserUrl=origin+'/#token='+TOKEN;
+  if(process.send)process.send({type:'ready',origin,token:TOKEN});
+  else console.log('\nkvalah — '+browserUrl+'\n'+tr('srv.consoleWorkspace',{path:settings.workspace})+'\n'+tr('srv.consoleKeepOpen')+'\n');
+  if(process.argv.includes('--open'))openWindow(browserUrl);
 });
 let shutdown;
 function shutdownWriter(){
@@ -1070,4 +1050,4 @@ process.on('message',message=>{if(message?.type==='desktop-shutdown')void shutdo
 process.on('disconnect',()=>void shutdownWriter());
 for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>void shutdownWriter());
 process.on('exit',()=>devices.shutdown());
-server.on('error',e=>{console.error(e.code==='EADDRINUSE'?tr('srv.portBusy',{origin:ORIGIN}):e.message);process.exitCode=1;});
+server.on('error',e=>{console.error(e.code==='EADDRINUSE'?tr('srv.portBusy',{origin}):e.message);process.exitCode=1;});

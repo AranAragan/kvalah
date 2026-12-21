@@ -1,0 +1,116 @@
+# Memory Transfer 01
+
+Private pilot. Keep both experimental endpoints off production networks. Build the fragment endpoint with Rust 1.89.0 and locked dependencies. The Windows compute feature is off by default. Source, receipt formats and local checks here are experimental. An APK build, a USB transport or a successful standalone test cannot certify distributed generation.
+
+## Corpus and method
+
+Use the original English [ARC-Easy](https://huggingface.co/datasets/allenai/ai2_arc/tree/210d026faf9955653af8916fad021475a3f00453/ARC-Easy) split by Allen Institute for AI, Clark et al. 2018, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Retain attribution, revision and license in the private workspace. Changes include four-option filtering, component deduplication, ordering by hashed source ID and labels normalized by original position. The pilot uses 256 train questions, 64 validation questions and 128 held-out questions. Keep the original prompts, labels, table, checkpoints, profiles and diagnostic output outside Git. Never send prompts, answers or model files to a storage node.
+
+The donor is [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B/tree/ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562), MIT, derived from Qwen2.5. The recipient is [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775), Apache 2.0. Keep the original model licenses. No remote model code. The local Parquet reader uses an independently pinned DuckDB 1.4.4 wheel (MIT) with no extension installation. The pilot is inspired by [Memory Grafting](https://arxiv.org/abs/2605.20948), [target-side reader adaptation](https://arxiv.org/abs/2608.17050v1) and [Engram Adapter](https://arxiv.org/abs/2608.29327). It is a single constrained next-token experiment.
+
+## Reproduction boundaries
+
+Use a fresh private pilot root. The owner keeps a separate evidence pack containing the exact protocol, source and executable hashes, verification procedure and chronological attempt journal. Preserve previous generated outputs. In the isolated Python 3.12 lab environment verify model files and metadata with weights.py before preparing and hashing splits with prepare.py, then pack raw token sequences with tokens.py. coverage.py and check_rows.py perform structural checks only. check_inputs.py requires the prepared source and pilot root as its two arguments. Test labels are separate. score.py requires a frozen, independently trusted prediction lock and refuses incomplete cohorts.
+
+From rust/, run cargo +1.89.0 test -p kvalah-memory-lab --locked --release. The ignored private fixture test expects a new MT_TEST_DIR containing only a validated 3072-byte FP16 row. Never add the row to source control. Test the Windows path with cargo +1.89.0 test -p kvalah-desktop --features memory-transfer-lab --locked --release and run without that feature too. Use the pinned NDK and Android target for the ARM64 release build. android/build-apk.ps1 consumes a new operator-private directory and a pinned MSI public identity. Keep the generated enrollment file and local signing material private. Only install an explicitly approved QA APK. The user must check both pins and start each phone session locally.
+
+Each phase requires separate opt-in on the enrolled physical host. The local authority binds memory.json and the lab certificate to the exact capability. Use the paired Windows supervisor with --memory-run via frames.mjs. Pass the approved executable path, isolated profile, binary hash and recipe hash. Use --memory-stop on that exact profile to revoke permission. Do not launch kernel.py or launch.py directly. Never clear an uncertain fence. Require terminal proof, an empty job, persisted budget and released ownership before the next phase.
+
+Only extract and fit accept the locked train row hashes. Only evaluation accepts validation or held-out input hashes. Offline donor extraction uses final question hidden states aligned by offsets, with one occurrence per training question and minimum support two. The frozen 28-layer donor keeps just the referenced BF16 input and output rows on CUDA. Cross-check the original bytes, then unload the donor and retire its sandbox. Fresh sandboxes run the matched and memory readers against the frozen 24-layer target. All local comparisons use the four scored tokens and the same answer positions. Report the full set of restored and lost answers and paired intervals. Joint scoring latency does not measure token streaming.
+
+## Serving and verifying pages
+
+Keep both lab modes disabled by default. The compute profile is private to a single invocation. The host operator binds the SHA-256 digest of the complete memory.json, the local public certificate, the role mt01-<mode> and a TTL in seconds through the Desktop --memory-consent command. The maximum TTL is 1,500 seconds. Use the existing lab authority and pre-existing daily ledger. Run only through the signed Desktop supervisor with an isolated, no-capability Windows runtime. Before consuming artifacts check the matching consumed and terminal generations, the signed frames and output digests, the debit and quiescence. Revoke with --memory-stop. Preserve uncertain generations for recovery.
+
+Storage endpoints use mutual TLS with pre-enrolled certificate digests. All fragments are finite 1,536-component FP16 rows addressed by SHA-256. One endpoint only serves this laboratory protocol. A phone accepts one explicitly approved session for up to 900 seconds with up to 32,768 cached rows and the Android power, thermal and Wi-Fi checks. USB is restricted to installation and diagnostics. A desktop endpoint runs inside Desktop from its own pre-enrolled directory. Use --cache-consent with the cache.json digest, local leaf digest, scope mt01-cache and bounded TTL. Start --cache-run only after setup. Always use --cache-stop on completion. The private, address-restricted Kvalah pair rendezvous can carry the end-to-end TLS connection between two enrolled computers on the same LAN. Its local operator must authorize both participants. Do not route through external services.
+
+An interrupted in-process cache transfer remains protected. The --cache-reconcile command takes the exact host generation and works only for its original consumed and revoked profile without a terminal success. It requires the exclusive lock, confirmed process exit, an unambiguous transfer owner and a matching budget record. It charges through reconciliation after a crash. An unknown or reused process ID, a foreign profile, a conflicting generation or any other owner blocks recovery. Never edit the ledger or the fence directly.
+
+For the page experiment bind the donor table with layout.py bind and preserve the key-to-digest manifest. The evaluation container receives only the recipient, the frozen reader, held-out token IDs without labels, and a pinned digest index. There is no table in this packet. Stage source rows in the coordinator's private content store. Pass frames.mjs the absolute Desktop path, profile, Desktop SHA-256, memory.json digest and private route.json digest. The route pins the client executable, coordinator identity directory and enrolled storage nodes. A fresh receive directory prevents a staged upload from satisfying a download. Each request selects the longest matching suffix. Only digest keys go on the wire. Check one signed reply per sequence, the delivered bytes and order, then the signed digest of the page actually consumed by the model. Use receipts.mjs check with the transcript, separately trusted peer pin and received store. The signed device frames prove origin within the session. Check the resulting four logits separately against the locked local memory trace for every question.
+
+Compare score-local with score-three and score-four. A two-node score-phone diagnostic and the deliberate midpoint outage in score-drop are separate tests. Count distinct keys, distinct content objects and actual bytes separately. The host TTFT clock starts before lookup and ends when the host receives the signed result of a one-token constrained answer. It includes waiting for duty-cycle admission. Report setup and whole-session throughput separately. Do not interpret this as free-text decoding speed or a fraction of knowledge transferred.
+
+## MT01.1 session controls
+
+Use the laboratory feature only in newly enrolled profiles. An unchanged consent
+keeps the existing idle requirement. An operator can explicitly authorize
+selected MT01 roles in the consent scope, for example
+`mt01-cache:active:preflight,read,write` or
+`mt01-score-phone:active:preflight,score,read,write`. The latter authorizes
+scoring, authorized downloads, and optional uploads in that one profile.
+Preflight permission alone cannot authorize a fragment read, write, or a score.
+Training and unrelated profiles still require their own original policies.
+
+For a new broker configuration set `route_sha256` in the one-use memory recipe
+before granting consent. The Windows Desktop verifies the route digest and
+enrollment before the Node broker starts transferring. The broker stops when
+the checked consent changes, expires, or is revoked. Set
+`verified_cache_rows` to a bounded number from 0 to 512 per connection.
+Each hit refers to the first signed delivery on that connection. A new
+connection begins with an empty in-process cache. With `seed_policy` set to
+`already_placed`, the broker reads from the approved stores without sending
+a copy of the bank first. A missing fragment fails closed.
+
+A QA `score-drop` route can set `s21_failover` to `replica` or `none`.
+The optional `s21_test_drop_at` is a zero-based question index. It asks the
+local test client to close its own TLS connection after receiving half of one
+uncached fragment and before saving the object. Use a fresh receive directory.
+Check the interruption and page journals. A transport failure can select an
+already authorized replica. Signature and integrity failures remain errors.
+
+The Android app starts a finite data transfer service only from local consent.
+The notification and activity expose Stop. The service records its last outcome
+in app-private storage and Android can restrict or stop it. A run with the
+screen on cannot establish successful operation with the screen locked.
+
+## Attempt evidence
+
+The driver records the start before authorization and preserves its native
+process exit separately from the verified terminal frame. A peer startup
+failure has no native exit status. Clock durations come from the local
+monotonic clock.
+
+After verifying the signed frames, artifact and resource ownership, archive the
+separate runner result, Stop request and reply, and cleanup proofs. Use
+`python -I -B outcome.py create FACTS OUTPUT` to publish a version 2 attempt
+record once. Use `python -I -B outcome.py verify RECORD` to recompute its
+verdict. A verifier must corroborate the facts with the primary evidence.
+For historical version 1 records, identify the producer before interpreting
+its `status` field. A stopped or refused experiment can pass its expected
+negative check without delivering a result.
+
+## Short page bind, transition and configuration check
+
+A verified fragment read is not a page, and a page file is not CUDA use. After the signed broker proof, Desktop writes `cuda-page-bind.json` beside `page-0` and the following pages. The bind names each page digest, sets `grants`, `model_started_by_bind`, `opens_connection` and `quota_debited` to false, and is required before `kernel.py` moves a page tensor to `cuda:0`. A digest mismatch, a non-finite fragment or a bind that grants anything stops before that transfer.
+
+`score-short` can reuse a sealed delivery from the same grant before compute starts. Desktop recomputes the exact CUDA bind from the authenticated broker proof and verifies the actual bytes again. The trusted supervisor compares the four scores in each signed CUDA frame with the pinned local predictions in the private host authority. It commits the accepted receipt after terminal acknowledgement, process drain and resource settlement. `--memory-short-result` returns the receipt digest for the same grant without opening a peer session or dispatching CUDA.
+
+`score-short-four` has its own consent and a `short_prior` entry naming the generation and SHA-256 of an accepted `score-short` receipt. The authority verifies the predecessor, the reference, the current Desktop and both common peer identities. A delivery-only receipt cannot act as a predecessor. Current S21 readiness comes from the existing authorized ADB management server using the private host enrollment `mt012-s21-enrollment.json`. Desktop checks the registered phone and route, installed APK and native digests, service and process, display and keyguard before opening the product connection. The product session still verifies the independent mTLS identity. A locked or unknown observation closes admission.
+
+`node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+
+Bounded preparation of `score-short` (1 row) and `score-short-four` (3 rows) keeps `launcher_denial` equal to `isolated_distributed_launcher_unavailable`. `FULL_RUN_ALLOWED` stays false. A 128-row packet and a 16-run series are refused by that same denial. A successful short portion does not remove it.
+
+## MT01.2 traffic and outcomes
+
+A scoped peer transfer holds a durable allowance against the host MT01 ledger
+before opening TLS. The meter counts TCP socket bytes used by TLS in both
+directions, including handshakes, partial reads, writes and retries. Application
+payload, cache hits and TCP/IP overhead have separate meanings. Completed
+clients report the measured bytes with the enrolled signature, peer identity,
+run and consent generation. If the final report is lost, the full allowance
+remains charged. A cache hit never charges another connection read.
+
+The isolated test profile can pin a smaller `traffic_limit_bytes` in its
+approved route or cache manifest. This ceiling is applied to the host's shared
+daily MT01 ledger across sessions. The native protocol also bounds each connection.
+The Android local Stop asks the native process to close its guarded transport and produce its final meter. It is forcibly stopped after one second if still alive. A missing meter keeps the reserved debit. Other existing protective stops still terminate immediately.
+The Android QA consent button applies a 262,144-byte daily ceiling to the tested session. QA traffic also spends the same ordinary daily allowance. The app rejects an exhausted QA allowance before starting the native listener. The app displays the reserved, measured and durable QA counters for audit. Compile and run TrafficAccountCheck.java on the host JVM with android.jar to test rollover, uncertainty and settlement.
+
+A signed fixture and a restart are needed to validate the physical budget path. Android keeps its traffic allowance in the app service
+journal and checks it before starting the native endpoint.
+
+The driver emits schema 2 outcomes. An independent verifier must assess the
+delivered result, quiescence and resource release. Treat the exit codes of the
+driver, the supervised executor and Stop separately. Use `python -I -B
+scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.

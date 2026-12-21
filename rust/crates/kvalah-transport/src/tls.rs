@@ -310,3 +310,18 @@ pub(crate) fn client_config(
     };
     Ok(Arc::new(config))
 }
+
+/// Return the receipt verification point only after checking the exact
+/// registered, self-signed laboratory leaf and its intended TLS purpose.
+pub fn paired_receipt_key(der: &[u8], pin: &str, client: bool) -> Option<Vec<u8>> {
+    let identity = CoordinatorIdentity {
+        fingerprint: parse_certificate_pin(pin).ok()?,
+        provider: provider(KeyExchange::Required),
+    };
+    identity
+        .check_leaf(&CertificateDer::from(der), UnixTime::now(), client)
+        .ok()?;
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let bytes = cert.public_key().subject_public_key.data.as_ref();
+    (bytes.len() == 65 && bytes[0] == 4).then(|| bytes.to_vec())
+}

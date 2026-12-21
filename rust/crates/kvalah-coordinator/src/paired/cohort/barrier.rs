@@ -18,6 +18,9 @@ pub(super) fn request(
         q["op"] = json!("skip");
         q["delta"] = Value::Null;
     }
+    if c.native {
+        q["optimizer"] = json!("adam-v1");
+    }
     q["k"] = json!(c.k);
     q["steps"] = json!(steps);
     q
