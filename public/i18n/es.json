@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "Indica la ruta absoluta del ejecutable de Native Storage.",
+  "desktop.nativeRuntimeMissing": "No se encontró el ejecutable de Native Storage.",
+  "desktop.nativeRuntimeDenied": "No se puede acceder al ejecutable de Native Storage.",
+  "srv.windowsArtifactLaunch": "Solo se puede comprobar el inicio de un EXE de Windows en Windows.",
   "history.building": "Preparando el historial de conversaciones…",
   "history.failed": "No se pudo indexar el historial. Se conservaron las conversaciones existentes.",
   "history.recordBudget": "Esta conversación supera el límite de memoria de la operación.",

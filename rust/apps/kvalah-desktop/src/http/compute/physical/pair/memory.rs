@@ -126,6 +126,8 @@ pub(super) struct Spec {
     pub route_sha256: Option<String>,
     #[serde(default)]
     pub short_source: Option<PathBuf>,
+    #[serde(default)]
+    pub short_prior: Option<short::Prior>,
 }
 
 fn short_row(frozen: &[u8], short: &[u8], short_pin: &str) -> io::Result<Value> {
@@ -254,10 +256,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-deliver"
                 | "--memory-short-preflight"
                 | "--memory-short-observe"
+                | "--memory-short-result"
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR);
     check(short_mode == plan.short_source.is_some())?;
+    check((plan.packet.mode == SHORT_FOUR) == plan.short_prior.is_some())?;
     check(!protected || short_mode)?;
     check(plan.excluded.len() == if protected { 4 } else { 3 })?;
     check(
@@ -293,7 +297,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )?;
     }
     if mode == "--memory-short-consent" {
-        short::prepare(path, &d, &plan)?;
+        short::prepare(path, &d, &plan)?.predecessor(&root, &plan)?;
         return lab::enroll(
             path,
             &pinning,
@@ -535,11 +539,25 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
+    if mode == "--memory-short-result" {
+        let binding = short::binding(&d, &plan, &pinning, &session)?;
+        let receipt = short::replay(&root, &d, &binding)?
+            .ok_or_else(|| io::Error::other("no accepted short CUDA result"))?;
+        println!("{receipt}");
+        return Ok(());
+    }
     if mode == "--memory-run" || mode == "--memory-short-run" {
         check(!windows::attached()?)?;
-        if protected {
-            short::prepare(path, &d, &plan)?;
-        }
+        let binding = if protected {
+            let binding = short::binding(&d, &plan, &pinning, &session)?;
+            check(!marker_matches(&d, "consumed", &binding.generation)?)?;
+            let admission = short::prepare(path, &d, &plan)?;
+            admission.references(&root)?;
+            admission.authorize(&root, &plan, &session)?;
+            Some(binding)
+        } else {
+            None
+        };
         let mut owned = Command::new(std::env::current_exe()?);
         owned.arg(path).arg(if protected {
             "--memory-short-owned"
@@ -549,7 +567,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         if !plan.packet.mode.starts_with("score-") {
             return check(windows::supervise(path, owned)?);
         }
-        return check(windows::supervise_with_recovery(
+        check(windows::supervise_with_recovery(
             path,
             owned,
             |authority, generation, lifetime| {
@@ -562,7 +580,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 }
                 Ok(())
             },
-        )?);
+        )?)?;
+        if let Some(binding) = binding {
+            let _terminal = transition_lock(&d)?;
+            let current = lab::check(path, &pinning, &scope, false)?;
+            check(current.generation == session.generation && current.receipt == session.receipt)?;
+            short::publish(&root, &d, &binding)?;
+        }
+        return Ok(());
     }
     let short_probe = mode == "--memory-short-probe";
     let short_preflight = mode == "--memory-short-preflight";
@@ -576,6 +601,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 || (mode == "--memory-owned" && windows::attached()?),
         )?;
     }
+    if protected {
+        check(!marker_matches(
+            &d,
+            "consumed",
+            &session.generation.to_string(),
+        )?)?;
+    }
+    let short_binding = if protected && !transfer_only && observe_only.is_none() {
+        Some(short::binding(&d, &plan, &pinning, &session)?)
+    } else {
+        None
+    };
     let activity = coexist::Runtime::new(&session, &pinning)?;
     let wall_seconds = || {
         std::time::SystemTime::now()
@@ -591,6 +628,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         .checked_add(Duration::from_secs(remaining))
         .ok_or_else(invalid)?;
     let location = path.to_owned();
+    let active = session.active.clone();
+    let receipt = session.receipt.clone();
     let live = move || {
         let current = lab::check(&location, &pinning, &scope, false)?;
         let now = wall_seconds()?;
@@ -598,7 +637,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             Instant::now() < deadline
                 && session.generation == current.generation
                 && current.expires == session.expires
-                && current.active == session.active
+                && current.active == active
+                && current.receipt == receipt
                 && now + 15 < current.expires,
         )
     };
@@ -634,7 +674,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let admission = short::prepare(path, &d, &plan)?;
         let generation = session.generation.to_string();
         monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
-        if transfer_only || !admission.reuse(&d, &plan, &generation)? {
+        let references = if transfer_only {
+            None
+        } else {
+            Some(admission.references(&root)?)
+        };
+        let saved = admission.reuse(&d, &plan, &generation)?;
+        if !transfer_only || saved.is_none() {
+            admission.authorize(&root, &plan, &session)?;
+        }
+        if transfer_only || saved.is_none() {
             let cpu = monitor.governor.policy().cpu_target_pct;
             let traffic = monitor
                 .governor
@@ -649,7 +698,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             short::execute(
                 path,
                 &d,
-                admission,
+                &admission,
                 &plan,
                 &mut guard,
                 (cpu, traffic),
@@ -660,6 +709,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             return Ok(());
         }
         require_clear_duty(&root)?;
+        let proof = match saved {
+            Some(proof) => proof,
+            None => admission
+                .reuse(&d, &plan, &generation)?
+                .ok_or_else(invalid)?,
+        };
+        short::require_cuda_bind(&plan.packet.root, &plan.packet.mode)?;
+        monitor.short_score = Some(kvalah_memory_lab::short_campaign::ScoreFrames::new(
+            proof,
+            references.ok_or_else(invalid)?,
+        )?);
     }
 
     let python = kvalah_platform::interpreter(&plan.python)?;
@@ -816,6 +876,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     check(exit.success())?;
     let _commit = transition_lock(&d)?;
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+    if let Some(binding) = short_binding {
+        let scored = monitor.short_score.take().ok_or_else(invalid)?.finish()?;
+        short::write_scored(&root, &d, binding, scored)?;
+    }
     d.create("terminal", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)
 }

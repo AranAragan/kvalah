@@ -1,11 +1,13 @@
 // Local signed supervisor protocol. No control connection to a Worker.
 import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
 import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
+import {assertAcceptedShort, assertVerifiedCudaUse} from "./short-transition.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
-import {spawn} from "node:child_process";
+import {execFile,spawn} from "node:child_process";
 import {createInterface} from "node:readline";
+import {promisify} from "node:util";
 
 const hash=b=>createHash("sha256").update(b).digest("hex");
 const check=(ok, reason)=>{if(!ok) throw Error(reason)};
@@ -17,8 +19,27 @@ check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
 const protectedShort=mode==="score-short"||mode==="score-short-four";
-if(protectedShort)check(n===(mode==="score-short"?1:3),"authorized short row count");
-check(!existsSync(join(profile,"consumed"))&&!existsSync(join(profile,"revoked")),"already used");
+const routePin = process.argv[6];
+check(!existsSync(join(profile,"revoked")),"already used");
+async function acceptedShort(expectedGeneration) {
+  const {stdout} = await promisify(execFile)(exe,[profile,"--memory-short-result"],
+    {windowsHide:true,timeout:5000,maxBuffer:8192}).catch(()=>{
+    throw Error("native short result is unconfirmed");
+  });
+  const accepted = JSON.parse(stdout);
+  assertAcceptedShort(accepted,expectedGeneration,n);
+  return accepted;
+}
+if(protectedShort){
+  check(n===(mode==="score-short"?1:3),"authorized short row count");
+  check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
+    "protected short route pin");
+  if(existsSync(join(profile,"consumed"))){
+    console.log(JSON.stringify(await acceptedShort(readFileSync(join(profile,"consumed"),"utf8"))));
+    process.exit(0);
+  }
+}
+check(!existsSync(join(profile,"consumed")),"already used");
 const keyPrefix=Buffer.from("302a300506032b6570032100","hex");
 const fd=openSync(join(profile,"frames.ndjson"),"wx");
 const journal=value=>{
@@ -26,8 +47,9 @@ const journal=value=>{
   fsyncSync(fd);
 };
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
-const routePin = process.argv[6];
 let broker, child, done, request, row, session, pk, terminal, primaryError;
+let shortProof, shortGeneration;
+let shortRows = 0;
 let seq = 0;
 let phase = "checking-authority";
 let verifiedTerminal = false;
@@ -51,8 +73,6 @@ try {
   // Assert the original consent and deadline again after preparing the peers.
   authority?.validate();
   phase = "starting-native";
-  if(protectedShort)check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
-    "protected short route pin");
   child = spawn(exe,[profile,protectedShort?"--memory-short-run":"--memory-run"],
     {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
   done = new Promise(resolve => {
@@ -90,15 +110,12 @@ try {
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
     }
     if(protectedShort&&seq>0&&!terminal){
-      const proof=JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
-      const page=proof.pages[seq-1];
-      const r=msg.payload.data.data;
-      check(proof.broker===true&&proof.generation===readFileSync(join(profile,"consumed"),"utf8")&&
-        proof.pages.length===n&&page.i===r.row&&page.source_index===r.source_index&&page.row===r.row_hash&&
-        page.row_digest===r.digest&&page.bytes===r.read_bytes&&r.hits*3072===page.bytes&&
-        r.page_tensor_device==="cuda:0"&&r.compute_device==="cuda:0"&&
-        Array.isArray(r.logits)&&r.logits.length===4&&r.logits.every(Number.isFinite),"verified short CUDA page usage");
+      shortProof ??= JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
+      shortGeneration ??= readFileSync(join(profile,"consumed"),"utf8");
+      assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data);
+      shortRows+=1;
     }
+    if(protectedShort&&terminal)check(shortRows===n,"incomplete short rows");
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){
       request=process.hrtime.bigint();
@@ -118,12 +135,17 @@ try {
   check(native.code===0 && native.signal===null && !native.spawnFailed &&
     terminal?.frozen===true && existsSync(join(profile,"terminal")),"unconfirmed");
   check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
+  let accepted;
+  if(protectedShort){
+    check(readFileSync(join(profile,"terminal"),"utf8")===shortGeneration,"short terminal generation");
+    accepted=await acceptedShort(shortGeneration);
+  }
   verifiedTerminal = true;
   phase = "closing-peers";
   if(broker)await broker.close();
   const elapsed = Number((process.hrtime.bigint() - started) / 1000000n);
-  journal({end:Date.now(),state:"closed",seq,terminal,status:native.code,native,verifiedTerminal,session,elapsed});
-  console.log(JSON.stringify({approved,recipe,mode,seq,session,status:native.code,elapsed}));
+  journal({end:Date.now(),state:"closed",seq,terminal,status:native.code,native,verifiedTerminal,session,elapsed,accepted:accepted?.sha256});
+  console.log(JSON.stringify({approved,recipe,mode,seq,session,status:native.code,elapsed,accepted:accepted?.sha256}));
 } catch(err) {
   primaryError = err;
   // The Desktop supervisor retains responsibility for draining and settlement.

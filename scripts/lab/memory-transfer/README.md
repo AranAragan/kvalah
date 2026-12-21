@@ -79,6 +79,18 @@ For historical version 1 records, identify the producer before interpreting
 its `status` field. A stopped or refused experiment can pass its expected
 negative check without delivering a result.
 
+## Short page bind, transition and configuration check
+
+A verified fragment read is not a page, and a page file is not CUDA use. After the signed broker proof, Desktop writes `cuda-page-bind.json` beside `page-0` and the following pages. The bind names each page digest, sets `grants`, `model_started_by_bind`, `opens_connection` and `quota_debited` to false, and is required before `kernel.py` moves a page tensor to `cuda:0`. A digest mismatch, a non-finite fragment or a bind that grants anything stops before that transfer.
+
+`score-short` can reuse a sealed delivery from the same grant before compute starts. Desktop recomputes the exact CUDA bind from the authenticated broker proof and verifies the actual bytes again. The trusted supervisor compares the four scores in each signed CUDA frame with the pinned local predictions in the private host authority. It commits the accepted receipt after terminal acknowledgement, process drain and resource settlement. `--memory-short-result` returns the receipt digest for the same grant without opening a peer session or dispatching CUDA.
+
+`score-short-four` has its own consent and a `short_prior` entry naming the generation and SHA-256 of an accepted `score-short` receipt. The authority verifies the predecessor, the reference, the current Desktop and both common peer identities. A delivery-only receipt cannot act as a predecessor. Current S21 readiness comes from the existing authorized ADB management server using the private host enrollment `mt012-s21-enrollment.json`. Desktop checks the registered phone and route, installed APK and native digests, service and process, display and keyguard before opening the product connection. The product session still verifies the independent mTLS identity. A locked or unknown observation closes admission.
+
+`node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+
+Bounded preparation of `score-short` (1 row) and `score-short-four` (3 rows) keeps `launcher_denial` equal to `isolated_distributed_launcher_unavailable`. `FULL_RUN_ALLOWED` stays false. A 128-row packet and a 16-run series are refused by that same denial. A successful short portion does not remove it.
+
 ## MT01.2 traffic and outcomes
 
 A scoped peer transfer holds a durable allowance against the host MT01 ledger

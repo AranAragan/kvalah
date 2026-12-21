@@ -1,17 +1,20 @@
 //! Protected MT01.2 preparation. The scorer never opens a storage socket.
 use super::{fragment, memory::Spec, *};
+mod phone;
+mod receipt;
 use crate::ownership::{
     Lease,
     lab::{self, LabRole},
     lab_traffic,
 };
 use kvalah_memory_lab::{
-    BrokerRequest, PeerProof, ReadGrant, planned_wire_window,
+    BrokerRequest, PeerProof, ReadGrant, planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
     verify_page_proof,
 };
 use kvalah_platform::OwnedProcess;
 use kvalah_transport::duplex::WireQuota;
+pub(super) use receipt::{Prior, binding, publish, replay, write_scored};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -236,6 +239,34 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
 }
 
 impl Admission {
+    pub(super) fn predecessor(&self, authority: &Directory, recipe: &Spec) -> io::Result<()> {
+        if let Some(prior) = &recipe.short_prior {
+            receipt::require_prior(authority, prior, &self.route, &recipe.packet, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize(
+        &self,
+        authority: &Directory,
+        recipe: &Spec,
+        session: &lab::Session,
+    ) -> io::Result<()> {
+        if let Some(prior) = &recipe.short_prior {
+            receipt::require_prior(authority, prior, &self.route, &recipe.packet, Some(session))?;
+        }
+        if let Some(phone) = self.route.peers.get(&Role::S21) {
+            phone::observe(
+                authority,
+                phone,
+                &self.route_pin,
+                &recipe.packet.protocol,
+                session,
+            )?;
+        }
+        Ok(())
+    }
+
     fn check_pages(
         &self,
         proof: &Value,
@@ -285,12 +316,12 @@ impl Admission {
         dir: &Directory,
         recipe: &Spec,
         generation: &str,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<Value>> {
         let Some(sealed) = dir
             .read("short-pages-sealed.json", MAX_PROOF)
             .map_err(io::Error::other)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let proof = verify_page_proof(&self.broker_certificate, &sealed)?;
         ensure(
@@ -303,8 +334,39 @@ impl Admission {
             "short page handoff differs from the consumed grant or signed proof",
         )?;
         self.check_pages(&proof, generation, &recipe.packet.root)?;
-        Ok(true)
+        let actual_bind = read_regular(&recipe.packet.root.join("cuda-page-bind.json"), 8192)?;
+        ensure(
+            actual_bind == short_campaign::cuda_bind_bytes(&proof)?,
+            "short CUDA bind differs from the verified broker proof",
+        )?;
+        Ok(Some(proof))
     }
+
+    pub(super) fn references(&self, authority: &Directory) -> io::Result<Vec<[f64; 4]>> {
+        receipt::references(authority, &self.plan)
+    }
+}
+
+pub(super) fn require_cuda_bind(root: &Path, mode: &str) -> io::Result<()> {
+    let selection = Selection::parse(
+        mode,
+        if mode == "score-short" {
+            1
+        } else if mode == "score-short-four" {
+            3
+        } else {
+            return Err(invalid());
+        },
+    )?;
+    let bind = read_regular(&root.join("cuda-page-bind.json"), 8192)?;
+    let mut pages = Vec::with_capacity(selection.indices().len());
+    for ordinal in 0..selection.indices().len() {
+        pages.push(read_regular(
+            &root.join(format!("page-{ordinal}")),
+            192 * SIZE,
+        )?);
+    }
+    short_campaign::verify_cuda_bind(&bind, &pages)
 }
 
 struct TransferPlan {
@@ -391,7 +453,7 @@ pub(super) fn preflight(
 pub(super) fn execute(
     path: &Path,
     dir: &Directory,
-    plan: Admission,
+    plan: &Admission,
     recipe: &Spec,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
@@ -402,7 +464,7 @@ pub(super) fn execute(
     let TransferPlan {
         authority,
         requests,
-    } = transfer_plan(path, &plan, guard, budget, generation)?;
+    } = transfer_plan(path, plan, guard, budget, generation)?;
     let reservations: Vec<_> = requests
         .iter()
         .map(|(_, key, amount)| (key.as_str(), *amount))
@@ -482,17 +544,20 @@ pub(super) fn execute(
         return Ok(());
     }
 
-    let assembled = assemble(recipe, &plan, transcripts, cpu, generation, guard);
+    let assembled = assemble(recipe, plan, transcripts, cpu, generation, guard);
     match assembled {
         // If the broker cannot prove its Job state, retain the fence.
         Err(error) => Err(error),
         Ok(result) => {
             let publication = result.and_then(|(proof, seal)| {
                 guard(LabRole::Read)?;
+                let bind = short_campaign::cuda_bind_bytes(&proof)?;
+                exclusive(&recipe.packet.root.join("cuda-page-bind.json"), &bind)?;
                 dir.create("short-pages.json", &serde_json::to_vec(&proof)?)
                     .map_err(io::Error::other)?;
                 dir.create("short-pages-sealed.json", &seal)
-                    .map_err(io::Error::other)
+                    .map_err(io::Error::other)?;
+                Ok(())
             });
             lease.quiesced()?;
             publication

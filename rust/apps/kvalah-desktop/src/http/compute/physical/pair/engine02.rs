@@ -2,6 +2,7 @@
 //! historical Job, and no model paths, scripts or role selection on the wire.
 use super::*;
 mod delivery;
+use kvalah_coordinator::paired::engine01::sync_continue;
 use serde::Serialize;
 
 const DATASET: &str = "5808edcdbabd193d086f3c992285bbe9f71657f8cc848508c345ec7d2351e6a6";
@@ -35,6 +36,10 @@ enum Profile {
     #[serde(rename = "en-a0/1")]
     Round {
         round: delivery::step::quarantine::review::round::Round,
+    },
+    #[serde(rename = "en-a0-continue/2")]
+    Continue {
+        continuation: sync_continue::Request,
     },
     #[serde(rename = "en-control/1")]
     Control {
@@ -73,6 +78,10 @@ impl Profile {
             Self::Delivery { registration } => registration.scope(),
             Self::Control { control } => control.scope(),
             Self::Round { round } => round.scope(),
+            Self::Continue { continuation } => {
+                sync_continue::validate_request(continuation)?;
+                Ok("en-a0-continue/2")
+            }
             Self::Step { policy } => policy.scope(),
             Self::Prefix {
                 python,
@@ -150,7 +159,10 @@ pub(super) fn command(
         match &cfg {
             Profile::Delivery { registration } => registration.local_identity(d)?,
             Profile::Step { policy } => policy.identity(d)?,
-            Profile::Control { .. } | Profile::Prefix { .. } | Profile::Round { .. } => {}
+            Profile::Control { .. }
+            | Profile::Prefix { .. }
+            | Profile::Round { .. }
+            | Profile::Continue { .. } => {}
         }
     }
     let pin = lab::digest(raw);
@@ -166,6 +178,14 @@ pub(super) fn command(
         return Ok(());
     }
     if mode == "--engine-status" && args.is_empty() {
+        if let Profile::Continue { continuation } = &cfg {
+            println!(
+                "{}",
+                json!({"generation":session.generation.to_string(),"expires":session.expires,
+                    "scope":scope,"round":continuation.round})
+            );
+            return Ok(());
+        }
         println!(
             "{}",
             json!({"generation":session.generation,"expires":session.expires,"scope":scope})
@@ -183,6 +203,23 @@ pub(super) fn command(
                 return Err(invalid());
             }
             return round.run(path, d, &pin, session, mode);
+        }
+        Profile::Continue { continuation } => {
+            if mode != "--engine-inspect" || !args.is_empty() {
+                return Err(invalid());
+            }
+            let host = lab::checkpoint_store(path, &pin, scope, session.generation)?;
+            let signer = lab::digest(&required(d, "leaf.der")?);
+            let accepted = delivery::accepted::read(&host, &signer, &continuation.cohort)?;
+            let decision =
+                sync_continue::admit(&continuation, &accepted, delivery::now()?, session.expires)?;
+            if required(d, "engine02.json")? != raw
+                || lab::check(path, &pin, scope, false)?.generation != session.generation
+            {
+                return Err(invalid());
+            }
+            println!("{}", serde_json::to_string(&decision)?);
+            return Ok(());
         }
         Profile::Control { control } if args.is_empty() => {
             return control.run(path, d, pin, session, mode);

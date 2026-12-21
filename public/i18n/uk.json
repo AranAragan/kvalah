@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "Укажіть абсолютний шлях до виконуваного файлу Native Storage.",
+  "desktop.nativeRuntimeMissing": "Виконуваний файл Native Storage не знайдено.",
+  "desktop.nativeRuntimeDenied": "Немає доступу до виконуваного файлу Native Storage.",
+  "srv.windowsArtifactLaunch": "Запуск Windows EXE можна перевірити лише у Windows.",
   "history.building": "Готуємо історію розмов…",
   "history.failed": "Не вдалося створити каталог історії. Наявні розмови збережено.",
   "history.recordBudget": "Розмова перевищує обмеження пам’яті для цієї операції.",

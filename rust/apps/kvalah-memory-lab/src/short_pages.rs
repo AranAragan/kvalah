@@ -48,6 +48,12 @@ impl Selection {
         }
     }
 
+    /// Pinned source index, page digest and fragment count for one ordinal.
+    pub fn source_page(self, ordinal: usize) -> io::Result<(usize, &'static str, usize)> {
+        let source_index = *self.indices().get(ordinal).ok_or_else(bad)?;
+        Ok((source_index, PAGES[source_index], COUNTS[source_index]))
+    }
+
     pub fn authorize(self, frozen: &[u8], selected: &[u8], bank: &[u8]) -> io::Result<Plan> {
         check(hash(frozen) == parse_id(FROZEN_ROWS)?)?;
         let source: Vec<Value> = serde_json::from_slice(frozen)?;
@@ -255,6 +261,11 @@ mod tests {
             Selection::parse("score-short-four", 3).unwrap().indices(),
             &[1, 2, 3]
         );
+        assert_eq!(Selection::ScoreShort.source_page(0).unwrap().0, 0);
+        assert_eq!(Selection::ScoreShort.source_page(0).unwrap().2, 7);
+        assert!(Selection::ScoreShort.source_page(1).is_err());
+        assert_eq!(Selection::ScoreShortFour.source_page(2).unwrap().0, 3);
+        assert_eq!(Selection::ScoreShortFour.source_page(1).unwrap().2, 7);
         assert!(Selection::ScoreShortFour.rows(br#"[{}, {}, {}]"#).is_err());
     }
 

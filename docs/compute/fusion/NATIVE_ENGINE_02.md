@@ -140,7 +140,15 @@ origin within this trust domain. It cannot attest remote hardware or prevent a
 privileged peer from copying hidden states. See the private evidence for the
 exact code revisions and physical coverage.
 
-### Interrupted weight bodies
+### Synchronous continuation from an accepted checkpoint
+
+A0 `en-a0/1` still requires `parent` to be the SHA-256 of the zero buffer of the pinned FP32 parameter, not merely a digest of the same length. That first-step check is unchanged.
+
+`en-a0-continue/2` inspects an assignment for exactly the next synchronous round. The configuration is pinned before issue, and the authority chooses the independent consent generation. The Coordinator archives its verified A0 seal in the local authority. Inspect reopens that seal and checks its signature, child digest, checkpoint digest, cohort and participant against the request. The assignment has its own live deadline of at most 120 seconds within the active consent window. Inspect checks any requested Adam moment digests against accepted state for that participant. The current A0 aggregate carries no accepted moments. Inspect reports the decision without applying the update, mixing moments or dispatching a GPU.
+
+`--engine-inspect` prints the admission with `apply: false` and `gpu_dispatched: false`. `--engine-deliver` on this contract returns an error and does not dispatch. Delivery of weights still does not authorize training. A physical continuation needs a later window and the same Governor, consent and fencing checks as A0.
+
+## Interrupted weight bodies
 
 The v2.1 supervisor can spend one of the existing nine attempts on a
 transport interruption inside a non-final weight part after the two planned

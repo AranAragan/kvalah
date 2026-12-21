@@ -8,6 +8,42 @@ import {mockModel,startApp,tempDir} from './helpers.mjs';
 const call=(name,args)=>({function:{name,arguments:args}});
 const hasGit=(()=>{try{execFileSync('git',['--version']);return true;}catch{return false;}})();
 
+test('verify_project rejects EXE launch on POSIX before executing the build', {skip:process.platform==='win32'},async()=>{
+  const root=await tempDir(),data=path.join(root,'data'),workspace=path.join(root,'workspace');
+  await fs.mkdir(workspace);
+  await fs.writeFile(path.join(workspace,'build.mjs'),"import fs from 'node:fs'; fs.writeFileSync('built.exe','MZfixture');");
+  const command="'"+process.execPath.replaceAll("'","'\\''")+"' build.mjs";
+  const steps=[
+    {tool_calls:[call('update_plan',{steps:[{title:'Build the fixture'}],note:''})]},
+    {tool_calls:[call('verify_project',{command,artifacts:[{path:'built.exe',kind:'exe'}],launchArtifact:'built.exe'})]},
+    {content:'First check complete.'},
+    {tool_calls:[call('verify_project',{command,artifacts:[{path:'built.exe',kind:'exe'}]})]},
+    {content:'Build check complete.'},
+  ];
+  const model=await mockModel(async(_url,_body,index)=>steps[index]||{content:'done'});
+  let app;
+  try{
+    app=await startApp({modelUrl:model.url,data,workspace});
+    await app.api('/api/settings',{workspace,language:'en',approvalMode:'full'});
+    const chat=(await app.api('/api/chats',{})).body;
+    assert.equal((await app.api('/api/project/open',{chatId:chat.id,path:workspace})).status,200);
+    const approveBuild=async(event,api)=>{
+      if(event.type==='approval'){
+        assert.equal(event.name,'run_shell');
+        assert.equal(event.args.command,command);
+        await api('/api/approve',{id:event.id,runId:event.runId,allowed:true,always:false});
+      }
+    };
+    const first=await app.turn({chatId:chat.id,text:'Build and launch the fixture',model:'mock:latest',agent:true},approveBuild);
+    const rejected=first.find(event=>event.type==='tool_result'&&event.result?.error);
+    assert.match(rejected?.result.error??'',/Windows EXE.*Windows/);
+    await assert.rejects(fs.access(path.join(workspace,'built.exe')));
+    const second=await app.turn({chatId:chat.id,text:'Run the build check',model:'mock:latest',agent:true},approveBuild);
+    assert.ok(second.some(event=>event.type==='tool_result'&&event.result?.passed===true&&event.result.launched===false));
+    assert.equal(await fs.readFile(path.join(workspace,'built.exe'),'utf8'),'MZfixture');
+  }finally{await app?.stop();await model.close();}
+});
+
 test('agent turn end-to-end on an opened existing repository (Ollama, native + text tool calls)',async()=>{
   const root=await tempDir(),data=path.join(root,'data'),workspace=path.join(root,'ws'),repo=path.join(root,'repo');
   await fs.mkdir(workspace,{recursive:true});await fs.mkdir(repo);

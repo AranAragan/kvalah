@@ -1145,6 +1145,7 @@ dependencies = [
  "kvalah-storage",
  "kvalah-transport",
  "kvalah-worker",
+ "libc",
  "lopdf",
  "quick-xml",
  "regex",
@@ -1221,6 +1222,7 @@ dependencies = [
 name = "kvalah-memory-lab"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "kvalah-transport",
  "ring",
  "serde",

@@ -10,6 +10,7 @@ import {safePath,validateCall} from './core.mjs';
 import {extractAttachment} from './extract.mjs';
 import {accessPath,contains} from './permissions.mjs';
 import {commandPolicy,prepareCommand,isReadOnlyCommand,APPROVAL_MODES} from './command-policy.mjs';
+import {runShell} from './shell-runner.mjs';
 import {createProject,compactMessages,predictTokens,repeatBlocked,rememberResult,estimate} from './agent-state.mjs';
 import {taskFor,saveWorkflow,inspectProject,updatePlan,writeFile,editFile,appendFile,applyPatch,undoChange,inspectArtifacts,finishTask,dirty,assertReadyToEdit,hash,sourceSnapshot,applicableRules,rulesBase} from './workflow.mjs';
 import {parseTextToolCalls,normalizeName,normalizeArgs,textToolPrompt,toolCallSchema,toTextProtocol} from './toolcalls.mjs';
@@ -255,33 +256,10 @@ function askApproval(run,send,name,args){
     send('approval',{id,runId:run.id,name,args});
   });
 }
-function runShell(command,cwd,run,send,timeoutSeconds=300){
-  return new Promise((resolve,reject)=>{
-    let child;
-    if(process.platform==='win32'){
-      const encoded=Buffer.from('[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n$ErrorActionPreference="Stop"\n$global:LASTEXITCODE=0\n'+command+'\nif($LASTEXITCODE -ne 0){exit $LASTEXITCODE}','utf16le').toString('base64');
-      child=spawn('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-OutputFormat','Text','-EncodedCommand',encoded],{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']});
-    }else child=spawn('/bin/sh',['-c',command],{cwd,stdio:['ignore','pipe','pipe'],detached:true});
-    run.child=child;let output='',settled=false,bytes=0,forced=null,killTimer=null;
-    function terminate(reason){
-      if(forced)return;
-      forced=reason;
-      if(process.platform==='win32'&&child.pid){const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.on('error',()=>child.kill());killer.on('close',code=>{if(code!==0)child.kill();});}
-      else{try{process.kill(-child.pid,'SIGTERM');}catch{child.kill('SIGTERM');}}
-      killTimer=setTimeout(()=>{child.kill();child.stdout.destroy();child.stderr.destroy();finish(null,null);},3000);
-    }
-    const timeout=setTimeout(()=>terminate('Превышено время команды: '+timeoutSeconds+' секунд. Сборка не считается завершённой.'),timeoutSeconds*1000);
-    const abort=()=>terminate('Команда остановлена пользователем');
-    run.controller.signal.addEventListener('abort',abort,{once:true});
-    function capture(chunk,kind){const text=chunk.toString('utf8');bytes+=chunk.length;if(bytes<200000){output+=text;send('terminal',{kind,text});}else if(!forced)terminate('Вывод превысил 200 КБ');}
-    child.stdout.on('data',c=>capture(c,'stdout'));child.stderr.on('data',c=>capture(c,'stderr'));
-    function finish(error,code){if(settled)return;settled=true;clearTimeout(timeout);clearTimeout(killTimer);run.controller.signal.removeEventListener('abort',abort);run.child=null;if(error)reject(error);else resolve({exitCode:code,output:output.slice(-40000),error:forced});}
-    child.on('error',e=>finish(e));child.on('close',code=>finish(null,code));
-  });
-}
 async function verifyProject(args,run,send,permit,denied){
   const root=run.conf.workspace;
   assertReadyToEdit(run.chat);
+  if(args.launchArtifact&&process.platform!=='win32')throw Error(tr('srv.windowsArtifactLaunch'));
   if(isReadOnlyCommand(prepareCommand(args.command)))throw Error('A version/location check or read-only command is not a test or build.');
   const result=await execute({function:{name:'run_shell',arguments:{command:args.command,cwd:root,timeoutSeconds:900}}},run,send);
   if(result.denied)return result;

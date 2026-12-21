@@ -1,4 +1,8 @@
 {
+  "desktop.nativeRuntimeUnconfigured": "请指定 Native Storage 可执行文件的绝对路径。",
+  "desktop.nativeRuntimeMissing": "未找到 Native Storage 可执行文件。",
+  "desktop.nativeRuntimeDenied": "无法访问 Native Storage 可执行文件。",
+  "srv.windowsArtifactLaunch": "仅可在 Windows 上验证 Windows EXE 的启动。",
   "history.building": "正在准备对话历史记录…",
   "history.failed": "无法为历史记录创建索引。现有对话已保留。",
   "history.recordBudget": "此对话超出了该操作的内存限制。",

@@ -2,7 +2,7 @@
 //! A reviewed diagnostic has no round identifier and cannot become an update.
 use super::*;
 
-const COMMIT: &str = "kvalah.en.a0-checkpoint/1";
+const COMMIT: &str = kvalah_coordinator::paired::engine01::sync_continue::FIRST;
 const SEALED: &str = "checkpoint.json";
 
 #[derive(Deserialize)]
@@ -73,7 +73,11 @@ impl Round {
                 && hex(&self.binary, 64)
                 && hex(&self.signer, 64)
                 && hex(&self.nonce, 64)
-                && self.parent == lab::digest(&vec![0; BYTES]),
+                && self.parent == lab::digest(&vec![0; BYTES])
+                && kvalah_coordinator::paired::engine01::sync_continue::require_first_parent(
+                    &self.parent,
+                )
+                .is_ok(),
         )?;
         for (i, r) in self.roles.iter().enumerate() {
             check(
@@ -385,6 +389,14 @@ impl Round {
                 && bytes64(&stored["weights"])? == child
                 && stored["child"] == digest,
         )?;
+        // An inspect can verify an existing acceptance. It never creates one.
+        let host = lab::checkpoint_store(path, id, self.scope()?, session.generation)?;
+        if mode == "--engine-deliver" {
+            self.live(path, d, id, session.generation, until, &parts)?;
+            accepted::publish(&host, &key, id, &raw)?;
+        } else {
+            check(accepted::read(&host, &key, id)?.checkpoint == lab::digest(&raw))?;
+        }
         println!(
             "{}",
             json!({"cohort":id,"parent":self.parent,"child":digest,
