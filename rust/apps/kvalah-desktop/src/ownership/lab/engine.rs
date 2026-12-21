@@ -78,6 +78,15 @@ pub(crate) struct Session {
 /// Stop needs proof of local ownership and the same exact target. Expiry and
 /// revocation only remove the right to compute, export or dispatch.
 pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::Result<Session> {
+    bound_session(path, config, scope, stop).map(|(_, session)| session)
+}
+
+fn bound_session(
+    path: &Path,
+    config: &str,
+    scope: &str,
+    stop: bool,
+) -> io::Result<(super::Directory, Session)> {
     let (profile, host, binding) = roots(path, cfg!(feature = "lab-engine"))?;
     let p: Consent = serde_json::from_slice(&read(&profile, SESSION, 2048)?)?;
     if p.version != 2
@@ -97,10 +106,29 @@ pub(crate) fn check(path: &Path, config: &str, scope: &str, stop: bool) -> io::R
             return Err(denied());
         }
     }
-    Ok(Session {
-        generation: p.generation,
-        expires: p.expires,
-    })
+    Ok((
+        host,
+        Session {
+            generation: p.generation,
+            expires: p.expires,
+        },
+    ))
+}
+
+pub(crate) fn checkpoint_store(
+    path: &Path,
+    config: &str,
+    scope: &str,
+    generation: u64,
+) -> io::Result<super::Directory> {
+    if !matches!(scope, "en-a0-commit/1" | "en-a0-continue/2") {
+        return Err(denied());
+    }
+    let (host, session) = bound_session(path, config, scope, false)?;
+    if session.generation != generation {
+        return Err(denied());
+    }
+    Ok(host)
 }
 
 /// Exactly one process can pace outgoing delivery. Its two scoped peers

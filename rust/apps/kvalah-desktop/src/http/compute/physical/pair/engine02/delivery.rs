@@ -1,6 +1,7 @@
 //! Pull-only transfer in an operator-bound Pair session. The source and cache
 //! are separate directory capabilities. No file name ever arrives from a peer.
 use super::*;
+pub(super) mod accepted;
 mod observation;
 mod reconcile;
 mod renewal;
@@ -66,7 +67,7 @@ fn finite_fp16(raw: &[u8]) -> bool {
             .iter()
             .all(|pair| u16::from_le_bytes(*pair) & 0x7c00 != 0x7c00)
 }
-fn now() -> io::Result<u64> {
+pub(super) fn now() -> io::Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| invalid())?

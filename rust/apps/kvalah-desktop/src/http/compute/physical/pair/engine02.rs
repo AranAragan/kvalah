@@ -37,7 +37,7 @@ enum Profile {
     Round {
         round: delivery::step::quarantine::review::round::Round,
     },
-    #[serde(rename = "en-a0-continue/1")]
+    #[serde(rename = "en-a0-continue/2")]
     Continue {
         continuation: sync_continue::Request,
     },
@@ -79,8 +79,8 @@ impl Profile {
             Self::Control { control } => control.scope(),
             Self::Round { round } => round.scope(),
             Self::Continue { continuation } => {
-                sync_continue::admit(continuation)?;
-                Ok("en-a0-continue/1")
+                sync_continue::validate_request(continuation)?;
+                Ok("en-a0-continue/2")
             }
             Self::Step { policy } => policy.scope(),
             Self::Prefix {
@@ -178,6 +178,14 @@ pub(super) fn command(
         return Ok(());
     }
     if mode == "--engine-status" && args.is_empty() {
+        if let Profile::Continue { continuation } = &cfg {
+            println!(
+                "{}",
+                json!({"generation":session.generation.to_string(),"expires":session.expires,
+                    "scope":scope,"round":continuation.round})
+            );
+            return Ok(());
+        }
         println!(
             "{}",
             json!({"generation":session.generation,"expires":session.expires,"scope":scope})
@@ -197,22 +205,21 @@ pub(super) fn command(
             return round.run(path, d, &pin, session, mode);
         }
         Profile::Continue { continuation } => {
-            let decision = sync_continue::admit(&continuation)?;
-            if decision.apply
-                || decision.gpu_dispatched
-                || decision.moments_mixed
-                || continuation.generation != session.generation
-                || continuation.expires > session.expires
+            if mode != "--engine-inspect" || !args.is_empty() {
+                return Err(invalid());
+            }
+            let host = lab::checkpoint_store(path, &pin, scope, session.generation)?;
+            let signer = lab::digest(&required(d, "leaf.der")?);
+            let accepted = delivery::accepted::read(&host, &signer, &continuation.cohort)?;
+            let decision =
+                sync_continue::admit(&continuation, &accepted, delivery::now()?, session.expires)?;
+            if required(d, "engine02.json")? != raw
+                || lab::check(path, &pin, scope, false)?.generation != session.generation
             {
                 return Err(invalid());
             }
-            if mode == "--engine-inspect" && args.is_empty() {
-                println!("{}", serde_json::to_string(&decision)?);
-                return Ok(());
-            }
-            return Err(io::Error::other(
-                "en-a0-continue/1 admits a signed parent and does not dispatch GPU",
-            ));
+            println!("{}", serde_json::to_string(&decision)?);
+            return Ok(());
         }
         Profile::Control { control } if args.is_empty() => {
             return control.run(path, d, pin, session, mode);

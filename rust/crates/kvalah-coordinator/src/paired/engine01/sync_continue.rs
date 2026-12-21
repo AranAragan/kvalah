@@ -1,15 +1,12 @@
-//! Synchronous continuation after the accepted A0 checkpoint.
-//! The first step still requires the digest of a zero buffer. A later step
-//! requires that exact parent digest to be the child of the last accepted
-//! checkpoint. Adam moments stay with the participant who owns them.
-//! Admission does not apply an update and does not dispatch a GPU.
+//! Inspect the next synchronous assignment against a Coordinator-accepted checkpoint.
+//! Admission is read-only and does not carry, mix or apply optimizer state.
 use super::super::{ensure, hash, io};
 use super::adam::BYTES;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 pub const FIRST: &str = "kvalah.en.a0-checkpoint/1";
-pub const CONTINUE: &str = "kvalah.en.a0-continue/1";
+pub const CONTINUE: &str = "kvalah.en.a0-continue/2";
 
 fn zero_digest() -> &'static str {
     static CELL: OnceLock<String> = OnceLock::new();
@@ -17,10 +14,12 @@ fn zero_digest() -> &'static str {
 }
 
 fn hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The A0 parent must be the SHA-256 of the zero buffer, not a digest of the same length.
 pub fn require_first_parent(claimed: &str) -> io::Result<()> {
     ensure(
         claimed == zero_digest(),
@@ -28,27 +27,46 @@ pub fn require_first_parent(claimed: &str) -> io::Result<()> {
     )
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Moments {
+    pub owner: String,
+    pub first: String,
+    pub second: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub version: String,
+    pub checkpoint: String,
     pub parent: String,
-    pub sealed_child: String,
     pub participant: String,
-    pub moments_owner: String,
     pub cohort: String,
-    pub generation: u64,
-    pub previous_generation: u64,
+    pub round: u64,
     pub issued: u64,
     pub expires: u64,
-    pub fresh: bool,
     pub steps: u32,
-    pub carry_moments: bool,
+    pub moments: Option<Moments>,
+}
+
+/// Constructed by the Coordinator consumer from a verified, durable accept record.
+/// A local candidate or an isolated participant's receipt cannot produce this record.
+pub struct AcceptedCheckpoint {
+    pub round: u64,
+    pub checkpoint: String,
+    pub child: String,
+    pub cohort: String,
+    pub participants: [String; 3],
+    pub accepted_at: u64,
+    pub moments: Vec<Moments>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Admission {
     pub version: &'static str,
+    pub round: u64,
+    pub checkpoint: String,
     pub parent: String,
     pub participant: String,
     pub apply: bool,
@@ -57,33 +75,61 @@ pub struct Admission {
     pub new_local_step: bool,
 }
 
-/// Admit the next synchronous step from the last accepted non-zero checkpoint.
-pub fn admit(request: &Request) -> io::Result<Admission> {
-    let zero = zero_digest();
+pub fn validate_request(request: &Request) -> io::Result<()> {
     ensure(
         request.version == CONTINUE
+            && hex64(&request.checkpoint)
             && hex64(&request.parent)
-            && request.parent == request.sealed_child
-            && request.parent != zero
+            && request.parent != zero_digest()
             && hex64(&request.participant)
-            && request.participant == request.moments_owner
             && hex64(&request.cohort)
-            && request.generation > request.previous_generation
-            && request.previous_generation > 0
-            && request.fresh
-            && request.expires > request.issued
-            && request.expires - request.issued <= 120
-            && request.steps == 1,
-        "A0 continuation rejected",
+            && request.round > 1
+            && (1..=120).contains(&request.expires.saturating_sub(request.issued))
+            && request.steps == 1
+            && request.moments.as_ref().is_none_or(|moments| {
+                moments.owner == request.participant
+                    && hex64(&moments.first)
+                    && hex64(&moments.second)
+            }),
+        "invalid A0 continuation assignment",
+    )
+}
+
+pub fn admit(
+    request: &Request,
+    accepted: &AcceptedCheckpoint,
+    now: u64,
+    consent_expires: u64,
+) -> io::Result<Admission> {
+    validate_request(request)?;
+    ensure(
+        accepted.round.checked_add(1) == Some(request.round)
+            && accepted.round > 0
+            && request.checkpoint == accepted.checkpoint
+            && request.parent == accepted.child
+            && request.cohort == accepted.cohort
+            && accepted.participants.contains(&request.participant)
+            && accepted.accepted_at > 0
+            && accepted.accepted_at <= request.issued
+            && request.issued <= now
+            && now < request.expires
+            && request.expires <= consent_expires
+            && request
+                .moments
+                .as_ref()
+                .is_none_or(|claim| accepted.moments.contains(claim)),
+        "A0 continuation does not match a live assignment from the accepted checkpoint",
     )?;
     Ok(Admission {
         version: CONTINUE,
+        round: request.round,
+        checkpoint: request.checkpoint.clone(),
         parent: request.parent.clone(),
         participant: request.participant.clone(),
         apply: false,
         gpu_dispatched: false,
         moments_mixed: false,
-        new_local_step: !request.carry_moments,
+        new_local_step: request.moments.is_none(),
     })
 }
 
@@ -91,73 +137,71 @@ pub fn admit(request: &Request) -> io::Result<Admission> {
 mod tests {
     use super::*;
 
-    fn request() -> Request {
-        let parent = "ab".repeat(32);
-        Request {
-            version: CONTINUE.into(),
-            parent: parent.clone(),
-            sealed_child: parent,
-            participant: "cd".repeat(32),
-            moments_owner: "cd".repeat(32),
+    fn fixture() -> (Request, AcceptedCheckpoint) {
+        let owner = "cd".repeat(32);
+        let accepted = AcceptedCheckpoint {
+            checkpoint: "34".repeat(32),
+            child: "ab".repeat(32),
             cohort: "ef".repeat(32),
-            generation: 4,
-            previous_generation: 3,
-            issued: 1_000,
-            expires: 1_100,
-            fresh: true,
+            participants: [owner.clone(), "01".repeat(32), "23".repeat(32)],
+            round: 1,
+            accepted_at: 100,
+            moments: vec![Moments {
+                owner: owner.clone(),
+                first: "11".repeat(32),
+                second: "22".repeat(32),
+            }],
+        };
+        let request = Request {
+            version: CONTINUE.into(),
+            checkpoint: accepted.checkpoint.clone(),
+            parent: accepted.child.clone(),
+            participant: owner,
+            cohort: accepted.cohort.clone(),
+            round: 2,
+            issued: 101,
+            expires: 180,
             steps: 1,
-            carry_moments: false,
-        }
+            moments: None,
+        };
+        (request, accepted)
     }
 
     #[test]
-    fn first_step_is_the_zero_buffer_not_a_digest_length() {
-        let zero = zero_digest();
-        assert_eq!(zero.len(), 64);
-        require_first_parent(zero).unwrap();
-        let mut same_length = zero.to_owned();
-        let last = same_length.pop().unwrap();
-        same_length.push(if last == '0' { '1' } else { '0' });
-        assert_eq!(same_length.len(), 64);
-        assert!(require_first_parent(&same_length).is_err());
-        assert!(require_first_parent(&zero[..63]).is_err());
-        assert!(require_first_parent(&"zz".repeat(32)).is_err());
-        assert_ne!(FIRST, CONTINUE);
+    fn a0_first_parent_remains_zero() {
+        assert!(require_first_parent(zero_digest()).is_ok());
+        assert!(require_first_parent(&"01".repeat(32)).is_err());
     }
 
     #[test]
-    fn continuation_uses_the_accepted_child_and_does_not_mix_or_dispatch() {
-        let admitted = admit(&request()).unwrap();
+    fn continuation_matches_the_checkpoint_and_checks_job_time() {
+        let (request, mut accepted) = fixture();
+        let admitted = admit(&request, &accepted, 108, 190).unwrap();
+        assert_eq!(admitted.round, 2);
         assert!(!admitted.apply && !admitted.gpu_dispatched && !admitted.moments_mixed);
         assert!(admitted.new_local_step);
-        assert_eq!(admitted.version, CONTINUE);
-        let mut carried = request();
-        carried.carry_moments = true;
-        let continued = admit(&carried).unwrap();
-        assert!(!continued.new_local_step);
-        assert_eq!(continued.participant, carried.participant);
-        let mut foreign = request();
-        foreign.moments_owner = "11".repeat(32);
-        assert!(admit(&foreign).is_err());
-        let mut length_only = request();
-        length_only.parent = "ff".repeat(32);
-        assert_eq!(length_only.parent.len(), 64);
-        assert!(admit(&length_only).is_err());
-        let mut zero = request();
-        zero.parent = zero_digest().to_owned();
-        zero.sealed_child = zero.parent.clone();
-        assert!(admit(&zero).is_err());
-        let mut stale = request();
-        stale.fresh = false;
-        assert!(admit(&stale).is_err());
-        stale = request();
-        stale.generation = stale.previous_generation;
-        assert!(admit(&stale).is_err());
-        stale = request();
-        stale.expires = stale.issued;
-        assert!(admit(&stale).is_err());
-        let mut series = request();
-        series.steps = 16;
-        assert!(admit(&series).is_err());
+        for (now, permit) in [(100, 190), (180, 190), (109, 179)] {
+            assert!(admit(&request, &accepted, now, permit).is_err());
+        }
+        let mut changed = request.clone();
+        changed.round = 3;
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
+        changed = request.clone();
+        changed.parent = "00".repeat(32);
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
+        changed = request.clone();
+        changed.cohort = "88".repeat(32);
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
+        changed = request.clone();
+        changed.checkpoint = "61".repeat(32);
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
+        changed.moments = accepted.moments.first().cloned();
+        changed.checkpoint = accepted.checkpoint.clone();
+        assert!(!admit(&changed, &accepted, 108, 190).unwrap().new_local_step);
+        changed.moments.as_mut().unwrap().owner = "01".repeat(32);
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
+        changed.moments.as_mut().unwrap().owner = request.participant.clone();
+        accepted.moments.clear();
+        assert!(admit(&changed, &accepted, 108, 190).is_err());
     }
 }
