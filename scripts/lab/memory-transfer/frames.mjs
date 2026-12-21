@@ -29,6 +29,8 @@ const journal=value=>{
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
 const routePin = process.argv[6];
 let broker, child, done, request, row, session, pk, terminal, primaryError;
+let shortProof, shortGeneration;
+let shortRows = 0;
 let seq = 0;
 let phase = "checking-authority";
 let verifiedTerminal = false;
@@ -99,9 +101,12 @@ try {
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
     }
     if(protectedShort&&seq>0&&!terminal){
-      const proof=JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
-      assertVerifiedCudaUse(proof, readFileSync(join(profile,"consumed"),"utf8"), n, msg.payload.data.data);
+      shortProof ??= JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
+      shortGeneration ??= readFileSync(join(profile,"consumed"),"utf8");
+      assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data);
+      shortRows+=1;
     }
+    if(protectedShort&&terminal)check(shortRows===n,"incomplete short rows");
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){
       request=process.hrtime.bigint();
@@ -121,6 +126,7 @@ try {
   check(native.code===0 && native.signal===null && !native.spawnFailed &&
     terminal?.frozen===true && existsSync(join(profile,"terminal")),"unconfirmed");
   check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
+  if(protectedShort)check(readFileSync(join(profile,"terminal"),"utf8")===shortGeneration,"short terminal generation");
   verifiedTerminal = true;
   phase = "closing-peers";
   if(broker)await broker.close();

@@ -1,19 +1,25 @@
 // Pure short-run gates. They grant nothing, start nothing, and open no connection.
+import {generation} from "./session-readiness.mjs";
+
 export const ONE_INPUT = "2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5";
 export const PAGE0 = "00e7ac728409662ce156f993926561321b4a190b2d4040db94cd2af1e91b082a";
 export const LAUNCHER_DENIAL = "isolated_distributed_launcher_unavailable";
 const ROLES = ["msi", "rog", "mac", "s21"];
 const hex64 = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const generation = value => typeof value === "string" && /^[1-9][0-9]*$/.test(value);
-
-export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, record) {
-  if (!(proof?.broker === true && proof.generation === consumedGeneration && proof.pages?.length === rowCount)) {
+export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordinal, record) {
+  if (!(generation(consumedGeneration) && proof?.broker === true && proof.generation === consumedGeneration &&
+    Array.isArray(proof.pages) && proof.pages.length === rowCount && (rowCount === 1 || rowCount === 3) &&
+    Number.isInteger(ordinal) && ordinal >= 0 && ordinal < rowCount)) {
     throw Error("verified short CUDA page usage");
   }
-  const page = proof.pages[record?.row];
+  const page = proof.pages[ordinal];
+  const sourceIndex = rowCount === 1 ? 0 : ordinal + 1;
   const logits = record?.logits;
-  if (!(page && page.i === record.row && page.source_index === record.source_index && page.row === record.row_hash &&
-    page.row_digest === record.digest && page.bytes === record.read_bytes && record.hits * 3072 === page.bytes &&
+  if (!(page && record?.row === ordinal && page.i === ordinal &&
+    page.source_index === sourceIndex && record.source_index === sourceIndex &&
+    hex64(page.row) && page.row === record.row_hash && hex64(page.row_digest) && page.row_digest === record.digest &&
+    Number.isSafeInteger(page.bytes) && page.bytes > 0 && page.bytes % 3072 === 0 &&
+    page.bytes === record.read_bytes && record.hits === page.bytes / 3072 &&
     record.page_tensor_device === "cuda:0" && record.compute_device === "cuda:0" &&
     Array.isArray(logits) && logits.length === 4 && logits.every(Number.isFinite))) {
     throw Error("verified short CUDA page usage");

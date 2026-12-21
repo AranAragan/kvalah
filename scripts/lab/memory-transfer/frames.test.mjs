@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
+import {createHash} from "node:crypto";
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import test from "node:test";
+import {fileURLToPath} from "node:url";
+import {ONE_INPUT, PAGE0} from "./short-transition.mjs";
+
+const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+const frames = fileURLToPath(new URL("./frames.mjs", import.meta.url));
+const binary = sha(readFileSync(process.execPath));
+const generation = "18446744073709551614";
+
+const fixture = `
+const {readFileSync, writeFileSync} = require("node:fs");
+const {join} = require("node:path");
+const {generateKeyPairSync, sign} = require("node:crypto");
+const {createInterface} = require("node:readline");
+if (process.argv[2] !== "--memory-short-run") process.exit(2);
+const read = name => readFileSync(join(__dirname, name), "utf8");
+const input = JSON.parse(read("fixture.json"));
+const {publicKey, privateKey} = generateKeyPairSync("ed25519");
+const key = publicKey.export({format:"der", type:"spki"}).subarray(-32).toString("base64");
+writeFileSync(join(__dirname, "consumed"), input.generation, {flag:"wx"});
+function emit(seq, data, terminal = null) {
+  const content = JSON.stringify({
+    session: seq === input.badSessionAt ? "different-session" : "fixture-session",
+    budget:{gpu_target_pct:25,cpu_target_pct:25,daily_hours:1,memory_floor:1,ram_floor:1,wall_ms:1000},
+    free_bytes:2,ram_available:2,
+    payload:{seq,role:"evaluate",data:{data,terminal}},
+  });
+  const payload = Buffer.from(input.infiniteAt === seq ? content.replace('"infinite"', "1e309") : content);
+  const signature = sign(null,payload,privateKey);
+  if (seq === input.badSignatureAt) signature[0] ^= 1;
+  console.log(JSON.stringify({key,receipt:payload.toString("base64"),signature:signature.toString("base64")}));
+}
+emit(0, {container:true});
+const controls = createInterface({input:process.stdin,crlfDelay:Infinity});
+controls.on("line", line => {
+  const {seq, op} = JSON.parse(line);
+  if (op === "close") {
+    writeFileSync(join(__dirname,"terminal"),input.generation,{flag:"wx"});
+  } else if (seq <= input.rows.length) {
+    emit(seq,input.rows[seq-1]);
+  } else if (input.eof) {
+    controls.close();
+    process.stdin.destroy();
+  } else {
+    emit(seq, null, {frozen:true});
+  }
+});
+`;
+
+function trial(t, {order = [0, 1, 2], ...options} = {}) {
+  const profile = mkdtempSync(join(tmpdir(), "kvalah-frame-test-"));
+  t.after(() => rmSync(profile, {recursive:true, force:true, maxRetries:3}));
+  const route = '{"fixture":"route"}';
+  const routePin = sha(route);
+  const config = JSON.stringify({packet:{mode:"score-short-four",n:3},route_sha256:routePin});
+  const pages = [96, 7, 18].map((count,i)=>({
+    i,source_index:i+1,row:sha("row"+i),row_digest:sha("page"+i),bytes:count*3072,
+  }));
+  const rows = order.map(i=>{
+    const p = pages[i];
+    return {row:i,source_index:p.source_index,row_hash:p.row,digest:p.row_digest,read_bytes:p.bytes,
+      hits:p.bytes/3072,page_tensor_device:"cuda:0",compute_device:"cuda:0",logits:[0,1,-1,0.25],
+      ...options.replaceAt?.[i]};
+  });
+  const broker = "ad".repeat(32);
+  for(const [name,value] of Object.entries({
+    "memory.json":config,"route.json":route,"package.json":'{"main":"fixture.cjs"}',"fixture.cjs":fixture,
+    "short-pages.json":JSON.stringify({broker:true,generation:options.proofGeneration??generation,pages}),
+    "fixture.json":JSON.stringify({generation,rows,badSignatureAt:options.badSignatureAt,
+      badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof}),
+    "one-receipt.json":JSON.stringify({schema:1,generation:"7",profile:broker,identity:broker,
+      route:routePin,input:ONE_INPUT,page_digest:PAGE0,logits:4,fresh:true}),
+    "s21-readiness.json":JSON.stringify({schema:1,identity:broker,identity_matches:true,
+      artifact_present:true,contract_compatible:true,screen_observed:true}),
+  })) writeFileSync(join(profile,name),value);
+  const native = spawnSync(process.execPath,[frames,process.execPath,profile,binary,sha(config),routePin],{
+    encoding:"utf8",timeout:15000,windowsHide:true,
+  });
+  assert.ifError(native.error);
+  return native;
+}
+
+test("signed frame driver accepts exactly three pages in their sealed order",t=>{
+  const native=trial(t);
+  assert.equal(native.status,0,native.stderr);
+  assert.equal(JSON.parse(native.stdout).seq,5);
+});
+
+for(const [label,options,reason] of [
+  ["duplicate rows",{order:[0,0,0]},/verified short CUDA page usage/],
+  ["reversed rows",{order:[2,1,0]},/verified short CUDA page usage/],
+  ["permuted rows",{order:[0,2,1]},/verified short CUDA page usage/],
+  ["early terminal",{order:[0,1]},/unexpected terminal/],
+  ["missing terminal",{order:[0,1,2],eof:true},/unconfirmed/],
+  ["extra row",{order:[0,1,2,0]},/unexpected terminal/],
+  ["wrong source index",{replaceAt:{1:{source_index:1}}},/verified short CUDA page usage/],
+  ["wrong digest",{replaceAt:{1:{digest:"0".repeat(64)}}},/verified short CUDA page usage/],
+  ["wrong row hash",{replaceAt:{1:{row_hash:"1".repeat(64)}}},/verified short CUDA page usage/],
+  ["wrong byte count",{replaceAt:{1:{read_bytes:0}}},/verified short CUDA page usage/],
+  ["wrong fragment count",{replaceAt:{1:{hits:1}}},/verified short CUDA page usage/],
+  ["nonfinite logits",{replaceAt:{1:{logits:[null,1,2,3]}}},/verified short CUDA page usage/],
+  ["overflowing JSON score",{replaceAt:{1:{logits:["infinite",1,2,3]}},infiniteAt:2},/verified short CUDA page usage/],
+  ["wrong device",{replaceAt:{1:{compute_device:"cpu"}}},/verified short CUDA page usage/],
+  ["foreign generation",{proofGeneration:"8"},/verified short CUDA page usage/],
+  ["foreign session",{badSessionAt:2},/out of order/],
+  ["invalid frame signature",{badSignatureAt:2},/signature/],
+]){
+  test("signed frame driver rejects "+label,t=>{
+    const native=trial(t,options);
+    assert.notEqual(native.status,0,native.stdout);
+    assert.match(native.stderr,reason);
+  });
+}

@@ -21,21 +21,21 @@ const ready = {
 };
 const proof = {
   broker: true, generation: "7", pages: [{
-    i: 0, source_index: 0, row: "row", row_digest: PAGE0, bytes: 21504,
+    i: 0, source_index: 0, row: ONE_INPUT, row_digest: PAGE0, bytes: 21504,
   }],
 };
 const record = {
-  row: 0, source_index: 0, row_hash: "row", digest: PAGE0, read_bytes: 21504, hits: 7,
+  row: 0, source_index: 0, row_hash: ONE_INPUT, digest: PAGE0, read_bytes: 21504, hits: 7,
   page_tensor_device: "cuda:0", compute_device: "cuda:0", logits: [0, 1, -1, 0.25],
 };
 
 test("cuda use must name the sealed page on cuda:0", () => {
-  assertVerifiedCudaUse(proof, "7", 1, record);
-  assert.throws(() => assertVerifiedCudaUse(proof, "7", 1, {...record, digest: "ff".repeat(32)}),
+  assertVerifiedCudaUse(proof, "7", 1, 0, record);
+  assert.throws(() => assertVerifiedCudaUse(proof, "7", 1, 0, {...record, digest: "ff".repeat(32)}),
     /verified short CUDA page usage/);
-  assert.throws(() => assertVerifiedCudaUse(proof, "7", 1, {...record, page_tensor_device: "cpu"}),
+  assert.throws(() => assertVerifiedCudaUse(proof, "7", 1, 0, {...record, page_tensor_device: "cpu"}),
     /verified short CUDA page usage/);
-  assert.throws(() => assertVerifiedCudaUse(proof, "8", 1, record), /verified short CUDA page usage/);
+  assert.throws(() => assertVerifiedCudaUse(proof, "8", 1, 0, record), /verified short CUDA page usage/);
 });
 
 test("four waits for a verified one receipt and does not repeat it", () => {
