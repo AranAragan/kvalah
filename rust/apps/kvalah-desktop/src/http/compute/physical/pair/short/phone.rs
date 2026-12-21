@@ -4,6 +4,12 @@ use std::net::{SocketAddrV4, TcpStream};
 
 const PACKAGE: &str = "lab.kvalah.mt01";
 const MAX_OUTPUT: u64 = 256 * 1024;
+// The display service includes OEM history unrelated to display power. Keep all
+// controller headers and fields used by the parser, including conflicting ones.
+const DISPLAY_POWER_QUERY: &str = concat!(
+    "set -o pipefail; dumpsys display | grep -E ",
+    "'Display Power Controller:|^[[:space:]]*m(DisplayId|ScreenState)='"
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,7 +249,7 @@ pub(super) fn observe(
     let trust = shell(&["dumpsys", "trust"])?;
     let keyguard = shell(&["dumpsys", "window", "policy"])?;
     let power = shell(&["dumpsys", "power"])?;
-    let display = shell(&["dumpsys", "display"])?;
+    let display = shell(&[DISPLAY_POWER_QUERY])?;
     ensure(
         unlocked(&power, &display, &keyguard, &trust),
         "S21 display or keyguard state is locked or unknown",
@@ -307,5 +313,21 @@ mod tests {
             "showing=false\n",
             current
         ));
+    }
+
+    #[test]
+    fn compact_display_observation_keeps_controller_boundaries() {
+        let primary = "Display Power Controller:\n  mDisplayId=0\n   mScreenState=ON\n";
+        let secondary = "Display Power Controller:\n  mDisplayId=1\n   mScreenState=OFF\n";
+        assert!(default_display_on(&format!("{primary}{secondary}")));
+        assert!(!default_display_on(&format!(
+            "{secondary}{primary}{primary}"
+        )));
+        assert!(!default_display_on(&format!(
+            "{primary}   mScreenState=DOZE\n{secondary}"
+        )));
+        assert!(!default_display_on(&format!(
+            "{secondary}   mScreenState=ON\n"
+        )));
     }
 }
