@@ -52,6 +52,8 @@ struct Startup {
     replica: Option<Replica>,
     network: Option<PrivateLan>,
     loopback_rate_bps: Option<u64>,
+    #[serde(default)]
+    loopback_fixed_rate: bool,
     bind_ip: Option<Ipv4Addr>,
 }
 
@@ -655,7 +657,12 @@ async fn run() -> Result<()> {
                 "fixture rate requires loopback",
             ));
         }
-        let traffic = TrafficController::new(rate, Pacing::Adaptive)
+        let pacing = if startup.loopback_fixed_rate {
+            Pacing::Fixed
+        } else {
+            Pacing::Adaptive
+        };
+        let traffic = TrafficController::new(rate, pacing)
             .map_err(|_| error(ErrorCode::InvalidSchema, "invalid fixture rate"))?;
         server.with_traffic(traffic)
     } else {
