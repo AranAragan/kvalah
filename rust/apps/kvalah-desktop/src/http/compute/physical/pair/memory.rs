@@ -820,6 +820,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     check(lab::digest(&fs::read(&python)?) == PYTHON)?;
     let guard = monitor.memory_guard.as_ref().ok_or_else(invalid)?;
     check(runtime_pin(&plan.runtime, guard)? == RUNTIME)?;
+    if protected {
+        // The short pages are sealed. Re-observe before taking the GPU owner
+        // without reading fragments again or moving the admission deadline.
+        super::super::check_gpu_before_owner(deadline, || {
+            monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+            monitor.sample()?;
+            monitor.memory_guard.as_ref().ok_or_else(invalid)?()
+        })?;
+    }
     monitor.next_share(true)?;
     let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
     let donor = plan.packet.files["model.safetensors"] == DONOR;

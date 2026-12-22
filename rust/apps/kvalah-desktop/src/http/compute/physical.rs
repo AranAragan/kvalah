@@ -153,6 +153,80 @@ fn refresh_nvml_client(profile: &Path, uuid: &str, deadline: Instant) -> io::Res
     }
 }
 
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+fn check_gpu_before_owner(
+    deadline: Instant,
+    mut observe: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    if deadline.saturating_duration_since(Instant::now()) < GPU_SENSOR_WINDOW {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "GPU admission deadline",
+        ));
+    }
+    match observe() {
+        Err(error)
+            if error.kind() == io::ErrorKind::TimedOut
+                && deadline.saturating_duration_since(Instant::now()) >= GPU_SENSOR_WINDOW =>
+        {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "state": "gpu-telemetry-recheck-before-owner",
+                    "detail": error.to_string(),
+                }),
+            );
+            observe()
+        }
+        outcome => outcome,
+    }
+}
+
+#[cfg(all(test, windows, feature = "memory-transfer-lab"))]
+mod gpu_admission_tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_out_gpu_read_gets_at_most_one_fresh_observation() {
+        for last in [Ok(()), Err(io::ErrorKind::TimedOut)] {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut observations = [Err(io::ErrorKind::TimedOut), last].into_iter();
+            let actual = check_gpu_before_owner(deadline, || {
+                observations.next().unwrap().map_err(io::Error::from)
+            });
+            assert_eq!(actual.map_err(|error| error.kind()), last);
+            assert!(observations.next().is_none());
+        }
+    }
+
+    #[test]
+    fn an_invalid_scope_or_insufficient_time_cannot_start_a_fresh_read() {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut observations = 0;
+        assert!(
+            check_gpu_before_owner(deadline, || {
+                observations += 1;
+                Err(io::ErrorKind::TimedOut.into())
+            })
+            .is_err()
+        );
+        assert_eq!(observations, 0);
+
+        let now = Instant::now();
+        let mut observations = [
+            Err(io::ErrorKind::TimedOut),
+            Err(io::ErrorKind::PermissionDenied),
+        ]
+        .into_iter();
+        let error = check_gpu_before_owner(now + Duration::from_secs(6), || {
+            observations.next().unwrap().map_err(io::Error::from)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(observations.next().is_none());
+    }
+}
+
 impl Monitor {
     fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
         Ok(Self {
