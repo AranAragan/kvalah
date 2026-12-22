@@ -793,7 +793,9 @@ pub fn cli() -> io::Result<()> {
             }
         }
     });
-    if worker.is_some() {
+    if let Some(worker) = worker {
+        #[cfg(target_os = "android")]
+        let trace = android_campaign::WireTrace::start()?;
         let store = Store::open("fragments".into())?;
         let [limit] = tail else {
             return Err(bad());
@@ -837,9 +839,20 @@ pub fn cli() -> io::Result<()> {
                 android_transfer_open(&android_stop)
             };
             ready()?;
-            let pair = Pair::open_bounded(
+            #[cfg(target_os = "android")]
+            let pair = Pair::accept_bounded_observed(
                 endpoint,
                 worker,
+                me.cert.clone(),
+                me.key.to_vec(),
+                pin,
+                (&mut ready, Arc::clone(&quota)),
+                &|event| trace.observe(event),
+            )?;
+            #[cfg(not(target_os = "android"))]
+            let pair = Pair::open_bounded(
+                endpoint,
+                Some(worker),
                 false,
                 me.cert.clone(),
                 me.key.to_vec(),
@@ -862,6 +875,12 @@ pub fn cli() -> io::Result<()> {
         println!("{}", json!({"wire_closed":true,"wire_rx":rx,"wire_tx":tx}));
         if android_stop.load(Ordering::Acquire) {
             println!("{}", json!({"native_stop":"local_stop"}));
+        }
+        #[cfg(target_os = "android")]
+        if let Some((grant, _)) = &prepared
+            && trace.finish(grant, maximum, rx, tx, &result).is_err()
+        {
+            println!("{}", json!({"native_wire_receipt_unavailable":true}));
         }
         result
     } else {

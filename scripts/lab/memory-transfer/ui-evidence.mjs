@@ -8,6 +8,24 @@ const ordered = values => values.every((value, index) => finite(value) && (!inde
 const session = value => typeof value === "string" && value.length > 0;
 const p95 = values => values.toSorted((left, right) => left - right)[Math.ceil(values.length * 0.95) - 1];
 
+function fitsScoringInterval(event, span, clockError) {
+  return event.ingress_ms - clockError >= span?.start_ms &&
+    event.render_ms + clockError <= span?.end_ms;
+}
+
+export function scoringCoverage(events, spans, clockError) {
+  if (!finite(clockError) || !Array.isArray(events) || !Array.isArray(spans)) {
+    return null;
+  }
+  const eligible = events.filter(event => ordered([event?.ingress_ms, event?.render_ms]));
+  return {
+    scheduled: events.length,
+    valid_intervals: eligible.length,
+    contained: eligible.filter(event =>
+      spans.some(span => fitsScoringInterval(event, span, clockError))).length,
+  };
+}
+
 // Both clocks must come from the observed window and supervised workload. A
 // software render callback does not attest compositor presentation.
 export function assessUiEvidence(document) {
@@ -17,10 +35,12 @@ export function assessUiEvidence(document) {
     fail("window", "window PID, generation and session are required");
   }
   const work = document?.work;
+  const spans = work?.kernel_intervals;
+  const orderedSpans = Array.isArray(spans) && spans.length > 0 && spans.every((span,index) =>
+    ordered([span?.start_ms,span?.end_ms]) && span.start_ms < span.end_ms &&
+    (index===0 || spans[index-1].end_ms <= span.start_ms));
   if (!pid(work?.pid) || work.pid === document?.window_pid || work.generation !== document?.generation ||
-    work.session !== document?.session || !Array.isArray(work.kernel_intervals) ||
-    work.kernel_intervals.length === 0 || work.kernel_intervals.some(span =>
-      !ordered([span?.start_ms, span?.end_ms]) || span.start_ms === span.end_ms)) {
+    work.session !== document?.session || !orderedSpans) {
     fail("work", "signed scoring intervals for this session are required");
   }
   const observations = Array.isArray(document?.windows) ? document.windows : [];
@@ -38,6 +58,11 @@ export function assessUiEvidence(document) {
       continue;
     }
     previousEnd = observation.start_ms + observation.duration_ms;
+    if (orderedSpans && ((state === "before" || state === "before-repeat")
+      ? previousEnd + observation.clock_error_ms > spans[0].start_ms
+      : state === "after" && observation.start_ms - observation.clock_error_ms < spans.at(-1).end_ms)) {
+      fail(state, "baseline or recovery window overlaps measured scoring");
+    }
     const actions = new Set();
     for (const [index, event] of observation.events.entries()) {
       const field = state + ".events[" + index + "]";
@@ -49,9 +74,8 @@ export function assessUiEvidence(document) {
         fail(field, "input, Dioxus handler, DOM and compositor timing must belong to the same event");
         continue;
       }
-      if (state === "under-load" && (!Array.isArray(work?.kernel_intervals) ||
-        !work.kernel_intervals.some(span => event.ingress_ms - observation.clock_error_ms >= span?.start_ms &&
-          event.render_ms + observation.clock_error_ms <= span?.end_ms))) {
+      if (state === "under-load" && (!orderedSpans ||
+        !spans.some(span => fitsScoringInterval(event, span, observation.clock_error_ms)))) {
         fail(field, "no measured overlap with CUDA scoring");
         continue;
       }
@@ -88,5 +112,12 @@ export function assessUiEvidence(document) {
       if (load[metric] - base[metric] > limits[metric]) fail("p95." + metric, "frozen p95 limit exceeded");
     }
   }
-  return {accepted: problems.length === 0, problems, p95_ms: metrics};
+  const loadWindow = observations.find(row => row?.state === "under-load");
+  return {
+    accepted: problems.length === 0,
+    problems,
+    p95_ms: metrics,
+    under_load_coverage: scoringCoverage(loadWindow?.events, work?.kernel_intervals,
+      loadWindow?.clock_error_ms),
+  };
 }

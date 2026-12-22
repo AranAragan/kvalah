@@ -235,12 +235,7 @@ pub(in super::super) fn require_current(
     let Approved { approval, build } = approved(admission, profile, authority)?;
     let mobile = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
     phone::verify_build(authority, mobile, &build.android_apk, &build.android_native)?;
-    let grants = admission
-        .route
-        .peers
-        .iter()
-        .map(|(&role, peer)| Ok((role, peer.fragment.subject()?)))
-        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    let grants = admission.read_grant_subjects()?;
     let mut planned = 0u64;
     let mut devices = BTreeMap::new();
     for (role, wire) in admission.peer_reservations()? {

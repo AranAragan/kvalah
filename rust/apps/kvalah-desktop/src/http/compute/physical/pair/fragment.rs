@@ -366,21 +366,48 @@ struct Relay {
 
 impl Relay {
     fn start(
-        endpoint: SocketAddrV4,
-        local_ip: Ipv4Addr,
+        plan: &Plan,
+        generation: &str,
         wire: Arc<WireQuota>,
         mut input: std::process::ChildStdin,
         mut output: std::process::ChildStdout,
         start: Start,
     ) -> io::Result<Self> {
-        start.event(&json!({"fragment_tcp_attempt":1}));
-        let address = endpoint.into();
-        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+        let attempt = Instant::now();
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|value| u64::try_from(value.as_millis()).ok());
+        let run = plan.fragment.run();
+        let role = plan.fragment.planned_role();
+        start.event(
+            &json!({"fragment_tcp_attempt":1,"run":run,"generation":generation,
+            "planned_role":role,"at_ms":wall,"expected_source":plan.local_ip}),
+        );
+        let address = plan.endpoint.into();
+        let socket = match TcpStream::connect_timeout(&address, Duration::from_secs(3)) {
+            Ok(socket) => socket,
+            Err(error) => {
+                let (rx, tx) = wire.traffic();
+                start.event(
+                    &json!({"fragment_tcp_failed":true,"run":run,"generation":generation,
+                    "planned_role":role,"elapsed_ms":attempt.elapsed().as_millis(),
+                    "kind":format!("{:?}",error.kind()),"os_error":error.raw_os_error(),
+                    "wire_rx":rx,"wire_tx":tx}),
+                );
+                return Err(error);
+            }
+        };
+        let source = socket.local_addr()?.ip();
+        let source_matches = socket.peer_addr()? == address && source == plan.local_ip;
+        start.event(
+            &json!({"fragment_tcp_connected":source_matches,"run":run,"generation":generation,
+            "planned_role":role,"elapsed_ms":attempt.elapsed().as_millis(),"source":source}),
+        );
         require(
-            socket.peer_addr()? == address && socket.local_addr()?.ip() == local_ip,
+            source_matches,
             "unexpected fragment TCP peer or source interface",
         )?;
-        start.event(&json!({"fragment_tcp_connected":true}));
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         socket.set_write_timeout(Some(Duration::from_millis(200)))?;
@@ -564,8 +591,8 @@ pub(super) fn supervise(
                 check(LabRole::Read)?;
                 let (input, output) = pipes.take().ok_or_else(invalid)?;
                 bridged = Some(Relay::start(
-                    plan.endpoint,
-                    plan.local_ip,
+                    plan,
+                    generation,
                     wire.clone(),
                     input,
                     output,

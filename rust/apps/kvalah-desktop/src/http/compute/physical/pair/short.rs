@@ -301,9 +301,19 @@ impl Admission {
             self.plan.selection.is_campaign(),
             "not the frozen protected campaign",
         )?;
-        Ok(
-            json!({"helper":self.route.broker.helper,"planned_wire_bytes":self.peer_reservations()?}),
-        )
+        Ok(json!({
+            "helper": self.route.broker.helper,
+            "planned_wire_bytes": self.peer_reservations()?,
+            "read_grants": self.read_grant_subjects()?,
+        }))
+    }
+
+    fn read_grant_subjects(&self) -> io::Result<BTreeMap<Role, String>> {
+        self.route
+            .peers
+            .iter()
+            .map(|(&role, peer)| Ok((role, peer.fragment.subject()?)))
+            .collect()
     }
 
     fn peer_reservations(&self) -> io::Result<BTreeMap<Role, u64>> {

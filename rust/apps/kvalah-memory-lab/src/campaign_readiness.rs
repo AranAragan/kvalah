@@ -62,7 +62,11 @@ pub struct MobileStart {
     pub expires_ms: u64,
 }
 
-fn sign_payload(domain: &[u8], payload: &impl Serialize, pin: &str) -> io::Result<Vec<u8>> {
+pub(super) fn sign_payload(
+    domain: &[u8],
+    payload: &impl Serialize,
+    pin: &str,
+) -> io::Result<Vec<u8>> {
     let local = crate::Identity::load(false)?;
     check(hash(&local.cert) == parse_id(pin)?)?;
     let payload = serde_json::to_vec(payload)?;

@@ -4,7 +4,8 @@ import {lstatSync, readFileSync, writeFileSync} from "node:fs";
 import {join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {checkReadiness, sources} from "./full-run-gate.mjs";
-import {checkTranscript} from "./receipts.mjs";
+import {readTrafficTranscript, verifyTrafficEvidence} from "./traffic-evidence.mjs";
+import {isDeepStrictEqual} from "node:util";
 import {peerRoles} from "./session-readiness.mjs";
 import {assessUiEvidence} from "./ui-evidence.mjs";
 
@@ -109,15 +110,8 @@ export function inspectEvidence(directory, run, authority, verifierPin) {
       const pin = sha(raw);
       if (index) check(pin === index.files?.[source], "index digest");
       if (peerRoles.includes(source)) {
-        const path = join(directory,source);
-        const root = lstatSync(path);
-        check(root.isDirectory() && !root.isSymbolicLink(), "fragment directory type");
-        const messages = raw.toString("utf8").trimEnd().split(/\r?\n/).map(JSON.parse);
-        const verified = checkTranscript(messages, run.partnerPins?.[source], path);
-        const readings = messages.slice(1,-1);
-        check(readings.length > 0 && readings.every(row => row.op === "G" && row.status === 1) &&
-          messages.at(-1).id === "0".repeat(64), "expected signed reads and terminal X");
-        transcripts[source] = {...verified, objects:readings.map(row=>row.id)};
+        transcripts[source] = readTrafficTranscript(raw,source,run.partnerPins?.[source],
+          join(directory,source));
       } else {
         documents[source] = source === "protocol" ? {digest:pin} : json(raw);
       }
@@ -137,17 +131,11 @@ export function inspectEvidence(directory, run, authority, verifierPin) {
   });
   record("traffic", () => {
     if (!documents.traffic) return true;
-    const probe = documents.traffic.shared_probe;
-    check(Array.isArray(probe) && probe.length === peerRoles.length &&
-      peerRoles.every(role => probe.filter(item => item.role === role).length === 1), "traffic peers");
-    for (const peer of probe) {
-      const transcript = transcripts[peer.role];
-      check(transcript?.objects.includes(peer.use_digest), "claimed use is missing from signed reads");
-      peer.verified_uses = transcript.get;
-      peer.verified_fragment = peer.use_digest;
-    }
-    check(new Set(peerRoles.map(role => transcripts[role].binding)).size === peerRoles.length,
-      "shared peer session");
+    const document = documents.traffic;
+    delete documents.traffic;
+    check(run.trafficProbe && isDeepStrictEqual(documents.build?.traffic_probe,run.trafficProbe),
+      "independent traffic qualification anchors");
+    documents.traffic = verifyTrafficEvidence(document,run,run.trafficProbe,transcripts);
     return true;
   });
   for (const source of checkReadiness(documents, run)) {

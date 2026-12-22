@@ -2,7 +2,7 @@
 import {createHash} from "node:crypto";
 import {lstatSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
-import {checkTranscript} from "./receipts.mjs";
+import {readTrafficTranscript, verifyTrafficEvidence} from "./traffic-evidence.mjs";
 import {checkCurrentSession, generation, peerRoles as roles} from "./session-readiness.mjs";
 import {assessUiEvidence} from "./ui-evidence.mjs";
 
@@ -156,7 +156,7 @@ export function requiresFullGate(mode,n) {
   return typeof mode === "string" && mode.startsWith("score-") && n >= 128;
 }
 
-export function assessFullReadiness({profile, routePin, approved, authority, packet}, now = Date.now()) {
+export function assessFullReadiness({profile, routePin, approved, authority, packet}, now) {
   const evidenceDir=join(profile,"full-run-evidence");
   const files={};
   const reasons=[];
@@ -174,7 +174,8 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
       index.helper!==helper || index.desktop!==approved)throw Error("gate build");
     run={commit:index.commit,tree:index.tree,desktop:approved,helper,
       partnerPins:Object.fromEntries(roles.map(role=>[role,route.peers?.[role]?.peer ?? route[role]?.pin])),
-      peerBudgets:launcher?.planned_wire_bytes ?? route.planned_wire_bytes};
+      peerBudgets:launcher?.planned_wire_bytes ?? route.planned_wire_bytes,
+      peerReadGrants:launcher?.read_grants ?? route.planned_read_grants};
     for(const name of sources) {
       try {
         const bytes=checkedFile(join(evidenceDir,name+".json"),index.files[name]);
@@ -184,14 +185,18 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
       }
     }
     if (files.traffic) {
-      for(const peer of files.traffic.shared_probe) {
-        if(!roles.includes(peer.role))throw Error("unexpected gate peer");
-        const raw=checkedFile(join(evidenceDir,peer.role+".ndjson"),index.files[peer.role]);
-        const messages=raw.toString("utf8").trimEnd().split(/\r?\n/).map(line=>JSON.parse(line));
-        const verified=checkTranscript(messages,run.partnerPins[peer.role],join(evidenceDir,peer.role));
-        const fragment=messages.find(message=>message.op==="G"&&message.status===1);
-        peer.verified_fragment=fragment?.id;
-        peer.verified_uses=verified.get;
+      const document = files.traffic;
+      delete files.traffic;
+      try {
+        const transcripts = Object.fromEntries(roles.map(role => {
+          const raw = checkedFile(join(evidenceDir,role+".ndjson"),index.files[role]);
+          return [role,readTrafficTranscript(raw,role,run.partnerPins[role],join(evidenceDir,role))];
+        }));
+        // The native launcher attests the independently approved index that
+        // pins this recorded qualification and the enrolled production builds.
+        files.traffic = verifyTrafficEvidence(document,run,files.build?.traffic_probe,transcripts);
+      } catch {
+        // A report cannot supply its own verified use or make a failed source complete.
       }
     }
   } catch {
@@ -202,7 +207,7 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
     const path = join(profile, "session-readiness.json");
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) throw Error("current evidence path");
-    checkCurrentSession(JSON.parse(readFileSync(path)), authority, run, files.build, now);
+    checkCurrentSession(JSON.parse(readFileSync(path)), authority, run, files.build, now ?? Date.now());
   } catch {
     reasons.push("current_session");
   }

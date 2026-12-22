@@ -5,8 +5,11 @@ use crate::{
     check, hash, hex, planned_wire_window, read_limited,
     short_pages::Role,
 };
+use kvalah_transport::duplex::DeliveryEvent;
 use serde::Deserialize;
+use serde_json::json;
 use std::{
+    cell::{Cell, RefCell},
     fs,
     io::{self, Write},
     path::Path,
@@ -31,6 +34,68 @@ fn now_ms() -> io::Result<u64> {
             .as_millis(),
     )
     .map_err(|_| bad())
+}
+
+// This is an observation signed by the existing phone identity. It does
+// not authorize a transfer or supply settlement to the Android service.
+pub(super) struct WireTrace {
+    started_at_ms: u64,
+    start: Instant,
+    stages: RefCell<Vec<(&'static str, u64)>>,
+    rejected: Cell<u64>,
+}
+
+impl WireTrace {
+    pub(super) fn start() -> io::Result<Self> {
+        Ok(Self {
+            started_at_ms: now_ms()?,
+            start: Instant::now(),
+            stages: RefCell::new(Vec::new()),
+            rejected: Cell::new(0),
+        })
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn observe(&self, event: DeliveryEvent) {
+        match event {
+            DeliveryEvent::Stage(stage) => {
+                let elapsed_ms = self.elapsed_ms();
+                self.stages.borrow_mut().push((stage, elapsed_ms));
+                println!("{}", json!({"socket_stage":stage,"elapsed_ms":elapsed_ms}));
+            }
+            DeliveryEvent::RejectedPeer => self.rejected.set(self.rejected.get().saturating_add(1)),
+            DeliveryEvent::Connect { .. } => (),
+        }
+    }
+
+    pub(super) fn finish(
+        &self,
+        grant: &ReadGrant,
+        reserved: u64,
+        rx: u64,
+        tx: u64,
+        result: &io::Result<()>,
+    ) -> io::Result<()> {
+        let pin = hex(&hash(&Identity::load(false)?.cert));
+        let row = json!({
+            "schema":1,"run":grant.run(),"subject":grant.subject()?,
+            "pid":std::process::id(),"started_at_ms":self.started_at_ms,
+            "finished_elapsed_ms":self.elapsed_ms(),"stages":*self.stages.borrow(),
+            "rejected_sources":self.rejected.get(),
+            "reservation":reserved,"tls_rx":rx,"tls_tx":tx,"ok":result.is_ok(),
+            "error":result.as_ref().err().map(|err| json!({
+                "kind":format!("{:?}",err.kind()),"os_error":err.raw_os_error(),
+            })),
+        });
+        let seal =
+            campaign_readiness::sign_payload(b"KVALAH/MT013/android-wire-trace/1\0", &row, &pin)?;
+        let seal: serde_json::Value = serde_json::from_slice(&seal)?;
+        println!("{}", json!({"native_wire_receipt":seal}));
+        Ok(())
+    }
 }
 
 fn pending() -> io::Result<(Pending, u64)> {

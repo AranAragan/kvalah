@@ -169,10 +169,17 @@ class Phone:
                     == self.reg["peer"], "readiness_identity")
             # The Desktop must independently validate this untrusted envelope and the current grant.
             return {"state": "signed_observation", "observation": proof}
-        kind, _, pin = data.partition("_")
+        kind, _, payload = data.partition("_")
+        if kind == "terminal":
+            require(run and len(payload) <= 10924, "outcome_scope")
+            outcome = check_document(base64.b64decode(payload, validate=True))
+            require(outcome.get("run") == run and outcome.get("event") in ("terminal", "stopped"),
+                    "outcome_scope")
+            return {"state": "saved_outcome", "outcome": outcome}
         states = {"busy": "busy", "armed": "armed", "qualarmed": "qualification_armed",
-                  "consent": "local_consent_required"}
-        require(kind in states and pin == self.reg["peer"], "phone_pin")
+                  "consent": "local_consent_required", "listening": "listening"}
+        require(kind in states and payload == self.reg["peer"] and (kind != "listening" or run),
+                "phone_pin")
         return {"state": states[kind]}
 
     def execute(self, action, run, raw):

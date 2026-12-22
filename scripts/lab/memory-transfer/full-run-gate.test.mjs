@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {createHash, generateKeyPairSync, sign} from "node:crypto";
-import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from "node:fs";
+import {existsSync,mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {dirname, join, resolve} from "node:path";
 import {spawnSync} from "node:child_process";
@@ -10,6 +10,7 @@ import {assessFullReadiness, checkReadiness, expectedJobNames, requireFullRun, r
 import {approvalPayload, checkApproval, inspectEvidence} from "./evidence-intake.mjs";
 import {generation, peerRoles, sessionScope} from "./session-readiness.mjs";
 import {assessUiEvidence} from "./ui-evidence.mjs";
+import {verifyS21WireOutcome} from "./s21-wire-evidence.mjs";
 import {begin, readGrantProof} from "./stream.mjs";
 
 test("old permission file cannot authorize a current launch", () => {
@@ -106,7 +107,7 @@ function uiFixture(scope) {
     return {state,start_ms,events,duration_ms:10_000,step_ms:250,clock_error_ms:0.25,scheduled_events:40};
   });
   return {scope,window_pid:pid,generation,session,windows,work:{pid:78,generation,session,
-    kernel_intervals:[{start_ms:20_000,end_ms:30_000}]},
+    kernel_intervals:[{start_ms:20_000.5,end_ms:29_999.5}]},
   stop_probe:{pid,generation:"20",session:"separate-stop-fixture",action:"stop",dispatched:true,ack_generation:"20",
     result_commits:0,ingress_ms:1,handler_ms:2,dom_ms:3,render_ms:4,render_observation:"presentation_feedback",
     ack_ms:5,terminal_ms:6,quiescent_ms:7,release_ms:8}};
@@ -122,6 +123,9 @@ test("UI proof rejects mismatched input, timing, phase and Stop evidence", () =>
     doc=>{doc.windows[2].events.pop();},
     doc=>{doc.windows[2].events[0].render_observation="requestAnimationFrame";},
     doc=>{doc.work.kernel_intervals=[{start_ms:15_000,end_ms:19_000}];},
+    doc=>{doc.work.kernel_intervals[0].start_ms=19_999;},
+    doc=>{doc.work.kernel_intervals[0].end_ms=30_001;},
+    doc=>{doc.work.kernel_intervals.push({start_ms:25_000,end_ms:29_999});},
     doc=>{doc.stop_probe.ack_generation="19";},
     doc=>{doc.stop_probe.release_ms=1;},
     doc=>{for (const row of doc.windows[2].events) row.render_ms+=35;},
@@ -131,6 +135,26 @@ test("UI proof rejects mismatched input, timing, phase and Stop evidence", () =>
     assert.equal(assessUiEvidence(damaged).accepted,false);
     assert(checkReadiness({ui:damaged},run).includes("ui"));
   }
+});
+
+test("a measured 375 ms score does not cover a 10 s UI window", () => {
+  const scope = {commit:run.commit,tree:run.tree,desktop:run.desktop,helper:run.helper,protocol:bound.protocol};
+  const document = uiFixture(scope);
+  const accepted = assessUiEvidence(document);
+  assert.equal(accepted.accepted,true);
+  assert.equal(accepted.under_load_coverage.contained,40);
+
+  const start = document.windows.find(row => row.state === "under-load").start_ms;
+  document.work.kernel_intervals = [{start_ms:start,end_ms:start+375}];
+  const result = assessUiEvidence(document);
+  assert.equal(result.accepted,false);
+  assert.equal(result.under_load_coverage.contained,2);
+  assert.equal(result.problems.filter(row => row.reason==="no measured overlap with CUDA scoring").length,38);
+  assert.deepEqual(checkReadiness({ui:document},run).filter(name => name==="ui"),["ui"]);
+
+  document.windows[2].events[0].render_observation = "animation_frame";
+  assert(result.under_load_coverage.scheduled===40);
+  assert.equal(assessUiEvidence(document).accepted,false);
 });
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -163,10 +187,11 @@ function ephemeralIdentity() {
   return {der,pin:hash(der),sign:message=>sign("sha256",message,pair.privateKey)};
 }
 
-function fixture(t, desktopPath) {
+function fixture(t, desktopPath, variation = {}) {
+  const native = variation.native;
   const base = resolve(tmpdir());
-  const profile = mkdtempSync(join(base,"mt01-ready-"));
-  t.after(() => {
+  const profile = native?.profile ?? mkdtempSync(join(base,"mt01-ready-"));
+  if (!native) t.after(() => {
     assert.equal(dirname(profile),base);
     rmSync(profile,{recursive:true});
   });
@@ -177,13 +202,19 @@ function fixture(t, desktopPath) {
   const protocolPath = process.env.MT01_TEST_PROTOCOL;
   if (protocolPath) writeFileSync(protocol,readFileSync(protocolPath));
   const ids = Object.fromEntries(["msi",...peerRoles].map(role=>[role,ephemeralIdentity()]));
-  const helper = join(profile,"fixture-helper");
-  writeFileSync(helper,"unexecutable test helper");
+  const helper = native?.helper ?? join(profile,"fixture-helper");
+  if (!native) writeFileSync(helper,"unexecutable test helper");
+  const peerGrants = native && Object.fromEntries(peerRoles.map(role =>
+    [role,native.route.peers[role].fragment]));
   const current = {
     ...run,scope:null,helper:hash(readFileSync(helper)),
+    commit:native?.commit ?? run.commit,tree:native?.tree ?? run.tree,
     desktop:desktopPath ? hash(readFileSync(desktopPath)) : run.desktop,
     partnerPins:Object.fromEntries(peerRoles.map(role=>[role,ids[role].pin])),
-    peerBudgets:Object.fromEntries(peerRoles.map(role=>[role,32768])),
+    peerBudgets:Object.fromEntries(peerRoles.map(role=>[role,peerGrants
+      ? 1048576+(peerGrants[role].reads.length+1)*6656 : 32768])),
+    peerReadGrants:Object.fromEntries(peerRoles.map(role=>[role,peerGrants
+      ? hash(json(peerGrants[role])) : hash("read grant "+role)])),
   };
   const scope = {commit:current.commit,tree:current.tree,desktop:current.desktop,helper:current.helper,protocol:bound.protocol};
   const file = (name, data) => {
@@ -191,11 +222,14 @@ function fixture(t, desktopPath) {
     return hash(data);
   };
   const files = {};
-  const page = Buffer.alloc(3072,1);
-  const bodyDigest = hash(page);
+  const fragments = [Buffer.alloc(3072,1),Buffer.alloc(3072,2)];
+  const objects = fragments.map(hash);
+  const bodyDigest = objects[0];
+  const bindings = Object.fromEntries(peerRoles.map((role,i)=>[role,Buffer.alloc(32,i+3)]));
+  const runs = Object.fromEntries(peerRoles.map((role,i)=>[role,String(i+1).repeat(16)]));
   function transcript(role) {
     const id = ids[role];
-    const binding = Buffer.alloc(32,peerRoles.indexOf(role)+3);
+    const binding = bindings[role];
     const row = (seq,op,object) => {
       const number = Buffer.alloc(4);
       number.writeUInt32BE(seq);
@@ -204,15 +238,65 @@ function fixture(t, desktopPath) {
       return {seq,op,id:object,status:1,elapsed_us:1,tls:[20+seq,21+seq],signature:id.sign(message).toString("hex")};
     };
     mkdirSync(join(evidence,role));
-    writeFileSync(join(evidence,role,bodyDigest),page);
+    for (const [i,object] of objects.entries()) writeFileSync(join(evidence,role,object),fragments[i]);
     const messages = [{paired:id.pin,certificate:id.der.toString("hex"),binding:binding.toString("hex"),tls:[1,1]},
-      row(0,"G",bodyDigest),row(1,"X",sum("0"))];
+      row(0,"G",objects[0]),row(1,"G",objects[1]),row(2,"X",sum("0"))];
+    variation.wire?.(role,messages);
     files[role] = file(role+".ndjson",Buffer.from(messages.map(x=>JSON.stringify(x)).join("\n")));
-    return {role,pin:id.pin,use_digest:bodyDigest,received_at_ms:1,use_at_ms:2,terminal_ms:3,release_ms:4};
+    const selected = variation.selected ?? 0;
+    return {role,pin:id.pin,page:selected,position:peerRoles.indexOf(role),
+      use_digest:objects[selected%2],received_at_ms:1,use_at_ms:2,terminal_ms:3,release_ms:4};
   }
+  const probe = peerRoles.map(transcript);
+  const broker = ephemeralIdentity();
+  const framePair = generateKeyPairSync("ed25519");
+  const frameKey = framePair.publicKey.export({type:"spki",format:"der"}).subarray(-32).toString("base64");
+  const qualification = {generation:"41",route:hash("qualification route"),
+    broker_pin:broker.pin,frame_key:frameKey,session:"fixture-short-session"};
+  const bodies = [0,1,0].map(i=>Buffer.concat(peerRoles.map(()=>fragments[i])));
+  const pages = bodies.map((page,i)=>({
+    i,source_index:i+1,row:hash("row "+i),row_digest:hash(page),bytes:page.length,
+    positions:peerRoles.map((role,position)=>({
+      role,position,object:objects[i%2],read:{object:objects[i%2],generation:qualification.generation,
+        run:runs[role],sequence:i%2,binding:bindings[role].toString("hex"),cache_hit:i===2},
+    })),
+  }));
+  variation.pages?.(pages);
+  const receipt = {broker:true,denials:[],generation:qualification.generation,pages,pid:61,
+    route:qualification.route,selection:"score-short-cache-v1"};
+  const pageSeal = json({receipt,signature:[...broker.sign(Buffer.concat([
+    Buffer.from("Kvalah-MT01-short-page/v1\0"),json(receipt)]))]});
+  const rows = pages.map((page,row)=>({row,source_index:row+1,row_hash:page.row,digest:page.row_digest,
+    read_bytes:page.bytes,hits:3,fragment_read:{position:0,offset:0,bytes:3072,sha256:page.positions[0].object},
+    logits:[1,2,3,4],page_tensor_device:"cuda:0",compute_device:"cuda:0",
+    kernel_started_ns:String(2*row+1),kernel_finished_ns:String(2*row+2)}));
+  const terminal = {pid:62,steps:3,frozen:true};
+  const frames = [{pid:62,data:{container:true}},...rows.map(row=>({pid:62,data:row})),{terminal}].map((data,seq)=>{
+    const payload = json({session:qualification.session,payload:{role:"evaluate",seq,data}});
+    return {key:frameKey,receipt:payload.toString("base64"),
+      signature:sign(null,payload,framePair.privateKey).toString("base64")};
+  });
+  variation.frames?.(frames);
+  const accepted = json({format:"kvalah.mt013.cache-qualification-accepted/1",accepted_at:1,
+    binding:{generation:qualification.generation,route:qualification.route,desktop:current.desktop,
+      selection:receipt.selection,peers:current.partnerPins},page_seal:hash(pageSeal),
+    scored:{session:qualification.session,pid:62,rows,terminal,frames}});
+  const settlement = json({owner:null,fence:null,budget_pending:null,traffic:{operations:
+    Object.fromEntries(peerRoles.map(role=>["short/"+qualification.generation+"/"+role,
+      {reserved:100,settled:45}]))}});
+  const timeline = json({generation:qualification.generation,route:qualification.route,
+    roles:probe.map(({use_digest,pin,...entry})=>({...entry,binding:bindings[entry.role].toString("hex"),
+      sequence:entry.page%2}))});
+  variation.samples?.(probe);
+  const anchor = {...qualification,accepted_sha256:hash(accepted),settlement_sha256:hash(settlement),
+    timeline_sha256:hash(timeline)};
+  current.trafficProbe = anchor;
+  const application = {broker_leaf:broker.der.toString("base64"),accepted:accepted.toString("base64"),
+    page_seal:pageSeal.toString("base64"),settled:settlement.toString("base64"),
+    timeline:timeline.toString("base64"),pages:bodies.map(body=>body.toString("base64"))};
   const staticFiles = {
-    build:{scope,android_apk:sum("a"),android_native:sum("b"),cargo_lock:sum("c"),
-      peer_binaries:peerBinaries,peer_pins:current.partnerPins},
+    build:{scope,android_apk:sum("a"),android_native:sum("b"),cargo_lock:native?.cargoLock ?? sum("c"),
+      peer_binaries:peerBinaries,peer_pins:current.partnerPins,traffic_probe:anchor},
     protocol:{digest:bound.protocol},
     isolation:{scope,processes:[
       {role:"broker"}, ...peerRoles.map(peer=>({role:"read-helper",peer})), {role:"cuda"},
@@ -224,8 +308,8 @@ function fixture(t, desktopPath) {
         denied:Object.fromEntries(["full_source","alternate_path","unrelated_file","wrong_fragment"]
           .map(name=>[name,{pid,source:"python_errno",code:13}]))};
     })},
-    traffic:{scope,rows_scored:1,shared_probe:peerRoles.map(role=>({
-      ...transcript(role),verified_fragment:bodyDigest,verified_uses:1,
+    traffic:{scope,rows_scored:3,application,shared_probe:probe.map(row=>({
+      ...row,verified_fragment:row.use_digest,verified_uses:2,
     }))},
     quality:{target_sha256:"8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5",
       questions:128,status:"QUALITY_GAIN_NOT_DEMONSTRATED",leave_one_out_same_choice:128,cross_half_same_choice:[64,64],
@@ -249,29 +333,38 @@ function fixture(t, desktopPath) {
   }
   const {commit,tree,desktop,helper:helperPin}=scope;
   const index = file("INDEX.json",json({schema:2,commit,tree,desktop,helper:helperPin,files}));
-  const route = {app:helper,client_sha256:current.helper,full_run_evidence_sha256:index,
-    planned_wire_bytes:current.peerBudgets,
-    ...Object.fromEntries(peerRoles.map(role=>[role,{pin:ids[role].pin}]))};
+  const route = native
+    ? {...native.route,full_run_evidence_sha256:index,peers:Object.fromEntries(peerRoles.map(role=>
+      [role,{...native.route.peers[role],peer:ids[role].pin}]))}
+    : {app:helper,client_sha256:current.helper,full_run_evidence_sha256:index,
+      planned_wire_bytes:current.peerBudgets,planned_read_grants:current.peerReadGrants,
+      ...Object.fromEntries(peerRoles.map(role=>[role,{pin:ids[role].pin}]))};
   const routePin = hash(json(route));
   writeFileSync(join(profile,"route.json"), json(route));
-  const packet = {mode:"score-four",n:128,protocol:wireProtocol,files:inputs,root:join(profile,"never-opened")};
-  const config = {route_sha256:routePin,packet,python:helper,runtime:join(profile,"runtime"),
+  const packet = native?.spec.packet ??
+    {mode:"score-four",n:128,protocol:wireProtocol,files:inputs,root:join(profile,"never-opened")};
+  const config = native ? {...native.spec,route_sha256:routePin} :
+    {route_sha256:routePin,packet,python:helper,runtime:join(profile,"runtime"),
     package:"Kvalah.MT01."+"1".repeat(32),sid:sum("1"),uuid:"GPU-11111111-1111-1111-1111-111111111111",
     excluded:["a","b","c"].map(name=>join(profile,name))};
   const recipe = hash(json(config));
   writeFileSync(join(profile,"memory.json"),json(config));
   writeFileSync(join(profile,"leaf.der"),ids.msi.der);
+  const hostBudget = Object.values(current.peerBudgets).reduce((total, amount)=>total+amount,0);
   const observations = (grant, now, modify = x => x) => ({
     schema:1,observations:Object.entries(ids).map(([role,id])=>{
       const payload = json(modify({role,scope:sessionScope(grant,current),
         binary:role==="msi"?current.desktop:peerBinaries[role],
-        observed_ms:now-5,expires_ms:now+500,resource_holder:null,remaining_bytes:65536,
-        debt_percent_ms:0,planned_bytes:32768}));
+        observed_ms:now-5,expires_ms:Math.min(grant.expires*1000,now+(native ? 5000 : 500)),
+        resource_holder:null,remaining_bytes:native ? hostBudget : 131072,
+        generation:role==="msi"?grant.generation:"31",
+        ...(role==="msi" ? {debt_percent_ms:0,planned_bytes:hostBudget}
+          : {planned_bytes:current.peerBudgets[role],read_grant:current.peerReadGrants[role]})}));
       const signature = id.sign(Buffer.concat([Buffer.from("KVALAH/MT01/current-readiness/1\0"),payload]));
       return {leaf:id.der.toString("base64"),payload:payload.toString("base64"),signature:signature.toString("base64")};
     }),
   });
-  return {profile,evidence,index,packet,routePin,recipe,current,staticFiles,observations,identity:ids.msi.pin};
+  return {profile,evidence,index,packet,route,routePin,recipe,current,staticFiles,observations,identity:ids.msi.pin};
 }
 
 test("readiness predicates accept a complete fixture and reject each omitted source", t => {
@@ -365,6 +458,119 @@ test("local static inputs are bound to signed reads and exact build anchors", {
   assert.ok(changed.problems.some(row=>row.item==="s21" && row.reason==="index digest"));
 });
 
+test("complete independently signed intake reaches the offline launch boundary", {
+  skip:!process.env.MT01_TEST_PROTOCOL,
+}, t => {
+  const f = fixture(t);
+  const now = Date.now();
+  const issued = Math.floor(now/1000)-1;
+  const expires = issued+90;
+  const verifier = ephemeralIdentity();
+  const build = f.staticFiles.build;
+  const anchors = {...f.current,apk:build.android_apk,androidNative:build.android_native,
+    cargoLock:build.cargo_lock,peerBinaries};
+  const verifierPath = join(f.profile,"mt013-evidence-verifier.der");
+  writeFileSync(verifierPath,verifier.der);
+  const approval = json({...approvalPayload(f.index,anchors),
+    issued_ms:(issued-5)*1000,expires_ms:(expires+5)*1000});
+  const seal = json({leaf:verifier.der.toString("base64"),payload:approval.toString("base64"),
+    signature:verifier.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/2\0"),approval]))
+      .toString("base64")});
+  const approvalPath = join(f.profile,`mt013-evidence-approval-${f.index}.json`);
+  writeFileSync(approvalPath,seal);
+  const intake = () => inspectEvidence(f.evidence,anchors,f.profile,verifier.pin);
+  assert.deepEqual(intake().problems,[]);
+  assert.equal(intake().approval_verified,true);
+  assert.equal(intake().FULL_RUN_ALLOWED,false);
+
+  // The native boundary is exercised separately. This fixture creates no
+  // Desktop authority marker, usable grant, processes, sockets or debits.
+  const grant = {generation:"21",profile:sum("1"),identity:f.identity,consent_sha256:sum("2"),
+    config:f.recipe,route:f.routePin,issued,expires,action:f.packet.mode,rows:f.packet.n,
+    input:f.packet.files["rows.json"],desktop:f.current.desktop,limits:sum("3"),
+    campaign_launcher:{helper:f.current.helper,planned_wire_bytes:f.current.peerBudgets,
+      read_grants:f.current.peerReadGrants},
+    launcher_denial:null,validate(){assert.equal(intake().approval_verified,true);}};
+  const ready = f.observations(grant,now);
+  const observationPath=join(f.profile,"session-readiness.json");
+  const options={profile:f.profile,routePin:f.routePin,approved:f.current.desktop,
+    packet:f.packet,authority:grant};
+  writeFileSync(observationPath,json(ready));
+  assert.deepEqual(assessFullReadiness(options,now).reasons,[]);
+
+  for (const source of sources) {
+    const path=join(f.evidence,source+".json");
+    renameSync(path,path+".missing");
+    assert.ok(intake().problems.some(item=>item.item===source),source);
+    assert.notEqual(assessFullReadiness(options,now).reasons.length,0,source);
+    renameSync(path+".missing",path);
+  }
+  for (const change of [
+    row=>row.role==="msi"?{...row,generation:"22"}:row,
+    row=>row.role==="s21"?{...row,observed_ms:now-5001}:row,
+    row=>row.role==="mac"?{...row,read_grant:sum("0")}:row,
+    row=>row.role==="msi"?{...row,remaining_bytes:98303}:row,
+    row=>row.role==="rog"?{...row,role:"s21"}:row,
+  ]) {
+    writeFileSync(observationPath,json(f.observations(grant,now,change)));
+    assert.ok(assessFullReadiness(options,now).reasons.includes("current_session"));
+  }
+  writeFileSync(observationPath,json({schema:1,observations:ready.observations.slice(0,3)}));
+  assert.ok(assessFullReadiness(options,now).reasons.includes("current_session"));
+  writeFileSync(observationPath,json(ready));
+  assert.ok(assessFullReadiness(options,now+5001).reasons.includes("current_session"));
+  renameSync(verifierPath,verifierPath+".revoked");
+  assert.notEqual(assessFullReadiness(options,now).reasons.length,0);
+  renameSync(verifierPath+".revoked",verifierPath);
+
+  writeFileSync(observationPath,json(f.observations(grant,Date.now())));
+  requireFullRun(options);
+  const decision=JSON.parse(readFileSync(join(f.profile,"FULL-RUN-GATE.json"),"utf8"));
+  assert.deepEqual(decision,{schema:2,FULL_RUN_ALLOWED:true,candidate:f.current.commit,
+    generation:grant.generation,reasons:[]});
+  assert.throws(()=>requireFullRun(options),{code:"EEXIST"});
+  for(const name of [".kvalah-desktop-lab",".kvalah-authority-lab","memory-consent-v2.json",
+    "host-binding-v1.json","consumed","short-network-consumed","terminal","wire-request-v2.json"]) {
+    assert.ok(!existsSync(join(f.profile,name)),name);
+  }
+});
+
+test("intake and launch gate bind the same G1, G2 and cache-hit positions", {
+  skip:!process.env.MT01_TEST_PROTOCOL,
+}, async t => {
+  const cases = [
+    ["first G",{},true],
+    ["second G",{selected:1},true],
+    ["cache hit on original G",{selected:2},true],
+    ["missing digest",{samples:rows=>{rows[0].use_digest=sum("0");}},false],
+    ["reported clock differs from the pinned timeline",{samples:rows=>{
+      for (const field of ["received_at_ms","use_at_ms","terminal_ms","release_ms"]) rows[0][field]+=1;
+    }},false],
+    ["another role's position",{samples:rows=>{rows[0].position=1;}},false],
+    ["old generation",{pages:pages=>{pages[1].positions[0].read.generation="40";}},false],
+    ["other provider session",{pages:pages=>{pages[0].positions[0].read.binding=sum("d");}},false],
+    ["wrong sequence",{pages:pages=>{pages[0].positions[0].read.sequence=1;}},false],
+    ["cache hit presented as new G",{pages:pages=>{pages[2].positions[0].read.cache_hit=false;}},false],
+    ["bad read signature",{wire:(role,lines)=>{if(role==="rog")lines[1].signature="00";}},false],
+    ["bad CUDA signature",{frames:frames=>{frames[2].signature=Buffer.alloc(64).toString("base64");}},false],
+    ["no CUDA application",{frames:frames=>{frames.splice(2,1);}},false],
+  ];
+  for (const [name,variation,expected] of cases) await t.test(name, child => {
+    const f=fixture(child,undefined,variation);
+    const build=f.staticFiles.build;
+    const anchors={...f.current,apk:build.android_apk,androidNative:build.android_native,
+      cargoLock:build.cargo_lock,peerBinaries};
+    const intake=inspectEvidence(f.evidence,anchors,f.profile,null);
+    const launch=assessFullReadiness({profile:f.profile,routePin:f.routePin,approved:f.current.desktop,packet:f.packet,
+      authority:{route:f.routePin,desktop:f.current.desktop,action:f.packet.mode,rows:f.packet.n,
+        input:f.packet.files["rows.json"],validate(){}}});
+    assert.equal(!intake.problems.some(item=>item.item==="traffic"),expected);
+    assert.equal(!launch.reasons.includes("traffic"),expected);
+    assert.equal(intake.FULL_RUN_ALLOWED,false);
+    assert.ok(launch.reasons.includes("current_session"));
+  });
+});
+
 test("every enrolled peer requires its own isolated read helper", t => {
   const {staticFiles,current} = fixture(t);
   const {isolation} = staticFiles;
@@ -408,6 +614,8 @@ test("two-stage readiness with a real native grant and signed observations", {
   const proof=()=>readGrantProof(exe,f.profile,f.routePin,f.routePin,f.recipe,f.current.desktop);
   const limits=cli("--lab-limits");
   assert.equal(limits.status,0,limits.stderr);
+  const configured=cli("--lab-limits",String(JSON.parse(limits.stdout).revision),"4","5","5");
+  assert.equal(configured.status,0,configured.stderr);
   await assert.rejects(proof());
   const consent=cli(...grantArgs);
   assert.equal(consent.status,0,consent.stderr);
@@ -457,6 +665,9 @@ test("two-stage readiness with a real native grant and signed observations", {
     row=>({...row,role:"s21"}),
     row=>({...row,binary:sum("0")}),
     row=>({...row,planned_bytes:1}),
+    row=>row.role==="msi"?{...row,generation:grant.generation==="9"?"8":"9"}:row,
+    row=>row.role==="s21"?{...row,read_grant:sum("0")}:row,
+    row=>row.role==="msi"?{...row,remaining_bytes:98000}:row,
   ]){
     writeFileSync(currentPath,json(f.observations(grant,now,mutate)));
     assert.ok(check().reasons.includes("current_session"));
@@ -479,4 +690,173 @@ test("two-stage readiness with a real native grant and signed observations", {
   rmSync(join(f.profile,"consumed"));
   assert.equal(cli("--memory-stop").status,0);
   await assert.rejects(proof());
+});
+
+
+test("release authority approves the fixture at the boundary before any execution", {
+  skip:process.platform!=="win32" || !process.env.MT013_BOUNDARY_FIXTURE || !process.env.MT01_TEST_PROTOCOL,
+}, async t => {
+  // A disposable AppContainer layout with the frozen page catalog. No runtime,
+  // model or ADB executable is staged. This suite never calls the run command.
+  const native=JSON.parse(readFileSync(process.env.MT013_BOUNDARY_FIXTURE));
+  const exe=resolve(native.desktop);
+  const f=fixture(t,exe,{native});
+  const host=join(f.profile,"boundary-authority");
+  mkdirSync(host);
+  writeFileSync(join(host,".kvalah-authority-lab"),"kvalah-host-lab/1");
+  assert.ok(existsSync(join(f.profile,".kvalah-desktop-lab")));
+  assert.ok(!existsSync(join(f.packet.root,"model.safetensors")));
+  assert.ok(!existsSync(join(f.packet.root,"memory.safetensors")));
+
+  const previous=process.env.KVALAH_LAB_AUTHORITY_DIR;
+  process.env.KVALAH_LAB_AUTHORITY_DIR=host;
+  t.after(()=>{
+    if (previous===undefined) delete process.env.KVALAH_LAB_AUTHORITY_DIR;
+    else process.env.KVALAH_LAB_AUTHORITY_DIR=previous;
+  });
+  const cli=(...args)=>spawnSync(exe,[f.profile,...args],{
+    encoding:"utf8",timeout:10000,windowsHide:true,
+  });
+  const succeeded=result=>{
+    assert.ifError(result.error);
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const proof=()=>readGrantProof(exe,f.profile,f.routePin,f.routePin,f.recipe,f.current.desktop);
+  const consent=()=>cli("--memory-campaign-consent",f.recipe,f.identity,"mt01-score-four","120");
+  const refusal=(result,args)=>{
+    assert.ifError(result.error);
+    assert.notEqual(result.status,0);
+    assert.match(result.stderr,args);
+  };
+  const budgetFiles=["resource-ownership.json","compute-budget-v1.json",
+    "mt01-duty-v1.json","mt01-lab-traffic-v1.json"];
+  const ledger=()=>Object.fromEntries(budgetFiles.map(name=>[name,
+    existsSync(join(host,name)) ? hash(readFileSync(join(host,name))) : null]));
+  const policy=succeeded(cli("--lab-limits"));
+  succeeded(cli("--lab-limits",String(policy.revision),"4","5","5"));
+  const before=ledger();
+  const verifier=ephemeralIdentity();
+  const build=f.staticFiles.build;
+  const anchors={...f.current,apk:build.android_apk,androidNative:build.android_native,
+    cargoLock:build.cargo_lock,peerBinaries};
+  const verifierPath=join(host,"mt013-evidence-verifier.der");
+  const approvalPath=join(host,"mt013-evidence-approval-"+f.index+".json");
+  const approval=(identity=verifier,change=row=>row)=>{
+    const now=Date.now();
+    const payload=json(change({...approvalPayload(f.index,anchors),
+      issued_ms:now-5000,expires_ms:now+180000}));
+    return json({leaf:identity.der.toString("base64"),payload:payload.toString("base64"),
+      signature:identity.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/2\0"),payload]))
+        .toString("base64")});
+  };
+  const receipt=join(f.profile,"memory-consent-v2.json");
+  const readinessPath=join(f.profile,"session-readiness.json");
+  let grant;
+  try {
+    refusal(consent(),/mt013-evidence-verifier\.der/);
+    writeFileSync(verifierPath,verifier.der);
+    refusal(consent(),/mt013-evidence-approval-/);
+    writeFileSync(approvalPath,approval(ephemeralIdentity()));
+    refusal(consent(),/approval is invalid/);
+    writeFileSync(approvalPath,approval(verifier,row=>({...row,expires_ms:Date.now()-1})));
+    refusal(consent(),/approval is invalid/);
+    writeFileSync(approvalPath,approval());
+    const checked=inspectEvidence(f.evidence,anchors,host,verifier.pin);
+    assert.deepEqual(checked.problems,[]);
+    assert.equal(checked.approval_verified,true);
+    for (const source of sources) {
+      const path=join(f.evidence,source+".json");
+      renameSync(path,path+".absent");
+      try {
+        refusal(consent(),new RegExp("missing \\("+source+"\\.json\\)"));
+      } finally {
+        renameSync(path+".absent",path);
+      }
+    }
+    assert.ok(!existsSync(receipt));
+    const s21=f.route.peers.s21;
+    writeFileSync(join(host,"mt012-s21-enrollment.json"),json({
+      version:1,adb:join(host,"missing-test-adb.exe"),adb_sha256:sum("d"),serial:"NO-ADB-DEVICE",
+      peer:s21.peer,endpoint:s21.endpoint,apk_sha256:build.android_apk,
+      native_sha256:build.android_native,protocol:f.packet.protocol,
+    }));
+    const admitted=consent();
+    assert.ifError(admitted.error);
+    assert.equal(admitted.status,0,admitted.stderr);
+    grant=await proof();
+    assert.equal(grant.campaign_launcher,null);
+    assert.match(grant.launcher_denial,/session-readiness\.json/);
+    const invalid=[
+      row=>row.role==="msi"?{...row,generation:row.generation==="2"?"3":"2"}:row,
+      row=>row.role==="s21"?{...row,binary:sum("0")}:row,
+      row=>row.role==="mac"?{...row,read_grant:sum("0")}:row,
+      row=>row.role==="rog"?{...row,observed_ms:Date.now()-5001}:row,
+    ];
+    for (const change of invalid) {
+      writeFileSync(readinessPath,json(f.observations(grant,Date.now(),change)));
+      const rejected=await proof();
+      assert.equal(rejected.campaign_launcher,null);
+      assert.match(rejected.launcher_denial,/readiness is missing, stale or not signed/);
+    }
+    const observed=f.observations(grant,Date.now());
+    writeFileSync(readinessPath,json({...observed,observations:observed.observations.slice(0,3)}));
+    assert.match((await proof()).launcher_denial,/readiness is missing, stale or not signed/);
+    writeFileSync(readinessPath,json(f.observations(grant,Date.now())));
+    grant=await proof();
+    assert.equal(grant.launcher_denial,null);
+    assert.deepEqual(grant.campaign_launcher.planned_wire_bytes,f.current.peerBudgets);
+    assert.deepEqual(grant.campaign_launcher.read_grants,f.current.peerReadGrants);
+    requireFullRun({profile:f.profile,routePin:f.routePin,approved:f.current.desktop,packet:f.packet,
+      authority:grant});
+    assert.equal(JSON.parse(readFileSync(join(f.profile,"FULL-RUN-GATE.json"))).FULL_RUN_ALLOWED,true);
+    assert.deepEqual(ledger(),before);
+    for(const file of ["consumed","short-network-consumed","terminal","wire-request-v2.json"]) {
+      assert.ok(!existsSync(join(f.profile,file)),file);
+    }
+  } finally {
+    if (existsSync(receipt)) {
+      const stopped=succeeded(cli("--memory-stop"));
+      assert.equal(stopped.observed,"before-dispatch");
+      await assert.rejects(proof());
+      assert.deepEqual(ledger(),before);
+    }
+    // Keep the decision and assertions, never leave the scratch approval active.
+    rmSync(approvalPath,{force:true});
+    rmSync(verifierPath,{force:true});
+  }
+});
+
+
+test("S21 diagnostic receipts distinguish listening from an authenticated read", () => {
+  const id=ephemeralIdentity();
+  const expected={run:"1122334455667788",subject:sum("1"),pin:id.pin,reservation:1081864};
+  const observation={
+    schema:1,run:expected.run,subject:expected.subject,pid:314,started_at_ms:2000,
+    finished_elapsed_ms:150000,stages:[["tls_identity",0],["tls_server_config",1],["bind",8],["listening",10]],
+    rejected_sources:1,reservation:expected.reservation,tls_rx:0,tls_tx:0,ok:false,
+    error:{kind:"TimedOut",os_error:null},
+  };
+  const signed=(row,identity=id)=>{
+    const payload=json(row);
+    return {run:expected.run,event:"stopped",exit:1,wire_reserved:expected.reservation,wire_measured:0,
+      native_wire_receipt:{leaf:identity.der.toString("base64"),payload:payload.toString("base64"),
+        signature:identity.sign(Buffer.concat([Buffer.from("KVALAH/MT013/android-wire-trace/1\0"),payload]))
+          .toString("base64")}};
+  };
+  assert.deepEqual(verifyS21WireOutcome(signed(observation),expected),
+    {row:observation,connected:false,authenticated:false});
+  for (const row of [
+    {...observation,run:"8877665544332211"},
+    {...observation,subject:sum("3")},
+    {...observation,tls_rx:128},
+    {...observation,stages:[...observation.stages.slice(0,2),["listening",3]]},
+    {...observation,stages:[...observation.stages.slice(0,3),["listening",1]]},
+    {...observation,ok:true},
+  ]) {
+    assert.throws(()=>verifyS21WireOutcome(signed(row),expected));
+  }
+  assert.throws(()=>verifyS21WireOutcome(signed(observation,ephemeralIdentity()),expected),/signature/);
+  assert.throws(()=>verifyS21WireOutcome({...signed(observation),event:"terminal",exit:0},expected),/terminal/);
+  assert.throws(()=>verifyS21WireOutcome({...signed(observation),native_wire_receipt:null},expected),/unavailable/);
 });

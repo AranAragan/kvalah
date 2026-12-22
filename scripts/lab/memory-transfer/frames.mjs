@@ -60,6 +60,7 @@ const expected = mode === "extract" ? 34 : mode === "fit" ? 49 : n + 1;
 const started = process.hrtime.bigint();
 journal({schema:2,start:Date.now(),approved,recipe,mode,n});
 try {
+  let campaignGrant;
   phase = "checking-launch";
   if (!protectedShort && requiresFullGate(mode,n)) {
     const grant = await readGrantProof(exe,profile,config.route_sha256,routePin,recipe,approved)
@@ -67,6 +68,7 @@ try {
     const attempt = {profile,routePin,approved,authority:grant,packet:config.packet};
     requireFullRun(attempt);
     check(campaign && grant.campaign_launcher,"native protected campaign authority required");
+    campaignGrant = grant;
   }
   phase = "checking-authority";
   const authority = !protectedRun && config.route_sha256 != null
@@ -76,6 +78,7 @@ try {
   broker = !protectedRun && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
   // Assert the original consent and deadline again after preparing the peers.
   authority?.validate();
+  campaignGrant?.validate();
   phase = "starting-native";
   child = spawn(exe,[profile,campaign?"--memory-campaign-run":protectedShort?"--memory-short-run":"--memory-run"],
     {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});

@@ -1,4 +1,5 @@
 """Host tests. No key material, ADB process, phone, model or network required."""
+import base64
 import importlib.util
 import json
 import time
@@ -83,6 +84,23 @@ class ControllerTests(unittest.TestCase):
         phone.shell.return_value = 'Broadcast completed: result=0, data="armed_' + "b"*64 + '"'
         with self.assertRaises(c.Refused):
             phone.status()
+
+    def test_listener_and_saved_outcome_are_bound_to_the_requested_run(self):
+        phone = c.Phone.__new__(c.Phone)
+        phone.reg = {"peer": "a" * 64}
+        phone.send = Mock(return_value="listening_" + phone.reg["peer"])
+        self.assertEqual(phone.status(RUN), {"state": "listening"})
+        with self.assertRaises(c.Refused):
+            phone.status()
+        phone.send.return_value = "listening_" + "b" * 64
+        with self.assertRaises(c.Refused):
+            phone.status(RUN)
+
+        outcome = {"run": RUN, "event": "stopped", "native_wire_receipt": None}
+        phone.send.return_value = "terminal_" + base64.b64encode(json.dumps(outcome).encode()).decode()
+        self.assertEqual(phone.status(RUN), {"state": "saved_outcome", "outcome": outcome})
+        with self.assertRaisesRegex(c.Refused, "outcome_scope"):
+            phone.status("123456789abcdef1")
 
     def test_duplicate_fields_and_unknown_actions(self):
         with self.assertRaises(c.Refused):

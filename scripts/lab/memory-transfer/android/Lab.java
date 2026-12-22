@@ -37,6 +37,7 @@ import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -48,6 +49,7 @@ import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Owner-approved, finite LAN transfers. No boot, wake or automatic restart. */
@@ -66,6 +68,8 @@ public final class Lab extends Activity {
     // Main looper only. No intent, saved state or previous service can arm this.
     private static final Series series = new Series();
     private static String activeRun;
+    private static volatile String listenerRun;
+    private static final int OUTCOME_LIMIT = 8192;
     private static String readiness;
     private String phonePin;
     private static volatile String status = "Можно запустить один сеанс или разрешить серию";
@@ -273,6 +277,21 @@ public final class Lab extends Activity {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
     }
 
+    private String savedOutcome(String run) {
+        if (run == null || !run.matches("[a-f0-9]{16}")) return null;
+        AtomicFile journal = new AtomicFile(new File(store(this), "session-outcome.json"));
+        try (FileInputStream input = journal.openRead()) {
+            byte[] bytes = readBounded(input,OUTCOME_LIMIT);
+            JSONObject row = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            String event = row.getString("event");
+            if (!run.equals(row.optString("run")) || !(event.equals("terminal") || event.equals("stopped")))
+                return null;
+            return Base64.encodeToString(bytes,Base64.NO_WRAP);
+        } catch (IOException | JSONException missing) {
+            return null;
+        }
+    }
+
     // Only a visible, unlocked lab accepts management requests. The system checks
     // the sender's permission. ADB never issues local consent or an MSI signature.
     private final BroadcastReceiver controller = new BroadcastReceiver() {
@@ -288,8 +307,14 @@ public final class Lab extends Activity {
                 if (!identityReady) setResult(2,"checking",null);
                 else if (activeRun != null && activeRun.equals(run) && running && readiness != null)
                     setResult(0,"ready_" + readiness,null);
-                else setResult(0,(running || series.pending != null ? "busy_" :
-                        armed ? (series.qualificationOnly ? "qualarmed_" : "armed_") : "consent_") + phonePin,null);
+                else if (run != null && run.equals(listenerRun) && running)
+                    setResult(0,"listening_" + phonePin,null);
+                else {
+                    String finished = !running && series.pending == null && run != null ? savedOutcome(run) : null;
+                    if (finished != null) setResult(0,"terminal_" + finished,null);
+                    else setResult(0,(running || series.pending != null ? "busy_" :
+                            armed ? (series.qualificationOnly ? "qualarmed_" : "armed_") : "consent_") + phonePin,null);
+                }
                 return;
             }
             if ("start".equals(op) && armed && !series.qualificationOnly && running && readiness != null
@@ -424,7 +449,7 @@ public final class Lab extends Activity {
             AtomicFile journal = new AtomicFile(new File(directory, "session-outcome.json"));
             try {
                 byte[] bytes = journal.readFully();
-                if (bytes.length > 2048) throw new IOException();
+                if (bytes.length > OUTCOME_LIMIT) throw new IOException();
                 JSONObject savedRun = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
                 JSONObject savedQuota = savedRun.optJSONObject("quota");
                 if (savedQuota != null) quotaStatus = savedQuota.toString();
@@ -673,6 +698,10 @@ public final class Lab extends Activity {
         private long wireBytes;
         private boolean duplicateWire;
         private volatile String nativeReason = "";
+        private volatile JSONObject nativeWireReceipt;
+        private volatile boolean ambiguousWireReceipt;
+        private volatile String socketStage = "";
+        private long commandWallMs;
         private String stopReason = "";
         private long started;
         private long lastHeartbeat;
@@ -796,6 +825,11 @@ public final class Lab extends Activity {
             FileOutputStream out = null;
             try {
                 JSONObject row = new JSONObject().put("event", event)
+                        .put("run", activeRun == null ? JSONObject.NULL : activeRun)
+                        .put("command_wall_ms", commandWallMs)
+                        .put("socket_stage", socketStage)
+                        .put("native_wire_receipt", ambiguousWireReceipt || nativeWireReceipt == null
+                                ? JSONObject.NULL : nativeWireReceipt)
                         .put("elapsed_realtime_ms", SystemClock.elapsedRealtime())
                         .put("started_ms", started).put("last_heartbeat_ms", lastHeartbeat)
                         .put("exit", exit).put("reason", stopReason).put("native_reason", nativeReason)
@@ -804,8 +838,10 @@ public final class Lab extends Activity {
                 JSONObject quota = qa && traffic != null
                         ? traffic.qaReceipt(event, stopReason, reservation, duplicateWire ? -1 : wireBytes) : null;
                 if (quota != null) row.put("quota", quota);
+                byte[] bytes = row.toString().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > OUTCOME_LIMIT) throw new IOException("session_outcome_bound");
                 out = journal.startWrite();
-                out.write(row.toString().getBytes(StandardCharsets.UTF_8));
+                out.write(bytes);
                 journal.finishWrite(out);
                 if (quota != null) quotaStatus = quota.toString();
             } catch (Exception failed) {
@@ -865,9 +901,15 @@ public final class Lab extends Activity {
                         new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = reader.readLine()) != null) {
-                        if (line.startsWith("{") && line.length() < 320) {
+                        if (line.startsWith("{") && line.length() <= 4096) {
                             JSONObject observed = new JSONObject(line);
-                            if (observed.has("native_stop")) {
+                            if (observed.has("native_wire_receipt")) {
+                                ambiguousWireReceipt |= nativeWireReceipt != null;
+                                nativeWireReceipt = observed.getJSONObject("native_wire_receipt");
+                            } else if (observed.has("socket_stage")) {
+                                socketStage = observed.getString("socket_stage");
+                                listenerRun = !closing && "listening".equals(socketStage) ? activeRun : null;
+                            } else if (observed.has("native_stop")) {
                                 nativeReason = observed.getString("native_stop");
                             } else if (observed.optBoolean("wire_closed")) {
                                 long rx = observed.getLong("wire_rx");
@@ -1044,6 +1086,7 @@ public final class Lab extends Activity {
             if (!clean || cacheQualification || (series.shortUsed && series.campaigns == 16)) series.revoke();
             if (shortRead) new AtomicFile(new File(store(this),cacheQualification ? QUALIFICATION_GRANT : SHORT_GRANT)).delete();
             readiness = null;
+            listenerRun = null;
             activeRun = null;
             if (campaign != null) {
                 new AtomicFile(new File(store(this),"mt013-armed.json")).delete();
@@ -1102,6 +1145,11 @@ public final class Lab extends Activity {
             stopReason = "";
             nativeReason = "";
             nativeTerminal = false;
+            nativeWireReceipt = null;
+            ambiguousWireReceipt = false;
+            socketStage = "";
+            listenerRun = null;
+            commandWallMs = System.currentTimeMillis();
             reservation = 0;
             wireBytes = -1;
             duplicateWire = false;
