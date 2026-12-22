@@ -9,6 +9,7 @@ import {fileURLToPath} from "node:url";
 import {assessFullReadiness, checkReadiness, expectedJobNames, requireFullRun, requiresFullGate, sources} from "./full-run-gate.mjs";
 import {approvalPayload, checkApproval, inspectEvidence} from "./evidence-intake.mjs";
 import {generation, peerRoles, sessionScope} from "./session-readiness.mjs";
+import {assessUiEvidence} from "./ui-evidence.mjs";
 import {begin, readGrantProof} from "./stream.mjs";
 
 test("old permission file cannot authorize a current launch", () => {
@@ -59,23 +60,77 @@ const run = {commit:git("a"),tree:git("b"),desktop:sum("c"),helper:sum("d")};
 const bound = {...run,protocol:"057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff"};
 
 test("the checked build must match the launched binary and tree", () => {
-  const build={scope:bound,android_apk:sum("e"),android_native:sum("f"),cargo_lock:sum("a"),peer_binaries:peerBinaries};
-  assert.ok(!checkReadiness({build},run).includes("build"));
-  assert.ok(checkReadiness({build},{...run,helper:sum("a")}).includes("build"));
-  assert.ok(checkReadiness({build},{...run,tree:git("e")}).includes("build"));
+  const peerPins = {mac:sum("4"),rog:sum("5"),s21:sum("6")};
+  const build={scope:bound,android_apk:sum("e"),android_native:sum("f"),cargo_lock:sum("a"),
+    peer_binaries:peerBinaries,peer_pins:peerPins};
+  const candidate = {...run, partnerPins:peerPins};
+  assert.ok(!checkReadiness({build},candidate).includes("build"));
+  assert.ok(checkReadiness({build},{...candidate,helper:sum("a")}).includes("build"));
+  assert.ok(checkReadiness({build},{...candidate,tree:git("e")}).includes("build"));
+  assert.ok(checkReadiness({build},{...candidate,partnerPins:{...peerPins,s21:sum("3")}}).includes("build"));
 });
 
+function stopAttempts() {
+  return ["before-owner","before-first-byte","partial-frame","isolated-loading","executing"]
+    .map((phase,index)=>{
+      const attempt = (18446744073709551615n - BigInt(index)).toString();
+      return {phase,generation:attempt,terminal_generation:attempt,next_generation:String(3+index),
+        stop_exit:0,result_commits:0,phase_ms:1,kernel_at_ms:2,stop_ms:3,ack_ms:4,kernel_done_ms:5,terminal_ms:6,
+        quiescent_ms:7,settled_ms:8,release_ms:9,readmit_ms:10};
+    });
+}
+
 test("Stop proof requires each observed phase and a matching terminal generation", () => {
-  const attempts=["before-owner","before-first-byte","partial-frame","isolated-loading","executing"]
-    .map(phase=>({phase,generation:"18446744073709551615",terminal_generation:"18446744073709551615",
-      next_generation:"3",stop_exit:0,result_commits:0,
-      phase_ms:1,kernel_at_ms:2,stop_ms:3,ack_ms:4,kernel_done_ms:5,terminal_ms:6,
-      quiescent_ms:7,settled_ms:8,release_ms:9,readmit_ms:10}));
+  const attempts = stopAttempts();
   const check = rows => checkReadiness({stop:{scope:bound,attempts:rows}},run).includes("stop");
   assert.equal(check(attempts),false);
   for(const phase of attempts.map(e=>e.phase))assert.equal(check(attempts.filter(e=>e.phase!==phase)),true);
   assert.equal(check(attempts.map(e=>({...e,terminal_generation:4}))),true);
   assert.equal(check(attempts.map(e=>({...e,kernel_done_ms:3}))),true);
+  assert.equal(check(attempts.map(e=>({...e,generation:"9",terminal_generation:"9"}))),true);
+  assert.equal(check([...attempts,attempts[0]]),true);
+});
+
+function uiFixture(scope) {
+  const pid = 77;
+  const generation = "19";
+  const session = "software-observation-fixture";
+  const windows = ["before","before-repeat","under-load","after"].map((state,number)=>{
+    const start_ms = 10_000 * number;
+    const events = Array.from({length:40},(_,seq)=>{
+      const scheduled_ms = start_ms + seq * 250;
+      return {seq,pid,generation,session,action:["edit","panel","scroll"][seq%3],lost:false,
+        scheduled_ms,ingress_ms:scheduled_ms+1,handler_ms:scheduled_ms+2,dom_ms:scheduled_ms+3,
+        render_ms:scheduled_ms+4,render_observation:"presentation_feedback"};
+    });
+    return {state,start_ms,events,duration_ms:10_000,step_ms:250,clock_error_ms:0.25,scheduled_events:40};
+  });
+  return {scope,window_pid:pid,generation,session,windows,work:{pid:78,generation,session,
+    kernel_intervals:[{start_ms:20_000,end_ms:30_000}]},
+  stop_probe:{pid,generation:"20",session:"separate-stop-fixture",action:"stop",dispatched:true,ack_generation:"20",
+    result_commits:0,ingress_ms:1,handler_ms:2,dom_ms:3,render_ms:4,render_observation:"presentation_feedback",
+    ack_ms:5,terminal_ms:6,quiescent_ms:7,release_ms:8}};
+}
+
+test("UI proof rejects mismatched input, timing, phase and Stop evidence", () => {
+  const good = uiFixture(bound);
+  assert.ok(assessUiEvidence(good).accepted);
+  for (const change of [
+    doc=>{delete doc.windows[2].events[0].handler_ms;},
+    doc=>{doc.windows[2].events[0].pid=78;},
+    doc=>{doc.windows[2].events[0].lost=true;},
+    doc=>{doc.windows[2].events.pop();},
+    doc=>{doc.windows[2].events[0].render_observation="requestAnimationFrame";},
+    doc=>{doc.work.kernel_intervals=[{start_ms:15_000,end_ms:19_000}];},
+    doc=>{doc.stop_probe.ack_generation="19";},
+    doc=>{doc.stop_probe.release_ms=1;},
+    doc=>{for (const row of doc.windows[2].events) row.render_ms+=35;},
+  ]) {
+    const damaged = structuredClone(good);
+    change(damaged);
+    assert.equal(assessUiEvidence(damaged).accepted,false);
+    assert(checkReadiness({ui:damaged},run).includes("ui"));
+  }
 });
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -156,7 +211,8 @@ function fixture(t, desktopPath) {
     return {role,pin:id.pin,use_digest:bodyDigest,received_at_ms:1,use_at_ms:2,terminal_ms:3,release_ms:4};
   }
   const staticFiles = {
-    build:{scope,android_apk:sum("a"),android_native:sum("b"),cargo_lock:sum("c"),peer_binaries:peerBinaries},
+    build:{scope,android_apk:sum("a"),android_native:sum("b"),cargo_lock:sum("c"),
+      peer_binaries:peerBinaries,peer_pins:current.partnerPins},
     protocol:{digest:bound.protocol},
     isolation:{scope,processes:[
       {role:"broker"}, ...peerRoles.map(peer=>({role:"read-helper",peer})), {role:"cuda"},
@@ -178,13 +234,8 @@ function fixture(t, desktopPath) {
     quota:{scope,samples:["forward-roll","backward-day","restart","lot-rejected","duplicate-receipt"].map(event=>({
       event,before:1,after:1,bound:10,denied_bytes:0,open_before:1,open_after:1,day_before:2,day_after:3,
     }))},
-    stop:{scope,attempts:["before-owner","before-first-byte","partial-frame","isolated-loading","executing"].map(phase=>({
-      phase,generation:"18446744073709551615",terminal_generation:"18446744073709551615",next_generation:"2",
-      stop_exit:0,result_commits:0,phase_ms:1,kernel_at_ms:2,stop_ms:3,ack_ms:4,kernel_done_ms:5,terminal_ms:6,
-      quiescent_ms:7,settled_ms:8,release_ms:9,readmit_ms:10,
-    }))},
-    ui:{scope,window_pid:77,events:["before","under-load","after"].flatMap(state=>
-      ["edit","panel","scroll","stop"].map(action=>({state,action,pid:77,ingress_ms:1,handler_ms:2,dom_ms:3,render_ms:4})))},
+    stop:{scope,attempts:stopAttempts()},
+    ui:uiFixture(scope),
     compatibility:{scope,parent_mt:git("1"),parent_ne:git("2"),test_tree:git("3"),
       platforms:["linux-x64","macos-arm64","windows-x64"],fixture:{signed_inputs:1,terminal_exit:0,corrupt_copy_exit:1}},
     ci:{scope,jobs:expectedJobNames.map((key,i)=>{
@@ -247,20 +298,25 @@ test("offline intake enumerates every missing source and cannot grant execution"
 test("the independent verifier binds exact payload bytes and build scope", () => {
   const independent = ephemeralIdentity();
   const untrusted = ephemeralIdentity();
-  const payload = approvalPayload(sum("a"),run);
+  const scope = approvalPayload(sum("a"),run);
+  const now = Date.now();
+  const payload = {...scope, issued_ms:now-1000, expires_ms:now+10_000};
   const signed = (document,signer = independent) => {
     const bytes = json(document);
     return {leaf:signer.der.toString("base64"),payload:bytes.toString("base64"),
-      signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/1\0"),bytes]))
+      signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/2\0"),bytes]))
         .toString("base64")};
   };
   const valid = signed(payload);
   const check = (seal = valid, der = independent.der, pin = independent.pin) =>
-    checkApproval(json(seal),der,pin,payload);
+    checkApproval(json(seal),der,pin,scope,now);
   check();
   assert.throws(() => check(signed(payload,untrusted)),/untrusted signer/);
   assert.throws(() => check(valid,untrusted.der),/untrusted verifier/);
   assert.throws(() => check(signed({...payload,desktop:sum("0")})),/approval scope/);
+  assert.throws(() => check(signed({...payload,expires_ms:now})),/approval time/);
+  assert.throws(() => check(signed({...payload,issued_ms:now+1})),/approval time/);
+  assert.throws(() => check(signed({...payload,expires_ms:Date.UTC(2051,0,1)})),/certificate validity/);
   assert.throws(() => check({...valid,payload:json({...payload,index:sum("0")}).toString("base64")}),
     /approval signature/);
 });
@@ -272,18 +328,35 @@ test("local static inputs are bound to signed reads and exact build anchors", {
   const anchors = {...current, apk:staticFiles.build.android_apk,
     androidNative:staticFiles.build.android_native,cargoLock:staticFiles.build.cargo_lock,peerBinaries};
   const signer = ephemeralIdentity();
+  const check = (run=anchors) => inspectEvidence(evidence,run,profile,signer.pin);
+  assert.equal(check().documents_complete,true);
+  assert.equal(check().approval_verified,false);
   writeFileSync(join(profile,"mt013-evidence-verifier.der"),signer.der);
-  const bytes = json(approvalPayload(index,anchors));
+  const now = Date.now();
+  const bytes = json({...approvalPayload(index,anchors),issued_ms:now-1000,expires_ms:now+60_000});
   writeFileSync(join(profile,`mt013-evidence-approval-${index}.json`),json({
     leaf:signer.der.toString("base64"),payload:bytes.toString("base64"),
-    signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/1\0"),bytes]))
+    signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/2\0"),bytes]))
       .toString("base64"),
   }));
-  const check = (run=anchors) => inspectEvidence(evidence,run,profile,signer.pin);
   assert.deepEqual(check().problems,[]);
   assert.equal(check().approval_verified,true);
   assert.equal(check().FULL_RUN_ALLOWED,false);
   assert.equal(check({...anchors,apk:sum("0")}).approval_verified,false);
+  for (const name of sources) {
+    const document = join(evidence, name + ".json");
+    renameSync(document, document + ".inactive");
+    try {
+      assert.equal(check().approval_verified,false, name);
+      assert.ok(check().problems.some(row=>row.item===name && row.reason==="missing"), name);
+    } finally {
+      renameSync(document + ".inactive", document);
+    }
+  }
+  const verifier = join(profile,"mt013-evidence-verifier.der");
+  renameSync(verifier, verifier + ".revoked");
+  assert.equal(check().approval_verified,false);
+  renameSync(verifier + ".revoked", verifier);
   const path = join(evidence,"s21.ndjson");
   const old = readFileSync(path);
   writeFileSync(path,Buffer.concat([old,Buffer.from("\n")]));

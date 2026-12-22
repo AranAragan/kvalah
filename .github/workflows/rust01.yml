@@ -505,6 +505,14 @@ jobs:
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 -vV | tee "$RUST01_EVIDENCE/msrv.log"
           tr -d '\r' < "$RUST01_EVIDENCE/msrv.log" | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Pin the interpreter for Windows MSRV sidecar tests
+        run: |
+          set -euo pipefail
+          python -I -S -c "import pathlib, sys; p=pathlib.Path(sys.executable); assert sys.version_info[:2] == (3, 12) and p.is_absolute() and p.is_file() and sys.executable == sys._base_executable; print('KVALAH_RUST02_PYTHON=' + str(p))" | tr -d '\r' >> "$GITHUB_ENV"
+          python -I -S --version 2>&1 | tee -a "$RUST01_EVIDENCE/msrv.log"
       - name: Windows MSRV locked workspace build
         run: |
           set -euo pipefail

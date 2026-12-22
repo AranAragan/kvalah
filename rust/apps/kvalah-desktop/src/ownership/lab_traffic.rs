@@ -294,6 +294,24 @@ mod tests {
     fn zero_wire_settlement_releases_the_persisted_bound_after_midnight() -> io::Result<()> {
         const BOUND: u64 = 1_846_033;
         const FIRST_DAY: u32 = 20_808;
+        let uncertain = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let book = Directory::open(uncertain.path()).map_err(io::Error::other)?;
+        transaction_at(
+            &book,
+            || Ok(FIRST_DAY),
+            |ledger| ledger.reserve_exact(BOUND, &[("unfinished", BOUND)]),
+        )?;
+        transaction_at(
+            &book,
+            || Ok(FIRST_DAY + 1),
+            |ledger| {
+                ledger.finish("unfinished", None)?;
+                assert_eq!(ledger.charged()?, BOUND);
+                assert!(ledger.finish("unfinished", Some(0)).is_err());
+                Ok(())
+            },
+        )?;
+
         let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
         let open = || Directory::open(temp.path()).map_err(io::Error::other);
         transaction_at(

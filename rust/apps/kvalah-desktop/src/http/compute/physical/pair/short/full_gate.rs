@@ -24,6 +24,7 @@ struct EvidenceIndex {
 struct BuildEvidence {
     cargo_lock: String,
     peer_binaries: BTreeMap<Role, String>,
+    peer_pins: BTreeMap<Role, String>,
     android_apk: String,
     android_native: String,
 }
@@ -126,7 +127,12 @@ fn read_approval(authority: &Directory, index: &str) -> io::Result<EvidenceAppro
         &format!("mt013-evidence-approval-{index}.json"),
         8192,
     )?;
-    campaign_readiness::approved_evidence(&seal, &verifier).map_err(|_| {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid())?
+        .as_millis();
+    let now_ms = u64::try_from(now).map_err(|_| invalid())?;
+    campaign_readiness::approved_evidence(&seal, &verifier, now_ms).map_err(|_| {
         io::Error::other("campaign evidence approval is invalid for the pinned verifier")
     })
 }
@@ -194,6 +200,12 @@ fn approved(
     ensure(
         build.cargo_lock == lab::digest(LOCKFILE)
             && build.peer_binaries.keys().copied().eq(PEERS)
+            && build.peer_pins.keys().copied().eq(PEERS)
+            && admission
+                .route
+                .peers
+                .iter()
+                .all(|(role, node)| build.peer_pins.get(role) == Some(&node.peer))
             && [&build.android_apk, &build.android_native]
                 .iter()
                 .all(|v| kvalah_transport::parse_certificate_pin(v).is_ok()),

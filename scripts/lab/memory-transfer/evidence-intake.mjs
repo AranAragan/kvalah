@@ -6,6 +6,7 @@ import {fileURLToPath} from "node:url";
 import {checkReadiness, sources} from "./full-run-gate.mjs";
 import {checkTranscript} from "./receipts.mjs";
 import {peerRoles} from "./session-readiness.mjs";
+import {assessUiEvidence} from "./ui-evidence.mjs";
 
 const protocol = "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
 const required = [...sources, ...peerRoles];
@@ -48,10 +49,10 @@ function base64(value, max) {
 export function approvalPayload(index, run) {
   check(digest(index) && git(run.commit) && git(run.tree) && digest(run.desktop) && digest(run.helper),
     "approval scope");
-  return {schema:1, index, ...scope(run), protocol};
+  return {schema:2, index, ...scope(run), protocol};
 }
 
-export function checkApproval(raw, verifier, expectedVerifier, expectedPayload) {
+export function checkApproval(raw, verifier, expectedVerifier, expectedPayload, now = Date.now()) {
   check(digest(expectedVerifier) && sha(verifier) === expectedVerifier, "untrusted verifier");
   const cert = new X509Certificate(verifier);
   check(cert.raw.equals(verifier) && cert.publicKey.asymmetricKeyDetails?.namedCurve === "prime256v1",
@@ -62,11 +63,15 @@ export function checkApproval(raw, verifier, expectedVerifier, expectedPayload) 
   check(leaf.length === verifier.length && timingSafeEqual(leaf, verifier), "untrusted signer");
   const payload = base64(seal.payload, 4096);
   const signature = base64(seal.signature, 72);
-  check(verify("sha256", Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/1\0"), payload]),
+  check(verify("sha256", Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/2\0"), payload]),
     cert.publicKey, signature), "approval signature");
   const actual = json(payload);
-  check(sameKeys(actual, Object.keys(expectedPayload)) &&
+  check(sameKeys(actual, [...Object.keys(expectedPayload), "issued_ms", "expires_ms"]) &&
     Object.entries(expectedPayload).every(([key, value]) => actual[key] === value), "approval scope");
+  check(Number.isSafeInteger(actual.issued_ms) && Number.isSafeInteger(actual.expires_ms) &&
+    actual.issued_ms > 0 && actual.issued_ms <= now && now < actual.expires_ms &&
+    actual.issued_ms >= Date.parse(cert.validFrom) && actual.expires_ms <= Date.parse(cert.validTo),
+  "approval time or verifier certificate validity");
 }
 
 export function inspectEvidence(directory, run, authority, verifierPin) {
@@ -125,8 +130,9 @@ export function inspectEvidence(directory, run, authority, verifierPin) {
     if (!build) return true;
     check(build.android_apk === run.apk && build.android_native === run.androidNative &&
       build.cargo_lock === run.cargoLock &&
-      sameKeys(build.peer_binaries, peerRoles) &&
-      peerRoles.every(role => build.peer_binaries[role] === run.peerBinaries?.[role]), "build anchor mismatch");
+      sameKeys(build.peer_binaries, peerRoles) && sameKeys(build.peer_pins, peerRoles) &&
+      peerRoles.every(role => build.peer_binaries[role] === run.peerBinaries?.[role] &&
+        build.peer_pins[role] === run.partnerPins?.[role]), "build anchor mismatch");
     return true;
   });
   record("traffic", () => {
@@ -145,7 +151,10 @@ export function inspectEvidence(directory, run, authority, verifierPin) {
     return true;
   });
   for (const source of checkReadiness(documents, run)) {
-    if (!problems.some(entry => entry.item === source)) problems.push({item:source,reason:"evidence contract"});
+    if (!problems.some(entry => entry.item === source)) {
+      const details = source === "ui" ? assessUiEvidence(documents.ui).problems : [];
+      problems.push({item:source,reason:"evidence contract",...(details.length ? {details} : {})});
+    }
   }
   const documentsComplete = !problems.some(entry => entry.item !== "index");
   const indexValid = !problems.some(entry => entry.item === "index");

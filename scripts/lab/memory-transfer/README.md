@@ -108,6 +108,10 @@ certificate pins, peer binaries, APK, Android native image and Cargo.lock.
 Use `prepare` to write the exact static index once and print an unsigned request
 when all ten documents and three verified transcripts pass intake. The
 independent reviewer must replay the primary records before signing it.
+The verifier signs the schema 2 request with its own `issued_ms` and
+`expires_ms` UTC bounds inside the trusted verifier certificate validity.
+Each native execution grant must fit within that signed interval. The build
+document binds the approved identity of each storage peer to the active route.
 Use `verify` with the verifier pin obtained independently of the evidence to
 check the returned approval. The tool reports its checks without issuing
 consent or preparing a live session.

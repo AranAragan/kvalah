@@ -13,7 +13,7 @@ use std::{
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/1\0";
+const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/2\0";
 const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
 const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/1\0";
 pub const PROTOCOL_DOCUMENT: &str =
@@ -41,6 +41,8 @@ pub struct EvidenceApproval {
     pub desktop: String,
     pub helper: String,
     pub protocol: String,
+    pub issued_ms: u64,
+    pub expires_ms: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -112,14 +114,31 @@ fn signed_payload(signature: &Signed, pin: &str, domain: &[u8]) -> io::Result<Ve
     Ok(message)
 }
 
-pub fn approved_evidence(raw: &[u8], verifier_der: &[u8]) -> io::Result<EvidenceApproval> {
+pub fn approved_evidence(
+    raw: &[u8],
+    verifier_der: &[u8],
+    now_ms: u64,
+) -> io::Result<EvidenceApproval> {
     let approval: Signed = serde_json::from_slice(raw)?;
     let approval: EvidenceApproval = serde_json::from_slice(&signed_payload(
         &approval,
         &hex(&hash(verifier_der)),
         APPROVAL,
     )?)?;
-    check(approval.schema == 1 && approval.protocol == PROTOCOL_DOCUMENT)?;
+    check(
+        approval.schema == 2
+            && approval.protocol == PROTOCOL_DOCUMENT
+            && approval.issued_ms > 0
+            && approval.issued_ms <= now_ms
+            && now_ms < approval.expires_ms,
+    )?;
+    let (remaining, verifier) = X509Certificate::from_der(verifier_der).map_err(|_| bad())?;
+    let validity = verifier.validity();
+    check(
+        remaining.is_empty()
+            && i128::from(approval.issued_ms) >= i128::from(validity.not_before.timestamp()) * 1000
+            && i128::from(approval.expires_ms) <= i128::from(validity.not_after.timestamp()) * 1000,
+    )?;
     for value in [&approval.commit, &approval.tree] {
         check(
             value.len() == 40
@@ -280,6 +299,7 @@ pub fn verify_readiness(
     let issued_ms = grant.issued.checked_mul(1000).ok_or_else(bad)?;
     let expires_ms = grant.expires.checked_mul(1000).ok_or_else(bad)?;
     check(issued_ms <= now_ms && now_ms < expires_ms && expires_ms - issued_ms <= 1_500_000)?;
+    check(build.issued_ms <= issued_ms && expires_ms <= build.expires_ms)?;
     check(devices.keys().copied().eq(Role::ALL))?;
     let msi = devices.get(&Role::Msi).ok_or_else(bad)?;
     check(msi.pin == grant.identity && msi.binary == grant.desktop && msi.planned_bytes > 0)?;
@@ -363,19 +383,33 @@ mod tests {
     fn pinned_approval_does_not_accept_a_client_self_signed_index() -> io::Result<()> {
         let (trusted, key) = signing_key()?;
         let (foreign, client) = signing_key()?;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| bad())?
+                .as_millis(),
+        )
+        .map_err(|_| bad())?;
         let approval = EvidenceApproval {
-            schema: 1,
+            schema: 2,
             index: "1".repeat(64),
             commit: "2".repeat(40),
             tree: "3".repeat(40),
             desktop: "4".repeat(64),
             helper: "5".repeat(64),
             protocol: PROTOCOL_DOCUMENT.into(),
+            issued_ms: now_ms,
+            expires_ms: now_ms + 10_000,
         };
         let good = serde_json::to_vec(&signed(APPROVAL, &approval, &trusted, &key)?)?;
-        assert_eq!(approved_evidence(&good, &trusted)?.index, approval.index);
+        assert_eq!(
+            approved_evidence(&good, &trusted, now_ms)?.index,
+            approval.index
+        );
         let forged = serde_json::to_vec(&signed(APPROVAL, &approval, &foreign, &client)?)?;
-        assert!(approved_evidence(&forged, &trusted).is_err());
+        assert!(approved_evidence(&forged, &trusted, now_ms).is_err());
+        assert!(approved_evidence(&good, &trusted, approval.expires_ms).is_err());
+        assert!(approved_evidence(&good, &trusted, now_ms - 1).is_err());
         Ok(())
     }
 
@@ -390,13 +424,15 @@ mod tests {
             .map(|(&role, (der, _))| (role, hex(&hash(der))))
             .collect::<BTreeMap<_, _>>();
         let build = EvidenceApproval {
-            schema: 1,
+            schema: 2,
             index: "1".repeat(64),
             commit: "2".repeat(40),
             tree: "3".repeat(40),
             desktop: "4".repeat(64),
             helper: "5".repeat(64),
             protocol: PROTOCOL_DOCUMENT.into(),
+            issued_ms: 1_000,
+            expires_ms: 100_000,
         };
         let pin = "6".repeat(64);
         let grant = Grant {

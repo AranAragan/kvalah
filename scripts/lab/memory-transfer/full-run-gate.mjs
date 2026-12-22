@@ -4,6 +4,7 @@ import {lstatSync, readFileSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {checkTranscript} from "./receipts.mjs";
 import {checkCurrentSession, generation, peerRoles as roles} from "./session-readiness.mjs";
+import {assessUiEvidence} from "./ui-evidence.mjs";
 
 const protocolDigest = "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
 const targetDigest = "8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5";
@@ -49,7 +50,8 @@ export function checkReadiness(files, run) {
     build(d) {
       return gitId(run.commit) && gitId(run.tree) && digest(run.desktop) && digest(run.helper) &&
         digest(d.android_apk) && digest(d.android_native) && digest(d.cargo_lock) && scoped(d, run) &&
-        roles.every(role => digest(d.peer_binaries?.[role]));
+        roles.every(role => digest(d.peer_binaries?.[role]) && digest(d.peer_pins?.[role]) &&
+          d.peer_pins[role] === run.partnerPins?.[role]);
     },
     protocol(d) {
       return d.digest === protocolDigest;
@@ -104,7 +106,8 @@ export function checkReadiness(files, run) {
       });
     },
     stop(d) {
-      return scoped(d,run) && phases.every(phase => {
+      return scoped(d,run) && d.attempts.length === phases.length &&
+        new Set(d.attempts.map(attempt => attempt.generation)).size === phases.length && phases.every(phase => {
         const e = d.attempts.find(attempt=>attempt.phase===phase);
         return e && generation(e.generation) && generation(e.next_generation) &&
           e.generation === e.terminal_generation && e.next_generation !== e.generation &&
@@ -114,11 +117,7 @@ export function checkReadiness(files, run) {
       });
     },
     ui(d) {
-      return scoped(d,run) && ["edit","panel","scroll","stop"].every(action =>
-        d.events.some(e=>e.action===action && e.pid===d.window_pid && e.state==="under-load" &&
-          timeOrder([e.ingress_ms,e.handler_ms,e.dom_ms,e.render_ms]))) &&
-        !d.events.some(e=>e.lost === true) &&
-        ["before","under-load","after"].every(state=>d.events.some(e=>e.state===state));
+      return scoped(d,run) && assessUiEvidence(d).accepted;
     },
     compatibility(d) {
       return scoped(d,run) && gitId(d.parent_mt) && gitId(d.parent_ne) && gitId(d.test_tree) &&

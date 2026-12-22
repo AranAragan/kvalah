@@ -73,6 +73,23 @@ def count_page_bytes(raw):
     return len(raw)
 
 
+def read_protected_page(path, expected, first_digest):
+    size = expected["bytes"]
+    require(type(size) is int and 3072 <= size <= 192 * 3072 and size % 3072 == 0)
+    with path.open("rb", buffering=0) as source:
+        require(os.fstat(source.fileno()).st_size == size)
+        opened_ns = time.monotonic_ns()
+        fragment = source.read(3072)
+        read_ns = time.monotonic_ns()
+        require(len(fragment) == 3072 and sha(fragment) == first_digest)
+        # The bytes from this timed read become the first vector in the actual tensor.
+        raw = fragment + source.read(size - len(fragment))
+        require(os.fstat(source.fileno()).st_size == size)
+    require(len(raw) == size and sha(raw) == expected["digest"])
+    return raw, {"position": 0, "offset": 0, "bytes": len(fragment), "sha256": first_digest,
+                 "started_ns": str(opened_ns), "finished_ns": str(read_ns)}
+
+
 def load_backend():
     global torch, F, safe_open, load_file, save_file
     sys.path.insert(0, str(Path(sys.executable).parent / "Lib" / "site-packages"))
@@ -353,12 +370,15 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             hits = len(ids)
             page = inp / ("page-" + str(i))
             require(hits <= 192 and page.stat().st_size == hits * 3072)
-            raw = page.read_bytes()
+            if mode in PROTECTED_INPUTS:
+                require(page_bind is not None and hits > 0)
+                bound = page_bind["pages"][i]
+                require(bound["bytes"] == hits * 3072)
+                raw, fragment_read = read_protected_page(page, bound, ids[0])
+            else:
+                raw = page.read_bytes()
             read_bytes = len(raw)
             digest = sha(raw)
-            if mode in PROTECTED_INPUTS:
-                require(page_bind is not None and
-                        page_bind["pages"][i] == {"digest": digest, "bytes": read_bytes})
             require([sha(raw[j:j+3072]) for j in range(0, len(raw), 3072)] == ids)
             m = torch.frombuffer(bytearray(raw), dtype=torch.float16).view(-1, 1536).float().mean(0, keepdim=True) if hits else torch.zeros(1, 1536)
             require(bool(torch.isfinite(m).all()))
@@ -367,6 +387,7 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             hits = n[0]
             if mode == "score-target":
                 shuffled, _ = retrieve([r["query"]], bank, True)
+        kernel_started_ns = time.monotonic_ns()
         hidden = encode_batch(model, [r])
         base = F.linear(hidden, model.head)
         if donor:
@@ -380,13 +401,15 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             require(memory_cuda.is_cuda and hidden.is_cuda and model.head.is_cuda)
             predictions = {mode: adjusted(hidden, memory_cuda, model.head, states[1])}
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
+        kernel_finished_ns = time.monotonic_ns()
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
         record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
         if mode in PROTECTED_INPUTS:
             record.update(source_index=PROTECTED_INPUTS[mode][1][i], row_hash=r["hash"],
                           logits=logits[mode], page_tensor_device=str(memory_cuda.device),
-                          compute_device=str(hidden.device))
+                          compute_device=str(hidden.device), fragment_read=fragment_read,
+                          kernel_started_ns=str(kernel_started_ns), kernel_finished_ns=str(kernel_finished_ns))
         yield record
     require(len(outputs) == len(rows))
     write_output(out / "predictions.json", outputs)

@@ -241,6 +241,28 @@ fn verified_cuda_use(
     })
 }
 
+fn verify_consumed_fragment(page: &Value, record: &Value) -> io::Result<()> {
+    let first = &page["positions"][0];
+    let read = &record["fragment_read"];
+    check(
+        first["position"] == 0
+            && read["position"] == first["position"]
+            && read["offset"] == 0
+            && read["bytes"] == LEN
+            && read["sha256"] == first["object"],
+    )?;
+    let tick = |value: &Value| generation_of(value)?.parse::<u64>().map_err(|_| bad());
+    let read_started = tick(&read["started_ns"])?;
+    let read_finished = tick(&read["finished_ns"])?;
+    let kernel_started = tick(&record["kernel_started_ns"])?;
+    let kernel_finished = tick(&record["kernel_finished_ns"])?;
+    check(
+        read_started <= read_finished
+            && read_finished <= kernel_started
+            && kernel_started < kernel_finished,
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoredRows {
@@ -428,6 +450,7 @@ impl ScoreFrames {
                 }
             }
             verified_cuda_use(&self.proof, &reads, &seen)?;
+            verify_consumed_fragment(page, record)?;
             self.result.rows.push(record.clone());
             return Ok(());
         }
@@ -801,7 +824,9 @@ mod tests {
         let result = json!({"pid":21,"index":1,"mode":"score-short","data":{
             "row":0,"source_index":index,"row_hash":proof["pages"][0]["row"],
             "digest":digest,"read_bytes":count*LEN,"hits":count,"page_tensor_device":"cuda:0",
-            "compute_device":"cuda:0","logits":scores
+            "compute_device":"cuda:0","logits":scores,"kernel_started_ns":"13","kernel_finished_ns":"14",
+            "fragment_read":{"position":0,"offset":0,"bytes":LEN,"sha256":proof["pages"][0]["positions"][0]["object"],
+              "started_ns":"11","finished_ns":"12"}
         }});
         let end = json!({"terminal":{"frozen":true,"pid":21,"steps":1,
             "outputs":{"predictions.json":"ee".repeat(32)}}});
@@ -820,6 +845,15 @@ mod tests {
         let mut bad = result.clone();
         bad["data"]["logits"][0] = json!(1.);
         assert!(trial.observe(1, "stream", &bad).is_err());
+        for (field, replacement) in [
+            ("offset", json!(LEN)),
+            ("sha256", json!("ff".repeat(32))),
+            ("finished_ns", json!("15")),
+        ] {
+            let mut bad = result.clone();
+            bad["data"]["fragment_read"][field] = replacement;
+            assert!(trial.observe(1, "stream", &bad).is_err());
+        }
         trial.observe(1, "stream", &result).unwrap();
         assert!(trial.observe(1, "stream", &result).is_err());
         trial.observe(2, "stream", &end).unwrap();

@@ -35,9 +35,11 @@ time.sleep(60)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    wait_file(&root.join("ready"));
-    parent.kill().unwrap();
-    parent.wait().unwrap();
+    let ready = wait_file(&root.join("ready"));
+    let killed = parent.kill();
+    let exit = parent.wait().unwrap();
+    assert!(ready, "Windows crash fixture did not become ready: {exit}");
+    killed.unwrap();
     thread::sleep(Duration::from_millis(1450));
     assert!(!root.join("leaked").exists());
 }
@@ -81,12 +83,12 @@ fn fixture(script: &str) -> (tempfile::TempDir, Config) {
     config.test_backend = true;
     (tmp, config)
 }
-fn wait_file(path: &Path) {
+fn wait_file(path: &Path) -> bool {
     let start = Instant::now();
     while !path.is_file() && start.elapsed() < WAIT {
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(path.is_file());
+    path.is_file()
 }
 
 #[test]
@@ -363,9 +365,12 @@ time.sleep(60)
         .spawn()
         .unwrap();
     let s = Supervisor::spawn(cfg).unwrap();
-    wait_file(&root.join("ready"));
-    s.shutdown(Duration::from_millis(10)).unwrap();
-    assert!(unrelated.wait_with_output().unwrap().status.success());
+    let ready = wait_file(&root.join("ready"));
+    let stopped = s.shutdown(Duration::from_millis(10));
+    let unrelated_exit = unrelated.wait_with_output().unwrap().status;
+    assert!(ready, "Sidecar and its descendant did not become ready");
+    stopped.unwrap();
+    assert!(unrelated_exit.success());
     thread::sleep(Duration::from_millis(950));
     assert!(!root.join("leaked").exists());
 }

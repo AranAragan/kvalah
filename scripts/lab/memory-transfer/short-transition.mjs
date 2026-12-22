@@ -14,6 +14,8 @@ export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordin
     throw Error("verified short CUDA page usage");
   }
   const page = proof.pages[ordinal];
+  const first = page?.positions?.[0];
+  const read = record?.fragment_read;
   const sourceIndex = rowCount === 3 ? ordinal + 1 : ordinal;
   const logits = record?.logits;
   if (!(page && record?.row === ordinal && page.i === ordinal &&
@@ -21,6 +23,8 @@ export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordin
     hex64(page.row) && page.row === record.row_hash && hex64(page.row_digest) && page.row_digest === record.digest &&
     Number.isSafeInteger(page.bytes) && page.bytes > 0 && page.bytes % 3072 === 0 &&
     page.bytes === record.read_bytes && record.hits === page.bytes / 3072 &&
+    first?.position === 0 && read?.position === 0 && read.offset === 0 && read.bytes === 3072 &&
+    hex64(read.sha256) && read.sha256 === first.object && read.sha256 === first.read?.object &&
     record.page_tensor_device === "cuda:0" && record.compute_device === "cuda:0" &&
     Array.isArray(logits) && logits.length === 4 && logits.every(Number.isFinite))) {
     throw Error("verified short CUDA page usage");

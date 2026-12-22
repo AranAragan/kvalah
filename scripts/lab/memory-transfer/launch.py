@@ -47,6 +47,11 @@ class Accounting(c.Structure):
                 ("active", w.DWORD), ("terminated", w.DWORD)]
 
 
+class IoCounters(c.Structure):
+    _fields_ = [(name, c.c_uint64) for name in (
+        "reads", "writes", "others", "read_bytes", "write_bytes", "other_bytes")]
+
+
 kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.CloseHandle.argtypes = [w.HANDLE]
 kernel.LocalFree.argtypes = [w.LPVOID]
@@ -58,6 +63,8 @@ kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
 kernel.QueryInformationJobObject.argtypes = [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, w.LPVOID]
 kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
 kernel.GetProcessTimes.argtypes = [w.HANDLE]+[c.POINTER(w.FILETIME)]*4
+kernel.GetProcessIoCounters.argtypes = [w.HANDLE, c.POINTER(IoCounters)]
+kernel.GetProcessIoCounters.restype = w.BOOL
 kernel.ResumeThread.argtypes = [w.HANDLE]
 kernel.ResumeThread.restype = w.DWORD
 kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
@@ -66,6 +73,12 @@ kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
 def require(ok):
     if not ok:
         raise OSError("isolated launch refused")
+
+
+def process_read_bytes(handle):
+    counters = IoCounters()
+    require(kernel.GetProcessIoCounters(handle, c.byref(counters)))
+    return counters.read_bytes
 
 
 def launch(sid, exe, args, dest, role, start, short):
@@ -129,10 +142,13 @@ def launch(sid, exe, args, dest, role, start, short):
                 with exe.open("rb") as binary:
                     identity = hashlib.file_digest(binary, "sha256").hexdigest()
                 created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                reads = process_read_bytes(handle)
+                launched_ns = time.monotonic_ns()
                 print(json.dumps({"short_cuda_job":True,"pid":pi.pid,"parent":os.getpid(),
                                   "creation_ticks":str(created),"binary_sha256":identity,
                                   "handles":0,"cpu_pct":bound,"memory_limit_bytes":limits.memory[0],
-                                  "job_member_limit":1,"child_process_policy":"restricted"}),
+                                  "job_member_limit":1,"child_process_policy":"restricted",
+                                  "observed_ns":str(launched_ns),"process_read_bytes":reads}),
                       file=sys.stderr,flush=True)
                 require(kernel.ResumeThread(thread) == 1)
                 suspended = False
@@ -147,6 +163,18 @@ def launch(sid, exe, args, dest, role, start, short):
                     continue
                 data = verified(message, pi.pid)
                 require(data["index"] == index)
+                if short and index > 0:
+                    row = data["data"]
+                    fragment = row["fragment_read"]
+                    after = process_read_bytes(handle)
+                    moment = time.monotonic_ns()
+                    require(after - reads >= row["read_bytes"] > 0 and fragment["bytes"] == 3072)
+                    require(launched_ns <= int(fragment["started_ns"]) <= int(fragment["finished_ns"])
+                            <= int(row["kernel_started_ns"]) < int(row["kernel_finished_ns"]) <= moment)
+                    print(json.dumps({"short_cuda_io":True,"pid":pi.pid,"index":index,
+                                      "bytes_before":reads,"bytes_after":after,"observed_ns":str(moment)}),
+                          file=sys.stderr,flush=True)
+                    reads = after
                 send(role, index, data, start)
                 request = json.loads(sys.stdin.buffer.readline(1024))
                 require(request["seq"] == index + 1 and request["op"] == "next")
@@ -162,7 +190,8 @@ def launch(sid, exe, args, dest, role, start, short):
                 state = Accounting()
                 require(kernel.QueryInformationJobObject(job, 1, c.byref(state), c.sizeof(state), None))
                 require(state.active == 0 and state.total == 1)
-                print(json.dumps({"short_cuda_job_empty":True,"pid":pi.pid,"members":state.active}),
+                print(json.dumps({"short_cuda_job_empty":True,"pid":pi.pid,"members":state.active,
+                                  "observed_ns":str(time.monotonic_ns())}),
                       file=sys.stderr,flush=True)
             return pi.pid, index, start
         finally:

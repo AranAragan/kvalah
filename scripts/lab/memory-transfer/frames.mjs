@@ -2,6 +2,7 @@
 import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
 import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
 import {assertAcceptedShort, assertVerifiedCudaUse} from "./short-transition.mjs";
+import {assertCudaStartupIsolation} from "./short-isolation.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
 import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
@@ -100,6 +101,7 @@ try {
       pk=key;
       session=msg.session;
       check(typeof session==="string" && msg.payload.data?.data?.container===true,"sandbox");
+      if(protectedRun) assertCudaStartupIsolation(msg.payload.data,mode);
     }
     check(msg.session===session&&msg.payload.seq===seq&&msg.payload.role===(mode==="fit"?"train":"evaluate"),"out of order");
     check(msg.budget.gpu_target_pct<=25&&msg.budget.cpu_target_pct<=25&&msg.budget.daily_hours<=24,"limits");
