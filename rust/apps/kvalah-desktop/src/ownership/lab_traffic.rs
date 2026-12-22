@@ -109,6 +109,14 @@ impl Ledger {
 }
 
 fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T> {
+    transaction_at(root, || budget::local_day(budget::now()?), f)
+}
+
+fn transaction_at<T>(
+    root: &Directory,
+    local_day: impl FnOnce() -> io::Result<u32>,
+    f: impl FnOnce(&mut Ledger) -> io::Result<T>,
+) -> io::Result<T> {
     let lock = root
         .lock_file(".compute-budget-lock")
         .map_err(io::Error::other)?;
@@ -119,7 +127,7 @@ fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>
         .map(serde_json::from_slice)
         .transpose()?
         .unwrap_or_default();
-    state.roll(budget::local_day(budget::now()?)?)?;
+    state.roll(local_day()?)?;
     let result = f(&mut state)?;
     let bytes = serde_json::to_vec(&state)?;
     if bytes.len() > LIMIT {
@@ -152,6 +160,22 @@ pub(crate) fn check_available(
     available: u64,
     amount: u64,
 ) -> io::Result<()> {
+    observe(root, |snapshot| {
+        snapshot.reserve_exact(available, &[(id, amount)])
+    })
+}
+
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) fn remaining(root: &Directory, policy: u64) -> io::Result<u64> {
+    observe(root, |snapshot| {
+        Ok(policy.saturating_sub(snapshot.charged()?))
+    })
+}
+
+fn observe<T>(
+    root: &Directory,
+    inspect: impl FnOnce(&mut Ledger) -> io::Result<T>,
+) -> io::Result<T> {
     let lock = root
         .lock_file(".compute-budget-lock")
         .map_err(io::Error::other)?;
@@ -163,7 +187,7 @@ pub(crate) fn check_available(
         .transpose()?
         .unwrap_or_default();
     snapshot.roll(budget::local_day(budget::now()?)?)?;
-    snapshot.reserve_exact(available, &[(id, amount)])
+    inspect(&mut snapshot)
 }
 
 pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {
@@ -263,6 +287,36 @@ mod tests {
         finish_uncertain(&open()?, "unfinished")?;
         finish_uncertain(&open()?, "unfinished")?;
         assert!(reserve(&open()?, "later", 6, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_wire_settlement_releases_the_persisted_bound_after_midnight() -> io::Result<()> {
+        const BOUND: u64 = 1_846_033;
+        const FIRST_DAY: u32 = 20_808;
+        let temp = kvalah_platform::private_tempdir().map_err(io::Error::other)?;
+        let open = || Directory::open(temp.path()).map_err(io::Error::other);
+        transaction_at(
+            &open()?,
+            || Ok(FIRST_DAY),
+            |book| book.reserve_exact(BOUND, &[("unopened", BOUND)]),
+        )?;
+        let competing = |book: &mut Ledger| book.reserve_exact(BOUND, &[("competing", 1)]);
+        assert!(transaction_at(&open()?, || Ok(FIRST_DAY + 1), competing).is_err());
+        assert!(transaction_at(&open()?, || Ok(FIRST_DAY - 1), competing).is_err());
+        let zero_wire = |book: &mut Ledger| book.finish("unopened", Some(0));
+        transaction_at(&open()?, || Ok(FIRST_DAY + 1), zero_wire)?;
+        transaction_at(&open()?, || Ok(FIRST_DAY + 1), zero_wire)?;
+        transaction_at(
+            &open()?,
+            || Ok(FIRST_DAY + 1),
+            |book| {
+                assert_eq!(book.charged()?, 0);
+                assert!(book.finish("unopened", Some(1)).is_err());
+                assert!(book.reserve_exact(BOUND, &[("unopened", BOUND)]).is_err());
+                book.reserve_exact(BOUND, &[("next", BOUND)])
+            },
+        )?;
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 package lab.kvalah.mt01;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -26,19 +27,25 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.AtomicFile;
+import android.util.Base64;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.Inet4Address;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.time.LocalDate;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** One owner-approved, finite LAN transfer. No automatic restart. */
@@ -46,6 +53,8 @@ public final class Lab extends Activity {
     private static final String START = "lab.kvalah.mt01.START";
     private static final String START_QUOTA = "lab.kvalah.mt01.START_QUOTA";
     private static final String STOP = "lab.kvalah.mt01.STOP";
+    private static final String CAMPAIGN = "lab.kvalah.mt01.CAMPAIGN";
+    private static final String CAMPAIGN_START = "lab.kvalah.mt01.CAMPAIGN_START";
     private static final String READY = "Согласие нужно для каждой сессии";
     private static volatile String status = READY;
     private static volatile String quotaStatus = "";
@@ -56,6 +65,7 @@ public final class Lab extends Activity {
     private Button quota;
     private TextView quotaMessage;
     private boolean identityReady;
+    private CampaignRequest proposal;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             message.setText(status);
@@ -76,6 +86,80 @@ public final class Lab extends Activity {
         cmd[0] = new File(context.getApplicationInfo().nativeLibraryDir, "libkvmt.so").getPath();
         System.arraycopy(args, 0, cmd, 1, args.length);
         return new ProcessBuilder(cmd).directory(store(context)).redirectErrorStream(true).start();
+    }
+
+    private static byte[] readBounded(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[2048];
+        int next;
+        try (InputStream source = input) {
+            while ((next = source.read(buffer)) != -1) {
+                if (next > limit - output.size()) throw new IOException("campaign_file_bound");
+                output.write(buffer,0,next);
+            }
+        }
+        return output.toByteArray();
+    }
+
+    private static void writePrivate(Context context, String name, byte[] bytes) throws IOException {
+        AtomicFile file = new AtomicFile(new File(store(context),name));
+        FileOutputStream output = file.startWrite();
+        try {
+            output.write(bytes);
+            file.finishWrite(output);
+        } catch (IOException failed) {
+            file.failWrite(output);
+            throw failed;
+        }
+    }
+
+    private static final class CampaignRequest {
+        final String scope;
+        final String run;
+        final int cache;
+        final long expires;
+
+        CampaignRequest(Intent intent) throws IOException {
+            scope = intent.getStringExtra("mt013_scope");
+            run = intent.getStringExtra("mt013_run");
+            cache = intent.getIntExtra("mt013_cache",-1);
+            expires = intent.getLongExtra("mt013_expires_ms",0);
+            long now = System.currentTimeMillis();
+            if (scope == null || !scope.matches("[0-9a-f]{64}") || run == null || !run.matches("[0-9a-f]{16}")
+                    || (cache != 0 && cache != 512) || expires <= now || expires - now > 900_000) {
+                throw new IOException("campaign_scope");
+            }
+        }
+
+        void into(Intent intent) {
+            intent.putExtra("mt013_scope",scope).putExtra("mt013_run",run)
+                    .putExtra("mt013_cache",cache).putExtra("mt013_expires_ms",expires);
+        }
+    }
+
+    private void management(Intent intent) {
+        if (intent == null) return;
+        if (intent.hasExtra("mt013_start")) {
+            String token = intent.getStringExtra("mt013_start");
+            if (running && token != null && token.length() <= 11_000) {
+                startService(new Intent(this,SessionService.class).setAction(CAMPAIGN_START)
+                        .putExtra("mt013_start",token));
+            }
+        } else if (intent.hasExtra("mt013_scope") && !running) {
+            try {
+                proposal = new CampaignRequest(intent);
+                start.setText("Разрешить одну сессию MT01.3");
+            } catch (IOException invalid) {
+                status = "Некорректное назначение MT01.3.";
+                proposal = null;
+                start.setText("Разрешить одну сессию");
+            }
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        management(intent);
     }
 
     private TextView line(LinearLayout box, String text, int size) {
@@ -148,8 +232,9 @@ public final class Lab extends Activity {
         off.setOnClickListener(v -> {
             if (running) startService(new Intent(this, SessionService.class).setAction(STOP));
         });
-        start.setOnClickListener(v -> approve(START));
+        start.setOnClickListener(v -> approve(proposal == null ? START : CAMPAIGN));
         quota.setOnClickListener(v -> approve(START_QUOTA));
+        management(getIntent());
         new Thread(() -> {
             try {
                 Process process = child(this, new File(directory, "identity.pk8").exists() ? "pin" : "init");
@@ -176,7 +261,12 @@ public final class Lab extends Activity {
         try {
             status = "Ожидание запуска Kvalah";
             quotaStatus = "";
-            startForegroundService(new Intent(this, SessionService.class).setAction(action));
+            Intent intent = new Intent(this, SessionService.class).setAction(action);
+            if (CAMPAIGN.equals(action)) {
+                if (proposal == null || proposal.expires <= System.currentTimeMillis()) return;
+                proposal.into(intent);
+            }
+            startForegroundService(intent);
             start.setEnabled(false);
             quota.setEnabled(false);
         } catch (RuntimeException blocked) {
@@ -226,13 +316,23 @@ public final class Lab extends Activity {
             }
         }
 
-        long reserve(long today, long now, boolean qa) throws IOException {
+        private long available(long today, long now, boolean qa) throws IOException {
             if (held > 0 && now < deadline) throw new IOException("traffic_budget");
             roll(today);
             long available = Math.min(SESSION_BYTES, DAILY_BYTES - used);
             if (qa) available = Math.min(available, QA_BYTES - qaUsed);
             if (available <= 0) throw new IOException("traffic_quota");
-            held = available;
+            return available;
+        }
+
+        long reserve(long today, long now, boolean qa) throws IOException {
+            return reserve(today,now,qa,0);
+        }
+
+        long reserve(long today, long now, boolean qa, long exact) throws IOException {
+            long available = available(today,now,qa);
+            if (exact < 0 || exact > available) throw new IOException("traffic_quota");
+            held = exact == 0 ? available : exact;
             qaHeld = qa;
             deadline = now + SESSION_MS;
             used += held;
@@ -305,9 +405,17 @@ public final class Lab extends Activity {
         }
 
         long reserve(boolean qa) throws Exception {
+            return reserve(qa,0);
+        }
+
+        long available() throws Exception {
+            return load().available(LocalDate.now().toEpochDay(),System.currentTimeMillis(),false);
+        }
+
+        long reserve(boolean qa, long exact) throws Exception {
             account = load();
             TrafficAccount next = load();
-            long held = next.reserve(LocalDate.now().toEpochDay(), System.currentTimeMillis(), qa);
+            long held = next.reserve(LocalDate.now().toEpochDay(), System.currentTimeMillis(), qa, exact);
             commit(next);
             return held;
         }
@@ -353,6 +461,11 @@ public final class Lab extends Activity {
         private long started;
         private long lastHeartbeat;
         private int startId;
+        private CampaignRequest campaign;
+        private long campaignWire;
+        private boolean checkingStart;
+        private boolean readyForStart;
+        private boolean transferStarted;
 
         private String allowed(boolean initial) throws IOException {
             Network actual = connection.getActiveNetwork();
@@ -409,6 +522,10 @@ public final class Lab extends Activity {
                 try {
                     if (SystemClock.elapsedRealtime() - started >= LIMIT_MS) {
                         requestStop("session_deadline");
+                        return;
+                    }
+                    if (campaign != null && System.currentTimeMillis() >= campaign.expires) {
+                        requestStop("campaign_deadline");
                         return;
                     }
                     String measured = allowed(false);
@@ -484,6 +601,7 @@ public final class Lab extends Activity {
             if (child != null) stopEndpoint(child);
             status = "Остановка · " + reason;
             record("stop_requested", -1);
+            if (campaign != null && !transferStarted) finishTransfer(-1);
         }
 
         private void stopEndpoint(Process child) {
@@ -510,7 +628,7 @@ public final class Lab extends Activity {
             Process process = null;
             try {
                 if (closing) return;
-                process = child(this, "serve", local + ":45891",
+                process = child(this, campaign == null ? "serve" : "serve-campaign", local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
                 endpoint = process;
                 if (closing) {
@@ -551,6 +669,103 @@ public final class Lab extends Activity {
             }
         }
 
+        private void armCampaign(CampaignRequest request) throws Exception {
+            if (!power.isInteractive() || getSystemService(KeyguardManager.class).isDeviceLocked()) {
+                throw new IOException("campaign_keyguard");
+            }
+            JSONArray reads = new JSONArray(new String(readBounded(getAssets().open(
+                    "mt013-reads-" + request.cache + ".json"), 48 * 1024), StandardCharsets.UTF_8));
+            if (reads.length() != (request.cache == 0 ? 449 : 114)) throw new IOException("campaign_reads");
+            campaignWire = (1L << 20) + (reads.length() + 1L) * 6656;
+            long available = traffic.available();
+            if (available < campaignWire) throw new IOException("traffic_quota");
+            long token = new SecureRandom().nextLong();
+            if (token == 0) throw new IOException("campaign_generation");
+            JSONObject grant = new JSONObject().put("run",request.run).put("role","s21")
+                    .put("cache",request.cache).put("reads",reads);
+            JSONObject armed = new JSONObject().put("scope",request.scope).put("generation",Long.toUnsignedString(token))
+                    .put("grant",grant).put("expires_ms",request.expires).put("remaining_bytes",available);
+            writePrivate(this,"mt013-armed.json",armed.toString().getBytes(StandardCharsets.UTF_8));
+            new Thread(() -> {
+                String signed = null;
+                try {
+                    Process proof = child(this,"campaign-mobile-ready");
+                    if (!proof.waitFor(5,TimeUnit.SECONDS)) {
+                        proof.destroyForcibly();
+                    } else if (proof.exitValue() == 0) {
+                        String observed = new String(readBounded(proof.getInputStream(),4096),
+                                StandardCharsets.UTF_8).trim();
+                        new JSONObject(observed);
+                        signed = observed;
+                    }
+                } catch (Exception failed) {
+                    android.util.Log.w("KvalahMT01","Campaign observation refused");
+                }
+                final String observed = signed;
+                main.post(() -> {
+                    if (!running || closing || campaign != request) return;
+                    if (observed == null) {
+                        requestStop("campaign_observation");
+                        return;
+                    }
+                    readyForStart = true;
+                    status = "Согласие MT01.3 выдано. Ожидание допуска MSI";
+                    record("campaign_ready",-1);
+                    android.util.Log.i("KvalahMT013Ready",observed);
+                });
+            }, "mt013-observe").start();
+        }
+
+        private void startCampaign(String token) {
+            if (!running || closing || !readyForStart || checkingStart || transferStarted || campaign == null ||
+                    token == null || token.length() > 11_000) return;
+            final CampaignRequest request = campaign;
+            try {
+                byte[] seal = Base64.decode(token,Base64.NO_WRAP);
+                if (seal.length == 0 || seal.length > 8192 ||
+                        !Base64.encodeToString(seal,Base64.NO_WRAP).equals(token)) {
+                    throw new IOException("campaign_start_encoding");
+                }
+                writePrivate(this,"mt013-start.json",seal);
+            } catch (IOException | IllegalArgumentException failed) {
+                requestStop("campaign_start_encoding");
+                return;
+            }
+            checkingStart = true;
+            new Thread(() -> {
+                boolean verified = false;
+                try {
+                    Process verifier = child(this,"campaign-mobile-check",Enrollment.PIN,Long.toString(campaignWire));
+                    if (verifier.waitFor(5,TimeUnit.SECONDS)) verified = verifier.exitValue() == 0;
+                    else verifier.destroyForcibly();
+                } catch (Exception failed) {
+                    android.util.Log.w("KvalahMT01","Campaign start proof refused");
+                }
+                final boolean accepted = verified;
+                main.post(() -> {
+                    checkingStart = false;
+                    if (!running || closing || campaign != request) return;
+                    if (!accepted) {
+                        requestStop("campaign_start_refused");
+                        return;
+                    }
+                    try {
+                        if (!power.isInteractive() || getSystemService(KeyguardManager.class).isDeviceLocked()) {
+                            throw new IOException("campaign_keyguard");
+                        }
+                        allowed(false);
+                        if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
+                        reservation = traffic.reserve(false,campaignWire);
+                        transferStarted = true;
+                        record("started",-1);
+                        new Thread(this::runTransfer,"mt013-transfer").start();
+                    } catch (Exception refused) {
+                        requestStop("campaign_start_admission");
+                    }
+                });
+            }, "mt013-authorize").start();
+        }
+
         private void finishTransfer(int exit) {
             endpoint = null;
             stopSignalled = null;
@@ -576,6 +791,11 @@ public final class Lab extends Activity {
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
             record(clean ? "terminal" : "stopped", exit);
+            if (campaign != null) {
+                new AtomicFile(new File(store(this),"mt013-armed.json")).delete();
+                new AtomicFile(new File(store(this),"mt013-start.json")).delete();
+            }
+            campaign = null;
             stopForeground(STOP_FOREGROUND_REMOVE);
             running = false;
             stopSelf(startId);
@@ -586,16 +806,24 @@ public final class Lab extends Activity {
         @Override public int onStartCommand(Intent intent, int flags, int id) {
             startId = id;
             String action = intent == null ? null : intent.getAction();
+            if (CAMPAIGN_START.equals(action)) {
+                startCampaign(intent.getStringExtra("mt013_start"));
+                return START_NOT_STICKY;
+            }
             if (STOP.equals(action)) {
                 if (running) requestStop("local_stop"); else stopSelf(id);
                 return START_NOT_STICKY;
             }
-            if (!START.equals(action) && !START_QUOTA.equals(action)) {
+            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
             qa = START_QUOTA.equals(action);
+            campaign = null;
+            checkingStart = false;
+            readyForStart = false;
+            transferStarted = false;
             traffic = null;
             closing = false;
             stopReason = "";
@@ -614,8 +842,16 @@ public final class Lab extends Activity {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
                 else startForeground(NOTIFICATION, notification());
                 String measured = allowed(true);
-                if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 traffic = new TrafficBudget(this);
+                if (CAMPAIGN.equals(action)) {
+                    campaign = new CampaignRequest(intent);
+                    armCampaign(campaign);
+                    running = true;
+                    status = measured + "\nПроверка готовности MT01.3";
+                    watchdog.post(pulse);
+                    return START_NOT_STICKY;
+                }
+                if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 try {
                     reservation = traffic.reserve(qa);
                 } catch (IOException denied) {
@@ -632,7 +868,7 @@ public final class Lab extends Activity {
             } catch (IOException blocked) {
                 stopReason = blocked.getMessage();
                 finishTransfer(-1);
-            } catch (RuntimeException blocked) {
+            } catch (Exception blocked) {
                 stopReason = "foreground_or_telemetry_denied";
                 finishTransfer(-1);
             }

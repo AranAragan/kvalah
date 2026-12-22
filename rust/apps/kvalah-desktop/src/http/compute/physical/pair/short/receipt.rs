@@ -7,6 +7,8 @@ use serde::Serialize;
 const REFERENCE: &str = "78ef2d86ebda2309c8b18bd49e99feb9f41f9922b6ad9ea65b06d11ee1d40c9a";
 const OBSERVED: &str = "kvalah.mt012.short-observed/1";
 const ACCEPTED: &str = "kvalah.mt012.short-accepted/1";
+const CAMPAIGN_OBSERVED: &str = "kvalah.mt013.campaign-observed/1";
+const CAMPAIGN_ACCEPTED: &str = "kvalah.mt013.campaign-accepted/1";
 const MAX_RECEIPT: u64 = 32768;
 
 #[derive(Deserialize)]
@@ -40,7 +42,8 @@ pub(in super::super) fn binding(
     config: &str,
     session: &lab::Session,
 ) -> io::Result<Binding> {
-    let route_bytes = required(profile, "route.json")?;
+    let selection = Selection::parse(&recipe.packet.mode, recipe.packet.n)?;
+    let route_bytes = route_bytes(profile, selection)?;
     let route_pin = lab::digest(&route_bytes);
     let route: Route = serde_json::from_slice(&route_bytes)?;
     ensure(
@@ -61,7 +64,7 @@ pub(in super::super) fn binding(
         model: recipe.packet.files["model.safetensors"].clone(),
         memory: recipe.packet.files["memory.safetensors"].clone(),
         protocol: recipe.packet.protocol.clone(),
-        selection: Selection::parse(&recipe.packet.mode, recipe.packet.n)?,
+        selection,
         peers: route
             .peers
             .into_iter()
@@ -81,20 +84,43 @@ struct Receipt {
     accepted_at: Option<u64>,
 }
 
-fn name(stage: &str, generation: &str) -> io::Result<String> {
+fn name(selection: Selection, stage: &str, generation: &str) -> io::Result<String> {
     ensure(
         generation
             .parse::<u64>()
             .is_ok_and(|n| n > 0 && n.to_string() == generation),
         "invalid short receipt generation",
     )?;
-    Ok(format!("mt012-short-{stage}-{generation}.json"))
+    let prefix = if selection.is_campaign() {
+        "mt013-campaign"
+    } else {
+        "mt012-short"
+    };
+    Ok(format!("{prefix}-{stage}-{generation}.json"))
 }
 
-fn decode(raw: &[u8], format: &str) -> io::Result<Receipt> {
+fn receipt_limit(selection: Selection) -> u64 {
+    if selection.is_campaign() {
+        512 * 1024
+    } else {
+        MAX_RECEIPT
+    }
+}
+
+fn format(selection: Selection, accepted: bool) -> &'static str {
+    match (selection.is_campaign(), accepted) {
+        (false, false) => OBSERVED,
+        (false, true) => ACCEPTED,
+        (true, false) => CAMPAIGN_OBSERVED,
+        (true, true) => CAMPAIGN_ACCEPTED,
+    }
+}
+
+fn decode(raw: &[u8], selection: Selection, accepted: bool) -> io::Result<Receipt> {
     let receipt: Receipt = serde_json::from_slice(raw)?;
     ensure(
-        receipt.format == format
+        receipt.binding.selection == selection
+            && receipt.format == format(selection, accepted)
             && receipt.reference == REFERENCE
             && receipt.scored.rows.len() == receipt.binding.selection.indices().len()
             && receipt.scored.pid > 0
@@ -102,7 +128,7 @@ fn decode(raw: &[u8], format: &str) -> io::Result<Receipt> {
             && receipt.scored.terminal["steps"] == receipt.scored.rows.len()
             && receipt.scored.terminal["pid"] == receipt.scored.pid
             && receipt.scored.terminal["frozen"] == true
-            && (format == ACCEPTED) == receipt.accepted_at.is_some(),
+            && accepted == receipt.accepted_at.is_some(),
         "invalid short score receipt",
     )?;
     receipt.scored.verify_frames()?;
@@ -147,12 +173,15 @@ pub(super) fn require_prior(
     session: Option<&lab::Session>,
 ) -> io::Result<()> {
     let raw = authority
-        .read(&name("accepted", &prior.generation)?, MAX_RECEIPT)
+        .read(
+            &name(Selection::ScoreShort, "accepted", &prior.generation)?,
+            MAX_RECEIPT,
+        )
         .map_err(io::Error::other)?
         .ok_or_else(|| {
             io::Error::other("score-short-four requires an accepted score-short calculation")
         })?;
-    let record = decode(&raw, ACCEPTED)?;
+    let record = decode(&raw, Selection::ScoreShort, true)?;
     let previous = record.binding;
     ensure(
         lab::digest(&raw) == prior.sha256
@@ -187,10 +216,10 @@ pub(in super::super) fn write_scored(
     binding: Binding,
     scored: ScoredRows,
 ) -> io::Result<()> {
-    let seal = page_seal(profile)?;
-    let key = name("observed", &binding.generation)?;
+    let seal = page_seal(profile, binding.selection)?;
+    let key = name(binding.selection, "observed", &binding.generation)?;
     let receipt = Receipt {
-        format: OBSERVED.into(),
+        format: format(binding.selection, false).into(),
         binding,
         reference: REFERENCE.into(),
         page_seal: lab::digest(&seal),
@@ -198,12 +227,12 @@ pub(in super::super) fn write_scored(
         accepted_at: None,
     };
     authority
-        .create(&key, &serde_json::to_vec(&receipt)?)
+        .create(&key, &bounded_receipt(receipt)?)
         .map_err(io::Error::other)
 }
 
 fn current(profile: &Directory, binding: &Binding, record: &Receipt) -> io::Result<()> {
-    let seal = page_seal(profile)?;
+    let seal = page_seal(profile, binding.selection)?;
     ensure(
         &record.binding == binding
             && record.page_seal == lab::digest(&seal)
@@ -213,11 +242,27 @@ fn current(profile: &Directory, binding: &Binding, record: &Receipt) -> io::Resu
     )
 }
 
-fn page_seal(profile: &Directory) -> io::Result<Vec<u8>> {
+fn page_seal(profile: &Directory, selection: Selection) -> io::Result<Vec<u8>> {
     profile
-        .read("short-pages-sealed.json", MAX_PROOF)
+        .read(
+            "short-pages-sealed.json",
+            if selection.is_campaign() {
+                CAMPAIGN_PROOF_LIMIT
+            } else {
+                MAX_PROOF
+            },
+        )
         .map_err(io::Error::other)?
         .ok_or_else(invalid)
+}
+
+fn bounded_receipt(receipt: Receipt) -> io::Result<Vec<u8>> {
+    let raw = serde_json::to_vec(&receipt)?;
+    ensure(
+        raw.len() as u64 <= receipt_limit(receipt.binding.selection),
+        "protected receipt exceeds its read bound",
+    )?;
+    Ok(raw)
 }
 
 /// Called by the outer supervisor after successful exit, Job drain and settlement.
@@ -227,12 +272,15 @@ pub(in super::super) fn publish(
     binding: &Binding,
 ) -> io::Result<()> {
     let raw = authority
-        .read(&name("observed", &binding.generation)?, MAX_RECEIPT)
+        .read(
+            &name(binding.selection, "observed", &binding.generation)?,
+            receipt_limit(binding.selection),
+        )
         .map_err(io::Error::other)?
         .ok_or_else(invalid)?;
-    let mut record = decode(&raw, OBSERVED)?;
+    let mut record = decode(&raw, binding.selection, false)?;
     current(profile, binding, &record)?;
-    record.format = ACCEPTED.into();
+    record.format = format(binding.selection, true).into();
     record.accepted_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -241,8 +289,8 @@ pub(in super::super) fn publish(
     );
     authority
         .create(
-            &name("accepted", &binding.generation)?,
-            &serde_json::to_vec(&record)?,
+            &name(binding.selection, "accepted", &binding.generation)?,
+            &bounded_receipt(record)?,
         )
         .map_err(io::Error::other)
 }
@@ -253,15 +301,18 @@ pub(in super::super) fn replay(
     binding: &Binding,
 ) -> io::Result<Option<Value>> {
     let Some(raw) = authority
-        .read(&name("accepted", &binding.generation)?, MAX_RECEIPT)
+        .read(
+            &name(binding.selection, "accepted", &binding.generation)?,
+            receipt_limit(binding.selection),
+        )
         .map_err(io::Error::other)?
     else {
         return Ok(None);
     };
-    let record = decode(&raw, ACCEPTED)?;
+    let record = decode(&raw, binding.selection, true)?;
     current(profile, binding, &record)?;
     Ok(Some(json!({
-        "format": ACCEPTED,
+        "format": format(binding.selection,true),
         "generation": binding.generation,
         "sha256": lab::digest(&raw),
         "row_count": record.scored.rows.len(),

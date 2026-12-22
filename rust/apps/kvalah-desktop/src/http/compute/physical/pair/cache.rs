@@ -5,7 +5,10 @@ use crate::ownership::{
     lab::{self, LabRole},
     lab_traffic,
 };
-use kvalah_memory_lab::{ReadGrant, StorageAction};
+use kvalah_memory_lab::{
+    ReadGrant, StorageAction,
+    campaign_readiness::{self, Device, LocalObservation},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +40,11 @@ impl Request {
             return Err(invalid());
         }
         if let Some(fragment) = &self.fragment {
-            if self.rendezvous && matches!(fragment, ReadGrant::Single(_)) {
+            if self.rendezvous && matches!(fragment, ReadGrant::Single(_))
+                || matches!(fragment, ReadGrant::Campaign(grant)
+                    if self.rendezvous != (grant.role == kvalah_memory_lab::short_pages::Role::Rog)
+                        || grant.role == kvalah_memory_lab::short_pages::Role::S21)
+            {
                 return Err(invalid());
             }
             fragment.validate()?;
@@ -53,13 +60,23 @@ impl Request {
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
     let authority = lab::traffic_root(path)?;
     let dir = Directory::open(path).map_err(io::Error::other)?;
-    let bytes = required(&dir, "cache.json")?;
+    let profile_bytes = || {
+        dir.read("cache.json", 48 * 1024)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)
+    };
+    let bytes = profile_bytes()?;
     let digest = lab::digest(&bytes);
     let req: Request = serde_json::from_slice(&bytes)?;
     req.validate()?;
+    let campaign = matches!(req.fragment, Some(ReadGrant::Campaign(_)));
+    if !campaign && bytes.len() > 16384 {
+        return Err(invalid());
+    }
     let scope = match req.fragment.as_ref() {
         Some(ReadGrant::Single(_)) => "mt01-fragment",
         Some(ReadGrant::Short(_)) => "mt01-short-read",
+        Some(ReadGrant::Campaign(_)) => "mt01-campaign-read",
         None => "mt01-cache",
     };
     if mode == "--cache-stop" && args.is_empty() {
@@ -105,7 +122,24 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return lab::enroll(path, &digest, scope, args, host::platform_default_policy());
     }
     let check_only = mode == "--cache-fragment-check" && req.fragment.is_some();
-    if (mode != "--cache-run" && !check_only) || !args.is_empty() {
+    let readiness = if mode == "--cache-campaign-readiness" {
+        let Some(ReadGrant::Campaign(grant)) = req.fragment.as_ref() else {
+            return Err(invalid());
+        };
+        let [scope, expires] = args else {
+            return Err(invalid());
+        };
+        let scope = scope.to_str().ok_or_else(invalid)?;
+        kvalah_transport::parse_certificate_pin(scope).map_err(|_| invalid())?;
+        let expires = expires
+            .to_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        Some((grant.role, scope, expires))
+    } else {
+        None
+    };
+    if readiness.is_none() && ((mode != "--cache-run" && !check_only) || !args.is_empty()) {
         return Err(invalid());
     }
     let session = lab::check(path, &digest, scope, false)?;
@@ -115,7 +149,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     if policy.cpu_target_pct > 25
         || policy.gpu_target_pct > 25
         || monitor.governor.remaining_wall_ms()
-            < if req.fragment.is_some() {
+            < if req.fragment.is_some() && !campaign {
                 90_000
             } else {
                 930_000
@@ -144,7 +178,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             StorageAction::Write => LabRole::Write,
         };
         let authority = std::env::var_os("KVALAH_LAB_AUTHORITY_DIR").ok_or_else(invalid)?;
-        if started.elapsed() >= Duration::from_secs(if req.fragment.is_some() { 75 } else { 890 })
+        if started.elapsed()
+            >= Duration::from_secs(if req.fragment.is_some() && !campaign {
+                75
+            } else {
+                890
+            })
             || path.join("revoked").try_exists()?
             || Path::new(&authority).join("revoked").try_exists()?
         {
@@ -163,7 +202,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 || current.expires != session.expires
                 || current.generation != session.generation
                 || current.active != session.active
-                || lab::digest(&required(&dir, "cache.json")?) != digest
+                || lab::digest(&profile_bytes()?) != digest
             {
                 return Err(invalid());
             }
@@ -173,6 +212,39 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Ok(())
     };
     guard(StorageAction::Setup)?;
+    if let Some((role, scope, expires)) = readiness {
+        let grant = req.fragment.as_ref().ok_or_else(invalid)?.subject()?;
+        let leaf = required(&dir, "leaf.der")?;
+        let binary = req.fragment_executable.as_deref().ok_or_else(invalid)?;
+        let signed = crate::ownership::memory_idle_observation(&network, |_| {
+            if dir
+                .read("consumed", 64)
+                .map_err(io::Error::other)?
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            guard(StorageAction::Read)?;
+            let remaining = lab_traffic::remaining(&network, available)?;
+            campaign_readiness::sign_local_observation(LocalObservation {
+                role,
+                scope,
+                generation: &session.generation.to_string(),
+                device: Device {
+                    pin: &lab::digest(&leaf),
+                    binary,
+                    planned_bytes: request,
+                    read_grant: Some(&grant),
+                },
+                expires_ms: expires.min(session.expires.checked_mul(1000).ok_or_else(invalid)?),
+                remaining_bytes: remaining,
+                debt_percent_ms: None,
+            })
+        })?
+        .ok_or_else(invalid)?;
+        println!("{}", String::from_utf8(signed).map_err(io::Error::other)?);
+        return Ok(());
+    }
     if check_only {
         if dir
             .read("consumed", 64)
@@ -189,6 +261,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                             "generation":session.generation.to_string()})
         );
         return Ok(());
+    }
+    if campaign {
+        guard(StorageAction::Read)?;
+        lab_traffic::check_available(&network, &operation, available, request)?;
     }
     dir.create("consumed", session.generation.to_string().as_bytes())
         .map_err(io::Error::other)?;

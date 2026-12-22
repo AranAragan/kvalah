@@ -8,12 +8,13 @@ const ROLES = ["msi", "rog", "mac", "s21"];
 const hex64 = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordinal, record) {
   if (!(generation(consumedGeneration) && proof?.broker === true && proof.generation === consumedGeneration &&
-    Array.isArray(proof.pages) && proof.pages.length === rowCount && (rowCount === 1 || rowCount === 3) &&
+    Array.isArray(proof.pages) && proof.pages.length === rowCount &&
+    (rowCount === 1 || rowCount === 3 || rowCount === 128 && proof.selection === "score-four") &&
     Number.isInteger(ordinal) && ordinal >= 0 && ordinal < rowCount)) {
     throw Error("verified short CUDA page usage");
   }
   const page = proof.pages[ordinal];
-  const sourceIndex = rowCount === 1 ? 0 : ordinal + 1;
+  const sourceIndex = rowCount === 3 ? ordinal + 1 : ordinal;
   const logits = record?.logits;
   if (!(page && record?.row === ordinal && page.i === ordinal &&
     page.source_index === sourceIndex && record.source_index === sourceIndex &&
@@ -27,7 +28,8 @@ export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordin
 }
 
 export function assertAcceptedShort(receipt, expectedGeneration, rows) {
-  if (!(generation(expectedGeneration) && receipt?.format === "kvalah.mt012.short-accepted/1" &&
+  const expectedFormat = rows===128 ? "kvalah.mt013.campaign-accepted/1" : "kvalah.mt012.short-accepted/1";
+  if (!(generation(expectedGeneration) && receipt?.format === expectedFormat &&
     receipt.generation === expectedGeneration && receipt.row_count === rows &&
     hex64(receipt.sha256) && receipt.replayed === true &&
     receipt.gpu_dispatched === false && receipt.network_opened === false)) {

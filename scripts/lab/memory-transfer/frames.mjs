@@ -19,19 +19,21 @@ check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
 const protectedShort=mode==="score-short"||mode==="score-short-four";
+const campaign=mode==="score-four"&&n===128;
+const protectedRun=protectedShort||campaign;
 const routePin = process.argv[6];
 check(!existsSync(join(profile,"revoked")),"already used");
 async function acceptedShort(expectedGeneration) {
-  const {stdout} = await promisify(execFile)(exe,[profile,"--memory-short-result"],
-    {windowsHide:true,timeout:5000,maxBuffer:8192}).catch(()=>{
+  const {stdout} = await promisify(execFile)(exe,[profile,campaign?"--memory-campaign-result":"--memory-short-result"],
+    {windowsHide:true,timeout:campaign?12000:5000,maxBuffer:8192}).catch(()=>{
     throw Error("native short result is unconfirmed");
   });
   const accepted = JSON.parse(stdout);
   assertAcceptedShort(accepted,expectedGeneration,n);
   return accepted;
 }
-if(protectedShort){
-  check(n===(mode==="score-short"?1:3),"authorized short row count");
+if(protectedRun){
+  check(n===(campaign?128:mode==="score-short"?1:3),"authorized protected row count");
   check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
     "protected short route pin");
   if(existsSync(join(profile,"consumed"))){
@@ -63,17 +65,18 @@ try {
       .catch(() => null);
     const attempt = {profile,routePin,approved,authority:grant,packet:config.packet};
     requireFullRun(attempt);
+    check(campaign && grant.campaign_launcher,"native protected campaign authority required");
   }
   phase = "checking-authority";
-  const authority = !protectedShort && config.route_sha256 != null
+  const authority = !protectedRun && config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)
     : null;
   phase = "opening-peers";
-  broker = !protectedShort && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
+  broker = !protectedRun && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
   // Assert the original consent and deadline again after preparing the peers.
   authority?.validate();
   phase = "starting-native";
-  child = spawn(exe,[profile,protectedShort?"--memory-short-run":"--memory-run"],
+  child = spawn(exe,[profile,campaign?"--memory-campaign-run":protectedShort?"--memory-short-run":"--memory-run"],
     {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
   done = new Promise(resolve => {
     let spawnFailed = false;
@@ -109,13 +112,13 @@ try {
       const r=msg.payload.data.data;
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
     }
-    if(protectedShort&&seq>0&&!terminal){
+    if(protectedRun&&seq>0&&!terminal){
       shortProof ??= JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
       shortGeneration ??= readFileSync(join(profile,"consumed"),"utf8");
       assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data);
       shortRows+=1;
     }
-    if(protectedShort&&terminal)check(shortRows===n,"incomplete short rows");
+    if(protectedRun&&terminal)check(shortRows===n,"incomplete protected rows");
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){
       request=process.hrtime.bigint();
@@ -136,7 +139,7 @@ try {
     terminal?.frozen===true && existsSync(join(profile,"terminal")),"unconfirmed");
   check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
   let accepted;
-  if(protectedShort){
+  if(protectedRun){
     check(readFileSync(join(profile,"terminal"),"utf8")===shortGeneration,"short terminal generation");
     accepted=await acceptedShort(shortGeneration);
   }

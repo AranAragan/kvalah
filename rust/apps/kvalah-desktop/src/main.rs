@@ -296,6 +296,7 @@ async fn main() -> io::Result<()> {
                     | "--cache-stop"
                     | "--cache-reconcile"
                     | "--cache-fragment-check"
+                    | "--cache-campaign-readiness"
             )
         ) {
             return http::pair::command(&path, &mode, args.collect());
@@ -321,6 +322,14 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-preflight"
                     | "--memory-short-observe"
                     | "--memory-short-result"
+                    | "--memory-campaign-consent"
+                    | "--memory-campaign-run"
+                    | "--memory-campaign-owned"
+                    | "--memory-campaign-preflight"
+                    | "--memory-campaign-observe"
+                    | "--memory-campaign-result"
+                    | "--memory-campaign-readiness"
+                    | "--memory-campaign-phone-start"
                     | "--fragment-consent"
                     | "--fragment-check"
                     | "--fragment-receive"

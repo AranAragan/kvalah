@@ -1,5 +1,6 @@
 //! Protected MT01.2 preparation. The scorer never opens a storage socket.
 use super::{fragment, memory::Spec, *};
+pub(super) mod full_gate;
 mod phone;
 mod receipt;
 use crate::ownership::{
@@ -8,7 +9,8 @@ use crate::ownership::{
     lab_traffic,
 };
 use kvalah_memory_lab::{
-    BrokerRequest, PeerProof, ReadGrant, planned_wire_window, short_campaign,
+    BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, ReadGrant, SHORT_PROOF_LIMIT, campaign,
+    planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
     verify_page_proof,
 };
@@ -26,7 +28,7 @@ use std::{
 };
 
 const SIZE: u64 = 3072;
-const MAX_PROOF: u64 = 128 * 1024;
+const MAX_PROOF: u64 = SHORT_PROOF_LIMIT;
 const LAUNCH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../scripts/lab/memory-transfer/launch_fragment.py"
@@ -40,6 +42,8 @@ struct Route {
     peers: BTreeMap<Role, fragment::Plan>,
     seed_policy: String,
     verified_cache_rows: u32,
+    #[serde(default)]
+    full_run_evidence_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,11 +136,23 @@ pub(super) struct Admission {
     bank: Vec<u8>,
     route_pin: String,
     locals: PathBuf,
+    campaign_cache: Option<campaign::Cache>,
+    catalog: Option<Vec<u8>>,
+}
+
+pub(super) fn route_bytes(dir: &Directory, selection: Selection) -> io::Result<Vec<u8>> {
+    if selection.is_campaign() {
+        dir.read("route.json", 128 * 1024)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)
+    } else {
+        required(dir, "route.json")
+    }
 }
 
 pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result<Admission> {
     let selection = Selection::parse(&recipe.packet.mode, recipe.packet.n)?;
-    let route_raw = required(dir, "route.json")?;
+    let route_raw = route_bytes(dir, selection)?;
     let route_pin = lab::digest(&route_raw);
     ensure(
         recipe.route_sha256.as_deref() == Some(&route_pin),
@@ -144,18 +160,44 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
     )?;
     let route: Route = serde_json::from_slice(&route_raw)?;
     ensure(
-        route.seed_policy == "already_placed" && route.verified_cache_rows == 0,
-        "short seed or cache policy",
+        route.seed_policy == "already_placed",
+        "protected seed policy",
     )?;
+    let (campaign_cache, catalog) = if selection.is_campaign() {
+        ensure(
+            route
+                .full_run_evidence_sha256
+                .as_deref()
+                .is_some_and(|pin| kvalah_transport::parse_certificate_pin(pin).is_ok()),
+            "campaign evidence index pin is missing",
+        )?;
+        let cache = campaign::Cache::try_from(
+            u16::try_from(route.verified_cache_rows).map_err(|_| invalid())?,
+        )?;
+        let catalog = dir
+            .read(campaign::CATALOG_FILE, 64 * 1024)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        (Some(cache), Some(catalog))
+    } else {
+        ensure(
+            route.verified_cache_rows == 0 && route.full_run_evidence_sha256.is_none(),
+            "short cache policy",
+        )?;
+        (None, None)
+    };
     let desktop = fragment::digest_file(&std::env::current_exe()?)?;
     ensure(route.desktop == desktop, "short route Desktop SHA changed")?;
-    let rows = read_regular(&recipe.packet.root.join("rows.json"), 256 * 1024)?;
+    let rows = read_regular(
+        &recipe.packet.root.join("rows.json"),
+        selection.input_limit(),
+    )?;
     let bank = read_regular(&recipe.packet.root.join("bank.json"), 512 * 1024)?;
     let frozen = read_regular(
         recipe.short_source.as_ref().ok_or_else(invalid)?,
         8 * 1024 * 1024,
     )?;
-    let plan = selection.authorize(&frozen, &rows, &bank)?;
+    let plan = selection.authorize(&frozen, &rows, &bank, catalog.as_deref())?;
     let assigned: Vec<_> = [Role::Rog, Role::Mac, Role::S21]
         .into_iter()
         .filter(|&role| !plan.reads(role).is_empty())
@@ -192,10 +234,18 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
             Role::Mac | Role::S21 => config.endpoint.port() == 45891,
             Role::Msi => false,
         };
+        let scheduled = match (campaign_cache, &config.fragment) {
+            (Some(cache), ReadGrant::Campaign(grant))
+                if grant.cache == cache && grant.role == role =>
+            {
+                grant.reads == campaign::schedule(&plan, role, cache)?.fetch
+            }
+            (None, ReadGrant::Short(grant)) => grant.reads == plan.reads(role),
+            _ => false,
+        };
         ensure(
             fixed_endpoint
-                && matches!(config.fragment, ReadGrant::Short(_))
-                && config.fragment.reads() == plan.reads(role)
+                && scheduled
                 && config.uuid == recipe.uuid
                 && packages.insert(config.package.to_ascii_lowercase())
                 && pinning.insert(&config.peer)
@@ -235,10 +285,42 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         bank,
         route_pin,
         locals,
+        campaign_cache,
+        catalog,
     })
 }
 
 impl Admission {
+    pub(super) fn campaign_proof(&self) -> io::Result<Value> {
+        ensure(
+            self.campaign_cache.is_some(),
+            "not the frozen protected campaign",
+        )?;
+        Ok(
+            json!({"helper":self.route.broker.helper,"planned_wire_bytes":self.peer_reservations()?}),
+        )
+    }
+
+    fn peer_reservations(&self) -> io::Result<BTreeMap<Role, u64>> {
+        self.route
+            .peers
+            .iter()
+            .map(|(&role, peer)| {
+                let count =
+                    u32::try_from(peer.fragment.reads().len() + 1).map_err(|_| invalid())?;
+                Ok((role, planned_wire_window(count)?))
+            })
+            .collect()
+    }
+
+    fn proof_limit(&self) -> u64 {
+        if self.campaign_cache.is_some() {
+            CAMPAIGN_PROOF_LIMIT
+        } else {
+            MAX_PROOF
+        }
+    }
+
     pub(super) fn predecessor(&self, authority: &Directory, recipe: &Spec) -> io::Result<()> {
         if let Some(prior) = &recipe.short_prior {
             receipt::require_prior(authority, prior, &self.route, &recipe.packet, None)?;
@@ -318,7 +400,7 @@ impl Admission {
         generation: &str,
     ) -> io::Result<Option<Value>> {
         let Some(sealed) = dir
-            .read("short-pages-sealed.json", MAX_PROOF)
+            .read("short-pages-sealed.json", self.proof_limit())
             .map_err(io::Error::other)?
         else {
             return Ok(None);
@@ -327,14 +409,21 @@ impl Admission {
         ensure(
             required(dir, "short-network-consumed")? == generation.as_bytes()
                 && serde_json::from_slice::<Value>(
-                    &dir.read("short-pages.json", MAX_PROOF)
+                    &dir.read("short-pages.json", self.proof_limit())
                         .map_err(io::Error::other)?
                         .ok_or_else(invalid)?,
                 )? == proof,
             "short page handoff differs from the consumed grant or signed proof",
         )?;
         self.check_pages(&proof, generation, &recipe.packet.root)?;
-        let actual_bind = read_regular(&recipe.packet.root.join("cuda-page-bind.json"), 8192)?;
+        let actual_bind = read_regular(
+            &recipe.packet.root.join("cuda-page-bind.json"),
+            if self.campaign_cache.is_some() {
+                16 * 1024
+            } else {
+                8192
+            },
+        )?;
         ensure(
             actual_bind == short_campaign::cuda_bind_bytes(&proof)?,
             "short CUDA bind differs from the verified broker proof",
@@ -347,18 +436,16 @@ impl Admission {
     }
 }
 
-pub(super) fn require_cuda_bind(root: &Path, mode: &str) -> io::Result<()> {
-    let selection = Selection::parse(
-        mode,
-        if mode == "score-short" {
-            1
-        } else if mode == "score-short-four" {
-            3
+pub(super) fn require_cuda_bind(root: &Path, mode: &str, rows: usize) -> io::Result<()> {
+    let selection = Selection::parse(mode, rows)?;
+    let bind = read_regular(
+        &root.join("cuda-page-bind.json"),
+        if selection.is_campaign() {
+            16 * 1024
         } else {
-            return Err(invalid());
+            8192
         },
     )?;
-    let bind = read_regular(&root.join("cuda-page-bind.json"), 8192)?;
     let mut pages = Vec::with_capacity(selection.indices().len());
     for ordinal in 0..selection.indices().len() {
         pages.push(read_regular(
@@ -402,17 +489,10 @@ fn transfer_plan(
     }
     let authority = lab::traffic_root(path)?;
     let requests: Vec<_> = plan
-        .route
-        .peers
-        .iter()
-        .map(|(&role, peer)| {
-            Ok((
-                role,
-                format!("short/{generation}/{}", role.name()),
-                planned_wire_window((peer.fragment.reads().len() + 1) as u32)?,
-            ))
-        })
-        .collect::<io::Result<_>>()?;
+        .peer_reservations()?
+        .into_iter()
+        .map(|(role, window)| (role, format!("short/{generation}/{}", role.name()), window))
+        .collect();
     let total = requests.iter().try_fold(0_u64, |sum, (_, _, amount)| {
         sum.checked_add(*amount).ok_or_else(invalid)
     })?;
@@ -495,7 +575,7 @@ pub(super) fn execute(
         let gate = &mut |purpose| {
             ensure(
                 Instant::now() < deadline
-                    && lab::digest(&required(dir, "route.json")?) == plan.route_pin,
+                    && lab::digest(&route_bytes(dir, plan.plan.selection)?) == plan.route_pin,
                 "short route revoked, expired or changed",
             )?;
             guard(purpose)
@@ -583,6 +663,9 @@ fn assemble(
         fs::create_dir(&input)?;
         exclusive(&input.join("rows.json"), &run.rows)?;
         exclusive(&input.join("bank.json"), &run.bank)?;
+        if let Some(raw) = &run.catalog {
+            exclusive(&input.join(campaign::CATALOG_FILE), raw)?;
+        }
         let handoff = broker.join("handoff");
         fs::create_dir(&handoff)?;
         let mut peers = BTreeMap::new();
@@ -627,6 +710,7 @@ fn assemble(
                 generation: generation.into(),
                 route: run.route_pin.clone(),
                 peers,
+                campaign_cache: run.campaign_cache,
             })?,
         )
     })();
@@ -700,7 +784,21 @@ fn assemble(
         };
         let launch = one("appcontainer_launch")?;
         let terminal = one("appcontainer_terminal")?;
-        let proof = one("broker")?;
+        let broker_evidence = one("broker")?;
+        let directory = broker.join("pages-ready");
+        let seal = read_regular(&directory.join("proof.json"), run.proof_limit())?;
+        let proof = verify_page_proof(&run.broker_certificate, &seal)?;
+        ensure(
+            if run.campaign_cache.is_some() {
+                broker_evidence["pages"] == run.plan.pages.len()
+                    && broker_evidence["generation"] == proof["generation"]
+                    && broker_evidence["pid"] == proof["pid"]
+                    && broker_evidence["route"] == proof["route"]
+            } else {
+                *broker_evidence == proof
+            },
+            "published page proof differs from the isolated broker output",
+        )?;
         ensure(
             launch["parent"] == python_pid
                 && launch["binary_sha256"] == run.route.broker.helper
@@ -717,18 +815,12 @@ fn assemble(
                     .is_some_and(|list| list.len() == 4 && list.iter().all(|e| e["code"] == 5)),
             "short broker isolation or lifecycle is unproved",
         )?;
-        let directory = broker.join("pages-ready");
-        let seal = read_regular(&directory.join("proof.json"), MAX_PROOF)?;
-        ensure(
-            verify_page_proof(&run.broker_certificate, &seal)? == *proof,
-            "published page proof differs from the isolated broker output",
-        )?;
-        let bodies = run.check_pages(proof, generation, &directory)?;
+        let bodies = run.check_pages(&proof, generation, &directory)?;
         // No scoring process has started. Publishing all validated pages is a prerequisite.
         for (i, bytes) in bodies.iter().enumerate() {
             guard(LabRole::Read)?;
             exclusive(&recipe.packet.root.join(format!("page-{i}")), bytes)?;
         }
-        Ok((proof.clone(), seal))
+        Ok((proof, seal))
     })())
 }

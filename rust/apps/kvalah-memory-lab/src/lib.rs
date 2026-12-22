@@ -1,12 +1,18 @@
 //! Isolated MT01 lab endpoint. This never accepts a path, prompt or program from the wire.
 #![forbid(unsafe_code)]
+#[cfg(target_os = "android")]
+mod android_campaign;
+pub mod campaign;
+pub mod campaign_readiness;
 mod fragment;
 mod identity;
 #[cfg(windows)]
 mod short_broker;
-pub use fragment::{ReadGrant, ReadSequence, SingleFragment};
+pub use fragment::{CampaignReads, ReadGrant, ReadSequence, SingleFragment};
 #[cfg(windows)]
-pub use short_broker::{BrokerRequest, PeerProof, verify_page_proof};
+pub use short_broker::{
+    BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, SHORT_PROOF_LIMIT, verify_page_proof,
+};
 pub mod short_campaign;
 pub mod short_pages;
 #[cfg(windows)]
@@ -707,6 +713,16 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(target_os = "android")]
+    if args.as_slice() == ["campaign-mobile-ready"] {
+        return android_campaign::ready();
+    }
+    #[cfg(target_os = "android")]
+    if let [flag, pin, limit] = args.as_slice()
+        && flag == "campaign-mobile-check"
+    {
+        return android_campaign::check_start(pin, limit.parse().map_err(|_| bad())?);
+    }
     #[cfg(windows)]
     if args.as_slice() == ["assemble-short"] {
         return short_broker::assemble_short();
@@ -735,7 +751,7 @@ pub fn cli() -> io::Result<()> {
     let context = parse_id(root)?;
     let me = Identity::load(false)?;
     let worker = match mode.as_str() {
-        "serve" if cfg!(target_os = "android") => {
+        "serve" | "serve-campaign" if cfg!(target_os = "android") => {
             Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
         }
         "pull" if !cfg!(target_os = "android") && peer == "-" => None,
@@ -783,8 +799,27 @@ pub fn cli() -> io::Result<()> {
         let maximum: u64 = limit.parse().map_err(|_| bad())?;
         check(maximum <= STORAGE_WIRE_WINDOW)?;
         let quota = WireQuota::new(maximum)?;
+        #[cfg(target_os = "android")]
+        let prepared = if mode == "serve-campaign" {
+            Some(android_campaign::consume(pin, maximum)?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "android"))]
+        let prepared: Option<(ReadGrant, Instant)> = None;
         let result = (|| {
-            let mut ready = || android_transfer_open(&android_stop);
+            let mut ready = || {
+                if prepared
+                    .as_ref()
+                    .is_some_and(|(_, expiry)| Instant::now() >= *expiry)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Android campaign consent expired",
+                    ));
+                }
+                android_transfer_open(&android_stop)
+            };
             ready()?;
             let pair = Pair::open_bounded(
                 endpoint,
@@ -804,7 +839,7 @@ pub fn cli() -> io::Result<()> {
                 me,
                 context,
                 store,
-                None,
+                prepared.as_ref().map(|(grant, _)| grant),
             )
         })();
         let (rx, tx) = quota.traffic();

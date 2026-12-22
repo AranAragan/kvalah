@@ -525,7 +525,10 @@ impl WorkerPermit {
     }
 }
 
-#[cfg(all(windows, feature = "memory-transfer-lab"))]
+#[cfg(all(
+    feature = "memory-transfer-lab",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
 pub(crate) fn memory_idle_observation<T>(
     authority: &Directory,
     observe: impl FnOnce(u64) -> io::Result<T>,

@@ -134,8 +134,10 @@ jobs:
       - name: Locked Rust workspace tests
         run: |
           # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
-          # The ignored real-vector check uses a local private fixture and is run separately.
-          (cd rust && cargo test --workspace --locked -- --include-ignored --skip tests::real_fragment_retry_and_corruption) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
+          # The closed vector and campaign catalogue checks run separately against local fixtures.
+          (cd rust && cargo test --workspace --locked -- --include-ignored \
+            --skip tests::real_fragment_retry_and_corruption \
+            --skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: MT01 laboratory feature contracts
         run: |

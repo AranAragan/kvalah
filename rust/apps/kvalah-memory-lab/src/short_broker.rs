@@ -1,6 +1,7 @@
 //! Assemble authorized pages inside the no-capability broker process.
 use crate::{
-    LEN, bad, check, deny_files, hash, head, hex, parse_id, read_limited,
+    CampaignReads, LEN, ReadGrant, bad, campaign, check, deny_files, hash, head, hex, parse_id,
+    read_limited,
     short_pages::{Plan, Role, Selection},
     signed, verify_fragment_read,
 };
@@ -37,7 +38,12 @@ pub struct BrokerRequest {
     pub route: String,
     pub denied: [String; 4],
     pub peers: BTreeMap<Role, PeerProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_cache: Option<campaign::Cache>,
 }
+
+pub const SHORT_PROOF_LIMIT: u64 = 128 * 1024;
+pub const CAMPAIGN_PROOF_LIMIT: u64 = 1024 * 1024;
 
 fn page_message(receipt: &Value) -> io::Result<Vec<u8>> {
     let mut message = b"Kvalah-MT01-short-page/v1\0".to_vec();
@@ -53,8 +59,9 @@ struct SignedPageProof {
 }
 
 pub fn verify_page_proof(cert: &[u8], bytes: &[u8]) -> io::Result<Value> {
-    check(bytes.len() <= 128 * 1024)?;
+    check(bytes.len() as u64 <= CAMPAIGN_PROOF_LIMIT)?;
     let proof: SignedPageProof = serde_json::from_slice(bytes)?;
+    check(proof.receipt["selection"] == "score-four" || bytes.len() as u64 <= SHORT_PROOF_LIMIT)?;
     let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
     check(rest.is_empty() && proof.signature.len() <= 72)?;
     UnparsedPublicKey::new(
@@ -77,9 +84,18 @@ fn certified_reads(
     role: Role,
     expected: &PeerProof,
     root: &Path,
+    campaign_cache: Option<campaign::Cache>,
 ) -> io::Result<Vec<Value>> {
-    let objects = plan.reads(role);
-    check(!objects.is_empty() && expected.transcript.len() <= 25)?;
+    let objects = match campaign_cache {
+        Some(cache) => campaign::schedule(plan, role, cache)?.fetch,
+        None => plan.reads(role),
+    };
+    let maximum = if campaign_cache.is_some() {
+        objects.len() + 16
+    } else {
+        25
+    };
+    check(!objects.is_empty() && expected.transcript.len() <= maximum)?;
     let one = |key: &str| {
         let mut found = expected
             .transcript
@@ -99,9 +115,19 @@ fn certified_reads(
             && report.generation == expected.generation
             && report.protocol == crate::short_pages::PROTOCOL
             && report.peer == expected.pin
-            && report.objects.as_deref() == Some(objects.as_slice())
             && report.bytes == objects.len() * LEN,
     )?;
+    if let Some(cache) = campaign_cache {
+        let grant = ReadGrant::Campaign(CampaignReads {
+            run: expected.run.clone(),
+            role,
+            cache,
+            reads: objects.clone(),
+        });
+        check(report.objects.is_none() && report.object == grant.subject()?)?;
+    } else {
+        check(report.objects.as_deref() == Some(objects.as_slice()))?;
+    }
     let pair = one("paired")?;
     let binding = parse_id(&report.binding)?;
     check(pair["binding"] == report.binding && pair["paired"] == report.peer)?;
@@ -169,21 +195,32 @@ fn atomic_part(path: PathBuf, data: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn assemble_short() -> io::Result<()> {
-    let request: BrokerRequest =
-        serde_json::from_slice(&read_limited(Path::new("short-broker.json"), 64 * 1024)?)?;
+    let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
+    let request: BrokerRequest = serde_json::from_slice(&raw)?;
+    check(request.selection.is_campaign() == request.campaign_cache.is_some())?;
+    check(request.selection.is_campaign() || raw.len() <= 64 * 1024)?;
     let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
     check(generation != 0 && generation.to_string() == request.generation)?;
     parse_id(&request.route)?;
     let denials = deny_files(&request.denied)?;
     let input = Path::new("inputs");
     plain(input, true)?;
+    let catalog = if request.selection.is_campaign() {
+        let path = input.join(campaign::CATALOG_FILE);
+        plain(&path, false)?;
+        Some(read_limited(&path, 64 * 1024)?)
+    } else {
+        None
+    };
     let plan = request.selection.plan(
-        &read_limited(&input.join("rows.json"), 256 * 1024)?,
+        &read_limited(&input.join("rows.json"), request.selection.input_limit())?,
         &read_limited(&input.join("bank.json"), 512 * 1024)?,
+        catalog.as_deref(),
     )?;
     let objects_root = Path::new("handoff");
     plain(objects_root, true)?;
     let mut sources = BTreeMap::new();
+    let mut schedules = BTreeMap::new();
     for role in Role::ALL {
         let expected = plan.reads(role);
         if expected.is_empty() {
@@ -203,8 +240,12 @@ pub(crate) fn assemble_short() -> io::Result<()> {
                     role,
                     request.peers.get(&role).ok_or_else(bad)?,
                     &root,
+                    request.campaign_cache,
                 )?,
             );
+            if let Some(cache) = request.campaign_cache {
+                schedules.insert(role, campaign::schedule(&plan, role, cache)?);
+            }
         }
     }
     let out = Path::new("pages-staged");
@@ -228,6 +269,20 @@ pub(crate) fn assemble_short() -> io::Result<()> {
                 ids.iter()
                     .map(|id| json!({"object":id,"local_verified":true}))
                     .collect::<Vec<_>>()
+            } else if let Some(schedule) = schedules.get(&role) {
+                let expected = schedule.uses.get(local_index).ok_or_else(bad)?;
+                let signed = sources.get(&role).ok_or_else(bad)?;
+                check(expected.len() == ids.len())?;
+                expected
+                    .iter()
+                    .zip(ids)
+                    .map(|(step, id)| {
+                        let mut read = signed.get(step.sequence).ok_or_else(bad)?.clone();
+                        check(read["object"] == id)?;
+                        read["cache_hit"] = json!(step.cache_hit);
+                        Ok(read)
+                    })
+                    .collect::<io::Result<Vec<_>>>()?
             } else {
                 let start = offsets.entry(role).or_default();
                 let limit = *start + ids.len();
@@ -255,7 +310,11 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         );
     }
     for (role, list) in sources {
-        check(offsets.get(&role) == Some(&list.len()))?;
+        if let Some(schedule) = schedules.get(&role) {
+            check(schedule.fetch.len() == list.len())?;
+        } else {
+            check(offsets.get(&role) == Some(&list.len()))?;
+        }
     }
     let proof = json!({"broker":true,"pid":std::process::id(),"generation":request.generation,
                        "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared});
@@ -272,7 +331,15 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         })?,
     )?;
     fs::rename(out, "pages-ready")?;
-    eprintln!("{proof}");
+    if request.selection.is_campaign() {
+        eprintln!(
+            "{}",
+            json!({"broker":true,"pid":std::process::id(),"pages":plan.pages.len(),
+            "generation":request.generation,"route":request.route})
+        );
+    } else {
+        eprintln!("{proof}");
+    }
     Ok(())
 }
 

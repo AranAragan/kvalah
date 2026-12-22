@@ -44,6 +44,17 @@ fn read(root: &Directory) -> io::Result<Option<Checkpoint>> {
     Ok(Some(value))
 }
 
+/// Inspect the durable book while the caller holds the same resource lock used
+/// by a score dispatch. No observation interval is credited here.
+pub(super) fn clear_under_resource(root: &Directory, fence: u64) -> io::Result<bool> {
+    match read(root)? {
+        Some(state) => {
+            Ok(state.generation <= fence && state.pending.is_none() && state.remaining == 0)
+        }
+        None => Ok(root.read(LOCK, LIMIT).map_err(io::Error::other)?.is_none()),
+    }
+}
+
 struct Credit {
     remaining: u64,
     previous: Option<(u64, u8)>,

@@ -166,11 +166,13 @@ export function assessFullReadiness({profile, routePin, approved, authority, pac
     if(index.schema!==2||Object.hasOwn(index,"generation")||Object.hasOwn(index,"profile_binding")||
       authority.route!==routePin||authority.desktop!==approved||authority.action!==packet.mode||
       authority.rows!==packet.n||authority.input!==packet.files["rows.json"])throw Error("gate scope");
-    const helper=sha(readFileSync(route.app));
-    if(helper!==route.client_sha256 || index.helper!==helper || index.desktop!==approved)throw Error("gate build");
+    const launcher = authority.campaign_launcher;
+    const helper=route.broker ? launcher?.helper : sha(readFileSync(route.app));
+    if(!digest(helper) || helper!==(route.broker?.helper ?? route.client_sha256) ||
+      index.helper!==helper || index.desktop!==approved)throw Error("gate build");
     run={commit:index.commit,tree:index.tree,desktop:approved,helper,
-      partnerPins:Object.fromEntries(roles.map(role=>[role,route[role]?.pin])),
-      peerBudgets:route.planned_wire_bytes};
+      partnerPins:Object.fromEntries(roles.map(role=>[role,route.peers?.[role]?.peer ?? route[role]?.pin])),
+      peerBudgets:launcher?.planned_wire_bytes ?? route.planned_wire_bytes};
     for(const name of sources) {
       try {
         const bytes=checkedFile(join(evidenceDir,name+".json"),index.files[name]);

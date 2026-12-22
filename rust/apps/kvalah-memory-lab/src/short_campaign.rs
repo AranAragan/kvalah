@@ -2,7 +2,7 @@
 //! Nothing here grants consent, starts a model, opens a product connection,
 //! or debits quota. A stand check is readiness, never a physical PASS.
 use crate::{
-    LEN, bad, check, hash, hex, parse_id,
+    LEN, bad, campaign, check, hash, hex, parse_id,
     short_pages::{Role, Selection},
     vector,
 };
@@ -36,6 +36,7 @@ fn selection_of(proof: &Value) -> io::Result<Selection> {
     match proof["selection"].as_str() {
         Some("score-short") => Ok(Selection::ScoreShort),
         Some("score-short-four") => Ok(Selection::ScoreShortFour),
+        Some("score-four") => Ok(Selection::ScoreFour),
         _ => Err(bad()),
     }
 }
@@ -47,7 +48,7 @@ fn generation_of(value: &Value) -> io::Result<&str> {
     Ok(text)
 }
 
-/// Build the only page list a short CUDA process is allowed to read.
+/// Build the only page list the protected CUDA process is allowed to read.
 /// The caller must already have verified the broker signature.
 pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
     check(proof["broker"] == true)?;
@@ -56,9 +57,20 @@ pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
     generation_of(&proof["generation"])?;
     let pages = proof["pages"].as_array().ok_or_else(bad)?;
     check(pages.len() == selection.indices().len())?;
+    let catalog = selection
+        .is_campaign()
+        .then(|| campaign::proof_catalog(pages))
+        .transpose()?;
     let mut listed = Vec::with_capacity(pages.len());
     for (ordinal, page) in pages.iter().enumerate() {
-        let (source_index, digest, count) = selection.source_page(ordinal)?;
+        let (source_index, digest, count) = match &catalog {
+            Some(pages) => (
+                ordinal,
+                pages[ordinal].sha256.as_str(),
+                pages[ordinal].positions,
+            ),
+            None => selection.source_page(ordinal)?,
+        };
         let positions = page["positions"].as_array().ok_or_else(bad)?;
         check(
             page["i"] == ordinal
@@ -94,8 +106,12 @@ pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
 
 /// Confirm the bytes about to be applied are exactly the bound pages.
 pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
-    check(bind.len() <= 8192 && !pages.is_empty() && pages.len() <= 3)?;
+    check(bind.len() <= 16 * 1024)?;
     let value: Value = serde_json::from_slice(bind)?;
+    let selection = selection_of(&value)?;
+    check(
+        pages.len() == selection.indices().len() && (selection.is_campaign() || bind.len() <= 8192),
+    )?;
     let listed = value["pages"].as_array().ok_or_else(bad)?;
     check(
         value["schema"] == 1
@@ -107,7 +123,6 @@ pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
     )?;
     generation_of(&value["generation"])?;
     hex_id(value["route"].as_str().ok_or_else(bad)?)?;
-    selection_of(&value)?;
     for (item, page) in listed.iter().zip(pages) {
         let (fragments, trailing) = page.as_chunks::<LEN>();
         check(
@@ -162,6 +177,15 @@ pub fn admit_cuda_use(
     reads: &[VerifiedRead],
     observation: &CudaObservation,
 ) -> io::Result<PageUse> {
+    cuda_bind_bytes(proof)?;
+    verified_cuda_use(proof, reads, observation)
+}
+
+fn verified_cuda_use(
+    proof: &Value,
+    reads: &[VerifiedRead],
+    observation: &CudaObservation,
+) -> io::Result<PageUse> {
     check(proof["broker"] == true && proof["generation"] == observation.generation)?;
     check(proof["route"] == observation.route)?;
     let selection = selection_of(proof)?;
@@ -171,7 +195,13 @@ pub fn admit_cuda_use(
     let mut matched = pages.iter().filter(|page| page["i"] == observation.row);
     let page = matched.next().ok_or_else(bad)?;
     check(matched.next().is_none())?;
-    let (source_index, digest, count) = selection.source_page(observation.row)?;
+    let (source_index, digest, count) = if selection.is_campaign() {
+        let digest = page["row_digest"].as_str().ok_or_else(bad)?;
+        let count = page["positions"].as_array().ok_or_else(bad)?.len();
+        (observation.row, digest, count)
+    } else {
+        selection.source_page(observation.row)?
+    };
     check(
         page["source_index"] == source_index
             && observation.source_index == source_index
@@ -396,7 +426,7 @@ impl ScoreFrames {
                     });
                 }
             }
-            admit_cuda_use(&self.proof, &reads, &seen)?;
+            verified_cuda_use(&self.proof, &reads, &seen)?;
             self.result.rows.push(record.clone());
             return Ok(());
         }

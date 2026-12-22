@@ -1,5 +1,5 @@
-//! The four preselected MT01.2 inputs and their ordered content-addressed pages.
-use crate::{Hash, LEN, bad, check, hash, hex, parse_id, vector};
+//! Frozen MT01 inputs and their ordered content-addressed pages.
+use crate::{Hash, LEN, bad, campaign, check, hash, hex, parse_id, vector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io};
@@ -17,12 +17,22 @@ const PAGES: [&str; 4] = [
 ];
 const COUNTS: [usize; 4] = [7, 96, 7, 18];
 const READS: [[usize; 4]; 4] = [[2, 3, 2, 0], [9, 11, 10, 10], [3, 2, 1, 1], [6, 1, 4, 4]];
+const ALL: [usize; campaign::ROWS] = {
+    let mut indices = [0; campaign::ROWS];
+    let mut i = 0;
+    while i < indices.len() {
+        indices[i] = i;
+        i += 1;
+    }
+    indices
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Selection {
     ScoreShort,
     ScoreShortFour,
+    ScoreFour,
 }
 
 impl Selection {
@@ -30,6 +40,7 @@ impl Selection {
         match (mode, rows) {
             ("score-short", 1) => Ok(Self::ScoreShort),
             ("score-short-four", 3) => Ok(Self::ScoreShortFour),
+            ("score-four", campaign::ROWS) => Ok(Self::ScoreFour),
             _ => Err(bad()),
         }
     }
@@ -38,6 +49,7 @@ impl Selection {
         match self {
             Self::ScoreShort => ONE,
             Self::ScoreShortFour => THREE,
+            Self::ScoreFour => FROZEN_ROWS,
         }
     }
 
@@ -45,16 +57,36 @@ impl Selection {
         match self {
             Self::ScoreShort => &[0],
             Self::ScoreShortFour => &[1, 2, 3],
+            Self::ScoreFour => &ALL,
+        }
+    }
+
+    pub fn is_campaign(self) -> bool {
+        matches!(self, Self::ScoreFour)
+    }
+
+    pub fn input_limit(self) -> u64 {
+        if self.is_campaign() {
+            1024 * 1024
+        } else {
+            256 * 1024
         }
     }
 
     /// Pinned source index, page digest and fragment count for one ordinal.
     pub fn source_page(self, ordinal: usize) -> io::Result<(usize, &'static str, usize)> {
         let source_index = *self.indices().get(ordinal).ok_or_else(bad)?;
+        check(!self.is_campaign())?;
         Ok((source_index, PAGES[source_index], COUNTS[source_index]))
     }
 
-    pub fn authorize(self, frozen: &[u8], selected: &[u8], bank: &[u8]) -> io::Result<Plan> {
+    pub fn authorize(
+        self,
+        frozen: &[u8],
+        selected: &[u8],
+        bank: &[u8],
+        catalog: Option<&[u8]>,
+    ) -> io::Result<Plan> {
         check(hash(frozen) == parse_id(FROZEN_ROWS)?)?;
         let source: Vec<Value> = serde_json::from_slice(frozen)?;
         check(source.len() == 128)?;
@@ -65,7 +97,7 @@ impl Selection {
                 .zip(&rows)
                 .all(|(i, row)| &source[*i] == row),
         )?;
-        self.plan(selected, bank)
+        self.plan(selected, bank, catalog)
     }
 
     fn rows(self, selected: &[u8]) -> io::Result<Vec<Value>> {
@@ -77,8 +109,13 @@ impl Selection {
         Ok(rows)
     }
 
-    /// Derive the same pinned plan inside the consumer without exposing the full input.
-    pub fn plan(self, selected: &[u8], bank: &[u8]) -> io::Result<Plan> {
+    /// Derive the same pinned plan inside the consumer without exposing the source vectors.
+    pub fn plan(self, selected: &[u8], bank: &[u8], catalog: Option<&[u8]>) -> io::Result<Plan> {
+        let catalog = match (self.is_campaign(), catalog) {
+            (true, Some(raw)) => Some(campaign::catalog(raw)?),
+            (false, None) => None,
+            _ => return Err(bad()),
+        };
         check(hash(bank) == parse_id(BANK)?)?;
         let bank: Value = serde_json::from_slice(bank)?;
         check(bank["protocol"] == PROTOCOL)?;
@@ -118,20 +155,30 @@ impl Selection {
                     object: object.into(),
                 });
             }
-            check(positions.len() == COUNTS[source_index])?;
+            let row = row["hash"].as_str().ok_or_else(bad)?;
+            let digest = if let Some(full) = &catalog {
+                let expected = &full[source_index];
+                check(expected.positions == positions.len() && expected.row == row)?;
+                &expected.sha256
+            } else {
+                check(positions.len() == COUNTS[source_index])?;
+                PAGES[source_index]
+            };
             let page = Page {
                 source_index,
-                row: row["hash"].as_str().ok_or_else(bad)?.into(),
-                digest: PAGES[source_index].into(),
+                row: row.into(),
+                digest: digest.into(),
                 positions,
             };
             parse_id(&page.row)?;
-            check(
-                Role::ALL
-                    .into_iter()
-                    .map(|role| page.ordered_reads(role).len())
-                    .eq(READS[source_index]),
-            )?;
+            if catalog.is_none() {
+                check(
+                    Role::ALL
+                        .into_iter()
+                        .map(|role| page.ordered_reads(role).len())
+                        .eq(READS[source_index]),
+                )?;
+            }
             pages.push(page);
         }
         Ok(Plan {
@@ -256,6 +303,21 @@ mod tests {
         }
         assert!(Selection::parse("score-short", 3).is_err());
         assert!(Selection::parse("score-four", 3).is_err());
+        assert!(Selection::parse("score-four", 127).is_err());
+        assert!(Selection::parse("score-four", 129).is_err());
+        assert!(Selection::parse("score-local", 128).is_err());
+        assert!(Selection::ScoreFour.plan(b"[]", b"{}", None).is_err());
+        assert!(
+            Selection::ScoreFour
+                .plan(b"[]", b"{}", Some(b"{}"))
+                .is_err()
+        );
+        assert!(
+            Selection::ScoreShort
+                .plan(b"[]", b"{}", Some(b"{}"))
+                .is_err()
+        );
+        assert_eq!(Selection::parse("score-four", 128).unwrap().indices(), &ALL);
         assert_eq!(Selection::parse("score-short", 1).unwrap().indices(), &[0]);
         assert_eq!(
             Selection::parse("score-short-four", 3).unwrap().indices(),

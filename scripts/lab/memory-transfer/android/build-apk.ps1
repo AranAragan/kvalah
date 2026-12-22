@@ -1,4 +1,5 @@
-param([string]$Root,[string]$Project,[string]$Sdk,[string]$Msi,[string]$Name,[string]$ArmSha)
+param([string]$Root,[string]$Project,[string]$Sdk,[string]$Msi,[string]$Name,[string]$ArmSha,
+      [string]$CampaignCold,[string]$CampaignVerified)
 $ErrorActionPreference='Stop'
 if($Name -notmatch '^apk-[a-z]{1,6}$' -or $Msi -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' -or [IPAddress]::Parse($Msi).ToString() -ne $Msi){throw 'invalid build data'}
 $buildTools="$Sdk/build-tools/35.0.0"
@@ -18,6 +19,14 @@ function Invoke-LabTool {
 New-Item -ItemType Directory "$work/classes","$work/lib/arm64-v8a","$work/dex"|Out-Null
 Push-Location $work
 try {
+ if([bool]$CampaignCold -ne [bool]$CampaignVerified){throw 'Both frozen campaign assets are required'}
+ if($CampaignCold){
+  New-Item -ItemType Directory -Path "$work/assets" | Out-Null
+  foreach($asset in @(@($CampaignCold,'0'),@($CampaignVerified,'512'))){
+   if((Get-Item -LiteralPath $asset[0]).Length -gt 48KB){throw 'Campaign asset exceeds its bound'}
+   Copy-Item -LiteralPath $asset[0] -Destination "$work/assets/mt013-reads-$($asset[1]).json"
+  }
+ }
  $text='package lab.kvalah.mt01; final class Enrollment {static final String PEER="'+$Msi+'", PIN="'+$pin+'", CONTEXT="'+$context+'";}'
  [IO.File]::WriteAllText("$work/Enrollment.java",$text)
  Copy-Item -LiteralPath "$app/Lab.java" -Destination "$work/Lab.java"
@@ -28,10 +37,14 @@ try {
  Invoke-LabTool "$buildTools/aapt2.exe" @('link','-I',$android,'--manifest',"$app/AndroidManifest.xml",'-o','base.apk')
  @'
 import zipfile
+from pathlib import Path
 with zipfile.ZipFile('base.apk','a')as f:
  f.write('dex/classes.dex','classes.dex',zipfile.ZIP_STORED)
  name='lib/arm64-v8a/libkvmt.so'
  f.write(name,name,zipfile.ZIP_STORED)
+ for asset in ('assets/mt013-reads-0.json','assets/mt013-reads-512.json'):
+  if Path(asset).is_file():
+   f.write(asset,asset,zipfile.ZIP_STORED)
 '@ | python -I -B -
  if($LASTEXITCODE){throw 'apk assembly'}
  Invoke-LabTool "$buildTools/zipalign.exe" @('-P','16','4','base.apk','aligned.apk')
@@ -50,8 +63,10 @@ import zipfile,hashlib,json
 from pathlib import Path
 p=Path("MT01.apk")
 with zipfile.ZipFile(p)as z:
- assert set(z.namelist())=={'classes.dex','lib/arm64-v8a/libkvmt.so','AndroidManifest.xml','resources.arsc','META-INF/MT-LAB.SF','META-INF/MT-LAB.EC','META-INF/MANIFEST.MF'} and not z.testzip()
- assert len(z.namelist())==7 and len(z.read('resources.arsc'))==40
+ expected={'classes.dex','lib/arm64-v8a/libkvmt.so','AndroidManifest.xml','resources.arsc','META-INF/MT-LAB.SF','META-INF/MT-LAB.EC','META-INF/MANIFEST.MF'}
+ expected.update(asset for asset in ('assets/mt013-reads-0.json','assets/mt013-reads-512.json') if Path(asset).is_file())
+ assert set(z.namelist())==expected and len(z.namelist())==len(expected)
+ assert not z.testzip() and len(z.read('resources.arsc'))==40
  out=dict(size=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest(),entries={n:hashlib.sha256(z.read(n)).hexdigest()for n in z.namelist()})
  assert out['entries']['lib/arm64-v8a/libkvmt.so']==hashlib.sha256(Path('lib/arm64-v8a/libkvmt.so').read_bytes()).hexdigest()
  print(json.dumps(out))

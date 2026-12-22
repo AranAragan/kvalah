@@ -1,0 +1,497 @@
+//! Verification of an independent evidence approval and current device observations.
+use crate::{bad, check, hash, hex, parse_id, short_pages::Role};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/1\0";
+const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
+const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/1\0";
+pub const PROTOCOL_DOCUMENT: &str =
+    "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
+pub const SOURCES: [&str; 10] = [
+    "build",
+    "protocol",
+    "isolation",
+    "traffic",
+    "quality",
+    "quota",
+    "stop",
+    "ui",
+    "compatibility",
+    "ci",
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceApproval {
+    pub schema: u8,
+    pub index: String,
+    pub commit: String,
+    pub tree: String,
+    pub desktop: String,
+    pub helper: String,
+    pub protocol: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Signed {
+    leaf: String,
+    payload: String,
+    signature: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileStart {
+    pub scope: String,
+    pub generation: String,
+    pub read_grant: String,
+    pub expires_ms: u64,
+}
+
+fn sign_payload(domain: &[u8], payload: &impl Serialize, pin: &str) -> io::Result<Vec<u8>> {
+    let local = crate::Identity::load(false)?;
+    check(hash(&local.cert) == parse_id(pin)?)?;
+    let payload = serde_json::to_vec(payload)?;
+    let signature = local
+        .signer
+        .sign(&SystemRandom::new(), &[domain, &payload].concat())
+        .map_err(|_| bad())?;
+    Ok(serde_json::to_vec(&Signed {
+        leaf: STANDARD.encode(local.cert),
+        payload: STANDARD.encode(payload),
+        signature: STANDARD.encode(signature.as_ref()),
+    })?)
+}
+
+pub fn issue_mobile_start(start: &MobileStart, pin: &str) -> io::Result<Vec<u8>> {
+    check(valid_generation(&start.generation))?;
+    sign_payload(MOBILE_START, start, pin)
+}
+
+pub fn mobile_start(raw: &[u8], pin: &str) -> io::Result<MobileStart> {
+    let seal: Signed = serde_json::from_slice(raw)?;
+    Ok(serde_json::from_slice(&signed_payload(
+        &seal,
+        pin,
+        MOBILE_START,
+    )?)?)
+}
+
+fn decode(value: &str, max: usize) -> io::Result<Vec<u8>> {
+    check(value.len() <= max.div_ceil(3) * 4)?;
+    let data = STANDARD.decode(value).map_err(|_| bad())?;
+    check(!data.is_empty() && data.len() <= max && STANDARD.encode(&data) == value)?;
+    Ok(data)
+}
+
+fn signed_payload(signature: &Signed, pin: &str, domain: &[u8]) -> io::Result<Vec<u8>> {
+    let leaf = decode(&signature.leaf, 2048)?;
+    check(hash(&leaf) == parse_id(pin)?)?;
+    let message = decode(&signature.payload, 4096)?;
+    let (left, cert) = X509Certificate::from_der(&leaf).map_err(|_| bad())?;
+    check(left.is_empty())?;
+    let sig = decode(&signature.signature, 72)?;
+    UnparsedPublicKey::new(
+        &ECDSA_P256_SHA256_ASN1,
+        cert.public_key().subject_public_key.data.as_ref(),
+    )
+    .verify(&[domain, &message].concat(), &sig)
+    .map_err(|_| bad())?;
+    Ok(message)
+}
+
+pub fn approved_evidence(raw: &[u8], verifier_der: &[u8]) -> io::Result<EvidenceApproval> {
+    let approval: Signed = serde_json::from_slice(raw)?;
+    let approval: EvidenceApproval = serde_json::from_slice(&signed_payload(
+        &approval,
+        &hex(&hash(verifier_der)),
+        APPROVAL,
+    )?)?;
+    check(approval.schema == 1 && approval.protocol == PROTOCOL_DOCUMENT)?;
+    for value in [&approval.commit, &approval.tree] {
+        check(
+            value.len() == 40
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        )?;
+    }
+    for value in [&approval.index, &approval.desktop, &approval.helper] {
+        check(hex(&parse_id(value)?) == *value)?;
+    }
+    Ok(approval)
+}
+
+pub struct Grant<'a> {
+    pub generation: &'a str,
+    pub profile: &'a str,
+    pub identity: &'a str,
+    pub consent: &'a str,
+    pub config: &'a str,
+    pub route: &'a str,
+    pub issued: u64,
+    pub expires: u64,
+    pub input: &'a str,
+    pub desktop: &'a str,
+    pub limits: &'a str,
+}
+
+pub fn session_scope(grant: &Grant<'_>, build: &EvidenceApproval) -> io::Result<String> {
+    check(valid_generation(grant.generation))?;
+    for value in [
+        grant.profile,
+        grant.identity,
+        grant.consent,
+        grant.config,
+        grant.route,
+        grant.input,
+        grant.desktop,
+        grant.limits,
+    ] {
+        check(hex(&parse_id(value)?) == value)?;
+    }
+    check(grant.input == crate::short_pages::FROZEN_ROWS && grant.desktop == build.desktop)?;
+    let fields = serde_json::to_vec(&(
+        grant.generation,
+        grant.profile,
+        grant.identity,
+        grant.consent,
+        grant.config,
+        grant.route,
+        grant.issued,
+        grant.expires,
+        "score-four",
+        crate::campaign::ROWS,
+        grant.input,
+        grant.desktop,
+        grant.limits,
+        &build.commit,
+        &build.tree,
+        &build.helper,
+    ))?;
+    Ok(hex(&hash(&fields)))
+}
+
+pub struct Device<'a> {
+    pub pin: &'a str,
+    pub binary: &'a str,
+    pub planned_bytes: u64,
+    pub read_grant: Option<&'a str>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Readiness {
+    schema: u8,
+    observations: Vec<Signed>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    role: Role,
+    scope: String,
+    binary: String,
+    observed_ms: u64,
+    expires_ms: u64,
+    resource_holder: Option<String>,
+    remaining_bytes: u64,
+    generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debt_percent_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_grant: Option<String>,
+}
+
+/// Measured by the device authority under its resource lock and live consent.
+pub struct LocalObservation<'a> {
+    pub role: Role,
+    pub scope: &'a str,
+    pub generation: &'a str,
+    pub device: Device<'a>,
+    pub expires_ms: u64,
+    pub remaining_bytes: u64,
+    pub debt_percent_ms: Option<u64>,
+}
+
+/// This API uses only the existing current-directory identity. It neither grants
+/// a session nor exports the identity's private key.
+pub fn sign_local_observation(sample: LocalObservation<'_>) -> io::Result<Vec<u8>> {
+    let observed_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| bad())?
+        .as_millis();
+    let observed_ms = u64::try_from(observed_ms).map_err(|_| bad())?;
+    check(
+        valid_generation(sample.generation)
+            && sample.expires_ms > observed_ms
+            && sample.expires_ms - observed_ms <= 1_500_000
+            && sample.device.planned_bytes > 0
+            && sample.remaining_bytes >= sample.device.planned_bytes,
+    )?;
+    parse_id(sample.scope)?;
+    parse_id(sample.device.binary)?;
+    if let Some(grant) = sample.device.read_grant {
+        parse_id(grant)?;
+    }
+    let row = Observation {
+        role: sample.role,
+        scope: sample.scope.into(),
+        binary: sample.device.binary.into(),
+        observed_ms,
+        expires_ms: sample.expires_ms,
+        resource_holder: None,
+        remaining_bytes: sample.remaining_bytes,
+        generation: sample.generation.into(),
+        planned_bytes: Some(sample.device.planned_bytes),
+        debt_percent_ms: sample.debt_percent_ms,
+        read_grant: sample.device.read_grant.map(str::to_owned),
+    };
+    sign_payload(OBSERVATION, &row, sample.device.pin)
+}
+
+fn valid_generation(raw: &str) -> bool {
+    raw.parse::<u64>()
+        .is_ok_and(|generation| generation != 0 && generation.to_string() == raw)
+}
+
+pub fn verify_readiness(
+    raw: &[u8],
+    grant: &Grant<'_>,
+    build: &EvidenceApproval,
+    mut devices: BTreeMap<Role, Device<'_>>,
+    now_ms: u64,
+) -> io::Result<MobileStart> {
+    let scope = session_scope(grant, build)?;
+    let issued_ms = grant.issued.checked_mul(1000).ok_or_else(bad)?;
+    let expires_ms = grant.expires.checked_mul(1000).ok_or_else(bad)?;
+    check(issued_ms <= now_ms && now_ms < expires_ms && expires_ms - issued_ms <= 1_500_000)?;
+    check(devices.keys().copied().eq(Role::ALL))?;
+    let msi = devices.get(&Role::Msi).ok_or_else(bad)?;
+    check(msi.pin == grant.identity && msi.binary == grant.desktop && msi.planned_bytes > 0)?;
+    let evidence: Readiness = serde_json::from_slice(raw)?;
+    check(evidence.schema == 1 && evidence.observations.len() == Role::ALL.len())?;
+    let mut mobile = None;
+    for signed in &evidence.observations {
+        // The untrusted role selects only a previously enrolled pin. Its content is
+        // used solely after verification against that pinned device identity.
+        let body = decode(&signed.payload, 4096)?;
+        let row: Observation = serde_json::from_slice(&body)?;
+        let device = devices.remove(&row.role).ok_or_else(bad)?;
+        signed_payload(signed, device.pin, OBSERVATION)?;
+        check(
+            row.scope == scope
+                && row.binary == device.binary
+                && row.resource_holder.is_none()
+                && row.observed_ms >= issued_ms
+                && row.observed_ms <= now_ms
+                && now_ms - row.observed_ms <= 5000
+                && row.expires_ms > now_ms
+                && row.expires_ms <= expires_ms
+                && row.planned_bytes == Some(device.planned_bytes)
+                && device.planned_bytes > 0
+                && row.remaining_bytes >= device.planned_bytes
+                && row.read_grant.as_deref() == device.read_grant
+                && valid_generation(&row.generation),
+        )?;
+        if row.role == Role::Msi {
+            check(row.generation == grant.generation && row.debt_percent_ms == Some(0))?;
+        } else {
+            check(row.debt_percent_ms.is_none())?;
+        }
+        if row.role == Role::S21 {
+            mobile = Some(MobileStart {
+                scope: scope.clone(),
+                generation: row.generation,
+                read_grant: row.read_grant.ok_or_else(bad)?,
+                expires_ms: row.expires_ms,
+            });
+        }
+    }
+    check(devices.is_empty())?;
+    mobile.ok_or_else(bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+    };
+
+    fn signing_key() -> io::Result<(Vec<u8>, EcdsaKeyPair)> {
+        let random = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let raw = EcdsaKeyPair::generate_pkcs8(alg, &random).map_err(|_| bad())?;
+        let signer = EcdsaKeyPair::from_pkcs8(alg, raw.as_ref(), &random).map_err(|_| bad())?;
+        Ok((crate::identity::certificate(&signer)?, signer))
+    }
+
+    fn signed(
+        domain: &[u8],
+        payload: &impl Serialize,
+        leaf: &[u8],
+        signer: &EcdsaKeyPair,
+    ) -> io::Result<Signed> {
+        let body = serde_json::to_vec(payload)?;
+        let signature = signer
+            .sign(&SystemRandom::new(), &[domain, &body].concat())
+            .map_err(|_| bad())?;
+        Ok(Signed {
+            leaf: STANDARD.encode(leaf),
+            payload: STANDARD.encode(body),
+            signature: STANDARD.encode(signature.as_ref()),
+        })
+    }
+
+    #[test]
+    fn pinned_approval_does_not_accept_a_client_self_signed_index() -> io::Result<()> {
+        let (trusted, key) = signing_key()?;
+        let (foreign, client) = signing_key()?;
+        let approval = EvidenceApproval {
+            schema: 1,
+            index: "1".repeat(64),
+            commit: "2".repeat(40),
+            tree: "3".repeat(40),
+            desktop: "4".repeat(64),
+            helper: "5".repeat(64),
+            protocol: PROTOCOL_DOCUMENT.into(),
+        };
+        let good = serde_json::to_vec(&signed(APPROVAL, &approval, &trusted, &key)?)?;
+        assert_eq!(approved_evidence(&good, &trusted)?.index, approval.index);
+        let forged = serde_json::to_vec(&signed(APPROVAL, &approval, &foreign, &client)?)?;
+        assert!(approved_evidence(&forged, &trusted).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_valid_observation_set_rejects_each_substitution_independently() -> io::Result<()> {
+        let keys = Role::ALL
+            .into_iter()
+            .map(|role| Ok((role, signing_key()?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let pins = keys
+            .iter()
+            .map(|(&role, (der, _))| (role, hex(&hash(der))))
+            .collect::<BTreeMap<_, _>>();
+        let build = EvidenceApproval {
+            schema: 1,
+            index: "1".repeat(64),
+            commit: "2".repeat(40),
+            tree: "3".repeat(40),
+            desktop: "4".repeat(64),
+            helper: "5".repeat(64),
+            protocol: PROTOCOL_DOCUMENT.into(),
+        };
+        let pin = "6".repeat(64);
+        let grant = Grant {
+            generation: "18446744073709551615",
+            profile: &pin,
+            identity: &pins[&Role::Msi],
+            consent: &pin,
+            config: &pin,
+            route: &pin,
+            issued: 10,
+            expires: 100,
+            input: crate::short_pages::FROZEN_ROWS,
+            desktop: &build.desktop,
+            limits: &pin,
+        };
+        let expected = || {
+            Role::ALL
+                .into_iter()
+                .map(|role| {
+                    (
+                        role,
+                        Device {
+                            pin: &pins[&role],
+                            binary: if role == Role::Msi {
+                                &build.desktop
+                            } else {
+                                &pin
+                            },
+                            planned_bytes: 20,
+                            read_grant: (role != Role::Msi).then_some(pin.as_str()),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let perform = |alter: &dyn Fn(&mut Observation), omit| {
+            let mut rows = Vec::new();
+            for role in Role::ALL {
+                if Some(role) == omit {
+                    continue;
+                }
+                let mut row = Observation {
+                    role,
+                    scope: session_scope(&grant, &build)?,
+                    binary: if role == Role::Msi {
+                        build.desktop.clone()
+                    } else {
+                        pin.clone()
+                    },
+                    observed_ms: 13_000,
+                    expires_ms: 90_000,
+                    resource_holder: None,
+                    remaining_bytes: 21,
+                    generation: if role == Role::Msi {
+                        grant.generation.into()
+                    } else {
+                        "10".into()
+                    },
+                    planned_bytes: Some(20),
+                    debt_percent_ms: (role == Role::Msi).then_some(0),
+                    read_grant: (role != Role::Msi).then_some(pin.clone()),
+                };
+                alter(&mut row);
+                let (der, key) = &keys[&role];
+                rows.push(signed(OBSERVATION, &row, der, key)?);
+            }
+            verify_readiness(
+                &serde_json::to_vec(&Readiness {
+                    schema: 1,
+                    observations: rows,
+                })?,
+                &grant,
+                &build,
+                expected(),
+                14_000,
+            )
+        };
+        perform(&|_| {}, None)?;
+        for role in Role::ALL {
+            assert!(perform(&|_| {}, Some(role)).is_err());
+        }
+        let changes: &[fn(&mut Observation)] = &[
+            |r| r.scope = "wrong scope".into(),
+            |r| r.binary = "wrong binary".into(),
+            |r| r.observed_ms = 8_999,
+            |r| r.expires_ms = 14_000,
+            |r| r.remaining_bytes = 19,
+            |r| r.planned_bytes = Some(19),
+            |r| r.resource_holder = Some("busy".into()),
+            |r| r.role = Role::Msi,
+            |r| r.generation = "18446744073709551616".into(),
+        ];
+        for change in changes {
+            assert!(perform(change, None).is_err());
+        }
+        Ok(())
+    }
+}

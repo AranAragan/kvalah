@@ -1,5 +1,9 @@
 //! Locally authorized read-only transfers on the existing MT01 wire protocol.
 use super::{Hash, check, hash, hex, parse_id};
+use crate::{
+    campaign::{self, Cache},
+    short_pages::Role,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -18,10 +22,20 @@ pub struct ReadSequence {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignReads {
+    pub run: String,
+    pub role: Role,
+    pub cache: Cache,
+    pub reads: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ReadGrant {
     Single(SingleFragment),
     Short(ReadSequence),
+    Campaign(CampaignReads),
 }
 
 impl ReadGrant {
@@ -29,6 +43,7 @@ impl ReadGrant {
         match self {
             Self::Single(grant) => &grant.run,
             Self::Short(grant) => &grant.run,
+            Self::Campaign(grant) => &grant.run,
         }
     }
 
@@ -36,12 +51,16 @@ impl ReadGrant {
         match self {
             Self::Single(grant) => std::slice::from_ref(&grant.object),
             Self::Short(grant) => &grant.reads,
+            Self::Campaign(grant) => &grant.reads,
         }
     }
 
     pub fn validate(&self) -> std::io::Result<()> {
         check(self.run().len() == 16 && self.run().bytes().all(|b| b.is_ascii_hexdigit()))?;
-        check((1..=15).contains(&self.reads().len()))?;
+        match self {
+            Self::Campaign(grant) => campaign::check_reads(grant.role, grant.cache, &grant.reads)?,
+            _ => check((1..=15).contains(&self.reads().len()))?,
+        }
         for object in self.reads() {
             check(hex(&parse_id(object)?) == *object)?;
         }
@@ -55,7 +74,7 @@ impl ReadGrant {
     pub fn subject(&self) -> std::io::Result<String> {
         match self {
             Self::Single(grant) => Ok(grant.object.clone()),
-            Self::Short(_) => Ok(hex(&hash(&serde_json::to_vec(self)?))),
+            Self::Short(_) | Self::Campaign(_) => Ok(hex(&hash(&serde_json::to_vec(self)?))),
         }
     }
 
@@ -173,8 +192,9 @@ mod receiver {
     }
 
     pub(crate) fn receive_isolated() -> io::Result<()> {
-        let p: FragmentReceiver =
-            serde_json::from_slice(&read_limited(Path::new("fragment-receiver.json"), 8192)?)?;
+        let raw = read_limited(Path::new("fragment-receiver.json"), 64 * 1024)?;
+        let p: FragmentReceiver = serde_json::from_slice(&raw)?;
+        check(matches!(p.fragment, ReadGrant::Campaign(_)) || raw.len() <= 8192)?;
         p.fragment.validate()?;
         parse_id(&p.peer)?;
         check(

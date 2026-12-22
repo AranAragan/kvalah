@@ -143,6 +143,33 @@ fn read_command(enrolled: &Enrollment, deadline: Instant, args: &[&str]) -> io::
     String::from_utf8(body).map_err(io::Error::other)
 }
 
+fn enrollment(authority: &Directory) -> io::Result<Enrollment> {
+    let raw = authority
+        .read("mt012-s21-enrollment.json", 4096)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::other("registered S21 management binding is absent from host authority")
+        })?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+pub(super) fn verify_build(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    apk: &str,
+    native: &str,
+) -> io::Result<()> {
+    let enrolled = enrollment(authority)?;
+    ensure(
+        enrolled.version == 1
+            && enrolled.peer == expected.peer
+            && enrolled.endpoint == expected.endpoint
+            && enrolled.apk_sha256 == apk
+            && enrolled.native_sha256 == native,
+        "campaign evidence does not bind the enrolled Android images",
+    )
+}
+
 pub(super) fn observe(
     authority: &Directory,
     expected: &fragment::Plan,
@@ -150,13 +177,7 @@ pub(super) fn observe(
     protocol: &str,
     session: &lab::Session,
 ) -> io::Result<()> {
-    let raw = authority
-        .read("mt012-s21-enrollment.json", 4096)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| {
-            io::Error::other("registered S21 management binding is absent from host authority")
-        })?;
-    let enrolled: Enrollment = serde_json::from_slice(&raw)?;
+    let enrolled = enrollment(authority)?;
     ensure(
         enrolled.version == 1
             && session.anchored

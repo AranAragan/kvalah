@@ -200,7 +200,7 @@ def send(role, index, data, start):
 def main():
     start = time.monotonic_ns()
     name, pin, rx, code, packet, role, *denied = sys.argv[1:]
-    short = json.loads(packet)["mode"] in {"score-short", "score-short-four"}
+    short = json.loads(packet)["mode"] in {"score-short", "score-short-four", "score-four"}
     require(len(denied) == (4 if short else 3) and all(Path(f).is_file() for f in denied))
     sid = w.LPVOID()
     user = c.WinDLL("userenv", use_last_error=True)

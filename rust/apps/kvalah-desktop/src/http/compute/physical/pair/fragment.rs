@@ -76,7 +76,13 @@ impl Plan {
                 && self.endpoint.ip().is_private()
                 && (self.endpoint.port() == 45891
                     || (self.endpoint.port() == 47542
-                        && matches!(self.fragment, ReadGrant::Short(_))))
+                        && match &self.fragment {
+                            ReadGrant::Short(_) => true,
+                            ReadGrant::Campaign(grant) => {
+                                grant.role == kvalah_memory_lab::short_pages::Role::Rog
+                            }
+                            ReadGrant::Single(_) => false,
+                        }))
                 && self.local_ip.is_private()
                 && self.local_ip != *self.endpoint.ip()
                 && self.python.is_absolute()
@@ -513,8 +519,13 @@ pub(super) fn supervise(
     let mut pipes = Some((input, output));
     let mut bridged = None;
     let (sender, events) = mpsc::channel();
+    let diagnostic_limit = if matches!(plan.fragment, ReadGrant::Campaign(_)) {
+        (plan.fragment.reads().len() as u64 + 16) * 1024
+    } else {
+        32_768
+    };
     let reader = thread::spawn(move || {
-        for line in BufReader::new(log.take(32_768)).lines() {
+        for line in BufReader::new(log.take(diagnostic_limit)).lines() {
             let value = line.map(|line| {
                 serde_json::from_str::<Value>(&line)
                     .unwrap_or_else(|_| json!({"fragment_child_diagnostic":line}))
@@ -600,7 +611,7 @@ pub(super) fn supervise(
                 && witness.run == plan.fragment.run()
                 && witness.object == plan.fragment.subject()?
                 && match &plan.fragment {
-                    ReadGrant::Single(_) => witness.objects.is_none(),
+                    ReadGrant::Single(_) | ReadGrant::Campaign(_) => witness.objects.is_none(),
                     ReadGrant::Short(_) => {
                         witness.objects.as_deref() == Some(plan.fragment.reads())
                     }

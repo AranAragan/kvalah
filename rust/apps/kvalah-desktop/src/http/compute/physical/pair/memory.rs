@@ -246,7 +246,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     }
     base_enabled(path)?;
     plan.packet.validate()?;
-    let protected = matches!(
+    let short_command = matches!(
         mode.to_str(),
         Some(
             "--memory-short-consent"
@@ -260,10 +260,25 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR);
-    check(short_mode == plan.short_source.is_some())?;
+    let campaign_mode = plan.packet.mode == "score-four" && plan.short_source.is_some();
+    let campaign_command = matches!(
+        mode.to_str(),
+        Some(
+            "--memory-campaign-consent"
+                | "--memory-campaign-run"
+                | "--memory-campaign-owned"
+                | "--memory-campaign-preflight"
+                | "--memory-campaign-observe"
+                | "--memory-campaign-result"
+                | "--memory-campaign-readiness"
+                | "--memory-campaign-phone-start"
+        )
+    );
+    let protected = short_command || campaign_command;
+    check((short_mode || campaign_mode) == plan.short_source.is_some())?;
     check((plan.packet.mode == SHORT_FOUR) == plan.short_prior.is_some())?;
-    check(!protected || short_mode)?;
-    check(plan.excluded.len() == if protected { 4 } else { 3 })?;
+    check((!short_command || short_mode) && (!campaign_command || campaign_mode))?;
+    check(plan.excluded.len() == if protected || campaign_mode { 4 } else { 3 })?;
     check(
         plan.package
             .strip_prefix("Kvalah.MT01.")
@@ -281,6 +296,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }),
     )?;
     if let Some(route) = &plan.route_sha256 {
+        let configured = if campaign_mode {
+            short::route_bytes(&d, kvalah_memory_lab::short_pages::Selection::ScoreFour)?
+        } else {
+            required(&d, "route.json")?
+        };
         check(
             pin(route)
                 && matches!(
@@ -293,11 +313,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                         | SHORT
                         | SHORT_FOUR
                 )
-                && lab::digest(&required(&d, "route.json")?) == *route,
+                && lab::digest(&configured) == *route,
         )?;
     }
-    if mode == "--memory-short-consent" {
-        short::prepare(path, &d, &plan)?.predecessor(&root, &plan)?;
+    if mode == "--memory-short-consent" || mode == "--memory-campaign-consent" {
+        let admission = short::prepare(path, &d, &plan)?;
+        admission.predecessor(&root, &plan)?;
+        if campaign_command {
+            short::full_gate::require_static(&admission, &d, &root)?;
+        }
         return lab::enroll(
             path,
             &pinning,
@@ -307,6 +331,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
     }
     if mode == "--memory-consent" {
+        if campaign_mode {
+            require_isolated_launcher(&plan.packet)?;
+        }
         if let Some(source) = &plan.short_source {
             check(
                 source.is_absolute()
@@ -364,6 +391,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .read("lab-compute-limits-v1.json", 2048)
             .map_err(io::Error::other)?
             .map(|bytes| lab::digest(&bytes));
+        let launcher = if campaign_mode {
+            short::prepare(path, &d, &plan).and_then(|admission| {
+                short::full_gate::require_current(
+                    &admission, &d, &root, &plan, &pinning, &session,
+                )?;
+                admission.campaign_proof()
+            })
+        } else {
+            require_isolated_launcher(&plan.packet).map(|()| Value::Null)
+        };
         println!(
             "{}",
             json!({
@@ -371,7 +408,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 "profile": session.binding, "identity": session.identity, "consent_sha256": session.receipt,
                 "config": pinning, "route": plan.route_sha256, "action": plan.packet.mode, "rows": plan.packet.n,
                 "input": plan.packet.files["rows.json"], "desktop": desktop, "limits": limits,
-                "launcher_denial": require_isolated_launcher(&plan.packet).err().map(|error| error.to_string())
+                "campaign_launcher": launcher.as_ref().ok(),
+                "launcher_denial": launcher.as_ref().err().map(|error| error.to_string())
             })
         );
         return Ok(());
@@ -520,7 +558,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
         return Ok(());
     }
-    let observe_only = if mode == "--memory-observe-duty" || mode == "--memory-short-observe" {
+    let observe_only = if mode == "--memory-observe-duty"
+        || mode == "--memory-short-observe"
+        || mode == "--memory-campaign-observe"
+    {
         let [seconds] = args else {
             return Err(invalid());
         };
@@ -539,14 +580,33 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
-    if mode == "--memory-short-result" {
+    if mode == "--memory-campaign-phone-start" {
+        check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
+        check(
+            !path.join("short-network-consumed").try_exists()?
+                && !path.join("consumed").try_exists()?,
+        )?;
+        let admission = short::prepare(path, &d, &plan)?;
+        let start =
+            short::full_gate::require_current(&admission, &d, &root, &plan, &pinning, &session)?;
+        let seal =
+            kvalah_memory_lab::campaign_readiness::issue_mobile_start(&start, &session.identity)?;
+        d.create(
+            "mt013-phone-start-issued",
+            session.generation.to_string().as_bytes(),
+        )
+        .map_err(io::Error::other)?;
+        println!("{}", String::from_utf8(seal).map_err(io::Error::other)?);
+        return Ok(());
+    }
+    if mode == "--memory-short-result" || mode == "--memory-campaign-result" {
         let binding = short::binding(&d, &plan, &pinning, &session)?;
         let receipt = short::replay(&root, &d, &binding)?
             .ok_or_else(|| io::Error::other("no accepted short CUDA result"))?;
         println!("{receipt}");
         return Ok(());
     }
-    if mode == "--memory-run" || mode == "--memory-short-run" {
+    if mode == "--memory-run" || mode == "--memory-short-run" || mode == "--memory-campaign-run" {
         check(!windows::attached()?)?;
         let binding = if protected {
             let binding = short::binding(&d, &plan, &pinning, &session)?;
@@ -554,12 +614,19 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let admission = short::prepare(path, &d, &plan)?;
             admission.references(&root)?;
             admission.authorize(&root, &plan, &session)?;
+            if campaign_command {
+                short::full_gate::require_current(
+                    &admission, &d, &root, &plan, &pinning, &session,
+                )?;
+            }
             Some(binding)
         } else {
             None
         };
         let mut owned = Command::new(std::env::current_exe()?);
-        owned.arg(path).arg(if protected {
+        owned.arg(path).arg(if campaign_command {
+            "--memory-campaign-owned"
+        } else if protected {
             "--memory-short-owned"
         } else {
             "--memory-owned"
@@ -590,9 +657,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Ok(());
     }
     let short_probe = mode == "--memory-short-probe";
-    let short_preflight = mode == "--memory-short-preflight";
-    let transfer_only = short_probe || short_preflight || mode == "--memory-short-deliver";
-    if mode == "--memory-short-owned" {
+    let short_preflight =
+        mode == "--memory-short-preflight" || mode == "--memory-campaign-preflight";
+    let campaign_readiness = mode == "--memory-campaign-readiness";
+    let transfer_only =
+        short_probe || short_preflight || campaign_readiness || mode == "--memory-short-deliver";
+    if mode == "--memory-short-owned" || mode == "--memory-campaign-owned" {
         windows::require_verified_parent()?;
     } else {
         check(
@@ -630,8 +700,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let location = path.to_owned();
     let active = session.active.clone();
     let receipt = session.receipt.clone();
+    let active_config = pinning.clone();
     let live = move || {
-        let current = lab::check(&location, &pinning, &scope, false)?;
+        let current = lab::check(&location, &active_config, &scope, false)?;
         let now = wall_seconds()?;
         check(
             Instant::now() < deadline
@@ -674,13 +745,32 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         let admission = short::prepare(path, &d, &plan)?;
         let generation = session.generation.to_string();
         monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+        if campaign_readiness {
+            monitor.cache_gate(lab::LabRole::Read)?;
+            let traffic = monitor
+                .governor
+                .traffic_remaining(Some(kvalah_governor::Network::Lan));
+            check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
+            return short::full_gate::observe_local(
+                &admission, &d, &root, &plan, &pinning, &session, traffic,
+            );
+        }
+        if campaign_command {
+            if short_preflight {
+                short::full_gate::require_static(&admission, &d, &root)?;
+            } else {
+                short::full_gate::require_current(
+                    &admission, &d, &root, &plan, &pinning, &session,
+                )?;
+            }
+        }
         let references = if transfer_only {
             None
         } else {
             Some(admission.references(&root)?)
         };
         let saved = admission.reuse(&d, &plan, &generation)?;
-        if !transfer_only || saved.is_none() {
+        if (!transfer_only || saved.is_none()) && !(campaign_command && short_preflight) {
             admission.authorize(&root, &plan, &session)?;
         }
         if transfer_only || saved.is_none() {
@@ -715,7 +805,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 .reuse(&d, &plan, &generation)?
                 .ok_or_else(invalid)?,
         };
-        short::require_cuda_bind(&plan.packet.root, &plan.packet.mode)?;
+        short::require_cuda_bind(&plan.packet.root, &plan.packet.mode, plan.packet.n)?;
         monitor.short_score = Some(kvalah_memory_lab::short_campaign::ScoreFrames::new(
             proof,
             references.ok_or_else(invalid)?,

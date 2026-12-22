@@ -15,11 +15,12 @@ PROTOCOL = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51"
 DONOR = "58858233513d76b8703e72eed6ce16807b523328188e13329257fb9594462945"
 TARGET = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 IDS = [362, 425, 356, 422]
-SHORT_INPUTS = {
+PROTECTED_INPUTS = {
     "score-short": ("2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5", [0]),
     "score-short-four": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+    "score-four": ("bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1", range(128)),
 }
-LIVE = {"score-local", "score-three", "score-four", "score-phone", "score-drop", *SHORT_INPUTS}
+LIVE = {"score-local", "score-three", "score-phone", "score-drop", *PROTECTED_INPUTS}
 
 
 def require(ok):
@@ -43,7 +44,9 @@ def canonical(row):
 def verify_page_bind(root, count):
     """Refuse to place a page on CUDA unless the bind names those exact bytes and grants nothing."""
     path = Path(root) / "cuda-page-bind.json"
-    require(path.is_file() and 0 < path.stat().st_size <= 8192)
+    require(count in {1, 3, 128})
+    limit = 16 * 1024 if count == 128 else 8192
+    require(path.is_file() and 0 < path.stat().st_size <= limit)
     bind = json.loads(path.read_bytes())
     require(
         bind.get("schema") == 1
@@ -55,9 +58,13 @@ def verify_page_bind(root, count):
     pages = bind.get("pages")
     require(isinstance(pages, list) and len(pages) == count)
     for index, page in enumerate(pages):
-        raw = (Path(root) / f"page-{index}").read_bytes()
-        require(isinstance(page, dict) and page.get("digest") == sha(raw) and page.get("bytes") == len(raw))
+        require(isinstance(page, dict))
+        source = Path(root) / f"page-{index}"
+        require(source.is_file() and 0 < source.stat().st_size == page.get("bytes") <= 192 * 3072)
+        raw = source.read_bytes()
+        require(page.get("digest") == sha(raw) and page.get("bytes") == len(raw))
         require(len(raw) == count_page_bytes(raw))
+    return bind
 
 
 def count_page_bytes(raw):
@@ -296,7 +303,7 @@ def bank_at(inp):
     return keys, vectors
 
 
-def execute(mode, rows, model, inp, out):
+def execute(mode, rows, model, inp, out, page_bind=None):
     if mode == "extract":
         for start, n, bank in table_rows(rows, model):
             if bank is None:
@@ -348,6 +355,9 @@ def execute(mode, rows, model, inp, out):
             raw = page.read_bytes()
             read_bytes = len(raw)
             digest = sha(raw)
+            if mode in PROTECTED_INPUTS:
+                require(page_bind is not None and
+                        page_bind["pages"][i] == {"digest": digest, "bytes": read_bytes})
             require([sha(raw[j:j+3072]) for j in range(0, len(raw), 3072)] == ids)
             m = torch.frombuffer(bytearray(raw), dtype=torch.float16).view(-1, 1536).float().mean(0, keepdim=True) if hits else torch.zeros(1, 1536)
             require(bool(torch.isfinite(m).all()))
@@ -372,8 +382,8 @@ def execute(mode, rows, model, inp, out):
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
         record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
-        if mode in SHORT_INPUTS:
-            record.update(source_index=SHORT_INPUTS[mode][1][i], row_hash=r["hash"],
+        if mode in PROTECTED_INPUTS:
+            record.update(source_index=PROTECTED_INPUTS[mode][1][i], row_hash=r["hash"],
                           logits=logits[mode], page_tensor_device=str(memory_cuda.device),
                           compute_device=str(hidden.device))
         yield record
@@ -438,11 +448,11 @@ def run():
     cfg = json.loads(packet)
     inp = Path(cfg["root"])
     mode = cfg["mode"]
-    short = SHORT_INPUTS.get(mode)
-    denials = isolation(short is not None)
+    protected = PROTECTED_INPUTS.get(mode)
+    denials = isolation(protected is not None)
     require(cfg["protocol"] == PROTOCOL and mode in LIVE | {"extract", "fit", "score-donor", "score-target"})
     if mode in LIVE:
-        require(cfg["n"] == (len(short[1]) if short else 128))
+        require(cfg["n"] == (len(protected[1]) if protected else 128))
     donor = mode in {"extract", "score-donor"}
     allowed = {"rows.json", "model.safetensors"}
     if mode in LIVE:
@@ -451,14 +461,14 @@ def run():
         allowed.update(("keys.json", "table.safetensors"))
         if mode != "fit":
             allowed.update(("matched.safetensors", "memory.safetensors"))
-    supplied = allowed | ({"page-"+str(i) for i in range(len(short[1]))} if short else set())
-    if short:
+    supplied = allowed | ({"page-"+str(i) for i in range(len(protected[1]))} if protected else set())
+    if protected:
         supplied.add("cuda-page-bind.json")
     require(set(cfg["files"]) == allowed and {x.name for x in inp.iterdir()} == supplied)
-    if short:
-        verify_page_bind(inp, len(short[1]))
-    if short:
-        require(cfg["files"]["rows.json"] == short[0])
+    page_bind = None
+    if protected:
+        page_bind = verify_page_bind(inp, len(protected[1]))
+        require(page_bind.get("selection") == mode and cfg["files"]["rows.json"] == protected[0])
     require(cfg["files"]["model.safetensors"] == (DONOR if donor else TARGET))
     for name, digest in cfg["files"].items():
         require(file_hash(inp / name) == digest)
@@ -484,7 +494,7 @@ def run():
     deliver(0, dict(torch=str(torch.__version__), cuda=torch.version.cuda, frozen=len(versions),
                     container=True, capabilities=0, probes=len(denials), access_denials=denials,
                     reference=parity(model, rows[0]) if mode in ('extract', 'fit') else None))
-    for index, record in enumerate(execute(mode, rows, model, inp, out), 1):
+    for index, record in enumerate(execute(mode, rows, model, inp, out, page_bind), 1):
         deliver(index, record)
     require(versions == {k: w._version for k, w in model.w.items()})
     write_output(out / "terminal.json", dict(pid=os.getpid(), steps=index, frozen=True,
