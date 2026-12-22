@@ -87,6 +87,54 @@ impl ReadGrant {
     }
 }
 
+// Only the frozen S21 misses of rows 1, 2 and 3 in the cold placement.
+// This is a one-connection G...G,X permit, never the general upload endpoint.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn phone_short_grant(raw: &[u8], limit: u64) -> std::io::Result<ReadGrant> {
+    const PIN: &str = "d4ccd6c772b548c48374f1c97d0283c33a3e3cf03131de486fb6d3708d6b82a4";
+    check(limit == super::planned_wire_window(16)?)?;
+    let grant: ReadSequence = serde_json::from_slice(raw)?;
+    check(grant.reads.len() == 15 && hash(&serde_json::to_vec(&grant.reads)?) == parse_id(PIN)?)?;
+    let plan = ReadGrant::Short(grant);
+    plan.validate()?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn usb_short_rejects_a_different_plan_or_reservation() {
+    let example = serde_json::to_vec(&ReadSequence {
+        run: "0123456789abcdef".into(),
+        reads: vec!["a".repeat(64); 15],
+    })
+    .unwrap();
+    let maximum = super::planned_wire_window(16).unwrap();
+    assert!(phone_short_grant(&example, maximum).is_err());
+    assert!(phone_short_grant(&example, maximum + 1).is_err());
+    if let Some(input) = std::env::var_os("KVALAH_MT013_S21_COLD_ASSET") {
+        let rows: Vec<String> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+        campaign::check_reads(Role::S21, Cache::Cold, &rows).unwrap();
+        let mut sequence = ReadSequence {
+            run: "fedcba9876543210".into(),
+            reads: rows[..15].to_vec(),
+        };
+        let raw = serde_json::to_vec(&sequence).unwrap();
+        let permit = phone_short_grant(&raw, maximum).unwrap();
+        assert!(phone_short_grant(&raw, maximum - 1).is_err());
+        for (index, key) in sequence.reads.iter().enumerate() {
+            let id = parse_id(key).unwrap();
+            let seq = u32::try_from(index).unwrap();
+            assert!(permit.permits(seq, b'G', id).is_ok());
+            assert!(permit.permits(seq, b'P', id).is_err());
+            assert!(permit.permits(seq, b'X', [0; 32]).is_err());
+        }
+        assert!(permit.permits(15, b'X', [0; 32]).is_ok());
+        assert!(permit.permits(15, b'G', [0; 32]).is_err());
+        sequence.reads.reverse();
+        assert!(phone_short_grant(&serde_json::to_vec(&sequence).unwrap(), maximum).is_err());
+    }
+}
+
 #[cfg(windows)]
 pub use receiver::{FragmentRead, FragmentReceiver, verify_fragment_read};
 

@@ -1,6 +1,7 @@
 package lab.kvalah.mt01;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -8,6 +9,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
+import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
@@ -48,29 +50,45 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** One owner-approved, finite LAN transfer. No automatic restart. */
+/** Owner-approved, finite LAN transfers. No boot, wake or automatic restart. */
 public final class Lab extends Activity {
     private static final String START = "lab.kvalah.mt01.START";
     private static final String START_QUOTA = "lab.kvalah.mt01.START_QUOTA";
     private static final String STOP = "lab.kvalah.mt01.STOP";
     private static final String CAMPAIGN = "lab.kvalah.mt01.CAMPAIGN";
     private static final String CAMPAIGN_START = "lab.kvalah.mt01.CAMPAIGN_START";
-    private static final String READY = "Согласие нужно для каждой сессии";
-    private static volatile String status = READY;
+    private static final String USB = "lab.kvalah.mt01.USB";
+    private static final String SHORT = "lab.kvalah.mt01.SHORT_READ";
+    private static final String READY = "Автозапуск выключен";
+    // Main looper only. No intent, saved state or previous service can arm this.
+    private static final Series series = new Series();
+    private static String activeRun;
+    private static String readiness;
+    private String phonePin;
+    private static volatile String status = "Можно запустить один сеанс или разрешить серию";
     private static volatile String quotaStatus = "";
     private static volatile boolean running;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView message;
     private Button start;
     private Button quota;
+    private Button allowSeries;
+    private TextView seriesState;
     private TextView quotaMessage;
     private boolean identityReady;
     private CampaignRequest proposal;
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             message.setText(status);
-            start.setEnabled(identityReady && !running);
-            quota.setEnabled(identityReady && !running);
+            boolean armed = series.live(SystemClock.elapsedRealtime(), System.currentTimeMillis());
+            boolean idle = !running && series.pending == null;
+            start.setEnabled(identityReady && idle && !armed);
+            quota.setEnabled(identityReady && idle && !armed);
+            allowSeries.setEnabled(identityReady && idle && !armed && proposal == null);
+            seriesState.setText(armed ? "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
+                    + " · полных " + (16 - series.campaigns) + " · осталось "
+                    + ((series.deadline - SystemClock.elapsedRealtime() + 59999) / 60000) + " мин."
+                    : READY);
             quotaMessage.setText(quotaStatus);
             quotaMessage.setVisibility(quotaStatus.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
             ui.postDelayed(this, 300);
@@ -137,15 +155,168 @@ public final class Lab extends Activity {
         }
     }
 
+    // A finite list of one-time permissions for this app process and this boot.
+    // Both clocks bound the window. Slots are consumed before service dispatch.
+    static final class Series {
+        static final long WINDOW_MS = 4 * 60 * 60 * 1000L;
+        private final java.util.Set<String> runs = new java.util.HashSet<>();
+        private final java.util.Set<String> scopes = new java.util.HashSet<>();
+        long deadline;
+        long wallEnd;
+        String pending;
+        int campaigns;
+        boolean shortUsed;
+
+        void arm(long elapsed, long wall) {
+            if (live(elapsed,wall) || pending != null) throw new IllegalStateException();
+            runs.clear();
+            scopes.clear();
+            deadline = Math.addExact(elapsed,WINDOW_MS);
+            wallEnd = Math.addExact(wall,WINDOW_MS);
+            shortUsed = false;
+            campaigns = 0;
+        }
+
+        void revoke() {
+            deadline = wallEnd = 0;
+            pending = null;
+        }
+
+        boolean live(long elapsed, long wall) {
+            if (deadline <= elapsed || elapsed < deadline - WINDOW_MS ||
+                    wallEnd <= wall || wall < wallEnd - WINDOW_MS) {
+                revoke();
+                return false;
+            }
+            return true;
+        }
+
+        boolean take(String run, String scope, long expires, long elapsed, long wall) {
+            if (!live(elapsed,wall) || pending != null || run == null
+                    || !run.matches("[0-9a-f]{16}") || runs.contains(run)) return false;
+            if (scope == null) {
+                if (shortUsed || expires != 0 || deadline - elapsed < 900_000 || wallEnd - wall < 900_000)
+                    return false;
+                shortUsed = true;
+            } else {
+                if (campaigns >= 16 || !scope.matches("[0-9a-f]{64}") || scopes.contains(scope)
+                        || expires <= wall || expires - wall > 900_000 || expires > wallEnd
+                        || expires - wall > deadline - elapsed) return false;
+                scopes.add(scope);
+                campaigns++;
+            }
+            runs.add(run);
+            pending = run;
+            return true;
+        }
+
+        boolean accept(String run, long elapsed, long wall) {
+            if (!live(elapsed,wall) || pending == null || !pending.equals(run)) return false;
+            pending = null;
+            return true;
+        }
+    }
+
+    private static boolean unlocked(Context context) {
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager keys = context.getSystemService(KeyguardManager.class);
+        return power != null && keys != null && power.isInteractive()
+                && !keys.isKeyguardLocked() && !keys.isDeviceLocked();
+    }
+
+    private void localSeriesConsent() {
+        if (running || !identityReady || proposal != null || !unlocked(this)) return;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Разрешить запуск с MSI?")
+                .setMessage("Только для этой лаборатории на 4 часа или до остановки приложения. "
+                        + "Разрешить один короткий сеанс на 15 чтений и до 16 сеансов MT01.3 "
+                        + "с отдельной подписью MSI. До 15 минут каждый. Только чтение, без загрузки "
+                        + "новых фрагментов. Запуск возможен при разблокированном экране. "
+                        + "Кнопка «Остановить» отзывает всю серию.\n\nMSI\n" + Enrollment.PIN)
+                .setNegativeButton("Отмена",null)
+                .setPositiveButton("Разрешить серию",(d, which) -> {
+                    long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
+                    if (!running && identityReady && proposal == null && unlocked(this)
+                            && !series.live(now,wall)) {
+                        series.arm(now,wall);
+                        status = "Ожидание задания MSI";
+                    }
+                }).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+
+    // Only a visible, unlocked lab accepts management requests. The system checks
+    // the sender's permission. ADB never issues local consent or an MSI signature.
+    private final BroadcastReceiver controller = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            setResult(1,"refused",null);
+            if (!USB.equals(intent.getAction()) || !getPackageName().equals(intent.getPackage())
+                    || !hasWindowFocus() || !unlocked(Lab.this)) return;
+            String op = intent.getStringExtra("op");
+            String run = intent.getStringExtra("mt013_run");
+            long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
+            boolean armed = series.live(now,wall);
+            if ("status".equals(op)) {
+                if (!identityReady) setResult(2,"checking",null);
+                else if (activeRun != null && activeRun.equals(run) && running && readiness != null)
+                    setResult(0,"ready_" + readiness,null);
+                else setResult(0,(running || series.pending != null ? "busy_" :
+                        armed ? "armed_" : "consent_") + phonePin,null);
+                return;
+            }
+            if ("start".equals(op) && armed && running && readiness != null
+                    && activeRun != null && activeRun.equals(run)) {
+                String token = intent.getStringExtra("mt013_start");
+                if (token == null || token.isEmpty() || token.length() > 11_000) return;
+                startService(new Intent(Lab.this,SessionService.class).setAction(CAMPAIGN_START)
+                        .putExtra("mt013_start",token).putExtra("usb_run",run));
+                setResult(0,"submitted",null);
+                return;
+            }
+            if (!identityReady || !armed || running || proposal != null) return;
+            try {
+                boolean small = "short".equals(op);
+                if (!small && !"prepare".equals(op)) return;
+                CampaignRequest request = small ? null : new CampaignRequest(intent);
+                Intent service = new Intent(Lab.this,SessionService.class).setAction(small ? SHORT : CAMPAIGN);
+                if (request != null) request.into(service);
+                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall)) return;
+                service.putExtra("usb_run",run);
+                startForegroundService(service);
+                setResult(0,"submitted",null);
+            } catch (IOException | RuntimeException invalid) {
+                if (series.pending != null) series.revoke();
+            }
+        }
+    };
+
+    @Override protected void onResume() {
+        super.onResume();
+        registerReceiver(controller,new IntentFilter(USB),android.Manifest.permission.DUMP,null,
+                Build.VERSION.SDK_INT >= 33 ? Context.RECEIVER_EXPORTED : 0);
+    }
+
+    @Override protected void onPause() {
+        unregisterReceiver(controller);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (isFinishing()) series.revoke();
+        super.onDestroy();
+    }
+
     private void management(Intent intent) {
         if (intent == null) return;
         if (intent.hasExtra("mt013_start")) {
             String token = intent.getStringExtra("mt013_start");
-            if (running && token != null && token.length() <= 11_000) {
+            if (running && activeRun == null && token != null && token.length() <= 11_000) {
                 startService(new Intent(this,SessionService.class).setAction(CAMPAIGN_START)
                         .putExtra("mt013_start",token));
             }
-        } else if (intent.hasExtra("mt013_scope") && !running) {
+        } else if (intent.hasExtra("mt013_scope") && !running
+                && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
             try {
                 proposal = new CampaignRequest(intent);
                 start.setText("Разрешить одну сессию MT01.3");
@@ -204,10 +375,17 @@ public final class Lab extends Activity {
         Button off = new Button(this);
         off.setText("Остановить");
         box.addView(off);
+        allowSeries = new Button(this);
+        allowSeries.setText("Автозапуск с MSI · 4 часа");
+        allowSeries.setEnabled(false);
+        allowSeries.setFilterTouchesWhenObscured(true);
+        allowSeries.setOnClickListener(v -> localSeriesConsent());
+        box.addView(allowSeries);
+        seriesState = line(box,READY,14);
         message = line(box, READY, 16);
         quotaMessage = line(box, "", 14);
         quotaMessage.setVisibility(android.view.View.GONE);
-        if (!running && status.equals(READY)) {
+        if (!running && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
             AtomicFile journal = new AtomicFile(new File(directory, "session-outcome.json"));
             try {
                 byte[] bytes = journal.readFully();
@@ -230,7 +408,9 @@ public final class Lab extends Activity {
             }
         }
         off.setOnClickListener(v -> {
+            series.revoke();
             if (running) startService(new Intent(this, SessionService.class).setAction(STOP));
+            else status = "Автозапуск отозван";
         });
         start.setOnClickListener(v -> approve(proposal == null ? START : CAMPAIGN));
         quota.setOnClickListener(v -> approve(START_QUOTA));
@@ -248,6 +428,7 @@ public final class Lab extends Activity {
                 }
                 runOnUiThread(() -> {
                     pin.setText("Отпечаток S21\n" + verified);
+                    phonePin = verified;
                     identityReady = true;
                 });
             } catch (Exception unavailable) {
@@ -257,7 +438,7 @@ public final class Lab extends Activity {
     }
 
     private void approve(String action) {
-        if (!identityReady || running) return;
+        if (!identityReady || running || series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) return;
         try {
             status = "Ожидание запуска Kvalah";
             quotaStatus = "";
@@ -466,6 +647,7 @@ public final class Lab extends Activity {
         private boolean checkingStart;
         private boolean readyForStart;
         private boolean transferStarted;
+        private boolean shortRead;
 
         private String allowed(boolean initial) throws IOException {
             Network actual = connection.getActiveNetwork();
@@ -522,6 +704,10 @@ public final class Lab extends Activity {
                 try {
                     if (SystemClock.elapsedRealtime() - started >= LIMIT_MS) {
                         requestStop("session_deadline");
+                        return;
+                    }
+                    if (activeRun != null && !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                        requestStop("series_deadline");
                         return;
                     }
                     if (campaign != null && System.currentTimeMillis() >= campaign.expires) {
@@ -593,6 +779,8 @@ public final class Lab extends Activity {
         }
 
         private void requestStop(String reason) {
+            series.revoke();
+            readiness = null;
             if (closing) return;
             closing = true;
             stopReason = reason;
@@ -628,7 +816,7 @@ public final class Lab extends Activity {
             Process process = null;
             try {
                 if (closing) return;
-                process = child(this, campaign == null ? "serve" : "serve-campaign", local + ":45891",
+                process = child(this, shortRead ? "serve-short-read" : campaign == null ? "serve" : "serve-campaign", local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
                 endpoint = process;
                 if (closing) {
@@ -667,6 +855,19 @@ public final class Lab extends Activity {
                 final int exit = code;
                 main.post(() -> finishTransfer(exit));
             }
+        }
+
+        private void prepareShort(String run) throws Exception {
+            // The first 15 S21 misses in the signed cold plan are the [1,2,3] probe.
+            // Native code separately pins the exact ordered list before binding.
+            JSONArray cold = new JSONArray(new String(readBounded(getAssets().open(
+                    "mt013-reads-0.json"),48*1024),StandardCharsets.UTF_8));
+            if (cold.length() != 449) throw new IOException("short_reads");
+            JSONArray reads = new JSONArray();
+            for (int i=0; i<15; ++i) reads.put(cold.getString(i));
+            byte[] raw = new JSONObject().put("run",run).put("reads",reads)
+                    .toString().getBytes(StandardCharsets.UTF_8);
+            writePrivate(this,"mt013-short-reads.json",raw);
         }
 
         private void armCampaign(CampaignRequest request) throws Exception {
@@ -711,7 +912,8 @@ public final class Lab extends Activity {
                     readyForStart = true;
                     status = "Согласие MT01.3 выдано. Ожидание допуска MSI";
                     record("campaign_ready",-1);
-                    android.util.Log.i("KvalahMT013Ready",observed);
+                    if (activeRun == null) android.util.Log.i("KvalahMT013Ready",observed);
+                    else readiness = Base64.encodeToString(observed.getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);
                 });
             }, "mt013-observe").start();
         }
@@ -732,6 +934,7 @@ public final class Lab extends Activity {
                 return;
             }
             checkingStart = true;
+            readiness = null;
             new Thread(() -> {
                 boolean verified = false;
                 try {
@@ -750,7 +953,8 @@ public final class Lab extends Activity {
                         return;
                     }
                     try {
-                        if (!power.isInteractive() || getSystemService(KeyguardManager.class).isDeviceLocked()) {
+                        if (!unlocked(this) || (activeRun != null &&
+                                !series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis()))) {
                             throw new IOException("campaign_keyguard");
                         }
                         allowed(false);
@@ -791,6 +995,10 @@ public final class Lab extends Activity {
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
             record(clean ? "terminal" : "stopped", exit);
+            if (!clean || (series.shortUsed && series.campaigns == 16)) series.revoke();
+            if (shortRead) new AtomicFile(new File(store(this),"mt013-short-reads.json")).delete();
+            readiness = null;
+            activeRun = null;
             if (campaign != null) {
                 new AtomicFile(new File(store(this),"mt013-armed.json")).delete();
                 new AtomicFile(new File(store(this),"mt013-start.json")).delete();
@@ -806,19 +1014,36 @@ public final class Lab extends Activity {
         @Override public int onStartCommand(Intent intent, int flags, int id) {
             startId = id;
             String action = intent == null ? null : intent.getAction();
+            String usbRun = intent == null ? null : intent.getStringExtra("usb_run");
             if (CAMPAIGN_START.equals(action)) {
-                startCampaign(intent.getStringExtra("mt013_start"));
+                if (!running) stopSelf(id);
+                else if (java.util.Objects.equals(activeRun,usbRun)) startCampaign(intent.getStringExtra("mt013_start"));
                 return START_NOT_STICKY;
             }
             if (STOP.equals(action)) {
+                series.revoke();
                 if (running) requestStop("local_stop"); else stopSelf(id);
                 return START_NOT_STICKY;
             }
-            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action)) {
+            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action) && !SHORT.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
+            shortRead = SHORT.equals(action);
+            if (shortRead || usbRun != null) {
+                if ((!shortRead && !CAMPAIGN.equals(action)) || !unlocked(this)
+                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                    series.revoke();
+                    stopSelf(id);
+                    return START_NOT_STICKY;
+                }
+                activeRun = usbRun;
+            } else if (series.live(SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                stopSelf(id);
+                return START_NOT_STICKY;
+            }
+            readiness = null;
             qa = START_QUOTA.equals(action);
             campaign = null;
             checkingStart = false;
@@ -845,15 +1070,17 @@ public final class Lab extends Activity {
                 traffic = new TrafficBudget(this);
                 if (CAMPAIGN.equals(action)) {
                     campaign = new CampaignRequest(intent);
+                    if (usbRun != null && !usbRun.equals(campaign.run)) throw new IOException("campaign_run");
                     armCampaign(campaign);
                     running = true;
                     status = measured + "\nПроверка готовности MT01.3";
                     watchdog.post(pulse);
                     return START_NOT_STICKY;
                 }
+                if (shortRead) prepareShort(usbRun);
                 if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 try {
-                    reservation = traffic.reserve(qa);
+                    reservation = shortRead ? traffic.reserve(false,(1L << 20) + 16L * 6656) : traffic.reserve(qa);
                 } catch (IOException denied) {
                     throw new IOException("traffic_quota".equals(denied.getMessage())
                             ? "traffic_quota" : "traffic_budget", denied);

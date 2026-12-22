@@ -751,7 +751,7 @@ pub fn cli() -> io::Result<()> {
     let context = parse_id(root)?;
     let me = Identity::load(false)?;
     let worker = match mode.as_str() {
-        "serve" | "serve-campaign" if cfg!(target_os = "android") => {
+        "serve" | "serve-campaign" | "serve-short-read" if cfg!(target_os = "android") => {
             Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
         }
         "pull" if !cfg!(target_os = "android") && peer == "-" => None,
@@ -802,6 +802,10 @@ pub fn cli() -> io::Result<()> {
         #[cfg(target_os = "android")]
         let prepared = if mode == "serve-campaign" {
             Some(android_campaign::consume(pin, maximum)?)
+        } else if mode == "serve-short-read" {
+            let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
+            let grant = fragment::phone_short_grant(&raw, maximum)?;
+            Some((grant, Instant::now() + Duration::from_secs(900)))
         } else {
             None
         };

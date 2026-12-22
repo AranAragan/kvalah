@@ -114,3 +114,52 @@ The driver emits schema 2 outcomes. An independent verifier must assess the
 delivered result, quiescence and resource release. Treat the exit codes of the
 driver, the supervised executor and Stop separately. Use `python -I -B
 scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.
+
+## Starting the enrolled S21 from the lab host
+
+Build the signed lab APK with both frozen read assets and its matching ARM64
+binary. Verify the package, the old signing certificate, native image and
+phone identity. Stage the new image digests in the private S21 enrollment
+before qualifying a new candidate. Keep old evidence and credentials out of Git.
+
+The Windows lab helper `android/s21_control.py` takes `--enrollment PATH` using
+the same private `mt012-s21-enrollment.json` schema as Desktop. It checks the
+SDK executable, authorized USB serial, device model, Wi-Fi address, installed
+images, keyguard and app identity. Use `open --ensure-adb` to start the
+local ADB server if required and bring up the app from the unlocked home
+screen. It will leave other apps alone. Desktop itself remains read-only.
+
+Select **Автозапуск с MSI · 4 часа** and confirm **Разрешить серию** on
+the phone once. This optional window applies only to the pinned lab MSI
+and lives in the foreground application's process. It permits one read-only
+short check and at most 16 separately authorized MT01.3 sessions. Stop,
+failure, expiry or process death revokes the window. Opening the app,
+returning to it and submitting an intent do not give consent. Manual
+single-session and quota modes remain separate.
+
+Run the helper with `python -I -B`. Supply a fresh 16-character lowercase
+hexadecimal `--run` from the authorized S21 route for each operation below.
+The USB receiver is registered while the lab activity is visible and requires
+the sender to hold the system DUMP permission. The APK requests no such permission.
+
+* `status` reports the current state. Exit 3 requests local consent. A refusal
+  or an uncertain management result exits 2. Query state before any retry.
+* `short` is for an already prepared and authorized [1,2,3] run only. After
+  submission observe the actual native child, service and consent with the
+  existing supervisor. The native endpoint allows precisely the first 15
+  ordered cold S21 reads and X. It rejects writes and all other objects.
+* `prepare` takes a JSON object on stdin with `scope` from the signed MSI
+  observation, `run`, `cache` (0 or 512) and `expires_ms`. Feed the returned
+  observation into the existing independent Desktop verification. Its
+  freshness limit is five seconds. Overlap fresh measurements of the peers.
+* `start` takes only the original signed JSON from `--memory-campaign-phone-start`
+  on stdin for this run. Before opening a socket the native guard still checks
+  the MSI signature, fresh scope, generation, read grant, expiry and replay state.
+  No full campaign may run until every existing gate passes.
+
+USB manages the app only. Read results exclusively via Kvalah mTLS. A
+submitted command is not a transfer receipt. Verify successful terminal,
+usage and release independently. Keep all private observations local.
+Run `test_s21_control.py` on the host and `SeriesCheck` alongside
+`TrafficAccountCheck` on the JVM. Set `KVALAH_MT013_S21_COLD_ASSET` to the
+approved private cold asset for the exact native read-order test.
