@@ -11,6 +11,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 mod http;
 mod local_workspace;
+#[cfg(feature = "memory-transfer-lab")]
+mod memory_archive;
+#[cfg(feature = "memory-transfer-lab")]
+mod memory_evidence;
 mod ownership;
 mod profile_migration;
 
@@ -154,6 +158,30 @@ async fn main() -> io::Result<()> {
         println!("Kvalah Workspace service 0.10.0");
         return Ok(());
     }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-evidence-inspect" {
+        return memory_evidence::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-android-wire" {
+        return memory_evidence::wire_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-cuda-denials" {
+        return memory_evidence::cuda_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-campaign-pairs" {
+        return memory_evidence::pairs_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-archive-verify" {
+        return memory_archive::verify_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-archive-create" {
+        return memory_archive::create_cli(args);
+    }
     if first == "profile-migration" {
         return profile_migration::cli(args);
     }
@@ -288,9 +316,34 @@ async fn main() -> io::Result<()> {
             return Err(io::Error::other("unexpected GPU refresh argument"));
         }
         // This read-only client has no model, network or dispatch entry point.
-        return kvalah_platform::windows_sensors::NvidiaGpu::open(&uuid)?
-            .sample()
-            .map(|_| ());
+        let mut observe = |operation: &'static str,
+                           elapsed: Option<std::time::Duration>,
+                           ok: bool,
+                           status: Option<i32>| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "nvml_helper_operation": operation,
+                    "event": if elapsed.is_some() { "return" } else { "enter" },
+                    "elapsed_us": elapsed.map(|time| time.as_micros()),
+                    "ok": elapsed.map(|_| ok),
+                    "status": status,
+                }),
+            );
+        };
+        let device =
+            kvalah_platform::windows_sensors::NvidiaGpu::open_observed(&uuid, &mut observe)?;
+        let result = device.sample_observed(&mut observe).map(|_| ());
+        observe("shutdown_and_library_release", None, false, None);
+        let shutdown = std::time::Instant::now();
+        drop(device);
+        observe(
+            "shutdown_and_library_release",
+            Some(shutdown.elapsed()),
+            true,
+            None,
+        );
+        return result;
     }
     #[cfg(all(windows, debug_assertions))]
     if let Some(flag) = mode.as_deref()

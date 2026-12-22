@@ -320,7 +320,7 @@ function fixture(t, desktopPath, variation = {}) {
     }))},
     stop:{scope,attempts:stopAttempts()},
     ui:uiFixture(scope),
-    compatibility:{scope,parent_mt:git("1"),parent_ne:git("2"),test_tree:git("3"),
+    compatibility:{scope,parent_mt:git("1"),parent_ne:git("2"),test_tree:current.tree,
       platforms:["linux-x64","macos-arm64","windows-x64"],fixture:{signed_inputs:1,terminal_exit:0,corrupt_copy_exit:1}},
     ci:{scope,jobs:expectedJobNames.map((key,i)=>{
       const [dir,name] = key.split(".yml/");

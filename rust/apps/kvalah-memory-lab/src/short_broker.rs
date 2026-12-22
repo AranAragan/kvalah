@@ -3,7 +3,9 @@ use crate::{
     CampaignReads, LEN, QualificationReads, ReadGrant, bad, campaign, check, deny_files, hash,
     head, hex, parse_id, read_limited,
     short_pages::{Plan, Role, Selection},
-    signed, verify_fragment_read,
+    signed,
+    signed_pages::{CAMPAIGN_PROOF_LIMIT, SignedPageProof, page_message},
+    verify_fragment_read,
 };
 use ring::{
     rand::SystemRandom,
@@ -40,37 +42,6 @@ pub struct BrokerRequest {
     pub peers: BTreeMap<Role, PeerProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub campaign_cache: Option<campaign::Cache>,
-}
-
-pub const SHORT_PROOF_LIMIT: u64 = 128 * 1024;
-pub const CAMPAIGN_PROOF_LIMIT: u64 = 1024 * 1024;
-
-fn page_message(receipt: &Value) -> io::Result<Vec<u8>> {
-    let mut message = b"Kvalah-MT01-short-page/v1\0".to_vec();
-    message.extend(serde_json::to_vec(receipt)?);
-    Ok(message)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct SignedPageProof {
-    receipt: Value,
-    signature: Vec<u8>,
-}
-
-pub fn verify_page_proof(cert: &[u8], bytes: &[u8]) -> io::Result<Value> {
-    check(bytes.len() as u64 <= CAMPAIGN_PROOF_LIMIT)?;
-    let proof: SignedPageProof = serde_json::from_slice(bytes)?;
-    check(proof.receipt["selection"] == "score-four" || bytes.len() as u64 <= SHORT_PROOF_LIMIT)?;
-    let (rest, cert) = X509Certificate::from_der(cert).map_err(|_| bad())?;
-    check(rest.is_empty() && proof.signature.len() <= 72)?;
-    UnparsedPublicKey::new(
-        &ECDSA_P256_SHA256_ASN1,
-        cert.public_key().subject_public_key.data.as_ref(),
-    )
-    .verify(&page_message(&proof.receipt)?, &proof.signature)
-    .map_err(|_| bad())?;
-    Ok(proof.receipt)
 }
 
 pub fn plain(path: &Path, directory: bool) -> io::Result<()> {
@@ -360,6 +331,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signed_pages::verify_page_proof;
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 
     #[test]

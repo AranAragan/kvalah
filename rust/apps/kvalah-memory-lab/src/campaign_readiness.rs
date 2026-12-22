@@ -16,6 +16,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 const APPROVAL: &[u8] = b"KVALAH/MT013/approved-evidence/2\0";
 const OBSERVATION: &[u8] = b"KVALAH/MT01/current-readiness/1\0";
 const MOBILE_START: &[u8] = b"KVALAH/MT013/mobile-start/1\0";
+pub(crate) const ANDROID_WIRE_TRACE: &[u8] = b"KVALAH/MT013/android-wire-trace/1\0";
 pub const PROTOCOL_DOCUMENT: &str =
     "057df68f3a00023da813abe16a644f265abcc87633069a37894a9f7ee4b66bff";
 pub const SOURCES: [&str; 10] = [
@@ -47,7 +48,7 @@ pub struct EvidenceApproval {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Signed {
+pub(crate) struct Signed {
     leaf: String,
     payload: String,
     signature: String,
@@ -102,7 +103,7 @@ fn decode(value: &str, max: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn signed_payload(signature: &Signed, pin: &str, domain: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn signed_payload(signature: &Signed, pin: &str, domain: &[u8]) -> io::Result<Vec<u8>> {
     let leaf = decode(&signature.leaf, 2048)?;
     check(hash(&leaf) == parse_id(pin)?)?;
     let message = decode(&signature.payload, 4096)?;

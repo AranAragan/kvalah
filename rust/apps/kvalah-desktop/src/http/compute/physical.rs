@@ -89,6 +89,12 @@ struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     memory_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    memory_generation: Option<u64>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    memory_deadline: Option<Instant>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    last_gpu_sample: Option<Instant>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
     short_score: Option<kvalah_memory_lab::short_campaign::ScoreFrames>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     duty: Option<duty::Duty>,
@@ -107,50 +113,157 @@ struct Monitor {
 const GPU_SENSOR_WINDOW: Duration = Duration::from_secs(2);
 
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
-fn refresh_nvml_client(profile: &Path, uuid: &str, deadline: Instant) -> io::Result<()> {
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(
+enum RefreshFailure {
+    Sensor(io::Error),
+    Scope(io::Error),
+    Containment(io::Error),
+}
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+fn refresh_nvml_client(
+    profile: &Path,
+    uuid: &str,
+    deadline: Instant,
+    generation: Option<u64>,
+    guard: &dyn Fn() -> io::Result<()>,
+) -> Result<(), RefreshFailure> {
+    let late = || {
+        RefreshFailure::Sensor(io::Error::new(
             io::ErrorKind::TimedOut,
             "NVML refresh deadline",
-        ));
+        ))
+    };
+    if Instant::now() >= deadline {
+        return Err(late());
     }
-
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(std::env::current_exe().map_err(RefreshFailure::Containment)?);
     command
         .arg(profile)
         .args(["--memory-nvml-refresh", uuid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = OwnedProcess::spawn(command)?;
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let spawn = Instant::now();
+    let mut child = OwnedProcess::spawn(command).map_err(RefreshFailure::Containment)?;
+    let spawn_time = spawn.elapsed();
+    let (stdin, stdout, mut stderr) = child.take_pipes().map_err(RefreshFailure::Containment)?;
+    drop(stdin);
+    drop(stdout);
+    let child_pid = child.id();
+    let finish = |stderr: &mut std::process::ChildStderr, release: Duration, status: &str| {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let _ = stderr.take(4096).read_to_end(&mut bytes);
+        let events: Vec<serde_json::Value> = bytes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .filter(|value: &serde_json::Value| value["nvml_helper_operation"].is_string())
+            .collect();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "state": "nvml-helper-terminal",
+                "generation": generation.map(|value| value.to_string()),
+                "pid": child_pid,
+                "spawn_ms": spawn_time.as_millis(),
+                "release_ms": release.as_millis(),
+                "status": status,
+                "events": events,
+            }),
+        );
+    };
+    let mut check_at = Instant::now() + Duration::from_millis(120);
     loop {
-        if Instant::now() >= deadline {
-            child.terminate()?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "NVML refresh deadline",
-            ));
+        let now = Instant::now();
+        let scope_failure = if now >= check_at {
+            check_at = now + Duration::from_millis(120);
+            guard().err()
+        } else {
+            None
+        };
+        if scope_failure.is_some() || Instant::now() >= deadline {
+            let release = Instant::now();
+            if child
+                .terminate()
+                .map_err(RefreshFailure::Containment)?
+                .is_none()
+            {
+                return Err(RefreshFailure::Containment(io::Error::other(
+                    "NVML helper release was not confirmed",
+                )));
+            }
+            finish(
+                &mut stderr,
+                release.elapsed(),
+                if scope_failure.is_some() {
+                    "scope-refused"
+                } else {
+                    "deadline"
+                },
+            );
+            return Err(scope_failure.map_or_else(late, RefreshFailure::Scope));
         }
-        if let Some(status) = child.try_wait()? {
-            let members =
-                child.drain_after_exit(deadline.saturating_duration_since(Instant::now()))?;
-            if !status.success() || members != 0 {
-                return Err(io::Error::other("independent NVML client failed"));
+        if let Some(status) = child.try_wait().map_err(RefreshFailure::Containment)? {
+            let release = Instant::now();
+            let members = child
+                .drain_after_exit(deadline.saturating_duration_since(Instant::now()))
+                .map_err(RefreshFailure::Containment)?;
+            if members != 0 {
+                return Err(RefreshFailure::Containment(io::Error::other(
+                    "NVML helper had unexpected Job members",
+                )));
+            }
+            finish(
+                &mut stderr,
+                release.elapsed(),
+                if status.success() {
+                    "complete"
+                } else {
+                    "failed"
+                },
+            );
+            if !status.success() {
+                return Err(RefreshFailure::Sensor(io::Error::other(
+                    "independent NVML client failed",
+                )));
             }
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "NVML refresh deadline",
-                ));
+                return Err(late());
             }
             return Ok(());
         }
-        std::thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(10)),
-        );
+        std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct GpuObservationDeadline {
+    elapsed: Duration,
+    detail: String,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for GpuObservationDeadline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "GPU telemetry deadline after {} ms ({})",
+            self.elapsed.as_millis(),
+            self.detail
+        )
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for GpuObservationDeadline {}
+
+#[cfg(windows)]
+fn gpu_observation_deadline(elapsed: Duration, detail: String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        GpuObservationDeadline { elapsed, detail },
+    )
 }
 
 #[cfg(all(windows, feature = "memory-transfer-lab"))]
@@ -166,7 +279,9 @@ fn check_gpu_before_owner(
     }
     match observe() {
         Err(error)
-            if error.kind() == io::ErrorKind::TimedOut
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<GpuObservationDeadline>())
                 && deadline.saturating_duration_since(Instant::now()) >= GPU_SENSOR_WINDOW =>
         {
             eprintln!(
@@ -186,27 +301,42 @@ fn check_gpu_before_owner(
 mod gpu_admission_tests {
     use super::*;
 
-    #[test]
-    fn a_timed_out_gpu_read_gets_at_most_one_fresh_observation() {
-        for last in [Ok(()), Err(io::ErrorKind::TimedOut)] {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut observations = [Err(io::ErrorKind::TimedOut), last].into_iter();
-            let actual = check_gpu_before_owner(deadline, || {
-                observations.next().unwrap().map_err(io::Error::from)
-            });
-            assert_eq!(actual.map_err(|error| error.kind()), last);
-            assert!(observations.next().is_none());
-        }
+    fn sensor_timeout() -> io::Error {
+        gpu_observation_deadline(GPU_SENSOR_WINDOW, "sample".into())
     }
 
     #[test]
-    fn an_invalid_scope_or_insufficient_time_cannot_start_a_fresh_read() {
+    fn only_a_sensor_deadline_can_trigger_a_second_observation() {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        for following in [Ok(()), Err(sensor_timeout())] {
+            let succeeded = following.is_ok();
+            let mut observations = [Err(sensor_timeout()), following].into_iter();
+            let actual = check_gpu_before_owner(deadline, || observations.next().unwrap());
+            assert_eq!(actual.is_ok(), succeeded);
+            assert!(observations.next().is_none());
+        }
+
+        let mut observations = 0;
+        let error = check_gpu_before_owner(deadline, || {
+            observations += 1;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session authority timeout",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "session authority timeout");
+        assert_eq!(observations, 1);
+    }
+
+    #[test]
+    fn recheck_requires_a_live_scope_and_time_for_a_fresh_read() {
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut observations = 0;
         assert!(
             check_gpu_before_owner(deadline, || {
                 observations += 1;
-                Err(io::ErrorKind::TimedOut.into())
+                Err(sensor_timeout())
             })
             .is_err()
         );
@@ -214,12 +344,12 @@ mod gpu_admission_tests {
 
         let now = Instant::now();
         let mut observations = [
-            Err(io::ErrorKind::TimedOut),
-            Err(io::ErrorKind::PermissionDenied),
+            Err(sensor_timeout()),
+            Err(io::ErrorKind::PermissionDenied.into()),
         ]
         .into_iter();
         let error = check_gpu_before_owner(now + Duration::from_secs(6), || {
-            observations.next().unwrap().map_err(io::Error::from)
+            observations.next().unwrap()
         })
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -233,6 +363,12 @@ impl Monitor {
             started: Instant::now(),
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             memory_guard: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            memory_generation: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            memory_deadline: None,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            last_gpu_sample: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             short_score: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
@@ -271,6 +407,12 @@ impl Monitor {
         let retain_session = false;
 
         let start = Instant::now();
+        #[cfg(feature = "memory-transfer-lab")]
+        let deadline = self
+            .memory_deadline
+            .map_or(start + GPU_SENSOR_WINDOW, |limit| {
+                limit.min(start + GPU_SENSOR_WINDOW)
+            });
         for attempt in 0..=2 {
             let (action, reading) = match self.device.as_mut() {
                 Some(device) if retain_session && attempt == 1 => (
@@ -296,17 +438,76 @@ impl Monitor {
                 && let (Some(guard), Some(device)) =
                     (self.memory_guard.as_ref(), self.device.as_ref())
             {
-                let refreshed = (|| {
-                    guard()?;
-                    let profile = self
-                        .revoked
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .ok_or_else(invalid)?;
-                    refresh_nvml_client(profile, &self.uuid, start + GPU_SENSOR_WINDOW)?;
-                    guard()?;
-                    device.sample()
-                })();
+                let detected = start.elapsed();
+                let guard_start = Instant::now();
+                guard()?;
+                let guard_before = guard_start.elapsed();
+                let profile = self
+                    .revoked
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .ok_or_else(invalid)?;
+                let helper_start = Instant::now();
+                let refresh = refresh_nvml_client(
+                    profile,
+                    &self.uuid,
+                    deadline,
+                    self.memory_generation,
+                    guard,
+                );
+                let helper_time = helper_start.elapsed();
+                let device_ready = match refresh {
+                    Err(RefreshFailure::Containment(error)) => {
+                        return Err(io::Error::other(format!(
+                            "NVML helper containment: {error}"
+                        )));
+                    }
+                    Err(RefreshFailure::Scope(error)) => return Err(error),
+                    Err(RefreshFailure::Sensor(error)) => Err(error),
+                    Ok(()) => Ok(()),
+                };
+                let guard_start = Instant::now();
+                let current = guard();
+                let guard_after = guard_start.elapsed();
+                let sample_start = Instant::now();
+                let refreshed = match current {
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "state": "nvml-refresh-scope-refused",
+                                "generation": self.memory_generation.map(|value| value.to_string()),
+                                "guard_before_ms": guard_before.as_millis(),
+                                "helper_ms": helper_time.as_millis(),
+                                "guard_after_ms": guard_after.as_millis(),
+                            }),
+                        );
+                        return Err(error);
+                    }
+                    Ok(()) => device_ready.and_then(|()| {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "deadline before parent GPU observation",
+                            ));
+                        }
+                        device.sample()
+                    }),
+                };
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "state": "nvml-refresh",
+                        "generation": self.memory_generation.map(|value| value.to_string()),
+                        "detected_at_ms": detected.as_millis(),
+                        "since_last_success_ms": self.last_gpu_sample.map(|at| at.elapsed().as_millis()),
+                        "guard_before_ms": guard_before.as_millis(),
+                        "helper_ms": helper_time.as_millis(),
+                        "guard_after_ms": guard_after.as_millis(),
+                        "parent_sample_ms": sample_start.elapsed().as_millis(),
+                        "sample_obtained": refreshed.is_ok(),
+                    }),
+                );
                 if refreshed.is_ok() && start.elapsed() <= GPU_SENSOR_WINDOW {
                     eprintln!(
                         "physical stage recovered NVML utilization after {} ms",
@@ -318,21 +519,37 @@ impl Monitor {
                 (action, reading)
             };
             let elapsed = start.elapsed();
+            #[cfg(feature = "memory-transfer-lab")]
+            if self
+                .memory_deadline
+                .is_some_and(|limit| Instant::now() >= limit)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "MT01 GPU observation outlived the session",
+                ));
+            }
             if elapsed > GPU_SENSOR_WINDOW {
                 let detail = match reading {
                     Ok(_) => format!("{action} completed late"),
-                    Err(error) => format!("{action}: {error}"),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::TimedOut
+                            || nvml_status(&error) == Some(999) =>
+                    {
+                        format!("{action}: {error}")
+                    }
+                    Err(error) => return Err(error),
                 };
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "GPU telemetry deadline after {} ms ({detail})",
-                        elapsed.as_millis()
-                    ),
-                ));
+                return Err(gpu_observation_deadline(elapsed, detail));
             }
             match reading {
-                Ok(sample) => return Ok(sample),
+                Ok(sample) => {
+                    #[cfg(feature = "memory-transfer-lab")]
+                    {
+                        self.last_gpu_sample = Some(Instant::now());
+                    }
+                    return Ok(sample);
+                }
                 Err(e)
                     if nvml_status(&e) == Some(999)
                         && action != "refresh-utilization"
@@ -347,6 +564,9 @@ impl Monitor {
                         elapsed.as_millis()
                     );
                     std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    return Err(gpu_observation_deadline(elapsed, format!("{action}: {e}")));
                 }
                 Err(e) => return Err(e),
             }

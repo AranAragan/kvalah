@@ -694,13 +694,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .map(|epoch| epoch.as_secs())
             .map_err(|_| invalid())
     };
-    let remaining = session
-        .expires
-        .checked_sub(wall_seconds()?)
+    let now_wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| invalid())?;
+    let remaining = Duration::from_secs(session.expires)
+        .checked_sub(now_wall)
         .ok_or_else(invalid)?;
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(remaining))
-        .ok_or_else(invalid)?;
+    let deadline = Instant::now().checked_add(remaining).ok_or_else(invalid)?;
     let location = path.to_owned();
     let active = session.active.clone();
     let receipt = session.receipt.clone();
@@ -720,6 +720,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     live()?;
     let mut monitor = Monitor::new(path, &plan.uuid, true)?;
     monitor.memory_guard = Some(Box::new(live));
+    monitor.memory_generation = Some(session.generation);
+    monitor.memory_deadline = Some(deadline);
     monitor.coexist = activity;
     if plan.packet.mode.starts_with("score-") {
         let authority = &root;

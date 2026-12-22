@@ -12,6 +12,37 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
 
+const ACCESS_DENIALS: [&str; 4] = [
+    "full_source",
+    "alternate_path",
+    "unrelated_file",
+    "wrong_fragment",
+];
+
+fn cuda_access_denials<'a>(
+    event: &'a Value,
+    selection: &Value,
+    pid: u32,
+) -> io::Result<&'a [Value]> {
+    let denials = event["data"]["access_denials"].as_array().ok_or_else(bad)?;
+    check(
+        pid > 0
+            && event["pid"] == pid
+            && event["index"] == 0
+            && event["mode"] == *selection
+            && event["data"]["container"] == true
+            && event["data"]["capabilities"] == 0
+            && denials.len() == ACCESS_DENIALS.len()
+            && ACCESS_DENIALS
+                .into_iter()
+                .zip(denials)
+                .all(|(role, denied)| {
+                    denied["role"] == role && denied["source"] == "win32" && denied["code"] == 5
+                }),
+    )?;
+    Ok(denials)
+}
+
 pub const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
 
 const PAGE0_ROLES: [Role; 7] = [
@@ -241,7 +272,7 @@ fn verified_cuda_use(
     })
 }
 
-fn verify_consumed_fragment(page: &Value, record: &Value) -> io::Result<()> {
+pub(crate) fn verify_consumed_fragment(page: &Value, record: &Value) -> io::Result<()> {
     let first = &page["positions"][0];
     let read = &record["fragment_read"];
     check(
@@ -274,6 +305,22 @@ pub struct ScoredRows {
 }
 
 impl ScoredRows {
+    pub fn verified_cuda_denials(
+        &self,
+        frame_key: &str,
+        selection: &Value,
+    ) -> io::Result<&'static [&'static str]> {
+        check(self.frames.first().and_then(|frame| frame["key"].as_str()) == Some(frame_key))?;
+        self.verify_frames()?;
+        let first = self.frames.first().ok_or_else(bad)?;
+        let raw = STANDARD
+            .decode(first["receipt"].as_str().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        let signed: Value = serde_json::from_slice(&raw)?;
+        cuda_access_denials(&signed["payload"]["data"], selection, self.pid)?;
+        Ok(&ACCESS_DENIALS)
+    }
+
     pub fn verify_frames(&self) -> io::Result<()> {
         check(self.frames.len() == self.rows.len() + 2)?;
         let public = self
@@ -314,6 +361,74 @@ impl ScoredRows {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CudaReceiptAnchor {
+    pub receipt_sha256: String,
+    pub generation: String,
+    pub desktop: String,
+    pub route: String,
+    pub selection: Selection,
+    pub reference: String,
+    pub frame_key: String,
+}
+
+#[derive(Serialize)]
+pub struct CudaDenialObservation {
+    pub receipt_sha256: String,
+    pub generation: String,
+    pub pid: u32,
+    pub rows: usize,
+    pub verified_win32_access_denials: &'static [&'static str],
+}
+
+/// Reconstruct only CUDA startup denials from a previously accepted receipt.
+/// This does not attest to broker and helper isolation or current admission.
+pub fn verify_cuda_receipt_denials(
+    raw: &[u8],
+    expected: &CudaReceiptAnchor,
+) -> io::Result<CudaDenialObservation> {
+    let digest = hex(&hash(raw));
+    check(digest == expected.receipt_sha256)?;
+    hex_id(&expected.desktop)?;
+    hex_id(&expected.route)?;
+    hex_id(&expected.reference)?;
+    let receipt: Value = serde_json::from_slice(raw)?;
+    let binding = &receipt["binding"];
+    let selection = serde_json::to_value(expected.selection)?;
+    let format = match expected.selection {
+        Selection::ScoreFour => "kvalah.mt013.campaign-accepted/1",
+        Selection::ScoreShortCacheV1 => "kvalah.mt013.cache-qualification-accepted/1",
+        _ => "kvalah.mt012.short-accepted/1",
+    };
+    check(
+        receipt["format"] == format
+            && receipt["accepted_at"]
+                .as_u64()
+                .is_some_and(|stamp| stamp > 0)
+            && receipt["reference"] == expected.reference
+            && generation_of(&binding["generation"])? == expected.generation
+            && binding["selection"] == selection
+            && binding["desktop"] == expected.desktop
+            && binding["route"] == expected.route,
+    )?;
+    let scored: ScoredRows = serde_json::from_value(receipt["scored"].clone())?;
+    check(
+        scored.rows.len() == expected.selection.indices().len()
+            && scored.terminal["steps"] == scored.rows.len()
+            && scored.terminal["pid"] == scored.pid
+            && scored.terminal["frozen"] == true,
+    )?;
+    Ok(CudaDenialObservation {
+        receipt_sha256: digest,
+        generation: expected.generation.clone(),
+        pid: scored.pid,
+        rows: scored.rows.len(),
+        verified_win32_access_denials: scored
+            .verified_cuda_denials(&expected.frame_key, &selection)?,
+    })
 }
 
 /// Receives observations from the contained child through the Desktop's signed
@@ -364,28 +479,8 @@ impl ScoreFrames {
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
                 .ok_or_else(bad)?;
-            let denials = event["data"]["access_denials"].as_array().ok_or_else(bad)?;
-            check(
-                self.result.pid == 0
-                    && !session.is_empty()
-                    && pid > 0
-                    && event["index"] == 0
-                    && event["mode"] == self.proof["selection"]
-                    && event["data"]["container"] == true
-                    && event["data"]["capabilities"] == 0
-                    && denials.len() == 4
-                    && [
-                        "full_source",
-                        "alternate_path",
-                        "unrelated_file",
-                        "wrong_fragment",
-                    ]
-                    .into_iter()
-                    .zip(denials)
-                    .all(|(key, denial)| {
-                        denial["role"] == key && denial["source"] == "win32" && denial["code"] == 5
-                    }),
-            )?;
+            check(self.result.pid == 0 && !session.is_empty())?;
+            cuda_access_denials(event, &self.proof["selection"], pid)?;
             self.result.session = session.into();
             self.result.pid = pid;
             return Ok(());

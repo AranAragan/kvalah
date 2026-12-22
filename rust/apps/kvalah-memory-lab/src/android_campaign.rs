@@ -91,7 +91,7 @@ impl WireTrace {
             })),
         });
         let seal =
-            campaign_readiness::sign_payload(b"KVALAH/MT013/android-wire-trace/1\0", &row, &pin)?;
+            campaign_readiness::sign_payload(campaign_readiness::ANDROID_WIRE_TRACE, &row, &pin)?;
         let seal: serde_json::Value = serde_json::from_slice(&seal)?;
         println!("{}", json!({"native_wire_receipt":seal}));
         Ok(())

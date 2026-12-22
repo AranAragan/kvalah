@@ -1,0 +1,450 @@
+use crate::campaign_readiness::PROTOCOL_DOCUMENT;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+const DESIGN: [[Cache; 2]; 4] = [
+    [Cache::A, Cache::A],
+    [Cache::A, Cache::B],
+    [Cache::B, Cache::A],
+    [Cache::A, Cache::B],
+];
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+enum Cache {
+    A,
+    B,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Cohort {
+    RecentActivity,
+    NaturalIdle,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Measurement {
+    accepted_launch_ms: u64,
+    release_ms: u64,
+    /// One duration for each of the 128 verified answers, in frozen order.
+    answer_ms: Vec<u64>,
+    repeated_payload: u64,
+    signed_terminal: String,
+    released_devices: u8,
+    pages: u16,
+    exact_scores: u16,
+    exact_choices: u16,
+    ui_pass: bool,
+}
+
+impl Measurement {
+    fn duration(&self) -> Option<u64> {
+        self.release_ms
+            .checked_sub(self.accepted_launch_ms)
+            .filter(|&value| value > 0 && value <= 15 * 60 * 1000)
+    }
+
+    fn valid(&self) -> bool {
+        self.duration().is_some_and(|wall| {
+            self.answer_ms.len() == 128
+                && self.answer_ms.iter().all(|&item| item <= wall && item > 0)
+        }) && self.repeated_payload % 3072 == 0
+            && digest(&self.signed_terminal)
+            && self.released_devices == 4
+            && self.pages == 128
+            && self.exact_scores == 512
+            && self.exact_choices == 128
+    }
+
+    fn p95(&self) -> u64 {
+        let mut samples = self.answer_ms.clone();
+        samples.sort_unstable();
+        samples[(samples.len() * 95).div_ceil(100) - 1]
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Attempt {
+    cohort: Cohort,
+    arm: Arm,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Arm {
+    ordinal: usize,
+    generation: u64,
+    cache: Cache,
+    verified_facts_sha256: String,
+    eligibility_scope_sha256: String,
+    client_identity: String,
+    initial_share_pct: u8,
+    initial_debt_class: String,
+    input_age_ms: Option<u64>,
+    temperature_milli_c: i32,
+    unchanged_writes: u64,
+    /// The independent review records a refusal separately from a complete arm.
+    refusal: Option<String>,
+    measurement: Option<Measurement>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignMeasurements {
+    protocol: String,
+    scope: super::campaign_evidence::Scope,
+    attempts: Vec<Attempt>,
+}
+
+#[derive(Serialize)]
+struct Pair {
+    order: [Cache; 2],
+    ordinals: [usize; 2],
+    reason: Option<&'static str>,
+    wall_ms: Option<[u64; 2]>,
+    p95_ms: Option<[u64; 2]>,
+    repeated_payload: Option<[u64; 2]>,
+    wall_change_pct: Option<f64>,
+    p95_regression_pct: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Class {
+    cohort: Cohort,
+    pairs: Vec<Pair>,
+    pair_median_gain_pct: Option<f64>,
+    aa_abs_drift_pct: Option<f64>,
+    aggregate_repeat_reduction_pct: Option<f64>,
+    max_p95_regression_pct: Option<f64>,
+    qualifies: bool,
+}
+
+#[derive(Serialize)]
+pub struct Assessment {
+    scope: super::campaign_evidence::Scope,
+    recorded_attempts: usize,
+    complete_arms: usize,
+    creditable_arms: usize,
+    classes: Vec<Class>,
+    attempts: Vec<Attempt>,
+}
+
+fn hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn digest(text: &str) -> bool {
+    hex(text, 64)
+}
+
+fn percent(old: u128, new: u128) -> f64 {
+    100.0 * (old as f64 - new as f64) / old as f64
+}
+
+fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm]; 2]) -> Pair {
+    let mut pair = Pair {
+        order,
+        ordinals,
+        reason: None,
+        wall_ms: None,
+        p95_ms: None,
+        repeated_payload: None,
+        wall_change_pct: None,
+        p95_regression_pct: None,
+    };
+    let [first, second] = arms;
+    let ([first], [second]) = (first, second) else {
+        pair.reason = Some("missing slot or multiple candidates for the same preregistered arm");
+        return pair;
+    };
+    let [Some(before), Some(after)] = [first.measurement.as_ref(), second.measurement.as_ref()]
+    else {
+        pair.reason = Some("verified terminal measurement missing");
+        return pair;
+    };
+    if [first.cache, second.cache] != order
+        || first.refusal.is_some()
+        || second.refusal.is_some()
+        || first.eligibility_scope_sha256 != second.eligibility_scope_sha256
+        || first.initial_share_pct != second.initial_share_pct
+        || first.initial_debt_class != second.initial_debt_class
+        || first
+            .temperature_milli_c
+            .abs_diff(second.temperature_milli_c)
+            > 5000
+        || first.unchanged_writes != 0
+        || second.unchanged_writes != 0
+        || before.release_ms > after.accepted_launch_ms
+        || (cohort == Cohort::RecentActivity
+            && first
+                .input_age_ms
+                .zip(second.input_age_ms)
+                .is_none_or(|(a, b)| a.abs_diff(b) > 60_000))
+    {
+        pair.reason = Some("mode, eligibility, time, temperature or order mismatch");
+        return pair;
+    }
+    if !before.valid() || !after.valid() {
+        pair.reason = Some("unverified terminal, release, duration or exact results");
+        return pair;
+    }
+    let wall = [before.duration().unwrap(), after.duration().unwrap()];
+    let p95 = [before.p95(), after.p95()];
+    let repeat = [before.repeated_payload, after.repeated_payload];
+    let a = usize::from(order[0] == Cache::B);
+    let b = 1 - a;
+    pair.wall_ms = Some(wall);
+    pair.p95_ms = Some(p95);
+    pair.repeated_payload = Some(repeat);
+    pair.wall_change_pct = Some(percent(wall[a].into(), wall[b].into()));
+    pair.p95_regression_pct = Some(-percent(p95[a].into(), p95[b].into()));
+    if !before.ui_pass || !after.ui_pass {
+        pair.reason = Some("UI acceptance missing");
+    }
+    pair
+}
+
+pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
+    let CampaignMeasurements {
+        protocol,
+        scope,
+        attempts,
+    } = input;
+    if protocol != PROTOCOL_DOCUMENT
+        || scope.protocol != protocol
+        || !hex(&scope.commit, 40)
+        || !hex(&scope.tree, 40)
+        || !digest(&scope.desktop)
+        || !digest(&scope.helper)
+    {
+        return Err(io::Error::other(
+            "comparison does not bind the frozen protocol and exact build",
+        ));
+    }
+    let mut index: BTreeMap<(Cohort, usize), Vec<&Arm>> = BTreeMap::new();
+    let mut generations = BTreeSet::new();
+    let mut clients = BTreeSet::new();
+    let mut terminals = BTreeSet::new();
+    for Attempt { cohort, arm } in &attempts {
+        if arm.ordinal >= 8
+            || arm.generation == 0
+            || !generations.insert(arm.generation)
+            || !digest(&arm.client_identity)
+            || !clients.insert(&arm.client_identity)
+            || !digest(&arm.verified_facts_sha256)
+            || !digest(&arm.eligibility_scope_sha256)
+            || !(1..=25).contains(&arm.initial_share_pct)
+            || arm.initial_debt_class.is_empty()
+            || arm
+                .measurement
+                .as_ref()
+                .is_some_and(|m| !terminals.insert(&m.signed_terminal))
+        {
+            return Err(io::Error::other("invalid or duplicate arm provenance"));
+        }
+        index.entry((*cohort, arm.ordinal)).or_default().push(arm);
+    }
+
+    let mut creditable_arms = 0;
+    let classes = [Cohort::RecentActivity, Cohort::NaturalIdle]
+        .into_iter()
+        .map(|cohort| {
+            let pairs: Vec<_> = DESIGN
+                .into_iter()
+                .enumerate()
+                .map(|(i, order)| {
+                    let ordinals = [i * 2, i * 2 + 1];
+                    paired(
+                        cohort,
+                        order,
+                        ordinals,
+                        ordinals.map(|j| {
+                            index
+                                .get(&(cohort, j))
+                                .map(Vec::as_slice)
+                                .unwrap_or_default()
+                        }),
+                    )
+                })
+                .collect();
+            creditable_arms += pairs.iter().filter(|pair| pair.reason.is_none()).count() * 2;
+            let mut gains = pairs[1..]
+                .iter()
+                .filter_map(|p| p.wall_change_pct)
+                .collect::<Vec<_>>();
+            gains.sort_by(f64::total_cmp);
+            let median = (gains.len() == 3).then(|| gains[1]);
+            let drift = pairs[0].wall_change_pct.map(f64::abs);
+            let p95 = (gains.len() == 3).then(|| {
+                pairs[1..]
+                    .iter()
+                    .filter_map(|p| p.p95_regression_pct)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            });
+            let reduction = if gains.len() == 3 {
+                let mut a_total = 0_u128;
+                let mut b_total = 0_u128;
+                for p in &pairs[1..] {
+                    if let Some(repeat) = p.repeated_payload {
+                        let a = usize::from(p.order[0] == Cache::B);
+                        a_total += u128::from(repeat[a]);
+                        b_total += u128::from(repeat[1 - a]);
+                    }
+                }
+                (a_total != 0).then(|| percent(a_total, b_total))
+            } else {
+                None
+            };
+            let qualifies = pairs.iter().all(|pair| pair.reason.is_none())
+                && median
+                    .zip(drift)
+                    .is_some_and(|(gain, drift)| gain >= 10.0 && gain > drift)
+                && reduction.is_some_and(|gain| gain >= 50.0)
+                && p95.is_some_and(|change| change <= 5.0);
+            Class {
+                cohort,
+                pairs,
+                pair_median_gain_pct: median,
+                aa_abs_drift_pct: drift,
+                aggregate_repeat_reduction_pct: reduction,
+                max_p95_regression_pct: p95,
+                qualifies,
+            }
+        })
+        .collect();
+    let complete_arms = attempts
+        .iter()
+        .filter(|item| {
+            item.arm
+                .measurement
+                .as_ref()
+                .is_some_and(Measurement::valid)
+        })
+        .count();
+    Ok(Assessment {
+        scope,
+        recorded_attempts: attempts.len(),
+        complete_arms,
+        creditable_arms,
+        classes,
+        attempts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::campaign_evidence::Scope;
+
+    fn example() -> CampaignMeasurements {
+        let attempts = [Cohort::RecentActivity, Cohort::NaturalIdle]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(class, cohort)| {
+                DESIGN
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(move |(ordinal, cache)| {
+                        let generation = (class * 8 + ordinal + 1) as u64;
+                        let start = generation * 25000;
+                        let end = start + if cache == Cache::A { 10000 } else { 8500 };
+                        Attempt {
+                            cohort,
+                            arm: Arm {
+                                ordinal,
+                                generation,
+                                cache,
+                                verified_facts_sha256: format!("{generation:064x}"),
+                                eligibility_scope_sha256: "1".repeat(64),
+                                client_identity: format!("{generation:064x}"),
+                                initial_share_pct: 12,
+                                initial_debt_class: "clear".into(),
+                                input_age_ms: Some(65000),
+                                temperature_milli_c: 41000,
+                                unchanged_writes: 0,
+                                refusal: None,
+                                measurement: Some(Measurement {
+                                    accepted_launch_ms: start,
+                                    release_ms: end,
+                                    answer_ms: vec![500; 128],
+                                    repeated_payload: if cache == Cache::A { 30720 } else { 15360 },
+                                    signed_terminal: format!("{generation:064x}"),
+                                    released_devices: 4,
+                                    pages: 128,
+                                    exact_scores: 512,
+                                    exact_choices: 128,
+                                    ui_pass: true,
+                                }),
+                            },
+                        }
+                    })
+            })
+            .collect();
+        CampaignMeasurements {
+            protocol: PROTOCOL_DOCUMENT.into(),
+            scope: Scope {
+                commit: "1".repeat(40),
+                tree: "2".repeat(40),
+                desktop: "3".repeat(64),
+                helper: "4".repeat(64),
+                protocol: PROTOCOL_DOCUMENT.into(),
+            },
+            attempts,
+        }
+    }
+
+    #[test]
+    fn paired_direction_handles_b_a_and_keeps_the_a_a_denominator() {
+        let assessment = assess(example()).unwrap();
+        assert_eq!(assessment.creditable_arms, 16);
+        for class in assessment.classes {
+            assert!(class.qualifies);
+            assert_eq!(class.pairs[2].wall_change_pct, Some(15.0));
+            assert_eq!(class.aa_abs_drift_pct, Some(0.0));
+            assert_eq!(class.aggregate_repeat_reduction_pct, Some(50.0));
+        }
+    }
+
+    #[test]
+    fn refused_and_missing_arms_stay_open_and_noncomparable() {
+        let mut ledger = example();
+        ledger.attempts.pop();
+        ledger.attempts[3].arm.refusal = Some("late release".into());
+        let assessment = assess(ledger).unwrap();
+        assert_eq!(assessment.recorded_attempts, 15);
+        assert_eq!(assessment.creditable_arms, 12);
+        assert!(assessment.classes.iter().all(|class| !class.qualifies));
+        let mut replay = example();
+        replay.attempts[7].arm.generation = replay.attempts[1].arm.generation;
+        assert!(assess(replay).is_err());
+    }
+
+    #[test]
+    fn equal_aa_drift_and_degraded_p95_both_fail() {
+        let mut ledger = example();
+        ledger.attempts[1]
+            .arm
+            .measurement
+            .as_mut()
+            .unwrap()
+            .release_ms -= 1500;
+        ledger.attempts[11]
+            .arm
+            .measurement
+            .as_mut()
+            .unwrap()
+            .answer_ms
+            .fill(526);
+        let result = assess(ledger).unwrap();
+        assert_eq!(result.classes[0].aa_abs_drift_pct, Some(15.0));
+        assert!(result.classes[1].max_p95_regression_pct.unwrap() > 5.0);
+        assert!(result.classes.iter().all(|class| !class.qualifies));
+    }
+}

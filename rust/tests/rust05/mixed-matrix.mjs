@@ -67,6 +67,50 @@ async function nodeWorker(home,pairing,approve){
   return {id:identity.device_id,w,timings,async stop(){clearInterval(refresh);await w.stop();}};
 }
 
+function durableState(record){
+  if(!record)return null;
+  return {
+    key:record.key,task_id:record.task?.task_id,scope:record.scope??'legacy',
+    state:record.state,payload_sha256:record.payload_sha256,update_id:record.update_id??null,
+    wire_state:record.result?.state??record.result?.status??null,
+  };
+}
+
+function observeDrain(stateDir,started){
+  const transitions=[];
+  let last;
+  let skipped=0;
+  return {
+    observe(point,worker,coordinator){
+      const files=outbox(stateDir,{previous:true}).map(({record,previous})=>({
+        current:durableState(record),previous:durableState(previous),
+      }));
+      const now=Date.now();
+      const sample={
+        point,ready:worker.ready,live:worker.live,phase:worker.phase,
+        active_task:worker.active_task,connected:worker.connected,registration:worker.registration,
+        delivery_ready:worker.delivery_ready,reason:worker.last_error,
+        runtime_error:worker.runtime_error,connection_epoch:worker.connection_epoch,
+        lanes:Object.fromEntries(Object.entries(worker.lanes??{}).map(([name,lane])=>[
+          name,{phase:lane.phase,assignment:lane.assignment,generation:lane.generation,error:lane.last_error},
+        ])),
+        files,coordinator,
+      };
+      const key=JSON.stringify(sample);
+      const timed={...sample,elapsed_ms:Math.round(performance.now()-started),
+        heartbeat_age_ms:worker.last_heartbeat_at_ms==null?null:now-worker.last_heartbeat_at_ms,
+        runtime_age_ms:worker.runtime_checked_at_ms==null?null:now-worker.runtime_checked_at_ms};
+      if(key!==last?.key){
+        if(transitions.length===32){transitions.splice(1,1);skipped++;}
+        transitions.push(timed);
+      }
+      last={key,timed};
+      return files;
+    },
+    report:()=>({transitions,skipped,last:last?.timed??null}),
+  };
+}
+
 async function run(engine,faults,label){
   const home=path.join(root,label);
   fs.mkdirSync(home);
@@ -75,6 +119,8 @@ async function run(engine,faults,label){
   let rust,node,worker,stateDir;
   const drainAck=label==='accepted-while-drained';
   let aggregateAt;
+  let drainProof;
+  let drainedTask;
   const checkpoints=[];
   try{
     const ds=await buildDataset({rows:parseJSONL(fs.readFileSync(FIXTURE,'utf8')).rows,
@@ -117,6 +163,7 @@ async function run(engine,faults,label){
     stateDir=path.join(home,'rust-worker-Юникод');
     const cfg=workerConfig(python,engine==='node'?'legacy':'auto');
     const started=performance.now();
+    if(drainAck)drainProof=observeDrain(stateDir,started);
     worker=await rustWorker(path.resolve(workerBinary),stateDir,
       {keys,config:cfg,pairing:await pair(),fault:faults[0]});
     const processStartup=performance.now()-started;
@@ -144,7 +191,13 @@ async function run(engine,faults,label){
       }else{
         assert.equal(artifacts.length,1);
         assert.equal(sha256(artifacts[0].bytes),artifacts[0].record.payload_sha256);
-        checkpoints.push({point,key:artifacts[0].record.key,sha256:artifacts[0].record.payload_sha256,state:artifacts[0].record.state});
+        const journal=durableState(artifacts[0].record);
+        checkpoints.push({point,...journal,sha256:journal.payload_sha256});
+        if(drainAck)drainProof.observe(point,failed);
+        if(drainAck&&point==='after_commit'){
+          assert.ok(journal.task_id,'lost ACK must name the exact durable task');
+          drainedTask=journal;
+        }
       }
       await worker.stop();
       if(drainAck && point==='after_commit'){
@@ -169,9 +222,18 @@ async function run(engine,faults,label){
         const node=fedavg(decode(cas(parent)).tensors,updates,getProfile(profile));
         const expected=encode(node.tensors,{kind:'kvalah-ffa-adapter',profile,round:'1'});
         if(drainAck){
+          const contribution=accepted.round.accepted.find(value=>value.task_id===drainedTask.task_id);
+          assert.deepEqual(
+            [contribution?.device_id,contribution?.payload_sha],
+            [keys.device,drainedTask.payload_sha256],
+            'sealed round must contain the exact interrupted contribution',
+          );
           await eventually(async()=>{
             const s=await worker.sample();
-            return s.ready && s.phase==='IDLE' && outbox(stateDir)[0]?.record.state==='accepted';
+            const files=drainProof.observe('before-aggregate',s,contribution);
+            const row=files.find(({current})=>current.key===drainedTask.key)?.current;
+            return s.ready && s.phase==='IDLE' && row?.state==='accepted'
+              && row.task_id===drainedTask.task_id && row.payload_sha256===drainedTask.payload_sha256;
           },'pending terminal proof before aggregate',30000);
         }
         final=await rust.command({op:'aggregate',id:e.id});
@@ -198,7 +260,10 @@ async function run(engine,faults,label){
       return state.committed===1?state:null;
     },'reopened Worker received COMMITTED',30000);
     const ackMs=aggregateAt===undefined?null:performance.now()-aggregateAt;
-    if(drainAck)assert.ok(ackMs!==null&&ackMs<15000,'accepted status must not wait for the 30s claim timer');
+    if(drainAck){
+      drainProof.observe('after-aggregate',recovered);
+      assert.ok(ackMs!==null&&ackMs<15000,'accepted status must not wait for the 30s claim timer');
+    }
     versions.push(recovered);
     const stored=outbox(stateDir);
     assert.equal(stored.length,1);
@@ -220,7 +285,8 @@ async function run(engine,faults,label){
     const observation={engine,label,ackMs,status:'PASS',local_pause_precedence:preflightPause,node:{training_steps:stock.optimizer_steps,
       accepted:stock.tasks_accepted,reconcile:node.w.state.outbox,timings:node.timings,metrics:stock},
       rust:{process_startup_ms:processStartup,versions,continuity:checkpoints,payload_sha256:digest,
-        trained_steps:2,publish_state:stored[0].record.state},
+        trained_steps:2,publish_state:stored[0].record.state,
+        ...(drainProof?{drain_proof:drainProof.report()}: {})},
       result:rust?{cursor:final.cursor,round:final.round.state,executor:actualReducer?'fedavg':'synthetic',
         ...(actualReducer?{checkpoint_sha256:final.round.checkpoint_hash,oracle_equal:true}: {})}:{committed_rounds:final.committed_rounds}};
     console.log(engine,label,'mixed pair PASS');
@@ -229,8 +295,12 @@ async function run(engine,faults,label){
     let last;
     try{last=worker&&await worker.sample();}catch{}
     let durable;
-    try{durable=outbox(stateDir).map(({record:r})=>({state:r.state,steps:r.meta.steps,hasUpdate:!!r.update_id}));}catch{}
-    return {engine,label,status:'FAIL',error:error.stack,versions,last,durable};
+    try{
+      durable=outbox(stateDir,{previous:true}).map(({record,previous})=>({
+        ...durableState(record),steps:record.meta?.steps,previous:durableState(previous),
+      }));
+    }catch(error){durable={error:error.code??error.message};}
+    return {engine,label,status:'FAIL',error:error.stack,versions,last,durable,drain_proof:drainProof?.report()};
   }finally{
     if(worker)await worker.stop().catch(()=>{});
     if(node)await node.stop().catch(()=>{});

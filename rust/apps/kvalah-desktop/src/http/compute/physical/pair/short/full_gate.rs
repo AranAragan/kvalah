@@ -1,5 +1,6 @@
 //! Native authority for the frozen campaign. The operator report confers no rights.
 use super::*;
+use kvalah_memory_lab::campaign_evidence::{self, Anchors, Scope, Status};
 use kvalah_memory_lab::campaign_readiness::{
     self, Device, EvidenceApproval, Grant, LocalObservation,
 };
@@ -17,6 +18,7 @@ struct EvidenceIndex {
     tree: String,
     desktop: String,
     helper: String,
+    #[serde(deserialize_with = "crate::memory_evidence::string_map")]
     files: BTreeMap<String, String>,
 }
 
@@ -141,6 +143,7 @@ fn approved(
     admission: &Admission,
     profile: &Directory,
     authority: &Directory,
+    review_documents: bool,
 ) -> io::Result<Approved> {
     let pin = admission
         .route
@@ -174,6 +177,7 @@ fn approved(
         "campaign evidence approval does not bind this source and isolated executable set",
     )?;
     let mut build = None;
+    let mut documents = BTreeMap::new();
     for source in campaign_readiness::SOURCES {
         let pin = index.files.get(source).ok_or_else(invalid)?;
         let raw = file(&evidence, &format!("{source}.json"), pin, DOC_LIMIT)?;
@@ -185,6 +189,9 @@ fn approved(
                 pin == campaign_readiness::PROTOCOL_DOCUMENT,
                 "campaign protocol changed",
             )?;
+        }
+        if review_documents {
+            documents.insert(source.into(), raw);
         }
     }
     for role in PEERS {
@@ -211,6 +218,44 @@ fn approved(
                 .all(|v| kvalah_transport::parse_certificate_pin(v).is_ok()),
         "campaign dependency, peer or Android image binding changed",
     )?;
+    if review_documents {
+        let anchors = Anchors {
+            scope: Scope {
+                commit: index.commit,
+                tree: index.tree,
+                desktop: index.desktop,
+                helper: index.helper,
+                protocol: approval.protocol.clone(),
+            },
+            apk: build.android_apk.clone(),
+            android_native: build.android_native.clone(),
+            cargo_lock: build.cargo_lock.clone(),
+            peer_binaries: build
+                .peer_binaries
+                .iter()
+                .map(|(role, image)| (role.name().into(), image.clone()))
+                .collect(),
+            partner_pins: build
+                .peer_pins
+                .iter()
+                .map(|(role, pin)| (role.name().into(), pin.clone()))
+                .collect(),
+            traffic_probe: None,
+        };
+        let inspection = campaign_evidence::inspect(&anchors, &documents);
+        let reasons = inspection
+            .sources
+            .iter()
+            .filter(|document| document.status != Status::SummaryVerified)
+            .map(|document| format!("{} ({})", document.source, document.reason))
+            .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            return Err(io::Error::other(format!(
+                "campaign evidence validation: {}",
+                reasons.join(", ")
+            )));
+        }
+    }
     Ok(Approved { approval, build })
 }
 
@@ -219,7 +264,7 @@ pub(in super::super) fn require_static(
     profile: &Directory,
     authority: &Directory,
 ) -> io::Result<()> {
-    approved(admission, profile, authority).map(|_| ())
+    approved(admission, profile, authority, true).map(|_| ())
 }
 
 pub(in super::super) fn require_current(
@@ -232,7 +277,7 @@ pub(in super::super) fn require_current(
 ) -> io::Result<campaign_readiness::MobileStart> {
     let bound = bind(admission, recipe, config, session, authority)?;
     let grant = bound.grant();
-    let Approved { approval, build } = approved(admission, profile, authority)?;
+    let Approved { approval, build } = approved(admission, profile, authority, false)?;
     let mobile = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
     phone::verify_build(authority, mobile, &build.android_apk, &build.android_native)?;
     let grants = admission.read_grant_subjects()?;
@@ -289,7 +334,7 @@ pub(in super::super) fn observe_local(
 ) -> io::Result<()> {
     let bound = bind(admission, recipe, config, session, authority)?;
     let grant = bound.grant();
-    let approval = approved(admission, profile, authority)?.approval;
+    let approval = approved(admission, profile, authority, false)?.approval;
     let scope = campaign_readiness::session_scope(&grant, &approval)?;
     let bytes = admission
         .peer_reservations()?

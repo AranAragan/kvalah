@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 #[cfg(target_os = "android")]
 mod android_campaign;
+pub mod android_wire;
 pub mod campaign;
+pub mod campaign_evidence;
+pub mod campaign_pairs;
 pub mod campaign_readiness;
 mod fragment;
 mod identity;
@@ -10,11 +13,13 @@ mod identity;
 mod short_broker;
 pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};
 #[cfg(windows)]
-pub use short_broker::{
-    BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, SHORT_PROOF_LIMIT, verify_page_proof,
-};
+pub use short_broker::{BrokerRequest, PeerProof};
+mod signed_pages;
+pub use signed_pages::{CAMPAIGN_PROOF_LIMIT, SHORT_PROOF_LIMIT, verify_page_proof};
 pub mod short_campaign;
 pub mod short_pages;
+pub mod traffic_evidence;
+pub mod ui_evidence;
 #[cfg(windows)]
 pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
 use identity::Identity;

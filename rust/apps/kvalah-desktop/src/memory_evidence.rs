@@ -1,0 +1,408 @@
+//! Offline review of MT01.3 artifacts. This command does not issue a grant.
+use kvalah_memory_lab::{
+    campaign_evidence::{self, Anchors, Inspection},
+    campaign_readiness::{self, SOURCES},
+    short_pages::Role,
+    traffic_evidence::{self, Direction, ProbeAnchor},
+};
+use kvalah_protocol::hash::sha256;
+use kvalah_storage::Directory;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const PEERS: [&str; 3] = ["rog", "mac", "s21"];
+const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn string_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct UniqueKeys;
+
+    impl<'de> de::Visitor<'de> for UniqueKeys {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique names and string values")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((name, value)) = input.next_entry()? {
+                if fields.insert(name, value).is_some() {
+                    return Err(de::Error::custom("duplicate evidence member"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueKeys)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    schema: u8,
+    commit: String,
+    tree: String,
+    desktop: String,
+    helper: String,
+    #[serde(deserialize_with = "string_map")]
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct Approval {
+    verified: bool,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct PrimaryTraffic {
+    verified: bool,
+    reason: String,
+    directions: Option<BTreeMap<Role, Direction>>,
+}
+
+#[derive(Serialize)]
+struct InspectionOutput {
+    documents: Inspection,
+    unreadable: BTreeMap<String, String>,
+    transcripts: BTreeMap<String, String>,
+    index_sha256: Option<String>,
+    index_valid: bool,
+    approval: Approval,
+    traffic_primary: PrimaryTraffic,
+    #[serde(rename = "FULL_RUN_ALLOWED")]
+    full_run_allowed: bool,
+}
+
+fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let member = path
+        .file_name()
+        .and_then(|leaf| leaf.to_str())
+        .ok_or_else(|| io::Error::other("invalid evidence anchor filename"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Directory::open(parent)
+        .and_then(|dir| dir.read(member, limit))
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "evidence anchors missing"))
+}
+
+fn qualified_index(document: &[u8], anchors: &Anchors, files: &BTreeMap<String, String>) -> bool {
+    serde_json::from_slice::<Index>(document).is_ok_and(|index| {
+        index.schema == 2
+            && index.commit == anchors.scope.commit
+            && index.tree == anchors.scope.tree
+            && index.desktop == anchors.scope.desktop
+            && index.helper == anchors.scope.helper
+            && index.files.len() == SOURCES.len() + PEERS.len()
+            && index.files == *files
+    })
+}
+
+fn verify_approval(
+    authority: &Directory,
+    anchors: &Anchors,
+    index: Option<&str>,
+    verifier_pin: Option<&str>,
+) -> Approval {
+    let Some(index) = index else {
+        return Approval {
+            verified: false,
+            reason: "no matching evidence index",
+        };
+    };
+    let leaf = match authority.read("mt013-evidence-verifier.der", 2048) {
+        Ok(Some(leaf)) => leaf,
+        Ok(None) => {
+            return Approval {
+                verified: false,
+                reason: "registered verifier certificate missing",
+            };
+        }
+        Err(_) => {
+            return Approval {
+                verified: false,
+                reason: "registered verifier certificate unreadable",
+            };
+        }
+    };
+    if verifier_pin != Some(sha256(&leaf).to_string().as_str()) {
+        return Approval {
+            verified: false,
+            reason: "missing or different independent verifier pin",
+        };
+    }
+    let document = match authority.read(&format!("mt013-evidence-approval-{index}.json"), 8192) {
+        Ok(Some(document)) => document,
+        Ok(None) => {
+            return Approval {
+                verified: false,
+                reason: "independent approval file missing",
+            };
+        }
+        Err(_) => {
+            return Approval {
+                verified: false,
+                reason: "independent approval file unreadable",
+            };
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|value| u64::try_from(value.as_millis()).ok());
+    let signed =
+        now.and_then(|time| campaign_readiness::approved_evidence(&document, &leaf, time).ok());
+    let verified = signed.is_some_and(|proof| {
+        proof.index == index
+            && proof.commit == anchors.scope.commit
+            && proof.tree == anchors.scope.tree
+            && proof.desktop == anchors.scope.desktop
+            && proof.helper == anchors.scope.helper
+            && proof.protocol == anchors.scope.protocol
+    });
+    Approval {
+        verified,
+        reason: if verified {
+            "signature and scope verified"
+        } else {
+            "approval signature, lifetime or scope differs"
+        },
+    }
+}
+
+fn primary_traffic(
+    directory: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    raw_transcripts: &BTreeMap<String, Vec<u8>>,
+    anchors: &Anchors,
+) -> io::Result<BTreeMap<Role, Direction>> {
+    let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
+    let traffic: serde_json::Value = serde_json::from_slice(
+        documents
+            .get("traffic")
+            .ok_or_else(|| unavailable("traffic document missing"))?,
+    )?;
+    let anchors_probe = anchors
+        .traffic_probe
+        .as_ref()
+        .ok_or_else(|| unavailable("independent traffic anchors missing"))?;
+    let build: serde_json::Value = serde_json::from_slice(
+        documents
+            .get("build")
+            .ok_or_else(|| unavailable("build document missing"))?,
+    )?;
+    let build_probe: ProbeAnchor = serde_json::from_value(build["traffic_probe"].clone())?;
+    if &build_probe != anchors_probe {
+        return Err(io::Error::other(
+            "traffic anchors differ from the anchored build",
+        ));
+    }
+    let transcripts = [Role::Rog, Role::Mac, Role::S21]
+        .into_iter()
+        .map(|role| {
+            let name = role.name();
+            let transcript = raw_transcripts
+                .get(name)
+                .ok_or_else(|| unavailable("signed provider transcript missing"))?;
+            let pin = anchors
+                .partner_pins
+                .get(name)
+                .ok_or_else(|| unavailable("independent provider pin missing"))?;
+            let bodies = directory.child(name, false).map_err(io::Error::other)?;
+            let transcript = traffic_evidence::verify_transcript(transcript, pin, |digest| {
+                bodies
+                    .read(digest, 3072)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| unavailable("received fragment file missing"))
+            })?;
+            Ok((role, transcript))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    traffic_evidence::verify_application(
+        &traffic,
+        &anchors.scope.desktop,
+        &anchors.partner_pins,
+        anchors_probe,
+        &transcripts,
+    )
+}
+
+fn inspect(
+    evidence: &Directory,
+    authority: &Directory,
+    anchors: &Anchors,
+    verifier_pin: Option<&str>,
+) -> InspectionOutput {
+    let mut documents = BTreeMap::new();
+    let mut unreadable = BTreeMap::new();
+    let mut transcripts = BTreeMap::new();
+    let mut raw_transcripts = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    for (name, extension) in SOURCES
+        .into_iter()
+        .map(|source| (source, "json"))
+        .chain(PEERS.into_iter().map(|peer| (peer, "ndjson")))
+    {
+        let member = format!("{name}.{extension}");
+        match evidence.read(&member, DOCUMENT_LIMIT) {
+            Ok(Some(bytes)) => {
+                let digest = sha256(&bytes).to_string();
+                files.insert(name.into(), digest.clone());
+                if extension == "json" {
+                    documents.insert(name.into(), bytes);
+                } else {
+                    transcripts.insert(name.into(), digest);
+                    raw_transcripts.insert(name.into(), bytes);
+                }
+            }
+            Ok(None) => (),
+            Err(error) => {
+                unreadable.insert(member, error.to_string());
+            }
+        }
+    }
+    let index = match evidence.read("INDEX.json", 16 * 1024) {
+        Ok(value) => value,
+        Err(error) => {
+            unreadable.insert("INDEX.json".into(), error.to_string());
+            None
+        }
+    };
+    let index_sha256 = index.as_ref().map(|bytes| sha256(bytes).to_string());
+    let index_valid = index
+        .as_ref()
+        .is_some_and(|raw| qualified_index(raw, anchors, &files));
+    let approved_index = index_sha256.as_deref().filter(|_| index_valid);
+    let approval = verify_approval(authority, anchors, approved_index, verifier_pin);
+    let traffic_primary = match primary_traffic(evidence, &documents, &raw_transcripts, anchors) {
+        Ok(directions) => PrimaryTraffic {
+            verified: true,
+            reason: "signed reads, CUDA consumption and settlement verified".into(),
+            directions: Some(directions),
+        },
+        Err(error) => PrimaryTraffic {
+            verified: false,
+            reason: error.to_string(),
+            directions: None,
+        },
+    };
+    InspectionOutput {
+        documents: campaign_evidence::inspect(anchors, &documents),
+        unreadable,
+        transcripts,
+        index_sha256,
+        index_valid,
+        approval,
+        traffic_primary,
+        full_run_allowed: false,
+    }
+}
+
+pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(evidence), Some(anchors), Some(authority)) = (args.next(), args.next(), args.next())
+    else {
+        return Err(io::Error::other(
+            "expected evidence directory, independent anchors, authority directory and optional verifier pin",
+        ));
+    };
+    let verifier_pin = args
+        .next()
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| io::Error::other("invalid verifier pin"))
+        })
+        .transpose()?;
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected evidence inspection argument"));
+    }
+    let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
+    let authority = Directory::open(Path::new(&authority)).map_err(io::Error::other)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 64 * 1024)?)?;
+    let report = inspect(&evidence, &authority, &anchors, verifier_pin.as_deref());
+    serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn wire_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(outcome), Some(expected)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected Android wire outcome and independently pinned anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected Android outcome argument"));
+    }
+    let outcome = serde_json::from_slice(&read_member(Path::new(&outcome), 32 * 1024)?)?;
+    let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
+    let report = kvalah_memory_lab::android_wire::verify(&outcome, &expected)?;
+    serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn cuda_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(receipt), Some(expected)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected accepted CUDA receipt and independent anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected CUDA observation argument"));
+    }
+    let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
+    let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
+    let report =
+        kvalah_memory_lab::short_campaign::verify_cuda_receipt_denials(&receipt, &expected)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(measurements), Some(expected_digest)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected independently verified measurements and their SHA-256",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected campaign comparison argument"));
+    }
+    let bytes = read_member(Path::new(&measurements), 4 * 1024 * 1024)?;
+    if expected_digest.to_str() != Some(sha256(&bytes).to_string().as_str()) {
+        return Err(io::Error::other(
+            "comparison data differs from independent SHA-256",
+        ));
+    }
+    let measured = serde_json::from_slice(&bytes)?;
+    let report = kvalah_memory_lab::campaign_pairs::assess(measured)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::string_map;
+
+    #[test]
+    fn string_map_rejects_equal_duplicate_names() {
+        let mut valid = serde_json::Deserializer::from_str(r#"{"build":"aaa","protocol":"bbb"}"#);
+        assert_eq!(string_map(&mut valid).unwrap().len(), 2);
+        let mut duplicate = serde_json::Deserializer::from_str(r#"{"build":"aaa","build":"aaa"}"#);
+        assert!(string_map(&mut duplicate).is_err());
+    }
+}

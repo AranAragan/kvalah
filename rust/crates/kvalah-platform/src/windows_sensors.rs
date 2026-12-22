@@ -267,8 +267,42 @@ fn lookup_device(lookup: Lookup, uuid: &CStr) -> io::Result<Device> {
     Ok(device)
 }
 
+type NvmlObserver<'a> =
+    dyn FnMut(&'static str, Option<std::time::Duration>, bool, Option<i32>) + 'a;
+
+fn observe_nvml<T>(
+    observer: &mut Option<&mut NvmlObserver<'_>>,
+    operation: &'static str,
+    call: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let Some(observer) = observer.as_deref_mut() else {
+        return call();
+    };
+    observer(operation, None, false, None);
+    let started = std::time::Instant::now();
+    let result = call();
+    observer(
+        operation,
+        Some(started.elapsed()),
+        result.is_ok(),
+        result.as_ref().err().and_then(nvml_status),
+    );
+    result
+}
+
 impl NvidiaGpu {
     pub fn open(uuid: &str) -> io::Result<Self> {
+        Self::open_with_observer(uuid, None)
+    }
+
+    pub fn open_observed(uuid: &str, observer: &mut NvmlObserver<'_>) -> io::Result<Self> {
+        Self::open_with_observer(uuid, Some(observer))
+    }
+
+    fn open_with_observer(
+        uuid: &str,
+        mut observer: Option<&mut NvmlObserver<'_>>,
+    ) -> io::Result<Self> {
         let uuid = uuid.strip_prefix("GPU-").unwrap_or(uuid);
         if !valid_uuid(uuid) {
             return Err(io::Error::new(
@@ -279,18 +313,21 @@ impl NvidiaGpu {
         let uuid =
             CString::new(format!("GPU-{}", uuid.to_ascii_lowercase())).expect("validated UUID");
         let module_name: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
-        // SAFETY: the module name is terminated and resolution is limited to Windows System32.
-        let module = unsafe {
-            LoadLibraryExW(
-                module_name.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if module.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let library = Library(module);
+        let library = observe_nvml(&mut observer, "LoadLibraryExW", || {
+            // SAFETY: the name is terminated and resolution is limited to System32.
+            let module = unsafe {
+                LoadLibraryExW(
+                    module_name.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if module.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Library(module))
+            }
+        })?;
         // SAFETY: each symbol uses its published NVIDIA C ABI and is retained with the library.
         unsafe {
             let init: Init = std::mem::transmute(library.symbol(c"nvmlInit_v2")?);
@@ -301,12 +338,16 @@ impl NvidiaGpu {
                 std::mem::transmute(library.symbol(c"nvmlDeviceGetUtilizationRates")?);
             let temperature: Temperature =
                 std::mem::transmute(library.symbol(c"nvmlDeviceGetTemperature")?);
-            check("nvmlInit_v2", init())?;
+            observe_nvml(&mut observer, "nvmlInit_v2", || {
+                check("nvmlInit_v2", init())
+            })?;
             let nvml = Nvml {
                 _library: library,
                 shutdown,
             };
-            let device = lookup_device(lookup, &uuid)?;
+            let device = observe_nvml(&mut observer, "nvmlDeviceGetHandleByUUID", || {
+                lookup_device(lookup, &uuid)
+            })?;
             Ok(Self {
                 _nvml: nvml,
                 uuid,
@@ -326,23 +367,40 @@ impl NvidiaGpu {
     }
 
     pub fn sample(&self) -> io::Result<GpuSample> {
+        self.sample_with_observer(None)
+    }
+
+    pub fn sample_observed(&self, observer: &mut NvmlObserver<'_>) -> io::Result<GpuSample> {
+        self.sample_with_observer(Some(observer))
+    }
+
+    fn sample_with_observer(
+        &self,
+        mut observer: Option<&mut NvmlObserver<'_>>,
+    ) -> io::Result<GpuSample> {
         let mut mem = NvmlMemory::default();
         let mut util = NvmlUtilization::default();
         let mut temp = 0;
         // SAFETY: NVML owns the device handle while initialized. The outputs are valid C structs.
         unsafe {
-            check(
-                "nvmlDeviceGetMemoryInfo",
-                (self.memory)(self.device, &mut mem),
-            )?;
-            check(
-                "nvmlDeviceGetUtilizationRates",
-                (self.utilization)(self.device, &mut util),
-            )?;
-            check(
-                "nvmlDeviceGetTemperature",
-                (self.temperature)(self.device, 0, &mut temp),
-            )?;
+            observe_nvml(&mut observer, "nvmlDeviceGetMemoryInfo", || {
+                check(
+                    "nvmlDeviceGetMemoryInfo",
+                    (self.memory)(self.device, &mut mem),
+                )
+            })?;
+            observe_nvml(&mut observer, "nvmlDeviceGetUtilizationRates", || {
+                check(
+                    "nvmlDeviceGetUtilizationRates",
+                    (self.utilization)(self.device, &mut util),
+                )
+            })?;
+            observe_nvml(&mut observer, "nvmlDeviceGetTemperature", || {
+                check(
+                    "nvmlDeviceGetTemperature",
+                    (self.temperature)(self.device, 0, &mut temp),
+                )
+            })?;
         }
         if mem.total == 0
             || mem.free > mem.total

@@ -67,3 +67,34 @@ The same local Fusion memory-preflight route accepts the requested context, expe
 The remote archive includes reports and hashes. It excludes the private source patch, temporary profiles, pairing credentials, engine files and models. `Collect` verifies the received archive SHA-256. To verify individual files, unpack into an empty local directory and check `SHA256SUMS.txt` against the files. Compare the recorded source commit, binary SHA-256 and original checkout integrity across runs.
 
 Use `Bench` for the B09 CPU fixture. It runs 100 paired requests in each of the cold and warm strata with the checked-in confidence thresholds. Run it in a separate interval from builds and hardware tests. Record Desktop startup and request timing together when assessing changes to provider initialization.
+
+## Offline MT01.3 evidence review
+
+Build the Desktop with the memory-transfer-lab feature. Use a separate evidence
+directory for each candidate. The approval certificate and its expected pin
+come from the registered verifier. Keep evidence, receipts and device details
+outside Git.
+
+```text
+kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [verifier-pin]
+kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
+kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
+kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
+kvalah-desktop --memory-archive-create <evidence> <expected-files.json> <new-archive.zip>
+kvalah-desktop --memory-archive-verify <archive.zip> <expected-files.json> <expected-sha256> [empty-output-path]
+```
+
+Inspection reports the semantics of each of the ten documents and checks the
+qualification's signed transport and CUDA consumption separately. A complete
+set of summaries still requires primary evidence and an independently signed
+index. Full execution also requires the current native grant and fresh
+observations from all four devices.
+
+The pair calculation reads measurements with a digest supplied by the
+independent reviewer. It preserves refused and missing arms and uses the
+recorded launch-to-release time. It produces comparison results without
+opening connections to any device.
+
+Supply the archive verifier with an external file inventory and SHA-256.
+Use a fresh output path to check the extracted bytes by a separate read.
+Retain the original primary inputs and verifier decision.
