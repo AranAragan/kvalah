@@ -199,6 +199,8 @@ pub struct GpuSample {
 
 pub struct NvidiaGpu {
     _nvml: Nvml,
+    uuid: CString,
+    lookup: Lookup,
     device: Device,
     memory: MemInfo,
     utilization: Utilization,
@@ -214,6 +216,17 @@ fn valid_uuid(uuid: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+fn lookup_device(lookup: Lookup, uuid: &CStr) -> io::Result<Device> {
+    let mut device = ptr::null_mut();
+    // SAFETY: the caller retains an initialized NVML library, and both C
+    // arguments are valid for the duration of the lookup.
+    check(unsafe { lookup(uuid.as_ptr(), &mut device) })?;
+    if device.is_null() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(device)
 }
 
 impl NvidiaGpu {
@@ -255,19 +268,23 @@ impl NvidiaGpu {
                 _library: library,
                 shutdown,
             };
-            let mut device = ptr::null_mut();
-            check(lookup(uuid.as_ptr(), &mut device))?;
-            if device.is_null() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+            let device = lookup_device(lookup, &uuid)?;
             Ok(Self {
                 _nvml: nvml,
+                uuid,
+                lookup,
                 device,
                 memory,
                 utilization,
                 temperature,
             })
         }
+    }
+
+    /// Obtain a new handle for this GPU inside the initialized NVML session.
+    pub fn refresh_handle(&mut self) -> io::Result<()> {
+        self.device = lookup_device(self.lookup, &self.uuid)?;
+        Ok(())
     }
 
     pub fn sample(&self) -> io::Result<GpuSample> {
@@ -301,6 +318,36 @@ impl NvidiaGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvml_rebinding_requires_the_pinned_uuid_and_a_nonempty_handle() {
+        const UUID: &CStr = c"GPU-01234567-89ab-cdef-0123-456789abcdef";
+
+        unsafe extern "C" fn bound_device(
+            uuid: *const std::ffi::c_char,
+            output: *mut Device,
+        ) -> NvmlStatus {
+            // SAFETY: lookup_device provides a live C string and an output pointer.
+            if unsafe { CStr::from_ptr(uuid) } != UUID {
+                return 2;
+            }
+            // This tagged pointer is used only for identity comparisons.
+            unsafe { *output = ptr::dangling_mut::<u8>().cast() };
+            0
+        }
+
+        unsafe extern "C" fn no_device(_: *const std::ffi::c_char, _: *mut Device) -> NvmlStatus {
+            0
+        }
+
+        let handle = lookup_device(bound_device, UUID).unwrap();
+        assert_eq!(lookup_device(bound_device, UUID).unwrap(), handle);
+        assert!(lookup_device(bound_device, c"GPU-01234567-89ab-cdef-0123-456789abcdee").is_err());
+        assert_eq!(
+            lookup_device(no_device, UUID).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn unknown_power_and_missing_battery_are_not_valid_readings() {

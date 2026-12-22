@@ -137,18 +137,21 @@ impl Monitor {
         })
     }
     #[cfg(windows)]
-    /// A power transition can invalidate a device handle. Discard it, then
-    /// require a fresh sample from the same UUID, within one sensor interval.
-    /// No frame is admitted from a cached reading or from another device.
+    /// A power transition can invalidate a device handle. Resolve the same
+    /// UUID in the current NVML session and require a fresh sample within one
+    /// sensor interval.
     fn sample(&mut self) -> io::Result<kvalah_platform::windows_sensors::GpuSample> {
         let start = Instant::now();
         for attempt in 0..=2 {
-            let reading = match self.device.as_ref() {
+            let reading = match self.device.as_mut() {
+                Some(device) if attempt != 0 => {
+                    device.refresh_handle().and_then(|()| device.sample())
+                }
                 Some(device) => device.sample(),
                 None => NvidiaGpu::open(&self.uuid).and_then(|device| {
-                    let value = device.sample()?;
+                    let reading = device.sample();
                     self.device = Some(device);
-                    Ok(value)
+                    reading
                 }),
             };
             if start.elapsed() > Duration::from_secs(2) {
@@ -164,7 +167,6 @@ impl Monitor {
                         && attempt < 2
                         && start.elapsed() < Duration::from_millis(180) =>
                 {
-                    self.device = None;
                     eprintln!("physical stage refreshing unavailable GPU handle");
                     std::thread::sleep(Duration::from_millis(30));
                 }
