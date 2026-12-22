@@ -157,10 +157,13 @@ function fixture(t, desktopPath) {
   const staticFiles = {
     build:{scope,android_apk:sum("a"),android_native:sum("b"),cargo_lock:sum("c"),peer_binaries:peerBinaries},
     protocol:{digest:bound.protocol},
-    isolation:{scope,processes:["broker","read-helper","cuda"].map((role,i)=>{
+    isolation:{scope,processes:[
+      {role:"broker"}, ...peerRoles.map(peer=>({role:"read-helper",peer})), {role:"cuda"},
+    ].map(({role,peer},i)=>{
       const pid = 20+i;
-      return {role,pid,parent_pid:19,binary:current.helper,token:"AppContainer",unlisted_handles:0,
-        read_fragment:{pid,bytes:3072,sha256:bodyDigest,at_ms:2},started_ms:1,exited_ms:3,empty_job_ms:4,
+      return {role,peer,pid,parent_pid:19,binary:current.helper,token:"AppContainer",unlisted_handles:0,
+        read_fragment:{pid,bytes:3072,sha256:bodyDigest,at_ms:2,peer_pin:ids[peer]?.pin},
+        started_ms:1,exited_ms:3,empty_job_ms:4,
         denied:Object.fromEntries(["full_source","alternate_path","unrelated_file","wrong_fragment"]
           .map(name=>[name,{pid,source:"python_errno",code:13}]))};
     })},
@@ -226,6 +229,24 @@ test("readiness predicates accept a complete fixture and reject each omitted sou
     delete missing[name];
     assert.deepEqual(checkReadiness(missing,current),[name]);
   }
+});
+
+test("every enrolled peer requires its own isolated read helper", t => {
+  const {staticFiles,current} = fixture(t);
+  const {isolation} = staticFiles;
+  const rejected = processes =>
+    checkReadiness({isolation:{...isolation,processes}},current).includes("isolation");
+  assert.equal(rejected(isolation.processes),false);
+  for (const peer of peerRoles) {
+    assert.equal(rejected(isolation.processes.filter(p=>p.peer!==peer)),true);
+    assert.equal(rejected(isolation.processes.map(p=>p.peer===peer
+      ? {...p,binary:sum("0")} : p)),true);
+    assert.equal(rejected(isolation.processes.map(p=>p.peer===peer
+      ? {...p,read_fragment:{...p.read_fragment,peer_pin:sum("0")}} : p)),true);
+  }
+  const helper = isolation.processes.find(p=>p.peer==="rog");
+  assert.equal(rejected(isolation.processes.map(p=>p.peer==="mac"
+    ? {...p,pid:helper.pid,peer:helper.peer} : p)),true);
 });
 
 test("the ordinary stream will not accept a caller-supplied permit",async () => {

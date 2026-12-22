@@ -55,12 +55,15 @@ export function checkReadiness(files, run) {
       return d.digest === protocolDigest;
     },
     isolation(d) {
-      const byRole = new Map(d.processes.map(process => [process.role,process]));
-      return scoped(d,run) && byRole.size === 3 && d.processes.length === 3 &&
-        new Set(d.processes.map(probe=>probe.pid)).size === 3 &&
-        ["broker", "read-helper", "cuda"].every(role => {
-          const p = byRole.get(role);
-          return p && count(p.pid) && p.pid > 0 && count(p.parent_pid) && p.parent_pid > 0 &&
+      const helpers = d.processes.filter(p=>p.role==="read-helper");
+      return scoped(d,run) && d.processes.length === roles.length + 2 &&
+        new Set(d.processes.map(p=>p.pid)).size === d.processes.length &&
+        ["broker", "cuda"].every(role=>d.processes.filter(p=>p.role===role&&p.peer===undefined).length===1) &&
+        helpers.length === roles.length &&
+        roles.every(peer=>helpers.some(p=>p.peer===peer && p.binary===run.helper &&
+          digest(run.partnerPins?.[peer]) && p.read_fragment.peer_pin===run.partnerPins[peer])) &&
+        d.processes.every(p => {
+          return count(p.pid) && p.pid > 0 && count(p.parent_pid) && p.parent_pid > 0 &&
             digest(p.binary) && p.token === "AppContainer" && p.unlisted_handles === 0 &&
             p.read_fragment?.pid === p.pid && p.read_fragment.bytes === 3072 && digest(p.read_fragment.sha256) &&
             ["full_source", "alternate_path", "unrelated_file", "wrong_fragment"].every(key => {
@@ -69,7 +72,7 @@ export function checkReadiness(files, run) {
                 (denial.source === "python_errno" && denial.code === 13));
             }) &&
             timeOrder([p.started_ms,p.read_fragment.at_ms,p.exited_ms,p.empty_job_ms]);
-        }) && byRole.get("read-helper").binary === run.helper;
+        });
     },
     traffic(d) {
       return scoped(d,run) && d.shared_probe?.length === 3 && d.rows_scored < 128 &&

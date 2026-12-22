@@ -84,13 +84,51 @@ fn bind<'a>(
 fn read(dir: &Directory, name: &str, max: u64) -> io::Result<Vec<u8>> {
     dir.read(name, max)
         .map_err(io::Error::other)?
-        .ok_or_else(invalid)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("required campaign file is missing ({name})"),
+            )
+        })
 }
 
 fn file(dir: &Directory, name: &str, pin: &str, max: u64) -> io::Result<Vec<u8>> {
     let raw = read(dir, name, max)?;
-    ensure(lab::digest(&raw) == pin, "campaign evidence file changed")?;
+    if lab::digest(&raw) != pin {
+        return Err(io::Error::other(format!(
+            "campaign evidence file digest mismatch ({name})"
+        )));
+    }
     Ok(raw)
+}
+
+fn validate_sources(files: &BTreeMap<String, String>) -> io::Result<()> {
+    for name in campaign_readiness::SOURCES
+        .into_iter()
+        .chain(PEERS.map(Role::name))
+    {
+        if !files.contains_key(name) {
+            return Err(io::Error::other(format!(
+                "campaign evidence index omits required source ({name})"
+            )));
+        }
+    }
+    ensure(
+        files.len() == campaign_readiness::SOURCES.len() + PEERS.len(),
+        "campaign evidence index includes an unexpected source",
+    )
+}
+
+fn read_approval(authority: &Directory, index: &str) -> io::Result<EvidenceApproval> {
+    let verifier = read(authority, "mt013-evidence-verifier.der", 2048)?;
+    let seal = read(
+        authority,
+        &format!("mt013-evidence-approval-{index}.json"),
+        8192,
+    )?;
+    campaign_readiness::approved_evidence(&seal, &verifier).map_err(|_| {
+        io::Error::other("campaign evidence approval is invalid for the pinned verifier")
+    })
 }
 
 fn approved(
@@ -108,16 +146,14 @@ fn approved(
         .map_err(io::Error::other)?;
     let index: EvidenceIndex =
         serde_json::from_slice(&file(&evidence, "INDEX.json", pin, 16 * 1024)?)?;
-    let verifier = read(authority, "mt013-evidence-verifier.der", 2048)?;
-    let seal = read(
-        authority,
-        &format!("mt013-evidence-approval-{pin}.json"),
-        8192,
-    )?;
-    let approval = campaign_readiness::approved_evidence(&seal, &verifier)?;
     ensure(
-        index.schema == 2
-            && approval.index == pin
+        index.schema == 2,
+        "unsupported campaign evidence index schema",
+    )?;
+    validate_sources(&index.files)?;
+    let approval = read_approval(authority, pin)?;
+    ensure(
+        approval.index == pin
             && index.commit == approval.commit
             && index.tree == approval.tree
             && index.desktop == approval.desktop
@@ -130,10 +166,6 @@ fn approved(
                 .values()
                 .all(|node| node.helper == index.helper),
         "campaign evidence approval does not bind this source and isolated executable set",
-    )?;
-    ensure(
-        index.files.len() == campaign_readiness::SOURCES.len() + PEERS.len(),
-        "campaign evidence index has a different mandatory source set",
     )?;
     let mut build = None;
     for source in campaign_readiness::SOURCES {
@@ -282,4 +314,59 @@ pub(in super::super) fn observe_local(
     .ok_or_else(invalid)?;
     println!("{}", String::from_utf8(proof).map_err(io::Error::other)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_inventory_rejects_each_omission_and_extra_entry() -> io::Result<()> {
+        let files: BTreeMap<_, _> = campaign_readiness::SOURCES
+            .into_iter()
+            .chain(PEERS.map(Role::name))
+            .map(|name| (name.into(), lab::digest(name.as_bytes())))
+            .collect();
+        validate_sources(&files)?;
+        for name in files.keys() {
+            let mut changed = files.clone();
+            changed.remove(name);
+            changed.insert("substitute".into(), lab::digest(b"unrelated"));
+            let error = validate_sources(&changed).expect_err("required source must be present");
+            assert!(error.to_string().contains(name));
+        }
+        let mut extra = files;
+        extra.insert("extra".into(), lab::digest(b"extra"));
+        assert!(validate_sources(&extra).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_verifier_missing_seal_and_changed_file_fail_separately() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let dir = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let index = lab::digest(b"index");
+        let missing_verifier = read_approval(&dir, &index).err().expect("verifier absent");
+        assert_eq!(missing_verifier.kind(), io::ErrorKind::NotFound);
+        assert!(
+            missing_verifier
+                .to_string()
+                .contains("mt013-evidence-verifier.der")
+        );
+        dir.create("mt013-evidence-verifier.der", b"test fixture")
+            .map_err(io::Error::other)?;
+        let missing_seal = read_approval(&dir, &index).err().expect("seal absent");
+        assert_eq!(missing_seal.kind(), io::ErrorKind::NotFound);
+        assert!(
+            missing_seal
+                .to_string()
+                .contains("mt013-evidence-approval-")
+        );
+        dir.create("build.json", b"changed")
+            .map_err(io::Error::other)?;
+        let changed = file(&dir, "build.json", &lab::digest(b"bound"), 2048)
+            .expect_err("changed evidence must fail closed");
+        assert!(changed.to_string().contains("digest mismatch (build.json)"));
+        Ok(())
+    }
 }
