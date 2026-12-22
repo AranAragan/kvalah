@@ -40,6 +40,24 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(phone.execute("open", None, b"")["state"], "local_consent_required")
         phone.send.assert_not_called()
 
+    def test_cache_qualification_and_legacy_consent_are_disjoint(self):
+        phone = c.Phone.__new__(c.Phone)
+        phone.verify_image = Mock()
+        phone.visible = Mock()
+        phone.status = Mock(return_value={"state": "armed"})
+        phone.send = Mock(side_effect=c.Refused("controller_not_visible"))
+        with self.assertRaisesRegex(c.Refused, "armed"):
+            phone.execute("qualify-cache", RUN, b"")
+        phone.send.assert_not_called()
+        phone.status.return_value = {"state": "qualification_armed"}
+        for action in ("short", "start"):
+            with self.assertRaisesRegex(c.Refused, "qualification_armed|no_pending_session"):
+                phone.execute(action, RUN, b"")
+        phone.send.assert_not_called()
+        with self.assertRaisesRegex(c.Refused, "controller_not_visible"):
+            phone.execute("qualify-cache", RUN, b"")
+        phone.send.assert_called_once()
+
     def test_unknown_or_locked_screen_is_a_refusal(self):
         p, t, w = "mWakefulness=Awake", "(current) deviceLocked=0", " showing=false"
         c.state_safe(p, t, w)

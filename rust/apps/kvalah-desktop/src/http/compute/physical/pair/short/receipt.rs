@@ -91,10 +91,10 @@ fn name(selection: Selection, stage: &str, generation: &str) -> io::Result<Strin
             .is_ok_and(|n| n > 0 && n.to_string() == generation),
         "invalid short receipt generation",
     )?;
-    let prefix = if selection.is_campaign() {
-        "mt013-campaign"
-    } else {
-        "mt012-short"
+    let prefix = match selection {
+        Selection::ScoreFour => "mt013-campaign",
+        Selection::ScoreShortCacheV1 => "mt013-cache-qualification",
+        _ => "mt012-short",
     };
     Ok(format!("{prefix}-{stage}-{generation}.json"))
 }
@@ -108,11 +108,13 @@ fn receipt_limit(selection: Selection) -> u64 {
 }
 
 fn format(selection: Selection, accepted: bool) -> &'static str {
-    match (selection.is_campaign(), accepted) {
-        (false, false) => OBSERVED,
-        (false, true) => ACCEPTED,
-        (true, false) => CAMPAIGN_OBSERVED,
-        (true, true) => CAMPAIGN_ACCEPTED,
+    match (selection, accepted) {
+        (Selection::ScoreShortCacheV1, false) => "kvalah.mt013.cache-qualification-observed/1",
+        (Selection::ScoreShortCacheV1, true) => "kvalah.mt013.cache-qualification-accepted/1",
+        (Selection::ScoreFour, false) => CAMPAIGN_OBSERVED,
+        (Selection::ScoreFour, true) => CAMPAIGN_ACCEPTED,
+        (_, false) => OBSERVED,
+        (_, true) => ACCEPTED,
     }
 }
 
@@ -179,7 +181,7 @@ pub(super) fn require_prior(
         )
         .map_err(io::Error::other)?
         .ok_or_else(|| {
-            io::Error::other("score-short-four requires an accepted score-short calculation")
+            io::Error::other("short continuation requires an accepted score-short calculation")
         })?;
     let record = decode(&raw, Selection::ScoreShort, true)?;
     let previous = record.binding;
@@ -207,7 +209,48 @@ pub(super) fn require_prior(
                         .is_some_and(|accepted| accepted <= current.issued)
             }),
         "accepted score-short receipt is not the predecessor of this grant",
+    )?;
+    check_prior_use(authority, prior, session)
+}
+
+fn prior_used(prior: &Prior) -> String {
+    format!("mt013-short-predecessor-used-{}.json", prior.generation)
+}
+
+fn check_prior_use(
+    authority: &Directory,
+    prior: &Prior,
+    session: Option<&lab::Session>,
+) -> io::Result<()> {
+    let saved = authority
+        .read(&prior_used(prior), 64)
+        .map_err(io::Error::other)?;
+    ensure(
+        saved.is_none_or(|entry| session.is_some_and(|active| entry == active.receipt.as_bytes())),
+        "score-short predecessor already spent by another grant",
     )
+}
+
+pub(super) fn consume_prior(
+    authority: &Directory,
+    prior: &Prior,
+    session: &lab::Session,
+) -> io::Result<()> {
+    match authority.create(&prior_used(prior), session.receipt.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let installed = authority
+                .read(&prior_used(prior), 64)
+                .map_err(io::Error::other)?;
+            match installed {
+                Some(entry) => ensure(
+                    entry == session.receipt.as_bytes(),
+                    "score-short predecessor already spent by another grant",
+                ),
+                None => Err(io::Error::other(error)),
+            }
+        }
+    }
 }
 
 pub(in super::super) fn write_scored(
@@ -320,4 +363,43 @@ pub(in super::super) fn replay(
         "gpu_dispatched": false,
         "network_opened": false,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predecessor_is_claimed_by_exactly_one_continuation() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let authority = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let prior = Prior {
+            generation: u64::MAX.to_string(),
+            sha256: lab::digest(b"accepted input"),
+        };
+        let first = lab::Session {
+            generation: 3,
+            expires: 600,
+            active: None,
+            issued: 300,
+            binding: lab::digest(b"profile"),
+            identity: lab::digest(b"enrolled"),
+            receipt: lab::digest(b"first"),
+            anchored: true,
+        };
+        check_prior_use(&authority, &prior, None)?;
+        consume_prior(&authority, &prior, &first)?;
+        let reopened = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        check_prior_use(&reopened, &prior, Some(&first))?;
+        consume_prior(&reopened, &prior, &first)?;
+        let second = lab::Session {
+            generation: 4,
+            receipt: lab::digest(b"second"),
+            ..first
+        };
+        assert!(check_prior_use(&reopened, &prior, None).is_err());
+        assert!(check_prior_use(&reopened, &prior, Some(&second)).is_err());
+        assert!(consume_prior(&reopened, &prior, &second).is_err());
+        Ok(())
+    }
 }

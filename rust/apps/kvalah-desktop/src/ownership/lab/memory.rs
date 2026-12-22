@@ -33,11 +33,17 @@ pub(crate) enum LabRole {
 fn allows(scope: &str, role: LabRole) -> bool {
     match scope {
         "mt01-cache" => matches!(role, LabRole::Preflight | LabRole::Read | LabRole::Write),
-        "mt01-fragment" | "mt01-short-read" | "mt01-campaign-read" => {
+        "mt01-fragment"
+        | "mt01-short-read"
+        | "mt01-campaign-read"
+        | "mt01-cache-qualification-read-v1" => {
             matches!(role, LabRole::Preflight | LabRole::Read)
         }
         "mt01-score-local" => matches!(role, LabRole::Preflight | LabRole::Score),
-        "mt01-score-short" | "mt01-score-short-four" | "mt01-score-four" => {
+        "mt01-score-short"
+        | "mt01-score-short-four"
+        | "mt01-score-short-cache-v1"
+        | "mt01-score-four" => {
             matches!(role, LabRole::Preflight | LabRole::Score | LabRole::Read)
         }
         "mt01-score-three" | "mt01-score-phone" | "mt01-score-drop" => true,
@@ -122,7 +128,10 @@ fn anchored_scope(scope: &str) -> bool {
     scope.starts_with("mt01-score-")
         || matches!(
             scope,
-            "mt01-fragment" | "mt01-short-read" | "mt01-campaign-read"
+            "mt01-fragment"
+                | "mt01-short-read"
+                | "mt01-campaign-read"
+                | "mt01-cache-qualification-read-v1"
         )
 }
 
@@ -133,8 +142,10 @@ fn requires_host_grant(scope: &str) -> bool {
             | "mt01-short-read"
             | "mt01-score-short"
             | "mt01-score-short-four"
+            | "mt01-score-short-cache-v1"
             | "mt01-score-four"
             | "mt01-campaign-read"
+            | "mt01-cache-qualification-read-v1"
     )
 }
 

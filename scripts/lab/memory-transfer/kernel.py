@@ -18,6 +18,7 @@ IDS = [362, 425, 356, 422]
 PROTECTED_INPUTS = {
     "score-short": ("2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5", [0]),
     "score-short-four": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
+    "score-short-cache-v1": ("0adb8c76a8584697107ac5fc2e0dfb03c006166ef88eb58f3d7add1682357a4f", [1, 2, 3]),
     "score-four": ("bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2de324beef1f1", range(128)),
 }
 LIVE = {"score-local", "score-three", "score-phone", "score-drop", *PROTECTED_INPUTS}

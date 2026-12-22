@@ -1,7 +1,7 @@
 //! Assemble authorized pages inside the no-capability broker process.
 use crate::{
-    CampaignReads, LEN, ReadGrant, bad, campaign, check, deny_files, hash, head, hex, parse_id,
-    read_limited,
+    CampaignReads, LEN, QualificationReads, ReadGrant, bad, campaign, check, deny_files, hash,
+    head, hex, parse_id, read_limited,
     short_pages::{Plan, Role, Selection},
     signed, verify_fragment_read,
 };
@@ -118,12 +118,22 @@ fn certified_reads(
             && report.bytes == objects.len() * LEN,
     )?;
     if let Some(cache) = campaign_cache {
-        let grant = ReadGrant::Campaign(CampaignReads {
-            run: expected.run.clone(),
-            role,
-            cache,
-            reads: objects.clone(),
-        });
+        let grant = if plan.selection.is_campaign() {
+            ReadGrant::Campaign(CampaignReads {
+                run: expected.run.clone(),
+                role,
+                cache,
+                reads: objects.clone(),
+            })
+        } else {
+            ReadGrant::Qualification(QualificationReads {
+                run: expected.run.clone(),
+                role,
+                cache_qualification: 1,
+                reads: objects.clone(),
+            })
+        };
+        grant.validate()?;
         check(report.objects.is_none() && report.object == grant.subject()?)?;
     } else {
         check(report.objects.as_deref() == Some(objects.as_slice()))?;
@@ -159,7 +169,8 @@ fn certified_reads(
                 && ack["status"] == 1,
         )?;
         check(if op == "G" {
-            matches!(ack["body"].as_str(), Some("stored" | "existing"))
+            ack["body"] == "stored"
+                || (plan.selection != Selection::ScoreShortCacheV1 && ack["body"] == "existing")
         } else {
             ack["body"] == "none" && ack["tls"] == json!([report.rx, report.tx])
         })?;
@@ -197,7 +208,10 @@ fn atomic_part(path: PathBuf, data: &[u8]) -> io::Result<()> {
 pub(crate) fn assemble_short() -> io::Result<()> {
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
-    check(request.selection.is_campaign() == request.campaign_cache.is_some())?;
+    let capacity = request
+        .campaign_cache
+        .map_or(0, |cache| u32::from(u16::from(cache)));
+    check(request.selection.cache(capacity)? == request.campaign_cache)?;
     check(request.selection.is_campaign() || raw.len() <= 64 * 1024)?;
     let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
     check(generation != 0 && generation.to_string() == request.generation)?;

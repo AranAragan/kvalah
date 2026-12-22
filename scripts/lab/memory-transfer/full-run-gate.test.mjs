@@ -7,6 +7,7 @@ import {spawnSync} from "node:child_process";
 import test from "node:test";
 import {fileURLToPath} from "node:url";
 import {assessFullReadiness, checkReadiness, expectedJobNames, requireFullRun, requiresFullGate, sources} from "./full-run-gate.mjs";
+import {approvalPayload, checkApproval, inspectEvidence} from "./evidence-intake.mjs";
 import {generation, peerRoles, sessionScope} from "./session-readiness.mjs";
 import {begin, readGrantProof} from "./stream.mjs";
 
@@ -139,7 +140,7 @@ function fixture(t, desktopPath) {
   const bodyDigest = hash(page);
   function transcript(role) {
     const id = ids[role];
-    const binding = Buffer.alloc(32,3);
+    const binding = Buffer.alloc(32,peerRoles.indexOf(role)+3);
     const row = (seq,op,object) => {
       const number = Buffer.alloc(4);
       number.writeUInt32BE(seq);
@@ -195,7 +196,8 @@ function fixture(t, desktopPath) {
   for (const [name, value] of Object.entries(staticFiles)) {
     files[name] = file(name+".json",name==="protocol" && protocolPath ? readFileSync(protocol) : json(value));
   }
-  const index = file("INDEX.json",json({schema:2, ...scope,files}));
+  const {commit,tree,desktop,helper:helperPin}=scope;
+  const index = file("INDEX.json",json({schema:2,commit,tree,desktop,helper:helperPin,files}));
   const route = {app:helper,client_sha256:current.helper,full_run_evidence_sha256:index,
     planned_wire_bytes:current.peerBudgets,
     ...Object.fromEntries(peerRoles.map(role=>[role,{pin:ids[role].pin}]))};
@@ -229,6 +231,65 @@ test("readiness predicates accept a complete fixture and reject each omitted sou
     delete missing[name];
     assert.deepEqual(checkReadiness(missing,current),[name]);
   }
+});
+
+test("offline intake enumerates every missing source and cannot grant execution", t => {
+  const {profile,current} = fixture(t);
+  const empty = join(profile,"empty");
+  mkdirSync(empty);
+  const result = inspectEvidence(empty,current,profile);
+  const missing = result.problems.filter(entry => entry.reason === "missing").map(entry => entry.item);
+  assert.deepEqual(new Set(missing),new Set(["index",...sources,...peerRoles,"verifier"]));
+  assert.equal(result.FULL_RUN_ALLOWED,false);
+  assert.equal(result.approval_verified,false);
+});
+
+test("the independent verifier binds exact payload bytes and build scope", () => {
+  const independent = ephemeralIdentity();
+  const untrusted = ephemeralIdentity();
+  const payload = approvalPayload(sum("a"),run);
+  const signed = (document,signer = independent) => {
+    const bytes = json(document);
+    return {leaf:signer.der.toString("base64"),payload:bytes.toString("base64"),
+      signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/1\0"),bytes]))
+        .toString("base64")};
+  };
+  const valid = signed(payload);
+  const check = (seal = valid, der = independent.der, pin = independent.pin) =>
+    checkApproval(json(seal),der,pin,payload);
+  check();
+  assert.throws(() => check(signed(payload,untrusted)),/untrusted signer/);
+  assert.throws(() => check(valid,untrusted.der),/untrusted verifier/);
+  assert.throws(() => check(signed({...payload,desktop:sum("0")})),/approval scope/);
+  assert.throws(() => check({...valid,payload:json({...payload,index:sum("0")}).toString("base64")}),
+    /approval signature/);
+});
+
+test("local static inputs are bound to signed reads and exact build anchors", {
+  skip:!process.env.MT01_TEST_PROTOCOL,
+}, t => {
+  const {profile,current,staticFiles,evidence,index} = fixture(t);
+  const anchors = {...current, apk:staticFiles.build.android_apk,
+    androidNative:staticFiles.build.android_native,cargoLock:staticFiles.build.cargo_lock,peerBinaries};
+  const signer = ephemeralIdentity();
+  writeFileSync(join(profile,"mt013-evidence-verifier.der"),signer.der);
+  const bytes = json(approvalPayload(index,anchors));
+  writeFileSync(join(profile,`mt013-evidence-approval-${index}.json`),json({
+    leaf:signer.der.toString("base64"),payload:bytes.toString("base64"),
+    signature:signer.sign(Buffer.concat([Buffer.from("KVALAH/MT013/approved-evidence/1\0"),bytes]))
+      .toString("base64"),
+  }));
+  const check = (run=anchors) => inspectEvidence(evidence,run,profile,signer.pin);
+  assert.deepEqual(check().problems,[]);
+  assert.equal(check().approval_verified,true);
+  assert.equal(check().FULL_RUN_ALLOWED,false);
+  assert.equal(check({...anchors,apk:sum("0")}).approval_verified,false);
+  const path = join(evidence,"s21.ndjson");
+  const old = readFileSync(path);
+  writeFileSync(path,Buffer.concat([old,Buffer.from("\n")]));
+  const changed = check();
+  assert.equal(changed.approval_verified,false);
+  assert.ok(changed.problems.some(row=>row.item==="s21" && row.reason==="index digest"));
 });
 
 test("every enrolled peer requires its own isolated read helper", t => {

@@ -8,7 +8,7 @@ mod fragment;
 mod identity;
 #[cfg(windows)]
 mod short_broker;
-pub use fragment::{CampaignReads, ReadGrant, ReadSequence, SingleFragment};
+pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};
 #[cfg(windows)]
 pub use short_broker::{
     BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, SHORT_PROOF_LIMIT, verify_page_proof,
@@ -751,7 +751,9 @@ pub fn cli() -> io::Result<()> {
     let context = parse_id(root)?;
     let me = Identity::load(false)?;
     let worker = match mode.as_str() {
-        "serve" | "serve-campaign" | "serve-short-read" if cfg!(target_os = "android") => {
+        "serve" | "serve-campaign" | "serve-short-read" | "serve-cache-qualification"
+            if cfg!(target_os = "android") =>
+        {
             Some(peer.parse::<Ipv4Addr>().map_err(|_| bad())?)
         }
         "pull" if !cfg!(target_os = "android") && peer == "-" => None,
@@ -805,6 +807,16 @@ pub fn cli() -> io::Result<()> {
         } else if mode == "serve-short-read" {
             let raw = read_limited(Path::new("mt013-short-reads.json"), 2048)?;
             let grant = fragment::phone_short_grant(&raw, maximum)?;
+            Some((grant, Instant::now() + Duration::from_secs(900)))
+        } else if mode == "serve-cache-qualification" {
+            let raw = read_limited(Path::new("mt013-cache-qualification.json"), 2048)?;
+            let grant = fragment::phone_cache_qualification(&raw, maximum)?;
+            let mut used = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(format!("mt013-cache-qualification-used-{}", grant.run()))?;
+            used.write_all(grant.subject()?.as_bytes())?;
+            used.sync_all()?;
             Some((grant, Instant::now() + Duration::from_secs(900)))
         } else {
             None

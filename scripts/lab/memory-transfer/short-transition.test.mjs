@@ -84,3 +84,29 @@ test("a prepared short portion keeps the full-run denial", () => {
   assert.equal(assessPortion({...base, receipt_fresh: false}).reason, "stale");
   assert.equal(assessPortion({...base, identity_proven: false}).reason, "identity");
 });
+
+test("only the separate cache qualification accepts 512 rows of cache and a fresh predecessor", () => {
+  const mode = "score-short-cache-v1";
+  const scenario = {
+    mode, rows: 3, runs: 1, ordered: true, isolation_proven: true, verified_cache_rows: 512,
+    separate_quota: true, generation: "18446744073709551615", previous_generation: "7",
+    identity_proven: true, receipt_fresh: true,
+  };
+  assert.equal(assessPortion(scenario).reason, "prepared");
+  assert.equal(assessPortion(scenario).full_run_allowed, false);
+  for (const rows of [0, 1, 2, 4, 63, 64, 127, 128, 2 ** 64]) {
+    assert.equal(assessPortion({...scenario, rows}).portion_prepared, false);
+  }
+  for (const previous_generation of [null, 7, scenario.generation, "18446744073709551616"]) {
+    assert.equal(assessPortion({...scenario, previous_generation}).reason, "generation");
+  }
+  assert.equal(assessPortion({...scenario, mode: "score-short-four"}).reason, "cache");
+  assert.equal(assessPortion({...scenario, verified_cache_rows: 0}).reason, "cache");
+  const receipt = {format:"kvalah.mt013.cache-qualification-accepted/1",
+    generation:scenario.generation,row_count:3,sha256:"ab".repeat(32),
+    replayed:true,gpu_dispatched:false,network_opened:false};
+  assertAcceptedShort(receipt, scenario.generation, 3, mode);
+  assert.throws(() => assertAcceptedShort(receipt, scenario.generation, 3, "score-short-four"), /unconfirmed/);
+  assert.throws(() => assertAcceptedShort({...receipt,format:"kvalah.mt012.short-accepted/1"},
+    scenario.generation, 3, mode), /unconfirmed/);
+});

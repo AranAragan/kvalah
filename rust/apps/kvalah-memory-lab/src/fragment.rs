@@ -31,11 +31,21 @@ pub struct CampaignReads {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualificationReads {
+    pub run: String,
+    pub role: Role,
+    pub cache_qualification: u8,
+    pub reads: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ReadGrant {
     Single(SingleFragment),
     Short(ReadSequence),
     Campaign(CampaignReads),
+    Qualification(QualificationReads),
 }
 
 impl ReadGrant {
@@ -44,6 +54,7 @@ impl ReadGrant {
             Self::Single(grant) => &grant.run,
             Self::Short(grant) => &grant.run,
             Self::Campaign(grant) => &grant.run,
+            Self::Qualification(grant) => &grant.run,
         }
     }
 
@@ -52,6 +63,7 @@ impl ReadGrant {
             Self::Single(grant) => std::slice::from_ref(&grant.object),
             Self::Short(grant) => &grant.reads,
             Self::Campaign(grant) => &grant.reads,
+            Self::Qualification(grant) => &grant.reads,
         }
     }
 
@@ -59,6 +71,14 @@ impl ReadGrant {
         check(self.run().len() == 16 && self.run().bytes().all(|b| b.is_ascii_hexdigit()))?;
         match self {
             Self::Campaign(grant) => campaign::check_reads(grant.role, grant.cache, &grant.reads)?,
+            Self::Qualification(grant) => {
+                check(
+                    grant.cache_qualification == 1
+                        && self.run().bytes().all(|b| !b.is_ascii_uppercase())
+                        && self.run() != "0000000000000000",
+                )?;
+                campaign::check_qualification_reads(grant.role, &grant.reads)?;
+            }
             _ => check((1..=15).contains(&self.reads().len()))?,
         }
         for object in self.reads() {
@@ -74,7 +94,15 @@ impl ReadGrant {
     pub fn subject(&self) -> std::io::Result<String> {
         match self {
             Self::Single(grant) => Ok(grant.object.clone()),
-            Self::Short(_) | Self::Campaign(_) => Ok(hex(&hash(&serde_json::to_vec(self)?))),
+            _ => Ok(hex(&hash(&serde_json::to_vec(self)?))),
+        }
+    }
+
+    pub fn planned_role(&self) -> Option<Role> {
+        match self {
+            Self::Campaign(grant) => Some(grant.role),
+            Self::Qualification(grant) => Some(grant.role),
+            _ => None,
         }
     }
 
@@ -98,6 +126,79 @@ pub(super) fn phone_short_grant(raw: &[u8], limit: u64) -> std::io::Result<ReadG
     let plan = ReadGrant::Short(grant);
     plan.validate()?;
     Ok(plan)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn phone_cache_qualification(raw: &[u8], limit: u64) -> std::io::Result<ReadGrant> {
+    check(limit == super::planned_wire_window(13)?)?;
+    let grant: QualificationReads = serde_json::from_slice(raw)?;
+    check(grant.role == Role::S21)?;
+    let plan = ReadGrant::Qualification(grant);
+    plan.validate()?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn qualification_phone_grant_requires_the_pinned_misses_and_separate_wire_window() {
+    let Some(input) = std::env::var_os("KVALAH_MT013_S21_COLD_ASSET") else {
+        return;
+    };
+    let cold: Vec<String> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    campaign::check_reads(Role::S21, Cache::Cold, &cold).unwrap();
+    let mut unique = BTreeSet::new();
+    let mut grant = QualificationReads {
+        run: "0123456789abcdef".into(),
+        role: Role::S21,
+        cache_qualification: 1,
+        reads: cold[..15]
+            .iter()
+            .filter(|id| unique.insert(*id))
+            .cloned()
+            .collect(),
+    };
+    let limit = super::planned_wire_window(13).unwrap();
+    let raw = serde_json::to_vec(&grant).unwrap();
+    let permit = phone_cache_qualification(&raw, limit).unwrap();
+    assert_eq!(permit.reads().len(), 12);
+    assert!(phone_short_grant(&raw, super::planned_wire_window(16).unwrap()).is_err());
+    assert!(phone_cache_qualification(&raw, limit + 1).is_err());
+    assert!(permit.permits(12, b'X', [0; 32]).is_ok());
+    assert!(permit.permits(13, b'X', [0; 32]).is_err());
+    assert!(permit.permits(11, b'X', [0; 32]).is_err());
+    assert!(
+        permit
+            .permits(0, b'P', parse_id(&grant.reads[0]).unwrap())
+            .is_err()
+    );
+    for modification in [
+        {
+            let mut g = grant.clone();
+            g.role = Role::Mac;
+            g
+        },
+        {
+            let mut g = grant.clone();
+            g.cache_qualification = 0;
+            g
+        },
+        {
+            let mut g = grant.clone();
+            g.run = "0000000000000000".into();
+            g
+        },
+        {
+            let mut g = grant.clone();
+            g.reads.push(cold[0].clone());
+            g
+        },
+    ] {
+        assert!(
+            phone_cache_qualification(&serde_json::to_vec(&modification).unwrap(), limit).is_err()
+        );
+    }
+    grant.reads.swap(0, 1);
+    assert!(phone_cache_qualification(&serde_json::to_vec(&grant).unwrap(), limit).is_err());
 }
 
 #[cfg(test)]

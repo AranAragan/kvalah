@@ -59,6 +59,9 @@ public final class Lab extends Activity {
     private static final String CAMPAIGN_START = "lab.kvalah.mt01.CAMPAIGN_START";
     private static final String USB = "lab.kvalah.mt01.USB";
     private static final String SHORT = "lab.kvalah.mt01.SHORT_READ";
+    private static final String CACHE_QUALIFICATION = "lab.kvalah.mt01.CACHE_QUALIFICATION_V1";
+    private static final String SHORT_GRANT = "mt013-short-reads.json";
+    private static final String QUALIFICATION_GRANT = "mt013-cache-qualification.json";
     private static final String READY = "Автозапуск выключен";
     // Main looper only. No intent, saved state or previous service can arm this.
     private static final Series series = new Series();
@@ -73,6 +76,7 @@ public final class Lab extends Activity {
     private Button start;
     private Button quota;
     private Button allowSeries;
+    private Button allowQualification;
     private TextView seriesState;
     private TextView quotaMessage;
     private boolean identityReady;
@@ -85,8 +89,11 @@ public final class Lab extends Activity {
             start.setEnabled(identityReady && idle && !armed);
             quota.setEnabled(identityReady && idle && !armed);
             allowSeries.setEnabled(identityReady && idle && !armed && proposal == null);
-            seriesState.setText(armed ? "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
-                    + " · полных " + (16 - series.campaigns) + " · осталось "
+            allowQualification.setEnabled(allowSeries.isEnabled());
+            String slots = series.qualificationOnly ? "Проверка кэша · запусков " + (series.shortUsed ? 0 : 1)
+                    : "Разрешено MSI · коротких запусков " + (series.shortUsed ? 0 : 1)
+                            + " · полных " + (16 - series.campaigns);
+            seriesState.setText(armed ? slots + " · осталось "
                     + ((series.deadline - SystemClock.elapsedRealtime() + 59999) / 60000) + " мин."
                     : READY);
             quotaMessage.setText(quotaStatus);
@@ -166,8 +173,13 @@ public final class Lab extends Activity {
         String pending;
         int campaigns;
         boolean shortUsed;
+        boolean qualificationOnly;
 
         void arm(long elapsed, long wall) {
+            arm(elapsed,wall,false);
+        }
+
+        void arm(long elapsed, long wall, boolean qualification) {
             if (live(elapsed,wall) || pending != null) throw new IllegalStateException();
             runs.clear();
             scopes.clear();
@@ -175,6 +187,7 @@ public final class Lab extends Activity {
             wallEnd = Math.addExact(wall,WINDOW_MS);
             shortUsed = false;
             campaigns = 0;
+            qualificationOnly = qualification;
         }
 
         void revoke() {
@@ -192,8 +205,13 @@ public final class Lab extends Activity {
         }
 
         boolean take(String run, String scope, long expires, long elapsed, long wall) {
+            return take(run,scope,expires,elapsed,wall,false);
+        }
+
+        boolean take(String run, String scope, long expires, long elapsed, long wall, boolean qualification) {
             if (!live(elapsed,wall) || pending != null || run == null
-                    || !run.matches("[0-9a-f]{16}") || runs.contains(run)) return false;
+                    || !run.matches("[0-9a-f]{16}") || runs.contains(run)
+                    || qualificationOnly != qualification || (qualification && scope != null)) return false;
             if (scope == null) {
                 if (shortUsed || expires != 0 || deadline - elapsed < 900_000 || wallEnd - wall < 900_000)
                     return false;
@@ -211,7 +229,12 @@ public final class Lab extends Activity {
         }
 
         boolean accept(String run, long elapsed, long wall) {
-            if (!live(elapsed,wall) || pending == null || !pending.equals(run)) return false;
+            return accept(run,elapsed,wall,false);
+        }
+
+        boolean accept(String run, long elapsed, long wall, boolean qualification) {
+            if (!live(elapsed,wall) || pending == null || !pending.equals(run)
+                    || qualificationOnly != qualification) return false;
             pending = null;
             return true;
         }
@@ -224,21 +247,25 @@ public final class Lab extends Activity {
                 && !keys.isKeyguardLocked() && !keys.isDeviceLocked();
     }
 
-    private void localSeriesConsent() {
+    private void localSeriesConsent(boolean qualification) {
         if (running || !identityReady || proposal != null || !unlocked(this)) return;
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Разрешить запуск с MSI?")
-                .setMessage("Только для этой лаборатории на 4 часа или до остановки приложения. "
+                .setTitle(qualification ? "Разрешить проверку кэша с MSI?" : "Разрешить запуск с MSI?")
+                .setMessage((qualification
+                        ? "Один лабораторный сеанс проверки кэша на 12 чтений. "
+                          + "Разрешение действует до 4 часов или до остановки приложения. "
+                          + "Сеанс длится до 15 минут. Для старта телефон должен быть разблокирован."
+                        : "Только для этой лаборатории на 4 часа или до остановки приложения. "
                         + "Разрешить один короткий сеанс на 15 чтений и до 16 сеансов MT01.3 "
                         + "с отдельной подписью MSI. До 15 минут каждый. Только чтение, без загрузки "
                         + "новых фрагментов. Запуск возможен при разблокированном экране. "
-                        + "Кнопка «Остановить» отзывает всю серию.\n\nMSI\n" + Enrollment.PIN)
+                        + "Кнопка «Остановить» отзывает всю серию.") + "\n\nMSI\n" + Enrollment.PIN)
                 .setNegativeButton("Отмена",null)
-                .setPositiveButton("Разрешить серию",(d, which) -> {
+                .setPositiveButton(qualification ? "Разрешить проверку" : "Разрешить серию",(d, which) -> {
                     long now = SystemClock.elapsedRealtime(), wall = System.currentTimeMillis();
                     if (!running && identityReady && proposal == null && unlocked(this)
                             && !series.live(now,wall)) {
-                        series.arm(now,wall);
+                        series.arm(now,wall,qualification);
                         status = "Ожидание задания MSI";
                     }
                 }).create();
@@ -262,10 +289,10 @@ public final class Lab extends Activity {
                 else if (activeRun != null && activeRun.equals(run) && running && readiness != null)
                     setResult(0,"ready_" + readiness,null);
                 else setResult(0,(running || series.pending != null ? "busy_" :
-                        armed ? "armed_" : "consent_") + phonePin,null);
+                        armed ? (series.qualificationOnly ? "qualarmed_" : "armed_") : "consent_") + phonePin,null);
                 return;
             }
-            if ("start".equals(op) && armed && running && readiness != null
+            if ("start".equals(op) && armed && !series.qualificationOnly && running && readiness != null
                     && activeRun != null && activeRun.equals(run)) {
                 String token = intent.getStringExtra("mt013_start");
                 if (token == null || token.isEmpty() || token.length() > 11_000) return;
@@ -276,12 +303,14 @@ public final class Lab extends Activity {
             }
             if (!identityReady || !armed || running || proposal != null) return;
             try {
-                boolean small = "short".equals(op);
+                boolean qualification = "qualify-cache".equals(op);
+                boolean small = qualification || "short".equals(op);
                 if (!small && !"prepare".equals(op)) return;
                 CampaignRequest request = small ? null : new CampaignRequest(intent);
-                Intent service = new Intent(Lab.this,SessionService.class).setAction(small ? SHORT : CAMPAIGN);
+                Intent service = new Intent(Lab.this,SessionService.class)
+                        .setAction(qualification ? CACHE_QUALIFICATION : small ? SHORT : CAMPAIGN);
                 if (request != null) request.into(service);
-                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall)) return;
+                if (!series.take(run,small ? null : request.scope,small ? 0 : request.expires,now,wall,qualification)) return;
                 service.putExtra("usb_run",run);
                 startForegroundService(service);
                 setResult(0,"submitted",null);
@@ -379,8 +408,14 @@ public final class Lab extends Activity {
         allowSeries.setText("Автозапуск с MSI · 4 часа");
         allowSeries.setEnabled(false);
         allowSeries.setFilterTouchesWhenObscured(true);
-        allowSeries.setOnClickListener(v -> localSeriesConsent());
+        allowSeries.setOnClickListener(v -> localSeriesConsent(false));
         box.addView(allowSeries);
+        allowQualification = new Button(this);
+        allowQualification.setText("Автозапуск с MSI · одна проверка кэша");
+        allowQualification.setEnabled(false);
+        allowQualification.setFilterTouchesWhenObscured(true);
+        allowQualification.setOnClickListener(v -> localSeriesConsent(true));
+        box.addView(allowQualification);
         seriesState = line(box,READY,14);
         message = line(box, READY, 16);
         quotaMessage = line(box, "", 14);
@@ -648,6 +683,7 @@ public final class Lab extends Activity {
         private boolean readyForStart;
         private boolean transferStarted;
         private boolean shortRead;
+        private boolean cacheQualification;
 
         private String allowed(boolean initial) throws IOException {
             Network actual = connection.getActiveNetwork();
@@ -816,7 +852,9 @@ public final class Lab extends Activity {
             Process process = null;
             try {
                 if (closing) return;
-                process = child(this, shortRead ? "serve-short-read" : campaign == null ? "serve" : "serve-campaign", local + ":45891",
+                String mode = cacheQualification ? "serve-cache-qualification"
+                        : shortRead ? "serve-short-read" : campaign == null ? "serve" : "serve-campaign";
+                process = child(this, mode, local + ":45891",
                         Enrollment.PEER, Enrollment.PIN, Enrollment.CONTEXT, Long.toString(reservation));
                 endpoint = process;
                 if (closing) {
@@ -864,10 +902,18 @@ public final class Lab extends Activity {
                     "mt013-reads-0.json"),48*1024),StandardCharsets.UTF_8));
             if (cold.length() != 449) throw new IOException("short_reads");
             JSONArray reads = new JSONArray();
-            for (int i=0; i<15; ++i) reads.put(cold.getString(i));
-            byte[] raw = new JSONObject().put("run",run).put("reads",reads)
-                    .toString().getBytes(StandardCharsets.UTF_8);
-            writePrivate(this,"mt013-short-reads.json",raw);
+            if (cacheQualification) {
+                java.util.Set<String> unique = new java.util.LinkedHashSet<>();
+                for (int i=0; i<15; ++i) unique.add(cold.getString(i));
+                if (unique.size() != 12) throw new IOException("qualification_reads");
+                for (String id: unique) reads.put(id);
+            } else {
+                for (int i=0; i<15; ++i) reads.put(cold.getString(i));
+            }
+            JSONObject grant = new JSONObject().put("run",run).put("reads",reads);
+            if (cacheQualification) grant.put("role","s21").put("cache_qualification",1);
+            byte[] raw = grant.toString().getBytes(StandardCharsets.UTF_8);
+            writePrivate(this,cacheQualification ? QUALIFICATION_GRANT : SHORT_GRANT,raw);
         }
 
         private void armCampaign(CampaignRequest request) throws Exception {
@@ -995,8 +1041,8 @@ public final class Lab extends Activity {
             status = clean ? "Завершено\n" + last : "Остановлено, код " + exit
                     + (stopReason.isEmpty() ? "" : " · " + stopReason);
             record(clean ? "terminal" : "stopped", exit);
-            if (!clean || (series.shortUsed && series.campaigns == 16)) series.revoke();
-            if (shortRead) new AtomicFile(new File(store(this),"mt013-short-reads.json")).delete();
+            if (!clean || cacheQualification || (series.shortUsed && series.campaigns == 16)) series.revoke();
+            if (shortRead) new AtomicFile(new File(store(this),cacheQualification ? QUALIFICATION_GRANT : SHORT_GRANT)).delete();
             readiness = null;
             activeRun = null;
             if (campaign != null) {
@@ -1025,15 +1071,17 @@ public final class Lab extends Activity {
                 if (running) requestStop("local_stop"); else stopSelf(id);
                 return START_NOT_STICKY;
             }
-            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action) && !SHORT.equals(action)) {
+            if (!START.equals(action) && !START_QUOTA.equals(action) && !CAMPAIGN.equals(action)
+                    && !SHORT.equals(action) && !CACHE_QUALIFICATION.equals(action)) {
                 if (!running) stopSelf(id);
                 return START_NOT_STICKY;
             }
             if (running) return START_NOT_STICKY;
-            shortRead = SHORT.equals(action);
+            cacheQualification = CACHE_QUALIFICATION.equals(action);
+            shortRead = cacheQualification || SHORT.equals(action);
             if (shortRead || usbRun != null) {
                 if ((!shortRead && !CAMPAIGN.equals(action)) || !unlocked(this)
-                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis())) {
+                        || !series.accept(usbRun,SystemClock.elapsedRealtime(),System.currentTimeMillis(),cacheQualification)) {
                     series.revoke();
                     stopSelf(id);
                     return START_NOT_STICKY;
@@ -1080,7 +1128,9 @@ public final class Lab extends Activity {
                 if (shortRead) prepareShort(usbRun);
                 if (!connection.bindProcessToNetwork(wifi)) throw new IOException("wifi_binding");
                 try {
-                    reservation = shortRead ? traffic.reserve(false,(1L << 20) + 16L * 6656) : traffic.reserve(qa);
+                    reservation = shortRead
+                            ? traffic.reserve(false,(1L << 20) + (cacheQualification ? 13L : 16L) * 6656)
+                            : traffic.reserve(qa);
                 } catch (IOException denied) {
                     throw new IOException("traffic_quota".equals(denied.getMessage())
                             ? "traffic_quota" : "traffic_budget", denied);

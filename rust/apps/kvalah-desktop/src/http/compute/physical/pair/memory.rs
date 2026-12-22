@@ -18,6 +18,7 @@ const FROZEN_ROWS: &str = "bbeefd6e3b5ea8522633db74af125df21a22221143e085db98a2d
 const BANK: &str = "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa7681";
 const SHORT: &str = "score-short";
 const SHORT_FOUR: &str = "score-short-four";
+const SHORT_CACHE: &str = "score-short-cache-v1";
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
 const LAUNCH: &str = include_str!(concat!(
@@ -72,7 +73,7 @@ impl Packet {
                 | "score-drop",
                 128,
             ) => (FROZEN_ROWS, RECIPIENT),
-            (SHORT, 1) | (SHORT_FOUR, 3) => (
+            (SHORT, 1) | (SHORT_FOUR | SHORT_CACHE, 3) => (
                 kvalah_memory_lab::short_pages::Selection::parse(&self.mode, self.n)?.input(),
                 RECIPIENT,
             ),
@@ -108,7 +109,7 @@ impl Packet {
     }
 
     fn needs_isolated_launcher(&self) -> bool {
-        matches!(self.mode.as_str(), SHORT | SHORT_FOUR)
+        matches!(self.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE)
             || (self.mode.starts_with("score-") && self.n >= 128)
     }
 }
@@ -259,7 +260,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-result"
         )
     );
-    let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR);
+    let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE);
     let campaign_mode = plan.packet.mode == "score-four" && plan.short_source.is_some();
     let campaign_command = matches!(
         mode.to_str(),
@@ -276,7 +277,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     );
     let protected = short_command || campaign_command;
     check((short_mode || campaign_mode) == plan.short_source.is_some())?;
-    check((plan.packet.mode == SHORT_FOUR) == plan.short_prior.is_some())?;
+    check(
+        matches!(plan.packet.mode.as_str(), SHORT_FOUR | SHORT_CACHE) == plan.short_prior.is_some(),
+    )?;
     check((!short_command || short_mode) && (!campaign_command || campaign_mode))?;
     check(plan.excluded.len() == if protected || campaign_mode { 4 } else { 3 })?;
     check(
@@ -312,6 +315,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                         | "score-drop"
                         | SHORT
                         | SHORT_FOUR
+                        | SHORT_CACHE
                 )
                 && lab::digest(&configured) == *route,
         )?;
@@ -792,7 +796,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 &plan,
                 &mut guard,
                 (cpu, traffic),
-                (&generation, deadline, short_probe),
+                (&session, deadline, short_probe),
             )?;
         }
         if transfer_only {

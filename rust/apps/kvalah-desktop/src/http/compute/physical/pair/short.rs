@@ -163,7 +163,10 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         route.seed_policy == "already_placed",
         "protected seed policy",
     )?;
-    let (campaign_cache, catalog) = if selection.is_campaign() {
+    let cache = selection
+        .cache(route.verified_cache_rows)
+        .map_err(|_| io::Error::other("short cache policy"))?;
+    let catalog = if selection.is_campaign() {
         ensure(
             route
                 .full_run_evidence_sha256
@@ -171,20 +174,17 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
                 .is_some_and(|pin| kvalah_transport::parse_certificate_pin(pin).is_ok()),
             "campaign evidence index pin is missing",
         )?;
-        let cache = campaign::Cache::try_from(
-            u16::try_from(route.verified_cache_rows).map_err(|_| invalid())?,
-        )?;
         let catalog = dir
             .read(campaign::CATALOG_FILE, 64 * 1024)
             .map_err(io::Error::other)?
             .ok_or_else(invalid)?;
-        (Some(cache), Some(catalog))
+        Some(catalog)
     } else {
         ensure(
-            route.verified_cache_rows == 0 && route.full_run_evidence_sha256.is_none(),
+            route.full_run_evidence_sha256.is_none(),
             "short cache policy",
         )?;
-        (None, None)
+        None
     };
     let desktop = fragment::digest_file(&std::env::current_exe()?)?;
     ensure(route.desktop == desktop, "short route Desktop SHA changed")?;
@@ -234,13 +234,18 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
             Role::Mac | Role::S21 => config.endpoint.port() == 45891,
             Role::Msi => false,
         };
-        let scheduled = match (campaign_cache, &config.fragment) {
-            (Some(cache), ReadGrant::Campaign(grant))
+        let scheduled = match (selection, cache, &config.fragment) {
+            (Selection::ScoreFour, Some(cache), ReadGrant::Campaign(grant))
                 if grant.cache == cache && grant.role == role =>
             {
                 grant.reads == campaign::schedule(&plan, role, cache)?.fetch
             }
-            (None, ReadGrant::Short(grant)) => grant.reads == plan.reads(role),
+            (Selection::ScoreShortCacheV1, Some(cache), ReadGrant::Qualification(grant))
+                if grant.role == role =>
+            {
+                grant.reads == campaign::schedule(&plan, role, cache)?.fetch
+            }
+            (_, None, ReadGrant::Short(grant)) => grant.reads == plan.reads(role),
             _ => false,
         };
         ensure(
@@ -285,7 +290,7 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
         bank,
         route_pin,
         locals,
-        campaign_cache,
+        campaign_cache: cache,
         catalog,
     })
 }
@@ -293,7 +298,7 @@ pub(super) fn prepare(path: &Path, dir: &Directory, recipe: &Spec) -> io::Result
 impl Admission {
     pub(super) fn campaign_proof(&self) -> io::Result<Value> {
         ensure(
-            self.campaign_cache.is_some(),
+            self.plan.selection.is_campaign(),
             "not the frozen protected campaign",
         )?;
         Ok(
@@ -314,7 +319,7 @@ impl Admission {
     }
 
     fn proof_limit(&self) -> u64 {
-        if self.campaign_cache.is_some() {
+        if self.plan.selection.is_campaign() {
             CAMPAIGN_PROOF_LIMIT
         } else {
             MAX_PROOF
@@ -390,7 +395,49 @@ impl Admission {
             bodies.push(body);
         }
         self.plan.page_proof(bodies.iter().cloned())?;
+        if self.plan.selection == Selection::ScoreShortCacheV1 {
+            self.check_cache_qualification(pages, generation)?;
+        }
         Ok(bodies)
+    }
+
+    fn check_cache_qualification(&self, pages: &[Value], generation: &str) -> io::Result<()> {
+        let mut sessions = BTreeSet::new();
+        for (&role, peer) in &self.route.peers {
+            let schedule = campaign::schedule(&self.plan, role, campaign::Cache::Verified)?;
+            let mut binding = None;
+            for ((signed, expected), uses) in pages.iter().zip(&self.plan.pages).zip(schedule.uses)
+            {
+                let first_uses: BTreeMap<_, _> =
+                    expected.ordered_reads(role).into_iter().zip(uses).collect();
+                for position in signed["positions"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .filter(|position| position["role"] == role.name())
+                {
+                    let object = position["object"].as_str().ok_or_else(invalid)?;
+                    let planned = first_uses.get(object).ok_or_else(invalid)?;
+                    let read = &position["read"];
+                    let session = read["binding"].as_str().ok_or_else(invalid)?;
+                    kvalah_transport::parse_certificate_pin(session).map_err(|_| invalid())?;
+                    ensure(
+                        read["generation"] == generation
+                            && read["run"] == peer.fragment.run()
+                            && read["sequence"] == planned.sequence
+                            && read["cache_hit"] == planned.cache_hit
+                            && binding.is_none_or(|known| known == session),
+                        "cache hit does not cite its original read in this peer session",
+                    )?;
+                    binding = Some(session);
+                }
+            }
+            ensure(
+                sessions.insert(binding.ok_or_else(invalid)?),
+                "cache qualification shared a peer session",
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn reuse(
@@ -418,7 +465,7 @@ impl Admission {
         self.check_pages(&proof, generation, &recipe.packet.root)?;
         let actual_bind = read_regular(
             &recipe.packet.root.join("cuda-page-bind.json"),
-            if self.campaign_cache.is_some() {
+            if self.plan.selection.is_campaign() {
                 16 * 1024
             } else {
                 8192
@@ -537,9 +584,10 @@ pub(super) fn execute(
     recipe: &Spec,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
-    attempt: (&str, Instant, bool),
+    attempt: (&lab::Session, Instant, bool),
 ) -> io::Result<()> {
-    let (generation, deadline, probe) = attempt;
+    let (session, deadline, probe) = attempt;
+    let generation = &session.generation.to_string();
     let (cpu, available) = budget;
     let TransferPlan {
         authority,
@@ -552,6 +600,9 @@ pub(super) fn execute(
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let setup = (|| {
         lease.require_transfer_drain()?;
+        if let Some(prior) = recipe.short_prior.as_ref().filter(|_| !probe) {
+            receipt::consume_prior(&authority, prior, session)?;
+        }
         dir.create("short-network-consumed", generation.as_bytes())
             .map_err(io::Error::other)?;
         lease.start_meter()?;
@@ -789,7 +840,7 @@ fn assemble(
         let seal = read_regular(&directory.join("proof.json"), run.proof_limit())?;
         let proof = verify_page_proof(&run.broker_certificate, &seal)?;
         ensure(
-            if run.campaign_cache.is_some() {
+            if run.plan.selection.is_campaign() {
                 broker_evidence["pages"] == run.plan.pages.len()
                     && broker_evidence["generation"] == proof["generation"]
                     && broker_evidence["pid"] == proof["pid"]

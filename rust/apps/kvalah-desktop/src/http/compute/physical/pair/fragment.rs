@@ -78,10 +78,10 @@ impl Plan {
                     || (self.endpoint.port() == 47542
                         && match &self.fragment {
                             ReadGrant::Short(_) => true,
-                            ReadGrant::Campaign(grant) => {
-                                grant.role == kvalah_memory_lab::short_pages::Role::Rog
+                            _ => {
+                                self.fragment.planned_role()
+                                    == Some(kvalah_memory_lab::short_pages::Role::Rog)
                             }
-                            ReadGrant::Single(_) => false,
                         }))
                 && self.local_ip.is_private()
                 && self.local_ip != *self.endpoint.ip()
@@ -611,10 +611,10 @@ pub(super) fn supervise(
                 && witness.run == plan.fragment.run()
                 && witness.object == plan.fragment.subject()?
                 && match &plan.fragment {
-                    ReadGrant::Single(_) | ReadGrant::Campaign(_) => witness.objects.is_none(),
                     ReadGrant::Short(_) => {
                         witness.objects.as_deref() == Some(plan.fragment.reads())
                     }
+                    _ => witness.objects.is_none(),
                 }
                 && witness.generation == generation
                 && witness.protocol == CONTEXT

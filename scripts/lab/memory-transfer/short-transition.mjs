@@ -6,9 +6,9 @@ export const PAGE0 = "00e7ac728409662ce156f993926561321b4a190b2d4040db94cd2af1e9
 export const LAUNCHER_DENIAL = "isolated_distributed_launcher_unavailable";
 const ROLES = ["msi", "rog", "mac", "s21"];
 const hex64 = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordinal, record) {
+export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordinal, record, mode) {
   if (!(generation(consumedGeneration) && proof?.broker === true && proof.generation === consumedGeneration &&
-    Array.isArray(proof.pages) && proof.pages.length === rowCount &&
+    (!mode || proof.selection === mode) && Array.isArray(proof.pages) && proof.pages.length === rowCount &&
     (rowCount === 1 || rowCount === 3 || rowCount === 128 && proof.selection === "score-four") &&
     Number.isInteger(ordinal) && ordinal >= 0 && ordinal < rowCount)) {
     throw Error("verified short CUDA page usage");
@@ -27,8 +27,9 @@ export function assertVerifiedCudaUse(proof, consumedGeneration, rowCount, ordin
   }
 }
 
-export function assertAcceptedShort(receipt, expectedGeneration, rows) {
-  const expectedFormat = rows===128 ? "kvalah.mt013.campaign-accepted/1" : "kvalah.mt012.short-accepted/1";
+export function assertAcceptedShort(receipt, expectedGeneration, rows, mode) {
+  const expectedFormat = mode==="score-short-cache-v1" ? "kvalah.mt013.cache-qualification-accepted/1"
+    : rows===128 ? "kvalah.mt013.campaign-accepted/1" : "kvalah.mt012.short-accepted/1";
   if (!(generation(expectedGeneration) && receipt?.format === expectedFormat &&
     receipt.generation === expectedGeneration && receipt.row_count === rows &&
     hex64(receipt.sha256) && receipt.replayed === true &&
@@ -79,13 +80,14 @@ export function assessPortion(request) {
   const finish = reason => ({...decision, reason});
   if (request?.runs !== 1) return finish("series");
   if (!(Number.isSafeInteger(request.rows) && request.rows < 128)) return finish("full-run");
-  const expected = request.mode === "score-short" ? 1 : request.mode === "score-short-four" ? 3 : null;
+  const qualification = request.mode === "score-short-cache-v1";
+  const expected = request.mode === "score-short" ? 1 : request.mode === "score-short-four" || qualification ? 3 : null;
   if (expected !== request.rows) return finish("row-count");
   if (request.ordered !== true) return finish("unordered");
   if (request.isolation_proven !== true) return finish("isolation");
-  if (request.verified_cache_rows !== 0) return finish("cache");
+  if (request.verified_cache_rows !== (qualification ? 512 : 0)) return finish("cache");
   if (request.separate_quota !== true) return finish("quota");
-  if (!generation(request.generation) || (request.previous_generation != null &&
+  if (!generation(request.generation) || (qualification && request.previous_generation == null) || (request.previous_generation != null &&
       (!generation(request.previous_generation) || request.generation === request.previous_generation))) {
     return finish("generation");
   }

@@ -36,6 +36,7 @@ fn selection_of(proof: &Value) -> io::Result<Selection> {
     match proof["selection"].as_str() {
         Some("score-short") => Ok(Selection::ScoreShort),
         Some("score-short-four") => Ok(Selection::ScoreShortFour),
+        Some("score-short-cache-v1") => Ok(Selection::ScoreShortCacheV1),
         Some("score-four") => Ok(Selection::ScoreFour),
         _ => Err(bad()),
     }
@@ -581,27 +582,23 @@ pub fn assess_portion(request: &Portion) -> PortionDecision {
     if request.rows >= 128 {
         return portion(false, "full-run");
     }
-    let expected = match request.mode.as_str() {
-        "score-short" => Some(1),
-        "score-short-four" => Some(3),
-        _ => None,
-    };
-    if expected != Some(request.rows) {
+    let Ok(selection) = Selection::parse(&request.mode, request.rows) else {
         return portion(false, "row-count");
-    }
+    };
     if !request.ordered {
         return portion(false, "unordered");
     }
     if !request.isolation_proven {
         return portion(false, "isolation");
     }
-    if request.verified_cache_rows != 0 {
+    if selection.cache(request.verified_cache_rows).is_err() {
         return portion(false, "cache");
     }
     if !request.separate_quota {
         return portion(false, "quota");
     }
     if request.generation == 0
+        || (selection == Selection::ScoreShortCacheV1 && request.previous_generation.is_none())
         || request
             .previous_generation
             .is_some_and(|previous| previous == 0 || request.generation == previous)

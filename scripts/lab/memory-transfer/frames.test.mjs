@@ -46,7 +46,7 @@ controls.on("line", line => {
   if (op === "close") {
     writeFileSync(join(__dirname,"terminal"),input.generation,{flag:"wx"});
     if (!input.dropAcceptance) writeFileSync(join(__dirname,"fixture-accepted.json"),JSON.stringify({
-      format:"kvalah.mt012.short-accepted/1",generation:input.generation,row_count:3,
+      format:input.format,generation:input.generation,row_count:3,
       sha256:"ab".repeat(32),replayed:true,gpu_dispatched:false,network_opened:false
     }),{flag:"wx"});
   } else if (seq <= input.rows.length) {
@@ -65,7 +65,10 @@ function trial(t, {order = [0, 1, 2], ...options} = {}) {
   t.after(() => rmSync(profile, {recursive:true, force:true, maxRetries:3}));
   const route = '{"fixture":"route"}';
   const routePin = sha(route);
-  const config = JSON.stringify({packet:{mode:"score-short-four",n:3},route_sha256:routePin});
+  const mode = options.mode ?? "score-short-four";
+  const config = JSON.stringify({packet:{mode,n:3},route_sha256:routePin});
+  const format = options.format ?? (mode === "score-short-cache-v1" ?
+    "kvalah.mt013.cache-qualification-accepted/1" : "kvalah.mt012.short-accepted/1");
   const pages = [96, 7, 18].map((count,i)=>({
     i,source_index:i+1,row:sha("row"+i),row_digest:sha("page"+i),bytes:count*3072,
   }));
@@ -77,8 +80,9 @@ function trial(t, {order = [0, 1, 2], ...options} = {}) {
   });
   for(const [name,value] of Object.entries({
     "memory.json":config,"route.json":route,"package.json":'{"main":"fixture.cjs"}',"fixture.cjs":fixture,
-    "short-pages.json":JSON.stringify({broker:true,generation:options.proofGeneration??generation,pages}),
-    "fixture.json":JSON.stringify({generation,rows,badSignatureAt:options.badSignatureAt,
+    "short-pages.json":JSON.stringify({broker:true,generation:options.proofGeneration??generation,
+      selection:options.proofMode??mode,pages}),
+    "fixture.json":JSON.stringify({generation,format,rows,badSignatureAt:options.badSignatureAt,
       badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof,dropAcceptance:options.dropAcceptance}),
   })) writeFileSync(join(profile,name),value);
   const invoke = () => spawnSync(process.execPath,[frames,process.execPath,profile,binary,sha(config),routePin],{
@@ -103,6 +107,18 @@ test("an accepted result replays through the native read-only entry point",t=>{
   assert.equal(replay.status,0,replay.stderr);
   assert.equal(JSON.parse(replay.stdout).replayed,true);
   assert.ok(readFileSync(join(profile,"frames.ndjson")).equals(journal));
+});
+
+test("cache qualification requires a separate sealed route and result",t=>{
+  const mode = "score-short-cache-v1";
+  const {native} = trial(t, {mode});
+  assert.equal(native.status,0,native.stderr);
+  const wrongProof = trial(t, {mode,proofMode:"score-short-four"}).native;
+  assert.notEqual(wrongProof.status,0);
+  assert.match(wrongProof.stderr,/verified short CUDA page usage/);
+  const wrongResult = trial(t, {mode,format:"kvalah.mt012.short-accepted/1"}).native;
+  assert.notEqual(wrongResult.status,0);
+  assert.match(wrongResult.stderr,/native short result is unconfirmed/);
 });
 
 for(const [label,options,reason] of [

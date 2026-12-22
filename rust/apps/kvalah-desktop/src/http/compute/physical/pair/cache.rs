@@ -41,9 +41,10 @@ impl Request {
         }
         if let Some(fragment) = &self.fragment {
             if self.rendezvous && matches!(fragment, ReadGrant::Single(_))
-                || matches!(fragment, ReadGrant::Campaign(grant)
-                    if self.rendezvous != (grant.role == kvalah_memory_lab::short_pages::Role::Rog)
-                        || grant.role == kvalah_memory_lab::short_pages::Role::S21)
+                || fragment.planned_role().is_some_and(|role| {
+                    self.rendezvous != (role == kvalah_memory_lab::short_pages::Role::Rog)
+                        || role == kvalah_memory_lab::short_pages::Role::S21
+                })
             {
                 return Err(invalid());
             }
@@ -77,6 +78,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         Some(ReadGrant::Single(_)) => "mt01-fragment",
         Some(ReadGrant::Short(_)) => "mt01-short-read",
         Some(ReadGrant::Campaign(_)) => "mt01-campaign-read",
+        Some(ReadGrant::Qualification(_)) => "mt01-cache-qualification-read-v1",
         None => "mt01-cache",
     };
     if mode == "--cache-stop" && args.is_empty() {

@@ -80,7 +80,7 @@ def command_fields(op, run, raw):
         # Only the existing native verifier on the phone authenticates and consumes this seal.
         fields += ["--es", "mt013_start", base64.b64encode(raw).decode("ascii")]
     else:
-        require(op in ("short", "status"), "operation")
+        require(op in ("short", "qualify-cache", "status"), "operation")
     return fields
 
 
@@ -170,12 +170,14 @@ class Phone:
             # The Desktop must independently validate this untrusted envelope and the current grant.
             return {"state": "signed_observation", "observation": proof}
         kind, _, pin = data.partition("_")
-        require(kind in ("busy", "armed", "consent") and pin == self.reg["peer"], "phone_pin")
-        return {"state": {"busy": "busy", "armed": "armed", "consent": "local_consent_required"}[kind]}
+        states = {"busy": "busy", "armed": "armed", "qualarmed": "qualification_armed",
+                  "consent": "local_consent_required"}
+        require(kind in states and pin == self.reg["peer"], "phone_pin")
+        return {"state": states[kind]}
 
     def execute(self, action, run, raw):
         self.verify_image()
-        self.visible(action in ("open", "prepare", "short"))
+        self.visible(action in ("open", "prepare", "short", "qualify-cache"))
         for _ in range(10):
             try:
                 state = self.status(run if action == "status" else None)
@@ -193,7 +195,8 @@ class Phone:
         if action == "start":
             require(state["state"] == "busy", "no_pending_session")
         else:
-            require(state["state"] == "armed", state["state"])
+            required_state = "qualification_armed" if action == "qualify-cache" else "armed"
+            require(state["state"] == required_state, state["state"])
         fields = command_fields(action, run, raw)
         require(self.send(fields) == "submitted", "dispatch_not_confirmed")
         if action == "prepare":
@@ -210,7 +213,7 @@ class Phone:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("open", "status", "short", "prepare", "start"))
+    parser.add_argument("action", choices=("open", "status", "short", "qualify-cache", "prepare", "start"))
     parser.add_argument("--enrollment", type=Path, required=True)
     parser.add_argument("--run")
     parser.add_argument("--ensure-adb", action="store_true")

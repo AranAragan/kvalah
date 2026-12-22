@@ -87,9 +87,30 @@ A verified fragment read is not a page, and a page file is not CUDA use. After t
 
 `score-short-four` has its own consent and a `short_prior` entry naming the generation and SHA-256 of an accepted `score-short` receipt. The authority verifies the predecessor, the reference, the current Desktop and both common peer identities. A delivery-only receipt cannot act as a predecessor. Current S21 readiness comes from the existing authorized ADB management server using the private host enrollment `mt012-s21-enrollment.json`. Desktop checks the registered phone and route, installed APK and native digests, service and process, display and keyguard before opening the product connection. The product session still verifies the independent mTLS identity. A locked or unknown observation closes admission.
 
+`score-short-cache-v1` qualifies the per-peer 512-row cache on the same frozen
+indices [1,2,3]. Use a freshly accepted `score-short` predecessor and distinct
+qualification grants at Desktop and each peer. A predecessor is consumed by
+one continuation. Each cache reference must identify an earlier signed read
+in the same peer session. The expected remote plan has 13 ROG, 15 Mac and
+12 S21 reads, plus one close per peer. The accepted receipt has its own format.
+
 `node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
 
-Bounded preparation of `score-short` (1 row) and `score-short-four` (3 rows) keeps `launcher_denial` equal to `isolated_distributed_launcher_unavailable`. `FULL_RUN_ALLOWED` stays false. A 128-row packet and a 16-run series are refused by that same denial. A successful short portion does not remove it.
+Bounded preparation of `score-short` (1 row), `score-short-four` (3 rows) and
+`score-short-cache-v1` (3 rows) leaves `FULL_RUN_ALLOWED` false. The native
+campaign authority checks its independent approval and live observations
+before it can authorize a full run.
+
+Run `node evidence-intake.mjs inspect <evidence-dir> <independent-anchors.json>
+<authority-dir> [verifier-pin]` to list missing or invalid inputs in one pass.
+The independent anchors identify the commit, tree, Desktop, helper, peer
+certificate pins, peer binaries, APK, Android native image and Cargo.lock.
+Use `prepare` to write the exact static index once and print an unsigned request
+when all ten documents and three verified transcripts pass intake. The
+independent reviewer must replay the primary records before signing it.
+Use `verify` with the verifier pin obtained independently of the evidence to
+check the returned approval. The tool reports its checks without issuing
+consent or preparing a live session.
 
 ## MT01.2 traffic and outcomes
 
@@ -148,6 +169,9 @@ the sender to hold the system DUMP permission. The APK requests no such permissi
   submission observe the actual native child, service and consent with the
   existing supervisor. The native endpoint allows precisely the first 15
   ordered cold S21 reads and X. It rejects writes and all other objects.
+* `qualify-cache` uses a separate **Автозапуск с MSI · одна проверка кэша**
+  confirmation. It permits one session with 12 pinned S21 reads and X.
+  The phone revokes this window when the session ends.
 * `prepare` takes a JSON object on stdin with `scope` from the signed MSI
   observation, `run`, `cache` (0 or 512) and `expires_ms`. Feed the returned
   observation into the existing independent Desktop verification. Its

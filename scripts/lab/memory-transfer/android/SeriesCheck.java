@@ -51,6 +51,20 @@ public final class SeriesCheck {
         expect(!s.take(first,null,0,e+Lab.Series.WINDOW_MS-200,w));
         expect(!s.take(first,scope,w+500,e+Lab.Series.WINDOW_MS-200,w));
         expect(!new Lab.Series().live(e,w));
+        s.revoke();
+        s.arm(e,w,true);
+        expect(!s.take(first,scope,w+900000,e,w));
+        expect(!s.take(first,null,0,e,w));
+        expect(!s.take(first,scope,w+900000,e,w,true));
+        expect(s.take(first,null,0,e,w,true));
+        expect(!s.accept(first,e,w));
+        expect(s.accept(first,e,w,true));
+        expect(!s.take("0011223344556678",null,0,e,w,true));
+        s.revoke();
+        expect(!s.accept(first,e,w,true));
+        s.arm(e,w);
+        expect(!s.take(first,null,0,e,w,true));
+        expect(s.take(first,null,0,e,w));
         System.out.println("Series checks passed: " + checks);
     }
 }

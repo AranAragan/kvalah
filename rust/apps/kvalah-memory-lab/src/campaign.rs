@@ -1,7 +1,7 @@
 //! Frozen MT01.3 placement and per-connection read order.
 use crate::{
     bad, check, hash, parse_id,
-    short_pages::{Plan, Role},
+    short_pages::{Plan, Role, Selection},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -124,6 +124,26 @@ pub(crate) fn check_reads(role: Role, cache: Cache, reads: &[String]) -> io::Res
     check(reads.len() == count && hash(&serde_json::to_vec(reads)?) == parse_id(pin)?)
 }
 
+pub(crate) fn check_qualification_reads(role: Role, reads: &[String]) -> io::Result<()> {
+    // Ordered first uses independently derived from the frozen pages 1, 2 and 3.
+    let (count, pin) = match role {
+        Role::Rog => (
+            13,
+            "eb75c3ffc5b216d3cd6bc34bfa59a2cb4936aa746d40f22677037c6685873da4",
+        ),
+        Role::Mac => (
+            15,
+            "dda8596159de89b56da64d848205f667772c36aa33929414e417fc4d74edc0c6",
+        ),
+        Role::S21 => (
+            12,
+            "ab3b69f986c3f9fec8db392684325c8aa8afaed80a40979db4cc6b3ef2884821",
+        ),
+        Role::Msi => return Err(bad()),
+    };
+    check(reads.len() == count && hash(&serde_json::to_vec(reads)?) == parse_id(pin)?)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReadUse {
     /// The original signed G sequence within this connection.
@@ -177,12 +197,23 @@ fn schedule_rows<'a>(
 }
 
 pub fn schedule(plan: &Plan, role: Role, cache: Cache) -> io::Result<ReadSchedule> {
-    check(plan.selection.is_campaign() && plan.pages.len() == ROWS)?;
+    check(plan.selection.cache(u32::from(u16::from(cache)))? == Some(cache))?;
+    check(
+        plan.pages.iter().map(|page| page.source_index).eq(plan
+            .selection
+            .indices()
+            .iter()
+            .copied()),
+    )?;
     let result = schedule_rows(
         plan.pages.iter().map(|page| page.ordered_reads(role)),
         cache,
     );
-    check_reads(role, cache, &result.fetch)?;
+    match plan.selection {
+        Selection::ScoreFour => check_reads(role, cache, &result.fetch)?,
+        Selection::ScoreShortCacheV1 => check_qualification_reads(role, &result.fetch)?,
+        _ => return Err(bad()),
+    }
     Ok(result)
 }
 
@@ -190,6 +221,54 @@ pub fn schedule(plan: &Plan, role: Role, cache: Cache) -> io::Result<ReadSchedul
 mod tests {
     use super::*;
     use crate::{CampaignReads, ReadGrant, short_pages::Selection};
+
+    #[test]
+    #[ignore = "private frozen rows and short qualification input"]
+    fn qualification_uses_the_original_peer_reads_in_frozen_page_order() -> io::Result<()> {
+        let root = std::path::PathBuf::from(std::env::var_os("MT013_FIXTURE_DIR").ok_or_else(bad)?);
+        let qualified_input = std::env::var_os("MT013_QUALIFICATION_ROWS").ok_or_else(bad)?;
+        let frozen = std::fs::read(root.join("rows.json"))?;
+        let bank = std::fs::read(root.join("bank.json"))?;
+        let selected = std::fs::read(qualified_input)?;
+        let mode = Selection::parse("score-short-cache-v1", 3)?;
+        let plan = mode.authorize(&frozen, &selected, &bank, None)?;
+        assert_eq!(
+            plan.pages.iter().map(|p| p.positions.len()).sum::<usize>(),
+            121
+        );
+        for (role, expected_misses, expected_hits) in [
+            (Role::Rog, 13, vec![(3, 2)]),
+            (Role::Mac, 15, vec![]),
+            (Role::S21, 12, vec![(2, 9), (3, 1), (3, 9)]),
+        ] {
+            let warm = schedule(&plan, role, Cache::Verified)?;
+            assert_eq!(warm.fetch.len(), expected_misses);
+            let hits = warm
+                .uses
+                .iter()
+                .enumerate()
+                .flat_map(|(row, uses)| {
+                    uses.iter()
+                        .filter(|read| read.cache_hit)
+                        .map(move |read| (row + 1, read.sequence))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(hits, expected_hits);
+            assert!(schedule(&plan, role, Cache::Cold).is_err());
+            assert!(check_reads(role, Cache::Verified, &warm.fetch).is_err());
+        }
+        assert!(
+            mode.authorize(&frozen, &selected, &bank, Some(&[]))
+                .is_err()
+        );
+        assert!(mode.authorize(&frozen, &frozen, &bank, None).is_err());
+        for rows in [0, 1, 2, 4, 127, 128] {
+            assert!(Selection::parse("score-short-cache-v1", rows).is_err());
+        }
+        assert!(Selection::ScoreShortFour.cache(512).is_err());
+        assert!(Selection::ScoreShort.cache(512).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cache_does_not_replace_a_freshly_signed_read_or_carry_between_sessions() {

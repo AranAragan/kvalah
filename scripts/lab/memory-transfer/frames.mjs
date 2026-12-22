@@ -18,7 +18,7 @@ const bytes=readFileSync(file);
 check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
-const protectedShort=mode==="score-short"||mode==="score-short-four";
+const protectedShort=["score-short","score-short-four","score-short-cache-v1"].includes(mode);
 const campaign=mode==="score-four"&&n===128;
 const protectedRun=protectedShort||campaign;
 const routePin = process.argv[6];
@@ -29,7 +29,7 @@ async function acceptedShort(expectedGeneration) {
     throw Error("native short result is unconfirmed");
   });
   const accepted = JSON.parse(stdout);
-  assertAcceptedShort(accepted,expectedGeneration,n);
+  assertAcceptedShort(accepted,expectedGeneration,n,mode);
   return accepted;
 }
 if(protectedRun){
@@ -115,7 +115,7 @@ try {
     if(protectedRun&&seq>0&&!terminal){
       shortProof ??= JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
       shortGeneration ??= readFileSync(join(profile,"consumed"),"utf8");
-      assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data);
+      assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data,mode);
       shortRows+=1;
     }
     if(protectedRun&&terminal)check(shortRows===n,"incomplete protected rows");

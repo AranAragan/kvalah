@@ -32,6 +32,7 @@ const ALL: [usize; campaign::ROWS] = {
 pub enum Selection {
     ScoreShort,
     ScoreShortFour,
+    ScoreShortCacheV1,
     ScoreFour,
 }
 
@@ -40,6 +41,7 @@ impl Selection {
         match (mode, rows) {
             ("score-short", 1) => Ok(Self::ScoreShort),
             ("score-short-four", 3) => Ok(Self::ScoreShortFour),
+            ("score-short-cache-v1", 3) => Ok(Self::ScoreShortCacheV1),
             ("score-four", campaign::ROWS) => Ok(Self::ScoreFour),
             _ => Err(bad()),
         }
@@ -48,7 +50,7 @@ impl Selection {
     pub fn input(self) -> &'static str {
         match self {
             Self::ScoreShort => ONE,
-            Self::ScoreShortFour => THREE,
+            Self::ScoreShortFour | Self::ScoreShortCacheV1 => THREE,
             Self::ScoreFour => FROZEN_ROWS,
         }
     }
@@ -56,13 +58,22 @@ impl Selection {
     pub fn indices(self) -> &'static [usize] {
         match self {
             Self::ScoreShort => &[0],
-            Self::ScoreShortFour => &[1, 2, 3],
+            Self::ScoreShortFour | Self::ScoreShortCacheV1 => &[1, 2, 3],
             Self::ScoreFour => &ALL,
         }
     }
 
     pub fn is_campaign(self) -> bool {
         matches!(self, Self::ScoreFour)
+    }
+
+    pub fn cache(self, capacity: u32) -> io::Result<Option<campaign::Cache>> {
+        match (self, capacity) {
+            (Self::ScoreShort | Self::ScoreShortFour, 0) => Ok(None),
+            (Self::ScoreShortCacheV1, 512) => Ok(Some(campaign::Cache::Verified)),
+            (Self::ScoreFour, 0 | 512) => Ok(Some(campaign::Cache::try_from(capacity as u16)?)),
+            _ => Err(bad()),
+        }
     }
 
     pub fn input_limit(self) -> u64 {
