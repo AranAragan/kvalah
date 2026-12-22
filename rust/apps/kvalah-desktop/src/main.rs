@@ -275,6 +275,23 @@ async fn main() -> io::Result<()> {
         return http::serve(&path, Some(credentials)).await;
     }
     let path = profile(Path::new(&first))?;
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if mode
+        .as_deref()
+        .is_some_and(|flag| flag == "--memory-nvml-refresh")
+    {
+        let uuid = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(|| io::Error::other("missing GPU identity"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected GPU refresh argument"));
+        }
+        // This read-only client has no model, network or dispatch entry point.
+        return kvalah_platform::windows_sensors::NvidiaGpu::open(&uuid)?
+            .sample()
+            .map(|_| ());
+    }
     #[cfg(all(windows, debug_assertions))]
     if let Some(flag) = mode.as_deref()
         && (flag == "--lab-verify-boot" || flag == "--lab-reconcile-boot")

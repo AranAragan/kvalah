@@ -103,6 +103,56 @@ struct Monitor {
     device: Option<NvidiaGpu>,
     revoked: Option<std::path::PathBuf>,
 }
+#[cfg(windows)]
+const GPU_SENSOR_WINDOW: Duration = Duration::from_secs(2);
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+fn refresh_nvml_client(profile: &Path, uuid: &str, deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "NVML refresh deadline",
+        ));
+    }
+
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(profile)
+        .args(["--memory-nvml-refresh", uuid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = OwnedProcess::spawn(command)?;
+    loop {
+        if Instant::now() >= deadline {
+            child.terminate()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "NVML refresh deadline",
+            ));
+        }
+        if let Some(status) = child.try_wait()? {
+            let members =
+                child.drain_after_exit(deadline.saturating_duration_since(Instant::now()))?;
+            if !status.success() || members != 0 {
+                return Err(io::Error::other("independent NVML client failed"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "NVML refresh deadline",
+                ));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
+    }
+}
+
 impl Monitor {
     fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
         Ok(Self {
@@ -138,11 +188,11 @@ impl Monitor {
     }
     #[cfg(windows)]
     /// A power transition can invalidate a device handle. Protected scoring
-    /// retries the pinned UUID in the initialized session before reopening it.
+    /// keeps the pinned session and can refresh its utilization through a short-lived client.
     /// Every sample must still be fresh within one sensor interval.
     fn sample(&mut self) -> io::Result<kvalah_platform::windows_sensors::GpuSample> {
         #[cfg(feature = "memory-transfer-lab")]
-        let retain_session = self.short_score.is_some();
+        let retain_session = self.memory_guard.is_some();
         #[cfg(not(feature = "memory-transfer-lab"))]
         let retain_session = false;
 
@@ -165,8 +215,36 @@ impl Monitor {
                     }),
                 ),
             };
+            #[cfg(feature = "memory-transfer-lab")]
+            let (action, reading) = if reading
+                .as_ref()
+                .is_err_and(kvalah_platform::windows_sensors::nvml_utilization_unknown)
+                && let (Some(guard), Some(device)) =
+                    (self.memory_guard.as_ref(), self.device.as_ref())
+            {
+                let refreshed = (|| {
+                    guard()?;
+                    let profile = self
+                        .revoked
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .ok_or_else(invalid)?;
+                    refresh_nvml_client(profile, &self.uuid, start + GPU_SENSOR_WINDOW)?;
+                    guard()?;
+                    device.sample()
+                })();
+                if refreshed.is_ok() && start.elapsed() <= GPU_SENSOR_WINDOW {
+                    eprintln!(
+                        "physical stage recovered NVML utilization after {} ms",
+                        start.elapsed().as_millis()
+                    );
+                }
+                ("refresh-utilization", refreshed)
+            } else {
+                (action, reading)
+            };
             let elapsed = start.elapsed();
-            if elapsed > Duration::from_secs(2) {
+            if elapsed > GPU_SENSOR_WINDOW {
                 let detail = match reading {
                     Ok(_) => format!("{action} completed late"),
                     Err(error) => format!("{action}: {error}"),
@@ -183,6 +261,7 @@ impl Monitor {
                 Ok(sample) => return Ok(sample),
                 Err(e)
                     if nvml_status(&e) == Some(999)
+                        && action != "refresh-utilization"
                         && attempt < 2
                         && elapsed < Duration::from_millis(180) =>
                 {

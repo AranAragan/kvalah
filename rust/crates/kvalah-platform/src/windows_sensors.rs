@@ -206,6 +206,16 @@ pub fn nvml_status(error: &io::Error) -> Option<i32> {
         .map(|error| error.status)
 }
 
+/// Identify the driver error for which reopening an NVML client can help.
+pub fn nvml_utilization_unknown(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|value| value.downcast_ref::<NvmlError>())
+        .is_some_and(|failure| {
+            failure.operation == "nvmlDeviceGetUtilizationRates" && failure.status == 999
+        })
+}
+
 fn check(operation: &'static str, status: NvmlStatus) -> io::Result<()> {
     if status == 0 {
         Ok(())
@@ -401,6 +411,15 @@ mod tests {
             );
         }
         assert_eq!(nvml_status(&io::Error::other("NVML status 999")), None);
+        assert!(nvml_utilization_unknown(
+            &check("nvmlDeviceGetUtilizationRates", 999).unwrap_err()
+        ));
+        assert!(!nvml_utilization_unknown(
+            &check("nvmlDeviceGetMemoryInfo", 999).unwrap_err()
+        ));
+        assert!(!nvml_utilization_unknown(
+            &check("nvmlDeviceGetUtilizationRates", 6).unwrap_err()
+        ));
         assert_eq!(nvml_status(&check("nvmlInit_v2", 6).unwrap_err()), Some(6));
     }
 
