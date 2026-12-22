@@ -137,20 +137,27 @@ impl Monitor {
         })
     }
     #[cfg(windows)]
-    /// A power transition can invalidate a device handle. Resolve the same
-    /// UUID in the current NVML session and require a fresh sample within one
-    /// sensor interval.
+    /// A power transition can invalidate a device handle. Protected scoring
+    /// retries the pinned UUID in the initialized session before reopening it.
+    /// Every sample must still be fresh within one sensor interval.
     fn sample(&mut self) -> io::Result<kvalah_platform::windows_sensors::GpuSample> {
+        #[cfg(feature = "memory-transfer-lab")]
+        let retain_session = self.short_score.is_some();
+        #[cfg(not(feature = "memory-transfer-lab"))]
+        let retain_session = false;
+
         let start = Instant::now();
         for attempt in 0..=2 {
             let reading = match self.device.as_mut() {
-                Some(device) if attempt != 0 => {
+                Some(device) if retain_session && attempt == 1 => {
                     device.refresh_handle().and_then(|()| device.sample())
                 }
                 Some(device) => device.sample(),
                 None => NvidiaGpu::open(&self.uuid).and_then(|device| {
                     let reading = device.sample();
-                    self.device = Some(device);
+                    if reading.is_ok() || (retain_session && attempt == 0) {
+                        self.device = Some(device);
+                    }
                     reading
                 }),
             };
@@ -167,7 +174,10 @@ impl Monitor {
                         && attempt < 2
                         && start.elapsed() < Duration::from_millis(180) =>
                 {
-                    eprintln!("physical stage refreshing unavailable GPU handle");
+                    if !retain_session || attempt != 0 {
+                        self.device = None;
+                    }
+                    eprintln!("physical stage retrying GPU telemetry after NVML status 999");
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 Err(e) => return Err(e),
