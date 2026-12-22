@@ -16,7 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use kvalah_governor::{Governor, Phase};
 use kvalah_platform::OwnedProcess;
 #[cfg(windows)]
-use kvalah_platform::windows_sensors::NvidiaGpu;
+use kvalah_platform::windows_sensors::{NvidiaGpu, nvml_status};
 use kvalah_scheduler::Workload;
 use kvalah_worker::ExecutionPermit;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -148,36 +148,51 @@ impl Monitor {
 
         let start = Instant::now();
         for attempt in 0..=2 {
-            let reading = match self.device.as_mut() {
-                Some(device) if retain_session && attempt == 1 => {
-                    device.refresh_handle().and_then(|()| device.sample())
-                }
-                Some(device) => device.sample(),
-                None => NvidiaGpu::open(&self.uuid).and_then(|device| {
-                    let reading = device.sample();
-                    if reading.is_ok() || (retain_session && attempt == 0) {
-                        self.device = Some(device);
-                    }
-                    reading
-                }),
+            let (action, reading) = match self.device.as_mut() {
+                Some(device) if retain_session && attempt == 1 => (
+                    "rebind",
+                    device.refresh_handle().and_then(|()| device.sample()),
+                ),
+                Some(device) => ("sample", device.sample()),
+                None => (
+                    "open",
+                    NvidiaGpu::open(&self.uuid).and_then(|device| {
+                        let reading = device.sample();
+                        if reading.is_ok() || (retain_session && attempt == 0) {
+                            self.device = Some(device);
+                        }
+                        reading
+                    }),
+                ),
             };
-            if start.elapsed() > Duration::from_secs(2) {
+            let elapsed = start.elapsed();
+            if elapsed > Duration::from_secs(2) {
+                let detail = match reading {
+                    Ok(_) => format!("{action} completed late"),
+                    Err(error) => format!("{action}: {error}"),
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "GPU telemetry deadline",
+                    format!(
+                        "GPU telemetry deadline after {} ms ({detail})",
+                        elapsed.as_millis()
+                    ),
                 ));
             }
             match reading {
                 Ok(sample) => return Ok(sample),
                 Err(e)
-                    if e.to_string() == "NVML status 999"
+                    if nvml_status(&e) == Some(999)
                         && attempt < 2
-                        && start.elapsed() < Duration::from_millis(180) =>
+                        && elapsed < Duration::from_millis(180) =>
                 {
                     if !retain_session || attempt != 0 {
                         self.device = None;
                     }
-                    eprintln!("physical stage retrying GPU telemetry after NVML status 999");
+                    eprintln!(
+                        "physical stage retrying GPU telemetry after {} ms ({action}: {e})",
+                        elapsed.as_millis()
+                    );
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 Err(e) => return Err(e),

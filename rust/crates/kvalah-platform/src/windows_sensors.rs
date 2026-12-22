@@ -180,11 +180,37 @@ impl Drop for Nvml {
     }
 }
 
-fn check(status: NvmlStatus) -> io::Result<()> {
+#[derive(Debug)]
+struct NvmlError {
+    operation: &'static str,
+    status: NvmlStatus,
+}
+
+impl std::fmt::Display for NvmlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} returned NVML status {}",
+            self.operation, self.status
+        )
+    }
+}
+
+impl std::error::Error for NvmlError {}
+
+/// Return the driver status only for errors reported by an NVML operation.
+pub fn nvml_status(error: &io::Error) -> Option<i32> {
+    error
+        .get_ref()?
+        .downcast_ref::<NvmlError>()
+        .map(|error| error.status)
+}
+
+fn check(operation: &'static str, status: NvmlStatus) -> io::Result<()> {
     if status == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("NVML status {status}")))
+        Err(io::Error::other(NvmlError { operation, status }))
     }
 }
 
@@ -222,7 +248,9 @@ fn lookup_device(lookup: Lookup, uuid: &CStr) -> io::Result<Device> {
     let mut device = ptr::null_mut();
     // SAFETY: the caller retains an initialized NVML library, and both C
     // arguments are valid for the duration of the lookup.
-    check(unsafe { lookup(uuid.as_ptr(), &mut device) })?;
+    check("nvmlDeviceGetHandleByUUID", unsafe {
+        lookup(uuid.as_ptr(), &mut device)
+    })?;
     if device.is_null() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -263,7 +291,7 @@ impl NvidiaGpu {
                 std::mem::transmute(library.symbol(c"nvmlDeviceGetUtilizationRates")?);
             let temperature: Temperature =
                 std::mem::transmute(library.symbol(c"nvmlDeviceGetTemperature")?);
-            check(init())?;
+            check("nvmlInit_v2", init())?;
             let nvml = Nvml {
                 _library: library,
                 shutdown,
@@ -293,9 +321,18 @@ impl NvidiaGpu {
         let mut temp = 0;
         // SAFETY: NVML owns the device handle while initialized. The outputs are valid C structs.
         unsafe {
-            check((self.memory)(self.device, &mut mem))?;
-            check((self.utilization)(self.device, &mut util))?;
-            check((self.temperature)(self.device, 0, &mut temp))?;
+            check(
+                "nvmlDeviceGetMemoryInfo",
+                (self.memory)(self.device, &mut mem),
+            )?;
+            check(
+                "nvmlDeviceGetUtilizationRates",
+                (self.utilization)(self.device, &mut util),
+            )?;
+            check(
+                "nvmlDeviceGetTemperature",
+                (self.temperature)(self.device, 0, &mut temp),
+            )?;
         }
         if mem.total == 0
             || mem.free > mem.total
@@ -347,6 +384,24 @@ mod tests {
             lookup_device(no_device, UUID).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn nvml_failures_keep_the_driver_status_and_operation() {
+        for operation in [
+            "nvmlInit_v2",
+            "nvmlDeviceGetHandleByUUID",
+            "nvmlDeviceGetMemoryInfo",
+        ] {
+            let error = check(operation, 999).unwrap_err();
+            assert_eq!(nvml_status(&error), Some(999));
+            assert_eq!(
+                error.to_string(),
+                format!("{operation} returned NVML status 999")
+            );
+        }
+        assert_eq!(nvml_status(&io::Error::other("NVML status 999")), None);
+        assert_eq!(nvml_status(&check("nvmlInit_v2", 6).unwrap_err()), Some(6));
     }
 
     #[test]
