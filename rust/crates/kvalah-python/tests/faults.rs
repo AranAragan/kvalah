@@ -11,27 +11,65 @@ use std::{
 };
 
 const DESCENDANT: &str = r#"
-import json,subprocess,sys,time
+import json,os,subprocess,time
+def note(stage):
+    with open("descendant-progress.log","a",encoding="utf-8") as log:
+        print(time.monotonic_ns(),stage,file=log)
 request=json.loads(input())
-code="""
-import os,time
-from pathlib import Path
-print(os.getpid(),flush=True)
-deadline=time.monotonic()+30
-while not Path('after-stop').is_file() and time.monotonic()<deadline:
-    time.sleep(0.01)
-if Path('after-stop').is_file():
-    Path('leaked').write_text('bad')
-"""
-child=subprocess.Popen([sys._base_executable,"-I","-S","-c",code],
-    stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-started=child.stdout.readline()
-if started.strip() != str(child.pid):
-    raise RuntimeError("test grandchild exited before its PID acknowledgement")
+note("request received")
+with open("grandchild-fixture.json",encoding="utf-8") as config:
+    fixture=json.load(config)
+env=os.environ.copy()
+env["KVALAH_RUST02_DESCENDANT_FIXTURE"]="1"
+child=subprocess.Popen([fixture,"--ignored","--exact",
+    "owned_process_grandchild_fixture","--nocapture"],
+    env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,text=True)
+note("grandchild spawned")
+expected=f"kvalah-job-ready:{child.pid}"
+for line in child.stdout:
+    if line.strip()==expected:
+        break
+else:
+    raise RuntimeError(f"test grandchild exited before its PID acknowledgement: {child.wait()}")
+if child.poll() is not None:
+    raise RuntimeError("test grandchild exited after its PID acknowledgement")
 child.stdout.close()
+note("grandchild acknowledged")
 print(json.dumps({"id":request["id"],"type":"result","data":child.pid}),flush=True)
 time.sleep(60)
 "#;
+
+fn descendant_fixture() -> (tempfile::TempDir, Config) {
+    let (tmp, config) = fixture(DESCENDANT);
+    let program = serde_json::to_vec(&std::env::current_exe().unwrap()).unwrap();
+    fs::write(config.python_root.join("grandchild-fixture.json"), program).unwrap();
+    (tmp, config)
+}
+
+fn descendant_progress(root: &Path) -> String {
+    fs::read_to_string(root.join("descendant-progress.log")).unwrap_or_default()
+}
+
+#[test]
+#[ignore = "grandchild launched only by the process containment fixtures"]
+fn owned_process_grandchild_fixture() {
+    if std::env::var_os("KVALAH_RUST02_DESCENDANT_FIXTURE").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    // The test harness may have written its own prefix on the current line.
+    println!("\nkvalah-job-ready:{}", std::process::id());
+    std::io::stdout().flush().unwrap();
+    let stop = Path::new("after-stop");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !stop.is_file() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if stop.is_file() {
+        fs::write("leaked", "bad").unwrap();
+    }
+}
 
 #[cfg(windows)]
 #[test]
@@ -50,8 +88,9 @@ fn abrupt_parent_is_reaped_by_windows_job() {
         if let Err(error) = ready {
             let cleanup = owner.shutdown(Duration::ZERO);
             panic!(
-                "abrupt fixture readiness: {error}; cleanup: {cleanup:?}; stderr: {:?}",
-                owner.take_logs()
+                "abrupt fixture readiness: {error}; cleanup: {cleanup:?}; stderr: {:?}; progress: {}",
+                owner.take_logs(),
+                descendant_progress(&root)
             );
         }
         let pid = ready.unwrap().as_u64().expect("positive child PID");
@@ -63,7 +102,7 @@ fn abrupt_parent_is_reaped_by_windows_job() {
         drop(owner);
         panic!("supervisor fixture was not terminated by its parent");
     }
-    let (_tmp, cfg) = fixture(DESCENDANT);
+    let (_tmp, cfg) = descendant_fixture();
     let root = cfg.python_root;
     let mut parent = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -90,8 +129,9 @@ fn abrupt_parent_is_reaped_by_windows_job() {
     let outcome = parent.wait_with_output().unwrap();
     assert!(
         ready && early_exit.is_none(),
-        "Windows crash fixture readiness: ready={ready}; early_exit={early_exit:?}; stderr: {}",
-        String::from_utf8_lossy(&outcome.stderr)
+        "Windows crash fixture readiness: ready={ready}; early_exit={early_exit:?}; stderr: {}; progress: {}",
+        String::from_utf8_lossy(&outcome.stderr),
+        descendant_progress(&root)
     );
     assert_descendant_reaped(&root, Duration::from_millis(1450));
 }
@@ -413,7 +453,7 @@ fn bounded_queue_timeout_cancellation_shutdown() {
 }
 #[test]
 fn descendants_and_unrelated_processes() {
-    let (_tmp, cfg) = fixture(DESCENDANT);
+    let (_tmp, cfg) = descendant_fixture();
     let root = cfg.python_root.clone();
     let python = cfg.python.clone();
     let s = Supervisor::spawn(cfg).unwrap();
@@ -433,8 +473,9 @@ fn descendants_and_unrelated_processes() {
     let unrelated_exit = unrelated.wait_with_output().unwrap().status;
     let pid = ready.unwrap_or_else(|e| {
         panic!(
-            "Descendant readiness: {e}; cleanup: {stopped:?}; stderr: {:?}",
-            s.take_logs()
+            "Descendant readiness: {e}; cleanup: {stopped:?}; stderr: {:?}; progress: {}",
+            s.take_logs(),
+            descendant_progress(&root)
         )
     });
     assert!(pid.as_u64().is_some_and(|value| value > 0));
