@@ -109,6 +109,8 @@ struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     gpu_retry_spent: bool,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    campaign_diagnostics: Option<std::thread::JoinHandle<io::Result<()>>>,
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
     short_score: Option<kvalah_memory_lab::short_campaign::ScoreFrames>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     duty: Option<duty::Duty>,
@@ -156,6 +158,18 @@ fn gpu_observation_deadline(elapsed: Duration, detail: String) -> io::Error {
     )
 }
 
+fn campaign_frame(seq: u32, rows: u32, session: &str) -> io::Result<Vec<u8>> {
+    let terminal = rows.checked_add(2).ok_or_else(invalid)?;
+    let op = match seq {
+        1.. if seq < terminal => "next",
+        _ if seq == terminal => "close",
+        _ => return Err(invalid()),
+    };
+    let mut message = serde_json::to_vec(&json!({"op":op,"seq":seq,"session":session}))?;
+    message.push(b'\n');
+    Ok(message)
+}
+
 impl Monitor {
     fn new(path: &Path, _uuid: &str, enrolled: bool) -> io::Result<Self> {
         Ok(Self {
@@ -178,6 +192,8 @@ impl Monitor {
             gpu_owner_acquired: false,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             gpu_retry_spent: false,
+            #[cfg(all(windows, feature = "memory-transfer-lab"))]
+            campaign_diagnostics: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
             short_score: None,
             #[cfg(all(windows, feature = "memory-transfer-lab"))]
@@ -270,6 +286,16 @@ impl Monitor {
         {
             self.record_gpu_failure(GpuPhase::Release, &error, true);
             return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    fn finish_campaign_diagnostics(&mut self) -> io::Result<()> {
+        if let Some(capture) = self.campaign_diagnostics.take() {
+            capture
+                .join()
+                .map_err(|_| io::Error::other("CUDA diagnostic capture failed"))??;
         }
         Ok(())
     }
@@ -614,12 +640,29 @@ impl Monitor {
         role: &str,
         native: bool,
         queue: bool,
+        campaign_rows: Option<u32>,
     ) -> io::Result<()> {
         let (mut input, output, errors) = child.take_pipes()?;
-        std::thread::spawn(move || {
-            let _ = io::copy(&mut errors.take(32768), &mut io::stderr());
+        let diagnostics = std::thread::spawn(move || {
+            let limit = 32768;
+            let captured = io::copy(
+                &mut errors.take(limit + u64::from(campaign_rows.is_some())),
+                &mut io::stderr(),
+            )?;
+            if captured > limit {
+                return Err(io::Error::other(
+                    "CUDA diagnostics exceed the capture limit",
+                ));
+            }
+            Ok(())
         });
-        let peer = frames(io::stdin(), true);
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        if campaign_rows.is_some() {
+            self.campaign_diagnostics = Some(diagnostics);
+        }
+        #[cfg(not(all(windows, feature = "memory-transfer-lab")))]
+        drop(diagnostics);
+        let peer = campaign_rows.is_none().then(|| frames(io::stdin(), true));
         let messages = frames(output, false);
         let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
             .map_err(|_| invalid())?;
@@ -636,7 +679,13 @@ impl Monitor {
             let mut exchange = None;
             let mut dispatched = Instant::now();
             if seq != 0 {
-                let frame = self.receive(&peer)?;
+                let frame = if let Some(peer) = &peer {
+                    self.receive(peer)?
+                } else {
+                    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+                    self.memory_guard.as_deref().ok_or_else(invalid)?()?;
+                    campaign_frame(seq, campaign_rows.ok_or_else(invalid)?, &session)?
+                };
                 arrived = self.started.elapsed().as_micros();
                 dispatched = Instant::now();
                 let req: Value = serde_json::from_slice(&frame)?;
@@ -1028,7 +1077,7 @@ impl Monitor {
         let mut child = OwnedProcess::spawn(cmd)?;
         // On cancellation, telemetry loss or transport failure, drop the owned
         // job immediately. Only the retained outer supervisor may settle it.
-        let result = monitor.drive(&mut child, role, native, queue);
+        let result = monitor.drive(&mut child, role, native, queue, None);
         #[cfg(windows)]
         {
             result?;
@@ -1061,6 +1110,24 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_campaign_frames_close_only_after_all_rows_and_the_terminal() -> io::Result<()> {
+        for seq in 1..=129 {
+            let request = campaign_frame(seq, 128, "capture-test")?;
+            assert_eq!(request.last(), Some(&b'\n'));
+            let value: Value = serde_json::from_slice(&request)?;
+            assert_eq!(
+                value,
+                json!({"op":"next","seq":seq,"session":"capture-test"})
+            );
+        }
+        let request: Value = serde_json::from_slice(&campaign_frame(130, 128, "capture-test")?)?;
+        assert_eq!(request["op"], "close");
+        assert!(campaign_frame(0, 128, "capture-test").is_err());
+        assert!(campaign_frame(131, 128, "capture-test").is_err());
+        Ok(())
+    }
     #[test]
     fn close_is_delivered_once_without_waiting_for_more_input() {
         let data = b"{\"op\":\"close\"}\n{\"op\":\"step\"}\n";

@@ -211,6 +211,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let pinning = lab::digest(&raw);
     let scope = format!("mt01-{}", plan.packet.mode);
     if mode == "--memory-stop" {
+        let ingress_ms = kvalah_platform::kernel_uptime_ms();
         check(args.is_empty())?;
         let previous = lab::check(path, &pinning, &scope, true)?;
         let lock = transition_lock(&d)?;
@@ -231,13 +232,29 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 false
             }
         };
+        let observed = if terminal {
+            "terminal"
+        } else if consumed {
+            "dispatched"
+        } else if prepared {
+            "page-preparation"
+        } else {
+            "before-dispatch"
+        };
+        let acknowledgement =
+            stop_observation(&d, &session, &pinning, ingress_ms, observed, duplicate)
+                .unwrap_or_else(|error| {
+                    eprintln!("Stop acknowledgement capture failed: {error}");
+                    None
+                });
         drop(lock);
         println!(
             "{}",
             json!({
-                "generation": session.generation.to_string(),
-                "observed": if terminal { "terminal" } else if consumed { "dispatched" } else if prepared { "page-preparation" } else { "before-dispatch" },
+                "generation": generation,
+                "observed": observed,
                 "already_requested": duplicate,
+                "acknowledgement_sha256": acknowledgement,
             })
         );
         return Ok(());
@@ -278,6 +295,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     );
     let protected = short_command || campaign_command;
+    let captured_short = matches!(
+        mode.to_str(),
+        Some("--memory-short-run" | "--memory-short-owned")
+    ) && args.len() == 1
+        && args[0] == "--native-capture";
     check((short_mode || campaign_mode) == plan.short_source.is_some())?;
     check(
         matches!(plan.packet.mode.as_str(), SHORT_FOUR | SHORT_CACHE) == plan.short_prior.is_some(),
@@ -582,7 +604,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .ok_or_else(invalid)?;
         Some(Duration::from_secs(seconds))
     } else {
-        check(args.is_empty())?;
+        check(args.is_empty() || captured_short)?;
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
@@ -641,12 +663,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             check(!marker_matches(&d, "consumed", &binding.generation)?)?;
             let admission = short::prepare(path, &d, &plan)?;
             admission.references(&root)?;
-            admission.authorize(&root, &plan, &session)?;
             if campaign_command {
                 short::full_gate::require_current(
                     &admission, &d, &root, &plan, &pinning, &session,
                 )?;
             }
+            admission.authorize(&root, &plan, &session)?;
             Some(binding)
         } else {
             None
@@ -659,13 +681,22 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         } else {
             "--memory-owned"
         });
+        if captured_short {
+            owned.arg("--native-capture");
+        }
         if !plan.packet.mode.starts_with("score-") {
             return check(windows::supervise(path, owned)?);
         }
-        check(windows::supervise_with_recovery(
-            path,
-            owned,
-            |authority, generation, lifetime| {
+        let capture = if campaign_command || captured_short {
+            let binding = binding.as_ref().ok_or_else(invalid)?;
+            let capture = short::capture::CampaignCapture::begin(&d, binding)?;
+            capture.attach(&mut owned)?;
+            Some(capture)
+        } else {
+            None
+        };
+        let supervised =
+            windows::supervise_with_recovery(path, owned, |authority, generation, lifetime| {
                 if let Some(units) = duty::reconcile_drained(authority, generation, lifetime)? {
                     eprintln!(
                         "{}",
@@ -674,8 +705,16 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     );
                 }
                 Ok(())
-            },
-        )?)?;
+            });
+        if let Some(capture) = capture {
+            let observed = capture.record_supervisor(&supervised);
+            if supervised.is_ok() {
+                observed?;
+            } else if let Err(error) = observed {
+                eprintln!("campaign capture annotation failed: {error}");
+            }
+        }
+        check(supervised?)?;
         if let Some(binding) = binding {
             let _terminal = transition_lock(&d)?;
             let current = lab::check(path, &pinning, &scope, false)?;
@@ -824,7 +863,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 &plan,
                 &mut guard,
                 (cpu, traffic),
-                (&session, deadline, short_probe),
+                short::TransferAttempt {
+                    session: &session,
+                    deadline,
+                    probe: short_probe,
+                    capture: campaign_command || captured_short,
+                },
             )?;
         }
         if transfer_only {
@@ -953,6 +997,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     })();
     // The outer supervisor releases a reserved owner after checking its Job.
     let (dispatch, cap) = prepare?;
+    let dispatch_started = Instant::now();
     let mut child = start_process(
         || {
             d.create("consumed", session.generation.to_string().as_bytes())
@@ -962,10 +1007,27 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         monitor.duty.as_mut(),
         || OwnedProcess::spawn(cmd),
     )?;
+    if campaign_command || captured_short {
+        eprintln!(
+            "{}",
+            json!({
+                "event":"mt013-cuda-supervisor-spawned",
+                "generation":session.generation.to_string(),
+                "pid":child.id(),
+                "parent":std::process::id(),
+                "elapsed_ns": dispatch_started.elapsed().as_nanos().to_string(),
+            }),
+        );
+    }
     monitor.initial_dispatch = monitor.duty.as_ref().map(|_| cap);
     drop(dispatch);
     monitor.gpu_phase = super::super::GpuPhase::CudaExecution;
-    if let Err(error) = monitor.drive(&mut child, role, false, false) {
+    let campaign_rows = if campaign_command || captured_short {
+        Some(u32::try_from(plan.packet.n).map_err(io::Error::other)?)
+    } else {
+        None
+    };
+    if let Err(error) = monitor.drive(&mut child, role, false, false, campaign_rows) {
         if let Some(duty) = &mut monitor.duty
             && duty.has_pending_dispatch()
         {
@@ -989,6 +1051,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Err(error);
     }
     let then = Instant::now();
+    let scorer_parent = child.id().ok_or_else(invalid)?;
     let exit = loop {
         if let Some(end) = child.try_wait()? {
             break end;
@@ -997,6 +1060,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         std::thread::sleep(Duration::from_millis(25));
     };
     child.drain_after_exit(Duration::from_secs(5))?;
+    monitor.finish_campaign_diagnostics()?;
     monitor.finish_memory_gpu()?;
     monitor
         .governor
@@ -1008,6 +1072,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     if let Some(binding) = short_binding {
         let scored = monitor.short_score.take().ok_or_else(invalid)?.finish()?;
+        eprintln!(
+            "{}",
+            json!({
+                "event":"mt013-isolation-observation","role":"cuda",
+                "generation":session.generation.to_string(),"pid":scored.pid,
+                "supervised_launcher_pid":scorer_parent,"python_sha256":PYTHON,
+                "session":scored.session,"local_job_empty":true,
+                "fragment_read":scored.rows.first().map(|row| &row["fragment_read"]),
+                "terminal":scored.terminal,"boot_ms":kvalah_platform::kernel_uptime_ms(),
+            }),
+        );
         short::write_scored(&root, &d, binding, scored)?;
     }
     d.create("terminal", session.generation.to_string().as_bytes())
@@ -1273,6 +1348,73 @@ fn finish_traffic(
     )?;
     let bytes = raw.rx.checked_add(raw.tx).ok_or_else(invalid)?;
     crate::ownership::lab_traffic::finish(&root, &key, bytes)
+}
+
+fn stop_observation(
+    dir: &Directory,
+    session: &lab::Session,
+    config: &str,
+    ingress_ms: u64,
+    phase: &str,
+    duplicate: bool,
+) -> io::Result<Option<String>> {
+    let generation = session.generation.to_string();
+    let name = format!("mt01-stop-ack-{generation}.json");
+    let raw = if duplicate {
+        let Some(raw) = dir.read(&name, 8192).map_err(io::Error::other)? else {
+            // The revoke flag can outlive a crash during the first ACK write.
+            // A later caller has no record of the original Stop time.
+            return Ok(None);
+        };
+        let receipt: Value = serde_json::from_slice(&raw)?;
+        check(
+            receipt["generation"] == generation
+                && receipt["config"] == config
+                && receipt["consent"] == session.receipt,
+        )?;
+        raw
+    } else {
+        let raw = serde_json::to_vec(&json!({
+            "schema": 1,
+            "generation": generation,
+            "config": config,
+            "consent": session.receipt,
+            "clock": "windows-kernel-uptime-ms",
+            "ingress_ms": ingress_ms,
+            "ack_ms": kvalah_platform::kernel_uptime_ms(),
+            "phase_observed": phase,
+            "revocation_persisted": true,
+        }))?;
+        dir.create(&name, &raw).map_err(io::Error::other)?;
+        raw
+    };
+    Ok(Some(lab::digest(&raw)))
+}
+
+#[cfg(test)]
+#[test]
+fn stop_ack_replay_preserves_first_time_and_cannot_reconstruct_a_lost_record() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let dir = Directory::open(scratch.path()).map_err(io::Error::other)?;
+    let session = lab::Session {
+        generation: 14,
+        issued: 0,
+        expires: 10,
+        active: None,
+        binding: "fixture".into(),
+        identity: "fixture".into(),
+        receipt: "test-only-receipt".into(),
+        anchored: true,
+    };
+    assert!(stop_observation(&dir, &session, "fixture", 1, "before-dispatch", true)?.is_none());
+    let original = stop_observation(&dir, &session, "fixture", 2, "before-dispatch", false)?;
+    assert!(original.is_some());
+    assert_eq!(
+        original,
+        stop_observation(&dir, &session, "fixture", 99, "terminal", true)?
+    );
+    assert!(stop_observation(&dir, &session, "different", 99, "terminal", true).is_err());
+    Ok(())
 }
 
 fn transition_lock(dir: &Directory) -> io::Result<fs::File> {

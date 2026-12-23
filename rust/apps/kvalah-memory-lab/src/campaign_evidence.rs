@@ -30,7 +30,7 @@ const QUOTA_EVENTS: [&str; 5] = [
     "duplicate-receipt",
 ];
 
-const EXPECTED_JOBS: [(&str, &str); 19] = [
+pub(crate) const EXPECTED_JOBS: [(&str, &str); 19] = [
     (
         ".github/workflows/offload-native.yml",
         "offload (ubuntu-24.04)",

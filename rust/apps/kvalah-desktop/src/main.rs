@@ -174,8 +174,16 @@ async fn main() -> io::Result<()> {
         return memory_evidence::cli(operation, args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-native-capture" {
+        return memory_evidence::capture_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-replay-warm-evidence" {
         return memory_evidence::replay_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-hosted-ci" {
+        return memory_evidence::hosted_ci_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-android-wire" {
@@ -184,6 +192,21 @@ async fn main() -> io::Result<()> {
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-cuda-denials" {
         return memory_evidence::cuda_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-check-ui-qualification" {
+        return memory_evidence::ui_qualification_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-ui-timing-bound" {
+        return memory_evidence::ui_timing_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-quota-calibration" {
+        if args.next().is_some() {
+            return Err(io::Error::other("unexpected quota calibration argument"));
+        }
+        return ownership::lab_traffic::calibration_cli();
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-campaign-pairs" {

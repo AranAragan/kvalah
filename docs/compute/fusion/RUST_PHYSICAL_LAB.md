@@ -84,6 +84,11 @@ kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [verifier-pin]
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
+kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
+kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json>
+kvalah-desktop --memory-quota-calibration
+kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
+kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments>
 kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
@@ -114,6 +119,20 @@ preparation covers driver loading and device lookup. Every requested sample has
 a separate two-second freshness bound within the original consent deadline.
 The supervisor observes revocation while awaiting a reply and proves the
 sensor Job empty on release.
+
+Use `kvalah-desktop <profile> --memory-short-run --native-capture` to
+qualify a permitted short grant and keep its primary records. The native
+campaign command records the same signed frame stream, sealed pages and
+provider transcripts in the generation's capture directory. It runs the
+frozen number of steps through the existing Governor and closes after the
+signed terminal frame. If the caller loses the response, inspect the stored
+receipt with the result command for the same grant.
+
+The quota calibration exercises the ledger with an isolated clock and
+disposable files. The UI timing command derives a necessary scheduling bound
+from a previously signed scoring receipt. The UI plan check re-derives only
+the registered subset and checks its page digests and planned network bounds
+before any new measurement.
 
 The pair calculation reads measurements with a digest supplied by the
 independent reviewer. It preserves refused and missing arms and uses the

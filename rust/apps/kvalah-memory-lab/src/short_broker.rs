@@ -2,7 +2,7 @@
 use crate::{
     CampaignReads, LEN, QualificationReads, ReadGrant, bad, campaign, check, deny_files, hash,
     head, hex, parse_id, read_limited,
-    short_pages::{Plan, Role, Selection},
+    short_pages::{Plan, Role, Selection, StoreReadObservation},
     signed,
     signed_pages::{CAMPAIGN_PROOF_LIMIT, SignedPageProof, page_message},
     verify_fragment_read,
@@ -19,6 +19,7 @@ use std::{
     io::{self, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -81,6 +82,7 @@ fn certified_reads(
     let leaf = read_limited(&leaf, 1024)?;
     check(hex(&hash(&leaf)) == expected.receiver)?;
     let report = verify_fragment_read(&leaf, &serde_json::to_vec(one("fragment_read")?)?)?;
+    report.verify_first_store_read(objects.first().ok_or_else(bad)?)?;
     check(
         report.run == expected.run
             && report.generation == expected.generation
@@ -177,6 +179,7 @@ fn atomic_part(path: PathBuf, data: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn assemble_short() -> io::Result<()> {
+    let started = Instant::now();
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
     let capacity = request
@@ -237,11 +240,21 @@ pub(crate) fn assemble_short() -> io::Result<()> {
     fs::create_dir(out)?;
     let mut prepared = Vec::new();
     let mut offsets = BTreeMap::<Role, usize>::new();
+    let mut first_store_read = None;
     for (local_index, page) in plan.pages.iter().enumerate() {
         let bytes = page.assemble(|role, id| {
-            let path = objects_root.join(role.name()).join(hex(&id));
+            let object = hex(&id);
+            let path = objects_root.join(role.name()).join(&object);
             plain(&path, false)?;
-            read_limited(&path, LEN as u64)
+            let before = started.elapsed();
+            let bytes = read_limited(&path, LEN as u64)?;
+            let after = started.elapsed();
+            if first_store_read.is_none() {
+                first_store_read = Some(StoreReadObservation::observed(
+                    &object, &bytes, before, after,
+                )?);
+            }
+            Ok(bytes)
         })?;
         let mut provenance = Vec::new();
         let mut by_role = BTreeMap::new();
@@ -302,7 +315,8 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         }
     }
     let proof = json!({"broker":true,"pid":std::process::id(),"generation":request.generation,
-                       "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared});
+                       "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared,
+                       "first_store_read":first_store_read.ok_or_else(bad)?});
     let signer = crate::Identity::load(false)?;
     let signature = signer
         .signer

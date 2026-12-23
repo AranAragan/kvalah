@@ -265,6 +265,67 @@ impl Page {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreReadObservation {
+    pub pid: u32,
+    pub object: String,
+    pub bytes: usize,
+    pub started_ns: u64,
+    pub finished_ns: u64,
+}
+
+impl StoreReadObservation {
+    #[cfg(windows)]
+    pub(crate) fn observed(
+        object: &str,
+        bytes: &[u8],
+        started: std::time::Duration,
+        finished: std::time::Duration,
+    ) -> io::Result<Self> {
+        vector(bytes, &parse_id(object)?)?;
+        let result = Self {
+            pid: std::process::id(),
+            object: object.into(),
+            bytes: bytes.len(),
+            started_ns: u64::try_from(started.as_nanos()).map_err(io::Error::other)?,
+            finished_ns: u64::try_from(finished.as_nanos()).map_err(io::Error::other)?,
+        };
+        result.verify(std::process::id(), object)?;
+        Ok(result)
+    }
+
+    pub fn verify(&self, pid: u32, object: &str) -> io::Result<()> {
+        parse_id(object)?;
+        check(
+            self.pid == pid
+                && pid != 0
+                && self.object == object
+                && self.bytes == LEN
+                && self.started_ns <= self.finished_ns,
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn store_read_observation_checks_pid_object_size_and_clock_order() -> io::Result<()> {
+    let first = "a".repeat(64);
+    let mut observed = StoreReadObservation {
+        pid: 16,
+        object: first.clone(),
+        bytes: LEN,
+        started_ns: 10,
+        finished_ns: 20,
+    };
+    observed.verify(16, &first)?;
+    assert!(observed.verify(17, &first).is_err());
+    assert!(observed.verify(16, &"b".repeat(64)).is_err());
+    observed.finished_ns = 8;
+    assert!(observed.verify(16, &first).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {

@@ -8,6 +8,7 @@ pub mod campaign;
 pub mod campaign_evidence;
 pub mod campaign_pairs;
 pub mod campaign_readiness;
+pub mod ci_evidence;
 mod fragment;
 mod identity;
 #[cfg(windows)]
@@ -21,6 +22,7 @@ pub mod short_campaign;
 pub mod short_pages;
 pub mod traffic_evidence;
 pub mod ui_evidence;
+pub mod ui_qualification;
 #[cfg(windows)]
 pub use fragment::{FragmentRead, FragmentReceiver, verify_fragment_read};
 use identity::Identity;

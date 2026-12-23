@@ -1,5 +1,6 @@
 //! Protected MT01.2 preparation. The scorer never opens a storage socket.
 use super::{fragment, memory::Spec, *};
+pub(super) mod capture;
 pub(super) mod full_gate;
 mod phone;
 mod receipt;
@@ -587,6 +588,13 @@ pub(super) fn preflight(
     Ok(())
 }
 
+pub(super) struct TransferAttempt<'a> {
+    pub session: &'a lab::Session,
+    pub deadline: Instant,
+    pub probe: bool,
+    pub capture: bool,
+}
+
 pub(super) fn execute(
     path: &Path,
     dir: &Directory,
@@ -594,9 +602,14 @@ pub(super) fn execute(
     recipe: &Spec,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
-    attempt: (&lab::Session, Instant, bool),
+    attempt: TransferAttempt<'_>,
 ) -> io::Result<()> {
-    let (session, deadline, probe) = attempt;
+    let TransferAttempt {
+        session,
+        deadline,
+        probe,
+        capture,
+    } = attempt;
     let generation = &session.generation.to_string();
     let (cpu, available) = budget;
     let TransferPlan {
@@ -607,6 +620,21 @@ pub(super) fn execute(
         .iter()
         .map(|(_, key, amount)| (key.as_str(), *amount))
         .collect();
+    let capture = if capture {
+        let archive = dir
+            .child(&capture::directory_name(generation), false)
+            .map_err(io::Error::other)?;
+        archive
+            .create_directory("transfer-primary")
+            .map_err(io::Error::other)?;
+        Some(
+            archive
+                .child("transfer-primary", false)
+                .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let setup = (|| {
         lease.require_transfer_drain()?;
@@ -685,7 +713,15 @@ pub(super) fn execute(
         return Ok(());
     }
 
-    let assembled = assemble(recipe, plan, transcripts, cpu, generation, guard);
+    let assembled = assemble(
+        recipe,
+        plan,
+        transcripts,
+        cpu,
+        generation,
+        guard,
+        capture.as_ref(),
+    );
     match assembled {
         // If the broker cannot prove its Job state, retain the fence.
         Err(error) => Err(error),
@@ -716,6 +752,7 @@ fn assemble(
     cpu: u8,
     generation: &str,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
+    capture: Option<&Directory>,
 ) -> io::Result<io::Result<SealedPage>> {
     let broker = &run.broker;
     let make_inputs = (|| {
@@ -737,12 +774,44 @@ fn assemble(
             }
             let destination = handoff.join(role.name());
             fs::create_dir(&destination)?;
+            let body_capture = if let Some(capture) = capture {
+                capture
+                    .create_directory(role.name())
+                    .map_err(io::Error::other)?;
+                Some(
+                    capture
+                        .child(role.name(), false)
+                        .map_err(io::Error::other)?,
+                )
+            } else {
+                None
+            };
             let source = if role == Role::Msi {
                 run.locals.clone()
             } else {
                 let config = &run.route.peers[&role];
                 let recv = &run.receivers[&role];
                 exclusive(&destination.join("receiver.der"), &recv.leaf)?;
+                let transcript = logs.remove(&role).ok_or_else(invalid)?;
+                if let Some(collect) = capture {
+                    collect
+                        .create(&format!("{}-receiver.der", role.name()), &recv.leaf)
+                        .map_err(io::Error::other)?;
+                    let wire = transcript
+                        .iter()
+                        .filter(|record| {
+                            record.get("paired").is_some()
+                                || matches!(record["op"].as_str(), Some("G" | "X"))
+                        })
+                        .try_fold(Vec::new(), |mut bytes, event| -> io::Result<_> {
+                            serde_json::to_writer(&mut bytes, event)?;
+                            bytes.push(b'\n');
+                            Ok(bytes)
+                        })?;
+                    collect
+                        .create(&format!("{}.ndjson", role.name()), &wire)
+                        .map_err(io::Error::other)?;
+                }
                 peers.insert(
                     role,
                     PeerProof {
@@ -750,7 +819,7 @@ fn assemble(
                         pin: config.peer.clone(),
                         generation: generation.into(),
                         receiver: lab::digest(&recv.leaf),
-                        transcript: logs.remove(&role).ok_or_else(invalid)?,
+                        transcript,
                     },
                 );
                 recv.home
@@ -761,6 +830,9 @@ fn assemble(
                 let bytes = read_regular(&source.join(&id), SIZE)?;
                 ensure(lab::digest(&bytes) == id, "short handoff object changed")?;
                 exclusive(&destination.join(&id), &bytes)?;
+                if let Some(files) = &body_capture {
+                    files.create(&id, &bytes).map_err(io::Error::other)?;
+                }
             }
         }
         exclusive(
@@ -866,9 +938,12 @@ fn assemble(
                 && launch["action"] == "assemble-short"
                 && launch["capabilities"] == 0
                 && launch["no_child_process_creation"] == true
+                && launch["handles"] == 3
+                && launch["job_member_count"] == 1
                 && launch["pid"] == proof["pid"]
                 && terminal["pid"] == proof["pid"]
                 && terminal["exit"] == 0
+                && terminal["job_active"] == 0
                 && terminal["job_drained"] == true
                 && proof["generation"] == generation
                 && proof["denials"]
@@ -876,7 +951,43 @@ fn assemble(
                     .is_some_and(|list| list.len() == 4 && list.iter().all(|e| e["code"] == 5)),
             "short broker isolation or lifecycle is unproved",
         )?;
+        let first = run
+            .plan
+            .pages
+            .first()
+            .and_then(|page| page.positions.first())
+            .ok_or_else(invalid)?;
+        let pid =
+            u32::try_from(proof["pid"].as_u64().ok_or_else(invalid)?).map_err(io::Error::other)?;
+        let store_read: short_pages::StoreReadObservation =
+            serde_json::from_value(proof["first_store_read"].clone())?;
+        store_read.verify(pid, &first.object)?;
         let bodies = run.check_pages(&proof, generation, &directory)?;
+        if let Some(capture) = capture {
+            capture
+                .create("page-seal.json", &seal)
+                .map_err(io::Error::other)?;
+            capture
+                .create("broker.der", &run.broker_certificate)
+                .map_err(io::Error::other)?;
+            for (ordinal, bytes) in bodies.iter().enumerate() {
+                guard(LabRole::Read)?;
+                capture
+                    .create(&format!("page-{ordinal}"), bytes)
+                    .map_err(io::Error::other)?;
+            }
+        }
+        eprintln!(
+            "{}",
+            json!({
+                "event":"mt013-isolation-observation","role":"broker","generation":generation,
+                "pid":pid,"parent_pid":python_pid,"image":run.route.broker.helper,
+                "route":run.route_pin,"launch":launch,"terminal":terminal,
+                "access_denials":proof["denials"],"store_read":store_read,
+                "page_seal_sha256":lab::digest(&seal),"local_job_empty":true,
+                "boot_ms":kvalah_platform::kernel_uptime_ms(),
+            }),
+        );
         // No scoring process has started. Publishing all validated pages is a prerequisite.
         for (i, bytes) in bodies.iter().enumerate() {
             guard(LabRole::Read)?;

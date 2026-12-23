@@ -6,7 +6,10 @@ use crate::ownership::{
     lab::{self, LabRole},
     lab_traffic,
 };
-use kvalah_memory_lab::{FragmentRead, FragmentReceiver, ReadGrant};
+use kvalah_memory_lab::{
+    FragmentRead, FragmentReceiver, ReadGrant,
+    attempt_evidence::{FailureCode, Phase},
+};
 use kvalah_platform::OwnedProcess;
 use kvalah_transport::duplex::WireQuota;
 use std::{
@@ -463,12 +466,14 @@ impl Relay {
         self.stopped.store(true, Ordering::Release);
         let _ = self.socket.shutdown(Shutdown::Both);
         let mut result = Ok(());
+        let mut panicked = false;
         for worker in self.workers {
-            let ended = worker
-                .join()
-                .map_err(|_| io::Error::other("fragment relay thread panicked"))?;
-            result = result.and(ended);
+            match worker.join() {
+                Ok(ended) => result = result.and(ended),
+                Err(_) => panicked = true,
+            }
         }
+        require(!panicked, "fragment relay thread panicked")?;
         Ok(result)
     }
 }
@@ -563,11 +568,44 @@ pub(super) fn supervise(
         }
     });
     let mut facts = Events::default();
+    let started = Instant::now();
+    let mut sequence = 0_u64;
+    let mut note_failure = |phase: Phase, code: FailureCode, error: &io::Error| {
+        // These observations contain no addresses or fragment material.
+        if let Some(role) = plan.fragment.planned_role() {
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"mt013-failure",
+                    "run":plan.fragment.run(),
+                    "generation":generation,
+                    "role":role,
+                    "phase":phase,
+                    "code":code,
+                    "pid":pid,
+                    "sequence":sequence,
+                    "mono_ns":started.elapsed().as_nanos().to_string(),
+                    "boot_ms":kvalah_platform::kernel_uptime_ms(),
+                    "error_kind":format!("{:?}",error.kind()),
+                    "os_error":error.raw_os_error(),
+                }),
+            );
+            sequence += 1;
+        }
+    };
     let result: io::Result<()> = (|| {
         loop {
             check(LabRole::Read)?;
             if let Some(status) = process.try_wait()? {
-                require(status.success(), "isolated fragment child failed")?;
+                if !status.success() {
+                    let error = io::Error::other("isolated fragment child failed");
+                    note_failure(
+                        Phase::FragmentDelivery,
+                        FailureCode::FragmentChildFailed,
+                        &error,
+                    );
+                    return Err(error);
+                }
                 break;
             }
             if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
@@ -590,29 +628,55 @@ pub(super) fn supervise(
                 }
                 check(LabRole::Read)?;
                 let (input, output) = pipes.take().ok_or_else(invalid)?;
-                bridged = Some(Relay::start(
-                    plan,
-                    generation,
-                    wire.clone(),
-                    input,
-                    output,
-                    start,
-                )?);
+                match Relay::start(plan, generation, wire.clone(), input, output, start) {
+                    Ok(relay) => bridged = Some(relay),
+                    Err(error) => {
+                        let code = if error.kind() == io::ErrorKind::TimedOut {
+                            FailureCode::TcpConnectTimeout
+                        } else {
+                            FailureCode::TcpConnectFailed
+                        };
+                        note_failure(Phase::FragmentConnect, code, &error);
+                        return Err(error);
+                    }
+                }
             }
         }
         Ok(())
     })();
-    let tree = if process.try_wait()?.is_some() {
-        process.drain_after_exit(Duration::from_secs(5))
-    } else {
-        process.terminate().map(|_| 0)
-    };
-    tree?;
+    let tree = process.try_wait().and_then(|exit| {
+        if exit.is_some() {
+            process.drain_after_exit(Duration::from_secs(5)).map(|_| ())
+        } else {
+            let ended = process.terminate()?;
+            require(
+                ended.is_some(),
+                "fragment child Job termination not observed",
+            )
+        }
+    });
+    if let Err(error) = tree {
+        note_failure(Phase::Release, FailureCode::CleanupFailed, &error);
+        return Err(error);
+    }
     drop(pipes);
     let relay = match bridged {
-        Some(relay) => relay.stop()?,
+        Some(relay) => match relay.stop() {
+            Ok(result) => result,
+            Err(error) => {
+                note_failure(Phase::Release, FailureCode::CleanupFailed, &error);
+                return Err(error);
+            }
+        },
         None => Ok(()),
     };
+    if let Err(error) = &relay {
+        note_failure(
+            Phase::FragmentDelivery,
+            FailureCode::FragmentRelayFailed,
+            error,
+        );
+    }
     reader
         .join()
         .map_err(|_| io::Error::other("fragment diagnostics thread panicked"))?;
@@ -627,6 +691,8 @@ pub(super) fn supervise(
             "fragment receiver proof missing",
         )?;
         let witness = facts.witness.ok_or_else(invalid)?;
+        let first = plan.fragment.reads().first().ok_or_else(invalid)?;
+        witness.verify_first_store_read(first)?;
         let launch = facts.launcher.ok_or_else(invalid)?;
         let terminal = facts.terminal.ok_or_else(invalid)?;
         require(
@@ -650,6 +716,21 @@ pub(super) fn supervise(
                 && (witness.rx, witness.tx) == wire.traffic(),
             "fragment receipt, wire tally or terminal mismatch",
         )?;
+        if let Some(role) = plan.fragment.planned_role() {
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"mt013-isolation-observation","role":"read-helper","provider":role,
+                    "generation":generation,"run":plan.fragment.run(),"pid":witness.pid,
+                    "parent_pid":pid,"peer_pin":plan.peer,"image":plan.helper,
+                    "launch":launch,"terminal":terminal,"access_denials":witness.denials,
+                    "store_read":witness.first_store_read(),
+                    "receiver_cert_sha256":lab::digest(leaf),
+                    "local_job_empty":true,
+                    "boot_ms":kvalah_platform::kernel_uptime_ms(),
+                }),
+            );
+        }
         Ok(facts.transcript)
     })();
     Ok(terminal)

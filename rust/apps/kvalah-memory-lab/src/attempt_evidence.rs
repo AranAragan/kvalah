@@ -2,7 +2,10 @@
 use crate::{hash, hex, short_campaign::ScoredRows, short_pages::Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,6 +16,8 @@ pub enum FailureCode {
     GpuDriverFailed,
     GpuSensorChildFailed,
     TcpConnectTimeout,
+    TcpConnectFailed,
+    FragmentRelayFailed,
     FragmentChildFailed,
     PeerEnrollmentFailed,
     AuthorityRefused,
@@ -470,7 +475,7 @@ pub fn replay(input: ArchivedAttempt<'_>) -> io::Result<Replay> {
             limit: "ROG enrollment command exited; remote cause not established",
         });
     }
-    let mut native_sequence = BTreeSet::new();
+    let mut native_sequence = BTreeMap::new();
     if let Some(raw) = diagnostic {
         for (offset, line) in raw.split(|byte| *byte == b'\n').enumerate() {
             let number = offset + 1;
@@ -481,8 +486,21 @@ pub fn replay(input: ArchivedAttempt<'_>) -> io::Result<Replay> {
                 context.observe(&row);
                 if row["event"] == "mt013-failure" {
                     let confirmed = native_failure(&row, number, line.as_bytes())?;
-                    if !native_sequence.insert((confirmed.pid, confirmed.sequence)) {
-                        return Err(invalid("duplicate native failure sequence"));
+                    let pid = confirmed
+                        .pid
+                        .ok_or_else(|| invalid("native failure has no process"))?;
+                    let sequence = confirmed
+                        .sequence
+                        .ok_or_else(|| invalid("native failure has no sequence"))?;
+                    let tick: u64 = confirmed
+                        .monotonic_ns
+                        .as_ref()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| invalid("native failure has no monotonic time"))?;
+                    if native_sequence.insert(pid, (sequence, tick)).is_some_and(
+                        |(last_sequence, last_tick)| sequence <= last_sequence || tick < last_tick,
+                    ) {
+                        return Err(invalid("native failure sequence or time went backwards"));
                     }
                     failures.push(confirmed);
                 }

@@ -482,6 +482,25 @@ pub(crate) fn cli(
     }
 }
 
+pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(ledger), Some(checkout), Some(anchors)) = (args.next(), args.next(), args.next())
+    else {
+        return Err(io::Error::other(
+            "expected CI ledger, independent checkout observations and external anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected CI evidence argument"));
+    }
+    let ledger = read_member(Path::new(&ledger), DOCUMENT_LIMIT)?;
+    let checkout = read_member(Path::new(&checkout), DOCUMENT_LIMIT)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let report = kvalah_memory_lab::ci_evidence::audit(&ledger, &checkout, &anchors)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn wire_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(outcome), Some(expected)) = (args.next(), args.next()) else {
         return Err(io::Error::other(
@@ -517,6 +536,69 @@ pub(crate) fn cuda_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<(
     Ok(())
 }
 
+pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let paths: Vec<_> = args.by_ref().take(8).collect();
+    let [
+        registration,
+        pin,
+        frozen,
+        bank,
+        catalog,
+        reference,
+        fragments,
+    ] = paths.as_slice()
+    else {
+        return Err(io::Error::other(
+            "expected UI addendum, external SHA-256, frozen rows, bank, catalog, reference and fragments directory",
+        ));
+    };
+    let pin = pin
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid UI addendum pin"))?;
+    let registration = read_member(Path::new(registration), 64 * 1024)?;
+    let frozen = read_member(Path::new(frozen), DOCUMENT_LIMIT)?;
+    let bank = read_member(Path::new(bank), 512 * 1024)?;
+    let catalog = read_member(Path::new(catalog), 64 * 1024)?;
+    let reference = read_member(Path::new(reference), 512 * 1024)?;
+    let fragments = Directory::open(Path::new(fragments)).map_err(io::Error::other)?;
+    let prepared = kvalah_memory_lab::ui_qualification::prepare(
+        &registration,
+        pin,
+        &frozen,
+        &bank,
+        &catalog,
+        &reference,
+        |digest| {
+            fragments
+                .read(digest, 3072)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "registered UI fragment missing")
+                })
+        },
+    )?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &prepared)?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn ui_timing_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(receipt), Some(expected)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected accepted CUDA receipt and independent anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected UI timing argument"));
+    }
+    let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
+    let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
+    let bound = short_campaign::verify_ui_timing_bound(&receipt, &expected)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &bound)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(measurements), Some(expected_digest)) = (args.next(), args.next()) else {
         return Err(io::Error::other(
@@ -534,6 +616,199 @@ pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<
     }
     let measured = serde_json::from_slice(&bytes)?;
     let report = kvalah_memory_lab::campaign_pairs::assess(measured)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureAnchors {
+    request_sha256: String,
+    supervisor_sha256: Option<String>,
+    accepted_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CaptureInspection {
+    generation: String,
+    request_sha256: String,
+    supervisor_verified: bool,
+    local_job_empty: Option<bool>,
+    protected_work_started: Option<bool>,
+    full_run_started: Option<bool>,
+    protected_cuda_spawn_observed: Option<bool>,
+    native_terminal_verified: bool,
+}
+
+fn inspect_capture(
+    capture: &Directory,
+    anchors: &CaptureAnchors,
+    accepted: Option<&[u8]>,
+) -> io::Result<CaptureInspection> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let read = |name, limit| capture.read(name, limit).map_err(io::Error::other);
+    let request = read("LAUNCH-REQUEST.json", 8192)?
+        .ok_or_else(|| invalid("native launch request is absent"))?;
+    if sha256(&request).to_string() != anchors.request_sha256 {
+        return Err(invalid(
+            "native launch request differs from its external anchor",
+        ));
+    }
+    let request: serde_json::Value = serde_json::from_slice(&request)?;
+    let binding = &request["binding"];
+    let generation = binding["generation"]
+        .as_str()
+        .filter(|raw| {
+            raw.parse::<u64>()
+                .is_ok_and(|value| value > 0 && value.to_string() == *raw)
+        })
+        .ok_or_else(|| invalid("native capture generation is invalid"))?;
+    if request["event"] != "protected_launch_requested" {
+        return Err(invalid(
+            "native capture does not describe a protected launch request",
+        ));
+    }
+    let (rows_expected, format) = match binding["selection"].as_str() {
+        Some("score-short") => (1, "kvalah.mt012.short-accepted/1"),
+        Some("score-short-four") => (3, "kvalah.mt012.short-accepted/1"),
+        Some("score-short-cache-v1") => (3, "kvalah.mt013.cache-qualification-accepted/1"),
+        Some("score-four") => (128, "kvalah.mt013.campaign-accepted/1"),
+        _ => {
+            return Err(invalid(
+                "native capture does not describe a frozen selection",
+            ));
+        }
+    };
+
+    let mut result = CaptureInspection {
+        generation: generation.into(),
+        request_sha256: anchors.request_sha256.clone(),
+        supervisor_verified: false,
+        local_job_empty: None,
+        protected_work_started: None,
+        full_run_started: None,
+        protected_cuda_spawn_observed: None,
+        native_terminal_verified: false,
+    };
+    let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
+        if accepted.is_some() || anchors.accepted_sha256.is_some() {
+            return Err(invalid(
+                "cannot verify acceptance without an anchored supervisor observation",
+            ));
+        }
+        return Ok(result);
+    };
+    let supervisor = read("SUPERVISOR.json", 8192)?
+        .ok_or_else(|| invalid("anchored native supervisor observation is missing"))?;
+    if sha256(&supervisor).to_string() != *supervisor_pin {
+        return Err(invalid(
+            "native supervisor observation differs from its external anchor",
+        ));
+    }
+    let supervisor: serde_json::Value = serde_json::from_slice(&supervisor)?;
+    if supervisor["event"] != "protected_supervisor_observation"
+        || supervisor["generation"] != generation
+    {
+        return Err(invalid(
+            "native supervisor observation describes another attempt",
+        ));
+    }
+    let observed = &supervisor["observation"];
+    result.supervisor_verified = true;
+    if observed["job_empty"] != true {
+        if accepted.is_some() || anchors.accepted_sha256.is_some() {
+            return Err(invalid(
+                "cannot verify acceptance while the local Job outcome is unknown",
+            ));
+        }
+        return Ok(result);
+    }
+    result.local_job_empty = Some(true);
+    let stream = |name, witness: &serde_json::Value| -> io::Result<Vec<u8>> {
+        let raw =
+            read(name, DOCUMENT_LIMIT)?.ok_or_else(|| invalid("native capture stream missing"))?;
+        if witness["sha256"] != sha256(&raw).to_string() || witness["bytes"] != raw.len() {
+            return Err(invalid(
+                "native capture stream differs from its recorded bytes",
+            ));
+        }
+        Ok(raw)
+    };
+    let frames = stream("NATIVE-FRAMES.ndjson", &observed["signed_frames"])?;
+    let diagnostics = stream("NATIVE-DIAGNOSTICS.log", &observed["diagnostics"])?;
+    let mut tcp = false;
+    let mut spawn = false;
+    for line in diagnostics.split(|&byte| byte == b'\n') {
+        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(line)
+            && event["generation"] == generation
+        {
+            tcp |= event["fragment_tcp_attempt"] == 1;
+            spawn |= event["event"] == "mt013-cuda-supervisor-spawned"
+                && event["pid"].as_u64().is_some_and(|pid| pid > 0);
+        }
+    }
+    result.protected_cuda_spawn_observed = Some(spawn);
+    result.protected_work_started = Some(tcp || spawn);
+    result.full_run_started = Some(rows_expected == 128 && (tcp || spawn));
+    let (raw, pin) = match (accepted, anchors.accepted_sha256.as_deref()) {
+        (Some(raw), Some(pin)) => (raw, pin),
+        (None, None) => return Ok(result),
+        _ => {
+            return Err(invalid(
+                "expected both the accepted receipt and its external anchor",
+            ));
+        }
+    };
+    if !spawn || observed["success"] != true || sha256(raw).to_string() != pin {
+        return Err(invalid(
+            "accepted receipt differs from its anchor or the observed launch",
+        ));
+    }
+    let accepted: serde_json::Value = serde_json::from_slice(raw)?;
+    if accepted["binding"] != *binding
+        || accepted["format"] != format
+        || accepted["accepted_at"]
+            .as_u64()
+            .is_none_or(|time| time == 0)
+    {
+        return Err(invalid("accepted receipt belongs to another launch"));
+    }
+    let rows: short_campaign::ScoredRows = serde_json::from_value(accepted["scored"].clone())?;
+    let captured = std::str::from_utf8(&frames)
+        .map_err(io::Error::other)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.rows.len() != rows_expected
+        || rows.terminal["steps"] != rows_expected
+        || rows.frames != captured
+    {
+        return Err(invalid(
+            "signed frame capture is incomplete or differs from the accepted receipt",
+        ));
+    }
+    rows.verify_frames()?;
+    result.native_terminal_verified = true;
+    Ok(result)
+}
+
+pub(crate) fn capture_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(profile), Some(anchors)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected native capture directory, external anchors and optional accepted receipt",
+        ));
+    };
+    let accepted = args
+        .next()
+        .map(|path| read_member(Path::new(&path), 512 * 1024))
+        .transpose()?;
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected native capture argument"));
+    }
+    let capture = Directory::open(Path::new(&profile)).map_err(io::Error::other)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let report = inspect_capture(&capture, &anchors, accepted.as_deref())?;
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     println!();
     Ok(())
@@ -608,6 +883,52 @@ mod tests {
         let retried = prepare(&evidence, &evidence, &anchors, None, previous)?;
         assert!(!retried.index_valid && retried.unsigned_request.is_none());
         assert_eq!(std::fs::read(home.path().join("INDEX.json"))?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_capture_and_tampered_native_output_are_never_treated_as_completed() -> io::Result<()>
+    {
+        use serde_json::json;
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let create = |name, raw| capture.create(name, raw).map_err(io::Error::other);
+        let req = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"1","selection":"score-four"},
+        }))?;
+        create("LAUNCH-REQUEST.json", &req)?;
+        let mut anchors = CaptureAnchors {
+            request_sha256: sha256(&req).to_string(),
+            supervisor_sha256: None,
+            accepted_sha256: None,
+        };
+        assert!(
+            inspect_capture(&capture, &anchors, None)?
+                .full_run_started
+                .is_none()
+        );
+        let diagnostics = b"{\"generation\":\"1\",\"fragment_tcp_attempt\":1}\n";
+        let signed = b"";
+        let supervisor = serde_json::to_vec(&json!({
+            "event":"protected_supervisor_observation", "generation":"1",
+            "observation":{
+                "job_empty":true, "success":false,
+                "signed_frames":{"bytes":0,"sha256":sha256(signed).to_string()},
+                "diagnostics":{"bytes":diagnostics.len(),"sha256":sha256(diagnostics).to_string()},
+            },
+        }))?;
+        create("SUPERVISOR.json", &supervisor)?;
+        create("NATIVE-FRAMES.ndjson", signed)?;
+        create("NATIVE-DIAGNOSTICS.log", diagnostics)?;
+        anchors.supervisor_sha256 = Some(sha256(&supervisor).to_string());
+        let result = inspect_capture(&capture, &anchors, None)?;
+        assert_eq!(result.full_run_started, Some(true));
+        assert!(!result.native_terminal_verified);
+        capture
+            .replace("NATIVE-DIAGNOSTICS.log", b"unconfirmed")
+            .map_err(io::Error::other)?;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
         Ok(())
     }
 

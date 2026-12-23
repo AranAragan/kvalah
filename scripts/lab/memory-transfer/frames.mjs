@@ -1,6 +1,6 @@
 // Local signed supervisor protocol. No control connection to a Worker.
-import {begin,online,readAuthority,readGrantProof} from "./stream.mjs";
-import {requireFullRun, requiresFullGate} from "./full-run-gate.mjs";
+import {begin,online,readAuthority} from "./stream.mjs";
+import {requiresFullGate} from "./full-run-gate.mjs";
 import {assertAcceptedShort, assertVerifiedCudaUse} from "./short-transition.mjs";
 import {assertCudaStartupIsolation} from "./short-isolation.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
@@ -22,13 +22,12 @@ check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
 const protectedShort=["score-short","score-short-four","score-short-cache-v1"].includes(mode);
-const campaign=mode==="score-four"&&n===128;
-const protectedRun=protectedShort||campaign;
+check(!requiresFullGate(mode,n),"full campaign uses the native --memory-campaign-run entry point","native_campaign_required");
 const routePin = process.argv[6];
 check(!existsSync(join(profile,"revoked")),"already used");
 async function acceptedShort(expectedGeneration) {
-  const {stdout} = await promisify(execFile)(exe,[profile,campaign?"--memory-campaign-result":"--memory-short-result"],
-    {windowsHide:true,timeout:campaign?12000:5000,maxBuffer:8192}).catch(()=>{
+  const {stdout} = await promisify(execFile)(exe,[profile,"--memory-short-result"],
+    {windowsHide:true,timeout:5000,maxBuffer:8192}).catch(()=>{
     throw Object.assign(new Error("native short result is unconfirmed"),
       {observationCode:"acceptance_receipt_unconfirmed"});
   });
@@ -36,8 +35,8 @@ async function acceptedShort(expectedGeneration) {
   assertAcceptedShort(accepted,expectedGeneration,n,mode);
   return accepted;
 }
-if(protectedRun){
-  check(n===(campaign?128:mode==="score-short"?1:3),"authorized protected row count");
+if(protectedShort){
+  check(n===(mode==="score-short"?1:3),"authorized protected row count");
   check(hash(readFileSync(join(profile,"route.json")))===routePin && routePin===config.route_sha256,
     "protected short route pin");
   if(existsSync(join(profile,"consumed"))){
@@ -92,27 +91,16 @@ function generationMarker(file) {
 }
 journal({schema:3,start:Date.now(),approved,recipe,route_pin:routePin??null,mode,n});
 try {
-  let campaignGrant;
-  phase = "checking-launch";
-  if (!protectedShort && requiresFullGate(mode,n)) {
-    const grant = await readGrantProof(exe,profile,config.route_sha256,routePin,recipe,approved)
-      .catch(() => null);
-    const attempt = {profile,routePin,approved,authority:grant,packet:config.packet};
-    requireFullRun(attempt);
-    check(campaign && grant.campaign_launcher,"native protected campaign authority required");
-    campaignGrant = grant;
-  }
   phase = "checking-authority";
-  const authority = !protectedRun && config.route_sha256 != null
+  const authority = !protectedShort && config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)
     : null;
   phase = "opening-peers";
-  broker = !protectedRun && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
+  broker = !protectedShort && online(mode) ? await begin(profile, config.packet, routePin, authority) : null;
   // Assert the original consent and deadline again after preparing the peers.
   authority?.validate();
-  campaignGrant?.validate();
   phase = "starting-native";
-  child = spawn(exe,[profile,campaign?"--memory-campaign-run":protectedShort?"--memory-short-run":"--memory-run"],
+  child = spawn(exe,[profile,protectedShort?"--memory-short-run":"--memory-run"],
     {stdio:["pipe","pipe","pipe"],windowsHide:true,shell:false});
   done = new Promise(resolve => {
     let spawnError = null;
@@ -139,7 +127,7 @@ try {
     }
   });
   child.stderr.on("error",captureFailed);
-  journal({state:"native-launch",pid:child.pid ?? null,generation:campaignGrant?.generation??null});
+  journal({state:"native-launch",pid:child.pid ?? null,generation:null});
   phase = "receiving-frames";
   const stream=createInterface({input:child.stdout,crlfDelay:Infinity});
   for await (const line of stream){
@@ -155,7 +143,7 @@ try {
       pk=key;
       session=msg.session;
       check(typeof session==="string" && msg.payload.data?.data?.container===true,"sandbox");
-      if(protectedRun) assertCudaStartupIsolation(msg.payload.data,mode);
+      if(protectedShort) assertCudaStartupIsolation(msg.payload.data,mode);
     }
     check(msg.session===session&&msg.payload.seq===seq&&msg.payload.role===(mode==="fit"?"train":"evaluate"),"out of order");
     check(msg.budget.gpu_target_pct<=25&&msg.budget.cpu_target_pct<=25&&msg.budget.daily_hours<=24,"limits");
@@ -168,13 +156,13 @@ try {
       const r=msg.payload.data.data;
       check(r.row===seq-1 && row.i===r.row && row.row_digest===r.digest && r.hits*3072===row.bytes,"generation binding");
     }
-    if(protectedRun&&seq>0&&!terminal){
+    if(protectedShort&&seq>0&&!terminal){
       shortProof ??= JSON.parse(readFileSync(join(profile,"short-pages.json"),"utf8"));
       shortGeneration ??= readFileSync(join(profile,"consumed"),"utf8");
       assertVerifiedCudaUse(shortProof, shortGeneration, n, seq-1, msg.payload.data.data,mode);
       shortRows+=1;
     }
-    if(protectedRun&&terminal)check(shortRows===n,"incomplete protected rows");
+    if(protectedShort&&terminal)check(shortRows===n,"incomplete protected rows");
     journal({seq,envelope,...(broker&&seq>0&&!terminal?{ttft_us:Number((arrival-request)/1000n)}:{})});
     if(broker&&seq<n){
       request=process.hrtime.bigint();
@@ -205,7 +193,7 @@ try {
   check(terminalGeneration!==null, "native terminal marker unconfirmed", "terminal_marker_missing");
   check(terminalGeneration===consumeGeneration, "terminal generation mismatch", "generation_mismatch");
   let accepted;
-  if(protectedRun){
+  if(protectedShort){
     check(terminalGeneration===shortGeneration, "short terminal generation mismatch", "generation_mismatch");
     phase="verifying-accepted-receipt";
     accepted=await acceptedShort(shortGeneration);

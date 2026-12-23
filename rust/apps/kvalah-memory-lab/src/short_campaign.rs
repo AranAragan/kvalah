@@ -400,12 +400,10 @@ pub struct CudaDenialObservation {
     pub verified_win32_access_denials: &'static [&'static str],
 }
 
-/// Reconstruct only CUDA startup denials from a previously accepted receipt.
-/// This does not attest to broker and helper isolation or current admission.
-pub fn verify_cuda_receipt_denials(
+fn anchored_cuda_receipt(
     raw: &[u8],
     expected: &CudaReceiptAnchor,
-) -> io::Result<CudaDenialObservation> {
+) -> io::Result<(String, ScoredRows)> {
     let digest = hex(&hash(raw));
     check(digest == expected.receipt_sha256)?;
     hex_id(&expected.desktop)?;
@@ -437,13 +435,88 @@ pub fn verify_cuda_receipt_denials(
             && scored.terminal["pid"] == scored.pid
             && scored.terminal["frozen"] == true,
     )?;
+    scored.verified_cuda_denials(&expected.frame_key, &selection)?;
+    Ok((digest, scored))
+}
+
+/// Reconstruct CUDA startup denials from a previously accepted receipt.
+pub fn verify_cuda_receipt_denials(
+    raw: &[u8],
+    expected: &CudaReceiptAnchor,
+) -> io::Result<CudaDenialObservation> {
+    let (digest, scored) = anchored_cuda_receipt(raw, expected)?;
     Ok(CudaDenialObservation {
         receipt_sha256: digest,
         generation: expected.generation.clone(),
         pid: scored.pid,
         rows: scored.rows.len(),
-        verified_win32_access_denials: scored
-            .verified_cuda_denials(&expected.frame_key, &selection)?,
+        verified_win32_access_denials: &ACCESS_DENIALS,
+    })
+}
+
+#[derive(Serialize)]
+pub struct UiTimingBound {
+    pub receipt_sha256: String,
+    pub generation: String,
+    pub kernel_intervals: usize,
+    pub work_duration_ns: u64,
+    pub scoring_span_ns: u64,
+    pub required_scheduled_events: u64,
+    pub minimum_scheduled_span_ns: u64,
+    pub best_case_scheduled_events: u64,
+    pub insufficient_even_with_zero_input_latency: bool,
+}
+
+fn ui_capacity(spans: &[(u64, u64)]) -> io::Result<(u64, u64, u64)> {
+    const STEP_NS: u64 = 250_000_000;
+    let first = spans.first().ok_or_else(bad)?.0;
+    let last = spans.last().ok_or_else(bad)?.1;
+    check(
+        spans.iter().all(|&(start, end)| start < end)
+            && spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+    )?;
+    let work: u64 = spans.iter().map(|(start, end)| end - start).sum();
+    let span = last.checked_sub(first).ok_or_else(bad)?;
+    let per_interval: u64 = spans
+        .iter()
+        .map(|(start, end)| 1 + (end - start) / STEP_NS)
+        .sum();
+    // A necessary bound. Separate kernel intervals may have incompatible phases
+    // on the grid, and measurement uncertainty or real input latency lowers it.
+    let best_case = (1 + span / STEP_NS).min(per_interval).min(40);
+    Ok((work, span, best_case))
+}
+
+/// Computes a feasibility bound from authenticated CUDA intervals in one session.
+pub fn verify_ui_timing_bound(
+    raw: &[u8],
+    expected: &CudaReceiptAnchor,
+) -> io::Result<UiTimingBound> {
+    let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
+    let tick = |value: &Value| -> io::Result<u64> {
+        generation_of(value)?.parse::<u64>().map_err(|_| bad())
+    };
+    let spans = scored
+        .rows
+        .iter()
+        .map(|row| {
+            Ok((
+                tick(&row["kernel_started_ns"])?,
+                tick(&row["kernel_finished_ns"])?,
+            ))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let (work_duration_ns, scoring_span_ns, best_case_scheduled_events) = ui_capacity(&spans)?;
+    Ok(UiTimingBound {
+        receipt_sha256,
+        generation: expected.generation.clone(),
+        kernel_intervals: spans.len(),
+        work_duration_ns,
+        scoring_span_ns,
+        required_scheduled_events: 32,
+        minimum_scheduled_span_ns: 7_750_000_000,
+        best_case_scheduled_events,
+        insufficient_even_with_zero_input_latency: best_case_scheduled_events < 32,
     })
 }
 
@@ -751,6 +824,21 @@ pub fn assess_portion(request: &Portion) -> PortionDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_timing_bound_preserves_cadence_and_excludes_gaps() -> io::Result<()> {
+        assert_eq!(
+            ui_capacity(&[(1, 453_000_001)])?,
+            (453_000_000, 453_000_000, 2)
+        );
+        assert_eq!(ui_capacity(&[(1, 7_750_000_001)])?.2, 32);
+        assert_eq!(
+            ui_capacity(&[(1, 453_000_001), (10_000_000_001, 10_453_000_001)])?.2,
+            4
+        );
+        assert!(ui_capacity(&[(1, 10), (7, 12)]).is_err());
+        Ok(())
+    }
 
     fn finite() -> Vec<u8> {
         vec![0; LEN]

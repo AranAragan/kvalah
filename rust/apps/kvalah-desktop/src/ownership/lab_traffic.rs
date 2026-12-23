@@ -207,6 +207,128 @@ pub(crate) fn finish_uncertain(root: &Directory, id: &str) -> io::Result<()> {
     })
 }
 
+#[cfg(feature = "memory-transfer-lab")]
+fn calibration_snapshot(root: &Directory) -> io::Result<serde_json::Value> {
+    let raw = root
+        .read(FILE, LIMIT as u64)
+        .map_err(io::Error::other)?
+        .ok_or_else(denied)?;
+    let ledger: Ledger = serde_json::from_slice(&raw)?;
+    let mut pending = ledger
+        .operations
+        .values()
+        .filter(|charge| charge.settled.is_none());
+    let open_bytes = pending.try_fold(0_u64, |sum, charge| {
+        sum.checked_add(charge.reserved).ok_or_else(denied)
+    })?;
+    Ok(serde_json::json!({
+        "day": ledger.day,
+        "charged_bytes": ledger.charged()?,
+        "open_bytes": open_bytes,
+        "open_reservations": ledger.operations.values().filter(|item|item.settled.is_none()).count(),
+        "ledger_sha256": kvalah_protocol::hash::sha256(&raw).to_string(),
+    }))
+}
+
+/// Replays the real ledger transitions with an isolated local clock and root.
+/// This calibrates the collector and never produces a physical quota verdict.
+#[cfg(feature = "memory-transfer-lab")]
+pub(crate) fn calibration_cli() -> io::Result<()> {
+    use serde_json::json;
+
+    const BOUND: u64 = 1_846_033;
+    const DAY: u32 = 20_808;
+    const OP: &str = "quota-calibration";
+    let private = tempfile::tempdir()?;
+    let open = || Directory::open(private.path()).map_err(io::Error::other);
+    let complete = |root: &Directory, day, actual| {
+        transaction_at(root, || Ok(day), |ledger| ledger.finish(OP, actual))
+    };
+    let setup = |root: &Directory| {
+        transaction_at(
+            root,
+            || Ok(DAY),
+            |ledger| ledger.reserve_exact(BOUND, &[(OP, BOUND)]),
+        )
+    };
+    let snapshot = || calibration_snapshot(&open()?);
+    let mut samples = Vec::new();
+    let mut record = |event, before, after, rejected| {
+        samples.push(json!({"event":event,"before":before,"after":after,"rejected":rejected}));
+    };
+
+    setup(&open()?)?;
+    let initial = snapshot()?;
+    let rejected = transaction_at(&open()?, || Ok(DAY - 1), |_| Ok(())).is_err();
+    let backward = snapshot()?;
+    if !rejected || backward != initial {
+        return Err(denied());
+    }
+    record("backward-day", initial.clone(), backward, rejected);
+
+    transaction_at(&open()?, || Ok(DAY + 1), |_| Ok(()))?;
+    let rolled = snapshot()?;
+    if rolled["day"] != DAY + 1 || rolled["open_bytes"] != BOUND || rolled["charged_bytes"] != BOUND
+    {
+        return Err(denied());
+    }
+    record("forward-roll", initial, rolled.clone(), false);
+
+    let restarted = snapshot()?;
+    if restarted != rolled {
+        return Err(denied());
+    }
+    record("restart", rolled, restarted.clone(), false);
+
+    let rejected = transaction_at(
+        &open()?,
+        || Ok(DAY + 1),
+        |ledger| ledger.reserve_exact(BOUND, &[("other-role-a", 1), ("other-role-b", 1)]),
+    )
+    .is_err();
+    let after_rejected = snapshot()?;
+    if !rejected || after_rejected != restarted {
+        return Err(denied());
+    }
+    record("lot-rejected", restarted, after_rejected, rejected);
+
+    complete(&open()?, DAY + 1, Some(0))?;
+    let zero_wire = snapshot()?;
+    complete(&open()?, DAY + 1, Some(0))?;
+    let duplicate = snapshot()?;
+    if duplicate != zero_wire
+        || duplicate["open_reservations"] != 0
+        || duplicate["charged_bytes"] != 0
+    {
+        return Err(denied());
+    }
+    record("duplicate-receipt", zero_wire.clone(), duplicate, false);
+
+    let uncertain_root = tempfile::tempdir()?;
+    let uncertain = Directory::open(uncertain_root.path()).map_err(io::Error::other)?;
+    setup(&uncertain)?;
+    complete(&uncertain, DAY + 1, None)?;
+    let unknown_wire = calibration_snapshot(&uncertain)?;
+    if unknown_wire["open_reservations"] != 0 || unknown_wire["charged_bytes"] != BOUND {
+        return Err(denied());
+    }
+
+    serde_json::to_writer_pretty(
+        &mut io::stdout().lock(),
+        &json!({
+            "schema": 1,
+            "kind": "isolated_quota_calibration",
+            "physical_observation": false,
+            "fixture_limit_bytes": BOUND,
+            "samples": samples,
+            "simulated_zero_wire": zero_wire,
+            "simulated_unknown_wire": unknown_wire,
+        }),
+    )?;
+    println!();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

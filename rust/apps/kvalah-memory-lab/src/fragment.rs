@@ -247,7 +247,7 @@ mod receiver {
     use super::*;
     use crate::{
         Identity, LEN, Pair, StorageAction, StorageLink, Store, WireQuota, bad, client, deny_files,
-        planned_wire_window, read_limited,
+        planned_wire_window, read_limited, short_pages::StoreReadObservation,
     };
     use ring::{
         rand::SystemRandom,
@@ -260,6 +260,7 @@ mod receiver {
         net::SocketAddrV4,
         path::{Path, PathBuf},
         sync::mpsc,
+        time::Instant,
     };
     use x509_parser::prelude::{FromDer, X509Certificate};
     const READ_WITNESS: &[u8] = b"Kvalah-MT01-fragment-read/v1\0";
@@ -292,6 +293,21 @@ mod receiver {
         pub denials: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub objects: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_store_read: Option<StoreReadObservation>,
+    }
+
+    impl FragmentRead {
+        pub fn first_store_read(&self) -> Option<&StoreReadObservation> {
+            self.first_store_read.as_ref()
+        }
+
+        pub fn verify_first_store_read(&self, object: &str) -> io::Result<()> {
+            self.first_store_read
+                .as_ref()
+                .ok_or_else(bad)?
+                .verify(self.pid, object)
+        }
     }
 
     #[derive(Deserialize, Serialize)]
@@ -341,6 +357,7 @@ mod receiver {
     }
 
     pub(crate) fn receive_isolated() -> io::Result<()> {
+        let started = Instant::now();
         let raw = read_limited(Path::new("fragment-receiver.json"), 64 * 1024)?;
         let p: FragmentReceiver = serde_json::from_slice(&raw)?;
         check(matches!(p.fragment, ReadGrant::Campaign(_)) || raw.len() <= 8192)?;
@@ -403,12 +420,16 @@ mod receiver {
         )?;
         let store = Store::open(fresh)?;
         check(store.count == p.fragment.unique().len())?;
+        let mut first_store_read = None;
         for id in reads {
-            check(
-                store
-                    .get(&parse_id(id)?)?
-                    .is_some_and(|data| data.len() == LEN),
-            )?;
+            let before = started.elapsed();
+            let actual = store.get(&parse_id(id)?)?.ok_or_else(bad)?;
+            let after = started.elapsed();
+            check(actual.len() == LEN)?;
+            if first_store_read.is_none() {
+                first_store_read =
+                    Some(StoreReadObservation::observed(id, &actual, before, after)?);
+            }
         }
         let (rx, tx) = quota.traffic();
         let proof = FragmentRead {
@@ -424,6 +445,7 @@ mod receiver {
             tx,
             denials,
             objects: matches!(p.fragment, ReadGrant::Short(_)).then(|| reads.to_vec()),
+            first_store_read,
         };
         let signature = me
             .signer

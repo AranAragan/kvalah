@@ -1,0 +1,141 @@
+//! Durable raw output for a single native campaign invocation.
+use super::receipt::Binding;
+use kvalah_protocol::hash::sha256;
+use kvalah_storage::Directory;
+use serde_json::json;
+use std::{
+    fs::File,
+    io,
+    process::{Command, Stdio},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+const FRAMES: &str = "NATIVE-FRAMES.ndjson";
+const DIAGNOSTICS: &str = "NATIVE-DIAGNOSTICS.log";
+const CAPTURE_LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(super) fn directory_name(generation: &str) -> String {
+    format!("mt013-capture-{generation}")
+}
+
+pub(in super::super) struct CampaignCapture {
+    dir: Directory,
+    frames: File,
+    diagnostics: File,
+    started: Instant,
+    generation: String,
+}
+
+impl CampaignCapture {
+    pub(in super::super) fn begin(profile: &Directory, binding: &Binding) -> io::Result<Self> {
+        let name = directory_name(&binding.generation);
+        let started = Instant::now();
+        let requested_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        // A single invocation can claim this generation. An existing directory
+        // stays available to read and reconcile after loss of the caller's ACK.
+        profile.create_directory(&name).map_err(io::Error::other)?;
+        let dir = profile.child(&name, false).map_err(io::Error::other)?;
+        let frames = dir.create_stream(FRAMES).map_err(io::Error::other)?;
+        let diagnostics = dir.create_stream(DIAGNOSTICS).map_err(io::Error::other)?;
+        let request = serde_json::to_vec(&json!({
+            "schema":1,
+            "event":"protected_launch_requested",
+            "requested_unix_ms":requested_at.as_millis(),
+            "boot_ms":kvalah_platform::kernel_uptime_ms(),
+            "supervisor_pid":std::process::id(),
+            "binding": binding,
+        }))?;
+        dir.create("LAUNCH-REQUEST.json", &request)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            dir,
+            frames,
+            diagnostics,
+            started,
+            generation: binding.generation.clone(),
+        })
+    }
+
+    pub(in super::super) fn attach(&self, owned: &mut Command) -> io::Result<()> {
+        owned
+            .stdin(Stdio::null())
+            .stdout(self.frames.try_clone()?)
+            .stderr(self.diagnostics.try_clone()?);
+        Ok(())
+    }
+
+    pub(in super::super) fn record_supervisor(self, outcome: &io::Result<bool>) -> io::Result<()> {
+        let observation = match outcome {
+            Ok(success) => {
+                self.frames.sync_all()?;
+                self.diagnostics.sync_all()?;
+                let digest = |name| -> io::Result<_> {
+                    let bytes = self
+                        .dir
+                        .read(name, CAPTURE_LIMIT)
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "campaign capture missing")
+                        })?;
+                    Ok(json!({"bytes":bytes.len(),"sha256":sha256(&bytes).to_string()}))
+                };
+                json!({
+                    "job_empty": true,
+                    "success": success,
+                    "signed_frames": digest(FRAMES)?,
+                    "diagnostics": digest(DIAGNOSTICS)?,
+                })
+            }
+            Err(error) => json!({
+                "job_empty": null, "success": null,
+                "error_kind": format!("{:?}", error.kind()),
+                "os_error": error.raw_os_error(),
+            }),
+        };
+        let record = serde_json::to_vec(&json!({
+            "schema":1,
+            "event":"protected_supervisor_observation",
+            "generation":self.generation,
+            "since_request_ns":self.started.elapsed().as_nanos().to_string(),
+            "boot_ms":kvalah_platform::kernel_uptime_ms(),
+            "observation":observation,
+        }))?;
+        self.dir
+            .create("SUPERVISOR.json", &record)
+            .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn capture_does_not_retry_an_unconfirmed_invocation_or_claim_release() -> io::Result<()> {
+        let path = tempfile::tempdir()?;
+        let profile = Directory::open(path.path()).map_err(io::Error::other)?;
+        let pin = "a".repeat(64);
+        let binding: Binding = serde_json::from_value(json!({
+            "generation":"51","profile":pin,"identity":pin,"consent":pin,"config":pin,
+            "route":pin,"desktop":pin,"input":pin,"model":pin,"memory":pin,"protocol":pin,
+            "selection":"score-four","peers":{},
+        }))?;
+        let mut capture = CampaignCapture::begin(&profile, &binding)?;
+        capture
+            .diagnostics
+            .write_all(b"captured before failure\n")?;
+        let released = Err(io::Error::new(io::ErrorKind::TimedOut, "fixture only"));
+        capture.record_supervisor(&released)?;
+        assert!(CampaignCapture::begin(&profile, &binding).is_err());
+        let result: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            path.path().join("mt013-capture-51/SUPERVISOR.json"),
+        )?)?;
+        assert_eq!(result["generation"], "51");
+        assert!(result["observation"]["job_empty"].is_null());
+        assert!(result["observation"].get("signed_frames").is_none());
+        Ok(())
+    }
+}
