@@ -94,6 +94,7 @@ kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.js
 kvalah-desktop --memory-quota-calibration
 kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments>
+kvalah-desktop --memory-stage-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments> <new-input-directory>
 kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
@@ -180,7 +181,11 @@ the live owner's remaining limit before requesting consent. Settlement uses
 actual transport bytes. The UI timing command derives a necessary scheduling bound
 from a previously signed scoring receipt. The UI plan check re-derives only
 the registered subset and checks its page digests and planned network bounds
-before any new measurement.
+before any new measurement. Staging writes the selected row bytes, the
+scoped page catalog and the exact cold read sequence for each participant.
+Rust checks their registered digests and publishes INPUTS.json last in a
+fresh directory. The manifest describes the frozen input and projected wire
+allowances. Actual execution requires the separate protected grant.
 
 For UI presentation, retain the original scoped PresentMon 2.6.1 CSV with
 QPC and display metadata. Review it with independently checked CSV SHA-256,

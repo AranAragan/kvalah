@@ -771,8 +771,11 @@ pub(crate) fn cuda_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<(
     Ok(())
 }
 
-pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let paths: Vec<_> = args.by_ref().take(8).collect();
+pub(crate) fn ui_qualification_cli(
+    stage: bool,
+    mut args: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    let paths: Vec<_> = args.by_ref().take(7).collect();
     let [
         registration,
         pin,
@@ -790,6 +793,19 @@ pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> 
     let pin = pin
         .to_str()
         .ok_or_else(|| io::Error::other("invalid UI addendum pin"))?;
+    let output = args.next();
+    if args.next().is_some() || output.is_some() != stage {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "UI staging requires one new output directory",
+        ));
+    }
+    if stage && pin != kvalah_memory_lab::ui_qualification::REGISTERED_ADDENDUM {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UI input staging requires the registered addendum",
+        ));
+    }
     let registration = read_member(Path::new(registration), 64 * 1024)?;
     let frozen = read_member(Path::new(frozen), DOCUMENT_LIMIT)?;
     let bank = read_member(Path::new(bank), 512 * 1024)?;
@@ -812,9 +828,58 @@ pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> 
                 })
         },
     )?;
+    if let Some(output) = output {
+        stage_ui_inputs(Path::new(&output), &prepared)?;
+    }
     serde_json::to_writer_pretty(io::stdout().lock(), &prepared)?;
     println!();
     Ok(())
+}
+
+fn stage_ui_inputs(
+    path: &Path,
+    prepared: &kvalah_memory_lab::ui_qualification::Preparation,
+) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|file| file.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid UI evidence directory name",
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = Directory::open(parent).map_err(io::Error::other)?;
+    parent.create_directory(name).map_err(io::Error::other)?;
+    let output = parent.child(name, false).map_err(io::Error::other)?;
+    let mut inventory = BTreeMap::new();
+    let mut record = |member: &str, bytes: &[u8]| -> io::Result<()> {
+        output.create(member, bytes).map_err(io::Error::other)?;
+        inventory.insert(member.to_owned(), sha256(bytes).to_string());
+        Ok(())
+    };
+    record("rows.json", &prepared.inputs.rows)?;
+    record("ui-catalog.json", &prepared.inputs.scoped_catalog)?;
+    for (&role, reads) in &prepared.inputs.ordered_reads {
+        record(
+            &format!("{}-reads.json", role.name()),
+            &serde_json::to_vec(reads)?,
+        )?;
+    }
+    let manifest = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema": 1,
+        "kind": "mt013-ui-qualification-inputs",
+        "files": inventory,
+        "plan": prepared,
+        "physical": "NOT_RUN",
+    }))?;
+    output
+        .create("INPUTS.json", &manifest)
+        .map_err(io::Error::other)
 }
 
 pub(crate) fn cuda_supervisor_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {

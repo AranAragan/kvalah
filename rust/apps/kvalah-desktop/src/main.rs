@@ -210,8 +210,11 @@ async fn main() -> io::Result<()> {
         return memory_evidence::cuda_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
-    if first == "--memory-check-ui-qualification" {
-        return memory_evidence::ui_qualification_cli(args);
+    if first == "--memory-check-ui-qualification" || first == "--memory-stage-ui-qualification" {
+        return memory_evidence::ui_qualification_cli(
+            first == "--memory-stage-ui-qualification",
+            args,
+        );
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-ui-timing-bound" {

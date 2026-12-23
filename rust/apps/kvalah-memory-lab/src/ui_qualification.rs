@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, io};
 
+pub const REGISTERED_ADDENDUM: &str =
+    "d5c5ab3718fd763364d80491ca00268338b3c91638f69373a356d273b1a58a2a";
+pub const SUBSET: &str = "db193f69e715f528569ea8ae4026a53b7e5e96a9b68ecea4386a8ff70d8cc878";
+pub const SCOPED_CATALOG: &str = "27af7a1e1bbc8f3eb97b3e4d496eb0343f23bb387a9ab8240949e64a5a0d3a62";
 const FIRST_UNQUALIFIED_ROW: usize = 4;
 const COUNT: usize = 32;
 const GRID_US: u64 = 250_000;
@@ -59,6 +63,37 @@ pub struct Preparation {
     pub ideal_longest_row_with_duty_us: u64,
     pub ideal_remaining_cadence_us: u64,
     pub hardware_cadence_verified: bool,
+    pub subset_catalog_sha256: String,
+    pub ordered_reads_sha256: BTreeMap<Role, String>,
+    #[serde(skip)]
+    pub inputs: PreparedInputs,
+}
+
+pub struct PreparedInputs {
+    pub rows: Vec<u8>,
+    pub scoped_catalog: Vec<u8>,
+    pub ordered_reads: BTreeMap<Role, Vec<String>>,
+}
+
+pub fn pinned_reads(role: Role) -> (usize, &'static str) {
+    match role {
+        Role::Msi => (
+            113,
+            "458f93bfcefb6789f4c788562419b048083ed909331235e8eac06a879d0c380a",
+        ),
+        Role::Rog => (
+            127,
+            "9b04e80db1c1c6e642deacbf6275d1f3af78849198bfa4acb27e6e7f8c8ee49e",
+        ),
+        Role::Mac => (
+            89,
+            "b34f4ca1658fb316786f3c60626127aa08d7857d0bb54570214e31fec6482e6f",
+        ),
+        Role::S21 => (
+            105,
+            "004ce85b2246224f81dd7f274a444b3572014d837ca3f7c241cf3613853a5470",
+        ),
+    }
 }
 
 pub fn prepare(
@@ -109,13 +144,25 @@ pub fn prepare(
     }
     check(indices.len() == COUNT && indices == registration.indices_zero_based)?;
     let selected = indices.iter().map(|&i| &source[i]).collect::<Vec<_>>();
-    let subset_sha256 = hex(&hash(&serde_json::to_vec(&selected)?));
-    check(subset_sha256 == registration.subset_sha256)?;
-    // Derive the registered subset's positions from the already frozen catalog.
-    // Evaluation, grants and connections are outside this function.
+    let encoded_rows = serde_json::to_vec(&selected)?;
+    let subset_sha256 = hex(&hash(&encoded_rows));
+    check(subset_sha256 == registration.subset_sha256 && subset_sha256 == SUBSET)?;
     let plan = Selection::ScoreFour.authorize(frozen, frozen, bank, Some(catalog))?;
+    let frozen_catalog = crate::campaign::catalog(catalog)?;
+    let page_identities: Vec<_> = indices
+        .iter()
+        .map(|&ordinal| &frozen_catalog[ordinal])
+        .collect();
+    let mut scoped_catalog =
+        serde_json::to_vec(&serde_json::json!({"pages": page_identities, "schema": 1}))?;
+    scoped_catalog.push(b'\n');
+    let subset_catalog_sha256 = hex(&hash(&scoped_catalog));
+    check(subset_catalog_sha256 == SCOPED_CATALOG)?;
     let mut positions = BTreeMap::<Role, usize>::new();
-    let mut cold_reads = BTreeMap::<Role, usize>::new();
+    let mut ordered_reads: BTreeMap<Role, Vec<String>> = Role::ALL
+        .into_iter()
+        .map(|role| (role, Vec::new()))
+        .collect();
     for ordinal in indices {
         let page = plan.pages.get(ordinal).ok_or_else(bad)?;
         page.assemble(|_, object| read_fragment(&hex(&object)))?;
@@ -123,16 +170,32 @@ pub fn prepare(
             *positions.entry(entry.role).or_default() += 1;
         }
         for role in Role::ALL {
-            *cold_reads.entry(role).or_default() += page.ordered_reads(role).len();
+            ordered_reads
+                .get_mut(&role)
+                .ok_or_else(bad)?
+                .extend(page.ordered_reads(role).into_iter().map(str::to_owned));
         }
     }
     check(positions == registration.workload.positions_per_role)?;
+    let cold_reads: BTreeMap<_, _> = ordered_reads
+        .iter()
+        .map(|(&role, reads)| (role, reads.len()))
+        .collect();
     check(
         cold_reads
             == registration
                 .workload
                 .expected_cold_reads_per_page_summed_by_role,
     )?;
+    let ordered_reads_sha256 = ordered_reads
+        .iter()
+        .map(|(&role, reads)| {
+            let actual = hex(&hash(&serde_json::to_vec(reads)?));
+            let (count, expected) = pinned_reads(role);
+            check(reads.len() == count && actual == expected)?;
+            Ok((role, actual))
+        })
+        .collect::<io::Result<_>>()?;
     let reserved_wire_bounds = cold_reads
         .iter()
         .filter(|(role, _)| **role != Role::Msi)
@@ -159,5 +222,12 @@ pub fn prepare(
         ideal_longest_row_with_duty_us: duty,
         ideal_remaining_cadence_us: GRID_US.saturating_sub(duty),
         hardware_cadence_verified: false,
+        subset_catalog_sha256,
+        ordered_reads_sha256,
+        inputs: PreparedInputs {
+            rows: encoded_rows,
+            scoped_catalog,
+            ordered_reads,
+        },
     })
 }
