@@ -45,6 +45,16 @@ standalone Rust program. The historical and queued MT01.3 evidence both
 require all 19 original Hosted jobs. Results from the physical MacBook are
 recorded separately. [GitHub job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
+The native local controller starts with the existing OpenSSH identity from
+private MacLab settings. Inspection only collects the machine and original
+checkout state, with its own timeout and immutable local output. A successful
+preflight precedes preparation of a detached test worktree.
+
+~~~text
+kvalah-desktop --memory-local-mac-ci-plan <candidate-scope.json>
+kvalah-desktop --memory-local-mac-ci-inspect <private-mac-connection.json> <new-inspection-directory>
+~~~
+
 ## Physical LAN
 
 Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.

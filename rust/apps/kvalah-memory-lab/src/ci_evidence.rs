@@ -133,6 +133,38 @@ struct StepPolicy {
     conditional: BTreeMap<String, Vec<String>>,
 }
 
+impl StepPolicy {
+    fn required_for(&self, job: &str) -> impl Iterator<Item = &String> {
+        self.required.iter().chain(
+            self.conditional.iter().filter_map(move |(label, jobs)| {
+                jobs.iter().any(|name| name == job).then_some(label)
+            }),
+        )
+    }
+}
+
+fn step_policies() -> io::Result<Vec<StepPolicy>> {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../scripts/lab/memory-transfer/hosted-ci-steps.json"
+    )))
+    .map_err(io::Error::other)
+}
+
+/// Labels shared with the local Mac qualification plan. The labels do not
+/// turn a local observation into a Hosted job.
+pub fn required_steps(workflow: &str, job: &str) -> io::Result<Vec<String>> {
+    if !EXPECTED_JOBS.contains(&(workflow, job)) {
+        return Err(invalid("step request is outside the Hosted roster"));
+    }
+    let policies = step_policies()?;
+    let policy = policies
+        .iter()
+        .find(|policy| policy.jobs.iter().any(|name| name == job))
+        .ok_or_else(|| invalid("CI job has no required step policy"))?;
+    Ok(policy.required_for(job).cloned().collect())
+}
+
 fn matches_step(label: &str, actual: &str) -> bool {
     if label == "upload-artifact" {
         actual.starts_with("Run actions/upload-artifact@")
@@ -165,25 +197,15 @@ fn checked_steps(job: &Job, policy: &StepPolicy) -> bool {
     }
 
     checkout_at.is_some_and(|checkout| {
-        policy
-            .required
-            .iter()
-            .chain(
-                policy
-                    .conditional
-                    .iter()
-                    .filter(|(_, jobs)| jobs.contains(&job.name))
-                    .map(|(label, _)| label),
-            )
-            .all(|label| {
-                let mut matches = job
-                    .steps
-                    .iter()
-                    .filter(|step| matches_step(label, &step.name));
-                matches.next().is_some_and(|step| {
-                    step.number > checkout && step.conclusion.as_deref() == Some("success")
-                }) && matches.next().is_none()
-            })
+        policy.required_for(&job.name).all(|label| {
+            let mut matches = job
+                .steps
+                .iter()
+                .filter(|step| matches_step(label, &step.name));
+            matches.next().is_some_and(|step| {
+                step.number > checkout && step.conclusion.as_deref() == Some("success")
+            }) && matches.next().is_none()
+        })
     })
 }
 
@@ -207,10 +229,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             "CI evidence belongs to a different repository or candidate",
         ));
     }
-    let policies: Vec<StepPolicy> = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../scripts/lab/memory-transfer/hosted-ci-steps.json"
-    )))?;
+    let policies = step_policies()?;
     let mut attempts = BTreeMap::new();
     let mut latest = BTreeMap::new();
     let mut slots = BTreeSet::new();

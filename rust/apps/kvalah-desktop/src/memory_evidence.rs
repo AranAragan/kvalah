@@ -1,6 +1,7 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
 pub(crate) mod hosted_ci;
+pub(crate) mod local_mac;
 pub(crate) mod outcome;
 pub(crate) mod pilot_inputs;
 pub(crate) mod stop_probe;

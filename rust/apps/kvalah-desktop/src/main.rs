@@ -218,6 +218,14 @@ async fn main() -> io::Result<()> {
         return memory_evidence::hosted_ci_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-plan" {
+        return memory_evidence::local_mac::plan(args);
+    }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == "--memory-local-mac-ci-inspect" {
+        return memory_evidence::local_mac::inspect(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-android-wire" {
         return memory_evidence::wire_cli(args);
     }
