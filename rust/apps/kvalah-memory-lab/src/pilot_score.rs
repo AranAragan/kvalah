@@ -109,12 +109,15 @@ fn verified(raw: &[u8], pin: &str) -> io::Result<Value> {
     if hash(raw) != parse_id(pin)? {
         return Err(invalid("frozen pilot evidence digest changed"));
     }
+    parse_unique_json(raw)
+}
+
+pub(crate) fn parse_unique_json(raw: &[u8]) -> io::Result<Value> {
     let StrictValue(value) = serde_json::from_slice(raw)?;
     Ok(value)
 }
 
-// The historical scorer rejects repeated keys in any object, including
-// objects outside the fields used for scoring.
+// Reject repeated keys even outside the fields used for accounting or scoring.
 struct StrictValue(Value);
 
 impl<'de> Deserialize<'de> for StrictValue {
@@ -140,7 +143,7 @@ impl<'de> Deserialize<'de> for StrictValue {
             }
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<StrictValue, E> {
                 let number = serde_json::Number::from_f64(value)
-                    .ok_or_else(|| E::custom("non-finite pilot evidence"))?;
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
                 Ok(StrictValue(number.into()))
             }
             fn visit_str<E: de::Error>(self, value: &str) -> Result<StrictValue, E> {
@@ -157,7 +160,7 @@ impl<'de> Deserialize<'de> for StrictValue {
                 let mut values = serde_json::Map::new();
                 while let Some((key, StrictValue(value))) = map.next_entry()? {
                     if values.insert(key, value).is_some() {
-                        return Err(de::Error::custom("duplicate pilot evidence member"));
+                        return Err(de::Error::custom("duplicate JSON object member"));
                     }
                 }
                 Ok(StrictValue(Value::Object(values)))

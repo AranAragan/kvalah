@@ -65,6 +65,19 @@ externally identified job and leaves the primary files untouched.
 cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- <evidence-dir> <commit> <Linux|macOS|Windows>
 ~~~
 
+The `queued-rust-offload-accounting` policy runs the paired accounting,
+five-arm study and frozen-plan tests in Rust. The offline command reads
+sanitized receipt counters and preserves trial ordering, separate byte
+representations, and the original distinction between fixtures and reported
+usage. Historical Python commands remain available for differential review.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example offload_accounting -- paired <receipts.jsonl>
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example offload_accounting -- study <receipts.jsonl>
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example offload_accounting -- plan <configuration-sha256>
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example offload_accounting -- review <configuration-sha256> <receipts.jsonl>
+~~~
+
 The `queued-rust-package` policy binds the required ARM64 package hash
 step to its Rust command and both artifact uploads. The command verifies the
 matching DMG and ZIP against the existing checksum receipt and emits the

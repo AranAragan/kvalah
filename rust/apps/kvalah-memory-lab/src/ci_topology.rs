@@ -21,6 +21,7 @@ pub enum QueuePolicy {
     QueuedRustPackage,
     QueuedRustFusion,
     QueuedRustMacArchive,
+    QueuedRustOffloadAccounting,
 }
 
 #[derive(Clone, Copy)]
@@ -442,13 +443,24 @@ fn required_script<'a>(lines: &'a [&'a str], name: &str) -> io::Result<Vec<&'a s
         .collect())
 }
 
-fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
+const OFFLOAD_PAIRED_PYTHON: &str = "python -B rust/tests/offload/test_paired_usage.py";
+const OFFLOAD_PAIRED_RUST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib offload_accounting::tests";
+const OFFLOAD_TOPOLOGY_LEGACY: &str = r#""$topology" queued-rust-offload "$GITHUB_WORKSPACE""#;
+const OFFLOAD_TOPOLOGY_ACCOUNTING: &str =
+    r#""$topology" queued-rust-offload-accounting "$GITHUB_WORKSPACE""#;
+
+fn check_offload_proof(lines: &[&str], native_accounting: bool) -> io::Result<()> {
     require(
         scalar(lines, 4, "if")?.is_none() && scalar(lines, 4, "continue-on-error")?.is_none(),
         "Offload job can skip its native proof",
     )?;
     let install = required_script(lines, "Install test oracle and pinned tools")?;
     let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
+    let (topology, accounting) = if native_accounting {
+        (OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_PAIRED_RUST)
+    } else {
+        (OFFLOAD_TOPOLOGY_LEGACY, OFFLOAD_PAIRED_PYTHON)
+    };
     for (step, expected) in [
         (
             install,
@@ -459,7 +471,7 @@ fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
                 r#"topology="$RUNNER_TEMP/kvalah-offload-topology""#,
                 r#"if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi"#,
                 r#"rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology""#,
-                r#""$topology" queued-rust-offload "$GITHUB_WORKSPACE""#,
+                topology,
                 "npm ci --prefix offload --ignore-scripts --no-audit --no-fund",
                 "python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt",
             ][..],
@@ -473,7 +485,7 @@ fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
                 "mcp=rust/target/debug/kvalah-offload-mcp",
                 r#"if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi"#,
                 "evidence=rust/target/offload-l2-evidence",
-                "python -B rust/tests/offload/test_paired_usage.py",
+                accounting,
                 "node --test rust/tests/offload/pr11-gpu-selection.test.mjs",
                 r#"KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_RECORD_REGRESSION=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json""#,
                 r#"KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json""#,
@@ -635,7 +647,7 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
             check_mlx_parity(body)?;
         }
         if policy >= QueuePolicy::QueuedRustOffload && file == OFFLOAD && job == "offload" {
-            check_offload_proof(body)?;
+            check_offload_proof(body, policy >= QueuePolicy::QueuedRustOffloadAccounting)?;
         }
         if policy >= QueuePolicy::QueuedRustPackage && file == CI && job == "mac-update" {
             check_mac_package(body)?;
@@ -874,9 +886,23 @@ mod tests {
 
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
+        let legacy = OFFLOAD_SOURCE
+            .replace(OFFLOAD_PAIRED_RUST, OFFLOAD_PAIRED_PYTHON)
+            .replace(OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_TOPOLOGY_LEGACY);
         assert_eq!(
-            verify_workflow(OFFLOAD, OFFLOAD_SOURCE, QueuePolicy::QueuedRustOffload)?,
+            verify_workflow(OFFLOAD, &legacy, QueuePolicy::QueuedRustOffload)?,
             3
+        );
+        assert_eq!(
+            verify_workflow(
+                OFFLOAD,
+                OFFLOAD_SOURCE,
+                QueuePolicy::QueuedRustOffloadAccounting
+            )?,
+            3
+        );
+        assert!(
+            verify_workflow(OFFLOAD, &legacy, QueuePolicy::QueuedRustOffloadAccounting).is_err()
         );
         let contracts = "      - name: Native Desktop Offload contracts and shared IPC";
         for weakened in [
@@ -890,9 +916,13 @@ mod tests {
             OFFLOAD_SOURCE.replace("only-binary=:all:", "only-binary=:none:"),
             OFFLOAD_SOURCE.replace("if-no-files-found: error", "if-no-files-found: warn"),
             OFFLOAD_SOURCE.replace("\"$desktop\" \"$mcp\" >", ">"),
+            OFFLOAD_SOURCE.replace(OFFLOAD_PAIRED_RUST, "true"),
         ] {
             assert_ne!(OFFLOAD_SOURCE, weakened);
-            assert!(verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustOffload).is_err());
+            assert!(
+                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustOffloadAccounting)
+                    .is_err()
+            );
         }
         Ok(())
     }

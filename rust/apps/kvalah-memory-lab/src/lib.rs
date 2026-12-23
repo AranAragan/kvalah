@@ -14,6 +14,7 @@ pub mod ci_topology;
 pub mod cuda_evidence;
 mod fragment;
 mod identity;
+pub mod offload_accounting;
 pub mod pilot_inputs;
 pub mod pilot_score;
 #[cfg(windows)]

@@ -66,7 +66,7 @@ jobs:
           topology="$RUNNER_TEMP/kvalah-offload-topology"
           if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi
           rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology"
-          "$topology" queued-rust-offload "$GITHUB_WORKSPACE"
+          "$topology" queued-rust-offload-accounting "$GITHUB_WORKSPACE"
           npm ci --prefix offload --ignore-scripts --no-audit --no-fund
           python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
       - name: Format, Clippy and native tests
@@ -104,7 +104,7 @@ jobs:
           mcp=rust/target/debug/kvalah-offload-mcp
           if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi
           evidence=rust/target/offload-l2-evidence
-          python -B rust/tests/offload/test_paired_usage.py
+          cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --lib offload_accounting::tests
           node --test rust/tests/offload/pr11-gpu-selection.test.mjs
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_RECORD_REGRESSION=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
