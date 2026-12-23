@@ -663,6 +663,28 @@ pub(crate) fn ui_timing_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     Ok(())
 }
 
+pub(crate) fn wire_plan_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(protocol), Some(rows), Some(bank), Some(catalog)) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err(io::Error::other(
+            "expected protocol, frozen rows, bank and page catalog",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected campaign wire plan argument"));
+    }
+    let protocol = read_member(Path::new(&protocol), 512 * 1024)?;
+    let rows = read_member(Path::new(&rows), 1024 * 1024)?;
+    let bank = read_member(Path::new(&bank), 512 * 1024)?;
+    let catalog = read_member(Path::new(&catalog), 64 * 1024)?;
+    let projected =
+        kvalah_memory_lab::campaign_pairs::forecast_wire(&protocol, &rows, &bank, &catalog)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &projected)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(measurements), Some(expected_digest)) = (args.next(), args.next()) else {
         return Err(io::Error::other(

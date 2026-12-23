@@ -217,6 +217,10 @@ async fn main() -> io::Result<()> {
         return ownership::lab_traffic::calibration_cli();
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-campaign-wire-plan" {
+        return memory_evidence::wire_plan_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-campaign-pairs" {
         return memory_evidence::pairs_cli(args);
     }

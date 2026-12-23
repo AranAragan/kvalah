@@ -761,9 +761,13 @@ test("release authority approves the fixture at the boundary before any executio
     if (previous===undefined) delete process.env.KVALAH_LAB_AUTHORITY_DIR;
     else process.env.KVALAH_LAB_AUTHORITY_DIR=previous;
   });
-  const cli=(...args)=>spawnSync(exe,[f.profile,...args],{
-    encoding:"utf8",timeout:10000,windowsHide:true,
+  const nativeEnv=Object.fromEntries(Object.entries(process.env)
+    .filter(([name])=>name.toUpperCase()!=="PATH"));
+  nativeEnv.Path="";
+  const nativeCli=(...args)=>spawnSync(exe,args,{
+    encoding:"utf8",timeout:10000,windowsHide:true,env:nativeEnv,
   });
+  const cli=(...args)=>nativeCli(f.profile,...args);
   const succeeded=result=>{
     assert.ifError(result.error);
     assert.equal(result.status,0,result.stderr);
@@ -817,6 +821,19 @@ test("release authority approves the fixture at the boundary before any executio
     const checked=inspectEvidence(f.evidence,anchors,host,verifier.pin);
     assert.deepEqual(checked.problems,[]);
     assert.equal(checked.approval_verified,true);
+    const independent=join(host,"boundary-anchors.json");
+    const {commit,tree,desktop,helper,partnerPins}=f.current;
+    writeFileSync(independent,json({
+      commit,tree,desktop,helper,partnerPins,protocol:bound.protocol,peerBinaries,
+      apk:build.android_apk,androidNative:build.android_native,cargoLock:build.cargo_lock,
+      trafficProbe:build.traffic_probe,
+    }),{flag:"wx"});
+    const reviewed=succeeded(nativeCli("--memory-evidence-verify",
+      f.evidence,independent,host,verifier.pin));
+    assert.equal(reviewed.documents.verified_summaries,10);
+    assert.equal(reviewed.traffic_primary.verified,true);
+    assert.equal(reviewed.approval.verified,true);
+    assert.equal(reviewed.full_run_allowed,false);
     for (const source of sources) {
       const path=join(f.evidence,source+".json");
       renameSync(path,path+".absent");

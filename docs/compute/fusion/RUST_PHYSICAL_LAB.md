@@ -96,6 +96,7 @@ kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
 kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json>
+kvalah-desktop --memory-campaign-wire-plan <protocol.json> <frozen-rows.json> <bank.json> <page-catalog.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
 kvalah-desktop --memory-archive-create <evidence> <expected-files.json> <new-archive.zip>
 kvalah-desktop --memory-archive-verify <archive.zip> <expected-files.json> <expected-sha256> [empty-output-path]
@@ -148,7 +149,10 @@ kvalah-desktop <profile> --memory-stop <generation>
 ```
 
 The quota calibration exercises the ledger with an isolated clock and
-disposable files. The UI timing command derives a necessary scheduling bound
+disposable files. The wire plan derives the reservation before each frozen
+arm and the sum across the registered design. Compare each reservation with
+the live owner's remaining limit before requesting consent. Settlement uses
+actual transport bytes. The UI timing command derives a necessary scheduling bound
 from a previously signed scoring receipt. The UI plan check re-derives only
 the registered subset and checks its page digests and planned network bounds
 before any new measurement.

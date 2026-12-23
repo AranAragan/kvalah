@@ -1,4 +1,9 @@
-use crate::campaign_readiness::PROTOCOL_DOCUMENT;
+use crate::{
+    LEN, campaign,
+    campaign_readiness::PROTOCOL_DOCUMENT,
+    hash, planned_wire_window,
+    short_pages::{Role, Selection},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -9,6 +14,7 @@ const DESIGN: [[Cache; 2]; 4] = [
     [Cache::B, Cache::A],
     [Cache::A, Cache::B],
 ];
+const COHORTS: [Cohort; 2] = [Cohort::RecentActivity, Cohort::NaturalIdle];
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 enum Cache {
@@ -252,7 +258,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
     }
 
     let mut creditable_arms = 0;
-    let classes = [Cohort::RecentActivity, Cohort::NaturalIdle]
+    let classes = COHORTS
         .into_iter()
         .map(|cohort| {
             let pairs: Vec<_> = DESIGN
@@ -334,6 +340,88 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
         creditable_arms,
         classes,
         attempts,
+    })
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct ArmWire {
+    gets: usize,
+    payload_bytes: u64,
+    reservation_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct DeviceWire {
+    cache_0: ArmWire,
+    cache_512: ArmWire,
+    series_payload_bytes: u64,
+    series_reservation_sum_bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct WirePlan {
+    protocol_sha256: String,
+    cold_arms: usize,
+    cached_arms: usize,
+    providers: BTreeMap<Role, DeviceWire>,
+    msi_network_total: DeviceWire,
+}
+
+/// Forecast the frozen arm design using the same ordered reads and per-run
+/// reservation formula as native dispatch. This collects no live budgets.
+pub fn forecast_wire(
+    protocol: &[u8],
+    frozen: &[u8],
+    bank: &[u8],
+    catalog: &[u8],
+) -> io::Result<WirePlan> {
+    let protocol_sha256 = crate::hex(&hash(protocol));
+    if protocol_sha256 != PROTOCOL_DOCUMENT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "campaign protocol digest changed",
+        ));
+    }
+    let plan = Selection::ScoreFour.authorize(frozen, frozen, bank, Some(catalog))?;
+    let count = |mode| COHORTS.len() * DESIGN.iter().flatten().filter(|&&arm| arm == mode).count();
+    let cold_arms = count(Cache::A);
+    let cached_arms = count(Cache::B);
+    let by_device = |cache_0: ArmWire, cache_512: ArmWire| DeviceWire {
+        cache_0,
+        cache_512,
+        series_payload_bytes: cache_0.payload_bytes * cold_arms as u64
+            + cache_512.payload_bytes * cached_arms as u64,
+        series_reservation_sum_bytes: cache_0.reservation_bytes * cold_arms as u64
+            + cache_512.reservation_bytes * cached_arms as u64,
+    };
+    let forecast = |role, cache| -> io::Result<ArmWire> {
+        let gets = campaign::schedule(&plan, role, cache)?.fetch.len();
+        Ok(ArmWire {
+            gets,
+            payload_bytes: (gets * LEN) as u64,
+            reservation_bytes: planned_wire_window(
+                u32::try_from(gets + 1).map_err(io::Error::other)?,
+            )?,
+        })
+    };
+    let mut providers = BTreeMap::new();
+    let mut totals = [ArmWire::default(); 2];
+    for role in [Role::Rog, Role::Mac, Role::S21] {
+        let cold = forecast(role, campaign::Cache::Cold)?;
+        let cached = forecast(role, campaign::Cache::Verified)?;
+        for (total, device) in totals.iter_mut().zip([cold, cached]) {
+            total.gets += device.gets;
+            total.payload_bytes += device.payload_bytes;
+            total.reservation_bytes += device.reservation_bytes;
+        }
+        providers.insert(role, by_device(cold, cached));
+    }
+    Ok(WirePlan {
+        protocol_sha256,
+        cold_arms,
+        cached_arms,
+        providers,
+        msi_network_total: by_device(totals[0], totals[1]),
     })
 }
 
