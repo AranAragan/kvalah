@@ -134,12 +134,13 @@ jobs:
       - name: Locked Rust workspace tests
         run: |
           # This job provisions Node for the signed HTTPS fixture as well as the pure Rust tests.
-          # The four private replays run via the local Memory Lab acceptance command.
+          # Replays requiring the frozen private inputs run in the local Memory Lab.
           # Keep all other ignored tests, plus the public signed G/X regression, in CI.
           (cd rust && cargo test --workspace --locked -- --include-ignored \
             --skip tests::real_fragment_retry_and_corruption \
             --skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \
             --skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \
+            --skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \
             --skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: MT01 laboratory feature contracts
