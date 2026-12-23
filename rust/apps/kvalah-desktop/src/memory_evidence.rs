@@ -1,4 +1,6 @@
-//! Offline review of MT01.3 artifacts. This command does not issue a grant.
+//! Offline review of MT01.3 artifacts and candidate evidence collection.
+
+pub(crate) mod hosted_ci;
 use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},

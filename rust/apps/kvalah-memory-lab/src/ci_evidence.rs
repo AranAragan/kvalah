@@ -1,5 +1,7 @@
 //! Cross-check the operator's Hosted CI ledger against separately collected job data.
 use crate::{campaign_evidence::EXPECTED_JOBS, hash, parse_id};
+
+pub mod collection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +16,7 @@ struct Ledger {
     attempts: Vec<Job>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct Job {
     id: u64,
     run_id: u64,
@@ -32,7 +34,7 @@ struct Job {
     observations_before_first_step: bool,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct Step {
     name: String,
     status: String,
@@ -420,7 +422,7 @@ pub fn verify_job_logs(
             .as_deref()
             .ok_or_else(|| invalid("missing job log pin"))?;
         let text = String::from_utf8_lossy(&raw);
-        if hash(&raw) != parse_id(pin)? || !logs_checkout(&text, &audit.commit) {
+        if hash(&raw) != parse_id(pin)? || checkout_in_log(&text) != Some(&audit.commit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("CI log digest or checkout differs for {}", job.id),
@@ -468,17 +470,18 @@ pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Resul
     Ok(())
 }
 
-fn logs_checkout(text: &str, commit: &str) -> bool {
+fn checkout_in_log(text: &str) -> Option<&str> {
     let mut lines = text.lines();
-    let mut observed = false;
+    let mut observed = None;
     while let Some(line) = lines.next() {
         if line.contains("[command]")
             && (line.contains("log -1 --format=%H") || line.contains("log -1 --format='%H'"))
         {
-            if lines.next().and_then(|line| line.split_whitespace().last()) != Some(commit) {
-                return false;
+            let commit = lines.next()?.split_whitespace().last()?;
+            if !known_id(commit, 20) || observed.is_some_and(|prior| prior != commit) {
+                return None;
             }
-            observed = true;
+            observed = Some(commit);
         }
     }
     observed

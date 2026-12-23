@@ -88,6 +88,8 @@ kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
+kvalah-desktop --memory-hosted-ci-roster
+kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
 kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir]
 kvalah-desktop --memory-quota-calibration
 kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
@@ -117,7 +119,17 @@ credited jobs to `ci-logs/<job-id>.log`. Native review checks independently
 recorded checkout metadata, the latest recorded attempt, the required steps
 and the checkout line, log digest and required artifact upload receipts. Keep the original GitHub
 logs, workflow attempt records and uploaded artifacts for independent review.
-This static check runs before local campaign consent. The quality check
+The Rust roster is shared by collection and review. Collection uses a scope
+with `repository`, `commit`, `tree` and an `event` of `pull_request` or `push`.
+Preserve the Git Data commit response in `github-commit.json`, the Actions run
+list in `github-runs.json`, the Actions jobs response with `filter=all` in
+`jobs/<run-id>.json` and raw checkout logs in `logs/<job-id>.log`.
+Keep every response page from the candidate. Lists accept a single response
+or the JSON array of pages from `gh api --paginate --slurp`. Rust checks
+the response counts, run identity and all recorded attempts. The independent
+checkout observations and the signed index have their own sources.
+
+The static checks run before local campaign consent. The quality check
 uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
 Keep the accepted short receipt in quality-one-accepted.json and the
 registered catalog in quality-catalog.json. The verifier reads the closed
