@@ -1,9 +1,11 @@
 //! Native authority for the frozen campaign. The operator report confers no rights.
 use super::*;
+use crate::memory_evidence;
 use kvalah_memory_lab::campaign_evidence::{self, Anchors, Scope, Status};
 use kvalah_memory_lab::campaign_readiness::{
     self, Device, EvidenceApproval, Grant, LocalObservation,
 };
+use kvalah_memory_lab::traffic_evidence::ProbeAnchor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PEERS: [Role; 3] = [Role::Rog, Role::Mac, Role::S21];
@@ -29,6 +31,7 @@ struct BuildEvidence {
     peer_pins: BTreeMap<Role, String>,
     android_apk: String,
     android_native: String,
+    traffic_probe: Option<ProbeAnchor>,
 }
 
 struct Approved {
@@ -194,16 +197,20 @@ fn approved(
             documents.insert(source.into(), raw);
         }
     }
+    let mut raw_transcripts = BTreeMap::new();
     for role in PEERS {
         let pin = index.files.get(role.name()).ok_or_else(invalid)?;
-        file(
+        let raw = file(
             &evidence,
             &format!("{}.ndjson", role.name()),
             pin,
             DOC_LIMIT,
         )?;
+        if review_documents {
+            raw_transcripts.insert(role, raw);
+        }
     }
-    let build = build.ok_or_else(invalid)?;
+    let mut build = build.ok_or_else(invalid)?;
     ensure(
         build.cargo_lock == lab::digest(LOCKFILE)
             && build.peer_binaries.keys().copied().eq(PEERS)
@@ -240,7 +247,9 @@ fn approved(
                 .iter()
                 .map(|(role, pin)| (role.name().into(), pin.clone()))
                 .collect(),
-            traffic_probe: None,
+            // The registered verifier signed the index binding these build
+            // bytes. The offline review receives its anchors independently.
+            traffic_probe: build.traffic_probe.take(),
         };
         let inspection = campaign_evidence::inspect(&anchors, &documents);
         let reasons = inspection
@@ -255,8 +264,37 @@ fn approved(
                 reasons.join(", ")
             )));
         }
+        require_primary_traffic(&evidence, &documents, &raw_transcripts, &anchors)?;
     }
     Ok(Approved { approval, build })
+}
+
+fn require_primary_traffic(
+    evidence: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    raw_transcripts: &BTreeMap<Role, Vec<u8>>,
+    anchors: &Anchors,
+) -> io::Result<()> {
+    ensure(
+        anchors.traffic_probe.is_some(),
+        "approved build is missing the primary traffic anchors",
+    )?;
+    let transcripts = PEERS
+        .into_iter()
+        .map(|role| {
+            let raw = raw_transcripts.get(&role).ok_or_else(|| {
+                io::Error::other(format!("campaign traffic {} is missing", role.name()))
+            })?;
+            memory_evidence::provider_transcript(evidence, role, raw, anchors)
+                .map(|verified| (role, verified))
+                .map_err(|error| {
+                    io::Error::other(format!("campaign traffic {}: {error}", role.name()))
+                })
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    memory_evidence::primary_traffic(documents, &transcripts, anchors)
+        .map(|_| ())
+        .map_err(|error| io::Error::other(format!("campaign traffic application: {error}")))
 }
 
 pub(in super::super) fn require_static(
@@ -267,17 +305,15 @@ pub(in super::super) fn require_static(
     approved(admission, profile, authority, true).map(|_| ())
 }
 
-pub(in super::super) fn require_current(
-    admission: &Admission,
-    profile: &Directory,
+fn verify_current(
+    bound: &BoundGrant<'_>,
     authority: &Directory,
-    recipe: &Spec,
-    config: &str,
-    session: &lab::Session,
+    approved: &Approved,
+    raw: &[u8],
 ) -> io::Result<campaign_readiness::MobileStart> {
-    let bound = bind(admission, recipe, config, session, authority)?;
+    let admission = bound.admission;
     let grant = bound.grant();
-    let Approved { approval, build } = approved(admission, profile, authority, false)?;
+    let Approved { approval, build } = approved;
     let mobile = admission.route.peers.get(&Role::S21).ok_or_else(invalid)?;
     phone::verify_build(authority, mobile, &build.android_apk, &build.android_native)?;
     let grants = admission.read_grant_subjects()?;
@@ -310,9 +346,9 @@ pub(in super::super) fn require_current(
         .map_err(|_| invalid())?
         .as_millis();
     campaign_readiness::verify_readiness(
-        &read(profile, "session-readiness.json", 65536)?,
+        raw,
         &grant,
-        &approval,
+        approval,
         devices,
         u64::try_from(now).map_err(|_| invalid())?,
     )
@@ -321,6 +357,72 @@ pub(in super::super) fn require_current(
             "campaign readiness is missing, stale or not signed by its enrolled devices",
         )
     })
+}
+
+pub(in super::super) fn require_current(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+) -> io::Result<campaign_readiness::MobileStart> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let approved = approved(admission, profile, authority, false)?;
+    let raw = read(profile, "session-readiness.json", 65536)?;
+    verify_current(&bound, authority, &approved, &raw)
+}
+
+/// Exposes the signed observation challenge after host-anchored consent.
+/// Provider observations can be obtained without an existing readiness bundle.
+pub(in super::super) fn observation_request(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+) -> io::Result<()> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let grant = bound.grant();
+    let approved = approved(admission, profile, authority, false)?;
+    let scope = campaign_readiness::session_scope(&grant, &approved.approval)?;
+    println!(
+        "{}",
+        json!({
+            "schema": 1,
+            "scope": scope,
+            "generation": grant.generation,
+            "issued_ms": grant.issued.checked_mul(1000).ok_or_else(invalid)?,
+            "expires_ms": grant.expires.checked_mul(1000).ok_or_else(invalid)?,
+            "plan": admission.campaign_proof()?
+        }),
+    );
+    Ok(())
+}
+
+pub(in super::super) fn assemble_readiness(
+    admission: &Admission,
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+    config: &str,
+    session: &lab::Session,
+) -> io::Result<()> {
+    let bound = bind(admission, recipe, config, session, authority)?;
+    let approved = approved(admission, profile, authority, false)?;
+    let [msi, rog, mac, s21] =
+        Role::ALL.map(|role| read(profile, &format!("readiness-{}.json", role.name()), 8192));
+    let raw = campaign_readiness::pack_observations([&msi?, &rog?, &mac?, &s21?])?;
+    let name = "session-readiness.json";
+    let previous = profile.read(name, 65536).map_err(io::Error::other)?;
+    verify_current(&bound, authority, &approved, &raw)?;
+    match previous {
+        Some(bytes) if bytes != raw => profile.replace_checked(name, &bytes, &raw),
+        Some(_) => Ok(()),
+        None => profile.create(name, &raw),
+    }
+    .map_err(io::Error::other)
 }
 
 pub(in super::super) fn observe_local(
@@ -390,6 +492,49 @@ mod tests {
         let mut extra = files;
         extra.insert("extra".into(), lab::digest(b"extra"));
         assert!(validate_sources(&extra).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn traffic_summary_does_not_supply_primary_evidence() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let evidence = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let mut anchors = Anchors {
+            scope: Scope {
+                commit: "a".repeat(40),
+                tree: "b".repeat(40),
+                desktop: "c".repeat(64),
+                helper: "d".repeat(64),
+                protocol: campaign_readiness::PROTOCOL_DOCUMENT.into(),
+            },
+            apk: "e".repeat(64),
+            android_native: "f".repeat(64),
+            cargo_lock: lab::digest(LOCKFILE),
+            peer_binaries: BTreeMap::new(),
+            partner_pins: BTreeMap::new(),
+            traffic_probe: None,
+        };
+        let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);
+        let raw = BTreeMap::new();
+        let missing = require_primary_traffic(&evidence, &documents, &raw, &anchors).unwrap_err();
+        assert!(missing.to_string().contains("primary traffic anchors"));
+        anchors.traffic_probe = Some(ProbeAnchor {
+            generation: "1".into(),
+            route: "1".repeat(64),
+            broker_pin: "2".repeat(64),
+            accepted_sha256: "3".repeat(64),
+            settlement_sha256: "4".repeat(64),
+            timeline_sha256: "5".repeat(64),
+            session: "synthetic".into(),
+            frame_key: "6".repeat(64),
+        });
+        let missing_source =
+            require_primary_traffic(&evidence, &documents, &raw, &anchors).unwrap_err();
+        assert!(
+            missing_source
+                .to_string()
+                .contains("traffic rog is missing")
+        );
         Ok(())
     }
 

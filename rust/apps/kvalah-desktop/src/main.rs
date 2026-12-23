@@ -15,6 +15,8 @@ mod local_workspace;
 mod memory_archive;
 #[cfg(feature = "memory-transfer-lab")]
 mod memory_evidence;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+mod memory_nvml;
 mod ownership;
 mod profile_migration;
 
@@ -151,6 +153,10 @@ async fn main() -> io::Result<()> {
     let first = args
         .next()
         .ok_or_else(|| io::Error::other("missing lab profile"))?;
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == "--memory-nvml-sensor" {
+        return memory_nvml::worker(args);
+    }
     if first == "--version" {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected version argument"));
@@ -307,48 +313,6 @@ async fn main() -> io::Result<()> {
         return http::serve(&path, Some(credentials)).await;
     }
     let path = profile(Path::new(&first))?;
-    #[cfg(all(windows, feature = "memory-transfer-lab"))]
-    if mode
-        .as_deref()
-        .is_some_and(|flag| flag == "--memory-nvml-refresh")
-    {
-        let uuid = args
-            .next()
-            .and_then(|value| value.into_string().ok())
-            .ok_or_else(|| io::Error::other("missing GPU identity"))?;
-        if args.next().is_some() {
-            return Err(io::Error::other("unexpected GPU refresh argument"));
-        }
-        // This read-only client has no model, network or dispatch entry point.
-        let mut observe = |operation: &'static str,
-                           elapsed: Option<std::time::Duration>,
-                           ok: bool,
-                           status: Option<i32>| {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "nvml_helper_operation": operation,
-                    "event": if elapsed.is_some() { "return" } else { "enter" },
-                    "elapsed_us": elapsed.map(|time| time.as_micros()),
-                    "ok": elapsed.map(|_| ok),
-                    "status": status,
-                }),
-            );
-        };
-        let device =
-            kvalah_platform::windows_sensors::NvidiaGpu::open_observed(&uuid, &mut observe)?;
-        let result = device.sample_observed(&mut observe).map(|_| ());
-        observe("shutdown_and_library_release", None, false, None);
-        let shutdown = std::time::Instant::now();
-        drop(device);
-        observe(
-            "shutdown_and_library_release",
-            Some(shutdown.elapsed()),
-            true,
-            None,
-        );
-        return result;
-    }
     #[cfg(all(windows, debug_assertions))]
     if let Some(flag) = mode.as_deref()
         && (flag == "--lab-verify-boot" || flag == "--lab-reconcile-boot")
@@ -403,6 +367,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-campaign-observe"
                     | "--memory-campaign-result"
                     | "--memory-campaign-readiness"
+                    | "--memory-campaign-observation-request"
+                    | "--memory-campaign-assemble-readiness"
                     | "--memory-campaign-phone-start"
                     | "--fragment-consent"
                     | "--fragment-check"

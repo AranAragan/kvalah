@@ -189,7 +189,7 @@ fn verify_approval(
     }
 }
 
-fn provider_transcript(
+pub(crate) fn provider_transcript(
     directory: &Directory,
     role: Role,
     raw: &[u8],
@@ -210,21 +210,21 @@ fn provider_transcript(
     })
 }
 
-fn primary_traffic(
+pub(crate) fn primary_traffic(
     documents: &BTreeMap<String, Vec<u8>>,
     transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
     anchors: &Anchors,
 ) -> io::Result<BTreeMap<Role, Direction>> {
     let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
+    let anchors_probe = anchors
+        .traffic_probe
+        .as_ref()
+        .ok_or_else(|| unavailable("independent traffic anchors missing"))?;
     let traffic: serde_json::Value = serde_json::from_slice(
         documents
             .get("traffic")
             .ok_or_else(|| unavailable("traffic document missing"))?,
     )?;
-    let anchors_probe = anchors
-        .traffic_probe
-        .as_ref()
-        .ok_or_else(|| unavailable("independent traffic anchors missing"))?;
     let build: serde_json::Value = serde_json::from_slice(
         documents
             .get("build")

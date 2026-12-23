@@ -9,6 +9,9 @@ use std::{collections::BTreeSet, io};
 pub enum FailureCode {
     GpuSampleDeadline,
     GpuRefreshDeadline,
+    GpuUtilizationUnknown,
+    GpuDriverFailed,
+    GpuSensorChildFailed,
     TcpConnectTimeout,
     FragmentChildFailed,
     PeerEnrollmentFailed,

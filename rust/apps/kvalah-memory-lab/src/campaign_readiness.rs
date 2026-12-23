@@ -293,6 +293,22 @@ fn valid_generation(raw: &str) -> bool {
         .is_ok_and(|generation| generation != 0 && generation.to_string() == raw)
 }
 
+/// Packages the original signed envelopes. The caller must verify the full
+/// scope and freshness before publishing a readiness file.
+pub fn pack_observations(records: [&[u8]; 4]) -> io::Result<Vec<u8>> {
+    let observations = records
+        .into_iter()
+        .map(|record| {
+            check(!record.is_empty() && record.len() <= 8192)?;
+            Ok(serde_json::from_slice(record)?)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(serde_json::to_vec(&Readiness {
+        schema: 1,
+        observations,
+    })?)
+}
+
 pub fn verify_readiness(
     raw: &[u8],
     grant: &Grant<'_>,
@@ -502,18 +518,13 @@ mod tests {
                 };
                 alter(&mut row);
                 let (der, key) = &keys[&role];
-                rows.push(signed(OBSERVATION, &row, der, key)?);
+                rows.push(serde_json::to_vec(&signed(OBSERVATION, &row, der, key)?)?);
             }
-            verify_readiness(
-                &serde_json::to_vec(&Readiness {
-                    schema: 1,
-                    observations: rows,
-                })?,
-                &grant,
-                &build,
-                expected(),
-                14_000,
-            )
+            let assembled = match rows.as_slice() {
+                [msi, rog, mac, s21] => pack_observations([msi, rog, mac, s21])?,
+                _ => return Err(bad()),
+            };
+            verify_readiness(&assembled, &grant, &build, expected(), 14_000)
         };
         perform(&|_| {}, None)?;
         for role in Role::ALL {

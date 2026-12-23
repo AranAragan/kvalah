@@ -272,6 +272,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-campaign-observe"
                 | "--memory-campaign-result"
                 | "--memory-campaign-readiness"
+                | "--memory-campaign-observation-request"
+                | "--memory-campaign-assemble-readiness"
                 | "--memory-campaign-phone-start"
         )
     );
@@ -584,6 +586,28 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         None
     };
     let session = lab::check(path, &pinning, &scope, false)?;
+    if mode == "--memory-campaign-observation-request"
+        || mode == "--memory-campaign-assemble-readiness"
+    {
+        check(args.is_empty())?;
+        let _transition = transition_lock(&d)?;
+        let current = lab::check(path, &pinning, &scope, false)?;
+        check(
+            current.generation == session.generation
+                && !marker_matches(
+                    &d,
+                    "short-network-consumed",
+                    &current.generation.to_string(),
+                )?
+                && !marker_matches(&d, "consumed", &current.generation.to_string())?,
+        )?;
+        let admission = short::prepare(path, &d, &plan)?;
+        return if mode == "--memory-campaign-observation-request" {
+            short::full_gate::observation_request(&admission, &d, &root, &plan, &pinning, &current)
+        } else {
+            short::full_gate::assemble_readiness(&admission, &d, &root, &plan, &pinning, &current)
+        };
+    }
     if mode == "--memory-campaign-phone-start" {
         check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
         check(
@@ -736,9 +760,6 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             // Peers may already have opened. Do not wait out new debt or keep
             // those sessions alive while the host is unable to admit compute.
             require_clear_duty(authority)?;
-            if protected {
-                monitor.initialize_nvml_before_owner()?;
-            }
             if transfer_only {
                 monitor.cache_gate(lab::LabRole::Preflight)?;
             } else {
@@ -747,7 +768,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         }
     }
     if observe_only.is_some() {
-        return Ok(());
+        return monitor.finish_memory_gpu();
     }
 
     if protected {
@@ -760,6 +781,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 .governor
                 .traffic_remaining(Some(kvalah_governor::Network::Lan));
             check(std::env::current_dir()?.canonicalize()? == path.canonicalize()?)?;
+            monitor.finish_memory_gpu()?;
             return short::full_gate::observe_local(
                 &admission, &d, &root, &plan, &pinning, &session, traffic,
             );
@@ -792,7 +814,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 monitor.cache_gate(role)
             };
             if short_preflight {
-                return short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation);
+                short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation)?;
+                return monitor.finish_memory_gpu();
             }
             short::execute(
                 path,
@@ -805,7 +828,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             )?;
         }
         if transfer_only {
-            return Ok(());
+            return monitor.finish_memory_gpu();
         }
         require_clear_duty(&root)?;
         let proof = match saved {
@@ -826,13 +849,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let guard = monitor.memory_guard.as_ref().ok_or_else(invalid)?;
     check(runtime_pin(&plan.runtime, guard)? == RUNTIME)?;
     if protected {
-        // The short pages are sealed. Re-observe before taking the GPU owner
-        // without reading fragments again or moving the admission deadline.
-        super::super::check_gpu_before_owner(deadline, || {
-            monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
-            monitor.sample()?;
-            monitor.memory_guard.as_ref().ok_or_else(invalid)?()
-        })?;
+        monitor.gpu_phase = super::super::GpuPhase::AfterPagesBeforeCudaFrame;
     }
     monitor.next_share(true)?;
     let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
@@ -899,13 +916,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         cmd.env("KVALAH_SHORT_CPU_LIMIT", policy.cpu_target_pct.to_string());
     }
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
-    let dispatch = transition_lock(&d)?;
     monitor.check(true)?;
+    let dispatch = transition_lock(&d)?;
+    monitor.recent_memory_gpu()?;
     let mut permit = Box::new(owner.take(if train {
         Workload::Training
     } else {
         Workload::Evaluation
     })?);
+    monitor.gpu_owner_acquired = true;
     drop(dispatch);
     // No child or dispatch marker can exist until these observed waits finish.
     // A cancelled wait therefore has a positive proof of local quiescence.
@@ -923,8 +942,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }
             monitor.duty = Some(debt);
         }
-        let commit = transition_lock(&d)?;
         monitor.check(true)?;
+        let commit = transition_lock(&d)?;
+        monitor.recent_memory_gpu()?;
         let cap = monitor.current_duty_share();
         if monitor.duty.is_some() {
             check(cap > 0)?;
@@ -944,6 +964,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     )?;
     monitor.initial_dispatch = monitor.duty.as_ref().map(|_| cap);
     drop(dispatch);
+    monitor.gpu_phase = super::super::GpuPhase::CudaExecution;
     if let Err(error) = monitor.drive(&mut child, role, false, false) {
         if let Some(duty) = &mut monitor.duty
             && duty.has_pending_dispatch()
@@ -976,6 +997,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         std::thread::sleep(Duration::from_millis(25));
     };
     child.drain_after_exit(Duration::from_secs(5))?;
+    monitor.finish_memory_gpu()?;
     monitor
         .governor
         .settle_local_elapsed(preparation::moment(monitor.started));
