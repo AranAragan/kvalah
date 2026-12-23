@@ -1,4 +1,5 @@
 //! Native planning and bounded inspection of the already enrolled lab Mac.
+mod development;
 pub(crate) mod review;
 
 use super::read_member;
@@ -74,13 +75,18 @@ fn qualified_architecture(fields: &BTreeMap<&str, &str>) -> bool {
 }
 
 pub(crate) fn plan(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let [Some(input), None] = [args.next(), args.next()] else {
-        return Err(io::Error::other(
-            "expected an anchored Mac CI candidate description",
-        ));
+    let (input, comparison) = match [args.next(), args.next(), args.next(), args.next()] {
+        [Some(input), None, None, None] => (input, None),
+        [Some(input), Some(repository), Some(base), None] => (input, Some((repository, base))),
+        _ => {
+            return Err(io::Error::other(
+                "expected a Mac CI candidate description and optional Git checkout and base SHA",
+            ));
+        }
     };
     let subject: Subject = serde_json::from_slice(&read_member(Path::new(&input), 8192)?)?;
     subject.validate()?;
+    let development = development::plan(&subject, comparison.as_ref())?;
     let mac: Vec<_> = MAC_JOBS
         .iter()
         .map(|job| {
@@ -97,7 +103,7 @@ pub(crate) fn plan(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         &json!({
             "contract":"kvalah-ci-origins/1","repository":subject.repository,"pr":subject.pr,
             "commit":subject.commit,"tree":subject.tree,"cargo_lock_sha256":subject.cargo_lock_sha256,
-            "development":{"verdict":"diagnostic","mac_checks":"affected checks"},
+            "development":development,
             "qualification":{"executor":"local_darwin_arm64","mac_checks":mac,"hosted_credit":0},
             "pre_merge":{"executor":"github_hosted","required_logical_checks":roster().len()},
             "full_campaign_permission":false,

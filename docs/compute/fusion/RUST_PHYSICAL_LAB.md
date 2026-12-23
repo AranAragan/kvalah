@@ -129,12 +129,18 @@ the 19 Hosted jobs and their checkout, steps and artifacts from GitHub.
 
 ~~~text
 kvalah-desktop --memory-local-mac-ci-plan <candidate-scope.json>
+kvalah-desktop --memory-local-mac-ci-plan <candidate-scope.json> <git-checkout> <base-sha>
 kvalah-desktop --memory-local-mac-ci-inspect <private-mac-connection.json> <new-inspection-directory>
 kvalah-desktop --memory-local-mac-ci-review-format <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-topology <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-native <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-package-stop <primary-dir> <external-anchors.json>
 ~~~
+
+The optional development comparison reads the exact Git objects and checks
+the candidate tree against the supplied scope. Mac packaging changes select
+the package and Workspace checks. Shared or unclassified changes keep all six
+local checks. This selection leaves the qualification and Hosted rosters intact.
 
 The offline review commands verify separate local steps. Their external
 anchors bind the candidate and lockfile, hardware and original checkout
