@@ -19,7 +19,7 @@ pub mod pilot_score;
 mod short_broker;
 pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};
 #[cfg(windows)]
-pub use short_broker::{BrokerRequest, PeerProof};
+pub use short_broker::{BROKER_FAILURE_FILE, BrokerRequest, PeerProof};
 mod signed_pages;
 pub use signed_pages::{CAMPAIGN_PROOF_LIMIT, SHORT_PROOF_LIMIT, verify_page_proof};
 pub mod short_campaign;

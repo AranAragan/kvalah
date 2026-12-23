@@ -141,6 +141,8 @@ jobs:
             --skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \
             --skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \
             --skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \
+            --skip fragment::receiver::prepare_offline_broker_witnesses \
+            --skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \
             --skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: MT01 laboratory feature contracts

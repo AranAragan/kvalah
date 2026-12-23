@@ -26,6 +26,8 @@ pub use activity::background_thermal_ready;
 pub use activity::{HostActivity, Observation, game_supported, host_activity};
 pub use memory::{AppleActivity, UnifiedMemory, UnifiedPressure, apple_activity, unified_memory};
 #[cfg(windows)]
+pub mod appcontainer;
+#[cfg(windows)]
 mod job_guard;
 #[cfg(windows)]
 pub use job_guard::{check_supervised_parent, current_process_birth};

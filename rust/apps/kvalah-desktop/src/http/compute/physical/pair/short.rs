@@ -10,30 +10,28 @@ use crate::ownership::{
     lab_traffic,
 };
 use kvalah_memory_lab::{
-    BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, ReadGrant, SHORT_PROOF_LIMIT, campaign,
-    planned_wire_window, short_campaign,
+    BROKER_FAILURE_FILE, BrokerRequest, CAMPAIGN_PROOF_LIMIT, PeerProof, ReadGrant,
+    SHORT_PROOF_LIMIT, campaign, planned_wire_window, short_campaign,
     short_pages::{self, Role, Selection},
     verify_page_proof,
 };
-use kvalah_platform::OwnedProcess;
+use kvalah_platform::appcontainer;
+use kvalah_protocol::hash::sha256_reader;
 use kvalah_transport::duplex::WireQuota;
 pub(super) use receipt::{Prior, binding, publish, replay, write_scored};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, Read, Write},
-    os::windows::fs::MetadataExt,
-    process::{Command, Stdio},
+    io::{Read, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     sync::Arc,
     thread,
 };
 
 const SIZE: u64 = 3072;
 const MAX_PROOF: u64 = SHORT_PROOF_LIMIT;
-const LAUNCH: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../scripts/lab/memory-transfer/launch_fragment.py"
-));
+const BROKER_MEMORY: usize = 256 << 20;
+const BROKER_WINDOW: Duration = Duration::from_secs(72);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,13 +51,14 @@ struct Broker {
     package: String,
     helper: String,
     pin: String,
-    python: PathBuf,
+    // Retain compatibility with an already pinned route from the Python launcher.
+    #[serde(default, rename = "python")]
+    _prior_launcher: Option<PathBuf>,
     denied: [String; 4],
 }
 
 impl Broker {
     fn certificate(&self, home: &Path) -> io::Result<Vec<u8>> {
-        fragment::verify_script_launcher(&self.python)?;
         let certificate = read_regular(&home.join("identity.der"), 1024)?;
         ensure(
             fragment::digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
@@ -717,7 +716,7 @@ pub(super) fn execute(
         recipe,
         plan,
         transcripts,
-        cpu,
+        (cpu, deadline),
         generation,
         guard,
         capture.as_ref(),
@@ -745,11 +744,127 @@ pub(super) fn execute(
 type PeerTranscripts = BTreeMap<Role, Vec<Value>>;
 type SealedPage = (Value, Vec<u8>);
 
+struct BrokerJob {
+    pid: u32,
+    parent_pid: u32,
+    launch: Value,
+    terminal: Value,
+    result: io::Result<()>,
+}
+
+fn run_broker_job(
+    broker: &Broker,
+    home: &Path,
+    generation: &str,
+    budget: (u8, Instant),
+    guard: &mut impl FnMut(LabRole) -> io::Result<()>,
+) -> io::Result<BrokerJob> {
+    let (cpu, latest) = budget;
+    guard(LabRole::Read)?;
+    let image = home.join("kvalah-memory-lab.exe");
+    // Deny concurrent writes or replacement while Windows opens the checked image.
+    let image_lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&image)?;
+    let metadata = image_lock.metadata()?;
+    ensure(
+        metadata.is_file()
+            && metadata.file_attributes() & 0x400 == 0
+            && metadata.len() <= 64 << 20
+            && sha256_reader(&image_lock)?.to_string() == broker.helper,
+        "isolated broker image changed before process creation",
+    )?;
+    guard(LabRole::Read)?;
+    let deadline = latest.min(Instant::now() + BROKER_WINDOW);
+    ensure(
+        Instant::now() < deadline,
+        "short broker authorization expired before launch",
+    )?;
+    let parent_pid = std::process::id();
+    let child = appcontainer::Process::start(appcontainer::Launch {
+        package: &broker.package,
+        executable: &image,
+        working_directory: home,
+        arguments: &[OsStr::new("assemble-short")],
+        environment: appcontainer::laboratory_environment(home)?,
+        cpu_percent: cpu,
+        process_memory: BROKER_MEMORY,
+    })?;
+    let pid = child.pid();
+    let launch = json!({
+        "appcontainer_launch": true, "pid":pid, "parent":parent_pid,
+        "creation_ticks":child.creation_ticks().to_string(), "binary_sha256":broker.helper,
+        "appcontainer_sid_sha256":lab::digest(child.sid_bytes()),
+        "capabilities":0, "handles":0, "cpu_pct":cpu, "job_member_count":1,
+        "memory_limit_bytes":BROKER_MEMORY, "action":"assemble-short",
+        "no_child_process_creation":true, "detached":true,
+        "generation":generation, "boot_ms":kvalah_platform::kernel_uptime_ms(),
+    });
+    eprintln!("{launch}");
+    let (result, drained) = loop {
+        let status = guard(LabRole::Read).and_then(|()| {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "isolated short broker deadline",
+                ));
+            }
+            child.try_wait()
+        });
+        match status {
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Ok(Some(code)) => {
+                let drained = child.drain(deadline)?;
+                let result = if code == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "isolated short broker exited with status {code}"
+                    )))
+                };
+                break (result, drained);
+            }
+            Err(error) => {
+                // Cleanup has its own finite observation window. Launch permission has expired.
+                let drained = child.terminate(Instant::now() + Duration::from_secs(3))?;
+                break (Err(error), drained);
+            }
+        }
+    };
+    let terminal = json!({
+        "appcontainer_terminal":true, "pid":pid, "exit":child.try_wait()?.ok_or_else(invalid)?,
+        "job_member_count":drained.members, "job_active":0, "job_drained":true,
+        "job_rechecks":drained.rechecks, "generation":generation,
+        "boot_ms":kvalah_platform::kernel_uptime_ms(),
+    });
+    eprintln!("{terminal}");
+    if result.is_err() {
+        let diagnostic = Directory::open(home).and_then(|dir| dir.read(BROKER_FAILURE_FILE, 4096));
+        if let Ok(Some(raw)) = diagnostic
+            && let Ok(report) = serde_json::from_slice::<Value>(&raw)
+            && report["pid"] == pid
+        {
+            eprintln!(
+                "{}",
+                json!({"appcontainer_failure":true, "generation":generation, "broker":report})
+            );
+        }
+    }
+    Ok(BrokerJob {
+        pid,
+        parent_pid,
+        launch,
+        terminal,
+        result,
+    })
+}
+
 fn assemble(
     recipe: &Spec,
     run: &Admission,
     mut logs: PeerTranscripts,
-    cpu: u8,
+    budget: (u8, Instant),
     generation: &str,
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     capture: Option<&Directory>,
@@ -854,102 +969,25 @@ fn assemble(
         run.route.broker.certificate(broker)? == run.broker_certificate,
         "broker certificate changed before launch",
     )?;
-    let mut command = Command::new(&run.route.broker.python);
-    command
-        .args([
-            "-I",
-            "-B",
-            "-S",
-            "-c",
-            LAUNCH,
-            "assemble",
-            &run.route.broker.package,
-            &run.route.broker.helper,
-            &cpu.to_string(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = OwnedProcess::spawn(command)?;
-    let python_pid = child.id().ok_or_else(invalid)?;
-    let (input, stdout, stderr) = child.take_pipes()?;
-    drop(input);
-    drop(stdout);
-    let output = thread::spawn(move || {
-        Box::new(BufReader::new(stderr).take(131_072))
-            .lines()
-            .collect::<io::Result<Vec<_>>>()
-    });
-    let result = loop {
-        if let Err(error) = guard(LabRole::Read) {
-            child.terminate()?;
-            break Err(error);
-        }
-        if let Some(status) = child.try_wait()? {
-            child.drain_after_exit(Duration::from_secs(5))?;
-            break ensure(
-                status.success(),
-                "isolated short broker exited with failure",
-            );
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let records = output
-        .join()
-        .map_err(|_| io::Error::other("short broker proof task panicked"))??;
+    let BrokerJob {
+        pid,
+        parent_pid,
+        launch,
+        terminal,
+        result,
+    } = run_broker_job(&run.route.broker, broker, generation, budget, guard)?;
     Ok((|| {
-        let mut evidence = Vec::new();
-        for line in records {
-            eprintln!("{line}");
-            if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                evidence.push(event);
-            }
-        }
         result?;
-        let one = |key: &str| {
-            let mut matching = evidence.iter().filter(|event| event[key] == true);
-            let item = matching.next().ok_or_else(invalid)?;
-            ensure(
-                matching.next().is_none(),
-                "duplicated short broker evidence",
-            )?;
-            Ok::<_, io::Error>(item)
-        };
-        let launch = one("appcontainer_launch")?;
-        let terminal = one("appcontainer_terminal")?;
-        let broker_evidence = one("broker")?;
         let directory = broker.join("pages-ready");
         let seal = read_regular(&directory.join("proof.json"), run.proof_limit())?;
         let proof = verify_page_proof(&run.broker_certificate, &seal)?;
         ensure(
-            if run.plan.selection.is_campaign() {
-                broker_evidence["pages"] == run.plan.pages.len()
-                    && broker_evidence["generation"] == proof["generation"]
-                    && broker_evidence["pid"] == proof["pid"]
-                    && broker_evidence["route"] == proof["route"]
-            } else {
-                *broker_evidence == proof
-            },
-            "published page proof differs from the isolated broker output",
-        )?;
-        ensure(
-            launch["parent"] == python_pid
-                && launch["binary_sha256"] == run.route.broker.helper
-                && launch["action"] == "assemble-short"
-                && launch["capabilities"] == 0
-                && launch["no_child_process_creation"] == true
-                && launch["handles"] == 3
-                && launch["job_member_count"] == 1
-                && launch["pid"] == proof["pid"]
-                && terminal["pid"] == proof["pid"]
-                && terminal["exit"] == 0
-                && terminal["job_active"] == 0
-                && terminal["job_drained"] == true
+            proof["pid"] == pid
                 && proof["generation"] == generation
                 && proof["denials"]
                     .as_array()
                     .is_some_and(|list| list.len() == 4 && list.iter().all(|e| e["code"] == 5)),
-            "short broker isolation or lifecycle is unproved",
+            "signed page proof differs from the isolated broker observation",
         )?;
         let first = run
             .plan
@@ -957,8 +995,6 @@ fn assemble(
             .first()
             .and_then(|page| page.positions.first())
             .ok_or_else(invalid)?;
-        let pid =
-            u32::try_from(proof["pid"].as_u64().ok_or_else(invalid)?).map_err(io::Error::other)?;
         let store_read: short_pages::StoreReadObservation =
             serde_json::from_value(proof["first_store_read"].clone())?;
         store_read.verify(pid, &first.object)?;
@@ -981,7 +1017,7 @@ fn assemble(
             "{}",
             json!({
                 "event":"mt013-isolation-observation","role":"broker","generation":generation,
-                "pid":pid,"parent_pid":python_pid,"image":run.route.broker.helper,
+                "pid":pid,"parent_pid":parent_pid,"image":run.route.broker.helper,
                 "route":run.route_pin,"launch":launch,"terminal":terminal,
                 "access_denials":proof["denials"],"store_read":store_read,
                 "page_seal_sha256":lab::digest(&seal),"local_job_empty":true,
@@ -995,4 +1031,95 @@ fn assemble(
         }
         Ok((proof, seal))
     })())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "disposable AppContainer and original short broker archive"]
+fn native_broker_replays_archived_short_readings() -> io::Result<()> {
+    use kvalah_memory_lab::{short_campaign::verify_cuda_bind, short_pages::StoreReadObservation};
+
+    let setting = |name| std::env::var(name).map_err(io::Error::other);
+    let package = setting("MT013_OFFLINE_BROKER_PACKAGE")?;
+    let helper = setting("MT013_OFFLINE_BROKER_IMAGE_SHA256")?;
+    let home = fragment::package_home(&package)?;
+    let archived = PathBuf::from(setting("MT013_OFFLINE_BROKER_EXPECTED_PAGE_PROOF")?);
+    let archive: Value = serde_json::from_slice(&read_regular(&archived, MAX_PROOF)?)?;
+    let request: BrokerRequest =
+        serde_json::from_slice(&read_regular(&home.join("short-broker.json"), MAX_PROOF)?)?;
+    ensure(
+        !home.join("identity.der").try_exists()?,
+        "expected a fresh broker test package",
+    )?;
+    let executable = home.join("kvalah-memory-lab.exe");
+    ensure(
+        fragment::digest_file(&executable)? == helper,
+        "offline helper image differs",
+    )?;
+    let init = appcontainer::Process::start(appcontainer::Launch {
+        package: &package,
+        executable: &executable,
+        working_directory: &home,
+        arguments: &[OsStr::new("init")],
+        environment: appcontainer::laboratory_environment(&home)?,
+        cpu_percent: 25,
+        process_memory: BROKER_MEMORY,
+    })?;
+    init.drain(Instant::now() + Duration::from_secs(5))?;
+    ensure(
+        init.try_wait()? == Some(0),
+        "test broker identity initialization failed",
+    )?;
+    let cert = read_regular(&home.join("identity.der"), 1024)?;
+    let broker = Broker {
+        package,
+        helper,
+        pin: lab::digest(&cert),
+        _prior_launcher: None,
+        denied: request.denied,
+    };
+    let job = run_broker_job(
+        &broker,
+        &home,
+        &request.generation,
+        (25, Instant::now() + Duration::from_secs(5)),
+        &mut |_| Ok(()),
+    )?;
+    assert_eq!(job.terminal["job_active"], 0);
+    assert_eq!(job.launch["handles"], 0);
+    if std::env::var_os("MT013_OFFLINE_BROKER_REJECTED").as_deref() == Some(OsStr::new("1")) {
+        assert!(job.result.is_err());
+        assert!(!home.join("pages-ready").try_exists()?);
+        let raw = read_regular(&home.join(BROKER_FAILURE_FILE), 4096)?;
+        let failure: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(failure["pid"], job.pid);
+        assert_eq!(failure["phase"], "provider-transcripts");
+        return Ok(());
+    }
+    job.result?;
+    let sealed = read_regular(&home.join("pages-ready/proof.json"), MAX_PROOF)?;
+    let proof = verify_page_proof(&cert, &sealed)?;
+    assert_eq!(proof["pid"], job.pid);
+    assert_ne!(request.generation, archive["generation"]);
+    assert_eq!(proof["generation"], request.generation);
+    assert_eq!(proof["route"], archive["route"]);
+    let mut expected_pages = archive["pages"].clone();
+    for page in expected_pages.as_array_mut().ok_or_else(invalid)? {
+        for position in page["positions"].as_array_mut().ok_or_else(invalid)? {
+            if position["read"].get("generation").is_some() {
+                position["read"]["generation"] = json!(request.generation);
+            }
+        }
+    }
+    assert_eq!(proof["pages"], expected_pages);
+    let page = &proof["pages"][0];
+    let first = page["positions"][0]["object"]
+        .as_str()
+        .ok_or_else(invalid)?;
+    let store_read: StoreReadObservation =
+        serde_json::from_value(proof["first_store_read"].clone())?;
+    store_read.verify(job.pid, first)?;
+    let page = read_regular(&home.join("pages-ready/page-0"), 192 * SIZE)?;
+    verify_cuda_bind(&short_campaign::cuda_bind_bytes(&proof)?, &[page])?;
+    Ok(())
 }

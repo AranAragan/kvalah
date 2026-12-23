@@ -178,7 +178,26 @@ fn atomic_part(path: PathBuf, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+pub const BROKER_FAILURE_FILE: &str = "broker-failure.json";
+
 pub(crate) fn assemble_short() -> io::Result<()> {
+    let mut phase = "request";
+    let result = assemble_pages(&mut phase);
+    if let Err(error) = &result {
+        let observed = json!({
+            "pid": std::process::id(),
+            "phase": phase,
+            "error_kind": format!("{:?}", error.kind()),
+            "os_error": error.raw_os_error(),
+        });
+        if let Ok(raw) = serde_json::to_vec(&observed) {
+            let _ = atomic_part(PathBuf::from(BROKER_FAILURE_FILE), &raw);
+        }
+    }
+    result
+}
+
+fn assemble_pages(phase: &mut &'static str) -> io::Result<()> {
     let started = Instant::now();
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
@@ -191,7 +210,9 @@ pub(crate) fn assemble_short() -> io::Result<()> {
     let generation = request.generation.parse::<u64>().map_err(|_| bad())?;
     check(generation != 0 && generation.to_string() == request.generation)?;
     parse_id(&request.route)?;
+    *phase = "denial-controls";
     let denials = deny_files(&request.denied)?;
+    *phase = "frozen-inputs";
     let input = Path::new("inputs");
     plain(input, true)?;
     let catalog = if request.selection.is_campaign() {
@@ -206,6 +227,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
         &read_limited(&input.join("bank.json"), 512 * 1024)?,
         catalog.as_deref(),
     )?;
+    *phase = "provider-transcripts";
     let objects_root = Path::new("handoff");
     plain(objects_root, true)?;
     let mut sources = BTreeMap::new();
@@ -237,6 +259,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
             }
         }
     }
+    *phase = "page-assembly";
     let out = Path::new("pages-staged");
     fs::create_dir(out)?;
     let mut prepared = Vec::new();
@@ -318,6 +341,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
     let proof = json!({"broker":true,"pid":std::process::id(),"generation":request.generation,
                        "route":request.route,"selection":request.selection,"denials":denials,"pages":prepared,
                        "first_store_read":first_store_read.ok_or_else(bad)?});
+    *phase = "signed-page-publication";
     let signer = crate::Identity::load(false)?;
     let signature = signer
         .signer

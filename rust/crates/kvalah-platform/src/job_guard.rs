@@ -73,7 +73,7 @@ use windows_sys::Win32::{
     },
 };
 
-fn birth(process: HANDLE) -> io::Result<u64> {
+pub(super) fn birth(process: HANDLE) -> io::Result<u64> {
     let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: pseudo-handle or borrowed live process handle and four distinct writable outputs.
     if unsafe { GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user) } == 0 {

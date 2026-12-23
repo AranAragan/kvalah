@@ -339,6 +339,127 @@ mod receiver {
         Ok(witness.fragment_read)
     }
 
+    #[cfg(test)]
+    #[test]
+    #[ignore = "private frozen archive for software-only Windows broker replay"]
+    fn prepare_offline_broker_witnesses() -> io::Result<()> {
+        use crate::{identity::certificate, short_broker::BrokerRequest, vector};
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+        let archived =
+            PathBuf::from(std::env::var_os("MT013_OFFLINE_BROKER_INPUTS").ok_or_else(bad)?);
+        let staged =
+            PathBuf::from(std::env::var_os("MT013_OFFLINE_BROKER_FIXTURE").ok_or_else(bad)?);
+        let mut request: BrokerRequest =
+            serde_json::from_slice(&fs::read(archived.join("valid-request.json"))?)?;
+        let rejected: BrokerRequest =
+            serde_json::from_slice(&fs::read(archived.join("invalid-request.json"))?)?;
+        let fixture_generation = "18446744073709551600";
+        check(request.generation != fixture_generation)?;
+        request.generation = fixture_generation.into();
+        fs::create_dir(&staged)?;
+        fs::create_dir(staged.join("inputs"))?;
+        fs::create_dir(staged.join("handoff"))?;
+        for input in ["rows.json", "bank.json"] {
+            fs::copy(
+                archived.join("inputs").join(input),
+                staged.join("inputs").join(input),
+            )?;
+        }
+
+        let rng = SystemRandom::new();
+        for role in [Role::Msi, Role::Rog, Role::Mac] {
+            let source = archived.join("handoff").join(role.name());
+            let dest = staged.join("handoff").join(role.name());
+            fs::create_dir(&dest)?;
+            for object in fs::read_dir(&source)? {
+                let object = object?;
+                let name = object.file_name();
+                if name != "receiver.der" {
+                    parse_id(name.to_str().ok_or_else(bad)?)?;
+                    fs::copy(object.path(), dest.join(name))?;
+                }
+            }
+            if role == Role::Msi {
+                continue;
+            }
+            let peer = request.peers.get_mut(&role).ok_or_else(bad)?;
+            let witness = peer
+                .transcript
+                .iter_mut()
+                .find(|event| event.get("fragment_read").is_some())
+                .ok_or_else(bad)?;
+            let prior = fs::read(source.join("receiver.der"))?;
+            check(hex(&hash(&prior)) == peer.receiver)?;
+            let mut report = verify_fragment_read(&prior, &serde_json::to_vec(witness)?)?;
+            check(report.first_store_read().is_none())?;
+            let object = report
+                .objects
+                .as_ref()
+                .and_then(|list| list.first())
+                .ok_or_else(bad)?;
+            let digest = parse_id(object)?;
+            let started = Instant::now();
+            let before = started.elapsed();
+            let fragment = read_limited(&dest.join(object), LEN as u64)?;
+            let after = started.elapsed();
+            vector(&fragment, &digest)?;
+            report.first_store_read = Some(StoreReadObservation::observed(
+                object, &fragment, before, after,
+            )?);
+            report.pid = std::process::id();
+            report.generation = fixture_generation.into();
+
+            // An in-memory fixture key can sign only this test report. The
+            // original provider certificates and signed G/X acknowledgements stay intact.
+            let algorithm = &ECDSA_P256_SHA256_ASN1_SIGNING;
+            let key = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).map_err(|_| bad())?;
+            let signer =
+                EcdsaKeyPair::from_pkcs8(algorithm, key.as_ref(), &rng).map_err(|_| bad())?;
+            let leaf = certificate(&signer)?;
+            let signature = signer
+                .sign(&rng, &witness_message(&report)?)
+                .map_err(|_| bad())?;
+            *witness = serde_json::to_value(Witness {
+                fragment_read: report,
+                signature: signature.as_ref().to_vec(),
+            })?;
+            peer.receiver = hex(&hash(&leaf));
+            peer.generation = fixture_generation.into();
+            fs::write(dest.join("receiver.der"), leaf)?;
+        }
+        let valid = serde_json::to_vec(&request)?;
+        let negative_g = rejected.peers[&Role::Rog]
+            .transcript
+            .iter()
+            .find(|record| record["op"] == "G")
+            .and_then(|record| record.get("signature"))
+            .ok_or_else(bad)?;
+        let first = request
+            .peers
+            .get_mut(&Role::Rog)
+            .ok_or_else(bad)?
+            .transcript
+            .iter_mut()
+            .find(|record| record["op"] == "G")
+            .ok_or_else(bad)?;
+        first["signature"] = negative_g.clone();
+        fs::write(staged.join("valid-request.json"), valid)?;
+        fs::write(
+            staged.join("invalid-request.json"),
+            serde_json::to_vec(&request)?,
+        )?;
+        fs::write(
+            staged.join("SCOPE.json"),
+            serde_json::to_vec(&json!({
+                "test_only": true, "generation": fixture_generation,
+                "original_signed_provider_reads": true, "receiver_witnesses_generated_locally": true,
+                "real_admission": false,
+            }))?,
+        )?;
+        Ok(())
+    }
+
     struct Relay {
         input: io::Stdin,
         output: io::Stdout,

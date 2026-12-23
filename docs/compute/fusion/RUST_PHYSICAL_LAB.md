@@ -191,6 +191,12 @@ catalog. This binding has its own format version. The short and full
 campaigns retain their existing bindings. Actual execution requires the
 separate protected grant.
 
+The protected Desktop starts the page broker in its pre-provisioned
+AppContainer. It checks the pinned image and token, supplies zero inherited
+handles, and waits for the one-process Job to drain. The broker publishes
+the signed page proof from its isolated directory. A failed broker also
+records its observed phase and process ID for the host supervisor.
+
 For UI presentation, retain the original scoped PresentMon 2.6.1 CSV with
 QPC and display metadata. Review it with independently checked CSV SHA-256,
 application name, renderer PID and the swap chain associated with the test
