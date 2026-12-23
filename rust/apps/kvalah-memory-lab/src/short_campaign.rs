@@ -738,13 +738,13 @@ pub struct NodeExpect {
     pub contract_compatible: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Gap {
     pub role: String,
     pub missing: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ConfigReport {
     pub kind: &'static str,
     pub physical: &'static str,
@@ -798,6 +798,45 @@ pub fn check_configuration(nodes: &[NodeExpect]) -> ConfigReport {
         quota_debited: false,
         missing,
     }
+}
+
+pub fn check_configuration_manifest(manifest: &Value) -> ConfigReport {
+    let Some(devices) = manifest["devices"]
+        .as_array()
+        .filter(|devices| !devices.is_empty())
+    else {
+        return check_configuration(&[]);
+    };
+    let mut known = Vec::new();
+    let mut malformed = Vec::new();
+    for device in devices {
+        let value = &device["role"];
+        if let Ok(role) = serde_json::from_value::<Role>(value.clone()) {
+            known.push(NodeExpect {
+                role,
+                device_present: device["device_present"] == true,
+                artifact_present: device["artifact_present"] == true,
+                contract_compatible: device["contract_compatible"] == true,
+            });
+        } else {
+            malformed.push(Gap {
+                role: match value {
+                    Value::Null => "unknown".into(),
+                    Value::String(name) => name.clone(),
+                    Value::Bool(_) | Value::Number(_) => value.to_string(),
+                    Value::Array(_) | Value::Object(_) => "unknown".into(),
+                },
+                missing: "roster".into(),
+            });
+        }
+    }
+    let mut report = check_configuration(&known);
+    if known.is_empty() {
+        report.missing.clear();
+    }
+    report.missing.extend(malformed);
+    report.missing.sort();
+    report
 }
 
 #[derive(Clone, Debug)]

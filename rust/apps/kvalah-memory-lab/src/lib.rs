@@ -4,6 +4,7 @@
 mod android_campaign;
 pub mod android_wire;
 pub mod attempt_evidence;
+pub mod attempt_outcome;
 pub mod campaign;
 pub mod campaign_evidence;
 pub mod campaign_pairs;

@@ -174,6 +174,14 @@ async fn main() -> io::Result<()> {
         return memory_evidence::cli(operation, args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-attempt-outcome" {
+        return memory_evidence::outcome::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stand-readiness" {
+        return memory_evidence::stand_readiness_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-review-native-capture" {
         return memory_evidence::capture_cli(args);
     }

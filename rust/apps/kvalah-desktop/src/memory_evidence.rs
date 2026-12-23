@@ -1,6 +1,7 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
 pub(crate) mod hosted_ci;
+pub(crate) mod outcome;
 use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
@@ -127,6 +128,45 @@ fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         .and_then(|dir| dir.read(member, limit))
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "evidence anchors missing"))
+}
+
+fn write_member(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid evidence output filename",
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Directory::open(parent)
+        .and_then(|dir| dir.create(name, bytes))
+        .map_err(io::Error::other)
+}
+
+pub(crate) fn stand_readiness_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let manifest = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected stand manifest"))?;
+    if args.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected stand manifest argument",
+        ));
+    }
+    let manifest = serde_json::from_slice(&read_member(Path::new(&manifest), 65536)?)?;
+    let report = short_campaign::check_configuration_manifest(&manifest);
+    serde_json::to_writer(io::stdout().lock(), &report)?;
+    println!();
+    if !report.missing.is_empty() {
+        std::process::exit(3);
+    }
+    Ok(())
 }
 
 fn draft_index(anchors: &Anchors, files: BTreeMap<String, String>) -> Index {

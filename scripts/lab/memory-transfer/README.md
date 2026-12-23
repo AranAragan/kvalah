@@ -72,12 +72,15 @@ monotonic clock.
 
 After verifying the signed frames, artifact and resource ownership, archive the
 separate runner result, Stop request and reply, and cleanup proofs. Use
-`python -I -B outcome.py create FACTS OUTPUT` to publish a version 2 attempt
-record once. Use `python -I -B outcome.py verify RECORD` to recompute its
-verdict. A verifier must corroborate the facts with the primary evidence.
-For historical version 1 records, identify the producer before interpreting
-its `status` field. A stopped or refused experiment can pass its expected
-negative check without delivering a result.
+`kvalah-desktop --memory-attempt-outcome create FACTS OUTPUT` to publish a
+version 2 attempt record once. Use
+`kvalah-desktop --memory-attempt-outcome verify RECORD` to recompute its
+verdict. Corroborate the facts with the primary evidence. For version 1
+records use `--memory-attempt-outcome legacy ENDED LAST_FRAME PRODUCER`.
+The producer is `cycle-stop`, `observer-runner` or `unknown`. Only a
+confirmed producer assigns the historical `status` field to Stop or the
+runner. For an expected negative scenario, the work outcome and its verdict
+are reported separately.
 
 ## Short page bind, transition and configuration check
 
@@ -94,25 +97,26 @@ one continuation. Each cache reference must identify an earlier signed read
 in the same peer session. The expected remote plan has 13 ROG, 15 Mac and
 12 S21 reads, plus one close per peer. The accepted receipt has its own format.
 
-`node scripts/lab/memory-transfer/config-check.mjs MANIFEST` only reads that manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
+`kvalah-desktop --memory-stand-readiness MANIFEST` reads a stand manifest. Its report is `stand-readiness` with `physical: NOT_RUN`. It does not grant consent, start a model, open a product connection or debit quota. Exit 0 means the listed devices, artifacts and contracts are present. Exit 3 means something in the manifest is missing. Neither exit is a physical PASS.
 
 Bounded preparation of `score-short` (1 row), `score-short-four` (3 rows) and
 `score-short-cache-v1` (3 rows) leaves `FULL_RUN_ALLOWED` false. The native
 campaign authority checks its independent approval and live observations
 before it can authorize a full run.
 
-Run `node evidence-intake.mjs inspect <evidence-dir> <independent-anchors.json>
-<authority-dir> [verifier-pin]` to list missing or invalid inputs in one pass.
+Run `kvalah-desktop --memory-evidence-inspect <evidence-dir>
+<independent-anchors.json> <authority-dir> [verifier-pin]` to list missing
+or invalid inputs in one pass.
 The independent anchors identify the commit, tree, Desktop, helper, peer
 certificate pins, peer binaries, APK, Android native image and Cargo.lock.
-Use `prepare` to write the exact static index once and print an unsigned request
+Use `--memory-evidence-prepare` to write the exact static index once and print an unsigned request
 when all ten documents and three verified transcripts pass intake. The
 independent reviewer must replay the primary records before signing it.
 The verifier signs the schema 2 request with its own `issued_ms` and
 `expires_ms` UTC bounds inside the trusted verifier certificate validity.
 Each native execution grant must fit within that signed interval. The build
 document binds the approved identity of each storage peer to the active route.
-Use `verify` with the verifier pin obtained independently of the evidence to
+Use `--memory-evidence-verify` with the verifier pin obtained independently of the evidence to
 check the returned approval. The tool reports its checks without issuing
 consent or preparing a live session.
 
@@ -155,8 +159,10 @@ journal and checks it before starting the native endpoint.
 
 The driver emits schema 2 outcomes. An independent verifier must assess the
 delivered result, quiescence and resource release. Treat the exit codes of the
-driver, the supervised executor and Stop separately. Use `python -I -B
-scripts/lab/memory-transfer/test_outcome.py` for the outcome regression.
+driver, the supervised executor and Stop separately. The Rust outcome tests
+cover the format and decision, and the Desktop CLI tests cover verification and
+exclusive publication. The Python implementation provides a historical oracle
+for differential checks.
 
 ## Starting the enrolled S21 from the lab host
 

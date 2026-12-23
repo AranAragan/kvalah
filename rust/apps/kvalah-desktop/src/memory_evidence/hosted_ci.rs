@@ -1,5 +1,5 @@
 //! Entry points for the operator's offline Hosted CI collection.
-use super::{DOCUMENT_LIMIT, read_member};
+use super::{DOCUMENT_LIMIT, read_member, write_member};
 use kvalah_memory_lab::ci_evidence::collection;
 use kvalah_storage::Directory;
 use std::{ffi::OsString, io, path::Path};
@@ -59,19 +59,8 @@ pub(crate) fn collect_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
                 .map_err(io::Error::other)
         },
     )?;
-    let output = Path::new(&output);
-    let name = output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid CI output filename"))?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let bytes = serde_json::to_vec_pretty(&ledger)?;
-    Directory::open(parent)
-        .and_then(|dir| dir.create(name, &bytes))
-        .map_err(io::Error::other)?;
+    write_member(Path::new(&output), &bytes)?;
     let digest = kvalah_protocol::hash::sha256(&bytes);
     serde_json::to_writer(
         io::stdout().lock(),
