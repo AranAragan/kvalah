@@ -24,8 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: offload-native-${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}
-  cancel-in-progress: ${{ !(github.event_name != 'push') }}
+  group: offload-native-${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
 env:
   OFFLOAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -38,6 +38,9 @@ jobs:
       matrix:
         os: [windows-2025, macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-offload-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
     timeout-minutes: 35
     defaults:
       run:

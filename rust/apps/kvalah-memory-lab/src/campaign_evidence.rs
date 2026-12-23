@@ -30,66 +30,7 @@ const QUOTA_EVENTS: [&str; 5] = [
     "duplicate-receipt",
 ];
 
-pub(crate) const EXPECTED_JOBS: [(&str, &str); 19] = [
-    (
-        ".github/workflows/offload-native.yml",
-        "offload (ubuntu-24.04)",
-    ),
-    (".github/workflows/offload-native.yml", "offload (macos-26)"),
-    (
-        ".github/workflows/offload-native.yml",
-        "offload (windows-2025)",
-    ),
-    (
-        ".github/workflows/ci.yml",
-        "FP32 PyTorch and MLX parity (macOS ARM64 CPU)",
-    ),
-    (".github/workflows/ci.yml", "Compute CPU integration"),
-    (".github/workflows/ci.yml", "Test (Node 24)"),
-    (".github/workflows/ci.yml", "Test (Node 22)"),
-    (
-        ".github/workflows/ci.yml",
-        "macOS ARM64 packaging and self-update smoke",
-    ),
-    (
-        ".github/workflows/ci.yml",
-        "Packaging smoke build (Linux, unpacked)",
-    ),
-    (
-        ".github/workflows/workspace-cutover.yml",
-        "verify (ubuntu-24.04)",
-    ),
-    (
-        ".github/workflows/workspace-cutover.yml",
-        "verify (windows-2025)",
-    ),
-    (
-        ".github/workflows/workspace-cutover.yml",
-        "verify (macos-26)",
-    ),
-    (
-        ".github/workflows/rust01.yml",
-        "Darwin ARM64 RPC with CPU-only llama.cpp",
-    ),
-    (
-        ".github/workflows/rust01.yml",
-        "Native aarch64-apple-darwin",
-    ),
-    (
-        ".github/workflows/rust01.yml",
-        "Native x86_64-unknown-linux-gnu",
-    ),
-    (
-        ".github/workflows/rust01.yml",
-        "Native x86_64-pc-windows-msvc",
-    ),
-    (".github/workflows/rust01.yml", "dependencies"),
-    (
-        ".github/workflows/rust01.yml",
-        "Windows x64 Rust 1.89.0 build and tests",
-    ),
-    (".github/workflows/rust01.yml", "fuzz"),
-];
+pub(crate) use crate::ci_topology::EXPECTED_JOBS;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Scope {

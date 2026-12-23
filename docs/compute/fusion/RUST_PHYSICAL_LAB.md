@@ -29,6 +29,22 @@ The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `st
 
 The hosted ARM64 CPU job exercises the same pinned official archive with `GGML_METAL_DEVICES=0`. The upstream binary registers Metal before it parses `--device CPU`. The standalone diagnostic records default startup, `--device CPU` alone, and CPU startup with zero Metal devices. The managed CPU job keeps the same startup deadline. Leave `GGML_METAL_DEVICES` unset for the physical Metal check, which requires a real `MTL0` peer.
 
+## Hosted macOS queues
+
+The four verification workflows share two job-level queues across the repository.
+Native Darwin, Workspace and Offload use one queue. FP32 parity, CPU-only RPC
+and packaging use the other. Each of the six jobs retains its runner image,
+required checks and independent artifacts. The packaging and self-update check
+uses the macOS 15 image and stays separate from the macOS 26 checks. Other
+matrix legs have per-run groups and are independently runnable.
+
+Both groups use `queue: max`. Distinct main commits retain separate post-merge
+workflow identities. The preceding topology remains reproducible with
+`check_workflow_topology legacy`. The current topology is checked by a
+standalone Rust program. The historical and queued MT01.3 evidence both
+require all 19 original Hosted jobs. Results from the physical MacBook are
+recorded separately. [GitHub job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
 ## Physical LAN
 
 Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.

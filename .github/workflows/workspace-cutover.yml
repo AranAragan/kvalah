@@ -26,6 +26,9 @@ jobs:
       matrix:
         os: [windows-2025, macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-verify-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"

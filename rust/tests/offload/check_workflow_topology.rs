@@ -1,0 +1,28 @@
+#[path = "../../apps/kvalah-memory-lab/src/ci_topology.rs"]
+mod ci_topology;
+
+use std::{env, io, path::Path};
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [policy, root] = args.as_slice() else {
+        return Err(io::Error::other(
+            "expected legacy or queued, then the checkout directory",
+        ));
+    };
+    let policy = match policy.to_str() {
+        Some("legacy") => ci_topology::QueuePolicy::Legacy,
+        Some("queued") => ci_topology::QueuePolicy::TwoQueues,
+        _ => return Err(io::Error::other("unrecognized topology policy")),
+    };
+    let counts = ci_topology::verify(Path::new(root), policy)?;
+    let mut items = counts.iter();
+    if let Some((name, count)) = items.next() {
+        print!("{{\"{name}\":{count}");
+        for (name, count) in items {
+            print!(",\"{name}\":{count}");
+        }
+        println!("}}");
+    }
+    Ok(())
+}

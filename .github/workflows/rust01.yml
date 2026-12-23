@@ -38,6 +38,9 @@ jobs:
             binary: kvalah-ctl
             node_arch: x64
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ matrix.os == 'macos-26' && 'kvalah-hosted-mac-native-v1' || format('kvalah-hosted-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.os) }}
+      queue: max
     # Windows reached the RPC smoke near minute 58, before the cold MSRV build.
     timeout-minutes: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 80 || 60 }}
     defaults:
@@ -545,6 +548,9 @@ jobs:
   macos-cpu-rpc:
     name: Darwin ARM64 RPC with CPU-only llama.cpp
     runs-on: macos-26
+    concurrency:
+      group: kvalah-hosted-mac-integration-v1
+      queue: max
     timeout-minutes: 25
     env:
       CUDA_VISIBLE_DEVICES: '-1'
