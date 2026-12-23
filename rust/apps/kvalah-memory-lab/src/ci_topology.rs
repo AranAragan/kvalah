@@ -983,20 +983,29 @@ mod tests {
             verify_workflow(NATIVE, NATIVE_SOURCE, QueuePolicy::QueuedRustNativeParity)?,
             7
         );
+        let native = NATIVE_SOURCE.replace("\r\n", "\n");
+        assert_eq!(
+            verify_workflow(
+                NATIVE,
+                &native.replace('\n', "\r\n"),
+                QueuePolicy::QueuedRustNativeParity
+            )?,
+            7
+        );
         for weakened in [
-            NATIVE_SOURCE.replace("native_parity_report", "skipped"),
-            NATIVE_SOURCE.replace("examples/b06_summary", "examples/skipped"),
-            NATIVE_SOURCE.replace("candidate rust/tests/fixtures/cases.json", "help"),
-            NATIVE_SOURCE.replace(
+            native.replace("native_parity_report", "skipped"),
+            native.replace("examples/b06_summary", "examples/skipped"),
+            native.replace("candidate rust/tests/fixtures/cases.json", "help"),
+            native.replace(
                 "      - name: Node and Rust fixture replay\n",
                 "      - name: Node and Rust fixture replay\n        if: false\n",
             ),
-            NATIVE_SOURCE.replace(
+            native.replace(
                 "git diff --exit-code HEAD -- rust/Cargo.lock\n          review=",
                 "review=",
             ),
         ] {
-            assert_ne!(NATIVE_SOURCE, weakened);
+            assert_ne!(native, weakened);
             assert!(
                 verify_workflow(NATIVE, &weakened, QueuePolicy::QueuedRustNativeParity).is_err()
             );
