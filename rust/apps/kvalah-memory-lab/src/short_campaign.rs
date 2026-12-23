@@ -400,7 +400,7 @@ pub struct CudaDenialObservation {
     pub verified_win32_access_denials: &'static [&'static str],
 }
 
-fn anchored_cuda_receipt(
+pub(crate) fn anchored_cuda_receipt(
     raw: &[u8],
     expected: &CudaReceiptAnchor,
 ) -> io::Result<(String, ScoredRows)> {

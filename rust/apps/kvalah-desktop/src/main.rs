@@ -202,6 +202,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::ui_timing_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-verify-cuda-supervisor" {
+        return memory_evidence::cuda_supervisor_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-qualification-scores" {
         return memory_evidence::quality_cli(args);
     }

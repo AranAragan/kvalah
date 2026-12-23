@@ -12,9 +12,14 @@ use std::{
 
 const FRAMES: &str = "NATIVE-FRAMES.ndjson";
 const DIAGNOSTICS: &str = "NATIVE-DIAGNOSTICS.log";
+const CUDA_LAUNCHER: &str = "CUDA-LAUNCHER-DIAGNOSTICS.log";
+
+pub(in super::super) fn record_cuda_launcher(dir: &Directory, bytes: &[u8]) -> io::Result<()> {
+    dir.create(CUDA_LAUNCHER, bytes).map_err(io::Error::other)
+}
 const CAPTURE_LIMIT: u64 = 8 * 1024 * 1024;
 
-pub(super) fn directory_name(generation: &str) -> String {
+pub(in super::super) fn directory_name(generation: &str) -> String {
     format!("mt013-capture-{generation}")
 }
 
@@ -81,11 +86,18 @@ impl CampaignCapture {
                         })?;
                     Ok(json!({"bytes":bytes.len(),"sha256":sha256(&bytes).to_string()}))
                 };
+                let launcher = self
+                    .dir
+                    .read(CUDA_LAUNCHER, 32768)
+                    .map_err(io::Error::other)?;
                 json!({
                     "job_empty": true,
                     "success": success,
                     "signed_frames": digest(FRAMES)?,
                     "diagnostics": digest(DIAGNOSTICS)?,
+                    "cuda_launcher": launcher.as_deref().map(|raw| {
+                        json!({"bytes":raw.len(),"sha256":sha256(raw).to_string()})
+                    }),
                 })
             }
             Err(error) => json!({

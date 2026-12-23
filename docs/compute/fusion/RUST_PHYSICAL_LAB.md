@@ -91,6 +91,8 @@ kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments>
 kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
+kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
+kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
 kvalah-desktop --memory-archive-create <evidence> <expected-files.json> <new-archive.zip>
 kvalah-desktop --memory-archive-verify <archive.zip> <expected-files.json> <expected-sha256> [empty-output-path]
@@ -104,6 +106,14 @@ inventory differs. The unsigned request binds that exact index, commit, tree,
 Desktop, helper and registered protocol. Verification checks the reviewed
 inventory and approval against the independently supplied certificate pin.
 All three commands keep the execution decision separate.
+
+For a protected short run with native capture, the CUDA launcher records the
+observed AppContainer token, approved image, process I/O and empty Job.
+Desktop checks those observations against the signed score stream before
+accepting results. The offline verifier takes independently pinned receipt
+and diagnostics digests and the expected launcher PID, sandboxed image,
+AppContainer SID digest and CPU limit. Keep the original launcher stream
+alongside the signed receipt.
 
 After native campaign consent, obtain the scope with
 `kvalah-desktop <profile> --memory-campaign-observation-request`. Place the

@@ -9,6 +9,7 @@ pub mod campaign_evidence;
 pub mod campaign_pairs;
 pub mod campaign_readiness;
 pub mod ci_evidence;
+pub mod cuda_evidence;
 mod fragment;
 mod identity;
 #[cfg(windows)]

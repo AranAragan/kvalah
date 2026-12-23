@@ -109,7 +109,7 @@ struct Monitor {
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     gpu_retry_spent: bool,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
-    campaign_diagnostics: Option<std::thread::JoinHandle<io::Result<()>>>,
+    campaign_diagnostics: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     short_score: Option<kvalah_memory_lab::short_campaign::ScoreFrames>,
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
@@ -291,13 +291,16 @@ impl Monitor {
     }
 
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
-    fn finish_campaign_diagnostics(&mut self) -> io::Result<()> {
-        if let Some(capture) = self.campaign_diagnostics.take() {
-            capture
-                .join()
-                .map_err(|_| io::Error::other("CUDA diagnostic capture failed"))??;
-        }
-        Ok(())
+    fn finish_campaign_diagnostics(&mut self) -> io::Result<Vec<u8>> {
+        self.campaign_diagnostics
+            .take()
+            .map(|capture| {
+                capture
+                    .join()
+                    .map_err(|_| io::Error::other("CUDA diagnostic capture failed"))?
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
@@ -643,21 +646,37 @@ impl Monitor {
         campaign_rows: Option<u32>,
     ) -> io::Result<()> {
         let (mut input, output, errors) = child.take_pipes()?;
+        #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        let keep_diagnostics = self.short_score.is_some();
+        #[cfg(not(all(windows, feature = "memory-transfer-lab")))]
+        let keep_diagnostics = false;
         let diagnostics = std::thread::spawn(move || {
-            let limit = 32768;
-            let captured = io::copy(
-                &mut errors.take(limit + u64::from(campaign_rows.is_some())),
-                &mut io::stderr(),
-            )?;
-            if captured > limit {
+            const LIMIT: usize = 32768;
+            if !keep_diagnostics {
+                io::copy(&mut errors.take(LIMIT as u64), &mut io::stderr())?;
+                return Ok(Vec::new());
+            }
+            let mut captured = Vec::new();
+            let mut stream = errors.take(LIMIT as u64 + 1);
+            let mut chunk = [0; 4096];
+            loop {
+                let read = stream.read(&mut chunk)?;
+                if read == 0 {
+                    break;
+                }
+                let bytes = &chunk[..read];
+                io::stderr().write_all(bytes)?;
+                captured.extend_from_slice(bytes);
+            }
+            if captured.len() > LIMIT {
                 return Err(io::Error::other(
                     "CUDA diagnostics exceed the capture limit",
                 ));
             }
-            Ok(())
+            Ok(captured)
         });
         #[cfg(all(windows, feature = "memory-transfer-lab"))]
-        if campaign_rows.is_some() {
+        if keep_diagnostics {
             self.campaign_diagnostics = Some(diagnostics);
         }
         #[cfg(not(all(windows, feature = "memory-transfer-lab")))]

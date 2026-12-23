@@ -582,6 +582,28 @@ pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> 
     Ok(())
 }
 
+pub(crate) fn cuda_supervisor_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(diagnostics), Some(receipt), Some(anchors)) = (args.next(), args.next(), args.next())
+    else {
+        return Err(io::Error::other(
+            "expected CUDA launcher diagnostics, accepted receipt and external anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other(
+            "unexpected CUDA launcher verification argument",
+        ));
+    }
+    let diagnostics = read_member(Path::new(&diagnostics), DOCUMENT_LIMIT)?;
+    let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let observation =
+        kvalah_memory_lab::cuda_evidence::verify_archived(&diagnostics, &receipt, &anchors)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &observation)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn quality_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(receipt), Some(expected), Some(reference)) = (args.next(), args.next(), args.next())
     else {
@@ -756,6 +778,9 @@ fn inspect_capture(
     };
     let frames = stream("NATIVE-FRAMES.ndjson", &observed["signed_frames"])?;
     let diagnostics = stream("NATIVE-DIAGNOSTICS.log", &observed["diagnostics"])?;
+    if !observed["cuda_launcher"].is_null() {
+        stream("CUDA-LAUNCHER-DIAGNOSTICS.log", &observed["cuda_launcher"])?;
+    }
     let mut tcp = false;
     let mut spawn = false;
     for line in diagnostics.split(|&byte| byte == b'\n') {

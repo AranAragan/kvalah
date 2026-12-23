@@ -892,9 +892,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     check(lab::digest(&fs::read(&python)?) == PYTHON)?;
     let guard = monitor.memory_guard.as_ref().ok_or_else(invalid)?;
     check(runtime_pin(&plan.runtime, guard)? == RUNTIME)?;
-    if protected {
+    let cuda_binary = if protected {
         monitor.gpu_phase = super::super::GpuPhase::AfterPagesBeforeCudaFrame;
-    }
+        Some(fragment::digest_file(&plan.runtime.join("pythonw.exe"))?)
+    } else {
+        None
+    };
     monitor.next_share(true)?;
     let reserve = (monitor.governor.policy().min_free_vram_gib * 1073741824.).ceil() as u64;
     let donor = plan.packet.files["model.safetensors"] == DONOR;
@@ -907,6 +910,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Err(io::Error::other("MT01 placement exceeds available VRAM"));
     }
     let policy = monitor.governor.policy();
+    let cuda_cpu_pct = policy.cpu_target_pct;
     check(
         policy.gpu_target_pct <= 25
             && policy.cpu_target_pct <= 25
@@ -957,7 +961,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     if protected {
-        cmd.env("KVALAH_SHORT_CPU_LIMIT", policy.cpu_target_pct.to_string());
+        cmd.env("KVALAH_SHORT_CPU_LIMIT", cuda_cpu_pct.to_string());
     }
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
     monitor.check(true)?;
@@ -1060,7 +1064,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         std::thread::sleep(Duration::from_millis(25));
     };
     child.drain_after_exit(Duration::from_secs(5))?;
-    monitor.finish_campaign_diagnostics()?;
+    let diagnostics = monitor.finish_campaign_diagnostics()?;
     monitor.finish_memory_gpu()?;
     monitor
         .governor
@@ -1072,12 +1076,28 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
     if let Some(binding) = short_binding {
         let scored = monitor.short_score.take().ok_or_else(invalid)?.finish()?;
+        if campaign_command || captured_short {
+            let capture = d
+                .child(&short::capture::directory_name(&binding.generation), false)
+                .map_err(io::Error::other)?;
+            short::capture::record_cuda_launcher(&capture, &diagnostics)?;
+        }
+        let witness = kvalah_memory_lab::cuda_evidence::verify(
+            &diagnostics,
+            &scored,
+            &kvalah_memory_lab::cuda_evidence::LauncherBinding {
+                parent_pid: scorer_parent,
+                binary_sha256: cuda_binary.ok_or_else(invalid)?,
+                sid_sha256: plan.sid.clone(),
+                cpu_pct: cuda_cpu_pct,
+            },
+        )?;
         eprintln!(
             "{}",
             json!({
                 "event":"mt013-isolation-observation","role":"cuda",
                 "generation":session.generation.to_string(),"pid":scored.pid,
-                "supervised_launcher_pid":scorer_parent,"python_sha256":PYTHON,
+                "supervised_launcher_pid":scorer_parent,"supervised_cuda":witness,
                 "session":scored.session,"local_job_empty":true,
                 "fragment_read":scored.rows.first().map(|row| &row["fragment_read"]),
                 "terminal":scored.terminal,"boot_ms":kvalah_platform::kernel_uptime_ms(),
