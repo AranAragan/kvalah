@@ -108,12 +108,25 @@ console.log('LaunchServices and Desktop smoke passed from the extracted ZIP');
 JS
 }
 
+inspect_zip() {
+  if [[ ${KVALAH_CI_MAC_ZIP_RUST_BIN+x} == x ]]; then
+    local checker=$KVALAH_CI_MAC_ZIP_RUST_BIN
+    if [[ "$checker" != /* || ! -f "$checker" || ! -x "$checker" || -L "$checker" ]]; then
+      printf '%s\n' 'Missing or invalid Rust macOS ZIP checker.' >&2
+      return 1
+    fi
+    "$checker" "$@"
+  else
+    python3 "$scripts_dir/verify-mac-archive.py" "$@"
+  fi
+}
+
 rm -f -- "$prefix.verified.sha256" "$prefix.verification.json"
 # Inspect Unix modes and the link graph before extracting. ditto preserves native ZIP metadata.
-python3 "$scripts_dir/verify-mac-archive.py" "$prefix.zip" "$version" "$arch" > "$scratch/archive.json"
+inspect_zip "$prefix.zip" "$version" "$arch" > "$scratch/archive.json"
 /usr/bin/ditto -x -k "$prefix.zip" "$scratch/zip"
 zip_app="$scratch/zip/kvalah.app"
-python3 "$scripts_dir/verify-mac-archive.py" "$prefix.zip" "$version" "$arch" --extracted "$zip_app" > "$scratch/archive.json"
+inspect_zip "$prefix.zip" "$version" "$arch" --extracted "$zip_app" > "$scratch/archive.json"
 verify_bundle "$zip_app"
 
 /usr/bin/hdiutil verify "$prefix.dmg"

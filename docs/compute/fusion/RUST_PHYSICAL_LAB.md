@@ -82,6 +82,23 @@ the single terminal commit and the absence of another optimizer invocation.
 The existing mock driver and independent FedAvg comparison keep producing
 their original evidence.
 
+The `queued-rust-mac-archive` policy also requires Rust tests for ZIP structure
+and a Rust check of the package before and after native extraction. It checks
+case-folded member names, Unix modes and symlinks, Mach-O architecture and
+signature metadata, bundle identities and versions, and file CRCs. The macOS
+job retains the full package verification report with its provenance evidence.
+It still runs the OS signature, DMG, extracted launch and updater checks.
+The historical Python ZIP inspector remains available for offline comparison
+and the existing release route outside this CI policy.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --release --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive -- <zip> <version> <arm64|x64>
+~~~
+
+On Unix, add `--extracted <app-directory>` to compare an already extracted
+bundle against the ZIP. The checker reads the archive and bundle without
+launching an application.
+
 An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
 the seven raw files from the official artifact and a separately anchored JSON
 list of `{ "name": ..., "sha256": ... }` entries. The review checks the

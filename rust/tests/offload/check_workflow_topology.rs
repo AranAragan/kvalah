@@ -17,6 +17,7 @@ fn main() -> io::Result<()> {
         Some("queued-rust-offload") => ci_topology::QueuePolicy::QueuedRustOffload,
         Some("queued-rust-package") => ci_topology::QueuePolicy::QueuedRustPackage,
         Some("queued-rust-fusion") => ci_topology::QueuePolicy::QueuedRustFusion,
+        Some("queued-rust-mac-archive") => ci_topology::QueuePolicy::QueuedRustMacArchive,
         _ => return Err(io::Error::other("unrecognized topology policy")),
     };
     let counts = ci_topology::verify(Path::new(root), policy)?;

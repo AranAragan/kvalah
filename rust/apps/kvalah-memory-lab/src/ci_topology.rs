@@ -20,6 +20,7 @@ pub enum QueuePolicy {
     QueuedRustOffload,
     QueuedRustPackage,
     QueuedRustFusion,
+    QueuedRustMacArchive,
 }
 
 #[derive(Clone, Copy)]
@@ -538,6 +539,44 @@ fn check_mac_package(lines: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn check_macos_archive_test(lines: &[&str]) -> io::Result<()> {
+    let step = named_step(lines, "Test macOS ZIP validation")?;
+    require(
+        scalar(step, 8, "if")? == Some("matrix.node == 24")
+            && scalar(step, 8, "continue-on-error")?.is_none()
+            && scalar(step, 8, "run")?
+                == Some(
+                    "cargo +1.89.0 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive",
+                ),
+        "macOS archive regression must run the locked Rust tests on Node 24",
+    )
+}
+
+fn check_macos_archive_use(lines: &[&str]) -> io::Result<()> {
+    let build = required_script(
+        lines,
+        "Build ARM64 DMG and ZIP and launch from the extracted archive",
+    )?;
+    require(
+        build
+            == [
+                "set -euo pipefail",
+                "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
+                r#"export CARGO_TARGET_DIR="$RUNNER_TEMP/kvalah-macos-zip""#,
+                "cargo +1.89.0 build --release --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive",
+                r#"export KVALAH_CI_MAC_ZIP_RUST_BIN="$CARGO_TARGET_DIR/release/examples/verify_macos_archive""#,
+                r#"test -x "$KVALAH_CI_MAC_ZIP_RUST_BIN""#,
+                "npm run dist:mac -- arm64",
+            ],
+        "ARM64 package verification requires the compiled Rust ZIP checker",
+    )?;
+    let evidence = named_step(lines, "Upload ARM64 package verification evidence")?;
+    require(
+        evidence.contains(&"            release/*-mac-arm64.verification.json"),
+        "ARM64 package verification report must be retained",
+    )
+}
+
 fn check_fusion_recovery(lines: &[&str]) -> io::Result<()> {
     let script = required_script(
         lines,
@@ -603,6 +642,13 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         }
         if policy >= QueuePolicy::QueuedRustFusion && file == NATIVE && job == "native" {
             check_fusion_recovery(body)?;
+        }
+        if policy >= QueuePolicy::QueuedRustMacArchive && file == CI {
+            match job {
+                "test" => check_macos_archive_test(body)?,
+                "mac-update" => check_macos_archive_use(body)?,
+                _ => {}
+            }
         }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
@@ -760,6 +806,27 @@ mod tests {
     const CI_SOURCE: &str = include_str!("../../../../.github/workflows/ci.yml");
     const NATIVE_SOURCE: &str = include_str!("../../../../.github/workflows/rust01.yml");
     const OFFLOAD_SOURCE: &str = include_str!("../../../../.github/workflows/offload-native.yml");
+
+    #[test]
+    fn macos_archive_policy_requires_native_tests_checker_and_report() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(CI, CI_SOURCE, QueuePolicy::QueuedRustMacArchive)?,
+            6
+        );
+        for weakened in [
+            CI_SOURCE.replace(
+                "run: cargo +1.89.0 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_macos_archive",
+                "run: python3 -m unittest discover -s test -p 'test_mac_archive.py'",
+            ),
+            CI_SOURCE.replace("export KVALAH_CI_MAC_ZIP_RUST_BIN=", "export UNUSED_CHECKER="),
+            CI_SOURCE.replace("test -x", "test -e"),
+            CI_SOURCE.replace("            release/*-mac-arm64.verification.json", ""),
+        ] {
+            assert_ne!(CI_SOURCE, weakened);
+            assert!(verify_workflow(CI, &weakened, QueuePolicy::QueuedRustMacArchive).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_fusion_requires_the_actual_recovery_witness() -> io::Result<()> {
