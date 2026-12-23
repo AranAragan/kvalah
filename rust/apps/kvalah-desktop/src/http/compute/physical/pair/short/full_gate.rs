@@ -113,20 +113,67 @@ fn validate_sources(files: &BTreeMap<String, String>) -> io::Result<()> {
     )
 }
 
-fn read_approval(authority: &Directory, index: &str) -> io::Result<EvidenceApproval> {
-    let verifier = read(authority, "mt013-evidence-verifier.der", 2048)?;
+fn now_ms() -> io::Result<u64> {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(time.as_millis()).map_err(io::Error::other)
+}
+
+fn read_approval(
+    authority: &Directory,
+    index: &str,
+) -> io::Result<(EvidenceApproval, String, String)> {
+    let (verifier, pin) = memory_evidence::registered_verifier(authority)?;
     let seal = read(
         authority,
         &format!("mt013-evidence-approval-{index}.json"),
         8192,
     )?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_millis();
-    let now_ms = u64::try_from(now).map_err(|_| invalid())?;
-    campaign_readiness::approved_evidence(&seal, &verifier, now_ms).map_err(|_| {
-        io::Error::other("campaign evidence approval is invalid for the pinned verifier")
+    let proof =
+        campaign_readiness::approved_evidence(&seal, &verifier, now_ms()?).map_err(|_| {
+            io::Error::other("campaign evidence approval is invalid for the pinned verifier")
+        })?;
+    Ok((proof, pin, lab::digest(&seal)))
+}
+
+/// Keep the admitted approval bound after the brief observation window. This
+/// only checks its own trust artifacts and deadline during protected work.
+pub(in super::super) fn approval_liveness(
+    profile: &Directory,
+    authority: &Directory,
+    recipe: &Spec,
+) -> io::Result<impl Fn() -> io::Result<()> + use<>> {
+    let raw = route_bytes(profile, Selection::ScoreFour)?;
+    ensure(
+        recipe.route_sha256.as_deref() == Some(&lab::digest(&raw)),
+        "campaign route changed",
+    )?;
+    let route: Route = serde_json::from_slice(&raw)?;
+    let index = route.full_run_evidence_sha256.ok_or_else(invalid)?;
+    let (proof, verifier_pin, seal_pin) = read_approval(authority, &index)?;
+    ensure(
+        proof.index == index,
+        "campaign approval describes another index",
+    )?;
+    let approval_file = format!("mt013-evidence-approval-{index}.json");
+    let remaining = proof
+        .expires_ms
+        .checked_sub(now_ms()?)
+        .ok_or_else(invalid)?;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(remaining))
+        .ok_or_else(invalid)?;
+    let authority = authority.try_clone().map_err(io::Error::other)?;
+    Ok(move || {
+        let (_, current_pin) = memory_evidence::registered_verifier(&authority)?;
+        ensure(current_pin == verifier_pin, "campaign verifier was rotated")?;
+        file(&authority, &approval_file, &seal_pin, 8192)?;
+        let now = now_ms()?;
+        ensure(
+            Instant::now() < deadline && proof.issued_ms <= now && now < proof.expires_ms,
+            "campaign evidence approval is outside its lifetime",
+        )
     })
 }
 
@@ -151,7 +198,7 @@ fn approved(
         "unsupported campaign evidence index schema",
     )?;
     validate_sources(&index.files)?;
-    let approval = read_approval(authority, pin)?;
+    let (approval, _, _) = read_approval(authority, pin)?;
     ensure(
         approval.index == pin
             && index.commit == approval.commit
@@ -541,6 +588,24 @@ mod tests {
                 .contains("mt013-evidence-verifier.der")
         );
         dir.create("mt013-evidence-verifier.der", b"test fixture")
+            .map_err(io::Error::other)?;
+        let missing_pin = read_approval(&dir, &index)
+            .err()
+            .expect("verifier pin absent");
+        assert_eq!(missing_pin.kind(), io::ErrorKind::NotFound);
+        assert!(
+            missing_pin
+                .to_string()
+                .contains("mt013-evidence-verifier.sha256")
+        );
+        let pin_file = "mt013-evidence-verifier.sha256";
+        dir.create(pin_file, lab::digest(b"another identity").as_bytes())
+            .map_err(io::Error::other)?;
+        let wrong_pin = read_approval(&dir, &index)
+            .err()
+            .expect("verifier pin differs");
+        assert_eq!(wrong_pin.kind(), io::ErrorKind::PermissionDenied);
+        dir.replace(pin_file, lab::digest(b"test fixture").as_bytes())
             .map_err(io::Error::other)?;
         let missing_seal = read_approval(&dir, &index).err().expect("seal absent");
         assert_eq!(missing_seal.kind(), io::ErrorKind::NotFound);

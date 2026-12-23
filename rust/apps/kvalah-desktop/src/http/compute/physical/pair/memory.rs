@@ -212,11 +212,26 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let scope = format!("mt01-{}", plan.packet.mode);
     if mode == "--memory-stop" {
         let ingress_ms = kvalah_platform::kernel_uptime_ms();
-        check(args.is_empty())?;
+        let expected = match args {
+            [] => None,
+            [value] => {
+                let exact = value.to_str().ok_or_else(invalid)?;
+                let generation = exact.parse::<u64>().map_err(io::Error::other)?;
+                check(generation > 0 && generation.to_string() == exact)?;
+                Some(generation)
+            }
+            _ => return Err(invalid()),
+        };
         let previous = lab::check(path, &pinning, &scope, true)?;
         let lock = transition_lock(&d)?;
         let session = lab::check(path, &pinning, &scope, true)?;
         check(previous.generation == session.generation)?;
+        if expected.is_some_and(|expected| expected != session.generation) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Stop generation differs from current consent",
+            ));
+        }
         let generation = session.generation.to_string();
         let consumed = marker_matches(&d, "consumed", &generation)?;
         let terminal = marker_matches(&d, "terminal", &generation)?;
@@ -768,7 +783,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let active = session.active.clone();
     let receipt = session.receipt.clone();
     let active_config = pinning.clone();
+    let campaign_approval = if campaign_command {
+        Some(short::full_gate::approval_liveness(&d, &root, &plan)?)
+    } else {
+        None
+    };
     let live = move || {
+        if let Some(approval) = &campaign_approval {
+            approval()?;
+        }
         let current = lab::check(&location, &active_config, &scope, false)?;
         let now = wall_seconds()?;
         check(

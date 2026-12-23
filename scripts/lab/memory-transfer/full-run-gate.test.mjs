@@ -788,6 +788,7 @@ test("release authority approves the fixture at the boundary before any executio
   const anchors={...f.current,apk:build.android_apk,androidNative:build.android_native,
     cargoLock:build.cargo_lock,peerBinaries};
   const verifierPath=join(host,"mt013-evidence-verifier.der");
+  const verifierPinPath=join(host,"mt013-evidence-verifier.sha256");
   const approvalPath=join(host,"mt013-evidence-approval-"+f.index+".json");
   const approval=(identity=verifier,change=row=>row)=>{
     const now=Date.now();
@@ -803,6 +804,10 @@ test("release authority approves the fixture at the boundary before any executio
   try {
     refusal(consent(),/mt013-evidence-verifier\.der/);
     writeFileSync(verifierPath,verifier.der);
+    refusal(consent(),/mt013-evidence-verifier\.sha256/);
+    writeFileSync(verifierPinPath,sum("0"));
+    refusal(consent(),/differs from its authority pin/);
+    writeFileSync(verifierPinPath,verifier.pin+"\n");
     refusal(consent(),/mt013-evidence-approval-/);
     writeFileSync(approvalPath,approval(ephemeralIdentity()));
     refusal(consent(),/approval is invalid/);
@@ -868,20 +873,34 @@ test("release authority approves the fixture at the boundary before any executio
     requireFullRun({profile:f.profile,routePin:f.routePin,approved:f.current.desktop,packet:f.packet,
       authority:grant});
     assert.equal(JSON.parse(readFileSync(join(f.profile,"FULL-RUN-GATE.json"))).FULL_RUN_ALLOWED,true);
+    renameSync(verifierPinPath,verifierPinPath+".revoked");
+    try {
+      refusal(cli("--memory-campaign-observation-request"),/mt013-evidence-verifier\.sha256/);
+    } finally {
+      renameSync(verifierPinPath+".revoked",verifierPinPath);
+    }
     assert.deepEqual(ledger(),before);
+    const stale=grant.generation==="1" ? "2" : "1";
+    refusal(cli("--memory-stop",stale),/Stop generation differs from current consent/);
+    assert.ok(!existsSync(join(f.profile,"revoked")));
     for(const file of ["consumed","short-network-consumed","terminal","wire-request-v2.json"]) {
       assert.ok(!existsSync(join(f.profile,file)),file);
     }
   } finally {
     if (existsSync(receipt)) {
-      const stopped=succeeded(cli("--memory-stop"));
+      const stopped=succeeded(cli("--memory-stop",...(grant?[grant.generation]:[])));
       assert.equal(stopped.observed,"before-dispatch");
+      const replayed=succeeded(cli("--memory-stop",stopped.generation));
+      assert.equal(replayed.already_requested,true);
+      assert.ok(stopped.acknowledgement_sha256);
+      assert.equal(replayed.acknowledgement_sha256,stopped.acknowledgement_sha256);
       await assert.rejects(proof());
       assert.deepEqual(ledger(),before);
     }
     // Keep the decision and assertions, never leave the scratch approval active.
     rmSync(approvalPath,{force:true});
     rmSync(verifierPath,{force:true});
+    rmSync(verifierPinPath,{force:true});
   }
 });
 

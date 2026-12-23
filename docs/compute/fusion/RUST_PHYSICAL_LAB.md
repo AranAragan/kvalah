@@ -71,9 +71,12 @@ Use `Bench` for the B09 CPU fixture. It runs 100 paired requests in each of the 
 ## Offline MT01.3 evidence review
 
 Build Desktop from the exact checkout with Rust 1.89 and the lab feature. Use a
-separate evidence directory for each candidate. The approval certificate and
-its expected pin come from the registered verifier. Keep evidence, receipts and
-device details outside Git.
+separate evidence directory for each candidate. The authorized operator
+registers the verifier's public DER and its separately confirmed SHA-256
+in the local authority as `mt013-evidence-verifier.der` and
+`mt013-evidence-verifier.sha256`. A missing or changed authority record
+blocks consent and invalidates an active campaign approval. Keep evidence,
+receipts and device details outside Git.
 
 ```text
 cargo +1.89.0 build --manifest-path rust/Cargo.toml --locked --release -p kvalah-desktop --features memory-transfer-lab
@@ -136,7 +139,13 @@ campaign command records the same signed frame stream, sealed pages and
 provider transcripts in the generation's capture directory. It runs the
 frozen number of steps through the existing Governor and closes after the
 signed terminal frame. If the caller loses the response, inspect the stored
-receipt with the result command for the same grant.
+receipt with the result command for the same grant. A controller with the
+generation from its own run uses the guarded Stop form below. Replayed Stop
+returns the first durable acknowledgement when that record is available.
+
+```text
+kvalah-desktop <profile> --memory-stop <generation>
+```
 
 The quota calibration exercises the ledger with an isolated clock and
 disposable files. The UI timing command derives a necessary scheduling bound

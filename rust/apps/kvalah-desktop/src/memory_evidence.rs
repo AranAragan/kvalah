@@ -76,7 +76,7 @@ pub(crate) enum Operation {
 #[derive(Serialize)]
 struct Approval {
     verified: bool,
-    reason: &'static str,
+    reason: String,
 }
 
 #[derive(Serialize)]
@@ -148,37 +148,59 @@ fn qualified_index(document: &[u8], anchors: &Anchors, files: &BTreeMap<String, 
     })
 }
 
+pub(crate) fn registered_verifier(authority: &Directory) -> io::Result<(Vec<u8>, String)> {
+    let registered = |name, limit| {
+        authority
+            .read(name, limit)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("registered verifier file is missing ({name})"),
+                )
+            })
+    };
+    let certificate = registered("mt013-evidence-verifier.der", 2048)?;
+    let raw = registered("mt013-evidence-verifier.sha256", 66)?;
+    let expected = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(&raw);
+    let certificate_pin = sha256(&certificate).to_string();
+    if expected != certificate_pin.as_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "registered verifier certificate differs from its authority pin",
+        ));
+    }
+    Ok((certificate, certificate_pin))
+}
+
 fn verify_approval(
     authority: &Directory,
     anchors: &Anchors,
     index: Option<&str>,
     verifier_pin: Option<&str>,
 ) -> Approval {
-    let leaf = match authority.read("mt013-evidence-verifier.der", 2048) {
-        Ok(Some(leaf)) => leaf,
-        Ok(None) => {
+    let (leaf, trusted_pin) = match registered_verifier(authority) {
+        Ok(entry) => entry,
+        Err(error) => {
             return Approval {
                 verified: false,
-                reason: "registered verifier certificate missing",
-            };
-        }
-        Err(_) => {
-            return Approval {
-                verified: false,
-                reason: "registered verifier certificate unreadable",
+                reason: error.to_string(),
             };
         }
     };
-    if verifier_pin != Some(sha256(&leaf).to_string().as_str()) {
+    if verifier_pin != Some(trusted_pin.as_str()) {
         return Approval {
             verified: false,
-            reason: "missing or different independent verifier pin",
+            reason: "missing or different independent verifier pin".into(),
         };
     }
     let Some(index) = index else {
         return Approval {
             verified: false,
-            reason: "no matching evidence index",
+            reason: "no matching evidence index".into(),
         };
     };
     let document = match authority.read(&format!("mt013-evidence-approval-{index}.json"), 8192) {
@@ -186,13 +208,13 @@ fn verify_approval(
         Ok(None) => {
             return Approval {
                 verified: false,
-                reason: "independent approval file missing",
+                reason: "independent approval file missing".into(),
             };
         }
         Err(_) => {
             return Approval {
                 verified: false,
-                reason: "independent approval file unreadable",
+                reason: "independent approval file unreadable".into(),
             };
         }
     };
@@ -216,7 +238,8 @@ fn verify_approval(
             "signature and scope verified"
         } else {
             "approval signature, lifetime or scope differs"
-        },
+        }
+        .into(),
     }
 }
 
