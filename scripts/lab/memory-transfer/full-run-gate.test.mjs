@@ -833,7 +833,7 @@ test("release authority approves the fixture at the boundary before any executio
     assert.equal(reviewed.documents.verified_summaries,10);
     assert.equal(reviewed.traffic_primary.verified,true);
     assert.equal(reviewed.approval.verified,true);
-    assert.equal(reviewed.full_run_allowed,false);
+    assert.equal(reviewed.FULL_RUN_ALLOWED,false);
     for (const source of sources) {
       const path=join(f.evidence,source+".json");
       renameSync(path,path+".absent");
