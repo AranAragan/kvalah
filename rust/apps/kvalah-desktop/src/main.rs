@@ -178,6 +178,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::outcome::cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-pilot-inputs" {
+        return memory_evidence::pilot_inputs::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-stand-readiness" {
         return memory_evidence::stand_readiness_cli(args);
     }

@@ -13,6 +13,7 @@ pub mod ci_evidence;
 pub mod cuda_evidence;
 mod fragment;
 mod identity;
+pub mod pilot_inputs;
 #[cfg(windows)]
 mod short_broker;
 pub use fragment::{CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment};
