@@ -1,11 +1,16 @@
 //! Measured TLS bytes for locally authorized MT01 transfers.
 //! An unresolved reservation is charged at its full upper bound.
 
-use super::budget;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::{collections::BTreeMap, io};
+
+// Only the isolated calibration uses this ledger on other platforms.
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+mod host;
+#[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use host::*;
 
 const FILE: &str = "mt01-lab-traffic-v1.json";
 const LIMIT: usize = 65536;
@@ -41,6 +46,7 @@ impl Ledger {
         Ok(())
     }
 
+    #[cfg(any(test, windows, all(target_os = "macos", target_arch = "aarch64")))]
     fn reserve(&mut self, id: &str, available: u64, request: u64) -> io::Result<u64> {
         if self.operations.contains_key(id) || request == 0 {
             return Err(denied());
@@ -108,10 +114,6 @@ impl Ledger {
     }
 }
 
-fn transaction<T>(root: &Directory, f: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T> {
-    transaction_at(root, || budget::local_day(budget::now()?), f)
-}
-
 fn transaction_at<T>(
     root: &Directory,
     local_day: impl FnOnce() -> io::Result<u32>,
@@ -141,73 +143,6 @@ fn transaction_at<T>(
     Ok(result)
 }
 
-pub(crate) fn reserve(root: &Directory, id: &str, available: u64, request: u64) -> io::Result<u64> {
-    transaction(root, |book| book.reserve(id, available, request))
-}
-
-pub(crate) fn reserve_exact(
-    root: &Directory,
-    available: u64,
-    requests: &[(&str, u64)],
-) -> io::Result<()> {
-    transaction(root, |book| book.reserve_exact(available, requests))
-}
-
-/// Read the same locally dated budget used by the atomic reservation.
-pub(crate) fn check_available(
-    root: &Directory,
-    id: &str,
-    available: u64,
-    amount: u64,
-) -> io::Result<()> {
-    observe(root, |snapshot| {
-        snapshot.reserve_exact(available, &[(id, amount)])
-    })
-}
-
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
-pub(crate) fn remaining(root: &Directory, policy: u64) -> io::Result<u64> {
-    observe(root, |snapshot| {
-        Ok(policy.saturating_sub(snapshot.charged()?))
-    })
-}
-
-fn observe<T>(
-    root: &Directory,
-    inspect: impl FnOnce(&mut Ledger) -> io::Result<T>,
-) -> io::Result<T> {
-    let lock = root
-        .lock_file(".compute-budget-lock")
-        .map_err(io::Error::other)?;
-    lock.lock()?;
-    let old = root.read(FILE, LIMIT as u64).map_err(io::Error::other)?;
-    let mut snapshot: Ledger = old
-        .as_deref()
-        .map(serde_json::from_slice)
-        .transpose()?
-        .unwrap_or_default();
-    snapshot.roll(budget::local_day(budget::now()?)?)?;
-    inspect(&mut snapshot)
-}
-
-pub(crate) fn finish(root: &Directory, id: &str, actual: u64) -> io::Result<()> {
-    transaction(root, |book| book.finish(id, Some(actual)))
-}
-
-pub(crate) fn finish_uncertain(root: &Directory, id: &str) -> io::Result<()> {
-    transaction(root, |book| {
-        if book
-            .operations
-            .get(id)
-            .is_some_and(|state| state.settled.is_none())
-        {
-            book.finish(id, None)?;
-        }
-        Ok(())
-    })
-}
-
-#[cfg(feature = "memory-transfer-lab")]
 fn calibration_snapshot(root: &Directory) -> io::Result<serde_json::Value> {
     let raw = root
         .read(FILE, LIMIT as u64)
@@ -232,7 +167,6 @@ fn calibration_snapshot(root: &Directory) -> io::Result<serde_json::Value> {
 
 /// Replays the real ledger transitions with an isolated local clock and root.
 /// This calibrates the collector and never produces a physical quota verdict.
-#[cfg(feature = "memory-transfer-lab")]
 pub(crate) fn calibration_cli() -> io::Result<()> {
     use serde_json::json;
 

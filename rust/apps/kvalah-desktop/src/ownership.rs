@@ -4,10 +4,7 @@ pub(crate) mod budget;
 mod domain;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod lab;
-#[cfg(all(
-    feature = "memory-transfer-lab",
-    any(test, windows, all(target_os = "macos", target_arch = "aarch64"))
-))]
+#[cfg(feature = "memory-transfer-lab")]
 pub(crate) mod lab_traffic;
 #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) mod limits;
