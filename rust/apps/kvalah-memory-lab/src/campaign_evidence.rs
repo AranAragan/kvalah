@@ -1,7 +1,9 @@
 //! Read-only semantic review of the registered campaign documents.
 use crate::{
     campaign_readiness::{PROTOCOL_DOCUMENT, SOURCES},
-    hash, hex, ui_evidence,
+    hash, hex,
+    pilot_score::parse_unique_json,
+    ui_evidence,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -455,8 +457,7 @@ fn review(source: &str, bytes: &[u8], anchors: &Anchors) -> Check {
             "protocol bytes do not match registered digest",
         );
     }
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("malformed JSON: {error}"))?;
+    let value = parse_unique_json(bytes).map_err(|error| format!("malformed JSON: {error}"))?;
     if source != "quality" {
         scoped(&value, anchors)?;
     }
@@ -576,6 +577,34 @@ mod tests {
             report.sources[2..]
                 .iter()
                 .all(|source| source.status == Status::Missing)
+        );
+    }
+
+    #[test]
+    fn admission_evidence_requires_a_single_definition_for_each_member() {
+        let anchors = anchors();
+        let document = json!({
+            "scope": anchors.scope, "android_apk": anchors.apk,
+            "android_native": anchors.android_native, "cargo_lock": anchors.cargo_lock,
+            "peer_pins": anchors.partner_pins, "peer_binaries": anchors.peer_binaries,
+        });
+        let regular = serde_json::to_string(&document).unwrap();
+        assert!(review("build", regular.as_bytes(), &anchors).is_ok());
+        let duplicate = format!(
+            "{},\"android_apk\":{}}}",
+            regular.strip_suffix('}').unwrap(),
+            document["android_apk"],
+        );
+        let report = inspect(
+            &anchors,
+            &BTreeMap::from([("build".into(), duplicate.into_bytes())]),
+        );
+        assert_eq!(report.verified_summaries, 0);
+        assert_eq!(report.sources[0].status, Status::Invalid);
+        assert!(
+            report.sources[0]
+                .reason
+                .contains("duplicate JSON object member")
         );
     }
 
