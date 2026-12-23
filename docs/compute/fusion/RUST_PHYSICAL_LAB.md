@@ -196,6 +196,12 @@ AppContainer. It checks the pinned image and token, supplies zero inherited
 handles, and waits for the one-process Job to drain. The broker publishes
 the signed page proof from its isolated directory. A failed broker also
 records its observed phase and process ID for the host supervisor.
+The protected CUDA worker uses the same native AppContainer controls. The
+Rust supervisor advances its event files through the existing Governor and
+compares the signed read with the kernel's process I/O counters. The
+numerical process and Windows observer use the same QPC timeline for read
+and execution intervals. Job exit, drain and the signed terminal remain
+necessary for publication.
 
 For UI presentation, retain the original scoped PresentMon 2.6.1 CSV with
 QPC and display metadata. Review it with independently checked CSV SHA-256,

@@ -78,9 +78,10 @@ def read_protected_page(path, expected, first_digest):
     require(type(size) is int and 3072 <= size <= 192 * 3072 and size % 3072 == 0)
     with path.open("rb", buffering=0) as source:
         require(os.fstat(source.fileno()).st_size == size)
-        opened_ns = time.monotonic_ns()
+        # The Windows supervisor observes this read on the same QPC clock.
+        opened_ns = time.perf_counter_ns()
         fragment = source.read(3072)
-        read_ns = time.monotonic_ns()
+        read_ns = time.perf_counter_ns()
         require(len(fragment) == 3072 and sha(fragment) == first_digest)
         # The bytes from this timed read become the first vector in the actual tensor.
         raw = fragment + source.read(size - len(fragment))
@@ -387,7 +388,7 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             hits = n[0]
             if mode == "score-target":
                 shuffled, _ = retrieve([r["query"]], bank, True)
-        kernel_started_ns = time.monotonic_ns()
+        kernel_started_ns = time.perf_counter_ns()
         hidden = encode_batch(model, [r])
         base = F.linear(hidden, model.head)
         if donor:
@@ -401,7 +402,7 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             require(memory_cuda.is_cuda and hidden.is_cuda and model.head.is_cuda)
             predictions = {mode: adjusted(hidden, memory_cuda, model.head, states[1])}
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
-        kernel_finished_ns = time.monotonic_ns()
+        kernel_finished_ns = time.perf_counter_ns()
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
         record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}

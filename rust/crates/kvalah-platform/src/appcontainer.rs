@@ -15,12 +15,13 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{
-            EqualSid, FreeSid, GetLengthSid, GetTokenInformation,
-            Isolation::DeriveAppContainerSidFromAppContainerName, PSID, SECURITY_CAPABILITIES,
-            TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-            TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer,
+            Authorization::ConvertSidToStringSidW, EqualSid, FreeSid, GetLengthSid,
+            GetTokenInformation, Isolation::DeriveAppContainerSidFromAppContainerName, PSID,
+            SECURITY_CAPABILITIES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
+            TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities,
+            TokenIsAppContainer,
         },
         System::{
             JobObjects::{
@@ -32,11 +33,12 @@ use windows_sys::{
                 JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
                 QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             },
+            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{
                 CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
                 DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-                GetProcessMitigationPolicy, InitializeProcThreadAttributeList,
-                LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+                GetProcessIoCounters, GetProcessMitigationPolicy, IO_COUNTERS,
+                InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
                 PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
                 ProcessChildProcessPolicy, QueryFullProcessImageNameW, ResumeThread,
@@ -85,6 +87,8 @@ pub struct Process {
     process: OwnedHandle,
     pid: u32,
     creation_ticks: u64,
+    before_resume_ns: u64,
+    initial_read_bytes: u64,
     sid: Vec<u8>,
 }
 
@@ -203,6 +207,57 @@ impl Drop for Sid {
             FreeSid(self.0);
         }
     }
+}
+
+/// Resolve the pre-provisioned package to the canonical SID string checked by the kernel.
+pub fn canonical_sid(package: &str) -> io::Result<String> {
+    let sid = Sid::derive(package)?;
+    let mut text = null_mut();
+    // SAFETY: sid is live, and the API allocates the returned UTF-16 string.
+    ok(
+        unsafe { ConvertSidToStringSidW(sid.0, &mut text) },
+        "format AppContainer SID",
+    )?;
+    let result = (|| {
+        if text.is_null() {
+            return Err(denied("empty AppContainer SID string"));
+        }
+        let mut len = 0;
+        // SAFETY: ConvertSidToStringSidW returns a terminated buffer. Stop at the first terminator.
+        while len < 256 && unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        if len == 256 {
+            return Err(denied("AppContainer SID string exceeds its bound"));
+        }
+        // SAFETY: exactly len UTF-16 units preceded the terminator in this same allocation.
+        String::from_utf16(unsafe { slice::from_raw_parts(text, len) }).map_err(io::Error::other)
+    })();
+    // SAFETY: the output of ConvertSidToStringSidW uses LocalFree.
+    unsafe {
+        LocalFree(text.cast());
+    }
+    result
+}
+
+/// The QPC epoch and unit used by the pinned Windows numerical interpreter.
+pub fn monotonic_ns() -> io::Result<u64> {
+    let (mut tick, mut frequency) = (0, 0);
+    // SAFETY: the two counters write signed 64-bit values through live buffers.
+    unsafe {
+        ok(QueryPerformanceCounter(&mut tick), "read QPC")?;
+        ok(
+            QueryPerformanceFrequency(&mut frequency),
+            "read QPC frequency",
+        )?;
+    }
+    if tick <= 0 || frequency <= 0 {
+        return Err(denied("invalid QPC observation"));
+    }
+    (u128::try_from(tick).map_err(io::Error::other)? * 1_000_000_000
+        / u128::try_from(frequency).map_err(io::Error::other)?)
+    .try_into()
+    .map_err(io::Error::other)
 }
 
 struct Attributes(Vec<usize>);
@@ -457,6 +512,8 @@ impl Process {
             process,
             pid: child.dwProcessId,
             creation_ticks: 0,
+            before_resume_ns: 0,
+            initial_read_bytes: 0,
             sid: sid_bytes,
         };
         let activation = (|| {
@@ -481,6 +538,8 @@ impl Process {
             }
             verify_token(child.process.as_raw_handle(), &sid)?;
             verify_image(child.process.as_raw_handle(), &approved)?;
+            child.initial_read_bytes = child.read_bytes()?;
+            child.before_resume_ns = monotonic_ns()?;
             // SAFETY: thread is the primary suspended thread of the newly created process.
             if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
                 return Err(os_failure("resume restricted AppContainer process"));
@@ -506,6 +565,20 @@ impl Process {
     }
     pub fn sid_bytes(&self) -> &[u8] {
         &self.sid
+    }
+
+    pub fn before_resume(&self) -> (u64, u64) {
+        (self.before_resume_ns, self.initial_read_bytes)
+    }
+
+    pub fn read_bytes(&self) -> io::Result<u64> {
+        let mut counters = IO_COUNTERS::default();
+        // SAFETY: this is the originally launched process and the counter output has the matching layout.
+        ok(
+            unsafe { GetProcessIoCounters(self.process.as_raw_handle(), &mut counters) },
+            "read AppContainer process I/O counters",
+        )?;
+        Ok(counters.ReadTransferCount)
     }
 
     pub fn try_wait(&self) -> io::Result<Option<u32>> {

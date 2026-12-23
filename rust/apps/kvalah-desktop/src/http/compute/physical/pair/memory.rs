@@ -30,6 +30,55 @@ const KERNEL: &str = include_str!(concat!(
     "/../../../scripts/lab/memory-transfer/kernel.py"
 ));
 
+enum Scorer {
+    Native(short::cuda::Worker),
+    Legacy(OwnedProcess),
+}
+
+impl Scorer {
+    fn drive(&mut self, monitor: &mut Monitor, role: &str, rows: Option<u32>) -> io::Result<()> {
+        match self {
+            Self::Native(worker) => worker.drive(monitor, rows),
+            Self::Legacy(child) => monitor.drive(child, role, false, false, rows),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Native(worker) => worker.try_wait(),
+            Self::Legacy(child) => child.try_wait(),
+        }
+    }
+
+    fn drain(&mut self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Native(worker) => worker.drain(timeout),
+            Self::Legacy(child) => child.drain_after_exit(timeout).map(|_| ()),
+        }
+    }
+
+    fn terminate(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Native(worker) => worker.terminate(),
+            Self::Legacy(child) => child.terminate(),
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Native(worker) => Some(worker.pid()),
+            Self::Legacy(child) => child.id(),
+        }
+    }
+
+    fn scoring_parent(&self) -> Option<u32> {
+        match self {
+            Self::Native(_) => Some(std::process::id()),
+            Self::Legacy(child) => child.id(),
+        }
+    }
+}
+
 fn check(value: bool) -> io::Result<()> {
     value.then_some(()).ok_or_else(invalid)
 }
@@ -989,29 +1038,31 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         KERNEL.to_owned()
     };
-    let mut cmd = Command::new(python);
-    cmd.args([
-        "-I",
-        "-B",
-        "-S",
-        "-u",
-        "-c",
-        LAUNCH,
-        &plan.package,
-        &plan.sid,
-    ])
-    .arg(&plan.runtime)
-    .arg(kernel)
-    .arg(serde_json::to_string(&plan.packet)?)
-    .arg(role)
-    .args(&plan.excluded)
-    .env("CUDA_VISIBLE_DEVICES", &plan.uuid)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if protected {
-        cmd.env("KVALAH_SHORT_CPU_LIMIT", cuda_cpu_pct.to_string());
-    }
+    let packet = serde_json::to_string(&plan.packet)?;
+    let legacy = (!protected).then(|| {
+        let mut command = Command::new(python);
+        command
+            .args([
+                "-I",
+                "-B",
+                "-S",
+                "-u",
+                "-c",
+                LAUNCH,
+                &plan.package,
+                &plan.sid,
+            ])
+            .arg(&plan.runtime)
+            .arg(&kernel)
+            .arg(&packet)
+            .arg(role)
+            .args(&plan.excluded)
+            .env("CUDA_VISIBLE_DEVICES", &plan.uuid)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    });
     let owner = WorkerOwnership::with_source(path.to_owned(), Some("desktop".into()));
     monitor.check(true)?;
     let dispatch = transition_lock(&d)?;
@@ -1058,7 +1109,24 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         },
         || permit.before_dispatch(),
         monitor.duty.as_mut(),
-        || OwnedProcess::spawn(cmd),
+        || match legacy {
+            Some(command) => Ok(Scorer::Legacy(OwnedProcess::spawn(command)?)),
+            None => Ok(Scorer::Native(short::cuda::Worker::start(
+                short::cuda::Launch {
+                    package: &plan.package,
+                    sid_pin: &plan.sid,
+                    runtime: &plan.runtime,
+                    image_pin: cuda_binary.as_deref().ok_or_else(invalid)?,
+                    script: &kernel,
+                    packet: &packet,
+                    denied: &plan.excluded,
+                    uuid: &plan.uuid,
+                    cpu: cuda_cpu_pct,
+                    rows: u32::try_from(plan.packet.n).map_err(io::Error::other)?,
+                    deadline,
+                },
+            )?)),
+        },
     )?;
     if campaign_command || captured_short {
         eprintln!(
@@ -1066,7 +1134,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             json!({
                 "event":"mt013-cuda-supervisor-spawned",
                 "generation":session.generation.to_string(),
-                "pid":child.id(),
+                "pid":child.pid(),
+                "scorer_parent":child.scoring_parent(),
+                "native_isolation":protected,
                 "parent":std::process::id(),
                 "elapsed_ns": dispatch_started.elapsed().as_nanos().to_string(),
             }),
@@ -1080,7 +1150,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         None
     };
-    if let Err(error) = monitor.drive(&mut child, role, false, false, campaign_rows) {
+    if let Err(error) = child.drive(&mut monitor, role, campaign_rows) {
         if let Some(duty) = &mut monitor.duty
             && duty.has_pending_dispatch()
         {
@@ -1098,13 +1168,19 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     )));
                 }
             }
+        } else if protected
+            && let Err(cleanup) = child.terminate().and_then(|status| check(status.is_some()))
+        {
+            return Err(io::Error::other(format!(
+                "{error}. CUDA Job cleanup: {cleanup}"
+            )));
         }
         // The outer job supervisor keeps responsibility for the daily debit
         // and the resource fence, including errors during termination.
         return Err(error);
     }
     let then = Instant::now();
-    let scorer_parent = child.id().ok_or_else(invalid)?;
+    let scorer_parent = child.scoring_parent().ok_or_else(invalid)?;
     let exit = loop {
         if let Some(end) = child.try_wait()? {
             break end;
@@ -1112,7 +1188,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(then.elapsed() < Duration::from_secs(8))?;
         std::thread::sleep(Duration::from_millis(25));
     };
-    child.drain_after_exit(Duration::from_secs(5))?;
+    child.drain(Duration::from_secs(5))?;
     let diagnostics = monitor.finish_campaign_diagnostics()?;
     monitor.finish_memory_gpu()?;
     monitor

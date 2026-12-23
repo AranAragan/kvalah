@@ -1,6 +1,7 @@
 //! Protected MT01.2 preparation. The scorer never opens a storage socket.
 use super::{fragment, memory::Spec, *};
 pub(super) mod capture;
+pub(super) mod cuda;
 pub(super) mod full_gate;
 mod phone;
 mod receipt;

@@ -681,8 +681,20 @@ impl Monitor {
         }
         #[cfg(not(all(windows, feature = "memory-transfer-lab")))]
         drop(diagnostics);
-        let peer = campaign_rows.is_none().then(|| frames(io::stdin(), true));
         let messages = frames(output, false);
+        self.drive_frames(role, native, queue, campaign_rows, &mut input, &messages)
+    }
+
+    fn drive_frames(
+        &mut self,
+        role: &str,
+        native: bool,
+        queue: bool,
+        campaign_rows: Option<u32>,
+        input: &mut impl Write,
+        messages: &Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        let peer = campaign_rows.is_none().then(|| frames(io::stdin(), true));
         let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
             .map_err(|_| invalid())?;
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).map_err(|_| invalid())?;
@@ -756,14 +768,14 @@ impl Monitor {
             let start = preparation::moment(self.started);
             let mut private = Vec::new();
             let res: Value = if let Some(x) = exchange {
-                let (mut value, steps, local) = x.run(self, &messages, &mut input)?;
+                let (mut value, steps, local) = x.run(self, messages, input)?;
                 private = local;
                 value["result"]["engine"] = steps;
                 value
             } else if queue && seq > 0 {
-                serde_json::from_slice(&self.receive_by(&messages, dispatched, 20)?)?
+                serde_json::from_slice(&self.receive_by(messages, dispatched, 20)?)?
             } else {
-                serde_json::from_slice(&self.receive(&messages)?)?
+                serde_json::from_slice(&self.receive(messages)?)?
             };
             if res["seq"] != seq || res["role"] != role {
                 return Err(invalid());

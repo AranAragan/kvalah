@@ -16,7 +16,9 @@ pub mod credentials;
 mod filesystem;
 pub use filesystem::{VolumeSpace, publish_directory, volume_space};
 #[cfg(windows)]
-pub use filesystem::{file_allocation, replace_with_shared_readers, volume_kind};
+pub use filesystem::{
+    file_allocation, replace_with_shared_readers, require_single_file_link, volume_kind,
+};
 mod activity;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod cpu_load;
