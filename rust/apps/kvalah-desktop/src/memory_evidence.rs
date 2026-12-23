@@ -119,7 +119,7 @@ struct InspectionOutput {
     full_run_allowed: bool,
 }
 
-fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let member = path
         .file_name()
         .and_then(|leaf| leaf.to_str())

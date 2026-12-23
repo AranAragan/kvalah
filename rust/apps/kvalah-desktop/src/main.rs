@@ -262,10 +262,11 @@ async fn main() -> io::Result<()> {
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-quota-calibration" {
-        if args.next().is_some() {
-            return Err(io::Error::other("unexpected quota calibration argument"));
-        }
-        return ownership::lab_traffic::calibration_cli();
+        return ownership::lab_traffic::calibration::calibration_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-quota-calibration" {
+        return ownership::lab_traffic::calibration::review_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-review-ui-presentation" {

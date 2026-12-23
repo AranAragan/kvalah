@@ -142,6 +142,8 @@ kvalah-desktop --memory-hosted-ci-roster
 kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
 kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir]
 kvalah-desktop --memory-quota-calibration
+kvalah-desktop --memory-quota-calibration <new-private-snapshot-dir>
+kvalah-desktop --memory-review-quota-calibration <snapshot-dir> <external-anchors.json>
 kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments>
 kvalah-desktop --memory-stage-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments> <new-input-directory>
@@ -246,7 +248,11 @@ kvalah-desktop <profile> --memory-stop <generation>
 ```
 
 The quota calibration exercises the ledger with an isolated clock and
-disposable files. The wire plan derives the reservation before each frozen
+disposable files. The optional output directory retains the eight primary
+ledger snapshots. The review command verifies their externally pinned
+hashes and checks the transitions from the raw ledgers. This evidence covers
+the isolated fixture and contributes zero physical quota credit. The wire
+plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with
 the live owner's remaining limit before requesting consent. Settlement uses
 actual transport bytes. The UI timing command derives a necessary scheduling bound

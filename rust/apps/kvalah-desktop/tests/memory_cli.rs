@@ -104,6 +104,93 @@ fn quota_calibration_is_opt_in_and_has_no_physical_credit() -> std::io::Result<(
 
 #[cfg(feature = "memory-transfer-lab")]
 #[test]
+fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::Result<()> {
+    use kvalah_protocol::hash::sha256;
+    use serde_json::{Value, json};
+
+    let root = tempfile::tempdir()?;
+    let primary = root.path().join("primary");
+    let anchor_file = root.path().join("anchors.json");
+    let tool = |action| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kvalah-desktop"));
+        command
+            .arg(action)
+            .env("PATH", "")
+            .env_remove("KVALAH_LAB_AUTHORITY_DIR");
+        command
+    };
+    let output = tool("--memory-quota-calibration").arg(&primary).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let files = [
+        "initial.json",
+        "backward-day.json",
+        "forward-roll.json",
+        "restart.json",
+        "lot-rejected.json",
+        "zero-wire.json",
+        "duplicate-receipt.json",
+        "unknown-wire.json",
+    ];
+    let mut anchors = json!({
+        "origin": "isolated_quota_calibration",
+        "commit": "1".repeat(40),
+        "tree": "2".repeat(40),
+        "collector_sha256": "3".repeat(64),
+        "snapshots": {},
+    });
+    for file in files {
+        anchors["snapshots"][file] = json!(sha256(&fs::read(primary.join(file))?).to_string());
+    }
+    fs::write(&anchor_file, serde_json::to_vec(&anchors)?)?;
+    let review = |path: &std::path::Path| {
+        tool("--memory-review-quota-calibration")
+            .arg(path)
+            .arg(&anchor_file)
+            .output()
+    };
+    let accepted = review(&primary)?;
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let report: Value = serde_json::from_slice(&accepted.stdout)?;
+    assert_eq!(report["physical_observation"], false);
+    assert_eq!(report["quota_gate_credit"], false);
+    assert_eq!(
+        report["primary_snapshots"]["zero-wire.json"]["charged_bytes"],
+        0
+    );
+    assert_eq!(
+        report["primary_snapshots"]["unknown-wire.json"]["charged_bytes"],
+        1_846_033
+    );
+
+    let altered = root.path().join("altered");
+    fs::create_dir(&altered)?;
+    for file in files.into_iter().filter(|file| *file != "restart.json") {
+        fs::copy(primary.join(file), altered.join(file))?;
+    }
+    let missing = review(&altered)?;
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing primary quota snapshot"));
+    let replacement = fs::read(primary.join("backward-day.json"))?;
+    fs::write(altered.join("restart.json"), &replacement)?;
+    let mixed = review(&altered)?;
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("quota snapshot hash differs"));
+    anchors["snapshots"]["restart.json"] = json!(sha256(&replacement).to_string());
+    fs::write(&anchor_file, serde_json::to_vec(&anchors)?)?;
+    let inconsistent = review(&altered)?;
+    assert!(!inconsistent.status.success() && inconsistent.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&inconsistent.stderr).contains("quota snapshot state differs"));
+    Ok(())
+}
+
+#[cfg(feature = "memory-transfer-lab")]
+#[test]
 fn native_attempt_outcome_publishes_once_and_rechecks_the_verdict() -> std::io::Result<()> {
     use serde_json::json;
     use std::path::Path;
