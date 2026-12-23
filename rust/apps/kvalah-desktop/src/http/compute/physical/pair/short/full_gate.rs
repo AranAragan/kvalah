@@ -300,6 +300,11 @@ fn approved(
             )));
         }
         require_primary_traffic(&evidence, authority, &documents, &raw_transcripts, &anchors)?;
+        memory_evidence::primary_ci(
+            &evidence,
+            documents.get("ci").map(Vec::as_slice),
+            &anchors.scope,
+        )?;
     }
     Ok(Approved { approval, build })
 }

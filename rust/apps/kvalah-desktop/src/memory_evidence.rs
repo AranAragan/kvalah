@@ -2,7 +2,7 @@
 use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
-    short_campaign,
+    ci_evidence, short_campaign,
     short_pages::Role,
     traffic_evidence::{self, Direction, ProbeAnchor},
 };
@@ -74,7 +74,7 @@ pub(crate) enum Operation {
 }
 
 #[derive(Serialize)]
-struct Approval {
+struct Verification {
     verified: bool,
     reason: String,
 }
@@ -102,10 +102,11 @@ struct InspectionOutput {
     index_sha256: Option<String>,
     index_valid: bool,
     reviewable_index_inputs: bool,
-    approval: Approval,
+    approval: Verification,
     #[serde(skip_serializing_if = "Option::is_none")]
     unsigned_request: Option<ApprovalRequest>,
     traffic_primary: PrimaryTraffic,
+    ci_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
 }
@@ -181,24 +182,24 @@ fn verify_approval(
     anchors: &Anchors,
     index: Option<&str>,
     verifier_pin: Option<&str>,
-) -> Approval {
+) -> Verification {
     let (leaf, trusted_pin) = match registered_verifier(authority) {
         Ok(entry) => entry,
         Err(error) => {
-            return Approval {
+            return Verification {
                 verified: false,
                 reason: error.to_string(),
             };
         }
     };
     if verifier_pin != Some(trusted_pin.as_str()) {
-        return Approval {
+        return Verification {
             verified: false,
             reason: "missing or different independent verifier pin".into(),
         };
     }
     let Some(index) = index else {
-        return Approval {
+        return Verification {
             verified: false,
             reason: "no matching evidence index".into(),
         };
@@ -206,13 +207,13 @@ fn verify_approval(
     let document = match authority.read(&format!("mt013-evidence-approval-{index}.json"), 8192) {
         Ok(Some(document)) => document,
         Ok(None) => {
-            return Approval {
+            return Verification {
                 verified: false,
                 reason: "independent approval file missing".into(),
             };
         }
         Err(_) => {
-            return Approval {
+            return Verification {
                 verified: false,
                 reason: "independent approval file unreadable".into(),
             };
@@ -232,7 +233,7 @@ fn verify_approval(
             && proof.helper == anchors.scope.helper
             && proof.protocol == anchors.scope.protocol
     });
-    Approval {
+    Verification {
         verified,
         reason: if verified {
             "signature and scope verified"
@@ -306,6 +307,63 @@ pub(crate) fn primary_traffic(
         transcripts,
         &reference,
     )
+}
+
+fn hosted_log(dir: &Directory, id: u64) -> io::Result<Vec<u8>> {
+    dir.read(&format!("{id}.log"), 64 * 1024 * 1024)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing CI log for job {id}"),
+            )
+        })
+}
+
+pub(crate) fn primary_ci(
+    evidence: &Directory,
+    raw: Option<&[u8]>,
+    scope: &Scope,
+) -> io::Result<()> {
+    let raw = raw.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "CI document missing"))?;
+    let document: serde_json::Value = serde_json::from_slice(raw)?;
+    if document["primary"].is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "CI primary evidence inventory missing",
+        ));
+    }
+    let anchors: ci_evidence::Anchors = serde_json::from_value(document["primary"].clone())?;
+    if !anchors.repository.eq_ignore_ascii_case("AranAragan/kvalah") || anchors.pr == 0 {
+        return Err(io::Error::other(
+            "CI primary inventory describes another repository or an invalid PR",
+        ));
+    }
+    if (anchors.commit.as_str(), anchors.tree.as_str())
+        != (scope.commit.as_str(), scope.tree.as_str())
+    {
+        return Err(io::Error::other(
+            "CI primary inventory describes another checkout",
+        ));
+    }
+    let read = |member| {
+        evidence
+            .read(member, DOCUMENT_LIMIT)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing CI primary file ({member})"),
+                )
+            })
+    };
+    let ledger = read("ci-ledger.json")?;
+    let checkout = read("ci-checkouts.json")?;
+    let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
+    ci_evidence::require_complete(&report, &document["jobs"])?;
+    let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
+    ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+    Ok(())
 }
 
 fn inspect(
@@ -401,12 +459,27 @@ fn inspect(
             directions: None,
         },
     };
+    let ci_primary = match primary_ci(
+        evidence,
+        documents.get("ci").map(Vec::as_slice),
+        &anchors.scope,
+    ) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "required Hosted CI steps and checkout logs verified".into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let documents = campaign_evidence::inspect(anchors, &documents);
     let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
         && transcripts
             .values()
             .all(|provider: &ProviderCheck| provider.error.is_none())
-        && traffic_primary.verified;
+        && traffic_primary.verified
+        && ci_primary.verified;
     InspectionOutput {
         documents,
         unreadable,
@@ -418,6 +491,7 @@ fn inspect(
         approval,
         unsigned_request: None,
         traffic_primary,
+        ci_primary,
         full_run_allowed: false,
     }
 }
@@ -509,17 +583,27 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     let (Some(ledger), Some(checkout), Some(anchors)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::Error::other(
-            "expected CI ledger, independent checkout observations and external anchors",
+            "expected CI ledger, independent checkout observations, external anchors and optional raw log directory",
         ));
     };
+    let logs = args.next();
     if args.next().is_some() {
         return Err(io::Error::other("unexpected CI evidence argument"));
     }
     let ledger = read_member(Path::new(&ledger), DOCUMENT_LIMIT)?;
     let checkout = read_member(Path::new(&checkout), DOCUMENT_LIMIT)?;
     let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
-    let report = kvalah_memory_lab::ci_evidence::audit(&ledger, &checkout, &anchors)?;
-    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    let report = ci_evidence::audit(&ledger, &checkout, &anchors)?;
+    if let Some(logs) = logs {
+        let logs = Directory::open(Path::new(&logs)).map_err(io::Error::other)?;
+        let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+        serde_json::to_writer_pretty(
+            &mut io::stdout().lock(),
+            &serde_json::json!({ "audit": report, "job_logs_verified": verified.jobs_verified, "log_checks": verified }),
+        )?;
+    } else {
+        serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
+    }
     println!();
     Ok(())
 }

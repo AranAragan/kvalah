@@ -1,0 +1,135 @@
+[
+  {
+    "jobs": ["offload (ubuntu-24.04)", "offload (macos-26)", "offload (windows-2025)"],
+    "required": [
+      "Install test oracle and pinned tools",
+      "Format, Clippy and native tests",
+      "Native stdio acceptance and paired performance",
+      "Native Desktop Offload contracts and shared IPC",
+      "upload-artifact"
+    ],
+    "conditional": {"Check minimal Rust version": ["offload (ubuntu-24.04)"]}
+  },
+  {
+    "jobs": ["Test (Node 24)", "Test (Node 22)"],
+    "required": ["Run npm ci", "Verify acceptance workflow topology", "Syntax check (node --check)", "Tests"],
+    "conditional": {
+      "Offload syntax and tests": ["Test (Node 24)"],
+      "Test macOS ZIP validation": ["Test (Node 24)"]
+    }
+  },
+  {
+    "jobs": ["FP32 PyTorch and MLX parity (macOS ARM64 CPU)"],
+    "required": [
+      "Install pinned parity dependencies",
+      "Compare the production optimizer steps and verify the Darwin footprint API",
+      "upload-artifact"
+    ],
+    "conditional": {}
+  },
+  {
+    "jobs": ["Compute CPU integration"],
+    "required": [
+      "Install pinned CPU dependencies",
+      "Run real Python and HTTPS tests",
+      "Run node scripts/fusion-stream-smoke.mjs fusion-stream-smoke.jsonl short",
+      "Run node scripts/fusion-shard-smoke.mjs fusion-shard-smoke.json small",
+      "Upload CPU test log"
+    ],
+    "conditional": {}
+  },
+  {
+    "jobs": ["Packaging smoke build (Linux, unpacked)"],
+    "required": ["Run npm ci", "electron-builder --dir", "Desktop smoke test (Xvfb)"],
+    "conditional": {}
+  },
+  {
+    "jobs": ["macOS ARM64 packaging and self-update smoke"],
+    "required": [
+      "Run npm ci",
+      "Run npm test -- test/mac-updater.test.mjs",
+      "Build ARM64 DMG and ZIP and launch from the extracted archive",
+      "Update an installed copy with the real helper, open and codesign",
+      "Write macOS package hashes",
+      "Upload ARM64 test packages",
+      "Upload ARM64 package verification evidence"
+    ],
+    "conditional": {}
+  },
+  {
+    "jobs": ["verify (ubuntu-24.04)", "verify (macos-26)", "verify (windows-2025)"],
+    "required": [
+      "Pin Rust toolchains and record revision",
+      "Desktop, Worker, Coordinator and UI tests",
+      "QA Runner fixture and compiler checks",
+      "Strict Clippy and verified MSRV",
+      "Release build of the desktop service and Dioxus GUI",
+      "Opt-in lab-engine Desktop and UI without private replay inputs"
+    ],
+    "conditional": {
+      "System WebView dependencies": ["verify (ubuntu-24.04)"],
+      "Verify locked release notices and SBOM": ["verify (macos-26)", "verify (windows-2025)"],
+      "Existing Node registrations and protected history": ["verify (windows-2025)"],
+      "upload-artifact": ["verify (windows-2025)"]
+    }
+  },
+  {
+    "jobs": ["Native aarch64-apple-darwin", "Native x86_64-unknown-linux-gnu", "Native x86_64-pc-windows-msvc"],
+    "required": [
+      "Verify native architecture and candidate",
+      "Check out the immutable Node oracle separately from the candidate",
+      "Install isolated CPU test environment",
+      "Locked build and style",
+      "Locked Rust workspace tests",
+      "MT01 laboratory feature contracts",
+      "Combined Desktop laboratory feature contracts",
+      "Node and Rust fixture replay",
+      "Signed transport, isolated Python and private Electron IPC",
+      "Native B01",
+      "Storage schemas, crash recovery and Node reopen",
+      "Rust Coordinator and unmodified Node Worker",
+      "Mixed native Worker matrix and recovery",
+      "Fusion reducers and evaluation protocol differential",
+      "Signed managed CPU training and paired Quality Gate",
+      "Desktop, Agent, Hybrid and paired inference in isolated profiles",
+      "Direct Rust Desktop HTTP, Agent, Hybrid and storage",
+      "Authenticated LAN endpoint recovery in native Desktop",
+      "Native Compute implementation routes over Desktop HTTP",
+      "Native local delegation through Desktop and MCP SDK",
+      "Real CPU distributed RPC via three native Desktop processes",
+      "Preserve the tested native Desktop build",
+      "upload-artifact"
+    ],
+    "conditional": {
+      "Desktop consent isolation in each build": ["Native x86_64-pc-windows-msvc"],
+      "Native x64 Rust 1.89.0 build and tests": ["Native x86_64-unknown-linux-gnu"],
+      "Native ARM64 Rust 1.89.0 build": ["Native aarch64-apple-darwin"]
+    }
+  },
+  {
+    "jobs": ["Darwin ARM64 RPC with CPU-only llama.cpp"],
+    "required": ["Build isolated CPU engines and run native Desktop RPC", "upload-artifact"],
+    "conditional": {}
+  },
+  {
+    "jobs": ["Windows x64 Rust 1.89.0 build and tests"],
+    "required": [
+      "Verify the exact candidate and the Rust host",
+      "Pin the interpreter for Windows MSRV sidecar tests",
+      "Windows MSRV locked workspace build",
+      "Windows MSRV locked workspace tests",
+      "upload-artifact"
+    ],
+    "conditional": {}
+  },
+  {
+    "jobs": ["dependencies"],
+    "required": ["Run cargo install cargo-deny --version 0.22.2 --locked", "Run cargo deny --locked --all-features check"],
+    "conditional": {}
+  },
+  {
+    "jobs": ["fuzz"],
+    "required": ["Compiler-instrumented parser smoke tests", "upload-artifact"],
+    "conditional": {}
+  }
+]

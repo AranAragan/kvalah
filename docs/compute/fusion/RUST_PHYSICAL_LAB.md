@@ -88,7 +88,7 @@ kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
-kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json>
+kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir]
 kvalah-desktop --memory-quota-calibration
 kvalah-desktop --memory-ui-timing-bound <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256> <rows.json> <bank.json> <catalog.json> <reference.json> <fragments>
@@ -110,7 +110,14 @@ schema 2 index for independent review. Preserve an existing index if its
 inventory differs. The unsigned request binds that exact index, commit, tree,
 Desktop, helper and registered protocol. Verification checks the reviewed
 inventory and approval against the independently supplied certificate pin.
-All three commands keep the execution decision separate.
+All three commands keep the execution decision separate. The `ci.json` source
+also binds the exact SHA and tree and the SHA-256 values of `ci-ledger.json`
+and `ci-checkouts.json` in its `primary` object. Copy the original logs for
+credited jobs to `ci-logs/<job-id>.log`. Native review checks independently
+recorded checkout metadata, the latest recorded attempt, the required steps
+and the checkout line, log digest and required artifact upload receipts. Keep the original GitHub
+logs, workflow attempt records and uploaded artifacts for independent review.
+This static check runs before local campaign consent.
 
 For a protected short run with native capture, the CUDA launcher records the
 observed AppContainer token, approved image, process I/O and empty Job.

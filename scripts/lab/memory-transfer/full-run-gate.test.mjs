@@ -187,6 +187,54 @@ function ephemeralIdentity() {
   return {der,pin:hash(der),sign:message=>sign("sha256",message,pair.privateKey)};
 }
 
+function hostedCiFixture(evidence, scope, jobs, file) {
+  const rules = JSON.parse(readFileSync(new URL("./hosted-ci-steps.json", import.meta.url)));
+  const logs = join(evidence, "ci-logs");
+  mkdirSync(logs);
+  const runIds = new Map();
+  const {commit, tree} = scope;
+  const attempts = jobs.map(job => {
+    const rule = rules.find(row => row.jobs.includes(job.name));
+    const conditional = Object.entries(rule.conditional)
+      .filter(([, jobs]) => jobs.includes(job.name)).map(([step]) => step);
+    const steps = ["Run actions/checkout@fixture", ...rule.required, ...conditional]
+      .map((label, index) => ({
+        name: label === "upload-artifact" ? "Run actions/upload-artifact@fixture" : label,
+        status: "completed", conclusion: "success", number: index + 1,
+      }));
+    if (!runIds.has(job.workflow)) runIds.set(job.workflow, runIds.size + 1);
+    const lines = [
+      "2026-12-22T22:22:51.2972807Z [command]/usr/bin/git log -1 --format=%H",
+      "2026-12-22T22:22:51.2973503Z " + commit,
+    ];
+    const uploads = steps.filter(step => /^(Upload |Run actions\/upload-artifact@)/.test(step.name));
+    for (const [offset] of uploads.entries()) {
+      const id = job.id * 100 + offset + 1;
+      lines.push("fixture-time SHA256 digest of uploaded artifact is " + hash(Buffer.from(String(id))));
+      lines.push("fixture-time Artifact upload-" + id +
+        " has been successfully uploaded! Final size is 1 bytes. Artifact ID is " + id);
+    }
+    const log = Buffer.from(lines.join("\n") + "\n");
+    writeFileSync(join(logs, job.id + ".log"), log);
+    return {
+      ...job, run_id: runIds.get(job.workflow), run_attempt: 1, event: "pull_request",
+      status: "completed", steps, log_sha256: hash(log), observations_before_first_step: false,
+    };
+  });
+  const repository = "AranAragan/kvalah";
+  const pr = 37;
+  const ledger = json({commit, tree, latest: attempts, attempts});
+  const checkout = json({repository, pr, head: commit, jobs: attempts.map(job => ({
+    run: job.run_id, id: job.id, name: job.name, conclusion: job.conclusion,
+    steps: job.steps.length, checkout: "observed checkout " + commit,
+  }))});
+  return {
+    repository, pr, commit, tree,
+    ledger_sha256: file("ci-ledger.json", ledger),
+    independent_checkout_sha256: file("ci-checkouts.json", checkout),
+  };
+}
+
 function fixture(t, desktopPath, variation = {}) {
   const native = variation.native;
   // Only the release-boundary test uses archived frozen bytes. All identities,
@@ -371,6 +419,7 @@ function fixture(t, desktopPath, variation = {}) {
         checkout_sha:current.commit,checkout_tree:current.tree};
     })},
   };
+  if (native) staticFiles.ci.primary = hostedCiFixture(evidence, scope, staticFiles.ci.jobs, file);
   for (const [name, value] of Object.entries(staticFiles)) {
     files[name] = file(name+".json",name==="protocol" && protocolPath ? readFileSync(protocol) : json(value));
   }
@@ -832,6 +881,7 @@ test("release authority approves the fixture at the boundary before any executio
       f.evidence,independent,host,verifier.pin));
     assert.equal(reviewed.documents.verified_summaries,10);
     assert.equal(reviewed.traffic_primary.verified,true);
+    assert.equal(reviewed.ci_primary.verified,true);
     assert.equal(reviewed.approval.verified,true);
     assert.equal(reviewed.FULL_RUN_ALLOWED,false);
     for (const source of sources) {
@@ -842,6 +892,22 @@ test("release authority approves the fixture at the boundary before any executio
       } finally {
         renameSync(path+".absent",path);
       }
+    }
+    assert.ok(!existsSync(receipt));
+    const rawCheckout = join(f.evidence, "ci-checkouts.json");
+    renameSync(rawCheckout, rawCheckout + ".absent");
+    try {
+      refusal(consent(), /missing CI primary file/);
+    } finally {
+      renameSync(rawCheckout + ".absent", rawCheckout);
+    }
+    const log = join(f.evidence, "ci-logs", f.staticFiles.ci.jobs[0].id + ".log");
+    const originalLog = readFileSync(log);
+    writeFileSync(log, Buffer.concat([originalLog, Buffer.from("changed")]));
+    try {
+      refusal(consent(), /CI log digest or checkout differs/);
+    } finally {
+      writeFileSync(log, originalLog);
     }
     assert.ok(!existsSync(receipt));
     const s21=f.route.peers.s21;

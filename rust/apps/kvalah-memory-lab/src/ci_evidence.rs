@@ -91,6 +91,8 @@ struct CheckedJob {
     checkout_sha: Option<String>,
     checkout_tree: Option<String>,
     step_count: usize,
+    log_sha256: Option<String>,
+    expected_artifact_uploads: usize,
     skipped_steps: Vec<String>,
     outcome: Outcome,
 }
@@ -122,29 +124,65 @@ fn checked_attempt(job: &Job, candidate: &str) -> bool {
         && EXPECTED_JOBS.contains(&(job.workflow.as_str(), job.name.as_str()))
 }
 
-fn checked_steps(job: &Job) -> bool {
-    let mut numbers = BTreeSet::new();
-    let mut checked_out = false;
-    let mut work_executed = false;
+#[derive(Deserialize)]
+struct StepPolicy {
+    jobs: Vec<String>,
+    required: Vec<String>,
+    conditional: BTreeMap<String, Vec<String>>,
+}
+
+fn matches_step(label: &str, actual: &str) -> bool {
+    if label == "upload-artifact" {
+        actual.starts_with("Run actions/upload-artifact@")
+    } else {
+        actual == label
+    }
+}
+
+fn checked_steps(job: &Job, policy: &StepPolicy) -> bool {
+    let mut number = 0;
+    let mut checkout_at = None;
     for step in &job.steps {
-        if step.number == 0
-            || !numbers.insert(step.number)
+        let justified_skip = policy
+            .conditional
+            .iter()
+            .any(|(label, jobs)| matches_step(label, &step.name) && !jobs.contains(&job.name));
+        if step.number <= number
             || step.status != "completed"
-            || !matches!(step.conclusion.as_deref(), Some("success" | "skipped"))
+            || !(step.conclusion.as_deref() == Some("success")
+                || (justified_skip && step.conclusion.as_deref() == Some("skipped")))
         {
             return false;
         }
-        if step.name.starts_with("Run actions/checkout@") {
-            checked_out = step.conclusion.as_deref() == Some("success");
-        } else if checked_out
-            && !step.name.starts_with("Post Run ")
-            && step.name != "Complete job"
-            && step.conclusion.as_deref() == Some("success")
+        number = step.number;
+        if step.name.starts_with("Run actions/checkout@")
+            && checkout_at.replace(step.number).is_some()
         {
-            work_executed = true;
+            return false;
         }
     }
-    checked_out && work_executed
+
+    checkout_at.is_some_and(|checkout| {
+        policy
+            .required
+            .iter()
+            .chain(
+                policy
+                    .conditional
+                    .iter()
+                    .filter(|(_, jobs)| jobs.contains(&job.name))
+                    .map(|(label, _)| label),
+            )
+            .all(|label| {
+                let mut matches = job
+                    .steps
+                    .iter()
+                    .filter(|step| matches_step(label, &step.name));
+                matches.next().is_some_and(|step| {
+                    step.number > checkout && step.conclusion.as_deref() == Some("success")
+                }) && matches.next().is_none()
+            })
+    })
 }
 
 pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io::Result<Audit> {
@@ -167,10 +205,26 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             "CI evidence belongs to a different repository or candidate",
         ));
     }
+    let policies: Vec<StepPolicy> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../scripts/lab/memory-transfer/hosted-ci-steps.json"
+    )))?;
     let mut attempts = BTreeMap::new();
+    let mut latest = BTreeMap::new();
+    let mut slots = BTreeSet::new();
     for job in &ledger.attempts {
         if !checked_attempt(job, &anchors.commit) || attempts.insert(job.id, job).is_some() {
             return Err(invalid("CI attempt identity is invalid or duplicated"));
+        }
+        let key = (job.workflow.as_str(), job.name.as_str());
+        let current = latest.entry(key).or_insert(job);
+        if current.run_id != job.run_id || !slots.insert((key, job.run_attempt)) {
+            return Err(invalid(
+                "CI attempts do not identify one workflow and job per run attempt",
+            ));
+        }
+        if job.run_attempt > current.run_attempt {
+            *current = job;
         }
     }
     let mut observations = BTreeMap::new();
@@ -183,7 +237,10 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
     let mut jobs = Vec::new();
     for job in ledger.latest {
         if !roster.insert((job.workflow.clone(), job.name.clone()))
-            || attempts.get(&job.id).copied() != Some(&job)
+            || latest
+                .get(&(job.workflow.as_str(), job.name.as_str()))
+                .copied()
+                != Some(&job)
         {
             return Err(invalid(
                 "CI job is duplicated or differs from its recorded attempt",
@@ -199,6 +256,10 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
         {
             return Err(invalid("independent CI job and operator ledger disagree"));
         }
+        let policy = policies
+            .iter()
+            .find(|policy| policy.jobs.contains(&job.name))
+            .ok_or_else(|| invalid("CI job has no required step policy"))?;
         let outcome = match job.conclusion.as_deref() {
             Some("success")
                 if job.status == "completed"
@@ -214,7 +275,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
                         .as_deref()
                         .is_some_and(|pin| known_id(pin, 32))
                     && !job.observations_before_first_step
-                    && checked_steps(&job) =>
+                    && checked_steps(&job, policy) =>
             {
                 Outcome::ExactSuccess
             }
@@ -235,6 +296,15 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             .filter(|step| step.conclusion.as_deref() == Some("skipped"))
             .map(|step| step.name.clone())
             .collect();
+        let expected_artifact_uploads = job
+            .steps
+            .iter()
+            .filter(|step| {
+                step.conclusion.as_deref() == Some("success")
+                    && (step.name.starts_with("Upload ")
+                        || matches_step("upload-artifact", &step.name))
+            })
+            .count();
         jobs.push(CheckedJob {
             workflow: job.workflow,
             name: job.name,
@@ -246,6 +316,8 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             checkout_sha: job.checkout_sha,
             checkout_tree: job.checkout_tree,
             step_count: job.steps.len(),
+            log_sha256: job.log_sha256,
+            expected_artifact_uploads,
             skipped_steps,
             outcome,
         });
@@ -267,4 +339,147 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
         observed_attempts: attempts.len(),
         jobs,
     })
+}
+
+#[derive(Serialize)]
+struct UploadedArtifact {
+    id: u64,
+    name: String,
+    sha256: String,
+}
+
+#[derive(Serialize)]
+pub struct LogChecks {
+    pub jobs_verified: usize,
+    uploads_by_job: BTreeMap<u64, Vec<UploadedArtifact>>,
+}
+
+fn logged_uploads(text: &str) -> io::Result<Vec<UploadedArtifact>> {
+    let mut uploads = Vec::new();
+    let mut digest = None;
+    for message in text
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, tail)| tail))
+    {
+        if let Some(pin) = message.strip_prefix("SHA256 digest of uploaded artifact is ") {
+            let pin = pin.trim();
+            if !known_id(pin, 32) || digest.replace(pin).is_some() {
+                return Err(invalid(
+                    "CI artifact upload has an invalid or repeated digest",
+                ));
+            }
+        } else if let Some((name, detail)) = message
+            .strip_prefix("Artifact ")
+            .and_then(|rest| rest.split_once(" has been successfully uploaded!"))
+        {
+            let Some(id) = detail
+                .split_once("Artifact ID is ")
+                .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                .filter(|id| *id > 0)
+            else {
+                return Err(invalid("CI artifact upload is missing its ID"));
+            };
+            let sha256 = digest
+                .take()
+                .ok_or_else(|| invalid("CI artifact upload has no digest"))?;
+            if name.is_empty() {
+                return Err(invalid("CI artifact upload has no name"));
+            }
+            uploads.push(UploadedArtifact {
+                id,
+                name: name.to_owned(),
+                sha256: sha256.to_owned(),
+            });
+        }
+    }
+    if digest.is_some() {
+        return Err(invalid("CI artifact digest lacks a completed upload"));
+    }
+    Ok(uploads)
+}
+
+/// Replays the relevant portions of the original job logs for jobs that can
+/// be credited. The operator and independent checkout inventories must also agree.
+pub fn verify_job_logs(
+    audit: &Audit,
+    mut read_log: impl FnMut(u64) -> io::Result<Vec<u8>>,
+) -> io::Result<LogChecks> {
+    let mut checked = LogChecks {
+        jobs_verified: 0,
+        uploads_by_job: BTreeMap::new(),
+    };
+    let mut artifact_ids = BTreeSet::new();
+    for job in audit
+        .jobs
+        .iter()
+        .filter(|job| job.outcome == Outcome::ExactSuccess)
+    {
+        let raw = read_log(job.id)?;
+        let pin = job
+            .log_sha256
+            .as_deref()
+            .ok_or_else(|| invalid("missing job log pin"))?;
+        let text = String::from_utf8_lossy(&raw);
+        if hash(&raw) != parse_id(pin)? || !logs_checkout(&text, &audit.commit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CI log digest or checkout differs for {}", job.id),
+            ));
+        }
+        let uploads = logged_uploads(&text)?;
+        if uploads.len() != job.expected_artifact_uploads
+            || uploads.iter().any(|upload| !artifact_ids.insert(upload.id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CI artifact upload receipts differ for {}", job.id),
+            ));
+        }
+        if !uploads.is_empty() {
+            checked.uploads_by_job.insert(job.id, uploads);
+        }
+        checked.jobs_verified += 1;
+    }
+    Ok(checked)
+}
+
+pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Result<()> {
+    let summary = summary
+        .as_array()
+        .ok_or_else(|| invalid("CI job summary missing"))?;
+    if audit.exact_successes != audit.expected || summary.len() != audit.expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CI primary evidence credits {}/{} exact jobs",
+                audit.exact_successes, audit.expected
+            ),
+        ));
+    }
+    for job in &audit.jobs {
+        if !summary.iter().any(|row| {
+            row["id"].as_u64() == Some(job.id)
+                && row["workflow"].as_str() == Some(job.workflow.as_str())
+                && row["name"].as_str() == Some(job.name.as_str())
+        }) {
+            return Err(invalid("CI summary differs from the verified attempts"));
+        }
+    }
+    Ok(())
+}
+
+fn logs_checkout(text: &str, commit: &str) -> bool {
+    let mut lines = text.lines();
+    let mut observed = false;
+    while let Some(line) = lines.next() {
+        if line.contains("[command]")
+            && (line.contains("log -1 --format=%H") || line.contains("log -1 --format='%H'"))
+        {
+            if lines.next().and_then(|line| line.split_whitespace().last()) != Some(commit) {
+                return false;
+            }
+            observed = true;
+        }
+    }
+    observed
 }
