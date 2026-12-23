@@ -102,6 +102,11 @@ preparation and outcome records with `workspace-native.log` and
 `workspace-native-rustc.log`. It accounts for ignored tests and reports
 the individual test step. Keep enrollment settings outside the bundles.
 
+The Rust lockfiles use LF in new checkouts so Git settings do not change
+the bytes used for candidate provenance. Older reports keep the SHA-256
+of the actual file used by that run. Record the Git blob identity separately
+when comparing earlier working copies with different line endings.
+
 ## Physical LAN
 
 Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.

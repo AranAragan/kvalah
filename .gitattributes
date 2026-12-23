@@ -7,4 +7,6 @@
 /offload/skill/LICENSE-MIT text eol=lf
 /scripts/package-native-workspace-mac.sh text eol=lf
 /packaging/third-party/workspace-notices/** -text
+/rust/Cargo.lock text eol=lf
+/rust/ui/Cargo.lock text eol=lf
 /rust/crates/kvalah-fusion/examples/fixtures/fp32_parity_reference.json -text
