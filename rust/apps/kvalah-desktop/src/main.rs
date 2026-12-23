@@ -229,6 +229,11 @@ async fn main() -> io::Result<()> {
     if first == "--memory-local-mac-ci-review-topology" {
         return memory_evidence::local_mac::review::topology_cli(args);
     }
+
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-local-mac-ci-review-native" {
+        return memory_evidence::local_mac::review::native_cli(args);
+    }
     #[cfg(all(windows, feature = "memory-transfer-lab"))]
     if first == "--memory-local-mac-ci-inspect" {
         return memory_evidence::local_mac::inspect(args);

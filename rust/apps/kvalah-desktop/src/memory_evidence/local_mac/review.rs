@@ -25,6 +25,13 @@ const TOPOLOGY_MEMBERS: &[&str] = &[
     "topology.log",
     "rustc.log",
 ];
+const NATIVE_MEMBERS: &[&str] = &[
+    "inspect.log",
+    "prepare.stdout",
+    "check.stdout",
+    "workspace-native.log",
+    "workspace-native-rustc.log",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +161,15 @@ fn released(anchors: &Anchors, fields: &BTreeMap<&str, &str>) -> bool {
         && fields.get("original_diff_sha256") == Some(&anchors.original_diff_sha256.as_str())
 }
 
+fn step_duration_us(result: &BTreeMap<&str, &str>) -> io::Result<u64> {
+    let get = |field| result.get(field).and_then(|raw| raw.parse::<u64>().ok());
+    get("monotonic_end_us")
+        .zip(get("monotonic_start_us"))
+        .and_then(|(finish, start)| finish.checked_sub(start))
+        .filter(|duration| *duration > 0)
+        .ok_or_else(|| io::Error::other("missing or invalid Mac test timing"))
+}
+
 fn review_format(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
     let files = collect(dir, anchors, FORMAT_MEMBERS)?;
     let before = rows(&files["inspect.log"])?;
@@ -269,17 +285,7 @@ fn review_topology(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
         counts.corresponds_to_roster(),
         "Mac topology roster differs",
     )?;
-    let start = result
-        .get("monotonic_start_us")
-        .and_then(|raw| raw.parse::<u64>().ok());
-    let finish = result
-        .get("monotonic_end_us")
-        .and_then(|raw| raw.parse::<u64>().ok());
-    let duration = finish
-        .zip(start)
-        .and_then(|(finish, start)| finish.checked_sub(start))
-        .filter(|duration| *duration > 0)
-        .ok_or_else(|| io::Error::other("missing or invalid Mac topology timing"))?;
+    let duration = step_duration_us(&result)?;
     Ok(json!({
         "contract": "kvalah-local-mac-topology-review/1",
         "origin": "local_mac",
@@ -294,6 +300,89 @@ fn review_topology(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
         "definitions_by_workflow": counts,
         "run_duration_us": duration,
         "executable_sha256": result.get("executable_sha256"),
+        "primary_sha256": anchors.files,
+        "release_observed": true,
+        "local_logical_jobs_passed": 0,
+        "hosted_credit": 0,
+        "full_campaign_permission": false,
+    }))
+}
+
+fn native_test_counts(log: &[u8]) -> io::Result<(usize, usize)> {
+    let text = std::str::from_utf8(log).map_err(io::Error::other)?;
+    require(
+        text.lines().any(|line| {
+            line.trim_start()
+                .starts_with("Running unittests src/lib.rs (")
+                && line.contains("/kvalah_memory_lab-")
+        }),
+        "native Mac Memory Lab executable is missing",
+    )?;
+    let mut results = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: "));
+    let result = results
+        .next()
+        .and_then(|line| line.strip_prefix("ok. "))
+        .ok_or_else(|| io::Error::other("native Mac tests did not pass"))?;
+    require(results.next().is_none(), "ambiguous Mac test result")?;
+    let (passed, ignored) = result
+        .split_once(" passed; 0 failed; ")
+        .and_then(|(passed, rest)| {
+            let (ignored, _) =
+                rest.split_once(" ignored; 0 measured; 0 filtered out; finished in ")?;
+            Some((
+                passed.parse::<usize>().ok()?,
+                ignored.parse::<usize>().ok()?,
+            ))
+        })
+        .ok_or_else(|| io::Error::other("native Mac test counts are incomplete"))?;
+    let planned = text
+        .lines()
+        .find_map(|line| line.strip_prefix("running ")?.strip_suffix(" tests"))
+        .and_then(|count| count.parse::<usize>().ok());
+    require(
+        passed > 0 && planned.is_some() && passed.checked_add(ignored) == planned,
+        "native Mac test count does not cover its roster",
+    )?;
+    Ok((passed, ignored))
+}
+
+fn review_native(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
+    let files = collect(dir, anchors, NATIVE_MEMBERS)?;
+    let before = rows(&files["inspect.log"])?;
+    validate_identity(anchors, &before)?;
+    let prepared_fields = rows(&files["prepare.stdout"])?;
+    let result = rows(&files["check.stdout"])?;
+    require(
+        prepared(&anchors.subject, &prepared_fields) && released(anchors, &result),
+        "native Mac test checkout or release differs",
+    )?;
+    require(
+        result.get("architecture") == Some(&"arm64")
+            && native_rustc(&files["workspace-native-rustc.log"], "1.89.0")?
+            && result.get("native_test_exit") == Some(&"0")
+            && result.get("native_log_sha256")
+                == Some(&anchors.files["workspace-native.log"].as_str())
+            && result.get("rustc_log_sha256")
+                == Some(&anchors.files["workspace-native-rustc.log"].as_str()),
+        "native Mac test execution or artifact identity differs",
+    )?;
+    let duration = step_duration_us(&result)?;
+    let (passed, ignored) = native_test_counts(&files["workspace-native.log"])?;
+    Ok(json!({
+        "contract": "kvalah-local-mac-native-review/1",
+        "origin": "local_mac",
+        "subject": anchors.subject,
+        "hardware": anchors.hardware,
+        "local_os": before.get("os"),
+        "local_sdk": before.get("sdk"),
+        "architecture": "aarch64-apple-darwin",
+        "verified_step": "memory_lab_native_tests",
+        "rustc": "1.89.0",
+        "tests_passed": passed,
+        "tests_ignored": ignored,
+        "run_duration_us": duration,
         "primary_sha256": anchors.files,
         "release_observed": true,
         "local_logical_jobs_passed": 0,
@@ -327,6 +416,10 @@ pub(crate) fn topology_cli(args: impl Iterator<Item = OsString>) -> io::Result<(
     cli(args, review_topology)
 }
 
+pub(crate) fn native_cli(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    cli(args, review_native)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +437,24 @@ mod tests {
             &[valid.as_slice(), b"host: x86_64-apple-darwin\n"].concat(),
             "1.89.0",
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn native_memory_lab_scope_must_match_the_test_roster() -> io::Result<()> {
+        let verified = "Running unittests src/lib.rs (debug/deps/kvalah_memory_lab-abcd)\n\
+                        running 60 tests\n\
+                        test result: ok. 55 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.25s\n";
+        assert_eq!(native_test_counts(verified.as_bytes())?, (55, 5));
+        for incomplete in [
+            verified.replace("kvalah_memory_lab", "kvalah_worker"),
+            verified.replace("60 tests", "61 tests"),
+            verified.replace("0 filtered out", "1 filtered out"),
+            verified.replace("0 failed", "1 failed"),
+            verified.repeat(2),
+        ] {
+            assert!(native_test_counts(incomplete.as_bytes()).is_err());
+        }
         Ok(())
     }
 }

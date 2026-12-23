@@ -27,7 +27,11 @@ Use `MlxTrainingPreflight -Python $mlxPython -MlxFixtureDirectory $remoteFixture
 
 The Metal check accepts the pinned `llama-b12651-bin-macos-arm64.tar.gz` and `stories260K.gguf`. Their SHA-256 values must be `264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2` and `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. The standalone RPC probe records startup separately from the managed pool. A managed run requires both workers to receive layers, generate text, transfer RPC bytes, report connection loss and release ownership. Its peers run on one Mac and use loopback.
 
-The hosted ARM64 CPU job exercises the same pinned official archive with `GGML_METAL_DEVICES=0`. The upstream binary registers Metal before it parses `--device CPU`. The standalone diagnostic records default startup, `--device CPU` alone, and CPU startup with zero Metal devices. The managed CPU job keeps the same startup deadline. Leave `GGML_METAL_DEVICES` unset for the physical Metal check, which requires a real `MTL0` peer.
+The hosted ARM64 CPU RPC job builds the pinned llama.cpp source for ARM64
+with RPC enabled and Metal, Accelerate and BLAS disabled. It records the
+loopback worker startup separately from the Desktop orchestration and pins
+the same small GGUF. The physical Metal check uses the official binary archive
+and requires a real `MTL0` peer.
 
 ## Hosted macOS queues
 
@@ -50,6 +54,16 @@ artifacts. The numerical fixture emits raw observations for both backends.
 The native comparator checks forward outputs, loss, gradients, clipped
 gradients, parameters, both moments, token counts, checkpoint reload and the
 Darwin footprint. The independently captured NumPy reference remains fixed.
+
+The `queued-rust-offload` policy also requires the Offload trigger paths,
+unconditional Desktop IPC and comparison steps, and the Rust verdict over the
+three original receipts. Hosted runs bind the receipts to the Desktop and MCP
+binaries from that run. An offline review takes the runner OS from the
+externally identified job and leaves the primary files untouched.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- <evidence-dir> <commit> <Linux|macOS|Windows>
+~~~
 
 The native local controller starts with the existing OpenSSH identity from
 private MacLab settings. Inspection only collects the machine and original
@@ -74,15 +88,19 @@ kvalah-desktop --memory-local-mac-ci-plan <candidate-scope.json>
 kvalah-desktop --memory-local-mac-ci-inspect <private-mac-connection.json> <new-inspection-directory>
 kvalah-desktop --memory-local-mac-ci-review-format <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-topology <primary-dir> <external-anchors.json>
+kvalah-desktop --memory-local-mac-ci-review-native <primary-dir> <external-anchors.json>
 ~~~
 
-The two offline review commands verify separate local steps. Their external
+The offline review commands verify separate local steps. Their external
 anchors bind the candidate and lockfile, hardware and original checkout
 identity, and SHA-256 of each raw witness. Format review uses
 `inspect.log`, `prepare.stdout`, `fmt-local.stdout`, `release.stdout`,
 `fmt.log`, `toolchain.log` and `msrv-host.log`. Topology review uses
 `inspect.log`, `prepare.stdout`, `check.stdout`, `topology.log`
-and `rustc.log`. Keep enrollment settings outside both bundles.
+and `rustc.log`. Native Memory Lab review uses the same inspection,
+preparation and outcome records with `workspace-native.log` and
+`workspace-native-rustc.log`. It accounts for ignored tests and reports
+the individual test step. Keep enrollment settings outside the bundles.
 
 ## Physical LAN
 
