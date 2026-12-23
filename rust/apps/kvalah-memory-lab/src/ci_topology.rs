@@ -620,6 +620,18 @@ fn check_fusion_recovery(lines: &[&str]) -> io::Result<()> {
 fn check_native_parity(lines: &[&str]) -> io::Result<()> {
     let build = required_script(lines, "Locked build and style")?;
     let replay = required_script(lines, "Node and Rust fixture replay")?;
+    let supervisor = required_script(
+        lines,
+        "Signed transport, isolated Python and private Electron IPC",
+    )?;
+    require(
+        supervisor.windows(3).any(|window| window == [
+            "(cd rust && cargo test --locked -p kvalah-python --example b06_summary)",
+            r#"node rust/crates/kvalah-python/tests/matrix.mjs "$bin/examples/supervise-fixture$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/supervisor.json" --bench"#,
+            r#""$bin/examples/b06_summary$ext" "$RUST01_EVIDENCE/supervisor.json" > "$RUST01_EVIDENCE/b06-gates.json""#,
+        ]),
+        "Supervisor B06 must run its native tests and compare the recorded process pairs in Rust",
+    )?;
     require(
         build.contains(&r#"(cd rust && cargo build --workspace --examples --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/examples.log""#)
             && replay == [
@@ -973,6 +985,7 @@ mod tests {
         );
         for weakened in [
             NATIVE_SOURCE.replace("native_parity_report", "skipped"),
+            NATIVE_SOURCE.replace("examples/b06_summary", "examples/skipped"),
             NATIVE_SOURCE.replace("candidate rust/tests/fixtures/cases.json", "help"),
             NATIVE_SOURCE.replace(
                 "      - name: Node and Rust fixture replay\n",

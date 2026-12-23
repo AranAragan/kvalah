@@ -192,6 +192,15 @@ Use the exact Git bytes of `cases.json` and `golden.json` from
 `rust/tests/fixtures`. Pass the directory containing the original workspace
 logs, both observation files and both oracle replay reports.
 
+The Supervisor fixture keeps its original measured process pairs. Rust
+recomputes the six B06 comparisons with the frozen 2,000 paired draws and
+retains each PASS, FAIL or INCONCLUSIVE outcome. An existing Supervisor
+record can be checked offline using the same program.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-python --example b06_summary -- <supervisor.json>
+~~~
+
 ## Physical LAN
 
 Use the same revision for both Desktop binaries. Prepare a local copy of the pinned Windows CPU engine. Before using Metal, verify normal unified memory pressure and confirm that the Mac has no competing GPU workloads. The LAN check uses the small public GGUF fixture, a 2,048-token context and temporary profiles. It runs a short completion through the active pool's loopback entry point. Signed pairing, pool selection, cancellation and endpoint recovery use native Desktop HTTP.

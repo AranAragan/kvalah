@@ -206,8 +206,9 @@ jobs:
           bin="$PWD/rust/target/release"
           node rust/crates/kvalah-security/tests/interop.mjs "$bin/examples/security_probe$ext" > "$RUST01_EVIDENCE/security.json"
           node rust/crates/kvalah-transport/tests/loopback.mjs "$bin/examples/transport_lab$ext" --bench --rtt --output "$RUST01_EVIDENCE/transport.json"
+          (cd rust && cargo test --locked -p kvalah-python --example b06_summary)
           node rust/crates/kvalah-python/tests/matrix.mjs "$bin/examples/supervise-fixture$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/supervisor.json" --bench
-          node rust/crates/kvalah-python/tests/b06-summary.mjs "$RUST01_EVIDENCE/supervisor.json" "$RUST01_EVIDENCE/b06-gates.json"
+          "$bin/examples/b06_summary$ext" "$RUST01_EVIDENCE/supervisor.json" > "$RUST01_EVIDENCE/b06-gates.json"
           node rust/desktop/tests/ipc.mjs "$bin/kvalah-daemon$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/ipc.json"
           node rust/desktop/tests/ipc-bench.mjs "$bin/kvalah-daemon$ext" "$RUST01_EVIDENCE/ipc-bench.json"
           display=()
