@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { estimate, predictTokens } from '../../../agent-state.mjs';
 import { mockModel, startApp, tempDir } from '../../../test/helpers.mjs';
-import { startNative } from '../rust07completion/http-client.mjs';
+import { createFixtureHost, startNative } from '../rust07completion/http-client.mjs';
 
 const [binary, output] = process.argv.slice(2);
 assert.ok(binary && output);
@@ -51,14 +52,29 @@ try {
     const provider = await mockModel((_url, _payload, index) => index === 0 ? { tool_calls: files.map(file => ({ function: {
       name: 'read_file', arguments: { path: path.basename(file) },
     } })) } : { content: 'Контекст обработан.' });
-    const env = { KVALAH_LANG: 'ru', KVALAH_COMPUTE_LINK: '0', OLLAMA_URL: provider.url };
+    const env = { KVALAH_LANG: 'ru', KVALAH_COMPUTE_LINK: '0', OLLAMA_URL: provider.url,
+      KVALAH_LAB_AUTHORITY_DIR: await createFixtureHost(profile) };
     const app = owner === 'rust' ? await startNative(binary, { data, env })
       : await startApp({ data, workspace, modelUrl: provider.url, env: { ...env, KVALAH_DESKTOP_BACKEND: 'node' } });
     try {
       const configure = value => app.api('/api/settings', { workspace, context: value,
         provider: 'openai', model: 'mock-openai', baseUrl: provider.url + '/v1', toolMode: 'native' });
       assert.equal((await configure(4096)).status, 200);
-      assert.equal((await app.api('/api/project/open', { chatId: chat, path: workspace })).status, 200);
+      if (owner === 'rust') {
+        const deadline = performance.now() + 4000;
+        for (;;) {
+          const remaining = Math.ceil(deadline - performance.now());
+          assert.ok(remaining > 0, 'Native history catalogue did not finish importing the fixture');
+          const result = await app.api('/api/chats/catalog', undefined, { timeout: remaining });
+          assert.equal(result.status, 200, result.body.code);
+          const state = result.body.history.state;
+          if (state === 'ready') break;
+          assert.equal(state, 'building', JSON.stringify(result.body.history));
+          await delay(Math.min(40, remaining));
+        }
+      }
+      const project = await app.api('/api/project/open', { chatId: chat, path: workspace });
+      assert.equal(project.status, 200, `${owner}: ${project.body.code ?? 'project open'}`);
       const request = { chatId: chat, agent: true, text: latest, model: 'mock-openai' };
       const overflow = await app.api('/api/chat', request);
       assert.equal(overflow.status, 400);
