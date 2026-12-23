@@ -134,6 +134,7 @@ pub struct Assessment {
     recorded_attempts: usize,
     complete_arms: usize,
     creditable_arms: usize,
+    timeline_conflicts: BTreeSet<u64>,
     classes: Vec<Class>,
     attempts: Vec<Attempt>,
 }
@@ -216,6 +217,47 @@ fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm
     pair
 }
 
+fn conflicting_generations(attempts: &[Attempt]) -> BTreeSet<u64> {
+    let mut intervals: Vec<_> = attempts
+        .iter()
+        .filter_map(|attempt| {
+            let m = attempt.arm.measurement.as_ref()?;
+            (m.release_ms > m.accepted_launch_ms).then_some((
+                m.accepted_launch_ms,
+                m.release_ms,
+                attempt,
+            ))
+        })
+        .collect();
+    intervals.sort_by_key(|(start, release, attempt)| (*start, *release, attempt.arm.generation));
+
+    let mut conflicts = BTreeSet::new();
+    let mut furthest_release = None::<(u64, u64)>;
+    let mut latest_ordinal = BTreeMap::<Cohort, (usize, u64)>::new();
+    for (start, release, attempt) in intervals {
+        let generation = attempt.arm.generation;
+        if let Some((previous_end, previous_generation)) = furthest_release
+            && start < previous_end
+        {
+            conflicts.extend([generation, previous_generation]);
+        }
+        if furthest_release.is_none_or(|(previous_end, _)| release > previous_end) {
+            furthest_release = Some((release, generation));
+        }
+
+        let ordinal = attempt.arm.ordinal;
+        let highest = latest_ordinal
+            .entry(attempt.cohort)
+            .or_insert((ordinal, generation));
+        if ordinal < highest.0 {
+            conflicts.extend([generation, highest.1]);
+        } else {
+            *highest = (ordinal, generation);
+        }
+    }
+    conflicts
+}
+
 pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
     let CampaignMeasurements {
         protocol,
@@ -257,6 +299,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
         index.entry((*cohort, arm.ordinal)).or_default().push(arm);
     }
 
+    let timeline_conflicts = conflicting_generations(&attempts);
     let mut creditable_arms = 0;
     let classes = COHORTS
         .into_iter()
@@ -266,17 +309,23 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
                 .enumerate()
                 .map(|(i, order)| {
                     let ordinals = [i * 2, i * 2 + 1];
-                    paired(
-                        cohort,
-                        order,
-                        ordinals,
-                        ordinals.map(|j| {
-                            index
-                                .get(&(cohort, j))
-                                .map(Vec::as_slice)
-                                .unwrap_or_default()
-                        }),
-                    )
+                    let arms = ordinals.map(|j| {
+                        index
+                            .get(&(cohort, j))
+                            .map(Vec::as_slice)
+                            .unwrap_or_default()
+                    });
+                    let mut pair = paired(cohort, order, ordinals, arms);
+                    if pair.reason.is_none()
+                        && arms
+                            .iter()
+                            .flat_map(|items| items.iter())
+                            .any(|arm| timeline_conflicts.contains(&arm.generation))
+                    {
+                        pair.reason =
+                            Some("campaign owner intervals overlap or arms are out of order");
+                    }
+                    pair
                 })
                 .collect();
             creditable_arms += pairs.iter().filter(|pair| pair.reason.is_none()).count() * 2;
@@ -338,6 +387,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
         recorded_attempts: attempts.len(),
         complete_arms,
         creditable_arms,
+        timeline_conflicts,
         classes,
         attempts,
     })
@@ -512,6 +562,48 @@ mod tests {
         let mut replay = example();
         replay.attempts[7].arm.generation = replay.attempts[1].arm.generation;
         assert!(assess(replay).is_err());
+    }
+
+    #[test]
+    fn cross_pair_overlap_and_order_cannot_receive_credit() {
+        let mut overlap = example();
+        let displaced = overlap.attempts[2].arm.measurement.as_mut().unwrap();
+        displaced.accepted_launch_ms = 55_000;
+        displaced.release_ms = 65_000;
+        let result = assess(overlap).unwrap();
+        assert_eq!(result.recorded_attempts, 16);
+        assert_eq!(result.complete_arms, 16);
+        assert_eq!(result.timeline_conflicts, BTreeSet::from([2, 3]));
+        assert_eq!(result.creditable_arms, 12);
+        assert!(!result.classes[0].qualifies);
+        assert!(result.classes[1].qualifies);
+
+        let mut reversed = example();
+        for (attempt, start) in reversed.attempts[2..4].iter_mut().zip([1_000, 12_000]) {
+            let m = attempt.arm.measurement.as_mut().unwrap();
+            let elapsed = m.duration().unwrap();
+            m.accepted_launch_ms = start;
+            m.release_ms = start + elapsed;
+        }
+        let result = assess(reversed).unwrap();
+        assert!(result.timeline_conflicts.contains(&4));
+        assert_eq!(result.creditable_arms, 12);
+        assert!(!result.classes[0].qualifies);
+    }
+
+    #[test]
+    fn owner_windows_include_refused_attempts_with_timestamps() {
+        let mut overlap = example();
+        let arm = &mut overlap.attempts[8].arm;
+        arm.refusal = Some("unsafe timing".into());
+        let m = arm.measurement.as_mut().unwrap();
+        m.accepted_launch_ms = 35_000;
+        m.release_ms = 65_000;
+        let result = assess(overlap).unwrap();
+        // Touching the previous end is allowed. The next MSI owner overlaps.
+        assert_eq!(result.timeline_conflicts, BTreeSet::from([2, 9]));
+        assert!(!result.classes[0].qualifies);
+        assert!(!result.classes[1].qualifies);
     }
 
     #[test]
