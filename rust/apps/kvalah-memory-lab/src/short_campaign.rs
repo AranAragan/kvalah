@@ -487,6 +487,53 @@ fn ui_capacity(spans: &[(u64, u64)]) -> io::Result<(u64, u64, u64)> {
     Ok((work, span, best_case))
 }
 
+#[derive(Serialize)]
+pub struct ScoreReproduction {
+    pub receipt_sha256: String,
+    pub generation: String,
+    pub selection: Selection,
+    pub matched_pages: usize,
+    pub matched_scores: usize,
+    pub matched_choices: usize,
+    pub quality_status: &'static str,
+}
+
+/// Verifies a short qualification against the frozen closed scores.
+pub fn verify_qualification_scores(
+    raw: &[u8],
+    expected: &CudaReceiptAnchor,
+    reference: &[u8],
+) -> io::Result<ScoreReproduction> {
+    check(!expected.selection.is_campaign() && expected.reference == SCORE_REFERENCE)?;
+    let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
+    let reference = frozen_score_reference(reference)?;
+    for (ordinal, row) in scored.rows.iter().enumerate() {
+        let (source_index, digest, hits) = expected.selection.source_page(ordinal)?;
+        let row_hash = row["row_hash"].as_str().ok_or_else(bad)?;
+        let values: [f64; 4] = serde_json::from_value(row["logits"].clone())?;
+        check(
+            row["row"] == ordinal
+                && row["source_index"] == source_index
+                && row["digest"] == digest
+                && row["hits"] == hits
+                && row["read_bytes"] == hits * LEN
+                && row["compute_device"] == "cuda:0"
+                && row["page_tensor_device"] == "cuda:0"
+                && values == frozen_logits(&reference, row_hash, hits)?,
+        )?;
+    }
+    let matched_pages = scored.rows.len();
+    Ok(ScoreReproduction {
+        receipt_sha256,
+        generation: expected.generation.clone(),
+        selection: expected.selection,
+        matched_pages,
+        matched_scores: matched_pages * 4,
+        matched_choices: matched_pages,
+        quality_status: "QUALITY_GAIN_NOT_DEMONSTRATED",
+    })
+}
+
 /// Computes a feasibility bound from authenticated CUDA intervals in one session.
 pub fn verify_ui_timing_bound(
     raw: &[u8],

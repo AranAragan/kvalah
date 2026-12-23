@@ -4,7 +4,7 @@ import {requiresFullGate} from "./full-run-gate.mjs";
 import {assertAcceptedShort, assertVerifiedCudaUse} from "./short-transition.mjs";
 import {assertCudaStartupIsolation} from "./short-isolation.mjs";
 import {createHash, createPublicKey, verify} from "node:crypto";
-import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync} from "node:fs";
+import {closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync, writeSync} from "node:fs";
 import {join, isAbsolute} from "node:path";
 import {execFile,spawn} from "node:child_process";
 import {createInterface} from "node:readline";
@@ -22,7 +22,6 @@ check(hash(bytes)===recipe,"recipe pin");
 const config=JSON.parse(bytes);
 const {mode,n}=config.packet;
 const protectedShort=["score-short","score-short-four","score-short-cache-v1"].includes(mode);
-check(!requiresFullGate(mode,n),"full campaign uses the native --memory-campaign-run entry point","native_campaign_required");
 const routePin = process.argv[6];
 check(!existsSync(join(profile,"revoked")),"already used");
 async function acceptedShort(expectedGeneration) {
@@ -91,6 +90,16 @@ function generationMarker(file) {
 }
 journal({schema:3,start:Date.now(),approved,recipe,route_pin:routePin??null,mode,n});
 try {
+  phase = "checking-launch";
+  if (requiresFullGate(mode,n)) {
+    const decision=join(profile,"FULL-RUN-GATE.json");
+    if (!existsSync(decision)) {
+      writeFileSync(decision,JSON.stringify({FULL_RUN_ALLOWED:false,reasons:["native_campaign_required"]})+"\n",
+        {flag:"wx"});
+    }
+    check(false,"FULL_RUN_ALLOWED=false. Use --memory-campaign-run for the protected campaign",
+      "native_campaign_required");
+  }
   phase = "checking-authority";
   const authority = !protectedShort && config.route_sha256 != null
     ? await readAuthority(exe, profile, config.route_sha256, routePin)

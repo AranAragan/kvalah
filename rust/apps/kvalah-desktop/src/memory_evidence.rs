@@ -582,6 +582,25 @@ pub(crate) fn ui_qualification_cli(mut args: impl Iterator<Item = OsString>) -> 
     Ok(())
 }
 
+pub(crate) fn quality_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(receipt), Some(expected), Some(reference)) = (args.next(), args.next(), args.next())
+    else {
+        return Err(io::Error::other(
+            "expected accepted CUDA receipt, independent anchors and closed reference",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected score verification argument"));
+    }
+    let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
+    let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
+    let reference = read_member(Path::new(&reference), 512 * 1024)?;
+    let result = short_campaign::verify_qualification_scores(&receipt, &expected, &reference)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn ui_timing_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(receipt), Some(expected)) = (args.next(), args.next()) else {
         return Err(io::Error::other(
