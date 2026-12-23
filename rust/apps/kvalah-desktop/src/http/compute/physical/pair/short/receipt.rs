@@ -1,10 +1,9 @@
 use super::*;
-use kvalah_memory_lab::short_campaign::ScoredRows;
+use kvalah_memory_lab::short_campaign::{
+    SCORE_REFERENCE as REFERENCE, ScoredRows, frozen_logits, frozen_score_reference,
+};
 use serde::Serialize;
 
-// The independently preserved local MT01 CUDA predictions for the frozen inputs.
-// Only the trusted Desktop reads this file from the host authority.
-const REFERENCE: &str = "78ef2d86ebda2309c8b18bd49e99feb9f41f9922b6ad9ea65b06d11ee1d40c9a";
 const OBSERVED: &str = "kvalah.mt012.short-observed/1";
 const ACCEPTED: &str = "kvalah.mt012.short-accepted/1";
 const CAMPAIGN_OBSERVED: &str = "kvalah.mt013.campaign-observed/1";
@@ -147,23 +146,11 @@ pub(super) fn references(
         .ok_or_else(|| {
             io::Error::other("independent short CUDA reference is absent from the host authority")
         })?;
-    ensure(
-        lab::digest(&raw) == REFERENCE,
-        "independent short CUDA reference digest",
-    )?;
-    let frozen: Value = serde_json::from_slice(&raw)?;
+    let frozen = frozen_score_reference(&raw)
+        .map_err(|_| io::Error::other("independent short CUDA reference digest"))?;
     plan.pages
         .iter()
-        .map(|page| {
-            let reference = &frozen[&page.row];
-            ensure(
-                reference["hits"] == page.positions.len(),
-                "short reference uses a different page plan",
-            )?;
-            Ok(serde_json::from_value(
-                reference["logits"]["score-local"].clone(),
-            )?)
-        })
+        .map(|page| frozen_logits(&frozen, &page.row, page.positions.len()))
         .collect()
 }
 

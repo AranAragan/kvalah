@@ -165,8 +165,13 @@ async fn main() -> io::Result<()> {
         return Ok(());
     }
     #[cfg(feature = "memory-transfer-lab")]
-    if first == "--memory-evidence-inspect" {
-        return memory_evidence::cli(args);
+    if let Some(operation) = match first.to_str() {
+        Some("--memory-evidence-inspect") => Some(memory_evidence::Operation::Inspect),
+        Some("--memory-evidence-prepare") => Some(memory_evidence::Operation::Prepare),
+        Some("--memory-evidence-verify") => Some(memory_evidence::Operation::Verify),
+        _ => None,
+    } {
+        return memory_evidence::cli(operation, args);
     }
     #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-replay-warm-evidence" {

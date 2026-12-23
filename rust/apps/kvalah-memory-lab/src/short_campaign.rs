@@ -44,6 +44,22 @@ fn cuda_access_denials<'a>(
 }
 
 pub const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
+/// SHA-256 of the independently retained MT01 CUDA reference, with no labels.
+pub const SCORE_REFERENCE: &str =
+    "78ef2d86ebda2309c8b18bd49e99feb9f41f9922b6ad9ea65b06d11ee1d40c9a";
+
+pub fn frozen_score_reference(raw: &[u8]) -> io::Result<Value> {
+    check(hash(raw) == parse_id(SCORE_REFERENCE)?)?;
+    Ok(serde_json::from_slice(raw)?)
+}
+
+pub fn frozen_logits(reference: &Value, row: &str, positions: usize) -> io::Result<[f64; 4]> {
+    let entry = &reference[row];
+    check(entry["hits"] == positions)?;
+    let scores: [f64; 4] = serde_json::from_value(entry["logits"]["score-local"].clone())?;
+    check(scores.iter().all(|number| number.is_finite()))?;
+    Ok(scores)
+}
 
 const PAGE0_ROLES: [Role; 7] = [
     Role::Rog,

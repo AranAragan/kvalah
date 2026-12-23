@@ -1,7 +1,8 @@
 //! Offline review of MT01.3 artifacts. This command does not issue a grant.
 use kvalah_memory_lab::{
-    campaign_evidence::{self, Anchors, Inspection},
+    campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
+    short_campaign,
     short_pages::Role,
     traffic_evidence::{self, Direction, ProbeAnchor},
 };
@@ -45,16 +46,31 @@ pub(crate) fn string_map<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(UniqueKeys)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Index {
-    schema: u8,
-    commit: String,
-    tree: String,
-    desktop: String,
-    helper: String,
+pub(crate) struct Index {
+    pub schema: u8,
+    pub commit: String,
+    pub tree: String,
+    pub desktop: String,
+    pub helper: String,
     #[serde(deserialize_with = "string_map")]
-    files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct ApprovalRequest {
+    schema: u8,
+    index: String,
+    #[serde(flatten)]
+    scope: Scope,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Inspect,
+    Prepare,
+    Verify,
 }
 
 #[derive(Serialize)]
@@ -82,9 +98,13 @@ struct InspectionOutput {
     documents: Inspection,
     unreadable: BTreeMap<String, String>,
     transcripts: BTreeMap<Role, ProviderCheck>,
+    files: BTreeMap<String, String>,
     index_sha256: Option<String>,
     index_valid: bool,
+    reviewable_index_inputs: bool,
     approval: Approval,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsigned_request: Option<ApprovalRequest>,
     traffic_primary: PrimaryTraffic,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
@@ -103,6 +123,17 @@ fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         .and_then(|dir| dir.read(member, limit))
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "evidence anchors missing"))
+}
+
+fn draft_index(anchors: &Anchors, files: BTreeMap<String, String>) -> Index {
+    Index {
+        schema: 2,
+        commit: anchors.scope.commit.clone(),
+        tree: anchors.scope.tree.clone(),
+        desktop: anchors.scope.desktop.clone(),
+        helper: anchors.scope.helper.clone(),
+        files,
+    }
 }
 
 fn qualified_index(document: &[u8], anchors: &Anchors, files: &BTreeMap<String, String>) -> bool {
@@ -214,6 +245,7 @@ pub(crate) fn primary_traffic(
     documents: &BTreeMap<String, Vec<u8>>,
     transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
     anchors: &Anchors,
+    authority: &Directory,
 ) -> io::Result<BTreeMap<Role, Direction>> {
     let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
     let anchors_probe = anchors
@@ -236,12 +268,20 @@ pub(crate) fn primary_traffic(
             "traffic anchors differ from the anchored build",
         ));
     }
+    let raw_reference = authority
+        .read("mt012-loc1-predictions.json", 512 * 1024)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| unavailable("closed CUDA reference is missing from the authority"))?;
+    let reference = short_campaign::frozen_score_reference(&raw_reference).map_err(|_| {
+        io::Error::other("closed CUDA reference bytes differ from the frozen digest")
+    })?;
     traffic_evidence::verify_application(
         &traffic,
         &anchors.scope.desktop,
         &anchors.partner_pins,
         anchors_probe,
         transcripts,
+        &reference,
     )
 }
 
@@ -291,7 +331,7 @@ fn inspect(
     let approved_index = index_sha256.as_deref().filter(|_| index_valid);
     let approval = verify_approval(authority, anchors, approved_index, verifier_pin);
     let mut checked = BTreeMap::new();
-    let transcripts = [Role::Rog, Role::Mac, Role::S21]
+    let transcripts: BTreeMap<Role, ProviderCheck> = [Role::Rog, Role::Mac, Role::S21]
         .into_iter()
         .map(|role| {
             let Some((digest, bytes)) = raw_transcripts.get(role.name()) else {
@@ -326,7 +366,7 @@ fn inspect(
             )
         })
         .collect();
-    let traffic_primary = match primary_traffic(&documents, &checked, anchors) {
+    let traffic_primary = match primary_traffic(&documents, &checked, anchors, authority) {
         Ok(directions) => PrimaryTraffic {
             verified: true,
             reason: "signed reads, CUDA consumption and settlement verified".into(),
@@ -338,19 +378,65 @@ fn inspect(
             directions: None,
         },
     };
+    let documents = campaign_evidence::inspect(anchors, &documents);
+    let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
+        && transcripts
+            .values()
+            .all(|provider: &ProviderCheck| provider.error.is_none())
+        && traffic_primary.verified;
     InspectionOutput {
-        documents: campaign_evidence::inspect(anchors, &documents),
+        documents,
         unreadable,
         transcripts,
+        files,
         index_sha256,
         index_valid,
+        reviewable_index_inputs,
         approval,
+        unsigned_request: None,
         traffic_primary,
         full_run_allowed: false,
     }
 }
 
-pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+fn prepare(
+    evidence: &Directory,
+    authority: &Directory,
+    anchors: &Anchors,
+    verifier_pin: Option<&str>,
+    mut report: InspectionOutput,
+) -> io::Result<InspectionOutput> {
+    if report.reviewable_index_inputs
+        && report.index_sha256.is_none()
+        && !report.unreadable.contains_key("INDEX.json")
+    {
+        let index = draft_index(anchors, report.files);
+        let bytes = serde_json::to_vec_pretty(&index)?;
+        let publication = evidence
+            .create("INDEX.json", &bytes)
+            .map_err(io::Error::other);
+        report = inspect(evidence, authority, anchors, verifier_pin);
+        if !report.index_valid {
+            publication?;
+        }
+    }
+    if report.reviewable_index_inputs
+        && report.index_valid
+        && let Some(index) = &report.index_sha256
+    {
+        report.unsigned_request = Some(ApprovalRequest {
+            schema: 2,
+            index: index.clone(),
+            scope: anchors.scope.clone(),
+        });
+    }
+    Ok(report)
+}
+
+pub(crate) fn cli(
+    operation: Operation,
+    mut args: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
     let (Some(evidence), Some(anchors), Some(authority)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::Error::other(
@@ -371,10 +457,29 @@ pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
     let authority = Directory::open(Path::new(&authority)).map_err(io::Error::other)?;
     let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 64 * 1024)?)?;
-    let report = inspect(&evidence, &authority, &anchors, verifier_pin.as_deref());
+    let verifier_pin = verifier_pin.as_deref();
+    let mut report = inspect(&evidence, &authority, &anchors, verifier_pin);
+    if matches!(operation, Operation::Prepare) {
+        report = prepare(&evidence, &authority, &anchors, verifier_pin, report)?;
+    }
     serde_json::to_writer_pretty(&mut io::stdout().lock(), &report)?;
     println!();
-    Ok(())
+    match operation {
+        Operation::Prepare if report.unsigned_request.is_none() => Err(io::Error::other(
+            "campaign evidence cannot form an independently reviewable index",
+        )),
+        Operation::Verify
+            if !(report.reviewable_index_inputs
+                && report.index_valid
+                && report.approval.verified) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "campaign evidence is not verified",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn wire_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -467,7 +572,44 @@ pub(crate) fn replay_cli(mut args: impl Iterator<Item = OsString>) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use super::string_map;
+    use super::*;
+
+    #[test]
+    fn incomplete_intake_cannot_create_or_replace_an_index() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let evidence = Directory::open(home.path()).map_err(io::Error::other)?;
+        let anchors = Anchors {
+            scope: Scope {
+                commit: "1".repeat(40),
+                tree: "2".repeat(40),
+                desktop: "3".repeat(64),
+                helper: "4".repeat(64),
+                protocol: campaign_readiness::PROTOCOL_DOCUMENT.into(),
+            },
+            apk: "5".repeat(64),
+            android_native: "6".repeat(64),
+            cargo_lock: "7".repeat(64),
+            peer_binaries: BTreeMap::new(),
+            partner_pins: BTreeMap::new(),
+            traffic_probe: None,
+        };
+        let first = inspect(&evidence, &evidence, &anchors, None);
+        let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
+        assert_eq!(blocked.documents.verified_summaries, 0);
+        assert_eq!(blocked.documents.sources.len(), 10);
+        assert!(!blocked.full_run_allowed && blocked.unsigned_request.is_none());
+        assert!(!home.path().join("INDEX.json").exists());
+
+        let original = b"prior incomplete index";
+        evidence
+            .create("INDEX.json", original)
+            .map_err(io::Error::other)?;
+        let previous = inspect(&evidence, &evidence, &anchors, None);
+        let retried = prepare(&evidence, &evidence, &anchors, None, previous)?;
+        assert!(!retried.index_valid && retried.unsigned_request.is_none());
+        assert_eq!(std::fs::read(home.path().join("INDEX.json"))?, original);
+        Ok(())
+    }
 
     #[test]
     fn string_map_rejects_equal_duplicate_names() {

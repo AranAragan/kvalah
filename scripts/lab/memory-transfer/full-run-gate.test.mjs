@@ -189,6 +189,16 @@ function ephemeralIdentity() {
 
 function fixture(t, desktopPath, variation = {}) {
   const native = variation.native;
+  // Only the release-boundary test uses archived frozen bytes. All identities,
+  // clocks and session grants in this fixture belong to the disposable test.
+  const archivedRoot = native && resolve(process.env.MT013_ARCHIVED_TRAFFIC_ROOT);
+  const recordedWarm = archivedRoot && join(archivedRoot,"warm-d38a8616a9764493");
+  const recorded = recordedWarm && {
+    proof:JSON.parse(readFileSync(join(recordedWarm,"profile-short-pages.json"))),
+    accepted:JSON.parse(readFileSync(join(recordedWarm,"accepted-primary.json"))),
+    bodies:[0,1,2].map(i=>readFileSync(join(recordedWarm,"received-private-page-"+i))),
+    inbox:join(archivedRoot,"unsigned-intake-private"),
+  };
   const base = resolve(tmpdir());
   const profile = native?.profile ?? mkdtempSync(join(base,"mt01-ready-"));
   if (!native) t.after(() => {
@@ -227,6 +237,7 @@ function fixture(t, desktopPath, variation = {}) {
   const bodyDigest = objects[0];
   const bindings = Object.fromEntries(peerRoles.map((role,i)=>[role,Buffer.alloc(32,i+3)]));
   const runs = Object.fromEntries(peerRoles.map((role,i)=>[role,String(i+1).repeat(16)]));
+  const meterByRole = {};
   function transcript(role) {
     const id = ids[role];
     const binding = bindings[role];
@@ -238,14 +249,37 @@ function fixture(t, desktopPath, variation = {}) {
       return {seq,op,id:object,status:1,elapsed_us:1,tls:[20+seq,21+seq],signature:id.sign(message).toString("hex")};
     };
     mkdirSync(join(evidence,role));
-    for (const [i,object] of objects.entries()) writeFileSync(join(evidence,role,object),fragments[i]);
-    const messages = [{paired:id.pin,certificate:id.der.toString("hex"),binding:binding.toString("hex"),tls:[1,1]},
-      row(0,"G",objects[0]),row(1,"G",objects[1]),row(2,"X",sum("0"))];
+    let messages;
+    const open = {paired:id.pin,certificate:id.der.toString("hex"),binding:binding.toString("hex"),tls:[1,1]};
+    if (recorded) {
+      const [originalOpen,...original] = readFileSync(join(recorded.inbox,role+".ndjson"),"utf8")
+        .trimEnd().split(/\r?\n/u).map(line=>JSON.parse(line));
+      for (const object of new Set(original.filter(x=>x.op==="G").map(x=>x.id))) {
+        const body=readFileSync(join(recorded.inbox,role,object));
+        assert.equal(hash(body),object);
+        writeFileSync(join(evidence,role,object),body);
+      }
+      messages = [{...open,tls:originalOpen.tls},...original.map(entry=>({
+        ...entry,signature:row(entry.seq,entry.op,entry.id).signature,
+      }))];
+    } else {
+      for (const [i,object] of objects.entries()) writeFileSync(join(evidence,role,object),fragments[i]);
+      messages = [open,row(0,"G",objects[0]),row(1,"G",objects[1]),row(2,"X",sum("0"))];
+    }
+    meterByRole[role] = messages.at(-1).tls.reduce((total,bytes)=>total+bytes,0);
     variation.wire?.(role,messages);
     files[role] = file(role+".ndjson",Buffer.from(messages.map(x=>JSON.stringify(x)).join("\n")));
+    const stamps = {received_at_ms:1,use_at_ms:2,terminal_ms:3,release_ms:4};
+    if (recorded) {
+      for (const [page,source] of recorded.proof.pages.entries()) {
+        const position=source.positions.findIndex(entry=>entry.role===role && entry.read.sequence===1);
+        if (position>=0) return {role,pin:id.pin,page,position,use_digest:source.positions[position].object,...stamps};
+      }
+      assert.fail("archived fixture is missing the provider's second G");
+    }
     const selected = variation.selected ?? 0;
     return {role,pin:id.pin,page:selected,position:peerRoles.indexOf(role),
-      use_digest:objects[selected%2],received_at_ms:1,use_at_ms:2,terminal_ms:3,release_ms:4};
+      use_digest:objects[selected%2],...stamps};
   }
   const probe = peerRoles.map(transcript);
   const broker = ephemeralIdentity();
@@ -253,8 +287,13 @@ function fixture(t, desktopPath, variation = {}) {
   const frameKey = framePair.publicKey.export({type:"spki",format:"der"}).subarray(-32).toString("base64");
   const qualification = {generation:"41",route:hash("qualification route"),
     broker_pin:broker.pin,frame_key:frameKey,session:"fixture-short-session"};
-  const bodies = [0,1,0].map(i=>Buffer.concat(peerRoles.map(()=>fragments[i])));
-  const pages = bodies.map((page,i)=>({
+  const bodies = recorded?.bodies ?? [0,1,0].map(i=>Buffer.concat(peerRoles.map(()=>fragments[i])));
+  const pages = recorded ? recorded.proof.pages.map(page=>({
+    ...page,positions:page.positions.map(entry=>entry.role==="msi"?entry:{
+      ...entry,read:{...entry.read,generation:qualification.generation,run:runs[entry.role],
+        binding:bindings[entry.role].toString("hex")},
+    }),
+  })) : bodies.map((page,i)=>({
     i,source_index:i+1,row:hash("row "+i),row_digest:hash(page),bytes:page.length,
     positions:peerRoles.map((role,position)=>({
       role,position,object:objects[i%2],read:{object:objects[i%2],generation:qualification.generation,
@@ -267,11 +306,15 @@ function fixture(t, desktopPath, variation = {}) {
   const pageSeal = json({receipt,signature:[...broker.sign(Buffer.concat([
     Buffer.from("Kvalah-MT01-short-page/v1\0"),json(receipt)]))]});
   const rows = pages.map((page,row)=>({row,source_index:row+1,row_hash:page.row,digest:page.row_digest,
-    read_bytes:page.bytes,hits:3,fragment_read:{position:0,offset:0,bytes:3072,sha256:page.positions[0].object},
-    logits:[1,2,3,4],page_tensor_device:"cuda:0",compute_device:"cuda:0",
-    kernel_started_ns:String(2*row+1),kernel_finished_ns:String(2*row+2)}));
+    read_bytes:page.bytes,hits:page.positions.length,
+    fragment_read:{position:0,offset:0,bytes:3072,sha256:page.positions[0].object,
+      started_ns:String(10*row+1),finished_ns:String(10*row+2)},
+    logits:recorded?.accepted.scored.rows[row].logits ?? [1,2,3,4],
+    page_tensor_device:"cuda:0",compute_device:"cuda:0",
+    kernel_started_ns:String(10*row+3),kernel_finished_ns:String(10*row+4)}));
   const terminal = {pid:62,steps:3,frozen:true};
-  const frames = [{pid:62,data:{container:true}},...rows.map(row=>({pid:62,data:row})),{terminal}].map((data,seq)=>{
+  const frames = [{pid:62,index:0,data:{container:true}},
+    ...rows.map((row,index)=>({pid:62,index:index+1,data:row})),{terminal}].map((data,seq)=>{
     const payload = json({session:qualification.session,payload:{role:"evaluate",seq,data}});
     return {key:frameKey,receipt:payload.toString("base64"),
       signature:sign(null,payload,framePair.privateKey).toString("base64")};
@@ -283,10 +326,10 @@ function fixture(t, desktopPath, variation = {}) {
     scored:{session:qualification.session,pid:62,rows,terminal,frames}});
   const settlement = json({owner:null,fence:null,budget_pending:null,traffic:{operations:
     Object.fromEntries(peerRoles.map(role=>["short/"+qualification.generation+"/"+role,
-      {reserved:100,settled:45}]))}});
+      {reserved:meterByRole[role]+4096,settled:meterByRole[role]}]))}});
   const timeline = json({generation:qualification.generation,route:qualification.route,
     roles:probe.map(({use_digest,pin,...entry})=>({...entry,binding:bindings[entry.role].toString("hex"),
-      sequence:entry.page%2}))});
+      sequence:pages[entry.page].positions[entry.position].read.sequence}))});
   variation.samples?.(probe);
   const anchor = {...qualification,accepted_sha256:hash(accepted),settlement_sha256:hash(settlement),
     timeline_sha256:hash(timeline)};
@@ -694,7 +737,8 @@ test("two-stage readiness with a real native grant and signed observations", {
 
 
 test("release authority approves the fixture at the boundary before any execution", {
-  skip:process.platform!=="win32" || !process.env.MT013_BOUNDARY_FIXTURE || !process.env.MT01_TEST_PROTOCOL,
+  skip:process.platform!=="win32" || !process.env.MT013_BOUNDARY_FIXTURE || !process.env.MT01_TEST_PROTOCOL ||
+    !process.env.MT013_ARCHIVED_TRAFFIC_ROOT || !process.env.MT013_REFERENCE_FILE,
 }, async t => {
   // A disposable AppContainer layout with the frozen page catalog. No runtime,
   // model or ADB executable is staged. This suite never calls the run command.
@@ -704,6 +748,9 @@ test("release authority approves the fixture at the boundary before any executio
   const host=join(f.profile,"boundary-authority");
   mkdirSync(host);
   writeFileSync(join(host,".kvalah-authority-lab"),"kvalah-host-lab/1");
+  const reference = readFileSync(process.env.MT013_REFERENCE_FILE);
+  assert.equal(hash(reference),"78ef2d86ebda2309c8b18bd49e99feb9f41f9922b6ad9ea65b06d11ee1d40c9a");
+  writeFileSync(join(host,"mt012-loc1-predictions.json"),reference,{flag:"wx"});
   assert.ok(existsSync(join(f.profile,".kvalah-desktop-lab")));
   assert.ok(!existsSync(join(f.packet.root,"model.safetensors")));
   assert.ok(!existsSync(join(f.packet.root,"memory.safetensors")));
@@ -787,6 +834,11 @@ test("release authority approves the fixture at the boundary before any executio
     grant=await proof();
     assert.equal(grant.campaign_launcher,null);
     assert.match(grant.launcher_denial,/session-readiness\.json/);
+    const request=succeeded(cli("--memory-campaign-observation-request"));
+    assert.equal(request.generation,grant.generation);
+    assert.equal(request.scope,sessionScope(grant,f.current));
+    assert.deepEqual(request.plan.read_grants,f.current.peerReadGrants);
+    assert.ok(!existsSync(readinessPath));
     const invalid=[
       row=>row.role==="msi"?{...row,generation:row.generation==="2"?"3":"2"}:row,
       row=>row.role==="s21"?{...row,binary:sum("0")}:row,
@@ -802,7 +854,13 @@ test("release authority approves the fixture at the boundary before any executio
     const observed=f.observations(grant,Date.now());
     writeFileSync(readinessPath,json({...observed,observations:observed.observations.slice(0,3)}));
     assert.match((await proof()).launcher_denial,/readiness is missing, stale or not signed/);
-    writeFileSync(readinessPath,json(f.observations(grant,Date.now())));
+    const fresh=f.observations(grant,Date.now());
+    for (const [index,role] of ["msi",...peerRoles].entries()) {
+      writeFileSync(join(f.profile,"readiness-"+role+".json"),json(fresh.observations[index]));
+    }
+    const bundled=cli("--memory-campaign-assemble-readiness");
+    assert.ifError(bundled.error);
+    assert.equal(bundled.status,0,bundled.stderr);
     grant=await proof();
     assert.equal(grant.launcher_denial,null);
     assert.deepEqual(grant.campaign_launcher.planned_wire_bytes,f.current.peerBudgets);

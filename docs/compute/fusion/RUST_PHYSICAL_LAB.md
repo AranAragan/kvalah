@@ -70,13 +70,20 @@ Use `Bench` for the B09 CPU fixture. It runs 100 paired requests in each of the 
 
 ## Offline MT01.3 evidence review
 
-Build the Desktop with the memory-transfer-lab feature. Use a separate evidence
-directory for each candidate. The approval certificate and its expected pin
-come from the registered verifier. Keep evidence, receipts and device details
-outside Git.
+Build Desktop from the exact checkout with Rust 1.89 and the lab feature. Use a
+separate evidence directory for each candidate. The approval certificate and
+its expected pin come from the registered verifier. Keep evidence, receipts and
+device details outside Git.
+
+```text
+cargo +1.89.0 build --manifest-path rust/Cargo.toml --locked --release -p kvalah-desktop --features memory-transfer-lab
+```
 
 ```text
 kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [verifier-pin]
+kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [verifier-pin]
+kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
+kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
@@ -84,11 +91,29 @@ kvalah-desktop --memory-archive-create <evidence> <expected-files.json> <new-arc
 kvalah-desktop --memory-archive-verify <archive.zip> <expected-files.json> <expected-sha256> [empty-output-path]
 ```
 
-Inspection reports the semantics of each of the ten documents and checks the
-qualification's signed transport and CUDA consumption separately. A complete
-set of summaries still requires primary evidence and an independently signed
-index. Full execution also requires the current native grant and fresh
-observations from all four devices.
+Inspection reports checks on each of the ten documents and verifies the
+qualification's signed transport, CUDA consumption and frozen scores using
+the reference in the authority directory. Preparation writes an exclusive,
+schema 2 index for independent review. Preserve an existing index if its
+inventory differs. The unsigned request binds that exact index, commit, tree,
+Desktop, helper and registered protocol. Verification checks the reviewed
+inventory and approval against the independently supplied certificate pin.
+All three commands keep the execution decision separate.
+
+After native campaign consent, obtain the scope with
+`kvalah-desktop <profile> --memory-campaign-observation-request`. Place the
+four original signed envelopes in the disposable profile as
+`readiness-msi.json`, `readiness-rog.json`, `readiness-mac.json` and
+`readiness-s21.json`. Use
+`kvalah-desktop <profile> --memory-campaign-assemble-readiness` to check and
+publish the readiness file. Each observation must be at most 5,000 ms old.
+The native authority rechecks the bundle at the execution boundary.
+
+The Windows lab requests NVML telemetry from an owned sensor process. Its
+preparation covers driver loading and device lookup. Every requested sample has
+a separate two-second freshness bound within the original consent deadline.
+The supervisor observes revocation while awaiting a reply and proves the
+sensor Job empty on release.
 
 The pair calculation reads measurements with a digest supplied by the
 independent reviewer. It preserves refused and missing arms and uses the

@@ -320,6 +320,7 @@ fn verify_pages(
         .map(|role| (role, BTreeSet::new()))
         .collect();
     let mut runs = BTreeMap::new();
+    let mut cache_references = BTreeMap::<Role, usize>::new();
     let mut last_kernel_end = 0_u64;
     for (ordinal, ((page, encoded), row)) in pages.iter().zip(bodies).zip(rows).enumerate() {
         let body = check_pinned(encoded, 192 * LEN, text(page, "row_digest")?)?;
@@ -387,6 +388,9 @@ fn verify_pages(
                 "cache provenance or signed read order disagrees",
             )?;
             used.insert(sequence);
+            if hit {
+                *cache_references.entry(role).or_default() += 1;
+            }
         }
         let started = text(row, "kernel_started_ns")?
             .parse::<u64>()
@@ -406,7 +410,20 @@ fn verify_pages(
             .iter()
             .all(|role| used[role].len() == transcripts[role].reads.len()),
         "a signed G was not applied to a page",
-    )
+    )?;
+    if mode == Selection::ScoreShortCacheV1 {
+        // This evidence is for the registered qualification of [1,2,3].
+        // A repeated position within one page was already excluded above.
+        let expected = [(Role::Rog, 13, 1), (Role::Mac, 15, 0), (Role::S21, 12, 3)];
+        ensure(
+            expected.into_iter().all(|(role, reads, hits)| {
+                used[&role].len() == reads
+                    && cache_references.get(&role).copied().unwrap_or(0) == hits
+            }),
+            "cache qualification disagrees with the registered per-provider read and reuse counts",
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -423,6 +440,7 @@ pub fn verify_application(
     pins: &BTreeMap<String, String>,
     anchor: &ProbeAnchor,
     transcripts: &BTreeMap<Role, Transcript>,
+    reference: &Value,
 ) -> io::Result<BTreeMap<Role, Direction>> {
     ensure(
         index(&document["rows_scored"]) == Some(3)
@@ -496,6 +514,15 @@ pub fn verify_application(
         "CUDA result identity or terminal differs",
     )?;
     scored.verify_frames()?;
+    for row in &scored.rows {
+        let hash = text(row, "row_hash")?;
+        let hits = index(&row["hits"]).ok_or_else(|| invalid("missing CUDA position count"))?;
+        let actual: [f64; 4] = serde_json::from_value(row["logits"].clone())?;
+        ensure(
+            actual == short_campaign::frozen_logits(reference, hash, hits)?,
+            "CUDA result differs from the independent frozen scores",
+        )?;
+    }
     verify_pages(app, &proof, anchor, transcripts, &scored.rows, mode)?;
     let settled: Value = serde_json::from_slice(&check_pinned(
         &app["settled"],
@@ -576,4 +603,250 @@ pub fn verify_application(
         )?;
     }
     Ok(directions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use serde_json::json;
+    use std::{fs, path::Path};
+
+    fn file(root: &Path, name: &str) -> io::Result<Vec<u8>> {
+        fs::read(root.join(name))
+    }
+
+    fn resign_rows(record: &mut Value, key: &Ed25519KeyPair, key_b64: &str) -> io::Result<()> {
+        let mut scored: ScoredRows = serde_json::from_value(record["scored"].clone())?;
+        scored.session = "synthetic-traffic-regression".into();
+        for (sequence, frame) in scored.frames.iter_mut().enumerate() {
+            let mut envelope: Value =
+                serde_json::from_slice(&bytes(&frame["receipt"], 32 * 1024)?)?;
+            envelope["session"] = json!(scored.session);
+            if let Some(row) = sequence.checked_sub(1).and_then(|i| scored.rows.get(i)) {
+                envelope["payload"]["data"]["data"] = row.clone();
+            }
+            let payload = serde_json::to_vec(&envelope)?;
+            *frame = json!({
+                "key": key_b64,
+                "receipt": STANDARD.encode(&payload),
+                "signature": STANDARD.encode(key.sign(&payload).as_ref()),
+            });
+        }
+        record["scored"] = serde_json::to_value(scored)?;
+        Ok(())
+    }
+
+    fn bind_accepted(
+        document: &mut Value,
+        record: &Value,
+        anchor: &mut ProbeAnchor,
+    ) -> io::Result<()> {
+        let accepted = serde_json::to_vec(record)?;
+        anchor.accepted_sha256 = hex(&hash(&accepted));
+        document["application"]["accepted"] = json!(STANDARD.encode(accepted));
+        Ok(())
+    }
+
+    fn sealed_probe_rows(proof: &Value) -> io::Result<Vec<Value>> {
+        PEERS
+            .into_iter()
+            .map(|role| {
+                let use_of_second = proof["pages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .find_map(|(page, row)| {
+                        row["positions"]
+                            .as_array()?
+                            .iter()
+                            .enumerate()
+                            .find(|(_, pos)| {
+                                pos["role"] == role.name()
+                                    && pos["read"]["sequence"] == 1
+                                    && pos["read"]["cache_hit"] == false
+                            })
+                            .map(|(position, row)| (page, position, row))
+                    });
+                let (page, position, row) =
+                    use_of_second.ok_or_else(|| invalid("archived second provider G missing"))?;
+                Ok(json!({
+                    "role": role, "page": page, "position": position,
+                    "use_digest": row["object"],
+                    "binding": row["read"]["binding"], "sequence": 1,
+                    "received_at_ms": 100, "use_at_ms": 200,
+                    "terminal_ms": 300, "release_ms": 400,
+                }))
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires the private unchanged 6a66f8b traffic archive and frozen reference"]
+    fn archived_fragments_reach_the_application_boundary_under_test_only_frames() -> io::Result<()>
+    {
+        let archive = std::env::var_os("MT013_ARCHIVED_TRAFFIC_ROOT")
+            .ok_or_else(|| invalid("private archive location missing"))?;
+        let reference = std::env::var_os("MT013_REFERENCE_FILE")
+            .ok_or_else(|| invalid("private reference location missing"))?;
+        let archive = Path::new(&archive);
+        let warm = archive.join("warm-d38a8616a9764493");
+        let inbox = archive.join("unsigned-intake-private");
+        let reference = short_campaign::frozen_score_reference(&fs::read(reference)?)?;
+        let raw_accepted = file(&warm, "accepted-primary.json")?;
+        let mut accepted: Value = serde_json::from_slice(&raw_accepted)?;
+        let archived: ScoredRows = serde_json::from_value(accepted["scored"].clone())?;
+        archived.verify_frames()?;
+        let desktop = text(&accepted["binding"], "desktop")?.to_owned();
+        let pins: BTreeMap<String, String> =
+            serde_json::from_value(accepted["binding"]["peers"].clone())?;
+        let mut transcripts = BTreeMap::new();
+        for role in PEERS {
+            let file_name = format!("{}.ndjson", role.name());
+            let raw = file(&inbox, &file_name)?;
+            let bodies = inbox.join(role.name());
+            let transcript = verify_transcript(&raw, &pins[role.name()], |id| file(&bodies, id))?;
+            let mut lines = raw.split(|&byte| byte == b'\n');
+            let first = lines
+                .next()
+                .ok_or_else(|| invalid("missing fixture open"))?;
+            let mut item: Value =
+                serde_json::from_slice(lines.next().ok_or_else(|| invalid("missing fixture G"))?)?;
+            item["signature"] = json!("00");
+            let mut changed = first.to_vec();
+            changed.push(b'\n');
+            serde_json::to_writer(&mut changed, &item)?;
+            changed.push(b'\n');
+            for line in lines {
+                changed.extend_from_slice(line);
+                changed.push(b'\n');
+            }
+            assert!(
+                verify_transcript(&changed, &pins[role.name()], |id| file(&bodies, id)).is_err()
+            );
+            transcripts.insert(role, transcript);
+        }
+
+        let seal = file(&warm, "profile-short-pages-sealed.json")?;
+        let leaf = file(&warm, "broker-receiver.der")?;
+        let settled = file(&warm, "MSI-AUTHORITY-AFTER-PRIVATE.json")?;
+        let proof = verify_page_proof(&leaf, &seal)?;
+        let witnesses = sealed_probe_rows(&proof)?;
+        let generation = text(&accepted["binding"], "generation")?.to_owned();
+        let route = text(&accepted["binding"], "route")?.to_owned();
+        let timeline = serde_json::to_vec(&json!({
+            "generation": generation, "route": route, "roles": witnesses,
+        }))?;
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| invalid("test frame key generation failed"))?;
+        let key = Ed25519KeyPair::from_pkcs8(key.as_ref())
+            .map_err(|_| invalid("test frame key was rejected"))?;
+        let frame_key = STANDARD.encode(key.public_key().as_ref());
+        let mut anchor = ProbeAnchor {
+            generation,
+            route,
+            broker_pin: hex(&hash(&leaf)),
+            accepted_sha256: hex(&hash(&raw_accepted)),
+            settlement_sha256: hex(&hash(&settled)),
+            timeline_sha256: hex(&hash(&timeline)),
+            session: archived.session,
+            frame_key: text(&archived.frames[0], "key")?.to_owned(),
+        };
+        let pages = (0..3)
+            .map(|n| Ok(STANDARD.encode(file(&warm, &format!("received-private-page-{n}"))?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let probes = witnesses
+            .iter()
+            .map(|witness| {
+                let mut probe = witness.clone();
+                let role = text(&probe, "role")?.to_owned();
+                probe["pin"] = json!(pins[&role]);
+                Ok(probe)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut document = json!({
+            "rows_scored": 3, "shared_probe": probes,
+            "application": {
+                "accepted": STANDARD.encode(raw_accepted),
+                "broker_leaf": STANDARD.encode(leaf), "page_seal": STANDARD.encode(seal),
+                "pages": pages, "settled": STANDARD.encode(settled),
+                "timeline": STANDARD.encode(timeline),
+            },
+        });
+        assert!(
+            verify_application(
+                &document,
+                &desktop,
+                &pins,
+                &anchor,
+                &transcripts,
+                &reference
+            )
+            .is_err(),
+            "historical frame lacks a native range-read witness"
+        );
+
+        // The replacement frames and presentation timeline exist only in this test.
+        // The current firmware and desktop authority never see the test signing key.
+        anchor.frame_key = frame_key.clone();
+        anchor.session = "synthetic-traffic-regression".into();
+        for (index, row) in accepted["scored"]["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let at = 10 + 10 * index;
+            row["fragment_read"] = json!({
+                "position": 0, "offset": 0, "bytes": LEN,
+                "sha256": proof["pages"][index]["positions"][0]["object"],
+                "started_ns": at.to_string(), "finished_ns": (at + 1).to_string(),
+            });
+            row["kernel_started_ns"] = json!((at + 2).to_string());
+            row["kernel_finished_ns"] = json!((at + 3).to_string());
+        }
+        resign_rows(&mut accepted, &key, &frame_key)?;
+        bind_accepted(&mut document, &accepted, &mut anchor)?;
+        let directions = verify_application(
+            &document,
+            &desktop,
+            &pins,
+            &anchor,
+            &transcripts,
+            &reference,
+        )?;
+        assert_eq!(PEERS.map(|role| directions[&role].reads), [13, 15, 12]);
+
+        let mut changed = document.clone();
+        changed["shared_probe"][0]["use_digest"] = json!("0".repeat(64));
+        assert!(
+            verify_application(&changed, &desktop, &pins, &anchor, &transcripts, &reference)
+                .is_err()
+        );
+        let mut changed = document.clone();
+        changed["application"]["pages"][1] = changed["application"]["pages"][0].clone();
+        assert!(
+            verify_application(&changed, &desktop, &pins, &anchor, &transcripts, &reference)
+                .is_err()
+        );
+        accepted["scored"]["rows"][0]["fragment_read"]["offset"] = json!(3072);
+        resign_rows(&mut accepted, &key, &frame_key)?;
+        bind_accepted(&mut document, &accepted, &mut anchor)?;
+        assert!(
+            verify_application(
+                &document,
+                &desktop,
+                &pins,
+                &anchor,
+                &transcripts,
+                &reference
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

@@ -13,18 +13,6 @@ const DOC_LIMIT: u64 = 8 * 1024 * 1024;
 const LOCKFILE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EvidenceIndex {
-    schema: u8,
-    commit: String,
-    tree: String,
-    desktop: String,
-    helper: String,
-    #[serde(deserialize_with = "crate::memory_evidence::string_map")]
-    files: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
 struct BuildEvidence {
     cargo_lock: String,
     peer_binaries: BTreeMap<Role, String>,
@@ -156,7 +144,7 @@ fn approved(
     let evidence = profile
         .child("full-run-evidence", false)
         .map_err(io::Error::other)?;
-    let index: EvidenceIndex =
+    let index: memory_evidence::Index =
         serde_json::from_slice(&file(&evidence, "INDEX.json", pin, 16 * 1024)?)?;
     ensure(
         index.schema == 2,
@@ -264,13 +252,14 @@ fn approved(
                 reasons.join(", ")
             )));
         }
-        require_primary_traffic(&evidence, &documents, &raw_transcripts, &anchors)?;
+        require_primary_traffic(&evidence, authority, &documents, &raw_transcripts, &anchors)?;
     }
     Ok(Approved { approval, build })
 }
 
 fn require_primary_traffic(
     evidence: &Directory,
+    authority: &Directory,
     documents: &BTreeMap<String, Vec<u8>>,
     raw_transcripts: &BTreeMap<Role, Vec<u8>>,
     anchors: &Anchors,
@@ -292,7 +281,7 @@ fn require_primary_traffic(
                 })
         })
         .collect::<io::Result<BTreeMap<_, _>>>()?;
-    memory_evidence::primary_traffic(documents, &transcripts, anchors)
+    memory_evidence::primary_traffic(documents, &transcripts, anchors, authority)
         .map(|_| ())
         .map_err(|error| io::Error::other(format!("campaign traffic application: {error}")))
 }
@@ -373,7 +362,7 @@ pub(in super::super) fn require_current(
     verify_current(&bound, authority, &approved, &raw)
 }
 
-/// Exposes the signed observation challenge after host-anchored consent.
+/// Exposes the scope that devices must sign after host-anchored consent.
 /// Provider observations can be obtained without an existing readiness bundle.
 pub(in super::super) fn observation_request(
     admission: &Admission,
@@ -516,7 +505,8 @@ mod tests {
         };
         let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);
         let raw = BTreeMap::new();
-        let missing = require_primary_traffic(&evidence, &documents, &raw, &anchors).unwrap_err();
+        let missing =
+            require_primary_traffic(&evidence, &evidence, &documents, &raw, &anchors).unwrap_err();
         assert!(missing.to_string().contains("primary traffic anchors"));
         anchors.traffic_probe = Some(ProbeAnchor {
             generation: "1".into(),
@@ -529,7 +519,7 @@ mod tests {
             frame_key: "6".repeat(64),
         });
         let missing_source =
-            require_primary_traffic(&evidence, &documents, &raw, &anchors).unwrap_err();
+            require_primary_traffic(&evidence, &evidence, &documents, &raw, &anchors).unwrap_err();
         assert!(
             missing_source
                 .to_string()
