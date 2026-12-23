@@ -163,19 +163,35 @@ impl Worker {
     pub(crate) async fn deliver(&self, record: Record, active: Option<&Lease>) -> Result<()> {
         // A prior commit can be acknowledged after lease expiry. This read
         // authenticates the device but does not grant a new upload permission.
-        let old_status = if let Some(id) = record.id()? {
-            let reply = self
+        let saved_id = record.id()?;
+        let locator = saved_id
+            .map(str::to_owned)
+            .or_else(|| active.is_none().then(|| record.key.to_string()));
+        let mut old_status = None;
+        if let Some(locator) = locator {
+            let status = self
                 .remote
-                .get(&format!("/v2/updates/{id}/status"), &self.stop)
-                .await?;
-            let state = self.record_status(&record, &reply)?;
-            if !matches!(state, DeliveryState::Declared | DeliveryState::Uploaded) {
-                return Ok(());
+                .get(&format!("/v2/updates/{locator}/status"), &self.stop)
+                .await;
+            match status {
+                Ok(reply) => {
+                    let state = self.record_status(&record, &reply)?;
+                    if !matches!(state, DeliveryState::Declared | DeliveryState::Uploaded) {
+                        return Ok(());
+                    }
+                    old_status = Some(reply);
+                }
+                // Older Coordinators only resolve the remote update ID.
+                Err(error) if saved_id.is_none() && error.code == "NOT_FOUND" => {}
+                Err(error) => return Err(error.into()),
             }
-            Some(reply)
-        } else {
-            None
-        };
+        }
+        if old_status.is_none() && record.state()? == "awaiting_ack" {
+            return Err(failure(
+                ErrorCode::Unavailable,
+                "awaiting the accepted update status",
+            ));
+        }
         if let Some(lease) = active {
             lease.uploading();
             self.renew_task(&record.task, lease).await?;
@@ -185,7 +201,10 @@ impl Worker {
         lease.uploading();
         if let Err(error) = self.renew_task(&record.task, &lease).await {
             if error.code() == "LEASE_EXPIRED" {
-                if let Some(id) = record.id()? {
+                if let Some(id) = old_status
+                    .as_ref()
+                    .and_then(|reply| reply["update_id"].as_str())
+                {
                     let latest = self
                         .remote
                         .get(&format!("/v2/updates/{id}/status"), &self.stop)
