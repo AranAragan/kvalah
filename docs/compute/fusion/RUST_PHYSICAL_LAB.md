@@ -133,6 +133,7 @@ kvalah-desktop --memory-local-mac-ci-inspect <private-mac-connection.json> <new-
 kvalah-desktop --memory-local-mac-ci-review-format <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-topology <primary-dir> <external-anchors.json>
 kvalah-desktop --memory-local-mac-ci-review-native <primary-dir> <external-anchors.json>
+kvalah-desktop --memory-local-mac-ci-review-package-stop <primary-dir> <external-anchors.json>
 ~~~
 
 The offline review commands verify separate local steps. Their external
@@ -145,6 +146,13 @@ and `rustc.log`. Native Memory Lab review uses the same inspection,
 preparation and outcome records with `workspace-native.log` and
 `workspace-native-rustc.log`. It accounts for ignored tests and reports
 the individual test step. Keep enrollment settings outside the bundles.
+
+Package-stop review uses `inspect.log`, `prepare.stdout`, `package.stdout`,
+`controller.json`, `build.log`, `toolchain.log`, `resources.log` and
+`recovery.stdout`. The anchors include the run and attempt identifiers. The
+review binds the controller result to the monotonic sample window, computes
+the observed resource limit violations and records the retained fence
+alongside the later process and mount counts. It leaves that fence in place.
 
 The Rust lockfiles use LF in new checkouts so Git settings do not change
 the bytes used for candidate provenance. Older reports keep the SHA-256

@@ -1,5 +1,7 @@
 //! Offline review of isolated Mac steps against the exact candidate and primary records.
 
+pub(crate) mod packaging;
+
 use super::{Subject, hex_id, read_member, rows};
 use crate::memory_evidence::string_map;
 use kvalah_memory_lab::ci_evidence::collection::roster;
@@ -32,6 +34,7 @@ const NATIVE_MEMBERS: &[&str] = &[
     "workspace-native.log",
     "workspace-native-rustc.log",
 ];
+const STEP_MEMBER_LIMIT: u64 = 32 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,7 @@ fn collect(
     dir: &Directory,
     anchors: &Anchors,
     members: &'static [&'static str],
+    member_limit: u64,
 ) -> io::Result<BTreeMap<&'static str, Vec<u8>>> {
     require(
         anchors.files.len() == members.len(),
@@ -72,7 +76,7 @@ fn collect(
                 .get(name)
                 .ok_or_else(|| io::Error::other(format!("missing independent pin for {name}")))?;
             let bytes = dir
-                .read(name, 32 * 1024)
+                .read(name, member_limit)
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other(format!("missing local Mac source {name}")))?;
             if !hex_id(expected, 64) || sha256(&bytes).to_string() != *expected {
@@ -171,7 +175,7 @@ fn step_duration_us(result: &BTreeMap<&str, &str>) -> io::Result<u64> {
 }
 
 fn review_format(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
-    let files = collect(dir, anchors, FORMAT_MEMBERS)?;
+    let files = collect(dir, anchors, FORMAT_MEMBERS, STEP_MEMBER_LIMIT)?;
     let before = rows(&files["inspect.log"])?;
     validate_identity(anchors, &before)?;
     let prepared_fields = rows(&files["prepare.stdout"])?;
@@ -258,7 +262,7 @@ impl Counts {
 }
 
 fn review_topology(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
-    let files = collect(dir, anchors, TOPOLOGY_MEMBERS)?;
+    let files = collect(dir, anchors, TOPOLOGY_MEMBERS, STEP_MEMBER_LIMIT)?;
     let before = rows(&files["inspect.log"])?;
     validate_identity(anchors, &before)?;
     let prepared_fields = rows(&files["prepare.stdout"])?;
@@ -349,7 +353,7 @@ fn native_test_counts(log: &[u8]) -> io::Result<(usize, usize)> {
 }
 
 fn review_native(anchors: &Anchors, dir: &Directory) -> io::Result<Value> {
-    let files = collect(dir, anchors, NATIVE_MEMBERS)?;
+    let files = collect(dir, anchors, NATIVE_MEMBERS, STEP_MEMBER_LIMIT)?;
     let before = rows(&files["inspect.log"])?;
     validate_identity(anchors, &before)?;
     let prepared_fields = rows(&files["prepare.stdout"])?;
