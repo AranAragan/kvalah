@@ -15,7 +15,7 @@ use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
     path::Path,
@@ -24,6 +24,7 @@ use std::{
 
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const CAPTURE_DIAGNOSTICS_PREFIX: &str = "NATIVE-DIAGNOSTICS.prefix";
 
 pub(crate) fn string_map<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1037,6 +1038,59 @@ struct CaptureInspection {
     native_terminal_verified: bool,
 }
 
+impl CaptureInspection {
+    fn record_dispatch(&mut self, diagnostics: &[u8], complete: bool, campaign: bool) {
+        let mut pending = BTreeSet::new();
+        let mut tcp_attempt_observed = false;
+        let mut spawn = false;
+        let mut incomplete = !complete;
+        for line in diagnostics
+            .split(|&byte| byte == b'\n')
+            .filter(|line| line.starts_with(b"{"))
+        {
+            let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+                incomplete = true;
+                continue;
+            };
+            if event["generation"] != self.generation {
+                continue;
+            }
+            let run = event["run"].as_str().filter(|run| !run.is_empty());
+            if event["fragment_tcp_attempt"] == 1 {
+                incomplete |= run.is_none_or(|run| !pending.insert(run.to_owned()));
+            } else if event["fragment_tcp_connected"].is_boolean()
+                || event["fragment_tcp_failed"] == true
+            {
+                if event["elapsed_ms"].as_u64().is_some()
+                    && run.is_some_and(|run| pending.remove(run))
+                {
+                    // A measured TCP failure still proves the invocation reached product I/O.
+                    tcp_attempt_observed = true;
+                } else {
+                    incomplete = true;
+                }
+            }
+            spawn |= event["event"] == "mt013-cuda-supervisor-spawned"
+                && event["pid"].as_u64().is_some_and(|pid| pid > 0);
+        }
+        self.protected_cuda_spawn_observed = if spawn || !incomplete {
+            Some(spawn)
+        } else {
+            None
+        };
+        self.protected_work_started = if tcp_attempt_observed || spawn {
+            Some(true)
+        } else if !incomplete && pending.is_empty() {
+            Some(false)
+        } else {
+            None
+        };
+        self.full_run_started = self
+            .protected_work_started
+            .map(|started| campaign && started);
+    }
+}
+
 fn inspect_capture(
     capture: &Directory,
     anchors: &CaptureAnchors,
@@ -1112,15 +1166,6 @@ fn inspect_capture(
     }
     let observed = &supervisor["observation"];
     result.supervisor_verified = true;
-    if observed["job_empty"] != true {
-        if accepted.is_some() || anchors.accepted_sha256.is_some() {
-            return Err(invalid(
-                "cannot verify acceptance while the local Job outcome is unknown",
-            ));
-        }
-        return Ok(result);
-    }
-    result.local_job_empty = Some(true);
     let stream = |name, witness: &serde_json::Value| -> io::Result<Vec<u8>> {
         let raw =
             read(name, DOCUMENT_LIMIT)?.ok_or_else(|| invalid("native capture stream missing"))?;
@@ -1131,25 +1176,29 @@ fn inspect_capture(
         }
         Ok(raw)
     };
+    let campaign = rows_expected == 128;
+    if observed["job_empty"] != true {
+        if accepted.is_some() || anchors.accepted_sha256.is_some() {
+            return Err(invalid(
+                "cannot verify acceptance while the local Job outcome is unknown",
+            ));
+        }
+        if !observed["diagnostics_prefix"].is_null() {
+            let prefix = stream(CAPTURE_DIAGNOSTICS_PREFIX, &observed["diagnostics_prefix"])?;
+            if !prefix.ends_with(b"\n") {
+                return Err(invalid("native diagnostics prefix is not record-aligned"));
+            }
+            result.record_dispatch(&prefix, false, campaign);
+        }
+        return Ok(result);
+    }
+    result.local_job_empty = Some(true);
     let frames = stream("NATIVE-FRAMES.ndjson", &observed["signed_frames"])?;
     let diagnostics = stream("NATIVE-DIAGNOSTICS.log", &observed["diagnostics"])?;
     if !observed["cuda_launcher"].is_null() {
         stream("CUDA-LAUNCHER-DIAGNOSTICS.log", &observed["cuda_launcher"])?;
     }
-    let mut tcp = false;
-    let mut spawn = false;
-    for line in diagnostics.split(|&byte| byte == b'\n') {
-        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(line)
-            && event["generation"] == generation
-        {
-            tcp |= event["fragment_tcp_attempt"] == 1;
-            spawn |= event["event"] == "mt013-cuda-supervisor-spawned"
-                && event["pid"].as_u64().is_some_and(|pid| pid > 0);
-        }
-    }
-    result.protected_cuda_spawn_observed = Some(spawn);
-    result.protected_work_started = Some(tcp || spawn);
-    result.full_run_started = Some(rows_expected == 128 && (tcp || spawn));
+    result.record_dispatch(&diagnostics, true, campaign);
     let (raw, pin) = match (accepted, anchors.accepted_sha256.as_deref()) {
         (Some(raw), Some(pin)) => (raw, pin),
         (None, None) => return Ok(result),
@@ -1159,7 +1208,10 @@ fn inspect_capture(
             ));
         }
     };
-    if !spawn || observed["success"] != true || sha256(raw).to_string() != pin {
+    if result.protected_cuda_spawn_observed != Some(true)
+        || observed["success"] != true
+        || sha256(raw).to_string() != pin
+    {
         return Err(invalid(
             "accepted receipt differs from its anchor or the observed launch",
         ));
@@ -1307,7 +1359,8 @@ mod tests {
                 .full_run_started
                 .is_none()
         );
-        let diagnostics = b"{\"generation\":\"1\",\"fragment_tcp_attempt\":1}\n";
+        let diagnostics = b"{\"generation\":\"1\",\"run\":\"probe\",\"fragment_tcp_attempt\":1}\n\
+                            {\"generation\":\"1\",\"run\":\"probe\",\"elapsed_ms\":3,\"fragment_tcp_failed\":true}\n";
         let signed = b"";
         let supervisor = serde_json::to_vec(&json!({
             "event":"protected_supervisor_observation", "generation":"1",
@@ -1326,6 +1379,76 @@ mod tests {
         assert!(!result.native_terminal_verified);
         capture
             .replace("NATIVE-DIAGNOSTICS.log", b"unconfirmed")
+            .map_err(io::Error::other)?;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_observation_survives_an_unconfirmed_job() -> io::Result<()> {
+        use serde_json::json;
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let req = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"1","selection":"score-four"},
+        }))?;
+        capture
+            .create("LAUNCH-REQUEST.json", &req)
+            .map_err(io::Error::other)?;
+        let intent = br#"{"generation":"1","run":"fixture","fragment_tcp_attempt":1}
+"#;
+        let confirmed =
+            br#"{"generation":"1","run":"fixture","fragment_tcp_failed":true,"elapsed_ms":3001}
+"#;
+        let stale =
+            br#"{"generation":"2","run":"fixture","fragment_tcp_connected":true,"elapsed_ms":1}
+"#;
+        let torn = br#"{"generation":"1","event":"mt013-cuda-supervisor-spawned","pid":102"#;
+        let mut result = CaptureInspection {
+            generation: "1".into(),
+            request_sha256: sha256(&req).to_string(),
+            supervisor_verified: false,
+            local_job_empty: None,
+            protected_work_started: None,
+            full_run_started: None,
+            protected_cuda_spawn_observed: None,
+            native_terminal_verified: false,
+        };
+        result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
+        assert_eq!(result.full_run_started, None);
+        result.record_dispatch(torn, true, true);
+        assert_eq!(result.full_run_started, None);
+        result.record_dispatch(b"", true, true);
+        assert_eq!(result.full_run_started, Some(false));
+
+        let prefix = &[intent.as_slice(), confirmed.as_slice()].concat();
+        let supervisor = serde_json::to_vec(&json!({
+            "event":"protected_supervisor_observation","generation":"1",
+            "observation":{"job_empty":null,"success":null,"diagnostics_prefix":{
+                "bytes":prefix.len(),"sha256":sha256(prefix).to_string()
+            }},
+        }))?;
+        capture
+            .create("SUPERVISOR.json", &supervisor)
+            .map_err(io::Error::other)?;
+        capture
+            .create(CAPTURE_DIAGNOSTICS_PREFIX, prefix)
+            .map_err(io::Error::other)?;
+        let anchors = CaptureAnchors {
+            request_sha256: sha256(&req).to_string(),
+            supervisor_sha256: Some(sha256(&supervisor).to_string()),
+            accepted_sha256: None,
+        };
+        let observed = inspect_capture(&capture, &anchors, None)?;
+        assert_eq!(observed.protected_work_started, Some(true));
+        assert_eq!(observed.full_run_started, Some(true));
+        assert_eq!(observed.local_job_empty, None);
+        assert_eq!(observed.protected_cuda_spawn_observed, None);
+        assert!(!observed.native_terminal_verified);
+        assert!(inspect_capture(&capture, &anchors, Some(b"unconfirmed")).is_err());
+        capture
+            .replace(CAPTURE_DIAGNOSTICS_PREFIX, intent)
             .map_err(io::Error::other)?;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
         Ok(())

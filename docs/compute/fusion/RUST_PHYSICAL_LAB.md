@@ -146,6 +146,12 @@ replay. With both historical ledger snapshots it can also reconcile the zero-wir
 settlement for that exact generation while reporting unrelated later entries.
 An authenticated wait for the first response byte requires its own evidence.
 
+A capture with an unconfirmed Job can retain an independently anchored prefix
+of complete diagnostic records. A matched TCP result or an observed CUDA spawn
+establishes dispatch even before cleanup is known. A connection intent alone
+leaves dispatch unknown. Acceptance still requires the verified terminal and
+confirmed Job drain.
+
 The static checks run before local campaign consent. The quality check
 uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
 Keep the accepted short receipt in quality-one-accepted.json and the

@@ -1,5 +1,6 @@
 //! Durable raw output for a single native campaign invocation.
 use super::receipt::Binding;
+use crate::memory_evidence::CAPTURE_DIAGNOSTICS_PREFIX;
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
 use serde_json::json;
@@ -140,6 +141,27 @@ impl CampaignCapture {
         Ok(())
     }
 
+    fn diagnostics_prefix(&self) -> io::Result<Option<serde_json::Value>> {
+        self.diagnostics.sync_all()?;
+        let raw = self
+            .dir
+            .read(DIAGNOSTICS, CAPTURE_LIMIT)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "campaign diagnostics missing")
+            })?;
+        let Some(last_line) = raw.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        let prefix = &raw[..=last_line];
+        self.dir
+            .create(CAPTURE_DIAGNOSTICS_PREFIX, prefix)
+            .map_err(io::Error::other)?;
+        Ok(Some(
+            json!({"bytes":prefix.len(),"sha256":sha256(prefix).to_string()}),
+        ))
+    }
+
     pub(in super::super) fn record_supervisor(self, outcome: &io::Result<bool>) -> io::Result<()> {
         let observation = match outcome {
             Ok(success) => {
@@ -169,11 +191,19 @@ impl CampaignCapture {
                     }),
                 })
             }
-            Err(error) => json!({
-                "job_empty": null, "success": null,
-                "error_kind": format!("{:?}", error.kind()),
-                "os_error": error.raw_os_error(),
-            }),
+            Err(error) => {
+                let (prefix, prefix_error) = match self.diagnostics_prefix() {
+                    Ok(prefix) => (prefix, None),
+                    Err(error) => (None, Some(format!("{:?}", error.kind()))),
+                };
+                json!({
+                    "job_empty": null, "success": null,
+                    "error_kind": format!("{:?}", error.kind()),
+                    "os_error": error.raw_os_error(),
+                    "diagnostics_prefix": prefix,
+                    "diagnostics_prefix_error": prefix_error,
+                })
+            }
         };
         let record = serde_json::to_vec(&json!({
             "schema":1,
@@ -229,9 +259,9 @@ mod tests {
             "selection":"score-four","peers":{},
         }))?;
         let mut capture = CampaignCapture::begin(&profile, &binding)?;
-        capture
-            .diagnostics
-            .write_all(b"captured before failure\n")?;
+        let complete_line = b"captured before failure\n";
+        capture.diagnostics.write_all(complete_line)?;
+        capture.diagnostics.write_all(b"partial diagnostic line")?;
         let released = Err(io::Error::new(io::ErrorKind::TimedOut, "fixture only"));
         capture.record_supervisor(&released)?;
         assert!(CampaignCapture::begin(&profile, &binding).is_err());
@@ -241,6 +271,18 @@ mod tests {
         assert_eq!(result["generation"], "51");
         assert!(result["observation"]["job_empty"].is_null());
         assert!(result["observation"].get("signed_frames").is_none());
+        assert_eq!(
+            result["observation"]["diagnostics_prefix"]["sha256"],
+            sha256(complete_line).to_string(),
+        );
+        assert_eq!(
+            std::fs::read(
+                path.path()
+                    .join("mt013-capture-51")
+                    .join(CAPTURE_DIAGNOSTICS_PREFIX)
+            )?,
+            complete_line,
+        );
         Ok(())
     }
 }
