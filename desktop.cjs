@@ -476,6 +476,9 @@ async function start(){
     if(!result.review||!result.composer)throw Error('Native UI did not initialize');
     fs.writeFileSync(path.join(TEST_ROOT,'smoke-result.json'),JSON.stringify(result));
     const screenshot=await win.webContents.capturePage();fs.writeFileSync(path.join(TEST_ROOT,'native.png'),screenshot.toPNG());
+    if(process.platform==='darwin'&&app.isPackaged&&!nativeProduct&&smokeTest==='1'&&process.env.KVALAH_MAC_UPDATE_SMOKE==='1'){
+      require('./mac-updater.cjs').markLaunched(path.join(TEST_ROOT,'updates'),app.getVersion());
+    }
     app.quit();return;
   }
   const flag=path.join(app.getPath('userData'),'shortcuts-v02.json');

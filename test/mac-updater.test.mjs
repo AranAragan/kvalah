@@ -8,9 +8,26 @@ import crypto from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {tempDir} from './helpers.mjs';
+import {smokeLauncher,smokePaths} from '../scripts/mac-update-smoke.mjs';
 
 const require=createRequire(import.meta.url);
 const mac=require('../mac-updater.cjs');
+
+test('packaged update smoke confines the helper and relaunch to one disposable profile',()=>{
+  const root=path.resolve("update owner's temporary directory");
+  const scope=smokePaths(root);
+  assert.deepEqual(scope,{
+    apps:path.join(root,'Applications'),
+    profile:path.join(root,'profile'),
+    updates:path.join(root,'profile','updates'),
+  });
+  const launcher=smokeLauncher(scope.profile);
+  assert.equal(launcher,
+    '#!/bin/bash\nexec /usr/bin/open -n -W --env '+mac.shellQuote('KVALAH_TEST_ROOT='+scope.profile)+
+    ' --env KVALAH_SMOKE_TEST=1 --env KVALAH_MAC_UPDATE_SMOKE=1 "$@"\n');
+  assert.throws(()=>smokePaths('relative'),/absolute/);
+  assert.throws(()=>smokeLauncher('relative'),/absolute/);
+});
 const YML=`version: 0.8.2
 files:
   - url: kvalah-0.8.2-mac-x64.zip

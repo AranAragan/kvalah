@@ -70,6 +70,10 @@ step to its Rust command and both artifact uploads. The command verifies the
 matching DMG and ZIP against the existing checksum receipt and emits the
 same source manifest with the checkout, tree and Cargo.lock digest.
 The existing package build, extracted launch and updater smoke remain required.
+The updater smoke keeps the copied app, update journal and relaunched Desktop
+profile in a single temporary workspace. The relaunched packaged app confirms
+its own update marker after the normal smoke checks. This avoids using the
+operator's installed application data on a physical Mac.
 
 The `queued-rust-fusion` policy adds Rust review of the persisted
 accepted-while-drained witness. It checks the same task and payload through
