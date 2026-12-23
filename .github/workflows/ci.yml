@@ -35,7 +35,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology"
-          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-package "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-fusion "$GITHUB_WORKSPACE"
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests

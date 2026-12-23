@@ -292,6 +292,13 @@ jobs:
             "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/remote-evaluation-rust-worker.json"
           KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \
             "$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json"
+          witness="$RUST01_EVIDENCE/mixed-compute-reducer.json"
+          case "$RUNNER_OS" in Windows) platform=win32 ;; Linux) platform=linux ;; macOS) platform=darwin ;; *) exit 1 ;; esac
+          case "$RUNNER_ARCH" in X64) architecture=x64 ;; ARM64) architecture=arm64 ;; *) exit 1 ;; esac
+          if [ "$RUNNER_OS" = macOS ]; then checksum="$(shasum -a 256 "$witness")"; else checksum="$(sha256sum "$witness")"; fi
+          cargo run --quiet --release --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example review_drained_recovery -- \
+            "$witness" "$RUST01_CANDIDATE" "$platform" "$architecture" "${checksum%% *}" \
+            > "$RUST01_EVIDENCE/mixed-compute-reducer-rust.json"
       - name: Signed managed CPU training and paired Quality Gate
         run: |
           set -euo pipefail

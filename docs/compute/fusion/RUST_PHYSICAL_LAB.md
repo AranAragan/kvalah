@@ -71,6 +71,13 @@ matching DMG and ZIP against the existing checksum receipt and emits the
 same source manifest with the checkout, tree and Cargo.lock digest.
 The existing package build, extracted launch and updater smoke remain required.
 
+The `queued-rust-fusion` policy adds Rust review of the persisted
+accepted-while-drained witness. It checks the same task and payload through
+both fault checkpoints, the accepted contribution in the coordinator,
+the single terminal commit and the absence of another optimizer invocation.
+The existing mock driver and independent FedAvg comparison keep producing
+their original evidence.
+
 The native local controller starts with the existing OpenSSH identity from
 private MacLab settings. Inspection only collects the machine and original
 checkout state, with its own timeout and immutable local output. A successful

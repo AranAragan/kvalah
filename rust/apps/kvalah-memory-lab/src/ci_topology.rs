@@ -19,6 +19,7 @@ pub enum QueuePolicy {
     QueuedRustParity,
     QueuedRustOffload,
     QueuedRustPackage,
+    QueuedRustFusion,
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +538,28 @@ fn check_mac_package(lines: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn check_fusion_recovery(lines: &[&str]) -> io::Result<()> {
+    let script = required_script(
+        lines,
+        "Fusion reducers and evaluation protocol differential",
+    )?;
+    require(
+        script.first() == Some(&"set -euo pipefail")
+            && script.ends_with(&[
+                r"KVALAH_RUST06_REDUCER=1 node --disable-warning=ExperimentalWarning rust/tests/rust05/mixed-matrix.mjs \",
+                r#""$examples/coordinator_lab$ext" "$examples/worker_lab$ext" "$KVALAH_RUST02_PYTHON" "$RUST01_EVIDENCE/mixed-compute-reducer.json""#,
+                r#"witness="$RUST01_EVIDENCE/mixed-compute-reducer.json""#,
+                r#"case "$RUNNER_OS" in Windows) platform=win32 ;; Linux) platform=linux ;; macOS) platform=darwin ;; *) exit 1 ;; esac"#,
+                r#"case "$RUNNER_ARCH" in X64) architecture=x64 ;; ARM64) architecture=arm64 ;; *) exit 1 ;; esac"#,
+                r#"if [ "$RUNNER_OS" = macOS ]; then checksum="$(shasum -a 256 "$witness")"; else checksum="$(sha256sum "$witness")"; fi"#,
+                r"cargo run --quiet --release --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example review_drained_recovery -- \",
+                r#""$witness" "$RUST01_CANDIDATE" "$platform" "$architecture" "${checksum%% *}" \"#,
+                r#"> "$RUST01_EVIDENCE/mixed-compute-reducer-rust.json""#,
+            ]),
+        "Fusion reducer must verify the exact persisted recovery witness in Rust",
+    )
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -577,6 +600,9 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         }
         if policy >= QueuePolicy::QueuedRustPackage && file == CI && job == "mac-update" {
             check_mac_package(body)?;
+        }
+        if policy >= QueuePolicy::QueuedRustFusion && file == NATIVE && job == "native" {
+            check_fusion_recovery(body)?;
         }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
@@ -734,6 +760,27 @@ mod tests {
     const CI_SOURCE: &str = include_str!("../../../../.github/workflows/ci.yml");
     const NATIVE_SOURCE: &str = include_str!("../../../../.github/workflows/rust01.yml");
     const OFFLOAD_SOURCE: &str = include_str!("../../../../.github/workflows/offload-native.yml");
+
+    #[test]
+    fn native_fusion_requires_the_actual_recovery_witness() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(NATIVE, NATIVE_SOURCE, QueuePolicy::QueuedRustFusion)?,
+            7
+        );
+        for weakened in [
+            NATIVE_SOURCE.replace(
+                "--example review_drained_recovery",
+                "--example accept_status",
+            ),
+            NATIVE_SOURCE.replace("KVALAH_RUST06_REDUCER=1", "KVALAH_RUST06_REDUCER=0"),
+            NATIVE_SOURCE.replace(r#""$platform" "$architecture""#, r#""linux" "x64""#),
+            NATIVE_SOURCE.replace("mixed-compute-reducer-rust.json", "unchecked.json"),
+        ] {
+            assert_ne!(NATIVE_SOURCE, weakened);
+            assert!(verify_workflow(NATIVE, &weakened, QueuePolicy::QueuedRustFusion).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn arm64_packaging_requires_the_native_verdict_and_both_artifacts() -> io::Result<()> {
