@@ -16,6 +16,7 @@ const WORKSPACE: &str = ".github/workflows/workspace-cutover.yml";
 pub enum QueuePolicy {
     Legacy,
     TwoQueues,
+    QueuedRustParity,
 }
 
 #[derive(Clone, Copy)]
@@ -276,7 +277,7 @@ fn check_workflow_group(header: &[&str], file: &str, policy: QueuePolicy) -> io:
             "${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}",
             "${{ !(github.event_name != 'push') }}",
         ),
-        QueuePolicy::TwoQueues => (
+        QueuePolicy::TwoQueues | QueuePolicy::QueuedRustParity => (
             "${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}",
             "${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}",
         ),
@@ -320,6 +321,56 @@ fn check_checkout(lines: &[&str], file: &str) -> io::Result<()> {
     )
 }
 
+fn check_mlx_parity(lines: &[&str]) -> io::Result<()> {
+    let label =
+        "      - name: Compare the production optimizer steps and verify the Darwin footprint API";
+    let mut matching = lines.iter().enumerate().filter(|(_, line)| **line == label);
+    let (start, _) = matching
+        .next()
+        .ok_or_else(|| invalid("missing CPU parity step"))?;
+    require(matching.next().is_none(), "CPU parity step is ambiguous")?;
+    let rest = &lines[start + 1..];
+    let end = rest
+        .iter()
+        .position(|line| line.starts_with("      - "))
+        .unwrap_or(rest.len());
+    let (commands, artifacts) = rest.split_at(end);
+    require(
+        scalar(commands, 8, "if")?.is_none() && scalar(commands, 8, "continue-on-error")?.is_none(),
+        "CPU parity can skip the Rust decision",
+    )?;
+    let commands = commands.iter().map(|line| line.trim()).collect::<Vec<_>>();
+    let required = [
+        "set -euo pipefail",
+        r#"test "$(uname -m)" = arm64"#,
+        "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
+        r"python -B compute/python/tests/check_expert_parity.py --mlx-device cpu --numeric-only \",
+        "--out fusion-fp32-mac.json --witness fusion-fp32-witness.json",
+        r"cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example fp32_fixture_verify -- \",
+        "fusion-fp32-witness.json fusion-darwin-footprint.txt > fusion-fp32-rust-acceptance.json",
+    ];
+    let mut after = 0;
+    for line in required {
+        let index = commands[after..]
+            .iter()
+            .position(|command| *command == line)
+            .ok_or_else(|| invalid("mandatory CPU parity command differs"))?;
+        after += index + 1;
+    }
+    for file in [
+        "fusion-fp32-mac.json",
+        "fusion-darwin-footprint.txt",
+        "fusion-fp32-witness.json",
+        "fusion-fp32-rust-acceptance.json",
+    ] {
+        require(
+            artifacts.iter().any(|line| line.trim() == file),
+            "CPU parity requires the original and native artifacts",
+        )?;
+    }
+    Ok(())
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -349,6 +400,9 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         let body = section(jobs, 2, job)?;
         check_queue(policy, file, job, body)?;
         check_checkout(body, file)?;
+        if policy == QueuePolicy::QueuedRustParity && file == CI && job == "mlx-parity" {
+            check_mlx_parity(body)?;
+        }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
                 .iter()
@@ -504,6 +558,29 @@ mod tests {
 
     const CI_SOURCE: &str = include_str!("../../../../.github/workflows/ci.yml");
     const NATIVE_SOURCE: &str = include_str!("../../../../.github/workflows/rust01.yml");
+
+    #[test]
+    fn queued_cpu_parity_requires_rust_and_raw_artifacts() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(CI, CI_SOURCE, QueuePolicy::QueuedRustParity)?,
+            6
+        );
+        for weakened in [
+            CI_SOURCE.replace(" --numeric-only", ""),
+            CI_SOURCE.replace(
+                "            fusion-fp32-rust-acceptance.json",
+                "            other.json",
+            ),
+            CI_SOURCE.replace(
+                "          cargo +1.89.0 run",
+                "          true || cargo +1.89.0 run",
+            ),
+        ] {
+            assert_ne!(CI_SOURCE, weakened);
+            assert!(verify_workflow(CI, &weakened, QueuePolicy::QueuedRustParity).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn each_macos_job_keeps_its_independent_runner_and_non_cancelling_queue() -> io::Result<()> {

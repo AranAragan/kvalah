@@ -45,6 +45,12 @@ standalone Rust program. The historical and queued MT01.3 evidence both
 require all 19 original Hosted jobs. Results from the physical MacBook are
 recorded separately. [GitHub job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
+The `queued-rust-parity` policy checks the ordered FP32 CPU path and both new
+artifacts. The numerical fixture emits raw observations for both backends.
+The native comparator checks forward outputs, loss, gradients, clipped
+gradients, parameters, both moments, token counts, checkpoint reload and the
+Darwin footprint. The independently captured NumPy reference remains fixed.
+
 The native local controller starts with the existing OpenSSH identity from
 private MacLab settings. Inspection only collects the machine and original
 checkout state, with its own timeout and immutable local output. A successful

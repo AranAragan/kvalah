@@ -35,7 +35,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology"
-          "$RUNNER_TEMP/kvalah-workflow-topology" queued "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-parity "$GITHUB_WORKSPACE"
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests
@@ -150,9 +150,14 @@ jobs:
         env:
           PYTHONPATH: compute/python
         run: |
+          set -euo pipefail
           test "$(uname -m)" = arm64
-          python compute/python/tests/check_expert_parity.py --mlx-device cpu --out fusion-fp32-mac.json
-          python -c 'from kvalah_compute.darwin_memory import FootprintTrace; exec("with FootprintTrace() as trace:\n assert trace.mark() > 0\n print({\"baseline\": trace.baseline, \"peak\": trace.peak})")' > fusion-darwin-footprint.txt
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          python -B compute/python/tests/check_expert_parity.py --mlx-device cpu --numeric-only \
+            --out fusion-fp32-mac.json --witness fusion-fp32-witness.json
+          python -B -c 'import json; from kvalah_compute.darwin_memory import FootprintTrace; exec("with FootprintTrace() as trace:\n sample = trace.mark()\n print(json.dumps({\"baseline\": trace.baseline, \"peak\": trace.peak, \"sample\": sample}))")' > fusion-darwin-footprint.txt
+          cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-fusion --example fp32_fixture_verify -- \
+            fusion-fp32-witness.json fusion-darwin-footprint.txt > fusion-fp32-rust-acceptance.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -160,6 +165,8 @@ jobs:
           path: |
             fusion-fp32-mac.json
             fusion-darwin-footprint.txt
+            fusion-fp32-witness.json
+            fusion-fp32-rust-acceptance.json
           if-no-files-found: error
 
   compute-cpu:

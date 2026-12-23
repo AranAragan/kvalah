@@ -7,12 +7,13 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [policy, root] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected legacy or queued, then the checkout directory",
+            "expected legacy, queued or queued-rust-parity, then the checkout directory",
         ));
     };
     let policy = match policy.to_str() {
         Some("legacy") => ci_topology::QueuePolicy::Legacy,
         Some("queued") => ci_topology::QueuePolicy::TwoQueues,
+        Some("queued-rust-parity") => ci_topology::QueuePolicy::QueuedRustParity,
         _ => return Err(io::Error::other("unrecognized topology policy")),
     };
     let counts = ci_topology::verify(Path::new(root), policy)?;

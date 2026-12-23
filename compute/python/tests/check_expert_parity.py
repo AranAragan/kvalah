@@ -171,27 +171,44 @@ def mlx_fixture(device, checkpoint):
     return backend, forward, trace, moments
 
 
-def verify(name, fixture, device, checkpoint):
+def verify(name, fixture, device, checkpoint, witness=None, check_in_python=True):
     backend, forward, trace, moments = fixture(device, checkpoint)
-    b = B.astype(np.float64)
-    m, v = np.zeros_like(b), np.zeros_like(b)
+    if check_in_python:
+        b = B.astype(np.float64)
+        m, v = np.zeros_like(b), np.zeros_like(b)
     report = []
     for step in range(1, 5):
         previous = backend.arrays()[STEM + "B"].copy()
-        b, m, v, outputs, loss, g, clipped = ref_step(b, m, v, step)
-        for row, expected in zip(ROWS, outputs, strict=True):
-            np.testing.assert_allclose(forward(row), expected, atol=ATOL, rtol=RTOL, err_msg=f"{name} forward")
+        if check_in_python:
+            b, m, v, outputs, loss, g, clipped = ref_step(b, m, v, step)
+            assert len(outputs) == len(ROWS)
+        forward_values = []
+        for index, row in enumerate(ROWS):
+            observed = forward(row)
+            if check_in_python:
+                np.testing.assert_allclose(observed, outputs[index], atol=ATOL, rtol=RTOL, err_msg=f"{name} forward")
+            if witness is not None:
+                forward_values.append(observed.tolist())
         trace["grads"].clear()
         total_loss, tokens = backend.step(ROWS)
         arrays = backend.arrays()
         update = arrays[STEM + "B"] - previous
         raw_grad = np.sum(trace["grads"], axis=0)
         first, second = moments()
-        assert tokens == COUNT and digest(arrays[STEM + "A"]) == digest(A)
-        for key, value, expected in (("loss", total_loss / tokens, loss), ("gradient", raw_grad, g),
-                                     ("clipped", trace["clipped"], clipped), ("B", arrays[STEM + "B"], b),
-                                     ("m", first, m), ("v", second, v)):
-            np.testing.assert_allclose(value, expected, atol=ATOL, rtol=RTOL, err_msg=f"{name} {key} step {step}")
+        if check_in_python:
+            assert tokens == COUNT and digest(arrays[STEM + "A"]) == digest(A)
+            for key, value, expected in (("loss", total_loss / tokens, loss), ("gradient", raw_grad, g),
+                                         ("clipped", trace["clipped"], clipped), ("B", arrays[STEM + "B"], b),
+                                         ("m", first, m), ("v", second, v)):
+                np.testing.assert_allclose(value, expected, atol=ATOL, rtol=RTOL, err_msg=f"{name} {key} step {step}")
+        if witness is not None:
+            witness["steps"].append({
+                "frozen_a_sha256": digest(arrays[STEM + "A"]),
+                "values": {"index": step, "tokens": tokens, "loss": total_loss / tokens,
+                           "forward": forward_values, "gradient": raw_grad.tolist(),
+                           "clipped": trace["clipped"].tolist(), "b": arrays[STEM + "B"].tolist(),
+                           "m": first.tolist(), "v": second.tolist()},
+            })
         report.append({"step": step, "loss": total_loss / tokens, "tokens": tokens, "gradient": describe(raw_grad),
                        "clipped_gradient": describe(trace["clipped"]), "A": describe(arrays[STEM + "A"]),
                        "B": describe(arrays[STEM + "B"]), "frozen_A_sha256": digest(A),
@@ -205,8 +222,17 @@ def verify(name, fixture, device, checkpoint):
     sha = digest(np.frombuffer(output.read_bytes(), np.uint8))
     inspect_checkpoint(output, sha, SCHEMA)
     backend.install(SPEC, output, SCHEMA)
-    assert all(np.array_equal(backend.arrays()[name], tensor) for name, tensor in final.items())
-    return {"backend": name, "device": device, "steps": report, "checkpoint_sha256": sha, "reload_exact": True}
+    reloaded = backend.arrays()
+    reload_exact = all(np.array_equal(reloaded[name], tensor) for name, tensor in final.items())
+    if check_in_python:
+        assert reload_exact
+    if witness is not None:
+        witness.update({
+            "checkpoint_sha256": sha,
+            "before_reload": {key: digest(final[STEM + key.upper()]) for key in ("a", "b")},
+            "after_reload": {key: digest(reloaded[STEM + key.upper()]) for key in ("a", "b")},
+        })
+    return {"backend": name, "device": device, "steps": report, "checkpoint_sha256": sha, "reload_exact": reload_exact}
 
 
 def main():
@@ -214,13 +240,30 @@ def main():
     parser.add_argument("--torch-device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--mlx-device", choices=("cpu", "gpu"))
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--witness", type=Path)
+    parser.add_argument("--numeric-only", action="store_true")
     args = parser.parse_args()
+    if args.witness and args.out and args.witness.resolve() == args.out.resolve():
+        parser.error("witness and report require separate paths")
+    if args.numeric_only and args.witness is None:
+        parser.error("numeric-only mode requires a raw witness output")
     with tempfile.TemporaryDirectory(prefix="kvalah-expert-parity-") as tmp:
         checkpoint = Path(tmp) / "parent.safetensors"
         save_file({STEM + "A": A, STEM + "B": B}, checkpoint)
-        report = [verify("torch", torch_fixture, args.torch_device, checkpoint)]
+        configurations = [("torch", torch_fixture, args.torch_device)]
         if args.mlx_device:
-            report.append(verify("mlx", mlx_fixture, args.mlx_device, checkpoint))
+            configurations.append(("mlx", mlx_fixture, args.mlx_device))
+        witnesses = []
+        report = []
+        for name, fixture, device in configurations:
+            witness = {"backend": name, "device": device, "steps": []} if args.witness else None
+            report.append(verify(name, fixture, device, checkpoint, witness,
+                                 check_in_python=not args.numeric_only))
+            if witness is not None:
+                witnesses.append(witness)
+    if args.witness:
+        args.witness.write_text(json.dumps({"schema": 1, "backends": witnesses},
+                                          indent=2, allow_nan=False) + "\n", encoding="utf-8")
     encoded = json.dumps({"classification": "deterministic FP32 fixture", "atol": ATOL, "rtol": RTOL,
                           "optimizer_reset": "per_job", "backends": report}, indent=2)
     if args.out:
