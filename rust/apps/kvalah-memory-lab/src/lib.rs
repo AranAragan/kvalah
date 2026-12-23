@@ -436,6 +436,34 @@ mod client_stop_tests {
     }
 
     #[test]
+    fn response_progress_records_a_real_first_read_without_filling_missing_bytes() {
+        let raw = b"headbody";
+        let mut delivered = None;
+        let mut partial = Cursor::new(&raw[..5]);
+        let error = receive_started::<8>(&mut partial, |n| {
+            delivered = Some(n);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(delivered, Some(5));
+        let mut complete = Cursor::new(raw);
+        let actual = receive_started::<8>(&mut complete, |n| {
+            assert_eq!(n, 8);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&actual, raw);
+        let mut empty = Cursor::new(b"");
+        assert_eq!(
+            receive_started::<8>(&mut empty, |_| panic!("no response was read"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
     fn local_eof_preserves_a_queued_final_command() {
         let (sender, commands) = mpsc::sync_channel(1);
         let stopping = AtomicBool::new(false);
@@ -445,6 +473,44 @@ mod client_stop_tests {
     }
 }
 
+struct FragmentObservation<'a> {
+    run: &'a str,
+    generation: &'a str,
+    started: Instant,
+}
+
+impl FragmentObservation<'_> {
+    fn record(&self, output: &mut impl Write, phase: &str, bytes: usize) -> io::Result<()> {
+        let at = u64::try_from(self.started.elapsed().as_nanos()).map_err(io::Error::other)?;
+        let record = json!({
+            "fragment_response_progress":phase,
+            "pid":std::process::id(),"run":self.run,"generation":self.generation,
+            "sequence":0,"elapsed_ns":at,"application_bytes":bytes,
+        });
+        writeln!(output, "{record}")
+            .and_then(|_| output.flush())
+            .map_err(io::Error::other)
+    }
+}
+
+fn receive_started<const N: usize>(
+    reader: &mut impl Read,
+    observed: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    let received = loop {
+        match reader.read(&mut bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(received) => break received,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    };
+    observed(received)?;
+    reader.read_exact(&mut bytes[received..])?;
+    Ok(bytes)
+}
+
 fn client(
     mut link: StorageLink<'_, impl FnMut(StorageAction) -> io::Result<()>>,
     pin: &str,
@@ -452,8 +518,9 @@ fn client(
     mut received: Store,
     input: &Receiver<io::Result<String>>,
     output: &mut impl Write,
-    strict_read: bool,
+    isolation: Option<FragmentObservation<'_>>,
 ) -> io::Result<()> {
+    let strict_read = isolation.is_some();
     let n = u16::from_be_bytes(receive(&mut link)?) as usize;
     check((200..=1024).contains(&n))?;
     let mut cert = vec![0; n];
@@ -501,8 +568,20 @@ fn client(
         }
         link.write_all(&bytes)?;
         link.flush()?;
+        let observation = isolation.as_ref().filter(|_| first == 0 && op == "G");
+        if let Some(observed) = observation {
+            observed.record(output, "authenticated_request_flushed", 0)?;
+        }
         for (seq, q, id) in commands {
-            let [status, sig_len] = receive(&mut link).map_err(peer_io)?;
+            let observation = observation.filter(|_| seq == 0);
+            let [status, sig_len] = if let Some(observed) = observation {
+                receive_started(&mut link, |bytes| {
+                    observed.record(output, "reply_head_read", bytes)
+                })
+                .map_err(peer_io)?
+            } else {
+                receive(&mut link).map_err(peer_io)?
+            };
             check((sig_len as usize) <= 72 && (status <= 1 || (op == "P" && status == 2)))?;
             let mut sig = vec![0; sig_len as usize];
             link.read_exact(&mut sig).map_err(peer_io)?;
@@ -521,7 +600,14 @@ fn client(
                     output.flush()?;
                     return Err(peer_io(io::ErrorKind::ConnectionAborted.into()));
                 }
-                let b = receive::<LEN>(&mut link).map_err(peer_io)?;
+                let b = if let Some(observed) = observation {
+                    receive_started(&mut link, |bytes| {
+                        observed.record(output, "first_body_read", bytes)
+                    })
+                    .map_err(peer_io)?
+                } else {
+                    receive::<LEN>(&mut link).map_err(peer_io)?
+                };
                 (link.guard)(StorageAction::Read)?;
                 vector(&b, id)?;
                 if received.put(id, &b)? {
@@ -949,7 +1035,7 @@ pub fn cli() -> io::Result<()> {
                 Store::open(dest)?,
                 &input,
                 &mut io::stdout().lock(),
-                false,
+                None,
             )
         })();
         if let Some((quota, consent)) = ticket {

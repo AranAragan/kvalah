@@ -308,11 +308,59 @@ struct Events {
     ready: Option<Value>,
     terminal: Option<Value>,
     witness: Option<FragmentRead>,
+    response_progress: Option<u64>,
+    response_observations: usize,
     transcript: Vec<Value>,
 }
 
 impl Events {
-    fn record(&mut self, value: Value, leaf: &[u8], start: Start) -> io::Result<()> {
+    fn record(
+        &mut self,
+        value: Value,
+        leaf: &[u8],
+        start: Start,
+        plan: &Plan,
+        generation: &str,
+    ) -> io::Result<()> {
+        if value.get("fragment_response_progress").is_some() {
+            let launch = self.launcher.as_ref().ok_or_else(invalid)?;
+            let ready = self.ready.as_ref().ok_or_else(invalid)?;
+            let run = plan.fragment.run();
+            let observed = value["elapsed_ns"].as_u64().ok_or_else(invalid)?;
+            let bytes = value["application_bytes"].as_u64().ok_or_else(invalid)?;
+            let (phase, allowed) = match self.response_observations {
+                0 => ("authenticated_request_flushed", 0..=0),
+                1 => ("reply_head_read", 1..=2),
+                2 => ("first_body_read", 1..=3072),
+                _ => return Err(io::Error::other("unexpected fragment response phase")),
+            };
+            require(
+                value["fragment_response_progress"] == phase
+                    && value["pid"] == launch["pid"]
+                    && value["pid"] == ready["pid"]
+                    && value["run"] == run
+                    && ready["run"] == run
+                    && value["generation"] == generation
+                    && value["sequence"] == 0
+                    && self
+                        .response_progress
+                        .is_none_or(|previous| previous <= observed)
+                    && allowed.contains(&bytes),
+                "fragment response phase differs from the supervised read",
+            )?;
+            self.response_observations += 1;
+            self.response_progress = Some(observed);
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"mt013-fragment-response-observation",
+                    "provider":plan.fragment.planned_role(),
+                    "generation":generation,"run":run,"observation":value,
+                    "boot_ms":kvalah_platform::kernel_uptime_ms(),
+                }),
+            );
+            return Ok(());
+        }
         start.event(&value);
         self.transcript.push(value.clone());
         if value.get("appcontainer_launch") == Some(&Value::Bool(true)) {
@@ -609,7 +657,7 @@ pub(super) fn supervise(
                 break;
             }
             if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
-                facts.record(value?, leaf, start)?;
+                facts.record(value?, leaf, start, plan, generation)?;
             }
             if bridged.is_none() && facts.isolated(plan, pid, leaf)? {
                 start.event(&json!({"fragment_ready_to_connect":true, "run":plan.fragment.run()}));
@@ -682,7 +730,7 @@ pub(super) fn supervise(
         .map_err(|_| io::Error::other("fragment diagnostics thread panicked"))?;
     let terminal = (|| {
         for row in events.try_iter() {
-            facts.record(row?, leaf, start)?;
+            facts.record(row?, leaf, start, plan, generation)?;
         }
         result?;
         relay?;

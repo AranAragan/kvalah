@@ -246,8 +246,9 @@ pub(super) use receiver::receive_isolated;
 mod receiver {
     use super::*;
     use crate::{
-        Identity, LEN, Pair, StorageAction, StorageLink, Store, WireQuota, bad, client, deny_files,
-        planned_wire_window, read_limited, short_pages::StoreReadObservation,
+        FragmentObservation, Identity, LEN, Pair, StorageAction, StorageLink, Store, WireQuota,
+        bad, client, deny_files, planned_wire_window, read_limited,
+        short_pages::StoreReadObservation,
     };
     use ring::{
         rand::SystemRandom,
@@ -416,7 +417,11 @@ mod receiver {
             received,
             &input,
             &mut io::stderr().lock(),
-            true,
+            Some(FragmentObservation {
+                run: p.fragment.run(),
+                generation: &p.generation,
+                started,
+            }),
         )?;
         let store = Store::open(fresh)?;
         check(store.count == p.fragment.unique().len())?;
