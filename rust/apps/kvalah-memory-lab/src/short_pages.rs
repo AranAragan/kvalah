@@ -1,5 +1,5 @@
 //! Frozen MT01 inputs and their ordered content-addressed pages.
-use crate::{Hash, LEN, bad, campaign, check, hash, hex, parse_id, vector};
+use crate::{Hash, LEN, bad, campaign, check, hash, hex, parse_id, ui_qualification, vector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io};
@@ -33,6 +33,7 @@ pub enum Selection {
     ScoreShort,
     ScoreShortFour,
     ScoreShortCacheV1,
+    ScoreUiQualificationV1,
     ScoreFour,
 }
 
@@ -42,6 +43,7 @@ impl Selection {
             ("score-short", 1) => Ok(Self::ScoreShort),
             ("score-short-four", 3) => Ok(Self::ScoreShortFour),
             ("score-short-cache-v1", 3) => Ok(Self::ScoreShortCacheV1),
+            (ui_qualification::MODE, ui_qualification::COUNT) => Ok(Self::ScoreUiQualificationV1),
             ("score-four", campaign::ROWS) => Ok(Self::ScoreFour),
             _ => Err(bad()),
         }
@@ -51,6 +53,7 @@ impl Selection {
         match self {
             Self::ScoreShort => ONE,
             Self::ScoreShortFour | Self::ScoreShortCacheV1 => THREE,
+            Self::ScoreUiQualificationV1 => ui_qualification::SUBSET,
             Self::ScoreFour => FROZEN_ROWS,
         }
     }
@@ -59,6 +62,7 @@ impl Selection {
         match self {
             Self::ScoreShort => &[0],
             Self::ScoreShortFour | Self::ScoreShortCacheV1 => &[1, 2, 3],
+            Self::ScoreUiQualificationV1 => &ui_qualification::INDICES,
             Self::ScoreFour => &ALL,
         }
     }
@@ -67,10 +71,19 @@ impl Selection {
         matches!(self, Self::ScoreFour)
     }
 
+    pub fn catalog_file(self) -> Option<&'static str> {
+        match self {
+            Self::ScoreFour => Some(campaign::CATALOG_FILE),
+            Self::ScoreUiQualificationV1 => Some(ui_qualification::CATALOG_FILE),
+            _ => None,
+        }
+    }
+
     pub fn cache(self, capacity: u32) -> io::Result<Option<campaign::Cache>> {
         match (self, capacity) {
             (Self::ScoreShort | Self::ScoreShortFour, 0) => Ok(None),
             (Self::ScoreShortCacheV1, 512) => Ok(Some(campaign::Cache::Verified)),
+            (Self::ScoreUiQualificationV1, 0) => Ok(Some(campaign::Cache::Cold)),
             (Self::ScoreFour, 0 | 512) => Ok(Some(campaign::Cache::try_from(capacity as u16)?)),
             _ => Err(bad()),
         }
@@ -87,8 +100,11 @@ impl Selection {
     /// Pinned source index, page digest and fragment count for one ordinal.
     pub fn source_page(self, ordinal: usize) -> io::Result<(usize, &'static str, usize)> {
         let source_index = *self.indices().get(ordinal).ok_or_else(bad)?;
-        check(!self.is_campaign())?;
-        Ok((source_index, PAGES[source_index], COUNTS[source_index]))
+        let digest = *PAGES
+            .get(source_index)
+            .filter(|_| self.catalog_file().is_none())
+            .ok_or_else(bad)?;
+        Ok((source_index, digest, COUNTS[source_index]))
     }
 
     pub fn authorize(
@@ -122,8 +138,8 @@ impl Selection {
 
     /// Derive the same pinned plan inside the consumer without exposing the source vectors.
     pub fn plan(self, selected: &[u8], bank: &[u8], catalog: Option<&[u8]>) -> io::Result<Plan> {
-        let catalog = match (self.is_campaign(), catalog) {
-            (true, Some(raw)) => Some(campaign::catalog(raw)?),
+        let catalog = match (self.catalog_file().is_some(), catalog) {
+            (true, Some(raw)) => Some(campaign::catalog_for(self, raw)?),
             (false, None) => None,
             _ => return Err(bad()),
         };
@@ -136,7 +152,9 @@ impl Selection {
             .ok_or_else(bad)?;
         let context = parse_id(PROTOCOL)?;
         let mut pages = Vec::new();
-        for (&source_index, row) in self.indices().iter().zip(self.rows(selected)?) {
+        for (ordinal, (&source_index, row)) in
+            self.indices().iter().zip(self.rows(selected)?).enumerate()
+        {
             let groups: Vec<Vec<String>> = serde_json::from_value(row["query"].clone())?;
             check(groups.len() <= 192)?;
             let mut positions = Vec::new();
@@ -168,8 +186,12 @@ impl Selection {
             }
             let row = row["hash"].as_str().ok_or_else(bad)?;
             let digest = if let Some(full) = &catalog {
-                let expected = &full[source_index];
-                check(expected.positions == positions.len() && expected.row == row)?;
+                let expected = &full[ordinal];
+                check(
+                    expected.source_index == source_index
+                        && expected.positions == positions.len()
+                        && expected.row == row,
+                )?;
                 &expected.sha256
             } else {
                 check(positions.len() == COUNTS[source_index])?;
@@ -367,6 +389,26 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_ui_workload_cannot_be_treated_as_short_or_full() {
+        let selection = Selection::parse(ui_qualification::MODE, 32).unwrap();
+        assert_eq!(selection, Selection::ScoreUiQualificationV1);
+        assert!(!selection.is_campaign());
+        assert_eq!(
+            selection.catalog_file(),
+            Some(ui_qualification::CATALOG_FILE)
+        );
+        assert_eq!(selection.indices(), &ui_qualification::INDICES);
+        assert!(selection.source_page(0).is_err());
+        assert_eq!(selection.cache(0).unwrap(), Some(campaign::Cache::Cold));
+        assert!(selection.cache(512).is_err());
+        assert!(selection.plan(b"[]", b"{}", None).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 3).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 33).is_err());
+        assert!(Selection::parse(ui_qualification::MODE, 128).is_err());
+        assert!(Selection::parse("score-four", 32).is_err());
+    }
 
     #[test]
     fn only_the_frozen_one_and_three_are_short() {

@@ -2,6 +2,7 @@
 use crate::{
     bad, check, hash, parse_id,
     short_pages::{Plan, Role, Selection},
+    ui_qualification,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,35 +57,56 @@ pub(crate) struct PageIdentity {
 }
 
 pub(crate) fn catalog(raw: &[u8]) -> io::Result<Vec<PageIdentity>> {
-    check(hash(raw) == parse_id(CATALOG_PIN)?)?;
+    catalog_for(Selection::ScoreFour, raw)
+}
+
+pub(crate) fn catalog_for(selection: Selection, raw: &[u8]) -> io::Result<Vec<PageIdentity>> {
+    let pin = match selection {
+        Selection::ScoreFour => CATALOG_PIN,
+        Selection::ScoreUiQualificationV1 => ui_qualification::SCOPED_CATALOG,
+        _ => return Err(bad()),
+    };
+    let indices = selection.indices();
+    check(hash(raw) == parse_id(pin)?)?;
     let catalog: Catalog = serde_json::from_slice(raw)?;
-    check(catalog.schema == 1 && catalog.pages.len() == ROWS)?;
-    for (ordinal, page) in catalog.pages.iter().enumerate() {
-        check(page.source_index == ordinal && (1..=192).contains(&page.positions))?;
+    check(catalog.schema == 1 && catalog.pages.len() == indices.len())?;
+    for (&source_index, page) in indices.iter().zip(&catalog.pages) {
+        check(page.source_index == source_index && (1..=192).contains(&page.positions))?;
         parse_id(&page.row)?;
         parse_id(&page.sha256)?;
     }
     Ok(catalog.pages)
 }
 
-pub(crate) fn proof_catalog(pages: &[Value]) -> io::Result<Vec<PageIdentity>> {
-    check(pages.len() == ROWS)?;
+pub(crate) fn proof_catalog(
+    selection: Selection,
+    pages: &[Value],
+) -> io::Result<Vec<PageIdentity>> {
+    check(pages.len() == selection.indices().len())?;
     let pages = pages
         .iter()
+        .zip(selection.indices())
         .enumerate()
-        .map(|(i, page)| {
-            check(page["i"] == i && page["source_index"] == i)?;
+        .map(|(i, (page, &source_index))| {
+            check(page["i"] == i && page["source_index"] == source_index)?;
             Ok(PageIdentity {
                 positions: page["positions"].as_array().ok_or_else(bad)?.len(),
                 row: page["row"].as_str().ok_or_else(bad)?.to_owned(),
                 sha256: page["row_digest"].as_str().ok_or_else(bad)?.to_owned(),
-                source_index: i,
+                source_index,
             })
         })
         .collect::<io::Result<_>>()?;
+    verify_catalog_identities(selection, pages)
+}
+
+pub(crate) fn verify_catalog_identities(
+    selection: Selection,
+    pages: Vec<PageIdentity>,
+) -> io::Result<Vec<PageIdentity>> {
     let mut encoded = serde_json::to_vec(&Catalog { pages, schema: 1 })?;
     encoded.push(b'\n');
-    catalog(&encoded)
+    catalog_for(selection, &encoded)
 }
 
 fn frozen_reads(role: Role, cache: Cache) -> io::Result<(usize, &'static str)> {
@@ -212,6 +234,9 @@ pub fn schedule(plan: &Plan, role: Role, cache: Cache) -> io::Result<ReadSchedul
     match plan.selection {
         Selection::ScoreFour => check_reads(role, cache, &result.fetch)?,
         Selection::ScoreShortCacheV1 => check_qualification_reads(role, &result.fetch)?,
+        Selection::ScoreUiQualificationV1 => {
+            ui_qualification::verify_read_order(role, &result.fetch)?
+        }
         _ => return Err(bad()),
     }
     Ok(result)

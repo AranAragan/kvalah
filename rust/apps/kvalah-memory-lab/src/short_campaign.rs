@@ -4,7 +4,7 @@
 use crate::{
     LEN, bad, campaign, check, hash, hex, parse_id,
     short_pages::{Role, Selection},
-    vector,
+    ui_qualification, vector,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -84,6 +84,7 @@ fn selection_of(proof: &Value) -> io::Result<Selection> {
         Some("score-short") => Ok(Selection::ScoreShort),
         Some("score-short-four") => Ok(Selection::ScoreShortFour),
         Some("score-short-cache-v1") => Ok(Selection::ScoreShortCacheV1),
+        Some(ui_qualification::MODE) => Ok(Selection::ScoreUiQualificationV1),
         Some("score-four") => Ok(Selection::ScoreFour),
         _ => Err(bad()),
     }
@@ -106,14 +107,15 @@ pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
     let pages = proof["pages"].as_array().ok_or_else(bad)?;
     check(pages.len() == selection.indices().len())?;
     let catalog = selection
-        .is_campaign()
-        .then(|| campaign::proof_catalog(pages))
+        .catalog_file()
+        .map(|_| campaign::proof_catalog(selection, pages))
         .transpose()?;
+    let ui = selection == Selection::ScoreUiQualificationV1;
     let mut listed = Vec::with_capacity(pages.len());
     for (ordinal, page) in pages.iter().enumerate() {
         let (source_index, digest, count) = match &catalog {
             Some(pages) => (
-                ordinal,
+                pages[ordinal].source_index,
                 pages[ordinal].sha256.as_str(),
                 pages[ordinal].positions,
             ),
@@ -137,10 +139,15 @@ pub fn cuda_bind_bytes(proof: &Value) -> io::Result<Vec<u8>> {
         if source_index == 0 {
             check(roles.as_slice() == PAGE0_ROLES.as_slice())?;
         }
-        listed.push(json!({"digest": digest, "bytes": count * LEN}));
+        let mut item = json!({"digest": digest, "bytes": count * LEN});
+        if ui {
+            item["row"] = page["row"].clone();
+            item["source_index"] = json!(source_index);
+        }
+        listed.push(item);
     }
     Ok(serde_json::to_vec(&json!({
-        "schema": 1,
+        "schema": if ui { 2 } else { 1 },
         "grants": false,
         "model_started_by_bind": false,
         "opens_connection": false,
@@ -161,8 +168,9 @@ pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
         pages.len() == selection.indices().len() && (selection.is_campaign() || bind.len() <= 8192),
     )?;
     let listed = value["pages"].as_array().ok_or_else(bad)?;
+    let ui = selection == Selection::ScoreUiQualificationV1;
     check(
-        value["schema"] == 1
+        value["schema"] == if ui { 2 } else { 1 }
             && value["grants"] == false
             && value["model_started_by_bind"] == false
             && value["opens_connection"] == false
@@ -171,7 +179,8 @@ pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
     )?;
     generation_of(&value["generation"])?;
     hex_id(value["route"].as_str().ok_or_else(bad)?)?;
-    for (item, page) in listed.iter().zip(pages) {
+    let mut identities = Vec::new();
+    for (ordinal, (item, page)) in listed.iter().zip(pages).enumerate() {
         let (fragments, trailing) = page.as_chunks::<LEN>();
         check(
             trailing.is_empty()
@@ -182,6 +191,19 @@ pub fn verify_cuda_bind(bind: &[u8], pages: &[Vec<u8>]) -> io::Result<()> {
         for fragment in fragments {
             vector(fragment, &hash(fragment))?;
         }
+        if ui {
+            let source_index = selection.indices()[ordinal];
+            check(item["source_index"] == source_index && fragments.len() <= 192)?;
+            identities.push(campaign::PageIdentity {
+                positions: fragments.len(),
+                row: item["row"].as_str().ok_or_else(bad)?.into(),
+                sha256: item["digest"].as_str().ok_or_else(bad)?.into(),
+                source_index,
+            });
+        }
+    }
+    if ui {
+        campaign::verify_catalog_identities(selection, identities)?;
     }
     Ok(())
 }
@@ -243,10 +265,11 @@ fn verified_cuda_use(
     let mut matched = pages.iter().filter(|page| page["i"] == observation.row);
     let page = matched.next().ok_or_else(bad)?;
     check(matched.next().is_none())?;
-    let (source_index, digest, count) = if selection.is_campaign() {
+    let (source_index, digest, count) = if selection.catalog_file().is_some() {
+        let source_index = *selection.indices().get(observation.row).ok_or_else(bad)?;
         let digest = page["row_digest"].as_str().ok_or_else(bad)?;
         let count = page["positions"].as_array().ok_or_else(bad)?.len();
-        (observation.row, digest, count)
+        (source_index, digest, count)
     } else {
         selection.source_page(observation.row)?
     };
@@ -415,7 +438,10 @@ pub(crate) fn anchored_cuda_receipt(
     let format = match expected.selection {
         Selection::ScoreFour => "kvalah.mt013.campaign-accepted/1",
         Selection::ScoreShortCacheV1 => "kvalah.mt013.cache-qualification-accepted/1",
-        _ => "kvalah.mt012.short-accepted/1",
+        Selection::ScoreShort | Selection::ScoreShortFour => "kvalah.mt012.short-accepted/1",
+        Selection::ScoreUiQualificationV1 => {
+            return Err(deny("UI qualification receipt is unavailable"));
+        }
     };
     check(
         receipt["format"] == format
@@ -505,7 +531,7 @@ pub fn verify_qualification_scores(
     reference: &[u8],
     catalog: Option<&[u8]>,
 ) -> io::Result<ScoreReproduction> {
-    check(!expected.selection.is_campaign() && expected.reference == SCORE_REFERENCE)?;
+    check(expected.selection.catalog_file().is_none() && expected.reference == SCORE_REFERENCE)?;
     let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
     let catalog = catalog.map(crate::campaign::catalog).transpose()?;
     let reference = frozen_score_reference(reference)?;
@@ -884,6 +910,9 @@ pub fn assess_portion(request: &Portion) -> PortionDecision {
     let Ok(selection) = Selection::parse(&request.mode, request.rows) else {
         return portion(false, "row-count");
     };
+    if selection == Selection::ScoreUiQualificationV1 {
+        return portion(false, "ui-qualification-requires-separate-authority");
+    }
     if !request.ordered {
         return portion(false, "unordered");
     }
@@ -1002,6 +1031,91 @@ mod tests {
             "pages": [{"digest": hex(&hash(page)), "bytes": page.len()}],
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn registered_ui_portion_does_not_use_short_authority() {
+        let mut request = ready_portion();
+        request.mode = ui_qualification::MODE.into();
+        request.rows = ui_qualification::COUNT;
+        let decision = assess_portion(&request);
+        assert!(!decision.portion_prepared);
+        assert_eq!(
+            decision.reason,
+            "ui-qualification-requires-separate-authority"
+        );
+    }
+
+    #[test]
+    #[ignore = "private staged UI rows, frozen bank and fragment bodies"]
+    fn registered_ui_pages_bind_in_frozen_order() -> io::Result<()> {
+        use std::{env, fs, path::PathBuf};
+        let env_path = |name| env::var_os(name).map(PathBuf::from).ok_or_else(bad);
+        let stage = env_path("MT013_UI_STAGED_DIR")?;
+        let fixture = env_path("MT013_FIXTURE_DIR")?;
+        let fragments = env_path("MT013_FRAGMENT_DIR")?;
+        let selected = fs::read(stage.join("rows.json"))?;
+        let catalog = fs::read(stage.join(ui_qualification::CATALOG_FILE))?;
+        let frozen = fs::read(fixture.join("rows.json"))?;
+        let bank = fs::read(fixture.join("bank.json"))?;
+        let mode = Selection::ScoreUiQualificationV1;
+        let plan = mode.authorize(&frozen, &selected, &bank, Some(&catalog))?;
+        assert!(
+            mode.authorize(
+                &frozen,
+                &selected,
+                &bank,
+                Some(&fs::read(fixture.join(campaign::CATALOG_FILE))?)
+            )
+            .is_err()
+        );
+        assert!(
+            Selection::ScoreFour
+                .plan(&frozen, &bank, Some(&catalog))
+                .is_err()
+        );
+        for role in Role::ALL {
+            let observed = campaign::schedule(&plan, role, campaign::Cache::Cold)?.fetch;
+            let saved: Vec<String> = serde_json::from_slice(&fs::read(
+                stage.join(format!("{}-reads.json", role.name())),
+            )?)?;
+            assert_eq!(observed, saved);
+            let mut altered = observed;
+            altered.swap(0, 1);
+            assert!(ui_qualification::verify_read_order(role, &altered).is_err());
+        }
+        let bodies = plan
+            .pages
+            .iter()
+            .map(|page| page.assemble(|_, object| fs::read(fragments.join(hex(&object)))))
+            .collect::<io::Result<Vec<_>>>()?;
+        plan.page_proof(bodies.iter().cloned())?;
+        let proof_pages = plan.pages.iter().enumerate().map(|(i, page)| {
+            let positions = page.positions.iter().enumerate().map(|(position, used)| json!({
+                "position": position,
+                "object": used.object,
+                "role": used.role,
+            })).collect::<Vec<_>>();
+            json!({"i": i, "source_index": page.source_index, "row": page.row,
+                   "row_digest": page.digest, "bytes": positions.len() * LEN, "positions": positions})
+        }).collect::<Vec<_>>();
+        // Isolated binding fixture. These are not process or signature observations.
+        let proof = json!({"broker": true, "selection": mode, "pages": proof_pages,
+                           "generation": "7", "route": "ab".repeat(32)});
+        let bind = cuda_bind_bytes(&proof)?;
+        verify_cuda_bind(&bind, &bodies)?;
+        let mut wrong: Value = serde_json::from_slice(&bind)?;
+        wrong["pages"][0]["source_index"] = json!(0);
+        assert!(verify_cuda_bind(&serde_json::to_vec(&wrong)?, &bodies).is_err());
+        let mut reordered = proof;
+        reordered["pages"].as_array_mut().unwrap().swap(0, 1);
+        assert!(cuda_bind_bytes(&reordered).is_err());
+        let mut changed = bodies;
+        changed[0][0] ^= 1;
+        let mut rebound: Value = serde_json::from_slice(&bind)?;
+        rebound["pages"][0]["digest"] = json!(hex(&hash(&changed[0])));
+        assert!(verify_cuda_bind(&serde_json::to_vec(&rebound)?, &changed).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Pure preflight of the separately registered Dioxus qualification.
 use crate::{
-    LEN, bad,
+    LEN, bad, campaign,
     campaign_readiness::PROTOCOL_DOCUMENT,
     check, hash, hex, parse_id, planned_wire_window, short_campaign,
     short_pages::{FROZEN_ROWS, Role, Selection},
@@ -11,10 +11,16 @@ use std::{collections::BTreeMap, io};
 
 pub const REGISTERED_ADDENDUM: &str =
     "d5c5ab3718fd763364d80491ca00268338b3c91638f69373a356d273b1a58a2a";
+pub const MODE: &str = "score-ui-qualification-v1";
+pub const CATALOG_FILE: &str = "ui-catalog.json";
 pub const SUBSET: &str = "db193f69e715f528569ea8ae4026a53b7e5e96a9b68ecea4386a8ff70d8cc878";
 pub const SCOPED_CATALOG: &str = "27af7a1e1bbc8f3eb97b3e4d496eb0343f23bb387a9ab8240949e64a5a0d3a62";
 const FIRST_UNQUALIFIED_ROW: usize = 4;
-const COUNT: usize = 32;
+pub(crate) const INDICES: [usize; 32] = [
+    7, 8, 12, 14, 15, 19, 20, 22, 23, 24, 25, 26, 27, 29, 30, 31, 34, 38, 39, 40, 41, 43, 45, 49,
+    51, 52, 53, 54, 56, 57, 59, 60,
+];
+pub(crate) const COUNT: usize = INDICES.len();
 const GRID_US: u64 = 250_000;
 const CAP_PERCENT: u64 = 25;
 
@@ -75,7 +81,7 @@ pub struct PreparedInputs {
     pub ordered_reads: BTreeMap<Role, Vec<String>>,
 }
 
-pub fn pinned_reads(role: Role) -> (usize, &'static str) {
+fn pinned_reads(role: Role) -> (usize, &'static str) {
     match role {
         Role::Msi => (
             113,
@@ -94,6 +100,11 @@ pub fn pinned_reads(role: Role) -> (usize, &'static str) {
             "004ce85b2246224f81dd7f274a444b3572014d837ca3f7c241cf3613853a5470",
         ),
     }
+}
+
+pub(crate) fn verify_read_order(role: Role, reads: &[String]) -> io::Result<()> {
+    let (count, expected) = pinned_reads(role);
+    check(reads.len() == count && hash(&serde_json::to_vec(reads)?) == parse_id(expected)?)
 }
 
 pub fn prepare(
@@ -142,13 +153,12 @@ pub fn prepare(
             }
         }
     }
-    check(indices.len() == COUNT && indices == registration.indices_zero_based)?;
+    check(indices == INDICES && indices == registration.indices_zero_based)?;
     let selected = indices.iter().map(|&i| &source[i]).collect::<Vec<_>>();
     let encoded_rows = serde_json::to_vec(&selected)?;
     let subset_sha256 = hex(&hash(&encoded_rows));
     check(subset_sha256 == registration.subset_sha256 && subset_sha256 == SUBSET)?;
-    let plan = Selection::ScoreFour.authorize(frozen, frozen, bank, Some(catalog))?;
-    let frozen_catalog = crate::campaign::catalog(catalog)?;
+    let frozen_catalog = campaign::catalog(catalog)?;
     let page_identities: Vec<_> = indices
         .iter()
         .map(|&ordinal| &frozen_catalog[ordinal])
@@ -158,24 +168,28 @@ pub fn prepare(
     scoped_catalog.push(b'\n');
     let subset_catalog_sha256 = hex(&hash(&scoped_catalog));
     check(subset_catalog_sha256 == SCOPED_CATALOG)?;
+    let plan = Selection::ScoreUiQualificationV1.authorize(
+        frozen,
+        &encoded_rows,
+        bank,
+        Some(&scoped_catalog),
+    )?;
     let mut positions = BTreeMap::<Role, usize>::new();
-    let mut ordered_reads: BTreeMap<Role, Vec<String>> = Role::ALL
-        .into_iter()
-        .map(|role| (role, Vec::new()))
-        .collect();
-    for ordinal in indices {
-        let page = plan.pages.get(ordinal).ok_or_else(bad)?;
+    for page in &plan.pages {
         page.assemble(|_, object| read_fragment(&hex(&object)))?;
         for entry in &page.positions {
             *positions.entry(entry.role).or_default() += 1;
         }
-        for role in Role::ALL {
-            ordered_reads
-                .get_mut(&role)
-                .ok_or_else(bad)?
-                .extend(page.ordered_reads(role).into_iter().map(str::to_owned));
-        }
     }
+    let ordered_reads = Role::ALL
+        .into_iter()
+        .map(|role| {
+            Ok((
+                role,
+                campaign::schedule(&plan, role, campaign::Cache::Cold)?.fetch,
+            ))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
     check(positions == registration.workload.positions_per_role)?;
     let cold_reads: BTreeMap<_, _> = ordered_reads
         .iter()
@@ -189,12 +203,7 @@ pub fn prepare(
     )?;
     let ordered_reads_sha256 = ordered_reads
         .iter()
-        .map(|(&role, reads)| {
-            let actual = hex(&hash(&serde_json::to_vec(reads)?));
-            let (count, expected) = pinned_reads(role);
-            check(reads.len() == count && actual == expected)?;
-            Ok((role, actual))
-        })
+        .map(|(&role, reads)| Ok((role, hex(&hash(&serde_json::to_vec(reads)?)))))
         .collect::<io::Result<_>>()?;
     let reserved_wire_bounds = cold_reads
         .iter()

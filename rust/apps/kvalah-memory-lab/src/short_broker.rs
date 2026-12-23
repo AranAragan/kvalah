@@ -182,6 +182,7 @@ pub(crate) fn assemble_short() -> io::Result<()> {
     let started = Instant::now();
     let raw = read_limited(Path::new("short-broker.json"), CAMPAIGN_PROOF_LIMIT)?;
     let request: BrokerRequest = serde_json::from_slice(&raw)?;
+    check(request.selection != Selection::ScoreUiQualificationV1)?;
     let capacity = request
         .campaign_cache
         .map_or(0, |cache| u32::from(u16::from(cache)));

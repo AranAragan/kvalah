@@ -863,7 +863,10 @@ fn stage_ui_inputs(
         Ok(())
     };
     record("rows.json", &prepared.inputs.rows)?;
-    record("ui-catalog.json", &prepared.inputs.scoped_catalog)?;
+    record(
+        kvalah_memory_lab::ui_qualification::CATALOG_FILE,
+        &prepared.inputs.scoped_catalog,
+    )?;
     for (&role, reads) in &prepared.inputs.ordered_reads {
         record(
             &format!("{}-reads.json", role.name()),
