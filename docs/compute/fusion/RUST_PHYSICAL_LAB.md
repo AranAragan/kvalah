@@ -65,6 +65,12 @@ externally identified job and leaves the primary files untouched.
 cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- <evidence-dir> <commit> <Linux|macOS|Windows>
 ~~~
 
+The `queued-rust-package` policy binds the required ARM64 package hash
+step to its Rust command and both artifact uploads. The command verifies the
+matching DMG and ZIP against the existing checksum receipt and emits the
+same source manifest with the checkout, tree and Cargo.lock digest.
+The existing package build, extracted launch and updater smoke remain required.
+
 The native local controller starts with the existing OpenSSH identity from
 private MacLab settings. Inspection only collects the machine and original
 checkout state, with its own timeout and immutable local output. A successful

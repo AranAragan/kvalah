@@ -35,7 +35,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
           rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology"
-          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-offload "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-package "$GITHUB_WORKSPACE"
       - name: Syntax check (node --check)
         run: npm run check
       - name: Tests
@@ -98,19 +98,15 @@ jobs:
         run: node scripts/mac-update-smoke.mjs release
       - name: Write macOS package hashes
         run: |
-          cat release/*-mac-arm64.verified.sha256 > release/macos-arm64-SHA256SUMS.txt
-          (cd release && shasum -a 256 -c macos-arm64-SHA256SUMS.txt)
-          node --input-type=module <<'NODE'
-          import { execFileSync } from 'node:child_process';
-          import { createHash } from 'node:crypto';
-          import { readFileSync, writeFileSync } from 'node:fs';
-          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
-          writeFileSync('release/macos-arm64-source.json', JSON.stringify({
-            source: git('rev-parse', 'HEAD'),
-            tree: git('rev-parse', 'HEAD^{tree}'),
-            cargo_lock_sha256: createHash('sha256').update(readFileSync('rust/Cargo.lock')).digest('hex'),
-          }) + '\n');
-          NODE
+          set -euo pipefail
+          sums=(release/*-mac-arm64.verified.sha256)
+          test "${#sums[@]}" = 1
+          test -f "${sums[0]}"
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example macos_package_provenance -- \
+            release "${sums[0]}" rust/Cargo.lock "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \
+            > release/macos-arm64-source.json
+          cp "${sums[0]}" release/macos-arm64-SHA256SUMS.txt
       - name: Upload ARM64 test packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

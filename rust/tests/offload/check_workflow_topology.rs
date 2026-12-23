@@ -7,7 +7,7 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [policy, root] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected legacy, queued, queued-rust-parity or queued-rust-offload, then the checkout directory",
+            "expected a topology version and the checkout directory",
         ));
     };
     let policy = match policy.to_str() {
@@ -15,6 +15,7 @@ fn main() -> io::Result<()> {
         Some("queued") => ci_topology::QueuePolicy::TwoQueues,
         Some("queued-rust-parity") => ci_topology::QueuePolicy::QueuedRustParity,
         Some("queued-rust-offload") => ci_topology::QueuePolicy::QueuedRustOffload,
+        Some("queued-rust-package") => ci_topology::QueuePolicy::QueuedRustPackage,
         _ => return Err(io::Error::other("unrecognized topology policy")),
     };
     let counts = ci_topology::verify(Path::new(root), policy)?;

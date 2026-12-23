@@ -12,12 +12,13 @@ const NATIVE: &str = ".github/workflows/rust01.yml";
 const OFFLOAD: &str = ".github/workflows/offload-native.yml";
 const WORKSPACE: &str = ".github/workflows/workspace-cutover.yml";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QueuePolicy {
     Legacy,
     TwoQueues,
     QueuedRustParity,
     QueuedRustOffload,
+    QueuedRustPackage,
 }
 
 #[derive(Clone, Copy)]
@@ -278,12 +279,10 @@ fn check_workflow_group(header: &[&str], file: &str, policy: QueuePolicy) -> io:
             "${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}",
             "${{ !(github.event_name != 'push') }}",
         ),
-        QueuePolicy::TwoQueues | QueuePolicy::QueuedRustParity | QueuePolicy::QueuedRustOffload => {
-            (
-                "${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}",
-                "${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}",
-            )
-        }
+        _ => (
+            "${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}",
+            "${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}",
+        ),
     };
     let expected = format!("{namespace}-{reference}");
     let gates = section(header, 0, "concurrency")?;
@@ -410,27 +409,35 @@ fn check_offload_triggers(header: &[&str], content: &str) -> io::Result<()> {
     )
 }
 
-fn check_offload_step<'a>(lines: &'a [&'a str], name: &str) -> io::Result<&'a [&'a str]> {
+fn named_step<'a>(lines: &'a [&'a str], name: &str) -> io::Result<&'a [&'a str]> {
     let label = format!("      - name: {name}");
     let mut matching = lines.iter().enumerate().filter(|(_, line)| **line == label);
     let (start, _) = matching
         .next()
-        .ok_or_else(|| invalid(format!("Offload step is missing: {name}")))?;
-    require(matching.next().is_none(), "ambiguous Offload step")?;
+        .ok_or_else(|| invalid(format!("workflow step is missing: {name}")))?;
+    require(matching.next().is_none(), "ambiguous workflow step")?;
     let rest = &lines[start + 1..];
     let end = rest
         .iter()
         .position(|line| line.starts_with("      - "))
         .unwrap_or(rest.len());
-    let step = &rest[..end];
+    Ok(&rest[..end])
+}
+
+fn required_script<'a>(lines: &'a [&'a str], name: &str) -> io::Result<Vec<&'a str>> {
+    let step = named_step(lines, name)?;
     require(
         scalar(step, 8, "if")?.is_none()
             && scalar(step, 8, "continue-on-error")?.is_none()
             && scalar(step, 8, "shell")?.is_none()
             && scalar(step, 8, "run")? == Some("|"),
-        "Offload can skip its native proof",
+        "workflow can skip its native proof",
     )?;
-    Ok(step)
+    Ok(step
+        .iter()
+        .filter_map(|line| line.strip_prefix("          "))
+        .map(str::trim)
+        .collect())
 }
 
 fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
@@ -438,8 +445,8 @@ fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
         scalar(lines, 4, "if")?.is_none() && scalar(lines, 4, "continue-on-error")?.is_none(),
         "Offload job can skip its native proof",
     )?;
-    let install = check_offload_step(lines, "Install test oracle and pinned tools")?;
-    let contracts = check_offload_step(lines, "Native Desktop Offload contracts and shared IPC")?;
+    let install = required_script(lines, "Install test oracle and pinned tools")?;
+    let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
     for (step, expected) in [
         (
             install,
@@ -474,13 +481,8 @@ fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
             ][..],
         ),
     ] {
-        let commands = step
-            .iter()
-            .filter_map(|line| line.strip_prefix("          "))
-            .map(str::trim)
-            .collect::<Vec<_>>();
         require(
-            commands == expected,
+            step == expected,
             "mandatory Offload command sequence differs",
         )?;
     }
@@ -491,6 +493,50 @@ fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
     )
 }
 
+fn check_mac_package(lines: &[&str]) -> io::Result<()> {
+    let script = required_script(lines, "Write macOS package hashes")?;
+    require(
+        script
+            == [
+                "set -euo pipefail",
+                "sums=(release/*-mac-arm64.verified.sha256)",
+                r#"test "${#sums[@]}" = 1"#,
+                r#"test -f "${sums[0]}""#,
+                "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
+                r"cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example macos_package_provenance -- \",
+                r#"release "${sums[0]}" rust/Cargo.lock "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" \"#,
+                "> release/macos-arm64-source.json",
+                r#"cp "${sums[0]}" release/macos-arm64-SHA256SUMS.txt"#,
+            ],
+        "macOS package hashes require exact Rust provenance verification",
+    )?;
+    for name in [
+        "Upload ARM64 test packages",
+        "Upload ARM64 package verification evidence",
+    ] {
+        let upload = named_step(lines, name)?;
+        require(
+            scalar(upload, 8, "if")?.is_none()
+                && scalar(upload, 8, "continue-on-error")?.is_none()
+                && upload
+                    .iter()
+                    .any(|line| line.starts_with("        uses: actions/upload-artifact@"))
+                && upload.contains(&"          if-no-files-found: error")
+                && upload.contains(&"            release/macos-arm64-SHA256SUMS.txt")
+                && upload.contains(&"            release/macos-arm64-source.json"),
+            "macOS package provenance artifacts are incomplete",
+        )?;
+        if name == "Upload ARM64 test packages" {
+            require(
+                upload.contains(&"            release/*-mac-arm64.zip")
+                    && upload.contains(&"            release/*-mac-arm64.dmg"),
+                "macOS ZIP or DMG artifact is missing",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -499,7 +545,7 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         .ok_or_else(|| invalid("missing workflow jobs"))?;
     let header = &lines[..jobs_start];
     check_triggers(header)?;
-    if policy == QueuePolicy::QueuedRustOffload && file == OFFLOAD {
+    if policy >= QueuePolicy::QueuedRustOffload && file == OFFLOAD {
         check_offload_triggers(header, content)?;
     }
     check_workflow_group(header, file, policy)?;
@@ -523,16 +569,14 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         let body = section(jobs, 2, job)?;
         check_queue(policy, file, job, body)?;
         check_checkout(body, file)?;
-        if matches!(
-            policy,
-            QueuePolicy::QueuedRustParity | QueuePolicy::QueuedRustOffload
-        ) && file == CI
-            && job == "mlx-parity"
-        {
+        if policy >= QueuePolicy::QueuedRustParity && file == CI && job == "mlx-parity" {
             check_mlx_parity(body)?;
         }
-        if policy == QueuePolicy::QueuedRustOffload && file == OFFLOAD && job == "offload" {
+        if policy >= QueuePolicy::QueuedRustOffload && file == OFFLOAD && job == "offload" {
             check_offload_proof(body)?;
+        }
+        if policy >= QueuePolicy::QueuedRustPackage && file == CI && job == "mac-update" {
+            check_mac_package(body)?;
         }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
@@ -589,7 +633,7 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
     Ok(labels.len())
 }
 
-/// Both policies require the same checkout, names, runtimes and job count.
+/// All policies require the same checkout, names, runtimes and job count.
 /// This reads workflow files only and cannot grant acceptance.
 pub fn verify(root: &Path, policy: QueuePolicy) -> io::Result<BTreeMap<&'static str, usize>> {
     for directory in [".github/workflows", "offload/.github/workflows"] {
@@ -690,6 +734,29 @@ mod tests {
     const CI_SOURCE: &str = include_str!("../../../../.github/workflows/ci.yml");
     const NATIVE_SOURCE: &str = include_str!("../../../../.github/workflows/rust01.yml");
     const OFFLOAD_SOURCE: &str = include_str!("../../../../.github/workflows/offload-native.yml");
+
+    #[test]
+    fn arm64_packaging_requires_the_native_verdict_and_both_artifacts() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(CI, CI_SOURCE, QueuePolicy::QueuedRustPackage)?,
+            6
+        );
+        let packages = "      - name: Upload ARM64 test packages";
+        for weakened in [
+            CI_SOURCE.replace("--example macos_package_provenance", "--example unchecked"),
+            CI_SOURCE.replace("rust/Cargo.lock", "rust/ui/Cargo.lock"),
+            CI_SOURCE.replacen("            release/*-mac-arm64.dmg", "", 1),
+            CI_SOURCE.replace(
+                packages,
+                &format!("{packages}\n        if: runner.os != 'macOS'"),
+            ),
+            CI_SOURCE.replacen("            release/macos-arm64-source.json", "", 1),
+        ] {
+            assert_ne!(CI_SOURCE, weakened);
+            assert!(verify_workflow(CI, &weakened, QueuePolicy::QueuedRustPackage).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
