@@ -78,6 +78,16 @@ the single terminal commit and the absence of another optimizer invocation.
 The existing mock driver and independent FedAvg comparison keep producing
 their original evidence.
 
+An offline Rust command reviews the Hosted macOS CPU RPC transcript. Provide
+the seven raw files from the official artifact and a separately anchored JSON
+list of `{ "name": ..., "sha256": ... }` entries. The review checks the
+candidate, toolchain evidence, CPU-only configuration, both peers and the
+recorded terminal receipt. It retains the Hosted loopback test scope.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example review_macos_cpu_rpc -- <primary-dir> <member-digests.json> <commit> <tree> <lockfile-sha256> <hosted-run-id>
+~~~
+
 The native local controller starts with the existing OpenSSH identity from
 private MacLab settings. Inspection only collects the machine and original
 checkout state, with its own timeout and immutable local output. A successful
