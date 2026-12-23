@@ -163,6 +163,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-replay-warm-evidence" {
+        return memory_evidence::replay_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-verify-android-wire" {
         return memory_evidence::wire_cli(args);
     }

@@ -24,6 +24,12 @@ if (process.argv[2] === "--memory-short-result") {
   process.exit(0);
 }
 if (process.argv[2] !== "--memory-short-run") process.exit(2);
+if (input.refuseBeforeFrames) {
+  require("node:fs").writeSync(2,JSON.stringify({event:"mt013-failure",
+    code:"gpu_sample_deadline",phase:"gpu_observation",role:"msi",generation:input.generation,
+    pid:process.pid,sequence:0,mono_ns:"10"})+"\\n");
+  process.exit(3);
+}
 const {publicKey, privateKey} = generateKeyPairSync("ed25519");
 const key = publicKey.export({format:"der", type:"spki"}).subarray(-32).toString("base64");
 writeFileSync(join(__dirname, "consumed"), input.generation, {flag:"wx"});
@@ -89,7 +95,8 @@ function trial(t, {order = [0, 1, 2], ...options} = {}) {
     "short-pages.json":JSON.stringify({broker:true,generation:options.proofGeneration??generation,
       selection:options.proofMode??mode,pages}),
     "fixture.json":JSON.stringify({generation,format,rows,mode,badSignatureAt:options.badSignatureAt,badStartup:options.badStartup,
-      badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof,dropAcceptance:options.dropAcceptance}),
+      badSessionAt:options.badSessionAt,infiniteAt:options.infiniteAt,eof:options.eof,
+      dropAcceptance:options.dropAcceptance,refuseBeforeFrames:options.refuseBeforeFrames}),
   })) writeFileSync(join(profile,name),value);
   const invoke = () => spawnSync(process.execPath,[frames,process.execPath,profile,binary,sha(config),routePin],{
     encoding:"utf8",timeout:15000,windowsHide:true,
@@ -155,3 +162,28 @@ for(const [label,options,reason] of [
     assert.match(native.stderr,reason);
   });
 }
+
+
+test("a native refusal before frames preserves primary diagnostics and independent terminal facts",t=>{
+  const {native,profile}=trial(t,{refuseBeforeFrames:true});
+  assert.notEqual(native.status,0);
+  assert.match(native.stderr,/native process exited before acceptance/);
+  const raw=readFileSync(join(profile,"diagnostic.log"));
+  assert.equal(JSON.parse(raw).code,"gpu_sample_deadline");
+  let previous=null;
+  const rows=readFileSync(join(profile,"frames.ndjson"),"utf8").trimEnd().split("\n").map((line,at)=>{
+    const row=JSON.parse(line);
+    const {record_sha256,...payload}=row;
+    assert.equal(payload.journal_seq,at);
+    assert.equal(payload.previous_sha256,previous);
+    assert.equal(record_sha256,sha(JSON.stringify(payload)));
+    previous=record_sha256;
+    return row;
+  });
+  const captured=rows.find(row=>row.state==="native-diagnostics-closed");
+  assert.equal(captured.sha256,sha(raw));
+  assert.equal(captured.capture_complete,true);
+  assert.equal(rows.find(row=>row.state==="native-process-terminal").native.code,3);
+  assert.equal(rows.find(row=>row.state==="first-failure").error.code,"native_nonzero_exit");
+  assert.equal(rows.some(row=>row.state==="closed"||row.state==="native-markers"),false);
+});

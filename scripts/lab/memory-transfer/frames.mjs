@@ -11,7 +11,9 @@ import {createInterface} from "node:readline";
 import {promisify} from "node:util";
 
 const hash=b=>createHash("sha256").update(b).digest("hex");
-const check=(ok, reason)=>{if(!ok) throw Error(reason)};
+function check(ok, reason, code = "frame_validation") {
+  if (!ok) throw Object.assign(new Error(reason), {observationCode:code});
+}
 const [exe,profile,approved,recipe]=process.argv.slice(2);
 check(isAbsolute(exe)&&isAbsolute(profile)&&hash(readFileSync(exe))===approved,"binary pin");
 const file=join(profile,"memory.json");
@@ -27,7 +29,8 @@ check(!existsSync(join(profile,"revoked")),"already used");
 async function acceptedShort(expectedGeneration) {
   const {stdout} = await promisify(execFile)(exe,[profile,campaign?"--memory-campaign-result":"--memory-short-result"],
     {windowsHide:true,timeout:campaign?12000:5000,maxBuffer:8192}).catch(()=>{
-    throw Error("native short result is unconfirmed");
+    throw Object.assign(new Error("native short result is unconfirmed"),
+      {observationCode:"acceptance_receipt_unconfirmed"});
   });
   const accepted = JSON.parse(stdout);
   assertAcceptedShort(accepted,expectedGeneration,n,mode);
@@ -45,11 +48,22 @@ if(protectedRun){
 check(!existsSync(join(profile,"consumed")),"already used");
 const keyPrefix=Buffer.from("302a300506032b6570032100","hex");
 const fd=openSync(join(profile,"frames.ndjson"),"wx");
-const journal=value=>{
-  writeSync(fd,JSON.stringify({mono_ns:process.hrtime.bigint().toString(),...value})+"\n");
-  fsyncSync(fd);
-};
 const errors=openSync(join(profile,"diagnostic.log"),"wx");
+let journalSeq = 0;
+let prior = null;
+const journal=value=>{
+  const record=JSON.stringify({journal_seq:journalSeq,previous_sha256:prior,
+    mono_ns:process.hrtime.bigint().toString(),...value});
+  prior=hash(record);
+  writeSync(fd,record.slice(0,-1)+',"record_sha256":"'+prior+'"}\n');
+  fsyncSync(fd);
+  journalSeq+=1;
+};
+const diagnosticLimit=8*1024*1024;
+let diagnosticBytes=0;
+const diagnosticHash=createHash("sha256");
+let captureError;
+let diagnosticClosed = false;
 let broker, child, done, request, row, session, pk, terminal, primaryError;
 let shortProof, shortGeneration;
 let shortRows = 0;
@@ -58,7 +72,25 @@ let phase = "checking-authority";
 let verifiedTerminal = false;
 const expected = mode === "extract" ? 34 : mode === "fit" ? 49 : n + 1;
 const started = process.hrtime.bigint();
-journal({schema:2,start:Date.now(),approved,recipe,mode,n});
+const errorRecord = error => ({
+  code:typeof error.observationCode==="string" ? error.observationCode : "process_or_control_failure",
+  reason:String(error.message).slice(0,512),
+});
+function diagnosticTerminal() {
+  if (diagnosticClosed) return;
+  fsyncSync(errors);
+  diagnosticClosed=true;
+  journal({state:"native-diagnostics-closed",bytes:diagnosticBytes,sha256:diagnosticHash.digest("hex"),
+    capture_complete:!captureError});
+}
+function generationMarker(file) {
+  if (!existsSync(join(profile,file))) return null;
+  const text=readFileSync(join(profile,file),"utf8");
+  check(/^[1-9][0-9]{0,19}$/.test(text) && BigInt(text) <= 18446744073709551615n,
+    "invalid native generation marker", "generation_mismatch");
+  return text;
+}
+journal({schema:3,start:Date.now(),approved,recipe,route_pin:routePin??null,mode,n});
 try {
   let campaignGrant;
   phase = "checking-launch";
@@ -81,14 +113,33 @@ try {
   campaignGrant?.validate();
   phase = "starting-native";
   child = spawn(exe,[profile,campaign?"--memory-campaign-run":protectedShort?"--memory-short-run":"--memory-run"],
-    {stdio:["pipe","pipe",errors],windowsHide:true,shell:false});
+    {stdio:["pipe","pipe","pipe"],windowsHide:true,shell:false});
   done = new Promise(resolve => {
-    let spawnFailed = false;
-    child.once("error", () => { spawnFailed = true; });
-    child.once("close", (code, signal) => resolve({code,signal,spawnFailed}));
+    let spawnError = null;
+    child.once("error", error => { spawnError = error.code??"spawn_failed"; });
+    child.once("close", (code, signal) => resolve({code,signal,spawnFailed:spawnError!==null,spawnError}));
   });
   child.stdin.on("error", () => {});
-  journal({state:"native-launch",pid:child.pid ?? null});
+  function captureFailed(error) {
+    if (captureError) return;
+    captureError=Object.assign(new Error("native diagnostic capture failed", {cause:error}),
+      {observationCode:"diagnostic_capture_failed"});
+    child.stdin.destroy();
+  }
+  child.stderr.on("data", chunk => {
+    if (captureError) return;
+    try {
+      check(diagnosticBytes+chunk.length<=diagnosticLimit,"native diagnostics exceed capture limit");
+      const bytes=writeSync(errors,chunk);
+      check(bytes===chunk.length,"partial native diagnostic write");
+      diagnosticHash.update(chunk);
+      diagnosticBytes+=bytes;
+    } catch (error) {
+      captureFailed(error);
+    }
+  });
+  child.stderr.on("error",captureFailed);
+  journal({state:"native-launch",pid:child.pid ?? null,generation:campaignGrant?.generation??null});
   phase = "receiving-frames";
   const stream=createInterface({input:child.stdout,crlfDelay:Infinity});
   for await (const line of stream){
@@ -140,12 +191,23 @@ try {
   }
   phase = "validating-terminal";
   const native = await done;
-  check(native.code===0 && native.signal===null && !native.spawnFailed &&
-    terminal?.frozen===true && existsSync(join(profile,"terminal")),"unconfirmed");
-  check(readFileSync(join(profile,"terminal")).equals(readFileSync(join(profile,"consumed"))),"generation");
+  diagnosticTerminal();
+  journal({state:"native-process-terminal",native,generation:shortGeneration??null,
+    received_frame_count:seq,signed_terminal_received:!!terminal});
+  if (captureError) throw captureError;
+  check(!native.spawnFailed, "native process did not start", "native_spawn_failed");
+  check(native.signal===null, "native process terminated by signal", "native_signal_exit");
+  check(native.code===0, "native process exited before acceptance", "native_nonzero_exit");
+  check(terminal?.frozen===true, "signed terminal frame unconfirmed", "terminal_frame_missing");
+  const consumeGeneration=generationMarker("consumed");
+  const terminalGeneration=generationMarker("terminal");
+  journal({state:"native-markers",consumed_generation:consumeGeneration,terminal_generation:terminalGeneration});
+  check(terminalGeneration!==null, "native terminal marker unconfirmed", "terminal_marker_missing");
+  check(terminalGeneration===consumeGeneration, "terminal generation mismatch", "generation_mismatch");
   let accepted;
   if(protectedRun){
-    check(readFileSync(join(profile,"terminal"),"utf8")===shortGeneration,"short terminal generation");
+    check(terminalGeneration===shortGeneration, "short terminal generation mismatch", "generation_mismatch");
+    phase="verifying-accepted-receipt";
     accepted=await acceptedShort(shortGeneration);
   }
   verifiedTerminal = true;
@@ -156,10 +218,15 @@ try {
   console.log(JSON.stringify({approved,recipe,mode,seq,session,status:native.code,elapsed,accepted:accepted?.sha256}));
 } catch(err) {
   primaryError = err;
-  // The Desktop supervisor retains responsibility for draining and settlement.
+  // The Desktop supervisor retains responsibility for Stop, Job drain and settlement.
+  // Losing the control pipe is a cancellation request, never proof of cleanup.
   child?.stdin.destroy();
   try {
+    journal({state:"first-failure",phase,seq,pid:child?.pid??null,generation:shortGeneration??null,
+      error:errorRecord(err)});
+    if (child) journal({state:"control-pipe-closed",phase,pid:child.pid??null});
     const native = done ? await done : null;
+    diagnosticTerminal();
     journal({state:"reconcile",phase,seq,exit:native?.code ?? null,native,verifiedTerminal});
   } catch (journalError) {
     primaryError = new AggregateError([err, journalError], "attempt and journal failed");
@@ -168,8 +235,13 @@ try {
   throw err;
 } finally {
   try {
-    if (broker) await broker.stop();
+    if (broker) {
+      journal({state:"peer-cleanup-requested"});
+      await broker.stop();
+      journal({state:"peer-cleanup-returned"});
+    }
   } catch (cleanup) {
+    try { journal({state:"peer-cleanup-failed",error:errorRecord(cleanup)}); } catch {}
     if (primaryError) throw new AggregateError([primaryError, cleanup], "attempt and peer cleanup failed");
     throw cleanup;
   } finally {

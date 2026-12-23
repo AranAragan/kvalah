@@ -3,6 +3,7 @@
 #[cfg(target_os = "android")]
 mod android_campaign;
 pub mod android_wire;
+pub mod attempt_evidence;
 pub mod campaign;
 pub mod campaign_evidence;
 pub mod campaign_pairs;

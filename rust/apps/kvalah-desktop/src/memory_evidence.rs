@@ -434,6 +434,37 @@ pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<
     Ok(())
 }
 
+pub(crate) fn replay_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    use kvalah_memory_lab::attempt_evidence::{ArchivedAttempt, replay};
+    let Some(attempt) = args.next() else {
+        return Err(io::Error::other(
+            "expected an archived warm attempt directory",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other("unexpected archived attempt argument"));
+    }
+    let attempt = Directory::open(Path::new(&attempt)).map_err(io::Error::other)?;
+    let read = |name, interval| attempt.read(name, interval).map_err(io::Error::other);
+    let execution = read("EXECUTION.json", 1 << 20)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "archived terminal record missing")
+    })?;
+    let launcher = read("EXECUTION-STARTED.json", 4096)?;
+    let frames = read("profile-frames.ndjson", DOCUMENT_LIMIT)?;
+    let diagnostic = read("profile-diagnostic.log", DOCUMENT_LIMIT)?;
+    let accepted = read("accepted-primary.json", 512 << 10)?;
+    let report = replay(ArchivedAttempt {
+        execution: &execution,
+        launcher_marker: launcher.as_deref(),
+        frames: frames.as_deref(),
+        diagnostic: diagnostic.as_deref(),
+        accepted: accepted.as_deref(),
+    })?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::string_map;
