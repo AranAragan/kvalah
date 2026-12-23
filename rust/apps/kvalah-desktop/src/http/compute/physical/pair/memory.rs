@@ -736,6 +736,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             // Peers may already have opened. Do not wait out new debt or keep
             // those sessions alive while the host is unable to admit compute.
             require_clear_duty(authority)?;
+            if protected {
+                monitor.initialize_nvml_before_owner()?;
+            }
             if transfer_only {
                 monitor.cache_gate(lab::LabRole::Preflight)?;
             } else {

@@ -99,6 +99,16 @@ pub struct Transcript {
     tls: [u64; 2],
 }
 
+impl Transcript {
+    pub fn direction(&self) -> Direction {
+        Direction {
+            reads: self.reads.len(),
+            tls_rx: self.tls[0],
+            tls_tx: self.tls[1],
+        }
+    }
+}
+
 pub fn verify_transcript(
     raw: &[u8],
     pin: &str,
@@ -512,14 +522,7 @@ pub fn verify_application(
                     && count(&operation["settled"]) == Some(charged),
                 "settlement differs from signed transport",
             )?;
-            Ok((
-                role,
-                Direction {
-                    reads: transcript.reads.len(),
-                    tls_rx: transcript.tls[0],
-                    tls_tx: transcript.tls[1],
-                },
-            ))
+            Ok((role, transcript.direction()))
         })
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     let timeline: Value = serde_json::from_slice(&check_pinned(

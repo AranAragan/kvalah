@@ -71,10 +71,17 @@ struct PrimaryTraffic {
 }
 
 #[derive(Serialize)]
+struct ProviderCheck {
+    checked_sha256: Option<String>,
+    error: Option<String>,
+    observed: Option<Direction>,
+}
+
+#[derive(Serialize)]
 struct InspectionOutput {
     documents: Inspection,
     unreadable: BTreeMap<String, String>,
-    transcripts: BTreeMap<String, String>,
+    transcripts: BTreeMap<Role, ProviderCheck>,
     index_sha256: Option<String>,
     index_valid: bool,
     approval: Approval,
@@ -116,12 +123,6 @@ fn verify_approval(
     index: Option<&str>,
     verifier_pin: Option<&str>,
 ) -> Approval {
-    let Some(index) = index else {
-        return Approval {
-            verified: false,
-            reason: "no matching evidence index",
-        };
-    };
     let leaf = match authority.read("mt013-evidence-verifier.der", 2048) {
         Ok(Some(leaf)) => leaf,
         Ok(None) => {
@@ -143,6 +144,12 @@ fn verify_approval(
             reason: "missing or different independent verifier pin",
         };
     }
+    let Some(index) = index else {
+        return Approval {
+            verified: false,
+            reason: "no matching evidence index",
+        };
+    };
     let document = match authority.read(&format!("mt013-evidence-approval-{index}.json"), 8192) {
         Ok(Some(document)) => document,
         Ok(None) => {
@@ -182,10 +189,30 @@ fn verify_approval(
     }
 }
 
-fn primary_traffic(
+fn provider_transcript(
     directory: &Directory,
+    role: Role,
+    raw: &[u8],
+    anchors: &Anchors,
+) -> io::Result<traffic_evidence::Transcript> {
+    let name = role.name();
+    let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
+    let pin = anchors
+        .partner_pins
+        .get(name)
+        .ok_or_else(|| unavailable("independent provider pin missing"))?;
+    let bodies = directory.child(name, false).map_err(io::Error::other)?;
+    traffic_evidence::verify_transcript(raw, pin, |digest| {
+        bodies
+            .read(digest, 3072)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| unavailable("received fragment file missing"))
+    })
+}
+
+fn primary_traffic(
     documents: &BTreeMap<String, Vec<u8>>,
-    raw_transcripts: &BTreeMap<String, Vec<u8>>,
+    transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
     anchors: &Anchors,
 ) -> io::Result<BTreeMap<Role, Direction>> {
     let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
@@ -209,33 +236,12 @@ fn primary_traffic(
             "traffic anchors differ from the anchored build",
         ));
     }
-    let transcripts = [Role::Rog, Role::Mac, Role::S21]
-        .into_iter()
-        .map(|role| {
-            let name = role.name();
-            let transcript = raw_transcripts
-                .get(name)
-                .ok_or_else(|| unavailable("signed provider transcript missing"))?;
-            let pin = anchors
-                .partner_pins
-                .get(name)
-                .ok_or_else(|| unavailable("independent provider pin missing"))?;
-            let bodies = directory.child(name, false).map_err(io::Error::other)?;
-            let transcript = traffic_evidence::verify_transcript(transcript, pin, |digest| {
-                bodies
-                    .read(digest, 3072)
-                    .map_err(io::Error::other)?
-                    .ok_or_else(|| unavailable("received fragment file missing"))
-            })?;
-            Ok((role, transcript))
-        })
-        .collect::<io::Result<BTreeMap<_, _>>>()?;
     traffic_evidence::verify_application(
         &traffic,
         &anchors.scope.desktop,
         &anchors.partner_pins,
         anchors_probe,
-        &transcripts,
+        transcripts,
     )
 }
 
@@ -247,7 +253,6 @@ fn inspect(
 ) -> InspectionOutput {
     let mut documents = BTreeMap::new();
     let mut unreadable = BTreeMap::new();
-    let mut transcripts = BTreeMap::new();
     let mut raw_transcripts = BTreeMap::new();
     let mut files = BTreeMap::new();
     for (name, extension) in SOURCES
@@ -263,8 +268,7 @@ fn inspect(
                 if extension == "json" {
                     documents.insert(name.into(), bytes);
                 } else {
-                    transcripts.insert(name.into(), digest);
-                    raw_transcripts.insert(name.into(), bytes);
+                    raw_transcripts.insert(name, (digest, bytes));
                 }
             }
             Ok(None) => (),
@@ -286,7 +290,43 @@ fn inspect(
         .is_some_and(|raw| qualified_index(raw, anchors, &files));
     let approved_index = index_sha256.as_deref().filter(|_| index_valid);
     let approval = verify_approval(authority, anchors, approved_index, verifier_pin);
-    let traffic_primary = match primary_traffic(evidence, &documents, &raw_transcripts, anchors) {
+    let mut checked = BTreeMap::new();
+    let transcripts = [Role::Rog, Role::Mac, Role::S21]
+        .into_iter()
+        .map(|role| {
+            let Some((digest, bytes)) = raw_transcripts.get(role.name()) else {
+                let error = unreadable
+                    .get(&format!("{}.ndjson", role.name()))
+                    .cloned()
+                    .unwrap_or_else(|| "signed provider transcript missing".into());
+                return (
+                    role,
+                    ProviderCheck {
+                        checked_sha256: None,
+                        error: Some(error),
+                        observed: None,
+                    },
+                );
+            };
+            let (error, observed) = match provider_transcript(evidence, role, bytes, anchors) {
+                Ok(transcript) => {
+                    let observed = transcript.direction();
+                    checked.insert(role, transcript);
+                    (None, Some(observed))
+                }
+                Err(error) => (Some(error.to_string()), None),
+            };
+            (
+                role,
+                ProviderCheck {
+                    checked_sha256: Some(digest.clone()),
+                    error,
+                    observed,
+                },
+            )
+        })
+        .collect();
+    let traffic_primary = match primary_traffic(&documents, &checked, anchors) {
         Ok(directions) => PrimaryTraffic {
             verified: true,
             reason: "signed reads, CUDA consumption and settlement verified".into(),

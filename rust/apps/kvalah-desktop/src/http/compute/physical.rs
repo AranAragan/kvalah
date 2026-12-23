@@ -396,6 +396,64 @@ impl Monitor {
             revoked: enrolled.then(|| path.join("revoked")),
         })
     }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    fn initialize_nvml_before_owner(&mut self) -> io::Result<()> {
+        if self.device.is_some() {
+            return Ok(());
+        }
+        let guard = self.memory_guard.as_ref().ok_or_else(invalid)?;
+        let expires = self.memory_deadline.ok_or_else(invalid)?;
+        guard()?;
+        let begin = Instant::now();
+        // Device discovery is preparatory. Keep a separate fresh sensing
+        // interval and never move the permission's absolute deadline.
+        let end = expires
+            .checked_sub(GPU_SENSOR_WINDOW)
+            .ok_or_else(invalid)?
+            .min(begin + GPU_SENSOR_WINDOW * 2);
+        if begin >= end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "insufficient time for NVML preparation",
+            ));
+        }
+
+        let mut stages = Vec::new();
+        let device = NvidiaGpu::open_observed(&self.uuid, &mut |operation, elapsed, ok, status| {
+            if let Some(elapsed) = elapsed {
+                stages.push(json!({
+                    "operation": operation,
+                    "elapsed_us": elapsed.as_micros(),
+                    "ok": ok,
+                    "status": status,
+                }));
+            }
+        });
+        let observed = Instant::now();
+        let current = guard();
+        eprintln!(
+            "{}",
+            json!({
+                "state": "nvml-pre-owner-initialization",
+                "generation": self.memory_generation.map(|value| value.to_string()),
+                "elapsed_ms": observed.duration_since(begin).as_millis(),
+                "guard_after_ms": observed.elapsed().as_millis(),
+                "initialized": device.is_ok(),
+                "late": Instant::now() > end,
+                "stages": stages,
+            })
+        );
+        current?;
+        if Instant::now() > end {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "NVML preparation completed late",
+            ));
+        }
+        self.device = Some(device?);
+        Ok(())
+    }
+
     #[cfg(windows)]
     /// A power transition can invalidate a device handle. Protected scoring
     /// keeps the pinned session and can refresh its utilization through a short-lived client.
