@@ -1,14 +1,16 @@
 //! Native planning and bounded inspection of the already enrolled lab Mac.
+pub(crate) mod review;
+
 use super::read_member;
 use kvalah_memory_lab::{
     ci_evidence::{collection::roster, required_steps},
     ci_topology::MAC_JOBS,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{ffi::OsString, io, path::Path};
+use std::{collections::BTreeMap, ffi::OsString, io, path::Path};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Subject {
     repository: String,
@@ -25,6 +27,52 @@ fn hex_id(value: &str, width: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+impl Subject {
+    fn validate(&self) -> io::Result<()> {
+        if self.repository != "AranAragan/kvalah"
+            || self.pr != 37
+            || !hex_id(&self.commit, 40)
+            || !hex_id(&self.tree, 40)
+            || !hex_id(&self.cargo_lock_sha256, 64)
+        {
+            return Err(io::Error::other("Mac CI candidate scope differs"));
+        }
+        Ok(())
+    }
+}
+
+fn rows(raw: &[u8]) -> io::Result<BTreeMap<&str, &str>> {
+    let mut fields = BTreeMap::new();
+    for row in std::str::from_utf8(raw).map_err(io::Error::other)?.lines() {
+        let (key, value) = row
+            .split_once('=')
+            .ok_or_else(|| io::Error::other("missing field in MacLab observation"))?;
+        if !key
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || value.chars().any(char::is_control)
+            || fields.insert(key, value).is_some()
+        {
+            return Err(io::Error::other(
+                "invalid or duplicate MacLab observation field",
+            ));
+        }
+    }
+    Ok(fields)
+}
+
+fn qualified_architecture(fields: &BTreeMap<&str, &str>) -> bool {
+    fields.get("architecture") == Some(&"arm64")
+        && fields.get("process_architecture") == Some(&"arm64")
+        && fields
+            .get("rosetta")
+            .is_some_and(|status| *status == "0" || status.starts_with("unavailable_exit_"))
+}
+
 pub(crate) fn plan(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let [Some(input), None] = [args.next(), args.next()] else {
         return Err(io::Error::other(
@@ -32,14 +80,7 @@ pub(crate) fn plan(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         ));
     };
     let subject: Subject = serde_json::from_slice(&read_member(Path::new(&input), 8192)?)?;
-    if subject.repository != "AranAragan/kvalah"
-        || subject.pr != 37
-        || !hex_id(&subject.commit, 40)
-        || !hex_id(&subject.tree, 40)
-        || !hex_id(&subject.cargo_lock_sha256, 64)
-    {
-        return Err(io::Error::other("Mac CI candidate scope differs"));
-    }
+    subject.validate()?;
     let mac: Vec<_> = MAC_JOBS
         .iter()
         .map(|job| {
@@ -76,7 +117,6 @@ mod inspect {
     use kvalah_protocol::hash::sha256;
     use kvalah_storage::Directory;
     use std::{
-        collections::BTreeMap,
         fs,
         io::{Read, Write},
         path::{Path, PathBuf},
@@ -204,33 +244,6 @@ mod inspect {
         Ok(raw)
     }
 
-    fn fields(raw: &[u8]) -> io::Result<BTreeMap<String, String>> {
-        let mut fields = BTreeMap::new();
-        for row in std::str::from_utf8(raw).map_err(io::Error::other)?.lines() {
-            let (key, value) = row
-                .split_once('=')
-                .ok_or_else(|| io::Error::other("missing field on MacLab Inspect row"))?;
-            if !atom(key, b"_") || fields.insert(key.to_owned(), value.to_owned()).is_some() {
-                return Err(io::Error::other(
-                    "invalid or duplicate field in MacLab Inspect",
-                ));
-            }
-        }
-        Ok(fields)
-    }
-
-    fn qualified_architecture(fields: &BTreeMap<String, String>) -> bool {
-        fields
-            .get("architecture")
-            .is_some_and(|arch| arch == "arm64")
-            && fields
-                .get("process_architecture")
-                .is_some_and(|arch| arch == "arm64")
-            && fields
-                .get("rosetta")
-                .is_some_and(|status| status == "0" || status.starts_with("unavailable_exit_"))
-    }
-
     fn phase(exit: Option<i32>, expired: bool, raw: &[u8]) -> &'static str {
         let error = String::from_utf8_lossy(raw).to_lowercase();
         if expired {
@@ -319,7 +332,7 @@ mod inspect {
         let phase = phase(exit, expired, &error);
         let observed = if phase == "remote_completed" {
             written?;
-            Some(fields(&raw)?)
+            Some(rows(&raw)?)
         } else {
             None
         };
@@ -361,11 +374,11 @@ mod inspect {
         #[test]
         fn rejects_rosetta_and_duplicate_identity_fields() -> io::Result<()> {
             let raw = b"architecture=arm64\nprocess_architecture=arm64\nrosetta=0\n";
-            assert!(qualified_architecture(&fields(raw)?));
-            assert!(!qualified_architecture(&fields(
+            assert!(qualified_architecture(&rows(raw)?));
+            assert!(!qualified_architecture(&rows(
                 b"architecture=arm64\nprocess_architecture=i386\nrosetta=1\n"
             )?));
-            assert!(fields(&[raw.as_slice(), b"architecture=x86_64\n"].concat()).is_err());
+            assert!(rows(&[raw.as_slice(), b"architecture=x86_64\n"].concat()).is_err());
             assert!(quoted_path("~/ lab\n--flag").is_err());
             assert_eq!(
                 quoted_path("~/ lab's checkout")?,

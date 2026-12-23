@@ -50,10 +50,33 @@ private MacLab settings. Inspection only collects the machine and original
 checkout state, with its own timeout and immutable local output. A successful
 preflight precedes preparation of a detached test worktree.
 
+Development uses affected checks. Candidate qualification keeps six separate
+MacBook results and records the actual macOS and SDK. The pre-merge gate reads
+the 19 Hosted jobs and their checkout, steps and artifacts from GitHub.
+
+| Logical Mac job | Required coverage |
+| --- | --- |
+| Native `aarch64-apple-darwin` | Locked build and style, workspace and feature tests, independent replay, 1.89.0 build, native binary evidence |
+| Workspace `macos-26` | Desktop, Worker, Coordinator, UI, QA runner, SBOM, strict Clippy, MSRV, release and opt-in lab builds |
+| Offload `macos-26` | Native formatting and tests, stdio and paired performance, Desktop Offload, shared IPC and artifact |
+| Darwin ARM64 CPU RPC | Pinned CPU engine and three native Desktop processes, RPC completion, recovery and evidence |
+| FP32 PyTorch and MLX parity | Pinned parity dependencies, CPU optimizer comparison and Darwin footprint |
+| ARM64 packaging and self-update | macOS 15 DMG and ZIP build, extracted launch, isolated update, codesign and package hashes |
+
 ~~~text
 kvalah-desktop --memory-local-mac-ci-plan <candidate-scope.json>
 kvalah-desktop --memory-local-mac-ci-inspect <private-mac-connection.json> <new-inspection-directory>
+kvalah-desktop --memory-local-mac-ci-review-format <primary-dir> <external-anchors.json>
+kvalah-desktop --memory-local-mac-ci-review-topology <primary-dir> <external-anchors.json>
 ~~~
+
+The two offline review commands verify separate local steps. Their external
+anchors bind the candidate and lockfile, hardware and original checkout
+identity, and SHA-256 of each raw witness. Format review uses
+`inspect.log`, `prepare.stdout`, `fmt-local.stdout`, `release.stdout`,
+`fmt.log`, `toolchain.log` and `msrv-host.log`. Topology review uses
+`inspect.log`, `prepare.stdout`, `check.stdout`, `topology.log`
+and `rustc.log`. Keep enrollment settings outside both bundles.
 
 ## Physical LAN
 
