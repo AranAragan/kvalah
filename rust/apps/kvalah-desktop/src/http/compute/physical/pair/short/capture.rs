@@ -4,11 +4,80 @@ use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
 use serde_json::json;
 use std::{
+    ffi::{OsStr, OsString},
     fs::File,
     io,
     process::{Command, Stdio},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Optional caller pins for the existing native short capture entry point.
+pub(in super::super) struct LaunchPins<'a> {
+    desktop: &'a str,
+    recipe: &'a str,
+    route: &'a str,
+}
+
+pub(in super::super) enum ShortCapture<'a> {
+    Local,
+    Pinned(LaunchPins<'a>),
+}
+
+fn pin(value: &OsStr) -> io::Result<&str> {
+    value
+        .to_str()
+        .filter(|text| {
+            text.len() == 64 && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "short capture requires lower-case SHA-256 pins",
+            )
+        })
+}
+
+impl<'a> ShortCapture<'a> {
+    pub(in super::super) fn parse(mode: &OsStr, args: &'a [OsString]) -> io::Result<Option<Self>> {
+        if mode != "--memory-short-run" && mode != "--memory-short-owned" {
+            return Ok(None);
+        }
+        match args {
+            [] => Ok(None),
+            [capture] if capture == "--native-capture" => Ok(Some(Self::Local)),
+            [capture, desktop, recipe, route]
+                if capture == "--native-capture" && mode == "--memory-short-run" =>
+            {
+                Ok(Some(Self::Pinned(LaunchPins {
+                    desktop: pin(desktop)?,
+                    recipe: pin(recipe)?,
+                    route: pin(route)?,
+                })))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --native-capture followed by all three pins",
+            )),
+        }
+    }
+}
+
+impl LaunchPins<'_> {
+    pub(in super::super) fn verify(
+        &self,
+        desktop: &str,
+        recipe: &str,
+        route: Option<&str>,
+    ) -> io::Result<()> {
+        if (self.desktop, self.recipe, Some(self.route)) != (desktop, recipe, route) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "short capture desktop, recipe or route pin differs",
+            ));
+        }
+        Ok(())
+    }
+}
 
 const FRAMES: &str = "NATIVE-FRAMES.ndjson";
 const DIAGNOSTICS: &str = "NATIVE-DIAGNOSTICS.log";
@@ -124,6 +193,30 @@ impl CampaignCapture {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn pinned_capture_requires_every_pin_and_the_outer_short_command() -> io::Result<()> {
+        let sha = "a".repeat(64);
+        let another = "b".repeat(64);
+        let args = [
+            OsString::from("--native-capture"),
+            OsString::from(&sha),
+            OsString::from(&sha),
+            OsString::from(&sha),
+        ];
+        let parse = |mode| ShortCapture::parse(OsStr::new(mode), &args);
+        let Some(ShortCapture::Pinned(pins)) = parse("--memory-short-run")? else {
+            panic!("expected pinned short capture");
+        };
+        assert!(parse("--memory-short-owned").is_err());
+        assert!(parse("--memory-campaign-run")?.is_none());
+        assert!(ShortCapture::parse(OsStr::new("--memory-short-run"), &args[..3]).is_err());
+        assert!(pins.verify(&another, &sha, Some(&sha)).is_err());
+        assert!(pins.verify(&sha, &another, Some(&sha)).is_err());
+        assert!(pins.verify(&sha, &sha, Some(&another)).is_err());
+        assert!(pins.verify(&sha, &sha, None).is_err());
+        pins.verify(&sha, &sha, Some(&sha))
+    }
 
     #[test]
     fn capture_does_not_retry_an_unconfirmed_invocation_or_claim_release() -> io::Result<()> {

@@ -310,11 +310,19 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     );
     let protected = short_command || campaign_command;
-    let captured_short = matches!(
-        mode.to_str(),
-        Some("--memory-short-run" | "--memory-short-owned")
-    ) && args.len() == 1
-        && args[0] == "--native-capture";
+    let capture_request = short::capture::ShortCapture::parse(mode, args)?;
+    let captured_short = capture_request.is_some();
+    let pinned_capture = if let Some(short::capture::ShortCapture::Pinned(pins)) = capture_request {
+        check(path.is_absolute())?;
+        pins.verify(
+            &fragment::digest_file(&std::env::current_exe()?)?,
+            &pinning,
+            plan.route_sha256.as_deref(),
+        )?;
+        true
+    } else {
+        false
+    };
     check((short_mode || campaign_mode) == plan.short_source.is_some())?;
     check(
         matches!(plan.packet.mode.as_str(), SHORT_FOUR | SHORT_CACHE) == plan.short_prior.is_some(),
@@ -675,7 +683,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         check(!windows::attached()?)?;
         let binding = if protected {
             let binding = short::binding(&d, &plan, &pinning, &session)?;
-            check(!marker_matches(&d, "consumed", &binding.generation)?)?;
+            let consumed = marker_matches(&d, "consumed", &binding.generation)?;
+            if pinned_capture && consumed {
+                let receipt = short::replay(&root, &d, &binding)?.ok_or_else(|| {
+                    io::Error::other("protected invocation consumed; accepted receipt unconfirmed")
+                })?;
+                println!(
+                    "{}",
+                    json!({"launched_by_invocation":false, "receipt":receipt})
+                );
+                return Ok(());
+            }
+            check(!consumed)?;
             let admission = short::prepare(path, &d, &plan)?;
             admission.references(&root)?;
             if campaign_command {
@@ -735,6 +754,13 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let current = lab::check(path, &pinning, &scope, false)?;
             check(current.generation == session.generation && current.receipt == session.receipt)?;
             short::publish(&root, &d, &binding)?;
+            if pinned_capture {
+                let receipt = short::replay(&root, &d, &binding)?.ok_or_else(invalid)?;
+                println!(
+                    "{}",
+                    json!({"launched_by_invocation":true, "receipt":receipt})
+                );
+            }
         }
         return Ok(());
     }
