@@ -130,6 +130,8 @@ struct CheckedJob {
     skipped_steps: Vec<String>,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
+    carried_execution: Option<CarriedExecution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     runner: Option<CheckedRunner>,
 }
 
@@ -149,6 +151,54 @@ pub struct Audit {
     exact_successes: usize,
     observed_attempts: usize,
     jobs: Vec<CheckedJob>,
+}
+
+#[derive(Debug, Serialize)]
+struct CarriedExecution {
+    job: u64,
+    attempt: u64,
+    same_primary_log: bool,
+}
+
+fn carried_execution<'a>(
+    job: &Job,
+    candidates: impl Iterator<Item = &'a Job>,
+) -> Option<CarriedExecution> {
+    let runner = job.runner.as_ref()?;
+    if job.conclusion.as_deref() != Some("success")
+        || !runner.assigned()
+        || runner.started_at.is_none()
+        || runner.completed_at.is_none()
+        || job.steps.is_empty()
+    {
+        return None;
+    }
+    // GitHub creates a new job record for an unaffected job in a partial
+    // rerun. Its executor, wall-clock interval and recorded steps are carried
+    // forward from the original execution.
+    let original = candidates
+        .filter(|prior| {
+            prior.run_id == job.run_id
+                && prior.run_attempt < job.run_attempt
+                && prior.workflow == job.workflow
+                && prior.name == job.name
+                && prior.head_sha == job.head_sha
+                && prior.event == job.event
+                && prior.status == job.status
+                && prior.conclusion == job.conclusion
+                && prior.steps == job.steps
+                && prior.runner.as_ref() == Some(runner)
+        })
+        .min_by_key(|prior| prior.run_attempt)?;
+    Some(CarriedExecution {
+        job: original.id,
+        attempt: original.run_attempt,
+        same_primary_log: job.log_sha256.as_ref().is_some_and(|hash| {
+            original.log_sha256.as_ref() == Some(hash)
+                && original.checkout_sha == job.checkout_sha
+                && original.checkout_tree == job.checkout_tree
+        }),
+    })
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -326,6 +376,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             .iter()
             .find(|policy| policy.jobs.contains(&job.name))
             .ok_or_else(|| invalid("CI job has no required step policy"))?;
+        let carried_execution = carried_execution(&job, attempts.values().copied());
         let outcome = match job.conclusion.as_deref() {
             Some("success")
                 if job.status == "completed"
@@ -342,6 +393,9 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
                         .as_deref()
                         .is_some_and(|pin| known_id(pin, 32))
                     && !job.observations_before_first_step
+                    && carried_execution
+                        .as_ref()
+                        .is_none_or(|copy| copy.same_primary_log)
                     && checked_steps(&job, policy) =>
             {
                 Outcome::ExactSuccess
@@ -392,6 +446,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             expected_artifact_uploads,
             skipped_steps,
             outcome,
+            carried_execution,
             runner,
         });
     }
@@ -499,6 +554,17 @@ pub fn verify_job_logs(
                 format!("CI log digest or checkout differs for {}", job.id),
             ));
         }
+        if let Some(original) = &job.carried_execution
+            && (!original.same_primary_log || read_log(original.job)? != raw)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CI carried job {} differs from original {}",
+                    job.id, original.job
+                ),
+            ));
+        }
         let uploads = logged_uploads(&text)?;
         if uploads.len() != job.expected_artifact_uploads
             || uploads.iter().any(|upload| !artifact_ids.insert(upload.id))
@@ -556,4 +622,87 @@ fn checkout_in_log(text: &str) -> Option<&str> {
         }
     }
     observed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn copied_rerun_record_requires_the_original_execution_log() -> io::Result<()> {
+        let sha = "6".repeat(40);
+        let tree = "7".repeat(40);
+        let evidence = format!("[command] git log -1 --format=%H\n{sha}\n").into_bytes();
+        let log = crate::hex(&hash(&evidence));
+        let record = |id: u64, attempt: u64| -> io::Result<Job> {
+            Ok(serde_json::from_value(json!({
+                "id": id, "run_id": 13, "run_attempt": attempt, "event": "pull_request",
+                "name": "offload (macos-26)", "head_sha": sha, "workflow": ".github/workflows/offload-native.yml",
+                "status": "completed", "conclusion": "success",
+                "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success", "number": 1}],
+                "checkout_sha": sha, "checkout_tree": tree, "log_sha256": log,
+                "observations_before_first_step": false,
+                "runner": {"id":42,"started_at":"2026-12-23T22:46:14Z","completed_at":"2026-12-23T22:53:59Z"}
+            }))?)
+        };
+
+        let original = record(5, 1)?;
+        let mut mirror = record(8, 2)?;
+        let origin = carried_execution(&mirror, std::iter::once(&original)).unwrap();
+        assert_eq!((origin.job, origin.attempt), (5, 1));
+        assert!(origin.same_primary_log);
+        let audit = Audit {
+            commit: sha.clone(),
+            tree: tree.clone(),
+            expected: 1,
+            exact_successes: 1,
+            observed_attempts: 2,
+            jobs: vec![CheckedJob {
+                workflow: mirror.workflow.clone(),
+                name: mirror.name.clone(),
+                id: mirror.id,
+                run: mirror.run_id,
+                attempt: mirror.run_attempt,
+                event: mirror.event.clone(),
+                conclusion: mirror.conclusion.clone(),
+                checkout_sha: mirror.checkout_sha.clone(),
+                checkout_tree: mirror.checkout_tree.clone(),
+                step_count: 1,
+                log_sha256: Some(log),
+                expected_artifact_uploads: 0,
+                skipped_steps: Vec::new(),
+                outcome: Outcome::ExactSuccess,
+                carried_execution: Some(origin),
+                runner: None,
+            }],
+        };
+        let mut seen = BTreeSet::new();
+        let checked = verify_job_logs(&audit, |id| {
+            seen.insert(id);
+            Ok(evidence.clone())
+        })?;
+        assert_eq!(checked.jobs_verified, 1);
+        assert_eq!(seen, BTreeSet::from([5, 8]));
+        assert!(
+            verify_job_logs(&audit, |id| {
+                Ok(if id == 5 {
+                    Vec::new()
+                } else {
+                    evidence.clone()
+                })
+            })
+            .is_err()
+        );
+
+        mirror.log_sha256 = None;
+        assert!(
+            !carried_execution(&mirror, std::iter::once(&original))
+                .unwrap()
+                .same_primary_log
+        );
+        mirror.runner.as_mut().unwrap().started_at = Some("2026-12-23T23:54:00Z".into());
+        assert!(carried_execution(&mirror, std::iter::once(&original)).is_none());
+        Ok(())
+    }
 }

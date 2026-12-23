@@ -49,6 +49,10 @@ standalone Rust program. The historical and queued MT01.3 evidence both
 require all 19 original Hosted jobs. Results from the physical MacBook are
 recorded separately. [GitHub job concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
+A partial Hosted rerun can carry a successful job into a new API record.
+Preserve both records and both logs. Rust credits one logical job and records
+the original execution ID and attempt only after the runner, timestamps,
+checkout, steps and full log match.
 The `queued-rust-parity` policy checks the ordered FP32 CPU path and both new
 artifacts. The numerical fixture emits raw observations for both backends.
 The native comparator checks forward outputs, loss, gradients, clipped
