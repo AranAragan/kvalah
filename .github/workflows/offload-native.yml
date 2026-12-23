@@ -60,11 +60,15 @@ jobs:
           python-version: '3.12'
       - name: Install test oracle and pinned tools
         run: |
-          python -B rust/tests/offload/check-triggers.py
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$OFFLOAD_SHA"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          topology="$RUNNER_TEMP/kvalah-offload-topology"
+          if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi
+          rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology"
+          "$topology" queued-rust-offload "$GITHUB_WORKSPACE"
           npm ci --prefix offload --ignore-scripts --no-audit --no-fund
           python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Format, Clippy and native tests
         run: |
           cargo +1.100.1 fmt --manifest-path rust/Cargo.toml -p kvalah-offload -p kvalah-offload-mcp -p kvalah-remote-offload -- --check
@@ -94,6 +98,7 @@ jobs:
           git diff --exit-code -- rust/Cargo.lock offload compute-link.mjs
       - name: Native Desktop Offload contracts and shared IPC
         run: |
+          set -euo pipefail
           cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-offload-mcp
           desktop=rust/target/debug/kvalah-desktop
           mcp=rust/target/debug/kvalah-offload-mcp
@@ -104,7 +109,8 @@ jobs:
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_RECORD_REGRESSION=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json"
           KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json"
-          python -B rust/tests/offload/check-gates.py "$evidence" "$OFFLOAD_SHA"
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- \
+            "$evidence" "$OFFLOAD_SHA" "$RUNNER_OS" "$desktop" "$mcp" > "$evidence/mandatory-contracts.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

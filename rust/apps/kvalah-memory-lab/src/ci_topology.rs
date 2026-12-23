@@ -17,6 +17,7 @@ pub enum QueuePolicy {
     Legacy,
     TwoQueues,
     QueuedRustParity,
+    QueuedRustOffload,
 }
 
 #[derive(Clone, Copy)]
@@ -277,10 +278,12 @@ fn check_workflow_group(header: &[&str], file: &str, policy: QueuePolicy) -> io:
             "${{ (github.event_name != 'push') && (github.event.pull_request.head.sha || github.sha) || github.ref }}",
             "${{ !(github.event_name != 'push') }}",
         ),
-        QueuePolicy::TwoQueues | QueuePolicy::QueuedRustParity => (
-            "${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}",
-            "${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}",
-        ),
+        QueuePolicy::TwoQueues | QueuePolicy::QueuedRustParity | QueuePolicy::QueuedRustOffload => {
+            (
+                "${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || (github.event.pull_request.head.sha || github.sha) }}",
+                "${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}",
+            )
+        }
     };
     let expected = format!("{namespace}-{reference}");
     let gates = section(header, 0, "concurrency")?;
@@ -371,6 +374,123 @@ fn check_mlx_parity(lines: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+fn check_offload_triggers(header: &[&str], content: &str) -> io::Result<()> {
+    let triggers = section(header, 0, "on")?;
+    for event in ["push", "pull_request"] {
+        let filters = section(triggers, 2, event)?;
+        let paths = section(filters, 4, "paths")?;
+        let actual = paths
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .map(|line| line.strip_prefix("- '")?.strip_suffix('\''))
+            .collect::<Option<Vec<_>>>();
+        require(
+            scalar(filters, 4, "paths-ignore")?.is_none()
+                && actual.as_deref()
+                    == Some(&[
+                        OFFLOAD,
+                        "rust/**",
+                        "offload/**",
+                        "compute/**",
+                        "compute-link.mjs",
+                        "docs/intelligence/**",
+                    ]),
+            "Offload trigger paths differ",
+        )?;
+    }
+    require(
+        scalar(section(triggers, 2, "push")?, 4, "branches")?
+            == Some(
+                "[main, feature/rust-offload-mcp-01, codex/rust-offload-02, 'codex/kvalah-ns-*']",
+            )
+            && !content.contains("github.head_ref")
+            && !content.contains("github.ref_name"),
+        "Offload branch coverage differs",
+    )
+}
+
+fn check_offload_step<'a>(lines: &'a [&'a str], name: &str) -> io::Result<&'a [&'a str]> {
+    let label = format!("      - name: {name}");
+    let mut matching = lines.iter().enumerate().filter(|(_, line)| **line == label);
+    let (start, _) = matching
+        .next()
+        .ok_or_else(|| invalid(format!("Offload step is missing: {name}")))?;
+    require(matching.next().is_none(), "ambiguous Offload step")?;
+    let rest = &lines[start + 1..];
+    let end = rest
+        .iter()
+        .position(|line| line.starts_with("      - "))
+        .unwrap_or(rest.len());
+    let step = &rest[..end];
+    require(
+        scalar(step, 8, "if")?.is_none()
+            && scalar(step, 8, "continue-on-error")?.is_none()
+            && scalar(step, 8, "shell")?.is_none()
+            && scalar(step, 8, "run")? == Some("|"),
+        "Offload can skip its native proof",
+    )?;
+    Ok(step)
+}
+
+fn check_offload_proof(lines: &[&str]) -> io::Result<()> {
+    require(
+        scalar(lines, 4, "if")?.is_none() && scalar(lines, 4, "continue-on-error")?.is_none(),
+        "Offload job can skip its native proof",
+    )?;
+    let install = check_offload_step(lines, "Install test oracle and pinned tools")?;
+    let contracts = check_offload_step(lines, "Native Desktop Offload contracts and shared IPC")?;
+    for (step, expected) in [
+        (
+            install,
+            &[
+                "set -euo pipefail",
+                r#"test "$(git rev-parse HEAD)" = "$OFFLOAD_SHA""#,
+                "rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy",
+                r#"topology="$RUNNER_TEMP/kvalah-offload-topology""#,
+                r#"if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi"#,
+                r#"rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology""#,
+                r#""$topology" queued-rust-offload "$GITHUB_WORKSPACE""#,
+                "npm ci --prefix offload --ignore-scripts --no-audit --no-fund",
+                "python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt",
+            ][..],
+        ),
+        (
+            contracts,
+            &[
+                "set -euo pipefail",
+                "cargo +1.100.1 build --locked --manifest-path rust/Cargo.toml -p kvalah-desktop -p kvalah-offload-mcp",
+                "desktop=rust/target/debug/kvalah-desktop",
+                "mcp=rust/target/debug/kvalah-offload-mcp",
+                r#"if [ "$RUNNER_OS" = Windows ]; then desktop="$desktop.exe"; mcp="$mcp.exe"; fi"#,
+                "evidence=rust/target/offload-l2-evidence",
+                "python -B rust/tests/offload/test_paired_usage.py",
+                "node --test rust/tests/offload/pr11-gpu-selection.test.mjs",
+                r#"KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_RECORD_REGRESSION=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/delegation-sdk.json""#,
+                r#"KVALAH_TEST_SHA="$OFFLOAD_SHA" KVALAH_OFFLOAD_TEST_IPC=1 KVALAH_OFFLOAD_TEST_CROSS_USER=1 node rust/tests/offload/delegation-sdk.mjs "$desktop" "$mcp" "$evidence/shared-sdk.json""#,
+                r#"KVALAH_TEST_SHA="$OFFLOAD_SHA" node rust/tests/offload/shared-load.mjs "$desktop" "$mcp" "$evidence/shared-load.json""#,
+                r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_gates -- \",
+                r#""$evidence" "$OFFLOAD_SHA" "$RUNNER_OS" "$desktop" "$mcp" > "$evidence/mandatory-contracts.json""#,
+            ][..],
+        ),
+    ] {
+        let commands = step
+            .iter()
+            .filter_map(|line| line.strip_prefix("          "))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        require(
+            commands == expected,
+            "mandatory Offload command sequence differs",
+        )?;
+    }
+    require(
+        lines.contains(&"          if-no-files-found: error")
+            && lines.contains(&"          path: rust/target/offload-l2-evidence/"),
+        "Offload requires its primary evidence artifact",
+    )
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -379,6 +499,9 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         .ok_or_else(|| invalid("missing workflow jobs"))?;
     let header = &lines[..jobs_start];
     check_triggers(header)?;
+    if policy == QueuePolicy::QueuedRustOffload && file == OFFLOAD {
+        check_offload_triggers(header, content)?;
+    }
     check_workflow_group(header, file, policy)?;
     let jobs = &lines[jobs_start + 1..];
     if file == NATIVE || file == OFFLOAD {
@@ -400,8 +523,16 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
         let body = section(jobs, 2, job)?;
         check_queue(policy, file, job, body)?;
         check_checkout(body, file)?;
-        if policy == QueuePolicy::QueuedRustParity && file == CI && job == "mlx-parity" {
+        if matches!(
+            policy,
+            QueuePolicy::QueuedRustParity | QueuePolicy::QueuedRustOffload
+        ) && file == CI
+            && job == "mlx-parity"
+        {
             check_mlx_parity(body)?;
+        }
+        if policy == QueuePolicy::QueuedRustOffload && file == OFFLOAD && job == "offload" {
+            check_offload_proof(body)?;
         }
         for (name, runner) in names(job, body)? {
             let mac = MAC_JOBS
@@ -558,6 +689,32 @@ mod tests {
 
     const CI_SOURCE: &str = include_str!("../../../../.github/workflows/ci.yml");
     const NATIVE_SOURCE: &str = include_str!("../../../../.github/workflows/rust01.yml");
+    const OFFLOAD_SOURCE: &str = include_str!("../../../../.github/workflows/offload-native.yml");
+
+    #[test]
+    fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(OFFLOAD, OFFLOAD_SOURCE, QueuePolicy::QueuedRustOffload)?,
+            3
+        );
+        let contracts = "      - name: Native Desktop Offload contracts and shared IPC";
+        for weakened in [
+            OFFLOAD_SOURCE.replacen("      - 'rust/**'", "      - 'rig/**'", 1),
+            OFFLOAD_SOURCE.replacen(
+                contracts,
+                &format!("{contracts}\n        if: runner.os != 'macOS'"),
+                1,
+            ),
+            OFFLOAD_SOURCE.replace("--example check_offload_gates", "--example skipped"),
+            OFFLOAD_SOURCE.replace("only-binary=:all:", "only-binary=:none:"),
+            OFFLOAD_SOURCE.replace("if-no-files-found: error", "if-no-files-found: warn"),
+            OFFLOAD_SOURCE.replace("\"$desktop\" \"$mcp\" >", ">"),
+        ] {
+            assert_ne!(OFFLOAD_SOURCE, weakened);
+            assert!(verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustOffload).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn queued_cpu_parity_requires_rust_and_raw_artifacts() -> io::Result<()> {
