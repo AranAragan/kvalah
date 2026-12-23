@@ -107,6 +107,7 @@ struct InspectionOutput {
     unsigned_request: Option<ApprovalRequest>,
     traffic_primary: PrimaryTraffic,
     ci_primary: Verification,
+    quality_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
 }
@@ -292,10 +293,7 @@ pub(crate) fn primary_traffic(
             "traffic anchors differ from the anchored build",
         ));
     }
-    let raw_reference = authority
-        .read("mt012-loc1-predictions.json", 512 * 1024)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| unavailable("closed CUDA reference is missing from the authority"))?;
+    let raw_reference = read_closed_reference(authority)?;
     let reference = short_campaign::frozen_score_reference(&raw_reference).map_err(|_| {
         io::Error::other("closed CUDA reference bytes differ from the frozen digest")
     })?;
@@ -307,6 +305,77 @@ pub(crate) fn primary_traffic(
         transcripts,
         &reference,
     )
+}
+
+fn read_closed_reference(authority: &Directory) -> io::Result<Vec<u8>> {
+    authority
+        .read("mt012-loc1-predictions.json", 512 * 1024)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "closed CUDA reference is missing from the authority",
+            )
+        })
+}
+
+pub(crate) fn primary_quality(
+    evidence: &Directory,
+    authority: &Directory,
+    raw: Option<&[u8]>,
+    scope: &Scope,
+) -> io::Result<()> {
+    use kvalah_memory_lab::short_pages::{PROTOCOL, Selection};
+    let raw =
+        raw.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "quality document missing"))?;
+    let document: serde_json::Value = serde_json::from_slice(raw)?;
+    let primary = document.get("primary").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "quality primary receipt anchor missing",
+        )
+    })?;
+    let anchor: short_campaign::CudaReceiptAnchor = serde_json::from_value(primary.clone())?;
+    let (_, page, _) = Selection::ScoreShort.source_page(0)?;
+    if anchor.desktop != scope.desktop
+        || anchor.selection != Selection::ScoreShort
+        || document["short_check"]["commit"] != scope.commit
+        || document["short_check"]["page"] != page
+    {
+        return Err(io::Error::other(
+            "quality scope differs from this candidate and frozen [0]",
+        ));
+    }
+    let read = |member, limit| {
+        evidence
+            .read(member, limit)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing quality primary file ({member})"),
+                )
+            })
+    };
+    let raw = read("quality-one-accepted.json", 32 * 1024)?;
+    let receipt: serde_json::Value = serde_json::from_slice(&raw)?;
+    if receipt["binding"]["input"] != Selection::ScoreShort.input()
+        || receipt["binding"]["protocol"] != PROTOCOL
+    {
+        return Err(io::Error::other(
+            "quality CUDA receipt input or protocol differs from frozen [0]",
+        ));
+    }
+    let catalog = read("quality-catalog.json", 128 * 1024)?;
+    let reference = read_closed_reference(authority)?;
+    short_campaign::verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog))
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("quality CUDA primary receipt: {error}"),
+            )
+        })?;
+    Ok(())
 }
 
 fn hosted_log(dir: &Directory, id: u64) -> io::Result<Vec<u8>> {
@@ -473,13 +542,29 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let quality_primary = match primary_quality(
+        evidence,
+        authority,
+        documents.get("quality").map(Vec::as_slice),
+        &anchors.scope,
+    ) {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "signed CUDA [0], frozen question and four closed values verified".into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let documents = campaign_evidence::inspect(anchors, &documents);
     let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
         && transcripts
             .values()
             .all(|provider: &ProviderCheck| provider.error.is_none())
         && traffic_primary.verified
-        && ci_primary.verified;
+        && ci_primary.verified
+        && quality_primary.verified;
     InspectionOutput {
         documents,
         unreadable,
@@ -492,6 +577,7 @@ fn inspect(
         unsigned_request: None,
         traffic_primary,
         ci_primary,
+        quality_primary,
         full_run_allowed: false,
     }
 }
@@ -715,16 +801,25 @@ pub(crate) fn quality_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
     let (Some(receipt), Some(expected), Some(reference)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::Error::other(
-            "expected accepted CUDA receipt, independent anchors and closed reference",
+            "expected accepted CUDA receipt, independent anchors, closed reference and optional frozen page catalog",
         ));
     };
+    let catalog = args.next();
     if args.next().is_some() {
         return Err(io::Error::other("unexpected score verification argument"));
     }
     let receipt = read_member(Path::new(&receipt), 512 * 1024)?;
     let expected = serde_json::from_slice(&read_member(Path::new(&expected), 16 * 1024)?)?;
     let reference = read_member(Path::new(&reference), 512 * 1024)?;
-    let result = short_campaign::verify_qualification_scores(&receipt, &expected, &reference)?;
+    let catalog = catalog
+        .map(|path| read_member(Path::new(&path), 128 * 1024))
+        .transpose()?;
+    let result = short_campaign::verify_qualification_scores(
+        &receipt,
+        &expected,
+        &reference,
+        catalog.as_deref(),
+    )?;
     serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
     println!();
     Ok(())

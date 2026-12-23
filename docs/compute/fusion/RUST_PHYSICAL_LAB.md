@@ -95,7 +95,7 @@ kvalah-desktop --memory-check-ui-qualification <addendum.json> <expected-sha256>
 kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
-kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json>
+kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json> [frozen-page-catalog.json]
 kvalah-desktop --memory-review-ui-presentation <presentmon-v2.csv> <external-anchors.json>
 kvalah-desktop --memory-campaign-wire-plan <protocol.json> <frozen-rows.json> <bank.json> <page-catalog.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
@@ -117,7 +117,12 @@ credited jobs to `ci-logs/<job-id>.log`. Native review checks independently
 recorded checkout metadata, the latest recorded attempt, the required steps
 and the checkout line, log digest and required artifact upload receipts. Keep the original GitHub
 logs, workflow attempt records and uploaded artifacts for independent review.
-This static check runs before local campaign consent.
+This static check runs before local campaign consent. The quality check
+uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
+Keep the accepted short receipt in quality-one-accepted.json and the
+registered catalog in quality-catalog.json. The verifier reads the closed
+scores from the authority and checks the frozen question identity and page
+with the receipt before accepting the four values.
 
 For a protected short run with native capture, the CUDA launcher records the
 observed AppContainer token, approved image, process I/O and empty Job.

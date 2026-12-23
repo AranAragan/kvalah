@@ -503,13 +503,19 @@ pub fn verify_qualification_scores(
     raw: &[u8],
     expected: &CudaReceiptAnchor,
     reference: &[u8],
+    catalog: Option<&[u8]>,
 ) -> io::Result<ScoreReproduction> {
     check(!expected.selection.is_campaign() && expected.reference == SCORE_REFERENCE)?;
     let (receipt_sha256, scored) = anchored_cuda_receipt(raw, expected)?;
+    let catalog = catalog.map(crate::campaign::catalog).transpose()?;
     let reference = frozen_score_reference(reference)?;
     for (ordinal, row) in scored.rows.iter().enumerate() {
         let (source_index, digest, hits) = expected.selection.source_page(ordinal)?;
         let row_hash = row["row_hash"].as_str().ok_or_else(bad)?;
+        if let Some(catalog) = &catalog {
+            let pinned = &catalog[source_index];
+            check(pinned.row == row_hash && pinned.sha256 == digest && pinned.positions == hits)?;
+        }
         let values: [f64; 4] = serde_json::from_value(row["logits"].clone())?;
         check(
             row["row"] == ordinal

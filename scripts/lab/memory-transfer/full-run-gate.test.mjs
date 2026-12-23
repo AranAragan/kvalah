@@ -235,6 +235,48 @@ function hostedCiFixture(evidence, scope, jobs, file) {
   };
 }
 
+function qualityFixture(profile, scope, summary, file) {
+  const rawCatalog = readFileSync(join(profile, "mt013-pages.json"));
+  file("quality-catalog.json", rawCatalog);
+  const first = JSON.parse(rawCatalog).pages[0];
+  const reference = readFileSync(process.env.MT013_REFERENCE_FILE);
+  const keyPair = generateKeyPairSync("ed25519");
+  const frameKey = keyPair.publicKey.export({type:"spki",format:"der"})
+    .subarray(-32).toString("base64");
+  const generation = "40";
+  const selection = "score-short";
+  const route = hash("isolated quality fixture route");
+  const pid = 63;
+  const session = "isolated-score-zero";
+  const access_denials = ["full_source", "alternate_path", "unrelated_file", "wrong_fragment"]
+    .map(role => ({role, source:"win32", code:5}));
+  const row = {
+    row:0, source_index:0, row_hash:first.row, digest:first.sha256, hits:first.positions,
+    read_bytes:first.positions*3072, compute_device:"cuda:0", page_tensor_device:"cuda:0",
+    logits:JSON.parse(reference)[first.row].logits["score-local"],
+  };
+  const terminal = {pid, steps:1, frozen:true};
+  const frames = [
+    {pid, mode:selection, index:0, data:{container:true, capabilities:0, access_denials}},
+    {pid, index:1, data:row},
+    {terminal},
+  ].map((data, seq) => {
+    const payload = json({session, payload:{role:"evaluate", seq, data}});
+    return {key:frameKey, receipt:payload.toString("base64"),
+      signature:sign(null,payload,keyPair.privateKey).toString("base64")};
+  });
+  const referencePin = hash(reference);
+  const accepted = json({
+    format:"kvalah.mt012.short-accepted/1", accepted_at:1, reference:referencePin,
+    binding:{desktop:scope.desktop, generation, selection, route, protocol:wireProtocol,
+      input:"2060a6fafbf43a1ce7c0145463810776701f725aa85d72ae1dc3689979a052d5"},
+    scored:{session, pid, rows:[row], terminal, frames},
+  });
+  summary.short_check.page = first.sha256;
+  summary.primary = {receipt_sha256:file("quality-one-accepted.json", accepted),
+    generation, selection, route, desktop:scope.desktop, reference:referencePin, frame_key:frameKey};
+}
+
 function fixture(t, desktopPath, variation = {}) {
   const native = variation.native;
   // Only the release-boundary test uses archived frozen bytes. All identities,
@@ -419,7 +461,10 @@ function fixture(t, desktopPath, variation = {}) {
         checkout_sha:current.commit,checkout_tree:current.tree};
     })},
   };
-  if (native) staticFiles.ci.primary = hostedCiFixture(evidence, scope, staticFiles.ci.jobs, file);
+  if (native) {
+    staticFiles.ci.primary = hostedCiFixture(evidence, scope, staticFiles.ci.jobs, file);
+    qualityFixture(profile, scope, staticFiles.quality, file);
+  }
   for (const [name, value] of Object.entries(staticFiles)) {
     files[name] = file(name+".json",name==="protocol" && protocolPath ? readFileSync(protocol) : json(value));
   }
@@ -882,6 +927,7 @@ test("release authority approves the fixture at the boundary before any executio
     assert.equal(reviewed.documents.verified_summaries,10);
     assert.equal(reviewed.traffic_primary.verified,true);
     assert.equal(reviewed.ci_primary.verified,true);
+    assert.equal(reviewed.quality_primary.verified,true);
     assert.equal(reviewed.approval.verified,true);
     assert.equal(reviewed.FULL_RUN_ALLOWED,false);
     for (const source of sources) {
@@ -908,6 +954,21 @@ test("release authority approves the fixture at the boundary before any executio
       refusal(consent(), /CI log digest or checkout differs/);
     } finally {
       writeFileSync(log, originalLog);
+    }
+    const qualityCatalog = join(f.evidence, "quality-catalog.json");
+    const originalCatalog = readFileSync(qualityCatalog);
+    writeFileSync(qualityCatalog, Buffer.concat([originalCatalog, Buffer.from("changed")]));
+    try {
+      refusal(consent(), /quality CUDA primary receipt/);
+    } finally {
+      writeFileSync(qualityCatalog, originalCatalog);
+    }
+    const acceptedOne = join(f.evidence, "quality-one-accepted.json");
+    renameSync(acceptedOne, acceptedOne + ".absent");
+    try {
+      refusal(consent(), /missing quality primary file/);
+    } finally {
+      renameSync(acceptedOne + ".absent", acceptedOne);
     }
     assert.ok(!existsSync(receipt));
     const s21=f.route.peers.s21;

@@ -305,6 +305,12 @@ fn approved(
             documents.get("ci").map(Vec::as_slice),
             &anchors.scope,
         )?;
+        memory_evidence::primary_quality(
+            &evidence,
+            authority,
+            documents.get("quality").map(Vec::as_slice),
+            &anchors.scope,
+        )?;
     }
     Ok(Approved { approval, build })
 }
