@@ -42,7 +42,8 @@ fn signature(blob: &[u8]) -> io::Result<Signature> {
     let mut directory = None;
     let mut cms = None;
     let mut entitlements = false;
-    for slot in blob[12..12 + count * 8].chunks_exact(8) {
+    let (slots, _) = blob[12..12 + count * 8].as_chunks::<8>();
+    for slot in slots {
         let kind = word(slot, 0, be)?;
         let offset = word(slot, 4, be)? as usize;
         match kind {
