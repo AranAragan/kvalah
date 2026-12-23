@@ -23,7 +23,7 @@ test('packaged update smoke confines the helper and relaunch to one disposable p
   });
   const launcher=smokeLauncher(scope.profile);
   assert.equal(launcher,
-    '#!/bin/bash\nexec /usr/bin/open -n -W --env '+mac.shellQuote('KVALAH_TEST_ROOT='+scope.profile)+
+    '#!/bin/bash\nexec /usr/bin/open -n -g -W --env '+mac.shellQuote('KVALAH_TEST_ROOT='+scope.profile)+
     ' --env KVALAH_SMOKE_TEST=1 --env KVALAH_MAC_UPDATE_SMOKE=1 "$@"\n');
   assert.throws(()=>smokePaths('relative'),/absolute/);
   assert.throws(()=>smokeLauncher('relative'),/absolute/);

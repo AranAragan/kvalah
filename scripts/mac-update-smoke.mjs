@@ -21,7 +21,7 @@ export function smokePaths(scratch){
 
 export function smokeLauncher(profile){
   if(!path.isAbsolute(profile))throw Error('Smoke profile must be absolute');
-  return '#!/bin/bash\nexec /usr/bin/open -n -W --env '+mac.shellQuote('KVALAH_TEST_ROOT='+profile)+
+  return '#!/bin/bash\nexec /usr/bin/open -n -g -W --env '+mac.shellQuote('KVALAH_TEST_ROOT='+profile)+
     ' --env KVALAH_SMOKE_TEST=1 --env KVALAH_MAC_UPDATE_SMOKE=1 "$@"\n';
 }
 

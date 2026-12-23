@@ -94,7 +94,7 @@ import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 const [bundle,profile]=process.argv.slice(2);
-const open=spawnSync('/usr/bin/open',['-n','-W','--env',`KVALAH_TEST_ROOT=${profile}`,
+const open=spawnSync('/usr/bin/open',['-n','-g','-W','--env',`KVALAH_TEST_ROOT=${profile}`,
   '--env','KVALAH_SMOKE_TEST=1','--stderr',path.join(profile,'native-stderr.log'),bundle],{encoding:'utf8',timeout:90000});
 for(const name of ['native-stderr.log','smoke-error.txt']){
   const file=path.join(profile,name);
