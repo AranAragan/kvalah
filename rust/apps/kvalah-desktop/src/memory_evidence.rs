@@ -3,6 +3,7 @@
 pub(crate) mod hosted_ci;
 pub(crate) mod outcome;
 pub(crate) mod pilot_inputs;
+pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},

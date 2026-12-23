@@ -202,6 +202,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::replay_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-preconnect-stop" {
+        return memory_evidence::stop_probe::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-hosted-ci-roster" {
         return memory_evidence::hosted_ci::roster_cli(args);
     }

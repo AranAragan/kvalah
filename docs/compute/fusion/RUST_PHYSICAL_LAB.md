@@ -87,6 +87,7 @@ kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [verifier-pin]
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
+kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
 kvalah-desktop --memory-hosted-ci-roster
 kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
@@ -138,6 +139,12 @@ an explicit Windows handle list. The broker and CUDA still use no inherited
 streams. The Desktop keeps the existing reservation, relay, Stop and ownership
 fence until the owned Job and both relay pumps have ended. The archived Python
 process wrapper remains available for reproducing historical observations.
+
+The pre-connection Stop review reads immutable copies and independently pinned
+digests for native acknowledgements, receiver readiness, release, and denied
+replay. With both historical ledger snapshots it can also reconcile the zero-wire
+settlement for that exact generation while reporting unrelated later entries.
+An authenticated wait for the first response byte requires its own evidence.
 
 The static checks run before local campaign consent. The quality check
 uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
