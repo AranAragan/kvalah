@@ -157,6 +157,10 @@ async fn main() -> io::Result<()> {
     if first == "--memory-nvml-sensor" {
         return memory_nvml::worker(args);
     }
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    if first == http::SANDBOX_WORKER {
+        return http::fragment_sandbox_worker(args);
+    }
     if first == "--version" {
         if args.next().is_some() {
             return Err(io::Error::other("unexpected version argument"));

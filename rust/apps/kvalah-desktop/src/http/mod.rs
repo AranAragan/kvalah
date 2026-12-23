@@ -5,6 +5,8 @@ mod agent_children;
 mod attachments;
 mod chats;
 mod compute;
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+pub(crate) use compute::physical::pair::{SANDBOX_WORKER, fragment_sandbox_worker};
 mod devices;
 mod generation;
 mod history;

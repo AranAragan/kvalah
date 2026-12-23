@@ -590,6 +590,7 @@ pub(super) fn preflight(
 
 pub(super) struct TransferAttempt<'a> {
     pub session: &'a lab::Session,
+    pub config_pin: &'a str,
     pub deadline: Instant,
     pub probe: bool,
     pub capture: bool,
@@ -606,10 +607,12 @@ pub(super) fn execute(
 ) -> io::Result<()> {
     let TransferAttempt {
         session,
+        config_pin,
         deadline,
         probe,
         capture,
     } = attempt;
+    let scope = format!("mt01-{}", recipe.packet.mode);
     let generation = &session.generation.to_string();
     let (cpu, available) = budget;
     let TransferPlan {
@@ -674,7 +677,14 @@ pub(super) fn execute(
             config,
             &sandbox.home,
             &sandbox.leaf,
-            (generation, cpu, deadline),
+            fragment::Ticket {
+                profile: path,
+                scope: &scope,
+                config: config_pin,
+                generation,
+                cpu,
+                deadline,
+            },
             Arc::clone(&wire),
             gate,
             if probe {

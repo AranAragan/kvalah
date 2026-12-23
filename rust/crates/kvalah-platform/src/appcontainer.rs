@@ -15,7 +15,10 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Security::{
             Authorization::ConvertSidToStringSidW, EqualSid, FreeSid, GetLengthSid,
             GetTokenInformation, Isolation::DeriveAppContainerSidFromAppContainerName, PSID,
@@ -23,7 +26,9 @@ use windows_sys::{
             TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenAppContainerSid, TokenCapabilities,
             TokenIsAppContainer,
         },
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
         System::{
+            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
             JobObjects::{
                 CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
                 JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -36,13 +41,14 @@ use windows_sys::{
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{
                 CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
-                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-                GetProcessIoCounters, GetProcessMitigationPolicy, IO_COUNTERS,
+                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+                GetExitCodeProcess, GetProcessIoCounters, GetProcessMitigationPolicy, IO_COUNTERS,
                 InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-                ProcessChildProcessPolicy, QueryFullProcessImageNameW, ResumeThread,
-                STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                PROCESS_INFORMATION, ProcessChildProcessPolicy, QueryFullProcessImageNameW,
+                ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+                WaitForSingleObject,
             },
         },
     },
@@ -260,15 +266,67 @@ pub fn monotonic_ns() -> io::Result<u64> {
     .map_err(io::Error::other)
 }
 
+/// Pipe duplicates with an explicit inheritance list. Only the dedicated
+/// fragment supervisor creates these, so unrelated launches cannot inherit them.
+struct StandardPipes([OwnedHandle; 3]);
+
+impl StandardPipes {
+    fn current() -> io::Result<Self> {
+        let kinds = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        // SAFETY: querying the current process's standard handle table.
+        let originals = kinds.map(|kind| unsafe { GetStdHandle(kind) });
+        for (index, &handle) in originals.iter().enumerate() {
+            if handle.is_null()
+                || handle == INVALID_HANDLE_VALUE
+                || originals[..index].contains(&handle)
+                // SAFETY: GetFileType inspects a valid local handle or reports failure.
+                || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE
+            {
+                return Err(denied(
+                    "isolated receiver requires three dedicated standard pipes",
+                ));
+            }
+        }
+        let duplicate = |source| -> io::Result<OwnedHandle> {
+            let mut target = null_mut();
+            // SAFETY: the input and output tables are those of this process.
+            unsafe {
+                let process = GetCurrentProcess();
+                ok(
+                    DuplicateHandle(
+                        process,
+                        source,
+                        process,
+                        &mut target,
+                        0,
+                        1,
+                        DUPLICATE_SAME_ACCESS,
+                    ),
+                    "prepare explicit receiver pipe",
+                )?;
+                Ok(OwnedHandle::from_raw_handle(target))
+            }
+        };
+        Ok(Self([
+            duplicate(originals[0])?,
+            duplicate(originals[1])?,
+            duplicate(originals[2])?,
+        ]))
+    }
+
+    fn handles(&self) -> [HANDLE; 3] {
+        self.0.each_ref().map(AsRawHandle::as_raw_handle)
+    }
+}
+
 struct Attributes(Vec<usize>);
 
 impl Attributes {
-    fn new() -> io::Result<Self> {
-        const COUNT: u32 = 3;
+    fn new(count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // SAFETY: a null list requests only the required allocation extent.
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), COUNT, 0, &mut bytes);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes);
         }
         if !(1..=64 * 1024).contains(&bytes) {
             return Err(denied("AppContainer attribute extent"));
@@ -277,7 +335,7 @@ impl Attributes {
         // SAFETY: raw is aligned and has at least the required size.
         ok(
             unsafe {
-                InitializeProcThreadAttributeList(raw.as_mut_ptr().cast(), COUNT, 0, &mut bytes)
+                InitializeProcThreadAttributeList(raw.as_mut_ptr().cast(), count, 0, &mut bytes)
             },
             "initialize AppContainer attributes",
         )?;
@@ -437,6 +495,19 @@ fn verify_image(process: HANDLE, approved: &Path) -> io::Result<()> {
 
 impl Process {
     pub fn start(launch: Launch<'_>) -> io::Result<Self> {
+        Self::start_restricted(launch, None)
+    }
+
+    /// Run in a dedicated supervisor whose only child launch is this receiver.
+    /// The numerical worker and page broker continue to use zero inherited handles.
+    pub fn start_with_standard_pipes(launch: Launch<'_>, deadline_ns: u64) -> io::Result<Self> {
+        Self::start_restricted(launch, Some((StandardPipes::current()?, deadline_ns)))
+    }
+
+    fn start_restricted(
+        launch: Launch<'_>,
+        stdio: Option<(StandardPipes, u64)>,
+    ) -> io::Result<Self> {
         if !(1..=25).contains(&launch.cpu_percent)
             || launch.process_memory == 0
             || !launch.executable.is_absolute()
@@ -464,8 +535,10 @@ impl Process {
         let restrict_children: u32 = 1;
         let job = job(launch.cpu_percent, launch.process_memory)?;
         let raw_job = job.as_raw_handle();
-        let mut attributes = Attributes::new()?;
-        // SAFETY: all three attribute values and their borrowed handles stay valid through CreateProcessW.
+        let inherited = stdio.as_ref().map(|(pipes, _)| pipes.handles());
+        let deadline = stdio.as_ref().map(|(_, ns)| *ns);
+        let mut attributes = Attributes::new(3 + u32::from(inherited.is_some()))?;
+        // SAFETY: all attribute values and their borrowed handles stay valid through CreateProcessW.
         unsafe {
             attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
             attributes.set(
@@ -477,8 +550,20 @@ impl Process {
         let mut start = STARTUPINFOEXW::default();
         start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         start.lpAttributeList = attributes.ptr();
+        if let Some(handles) = &inherited {
+            // SAFETY: these three private pipe handles are the complete inheritance list.
+            unsafe {
+                attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+            }
+            start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            [
+                start.StartupInfo.hStdInput,
+                start.StartupInfo.hStdOutput,
+                start.StartupInfo.hStdError,
+            ] = *handles;
+        }
         let mut child = PROCESS_INFORMATION::default();
-        // SAFETY: all pointers reference suitably sized live buffers; inheritance is disabled.
+        // SAFETY: all pointers reference live buffers and any inheritance uses the explicit list.
         // Windows creates the process suspended and in the restricted Job in the same operation.
         ok(
             unsafe {
@@ -487,7 +572,7 @@ impl Process {
                     command.as_mut_ptr(),
                     null(),
                     null(),
-                    0,
+                    BOOL::from(inherited.is_some()),
                     EXTENDED_STARTUPINFO_PRESENT
                         | CREATE_SUSPENDED
                         | CREATE_UNICODE_ENVIRONMENT
@@ -500,6 +585,8 @@ impl Process {
             },
             "create suspended restricted AppContainer process",
         )?;
+        drop(attributes);
+        drop(stdio);
         // SAFETY: a successful launch transfers these two independent handles.
         let (process, thread) = unsafe {
             (
@@ -540,6 +627,12 @@ impl Process {
             verify_image(child.process.as_raw_handle(), &approved)?;
             child.initial_read_bytes = child.read_bytes()?;
             child.before_resume_ns = monotonic_ns()?;
+            if deadline.is_some_and(|ns| ns <= child.before_resume_ns) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "AppContainer receiver deadline before resume",
+                ));
+            }
             // SAFETY: thread is the primary suspended thread of the newly created process.
             if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
                 return Err(os_failure("resume restricted AppContainer process"));
@@ -704,17 +797,24 @@ mod tests {
         {
             return Ok(());
         }
-        use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            System::Console::{
-                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-            },
-        };
-        for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: GetStdHandle queries only this test process's standard handle table.
-            let handle = unsafe { GetStdHandle(kind) };
-            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                return Err(denied("test child received an undeclared standard handle"));
+        if std::env::var_os("KVALAH_OFFLINE_APPCONTAINER_PIPE_FIXTURE").as_deref()
+            == Some(OsStr::new("1"))
+        {
+            use std::io::{Read, Write};
+            let mut input = [0; 8];
+            io::stdin().read_exact(&mut input)?;
+            if &input != b"fixture\n" {
+                return Err(denied("AppContainer stdin bytes changed"));
+            }
+            writeln!(io::stdout().lock(), "fixture-pipe-out")?;
+            writeln!(io::stderr().lock(), "fixture-pipe-err")?;
+        } else {
+            for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: GetStdHandle queries only this test process's standard handle table.
+                let handle = unsafe { GetStdHandle(kind) };
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    return Err(denied("test child received an undeclared standard handle"));
+                }
             }
         }
         std::fs::write("fixture-child-pid", std::process::id().to_string())
@@ -723,15 +823,31 @@ mod tests {
     #[test]
     #[ignore = "runs the disposable AppContainer fixture inside the Kvalah lifetime Job"]
     fn windows_appcontainer_preserves_outer_lifetime_job() -> io::Result<()> {
-        use std::process::{Command, Stdio};
+        run_nested_fixture(false)?;
+        run_nested_fixture(true)
+    }
+
+    fn run_nested_fixture(with_pipes: bool) -> io::Result<()> {
+        use std::{
+            io::{Read, Write},
+            process::{Command, Stdio},
+        };
         let mut command = Command::new(std::env::current_exe()?);
-        command.args([
-            "--exact",
-            "appcontainer::tests::windows_appcontainer_starts_restricted_and_drains_its_private_job",
-            "--ignored",
-        ]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .args([
+                "--exact",
+                "appcontainer::tests::windows_appcontainer_starts_restricted_and_drains_its_private_job",
+                "--ignored",
+            ])
+            .env("KVALAH_OFFLINE_APPCONTAINER_PIPE_FIXTURE", if with_pipes { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut owned = crate::OwnedProcess::spawn(command)?;
-        let (input, mut output, mut errors) = owned.take_pipes()?;
+        let (mut input, mut output, mut errors) = owned.take_pipes()?;
+        if with_pipes {
+            input.write_all(b"fixture\n")?;
+        }
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -739,10 +855,15 @@ mod tests {
                 owned.drain_after_exit(deadline.saturating_duration_since(Instant::now()))?;
                 let mut stdout = String::new();
                 let mut stderr = String::new();
-                use std::io::Read;
                 output.read_to_string(&mut stdout)?;
                 errors.read_to_string(&mut stderr)?;
-                if !status.success() || !stdout.contains("1 passed") {
+                if !status.success()
+                    || !stdout.contains("1 passed")
+                    || stdout.contains("fixture-pipe-out") != with_pipes
+                    || stderr.contains("fixture-pipe-err") != with_pipes
+                    || stdout.contains("fixture-pipe-err")
+                    || stderr.contains("fixture-pipe-out")
+                {
                     return Err(io::Error::other(format!(
                         "nested AppContainer smoke failed: {status}; {stdout}; {stderr}"
                     )));
@@ -806,7 +927,13 @@ mod tests {
             std::fs::copy(std::env::current_exe()?, &image)?;
             let mut environment = laboratory_environment(&directory)?;
             environment.insert("KVALAH_OFFLINE_APPCONTAINER_FIXTURE", "1".into());
-            let process = Process::start(Launch {
+            let with_pipes = std::env::var_os("KVALAH_OFFLINE_APPCONTAINER_PIPE_FIXTURE")
+                .as_deref()
+                == Some(OsStr::new("1"));
+            if with_pipes {
+                environment.insert("KVALAH_OFFLINE_APPCONTAINER_PIPE_FIXTURE", "1".into());
+            }
+            let launch = Launch {
                 package: &name,
                 executable: &image,
                 working_directory: &directory,
@@ -818,7 +945,12 @@ mod tests {
                 environment,
                 cpu_percent: 25,
                 process_memory: 256 << 20,
-            })?;
+            };
+            let process = if with_pipes {
+                Process::start_with_standard_pipes(launch, monotonic_ns()? + 5_000_000_000)?
+            } else {
+                Process::start(launch)?
+            };
             if process.creation_ticks() == 0 || process.pid() == 0 || process.sid_bytes().is_empty()
             {
                 return Err(denied("missing disposable process identity"));

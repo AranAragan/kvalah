@@ -10,13 +10,14 @@ use kvalah_memory_lab::{
     FragmentRead, FragmentReceiver, ReadGrant,
     attempt_evidence::{FailureCode, Phase},
 };
-use kvalah_platform::OwnedProcess;
+use kvalah_platform::{OwnedProcess, appcontainer};
+use kvalah_protocol::hash::sha256_reader;
 use kvalah_transport::duplex::WireQuota;
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, Read, Write},
     net::{Shutdown, TcpStream},
-    os::windows::fs::MetadataExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -28,13 +29,10 @@ use std::{
 
 const SCOPE: &str = "mt01-fragment";
 const CONTEXT: &str = "728f86cbf821a1379c5ed20cd7b5bf1a34f4d4732ed5d32b1a57ed9de81efc51";
-// The installed interpreter runs in the supervised PID. The venv redirector
-// used by scoring creates another interpreter process and is not a launcher.
-const PYTHON: &str = "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a";
-const LAUNCH: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../scripts/lab/memory-transfer/launch_fragment.py"
-));
+const RECEIVER_IMAGE: &str = "kvalah-memory-lab.exe";
+const RECEIVER_MEMORY: usize = 256 << 20;
+const RECEIVER_WINDOW: Duration = Duration::from_secs(72);
+pub(crate) const SANDBOX_WORKER: &str = "--memory-fragment-sandbox-worker";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +45,8 @@ pub(super) struct Plan {
     pub package: String,
     pub desktop: String,
     pub helper: String,
-    pub python: PathBuf,
+    #[serde(default, rename = "python")]
+    _historical_launcher: Option<PathBuf>,
     pub denied: [String; 4],
 }
 
@@ -88,7 +87,6 @@ impl Plan {
                         }))
                 && self.local_ip.is_private()
                 && self.local_ip != *self.endpoint.ip()
-                && self.python.is_absolute()
                 && self.denied.iter().all(|s| Path::new(s).is_absolute()),
             "fragment configuration",
         )?;
@@ -103,21 +101,13 @@ impl Plan {
     }
 
     pub(super) fn verify_images(&self, home: &Path, leaf: &[u8]) -> io::Result<()> {
-        verify_script_launcher(&self.python)?;
         require(
             digest_file(&std::env::current_exe()?)? == self.desktop
-                && digest_file(&home.join("kvalah-memory-lab.exe"))? == self.helper
+                && digest_file(&home.join(RECEIVER_IMAGE))? == self.helper
                 && fs::read(home.join("identity.der"))? == leaf,
             "fragment supervisor image or receiver identity",
         )
     }
-}
-
-pub(super) fn verify_script_launcher(python: &Path) -> io::Result<()> {
-    require(
-        python.is_absolute() && digest_file(python)? == PYTHON,
-        "short supervisor interpreter image",
-    )
 }
 
 pub(super) fn package_home(package: &str) -> io::Result<PathBuf> {
@@ -152,6 +142,164 @@ pub(super) fn package_home(package: &str) -> io::Result<PathBuf> {
         "unexpected AppContainer directory",
     )?;
     Ok(actual)
+}
+
+/// The dedicated worker only launches the approved image with the receiver
+/// action. Desktop retains the original owner, traffic reservations and relay.
+pub(crate) fn sandbox_worker(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let args: Option<Vec<_>> = args.map(|value| value.into_string().ok()).collect();
+    let args = args.ok_or_else(invalid)?;
+    let [
+        profile,
+        scope,
+        config,
+        generation,
+        package,
+        image_pin,
+        cpu,
+        deadline,
+    ] = args.as_slice()
+    else {
+        return Err(invalid());
+    };
+    let profile = Path::new(profile);
+    let cpu: u8 = cpu.parse().map_err(io::Error::other)?;
+    let deadline_ns: u64 = deadline.parse().map_err(io::Error::other)?;
+    let authorize = || {
+        let session = lab::check(profile, config, scope, false)?;
+        let policy = crate::ownership::limits::policy(profile, host::platform_default_policy())?;
+        require(
+            session.generation.to_string() == *generation
+                && (1..=25).contains(&cpu)
+                && cpu <= policy.cpu_target_pct
+                && appcontainer::monotonic_ns()? < deadline_ns,
+            "fragment sandbox authority or deadline changed",
+        )
+    };
+    authorize()?;
+    let (recipe, consumed) = match scope.as_str() {
+        SCOPE => ("fragment.json", "consumed"),
+        "mt01-score-short"
+        | "mt01-score-short-four"
+        | "mt01-score-short-cache-v1"
+        | "mt01-score-four" => ("memory.json", "short-network-consumed"),
+        _ => return Err(io::Error::other("fragment sandbox scope")),
+    };
+    require(
+        profile.is_absolute() && package.starts_with("Kvalah.MT01.Rx."),
+        "fragment sandbox profile",
+    )?;
+    let dir = Directory::open(profile).map_err(io::Error::other)?;
+    require(
+        required(&dir, consumed)? == generation.as_bytes()
+            && lab::digest(&required(&dir, recipe)?) == *config,
+        "fragment sandbox generation was not started by the owner",
+    )?;
+    let home = package_home(package)?;
+    let sandbox = Directory::open(&home).map_err(io::Error::other)?;
+    let raw = sandbox
+        .read("fragment-receiver.json", 64 * 1024)
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)?;
+    let request: FragmentReceiver = serde_json::from_slice(&raw)?;
+    request.fragment.validate()?;
+    require(
+        request.generation == *generation
+            && request.protocol == CONTEXT
+            && matches!(
+                (scope.as_str(), &request.fragment),
+                (SCOPE, ReadGrant::Single(_))
+                    | (
+                        "mt01-score-short" | "mt01-score-short-four",
+                        ReadGrant::Short(_)
+                    )
+                    | ("mt01-score-short-cache-v1", ReadGrant::Qualification(_))
+                    | ("mt01-score-four", ReadGrant::Campaign(_))
+            ),
+        "fragment sandbox request differs from the authorized generation",
+    )?;
+    let image = home.join(RECEIVER_IMAGE);
+    // The lock covers the approved bytes through suspended process creation.
+    let locked = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(&image)?;
+    let metadata = locked.metadata()?;
+    require(
+        metadata.is_file()
+            && metadata.file_attributes() & 0x400 == 0
+            && metadata.len() <= 64 << 20
+            && sha256_reader(&locked)?.to_string() == *image_pin,
+        "fragment sandbox image differs from the authorized digest",
+    )?;
+    authorize()?;
+    let remaining = Duration::from_nanos(
+        deadline_ns
+            .checked_sub(appcontainer::monotonic_ns()?)
+            .ok_or_else(invalid)?,
+    );
+    require(
+        !remaining.is_zero() && remaining <= RECEIVER_WINDOW,
+        "fragment sandbox deadline outside the existing window",
+    )?;
+    let end = Instant::now().checked_add(remaining).ok_or_else(invalid)?;
+    sandbox
+        .create("fragment-native-started", generation.as_bytes())
+        .map_err(io::Error::other)?;
+    let child = appcontainer::Process::start_with_standard_pipes(
+        appcontainer::Launch {
+            package,
+            executable: &image,
+            working_directory: &home,
+            arguments: &[OsStr::new("pull-isolated-fragment")],
+            environment: appcontainer::laboratory_environment(&home)?,
+            cpu_percent: cpu,
+            process_memory: RECEIVER_MEMORY,
+        },
+        deadline_ns,
+    )?;
+    let pid = child.pid();
+    eprintln!(
+        "{}",
+        json!({
+            "appcontainer_launch":true,"pid":pid,"parent":std::process::id(),
+            "creation_ticks":child.creation_ticks().to_string(),"binary_sha256":image_pin,
+            "appcontainer_sid_sha256":lab::digest(child.sid_bytes()),"capabilities":0,
+            "handles":3,"cpu_pct":cpu,"job_member_count":1,"memory_limit_bytes":RECEIVER_MEMORY,
+            "action":"pull-isolated-fragment","no_child_process_creation":true,"detached":true,
+            "generation":generation,"run":request.fragment.run(),"native_receiver_host":true,
+            "before_resume_ns":child.before_resume().0,
+        })
+    );
+    let (result, drained) = loop {
+        match authorize().and_then(|()| child.try_wait()) {
+            Ok(Some(exit)) => {
+                let drained = child.drain(end)?;
+                break (require(exit == 0, "isolated receiver failed"), drained);
+            }
+            Ok(None) => {
+                thread::sleep(
+                    Duration::from_millis(20).min(end.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => {
+                let drained = child.terminate(Instant::now() + Duration::from_secs(3))?;
+                break (Err(error), drained);
+            }
+        }
+    };
+    eprintln!(
+        "{}",
+        json!({
+            "appcontainer_terminal":true,"pid":pid,
+            "exit":child.try_wait()?.ok_or_else(invalid)?,"job_member_count":drained.members,
+            "job_active":0,"job_drained":true,"job_rechecks":drained.rechecks,
+            "generation":generation,"run":request.fragment.run(),"native_receiver_host":true,
+            "job_empty_observed_ns":appcontainer::monotonic_ns()?,
+        })
+    );
+    result
 }
 
 pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Result<()> {
@@ -277,7 +425,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         &plan,
         &home,
         &leaf,
-        (&session.generation.to_string(), cpu, deadline),
+        Ticket {
+            profile: path,
+            scope: SCOPE,
+            config: &pin,
+            generation: &session.generation.to_string(),
+            cpu,
+            deadline,
+        },
         wire.clone(),
         &mut check,
         Start::Operator,
@@ -382,7 +537,13 @@ impl Events {
         Ok(())
     }
 
-    fn isolated(&self, plan: &Plan, launcher_pid: u32, leaf: &[u8]) -> io::Result<bool> {
+    fn isolated(
+        &self,
+        plan: &Plan,
+        launcher_pid: u32,
+        leaf: &[u8],
+        generation: &str,
+    ) -> io::Result<bool> {
         let (Some(launcher), Some(ready)) = (&self.launcher, &self.ready) else {
             return Ok(false);
         };
@@ -390,6 +551,13 @@ impl Events {
             launcher["parent"].as_u64() == Some(u64::from(launcher_pid))
                 && launcher["pid"].as_u64().is_some_and(|id| id > 0)
                 && launcher["pid"] == ready["pid"]
+                && launcher["generation"] == generation
+                && launcher["run"] == plan.fragment.run()
+                && launcher["native_receiver_host"] == true
+                && launcher["action"] == "pull-isolated-fragment"
+                && launcher["before_resume_ns"]
+                    .as_u64()
+                    .is_some_and(|ns| ns > 0)
                 && launcher["capabilities"] == 0
                 && launcher["handles"] == 3
                 && launcher["job_member_count"] == 1
@@ -544,16 +712,32 @@ impl Start {
     }
 }
 
+pub(super) struct Ticket<'a> {
+    pub profile: &'a Path,
+    pub scope: &'a str,
+    pub config: &'a str,
+    pub generation: &'a str,
+    pub cpu: u8,
+    pub deadline: Instant,
+}
+
 pub(super) fn supervise(
     plan: &Plan,
     home: &Path,
     leaf: &[u8],
-    ticket: (&str, u8, Instant),
+    ticket: Ticket<'_>,
     wire: Arc<WireQuota>,
     check: &mut impl FnMut(LabRole) -> io::Result<()>,
     start: Start,
 ) -> io::Result<io::Result<Vec<Value>>> {
-    let (generation, cpu, deadline) = ticket;
+    let Ticket {
+        profile,
+        scope,
+        config: config_pin,
+        generation,
+        cpu,
+        deadline,
+    } = ticket;
     let request = FragmentReceiver {
         target: plan.endpoint,
         peer: plan.peer.clone(),
@@ -577,18 +761,31 @@ pub(super) fn supervise(
     if let Err(error) = check(LabRole::Read).and_then(|_| plan.verify_images(home, leaf)) {
         return Ok(Err(error));
     }
-    let mut command = Command::new(&plan.python);
+    let worker_now = appcontainer::monotonic_ns()?;
+    let window = deadline
+        .saturating_duration_since(Instant::now())
+        .min(RECEIVER_WINDOW);
+    if window.is_zero() {
+        return Ok(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "fragment supervisor deadline",
+        )));
+    }
+    let worker_deadline = worker_now
+        .checked_add(u64::try_from(window.as_nanos()).map_err(io::Error::other)?)
+        .ok_or_else(invalid)?;
+    let mut command = Command::new(std::env::current_exe()?);
     command
+        .arg(SANDBOX_WORKER)
+        .arg(profile)
         .args([
-            "-I",
-            "-B",
-            "-S",
-            "-c",
-            LAUNCH,
-            "relay",
+            scope,
+            config_pin,
+            generation,
             &plan.package,
             &plan.helper,
             &cpu.to_string(),
+            &worker_deadline.to_string(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -659,7 +856,7 @@ pub(super) fn supervise(
             if let Ok(value) = events.recv_timeout(Duration::from_millis(40)) {
                 facts.record(value?, leaf, start, plan, generation)?;
             }
-            if bridged.is_none() && facts.isolated(plan, pid, leaf)? {
+            if bridged.is_none() && facts.isolated(plan, pid, leaf, generation)? {
                 start.event(&json!({"fragment_ready_to_connect":true, "run":plan.fragment.run()}));
                 match start {
                     Start::Operator => {
@@ -735,7 +932,7 @@ pub(super) fn supervise(
         result?;
         relay?;
         require(
-            facts.isolated(plan, pid, leaf)?,
+            facts.isolated(plan, pid, leaf, generation)?,
             "fragment receiver proof missing",
         )?;
         let witness = facts.witness.ok_or_else(invalid)?;
@@ -745,9 +942,19 @@ pub(super) fn supervise(
         let terminal = facts.terminal.ok_or_else(invalid)?;
         require(
             terminal["pid"] == launch["pid"]
+                && terminal["generation"] == generation
+                && terminal["run"] == plan.fragment.run()
+                && terminal["native_receiver_host"] == true
                 && terminal["exit"] == 0
                 && terminal["job_active"] == 0
                 && terminal["job_drained"] == true
+                && terminal["job_empty_observed_ns"]
+                    .as_u64()
+                    .is_some_and(|ended| {
+                        launch["before_resume_ns"]
+                            .as_u64()
+                            .is_some_and(|started| started <= ended)
+                    })
                 && launch["pid"].as_u64() == Some(u64::from(witness.pid))
                 && witness.run == plan.fragment.run()
                 && witness.object == plan.fragment.subject()?

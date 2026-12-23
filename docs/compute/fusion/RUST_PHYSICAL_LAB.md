@@ -130,6 +130,15 @@ or the JSON array of pages from `gh api --paginate --slurp`. Rust checks
 the response counts, run identity and all recorded attempts. The independent
 checkout observations and the signed index have their own sources.
 
+The protected fragment receiver uses a dedicated native Desktop worker as the
+parent of the AppContainer helper. It rechecks the enrolled generation, recipe
+and consumed marker, then holds the pinned helper image through process creation.
+The helper receives the three named standard streams of the encrypted relay by
+an explicit Windows handle list. The broker and CUDA still use no inherited
+streams. The Desktop keeps the existing reservation, relay, Stop and ownership
+fence until the owned Job and both relay pumps have ended. The archived Python
+process wrapper remains available for reproducing historical observations.
+
 The static checks run before local campaign consent. The quality check
 uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
 Keep the accepted short receipt in quality-one-accepted.json and the

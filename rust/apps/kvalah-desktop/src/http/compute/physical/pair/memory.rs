@@ -963,6 +963,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 (cpu, traffic),
                 short::TransferAttempt {
                     session: &session,
+                    config_pin: &pinning,
                     deadline,
                     probe: short_probe,
                     capture: campaign_command || captured_short,

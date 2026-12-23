@@ -40,6 +40,38 @@ fn accounting_commands_reach_only_the_enabled_laboratory_path() -> std::io::Resu
     Ok(())
 }
 
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+#[test]
+fn fragment_sandbox_worker_requires_a_live_host_authority() -> std::io::Result<()> {
+    let profile = tempfile::tempdir()?;
+    fs::write(
+        profile.path().join(".kvalah-desktop-lab"),
+        b"kvalah-desktop-lab/1",
+    )?;
+    fs::write(profile.path().join("consumed"), b"7")?;
+    let stopped = Command::new(env!("CARGO_BIN_EXE_kvalah-desktop"))
+        .arg("--memory-fragment-sandbox-worker")
+        .arg(profile.path())
+        .args([
+            "mt01-fragment",
+            &"7".repeat(64),
+            "7",
+            &format!("Kvalah.MT01.Rx.{}", "8".repeat(32)),
+            &"9".repeat(64),
+            "25",
+            "1",
+        ])
+        .env("PATH", "")
+        .env("KVALAH_LAB_AUTHORITY_DIR", profile.path())
+        .output()?;
+    assert!(!stopped.status.success() && stopped.stdout.is_empty());
+    let reason = String::from_utf8_lossy(&stopped.stderr);
+    assert!(reason.contains("unmarked lab authority"), "{reason}");
+    assert!(!reason.contains("appcontainer_launch"));
+    assert_eq!(profile.path().read_dir()?.count(), 2);
+    Ok(())
+}
+
 #[test]
 fn quota_calibration_is_opt_in_and_has_no_physical_credit() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
