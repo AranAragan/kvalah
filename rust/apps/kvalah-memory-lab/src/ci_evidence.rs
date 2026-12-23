@@ -32,6 +32,37 @@ struct Job {
     checkout_tree: Option<String>,
     log_sha256: Option<String>,
     observations_before_first_step: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner: Option<RunnerEvidence>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerEvidence {
+    id: Option<u64>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+}
+
+impl RunnerEvidence {
+    fn assigned(&self) -> bool {
+        self.id.is_some_and(|id| id > 0)
+    }
+
+    fn phase(&self, status: &str, steps: usize) -> &'static str {
+        if self.assigned() {
+            "assigned"
+        } else if steps > 0 {
+            "runner_unconfirmed_after_steps"
+        } else {
+            match status {
+                "pending" => "pending",
+                "queued" => "queued",
+                "completed" if self.id == Some(0) => "completed_unassigned",
+                _ => "runner_unconfirmed",
+            }
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -58,6 +89,7 @@ struct IndependentJob {
     conclusion: Option<String>,
     steps: usize,
     checkout: Option<String>,
+    runner_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +129,16 @@ struct CheckedJob {
     expected_artifact_uploads: usize,
     skipped_steps: Vec<String>,
     outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner: Option<CheckedRunner>,
+}
+
+#[derive(Serialize)]
+struct CheckedRunner {
+    status: String,
+    phase: &'static str,
+    #[serde(flatten)]
+    evidence: RunnerEvidence,
 }
 
 #[derive(Serialize)]
@@ -274,6 +316,9 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             || observed.run != job.run_id
             || observed.conclusion != job.conclusion
             || observed.steps != job.steps.len()
+            || observed
+                .runner_id
+                .is_some_and(|id| job.runner.as_ref().and_then(|runner| runner.id) != Some(id))
         {
             return Err(invalid("independent CI job and operator ledger disagree"));
         }
@@ -284,6 +329,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
         let outcome = match job.conclusion.as_deref() {
             Some("success")
                 if job.status == "completed"
+                    && job.runner.as_ref().is_none_or(RunnerEvidence::assigned)
                     && job.checkout_sha.as_deref() == Some(&anchors.commit)
                     && job.checkout_tree.as_deref() == Some(&anchors.tree)
                     && observed
@@ -326,6 +372,11 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
                         || matches_step("upload-artifact", &step.name))
             })
             .count();
+        let runner = job.runner.map(|evidence| CheckedRunner {
+            phase: evidence.phase(&job.status, job.steps.len()),
+            status: job.status,
+            evidence,
+        });
         jobs.push(CheckedJob {
             workflow: job.workflow,
             name: job.name,
@@ -341,6 +392,7 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
             expected_artifact_uploads,
             skipped_steps,
             outcome,
+            runner,
         });
     }
     if !observations.is_empty() || roster.len() != EXPECTED_JOBS.len() {

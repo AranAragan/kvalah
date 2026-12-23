@@ -1,5 +1,5 @@
 //! Build an operator ledger from the raw GitHub responses and job logs.
-use super::{Job, Step, checked_attempt, checkout_in_log, invalid, known_id};
+use super::{Job, RunnerEvidence, Step, checked_attempt, checkout_in_log, invalid, known_id};
 use crate::{campaign_evidence::EXPECTED_JOBS, hash, hex};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -55,6 +55,9 @@ struct RawJob {
     status: String,
     conclusion: Option<String>,
     steps: Vec<Step>,
+    runner_id: Option<u64>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +158,14 @@ pub fn collect(
         let raw = read_jobs(run.id)?;
         raw_api_sha256.insert(format!("jobs/{}.json", run.id), hex(&hash(&raw)));
         for observed in all_pages::<RawJob>(&raw)? {
+            let runner = (observed.runner_id.is_some()
+                || observed.started_at.is_some()
+                || observed.completed_at.is_some())
+            .then_some(RunnerEvidence {
+                id: observed.runner_id,
+                started_at: observed.started_at,
+                completed_at: observed.completed_at,
+            });
             let mut job = Job {
                 id: observed.id,
                 run_id: observed.run_id,
@@ -170,6 +181,7 @@ pub fn collect(
                 checkout_sha: None,
                 checkout_tree: None,
                 log_sha256: None,
+                runner,
             };
             if !checked_attempt(&job, &scope.commit)
                 || job.run_id != run.id
@@ -351,5 +363,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn retains_runner_assignment_without_treating_queue_time_as_execution() -> io::Result<()> {
+        let mut jobs = list();
+        jobs[0]["jobs"][0]["runner_id"] = json!(203);
+        jobs[0]["jobs"][0]["started_at"] = json!("2026-12-23T17:34:17Z");
+        jobs[0]["jobs"][1]["runner_id"] = json!(0);
+        jobs[0]["jobs"][1]["started_at"] = json!("2026-12-23T17:19:13Z");
+        jobs[0]["jobs"][1]["completed_at"] = json!("2026-12-23T17:34:15Z");
+        let ledger = run(&runs(), &jobs)?;
+        let find = |id| ledger.attempts.iter().find(|job| job.id == id).unwrap();
+        let assigned = find(301);
+        assert!(assigned.runner.as_ref().unwrap().assigned());
+        let cancelled = find(312);
+        let runner = cancelled.runner.as_ref().unwrap();
+        assert_eq!(
+            runner.phase(&cancelled.status, cancelled.steps.len()),
+            "completed_unassigned"
+        );
+        assert_eq!(runner.phase("pending", 0), "pending");
+        assert_eq!(runner.phase("queued", 0), "queued");
+        assert_eq!(
+            runner.phase("completed", 1),
+            "runner_unconfirmed_after_steps"
+        );
+        assert!(!runner.assigned());
+        assert_eq!(runner.completed_at.as_deref(), Some("2026-12-23T17:34:15Z"));
+        assert!(find(302).runner.is_none());
+        Ok(())
     }
 }
