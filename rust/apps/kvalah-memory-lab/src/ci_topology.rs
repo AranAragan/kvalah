@@ -22,6 +22,7 @@ pub enum QueuePolicy {
     QueuedRustFusion,
     QueuedRustMacArchive,
     QueuedRustOffloadAccounting,
+    QueuedRustNativeParity,
 }
 
 #[derive(Clone, Copy)]
@@ -449,14 +450,19 @@ const OFFLOAD_TOPOLOGY_LEGACY: &str = r#""$topology" queued-rust-offload "$GITHU
 const OFFLOAD_TOPOLOGY_ACCOUNTING: &str =
     r#""$topology" queued-rust-offload-accounting "$GITHUB_WORKSPACE""#;
 
-fn check_offload_proof(lines: &[&str], native_accounting: bool) -> io::Result<()> {
+const OFFLOAD_TOPOLOGY_NATIVE_PARITY: &str =
+    r#""$topology" queued-rust-native-parity "$GITHUB_WORKSPACE""#;
+
+fn check_offload_proof(lines: &[&str], policy: QueuePolicy) -> io::Result<()> {
     require(
         scalar(lines, 4, "if")?.is_none() && scalar(lines, 4, "continue-on-error")?.is_none(),
         "Offload job can skip its native proof",
     )?;
     let install = required_script(lines, "Install test oracle and pinned tools")?;
     let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
-    let (topology, accounting) = if native_accounting {
+    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustNativeParity {
+        (OFFLOAD_TOPOLOGY_NATIVE_PARITY, OFFLOAD_PAIRED_RUST)
+    } else if policy >= QueuePolicy::QueuedRustOffloadAccounting {
         (OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_PAIRED_RUST)
     } else {
         (OFFLOAD_TOPOLOGY_LEGACY, OFFLOAD_PAIRED_PYTHON)
@@ -611,6 +617,34 @@ fn check_fusion_recovery(lines: &[&str]) -> io::Result<()> {
     )
 }
 
+fn check_native_parity(lines: &[&str]) -> io::Result<()> {
+    let build = required_script(lines, "Locked build and style")?;
+    let replay = required_script(lines, "Node and Rust fixture replay")?;
+    require(
+        build.contains(&r#"(cd rust && cargo build --workspace --examples --release --locked) 2>&1 | tee "$RUST01_EVIDENCE/examples.log""#)
+            && replay == [
+                "CTL: ${{ matrix.binary }}",
+                "set -euo pipefail",
+                r#"node --test rust/tests/parity/compare.test.mjs | tee "$RUST01_EVIDENCE/comparator.log""#,
+                r#"node rust/tests/parity/run.mjs integrity | tee "$RUST01_EVIDENCE/integrity.json""#,
+                "for profile in debug release; do",
+                r#"binary="rust/target/$profile/$CTL""#,
+                r#"if [ "$RUNNER_OS" = macOS ]; then"#,
+                r#"lipo -archs "$binary" | tee "$RUST01_EVIDENCE/$profile-binary-arch.txt""#,
+                r#"test "$(lipo -archs "$binary")" = arm64"#,
+                "fi",
+                r#"node rust/tests/parity/run.mjs replay "$binary" "$RUST01_EVIDENCE/$profile-parity.json""#,
+                r#""$binary" candidate rust/tests/fixtures/cases.json > "$RUST01_EVIDENCE/$profile-observations.json""#,
+                "done",
+                "git diff --exit-code HEAD -- rust/Cargo.lock",
+                "review=rust/target/release/examples/native_parity_report",
+                r#"if [ "$RUNNER_OS" = Windows ]; then review="$review.exe"; fi"#,
+                r#""$review" "$RUST01_EVIDENCE" rust/tests/fixtures | tee "$RUST01_EVIDENCE/required-checks.json""#,
+            ],
+        "Native fixture replay must run the Rust verdict over the original cases and primary records",
+    )
+}
+
 fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result<usize> {
     let lines: Vec<_> = content.lines().collect();
     let jobs_start = lines
@@ -647,13 +681,16 @@ fn verify_workflow(file: &str, content: &str, policy: QueuePolicy) -> io::Result
             check_mlx_parity(body)?;
         }
         if policy >= QueuePolicy::QueuedRustOffload && file == OFFLOAD && job == "offload" {
-            check_offload_proof(body, policy >= QueuePolicy::QueuedRustOffloadAccounting)?;
+            check_offload_proof(body, policy)?;
         }
         if policy >= QueuePolicy::QueuedRustPackage && file == CI && job == "mac-update" {
             check_mac_package(body)?;
         }
         if policy >= QueuePolicy::QueuedRustFusion && file == NATIVE && job == "native" {
             check_fusion_recovery(body)?;
+        }
+        if policy >= QueuePolicy::QueuedRustNativeParity && file == NATIVE && job == "native" {
+            check_native_parity(body)?;
         }
         if policy >= QueuePolicy::QueuedRustMacArchive && file == CI {
             match job {
@@ -886,7 +923,9 @@ mod tests {
 
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
-        let legacy = OFFLOAD_SOURCE
+        let accounting =
+            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_NATIVE_PARITY, OFFLOAD_TOPOLOGY_ACCOUNTING);
+        let legacy = accounting
             .replace(OFFLOAD_PAIRED_RUST, OFFLOAD_PAIRED_PYTHON)
             .replace(OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_TOPOLOGY_LEGACY);
         assert_eq!(
@@ -896,7 +935,7 @@ mod tests {
         assert_eq!(
             verify_workflow(
                 OFFLOAD,
-                OFFLOAD_SOURCE,
+                &accounting,
                 QueuePolicy::QueuedRustOffloadAccounting
             )?,
             3
@@ -920,8 +959,33 @@ mod tests {
         ] {
             assert_ne!(OFFLOAD_SOURCE, weakened);
             assert!(
-                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustOffloadAccounting)
-                    .is_err()
+                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustNativeParity).is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_fixture_replay_requires_primary_records_and_rust_verdict() -> io::Result<()> {
+        assert_eq!(
+            verify_workflow(NATIVE, NATIVE_SOURCE, QueuePolicy::QueuedRustNativeParity)?,
+            7
+        );
+        for weakened in [
+            NATIVE_SOURCE.replace("native_parity_report", "skipped"),
+            NATIVE_SOURCE.replace("candidate rust/tests/fixtures/cases.json", "help"),
+            NATIVE_SOURCE.replace(
+                "      - name: Node and Rust fixture replay\n",
+                "      - name: Node and Rust fixture replay\n        if: false\n",
+            ),
+            NATIVE_SOURCE.replace(
+                "git diff --exit-code HEAD -- rust/Cargo.lock\n          review=",
+                "review=",
+            ),
+        ] {
+            assert_ne!(NATIVE_SOURCE, weakened);
+            assert!(
+                verify_workflow(NATIVE, &weakened, QueuePolicy::QueuedRustNativeParity).is_err()
             );
         }
         Ok(())

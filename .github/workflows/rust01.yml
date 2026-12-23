@@ -183,6 +183,7 @@ jobs:
         env:
           CTL: ${{ matrix.binary }}
         run: |
+          set -euo pipefail
           node --test rust/tests/parity/compare.test.mjs | tee "$RUST01_EVIDENCE/comparator.log"
           node rust/tests/parity/run.mjs integrity | tee "$RUST01_EVIDENCE/integrity.json"
           for profile in debug release; do
@@ -192,30 +193,12 @@ jobs:
               test "$(lipo -archs "$binary")" = arm64
             fi
             node rust/tests/parity/run.mjs replay "$binary" "$RUST01_EVIDENCE/$profile-parity.json"
-            node rust/tests/parity/run.mjs candidate "$binary" "$RUST01_EVIDENCE/$profile-observations.json" > /dev/null
+            "$binary" candidate rust/tests/fixtures/cases.json > "$RUST01_EVIDENCE/$profile-observations.json"
           done
           git diff --exit-code HEAD -- rust/Cargo.lock
-          node --input-type=module - "$RUST01_EVIDENCE" <<'NODE' | tee "$RUST01_EVIDENCE/required-checks.json"
-          import { readFileSync } from 'node:fs';
-          import { join } from 'node:path';
-          const dir = process.argv[2];
-          const tests = readFileSync(join(dir, 'rust-tests.log'), 'utf8');
-          const results = [...tests.matchAll(/test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored/g)];
-          const passed = results.reduce((sum, [, count]) => sum + Number(count), 0);
-          const unpassed = results.some(([, , failed, ignored]) => Number(failed) || Number(ignored));
-          const profiles = Object.fromEntries(['debug', 'release'].map(profile => {
-            const report = JSON.parse(readFileSync(join(dir, `${profile}-parity.json`)));
-            const exact = report.counts.EXACT_MATCH ?? 0;
-            const valid = report.status === 'PASS' && report.oracle_matches_golden && report.case_count === 91 &&
-              exact === 91 && Object.keys(report.counts).length === 1;
-            return [profile, { exact, valid }];
-          }));
-          const original = readFileSync(join(dir,'original-tests.log'),'utf8');
-          const originalCount = [...original.matchAll(/test result: ok\. (\d+) passed;/g)].reduce((n,m)=>n+Number(m[1]),0);
-          const ok = originalCount === 16 && passed > originalCount && !unpassed && Object.values(profiles).every(result => result.valid);
-          console.log(JSON.stringify({ status: ok ? 'PASS' : 'FAIL', rust_tests_passed: passed, profiles }));
-          if (!ok) process.exitCode = 1;
-          NODE
+          review=rust/target/release/examples/native_parity_report
+          if [ "$RUNNER_OS" = Windows ]; then review="$review.exe"; fi
+          "$review" "$RUST01_EVIDENCE" rust/tests/fixtures | tee "$RUST01_EVIDENCE/required-checks.json"
       - name: Signed transport, isolated Python and private Electron IPC
         run: |
           ext=""

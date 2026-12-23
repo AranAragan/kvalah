@@ -98,8 +98,7 @@ their original evidence.
 The `queued-rust-mac-archive` policy also requires Rust tests for ZIP structure
 and a Rust check of the package before and after native extraction. It checks
 case-folded member names, Unix modes and symlinks, Mach-O architecture and
-signature metadata, bundle identities and versions, and file CRCs. The macOS
-job retains the full package verification report with its provenance evidence.
+signature metadata, bundle identities and versions, and file CRCs. The macOS job retains the full package verification report with its provenance evidence.
 It still runs the OS signature, DMG, extracted launch and updater checks.
 The historical Python ZIP inspector remains available for offline comparison
 and the existing release route outside this CI policy.
@@ -177,6 +176,21 @@ The Rust lockfiles use LF in new checkouts so Git settings do not change
 the bytes used for candidate provenance. Older reports keep the SHA-256
 of the actual file used by that run. Record the Git blob identity separately
 when comparing earlier working copies with different line endings.
+
+The `queued-rust-native-parity` policy keeps the historical oracle replay and
+requires Rust to calculate the Native workspace verdict. The verifier checks
+Cargo's outer harness results, the 16 original tests, all 91 raw outcomes in
+both profiles, and the oracle witness for the frozen cases. The historical
+oracle still runs in Node. The standalone review reads existing records and
+needs no Node or Python process.
+
+~~~text
+cargo +1.89.0 run --quiet --locked --release --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example native_parity_report -- <evidence-dir> <frozen-fixture-dir>
+~~~
+
+Use the exact Git bytes of `cases.json` and `golden.json` from
+`rust/tests/fixtures`. Pass the directory containing the original workspace
+logs, both observation files and both oracle replay reports.
 
 ## Physical LAN
 
