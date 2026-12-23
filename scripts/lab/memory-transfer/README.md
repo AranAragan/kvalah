@@ -116,6 +116,24 @@ Use `verify` with the verifier pin obtained independently of the evidence to
 check the returned approval. The tool reports its checks without issuing
 consent or preparing a live session.
 
+## Private Memory Lab acceptance
+
+Run the four private replays locally on the same commit as the public checks.
+The operator supplies the original frozen fixture directory (`MT013_FIXTURE_DIR`),
+the selected rows (`MT013_QUALIFICATION_ROWS`), the archived traffic directory
+(`MT013_ARCHIVED_TRAFFIC_ROOT`) and the frozen reference (`MT013_REFERENCE_FILE`).
+Use a fresh disposable `MT_TEST_DIR` with a copy of the real `row.fp16` and no
+cache. The corruption test deliberately alters its own cache copy.
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked --release -p kvalah-memory-lab --lib -- --ignored
+```
+
+Require all four named private tests in the local log. Missing inputs are a
+failure of the private check. Public runners exercise the signed read and
+terminal verifier with an ephemeral test key. That test carries no physical
+credit. Keep the archive, reference, private fragments and keys off hosted runners.
+
 ## MT01.2 traffic and outcomes
 
 A scoped peer transfer holds a durable allowance against the host MT01 ledger

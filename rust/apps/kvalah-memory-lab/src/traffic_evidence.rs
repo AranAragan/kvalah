@@ -619,6 +619,57 @@ mod tests {
         fs::read(root.join(name))
     }
 
+    // Exercise the production verifier on hosted runners without copying a private
+    // capture or loading any enrolled key. This is a protocol test only.
+    #[test]
+    fn signed_read_requires_the_bound_session_body_and_terminal() -> io::Result<()> {
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+        let rng = SystemRandom::new();
+        let scheme = &ECDSA_P256_SHA256_ASN1_SIGNING;
+        let private = EcdsaKeyPair::generate_pkcs8(scheme, &rng).map_err(|_| crate::bad())?;
+        let key =
+            EcdsaKeyPair::from_pkcs8(scheme, private.as_ref(), &rng).map_err(|_| crate::bad())?;
+        let cert = crate::identity::certificate(&key)?;
+        let pin = hex(&hash(&cert));
+        let binding = hash(b"traffic transcript unit test");
+        let context = parse_id(PROTOCOL)?;
+        let body = vec![0_u8; LEN];
+        let object = hash(&body);
+        let open = json!({
+            "certificate":hex(&cert), "paired":pin, "binding":hex(&binding), "tls":[10,20]
+        });
+        let receipt = |seq: u32, op: u8, id: &[u8; 32]| -> io::Result<Value> {
+            let request = head(seq, op, &context, id);
+            let signature = key
+                .sign(&rng, &signed(&binding, &request, 1))
+                .map_err(|_| crate::bad())?;
+            Ok(json!({
+                "seq":seq, "op":char::from(op), "id":hex(id), "status":1,
+                "elapsed_us":seq+1, "tls":[4000+seq,200+seq],
+                "signature":hex(signature.as_ref())
+            }))
+        };
+        let read = receipt(0, b'G', &object)?;
+        let close = receipt(1, b'X', &[0; 32])?;
+        let raw = format!("{open}\n{read}\n{close}\n");
+        let transcript = verify_transcript(raw.as_bytes(), &pin, |id| {
+            assert_eq!(id, hex(&object));
+            Ok(body.clone())
+        })?;
+        assert_eq!(transcript.reads, [hex(&object)]);
+        let truncated = format!("{open}\n{read}\n");
+        assert!(verify_transcript(truncated.as_bytes(), &pin, |_| Ok(body.clone())).is_err());
+        let mut changed = open;
+        changed["binding"] = json!(hex(&hash(b"another session")));
+        let replay = format!("{changed}\n{read}\n{close}\n");
+        assert!(verify_transcript(replay.as_bytes(), &pin, |_| panic!("unverified read")).is_err());
+        let mut damaged = body;
+        damaged[0] ^= 1;
+        assert!(verify_transcript(raw.as_bytes(), &pin, |_| Ok(damaged.clone())).is_err());
+        Ok(())
+    }
+
     fn resign_rows(record: &mut Value, key: &Ed25519KeyPair, key_b64: &str) -> io::Result<()> {
         let mut scored: ScoredRows = serde_json::from_value(record["scored"].clone())?;
         scored.session = "synthetic-traffic-regression".into();

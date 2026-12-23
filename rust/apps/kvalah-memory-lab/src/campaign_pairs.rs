@@ -56,7 +56,7 @@ impl Measurement {
         self.duration().is_some_and(|wall| {
             self.answer_ms.len() == 128
                 && self.answer_ms.iter().all(|&item| item <= wall && item > 0)
-        }) && self.repeated_payload % 3072 == 0
+        }) && self.repeated_payload.is_multiple_of(LEN as u64)
             && digest(&self.signed_terminal)
             && self.released_devices == 4
             && self.pages == 128
