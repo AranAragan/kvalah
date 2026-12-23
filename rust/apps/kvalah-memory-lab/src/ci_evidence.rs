@@ -92,7 +92,7 @@ struct IndependentJob {
     runner_id: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchors {
     pub repository: String,
@@ -325,7 +325,22 @@ pub fn audit(ledger_raw: &[u8], independent_raw: &[u8], anchors: &Anchors) -> io
     let mut attempts = BTreeMap::new();
     let mut latest = BTreeMap::new();
     let mut slots = BTreeSet::new();
+    let mut workflow_runs = BTreeMap::new();
+    let mut run_workflows = BTreeMap::new();
+    let mut source_event = None;
     for job in &ledger.attempts {
+        if workflow_runs
+            .insert(job.workflow.as_str(), job.run_id)
+            .is_some_and(|previous| previous != job.run_id)
+            || run_workflows
+                .insert(job.run_id, job.workflow.as_str())
+                .is_some_and(|previous| previous != job.workflow)
+            || source_event
+                .replace(job.event.as_str())
+                .is_some_and(|previous| previous != job.event)
+        {
+            return Err(invalid("CI workflow runs or event claims conflict"));
+        }
         if !checked_attempt(job, &anchors.commit) || attempts.insert(job.id, job).is_some() {
             return Err(invalid("CI attempt identity is invalid or duplicated"));
         }
@@ -582,11 +597,8 @@ pub fn verify_job_logs(
     Ok(checked)
 }
 
-pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Result<()> {
-    let summary = summary
-        .as_array()
-        .ok_or_else(|| invalid("CI job summary missing"))?;
-    if audit.exact_successes != audit.expected || summary.len() != audit.expected {
+fn require_all_jobs(audit: &Audit) -> io::Result<()> {
+    if audit.exact_successes != audit.expected || audit.jobs.len() != audit.expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -595,16 +607,87 @@ pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Resul
             ),
         ));
     }
+    Ok(())
+}
+
+pub fn require_complete(audit: &Audit, summary: &serde_json::Value) -> io::Result<()> {
+    require_all_jobs(audit)?;
+    let summary = summary
+        .as_array()
+        .filter(|jobs| jobs.len() == audit.expected)
+        .ok_or_else(|| invalid("CI job summary is missing or incomplete"))?;
     for job in &audit.jobs {
         if !summary.iter().any(|row| {
             row["id"].as_u64() == Some(job.id)
                 && row["workflow"].as_str() == Some(job.workflow.as_str())
                 && row["name"].as_str() == Some(job.name.as_str())
+                && row["conclusion"].as_str() == job.conclusion.as_deref()
+                && row["head_sha"] == audit.commit
+                && row["checkout_sha"].as_str() == job.checkout_sha.as_deref()
+                && row["checkout_tree"].as_str() == job.checkout_tree.as_deref()
+                && match (row.get("run_id"), row.get("run_attempt"), row.get("event")) {
+                    (None, None, None) => true, // Historical summaries omit execution metadata.
+                    (Some(run), Some(attempt), Some(event)) => {
+                        run.as_u64() == Some(job.run)
+                            && attempt.as_u64() == Some(job.attempt)
+                            && event.as_str() == Some(job.event.as_str())
+                    }
+                    _ => false,
+                }
+                && row.get("carried_execution").is_none_or(|origin| {
+                    serde_json::to_value(&job.carried_execution)
+                        .is_ok_and(|actual| origin == &actual)
+                })
         }) {
             return Err(invalid("CI summary differs from the verified attempts"));
         }
     }
     Ok(())
+}
+
+/// An offline staging result. A verified job roster confers no authority.
+pub fn stage_document(
+    ledger: &[u8],
+    checkouts: &[u8],
+    primary: &Anchors,
+    scope: &crate::campaign_evidence::Scope,
+    read_log: impl FnMut(u64) -> io::Result<Vec<u8>>,
+) -> io::Result<serde_json::Value> {
+    if primary.commit != scope.commit
+        || primary.tree != scope.tree
+        || !primary.repository.eq_ignore_ascii_case("AranAragan/kvalah")
+        || primary.pr == 0
+        || !known_id(&scope.desktop, 32)
+        || !known_id(&scope.helper, 32)
+        || scope.protocol != crate::campaign_readiness::PROTOCOL_DOCUMENT
+    {
+        return Err(invalid(
+            "CI input scope differs from the candidate and protocol",
+        ));
+    }
+    let audited = audit(ledger, checkouts, primary)?;
+    require_all_jobs(&audited)?;
+    verify_job_logs(&audited, read_log)?;
+    let jobs: Vec<_> = audited
+        .jobs
+        .iter()
+        .map(|job| {
+            serde_json::json!({
+                "id": job.id,
+                "workflow": job.workflow,
+                "name": job.name,
+                "conclusion": job.conclusion,
+                "head_sha": audited.commit,
+                "checkout_sha": job.checkout_sha,
+                "checkout_tree": job.checkout_tree,
+                "run_id": job.run,
+                "run_attempt": job.attempt,
+                "event": job.event,
+                "carried_execution": job.carried_execution,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "scope": scope, "primary": primary, "jobs": jobs }))
 }
 
 fn checkout_in_log(text: &str) -> Option<&str> {
@@ -628,6 +711,118 @@ fn checkout_in_log(text: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stages_only_complete_verified_ci_and_correlates_execution_fields() -> io::Result<()> {
+        use crate::campaign_evidence::Scope;
+        let scope = Scope {
+            commit: "a".repeat(40),
+            tree: "b".repeat(40),
+            desktop: "c".repeat(64),
+            helper: "d".repeat(64),
+            protocol: crate::campaign_readiness::PROTOCOL_DOCUMENT.into(),
+        };
+        let mut logs = BTreeMap::new();
+        let mut jobs = Vec::<Job>::new();
+        let mut observations = Vec::new();
+        let mut run_ids = BTreeMap::new();
+        let mut artifact_id = 1;
+        for (offset, &(workflow, name)) in EXPECTED_JOBS.iter().enumerate() {
+            let id = offset as u64 + 1;
+            let run_id = *run_ids.entry(workflow).or_insert(100 + id);
+            let mut log = format!("[command] git log -1 --format=%H\n{}\n", scope.commit);
+            let mut steps = vec![Step {
+                name: "Run actions/checkout@fixture".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                number: 1,
+            }];
+            for (index, label) in required_steps(workflow, name)?.into_iter().enumerate() {
+                let label = if label == "upload-artifact" {
+                    "Run actions/upload-artifact@fixture".into()
+                } else {
+                    label
+                };
+                if label.starts_with("Upload ") || matches_step("upload-artifact", &label) {
+                    log.push_str(&format!(
+                        "0 SHA256 digest of uploaded artifact is {}\n0 Artifact item has been successfully uploaded! Artifact ID is {artifact_id}\n",
+                        "f".repeat(64),
+                    ));
+                    artifact_id += 1;
+                }
+                steps.push(Step {
+                    name: label,
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    number: index as u64 + 2,
+                });
+            }
+            let sha = crate::hex(&hash(log.as_bytes()));
+            logs.insert(id, log.into_bytes());
+            jobs.push(Job {
+                id,
+                run_id,
+                run_attempt: 1,
+                event: "pull_request".into(),
+                name: name.into(),
+                head_sha: scope.commit.clone(),
+                workflow: workflow.into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                checkout_sha: Some(scope.commit.clone()),
+                checkout_tree: Some(scope.tree.clone()),
+                log_sha256: Some(sha),
+                observations_before_first_step: false,
+                runner: None,
+                steps,
+            });
+            observations.push(json!({
+                "run": run_id, "id": id, "name": name, "conclusion": "success",
+                "steps": jobs.last().unwrap().steps.len(), "checkout": scope.commit,
+            }));
+        }
+
+        let ledger = serde_json::to_vec(&json!({
+            "commit": scope.commit, "tree": scope.tree, "latest": jobs, "attempts": jobs,
+        }))?;
+        let checkout = serde_json::to_vec(&json!({
+            "repository": "AranAragan/kvalah", "pr": 37, "head": scope.commit, "jobs": observations,
+        }))?;
+        let anchors = Anchors {
+            repository: "AranAragan/kvalah".into(),
+            pr: 37,
+            commit: scope.commit.clone(),
+            tree: scope.tree.clone(),
+            ledger_sha256: crate::hex(&hash(&ledger)),
+            independent_checkout_sha256: crate::hex(&hash(&checkout)),
+        };
+        let read = |id| {
+            logs.get(&id)
+                .cloned()
+                .ok_or_else(|| invalid("fixture log missing"))
+        };
+        let mut document = stage_document(&ledger, &checkout, &anchors, &scope, read)?;
+        let audited = audit(&ledger, &checkout, &anchors)?;
+        require_complete(&audited, &document["jobs"])?;
+        document["jobs"][0]["run_attempt"] = json!(2);
+        assert!(require_complete(&audited, &document["jobs"]).is_err());
+        for job in document["jobs"].as_array_mut().unwrap() {
+            let job = job.as_object_mut().unwrap();
+            for field in ["run_id", "run_attempt", "event", "carried_execution"] {
+                job.remove(field);
+            }
+        }
+        require_complete(&audited, &document["jobs"])?;
+        logs.remove(&1);
+        assert!(
+            stage_document(&ledger, &checkout, &anchors, &scope, |id| logs
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| invalid("fixture log missing")))
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn copied_rerun_record_requires_the_original_execution_log() -> io::Result<()> {

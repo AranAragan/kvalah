@@ -1,6 +1,6 @@
 //! Entry points for the operator's offline Hosted CI collection.
-use super::{DOCUMENT_LIMIT, read_member, write_member};
-use kvalah_memory_lab::ci_evidence::collection;
+use super::{DOCUMENT_LIMIT, hosted_log, read_member, write_member};
+use kvalah_memory_lab::ci_evidence::{self, collection};
 use kvalah_storage::Directory;
 use std::{ffi::OsString, io, path::Path};
 
@@ -65,6 +65,50 @@ pub(crate) fn collect_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
     serde_json::to_writer(
         io::stdout().lock(),
         &serde_json::json!({ "ledger_sha256": digest.to_string() }),
+    )?;
+    println!();
+    Ok(())
+}
+
+pub(crate) fn stage_input(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let [Some(evidence), Some(scope), Some(anchors), None] =
+        [args.next(), args.next(), args.next(), args.next()]
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected CI evidence directory, candidate scope and independently pinned CI anchors",
+        ));
+    };
+    let scope = serde_json::from_slice(&read_member(Path::new(&scope), 16 * 1024)?)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
+    let read = |name| {
+        evidence
+            .read(name, DOCUMENT_LIMIT)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing CI primary file ({name})"),
+                )
+            })
+    };
+    let ledger = read("ci-ledger.json")?;
+    let checkouts = read("ci-checkouts.json")?;
+    let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
+    let document = ci_evidence::stage_document(&ledger, &checkouts, &anchors, &scope, |id| {
+        hosted_log(&logs, id)
+    })?;
+    let bytes = serde_json::to_vec_pretty(&document)?;
+    evidence
+        .create("ci.json", &bytes)
+        .map_err(io::Error::other)?;
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &serde_json::json!({
+            "ci_sha256": kvalah_protocol::hash::sha256(&bytes).to_string(),
+            "exact_jobs": collection::roster().len(),
+        }),
     )?;
     println!();
     Ok(())

@@ -53,6 +53,16 @@ A partial Hosted rerun can carry a successful job into a new API record.
 Preserve both records and both logs. Rust credits one logical job and records
 the original execution ID and attempt only after the runner, timestamps,
 checkout, steps and full log match.
+To stage the CI intake document, place the raw ledger and separate checkout
+observations in the evidence directory as `ci-ledger.json` and
+`ci-checkouts.json`. Keep the original logs in `ci-logs/<job-id>.log`. Pass
+the candidate `Scope` and the independently pinned CI anchors explicitly.
+Rust creates `ci.json` after all 19 checks and their logs pass review.
+
+~~~text
+kvalah-desktop --memory-stage-hosted-ci-input <evidence-dir> <candidate-scope.json> <ci-anchors.json>
+~~~
+
 The `queued-rust-parity` policy checks the ordered FP32 CPU path and both new
 artifacts. The numerical fixture emits raw observations for both backends.
 The native comparator checks forward outputs, loss, gradients, clipped

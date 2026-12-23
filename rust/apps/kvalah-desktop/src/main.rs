@@ -214,6 +214,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::hosted_ci::collect_cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-hosted-ci-input" {
+        return memory_evidence::hosted_ci::stage_input(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-review-hosted-ci" {
         return memory_evidence::hosted_ci_cli(args);
     }
