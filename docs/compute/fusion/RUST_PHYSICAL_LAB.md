@@ -96,6 +96,7 @@ kvalah-desktop --memory-verify-android-wire <signed-outcome.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.json>
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
 kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json>
+kvalah-desktop --memory-review-ui-presentation <presentmon-v2.csv> <external-anchors.json>
 kvalah-desktop --memory-campaign-wire-plan <protocol.json> <frozen-rows.json> <bank.json> <page-catalog.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
 kvalah-desktop --memory-archive-create <evidence> <expected-files.json> <new-archive.zip>
@@ -156,6 +157,12 @@ actual transport bytes. The UI timing command derives a necessary scheduling bou
 from a previously signed scoring receipt. The UI plan check re-derives only
 the registered subset and checks its page digests and planned network bounds
 before any new measurement.
+
+For UI presentation, retain the original scoped PresentMon 2.6.1 CSV with
+QPC and display metadata. Review it with independently checked CSV SHA-256,
+application name, renderer PID and the swap chain associated with the test
+window. Keep dropped observations in the raw CSV. Correlate each usable
+PresentId with the DOM event for that window and the protected scoring interval.
 
 The pair calculation reads measurements with a digest supplied by the
 independent reviewer. It preserves refused and missing arms and uses the

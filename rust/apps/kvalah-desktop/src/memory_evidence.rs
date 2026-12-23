@@ -663,6 +663,25 @@ pub(crate) fn ui_timing_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     Ok(())
 }
 
+pub(crate) fn presentation_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(csv), Some(anchors)) = (args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected a scoped PresentMon CSV and external presentation anchors",
+        ));
+    };
+    if args.next().is_some() {
+        return Err(io::Error::other(
+            "unexpected UI presentation evidence argument",
+        ));
+    }
+    let raw = read_member(Path::new(&csv), DOCUMENT_LIMIT)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let report = kvalah_memory_lab::ui_evidence::presentation::review(&raw, &anchors)?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
 pub(crate) fn wire_plan_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(protocol), Some(rows), Some(bank), Some(catalog)) =
         (args.next(), args.next(), args.next(), args.next())
