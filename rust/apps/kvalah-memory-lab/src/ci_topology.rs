@@ -25,6 +25,7 @@ pub enum QueuePolicy {
     QueuedRustNativeParity,
     QueuedRustOffloadRouting,
     QueuedRustNativeRuntime,
+    QueuedRustNativeBuildEvidence,
 }
 
 #[derive(Clone, Copy)]
@@ -463,6 +464,11 @@ const OFFLOAD_TOPOLOGY_RUNTIME: &str =
     r#""$topology" queued-rust-native-runtime "$GITHUB_WORKSPACE""#;
 const CI_TOPOLOGY_RUNTIME: &str =
     r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-native-runtime "$GITHUB_WORKSPACE""#;
+const OFFLOAD_TOPOLOGY_BUILD: &str =
+    r#""$topology" queued-rust-native-build-evidence "$GITHUB_WORKSPACE""#;
+const CI_TOPOLOGY_BUILD: &str = r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-native-build-evidence "$GITHUB_WORKSPACE""#;
+const NATIVE_BUILD_EVIDENCE: &str =
+    r#"--record-desktop-build "$PWD" "$RUST01_CANDIDATE" "${{ matrix.target }}" \"#;
 const NATIVE_RUNTIME_TEST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime";
 const NATIVE_RUNTIME_RUN: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \";
 const NATIVE_PRIVATE_UI_SCORE: &str = r"--skip short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score \";
@@ -481,7 +487,9 @@ fn check_offload_proof(lines: &[&str], policy: QueuePolicy) -> io::Result<()> {
     )?;
     let install = required_script(lines, "Install test oracle and pinned tools")?;
     let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
-    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustNativeRuntime {
+    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustNativeBuildEvidence {
+        (OFFLOAD_TOPOLOGY_BUILD, OFFLOAD_PAIRED_RUST)
+    } else if policy >= QueuePolicy::QueuedRustNativeRuntime {
         (OFFLOAD_TOPOLOGY_RUNTIME, OFFLOAD_PAIRED_RUST)
     } else if policy >= QueuePolicy::QueuedRustOffloadRouting {
         (OFFLOAD_TOPOLOGY_ROUTING, OFFLOAD_PAIRED_RUST)
@@ -737,13 +745,16 @@ fn check_migrated_acceptance_entrypoints(
     policy: QueuePolicy,
 ) -> io::Result<()> {
     let native_runtime = policy >= QueuePolicy::QueuedRustNativeRuntime;
+    let build_evidence = policy >= QueuePolicy::QueuedRustNativeBuildEvidence;
     match (file, job) {
         (CI, "test") => require(
             required_script(body, "Verify acceptance workflow topology")?
                 == [
                     "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
                     r#"rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology""#,
-                    if native_runtime {
+                    if build_evidence {
+                        CI_TOPOLOGY_BUILD
+                    } else if native_runtime {
                         CI_TOPOLOGY_RUNTIME
                     } else {
                         CI_TOPOLOGY_ROUTING
@@ -798,6 +809,31 @@ fn check_migrated_acceptance_entrypoints(
             if native_runtime {
                 check_native_runtime(body)?;
                 check_native_workspace_tests(body)?;
+            }
+            if build_evidence {
+                let archive = required_script(body, "Preserve the tested native Desktop build")?;
+                let windows_budget = [
+                    "          - os: windows-2025",
+                    "            target: x86_64-pc-windows-msvc",
+                    "            binary: kvalah-ctl.exe",
+                    "            execution_minutes: 90",
+                ];
+                require(
+                    body.windows(windows_budget.len())
+                        .any(|rows| rows == windows_budget)
+                        && archive
+                            == [
+                                "set -euo pipefail",
+                                "executable=kvalah-desktop",
+                                r#"if [ "$RUNNER_OS" = Windows ]; then executable=kvalah-desktop.exe; fi"#,
+                                r#"tar -czf "$RUST01_EVIDENCE/desktop-test-build.tar.gz" \"#,
+                                r#"-C "$PWD/rust/target/release" "$executable" -C "$PWD" LICENSE LICENSE-MIT"#,
+                                NATIVE_RUNTIME_RUN,
+                                NATIVE_BUILD_EVIDENCE,
+                                r#"> "$RUST01_EVIDENCE/desktop-test-build.json""#,
+                            ],
+                    "Native CI must retain the measured Windows budget and Rust build evidence",
+                )?;
             }
             let msrv = named_step(body, "Native ARM64 Rust 1.89.0 build")?;
             let old_budget = [
@@ -1120,7 +1156,7 @@ mod tests {
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
         let accounting =
-            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_RUNTIME, OFFLOAD_TOPOLOGY_ACCOUNTING);
+            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_BUILD, OFFLOAD_TOPOLOGY_ACCOUNTING);
         let legacy = accounting
             .replace(OFFLOAD_PAIRED_RUST, OFFLOAD_PAIRED_PYTHON)
             .replace(OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_TOPOLOGY_LEGACY);
@@ -1155,7 +1191,12 @@ mod tests {
         ] {
             assert_ne!(OFFLOAD_SOURCE, weakened);
             assert!(
-                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustNativeRuntime).is_err()
+                verify_workflow(
+                    OFFLOAD,
+                    &weakened,
+                    QueuePolicy::QueuedRustNativeBuildEvidence
+                )
+                .is_err()
             );
         }
         Ok(())
@@ -1168,7 +1209,7 @@ mod tests {
         let native = NATIVE_SOURCE.replace("\r\n", "\n");
         let workspace = include_str!("../../../../.github/workflows/workspace-cutover.yml")
             .replace("\r\n", "\n");
-        let policy = QueuePolicy::QueuedRustNativeRuntime;
+        let policy = QueuePolicy::QueuedRustNativeBuildEvidence;
         for (file, source, count) in [
             (CI, &ci, 6),
             (NATIVE, &native, 7),
@@ -1178,14 +1219,14 @@ mod tests {
             assert_eq!(verify_workflow(file, source, policy)?, count);
         }
         for (file, changed) in [
-            (CI, ci.replace(CI_TOPOLOGY_RUNTIME, CI_TOPOLOGY_ROUTING)),
+            (CI, ci.replace(CI_TOPOLOGY_BUILD, CI_TOPOLOGY_ROUTING)),
             (
                 CI,
                 ci.replace(UPDATE_SMOKE, "node scripts/mac-update-smoke.mjs release"),
             ),
             (
                 OFFLOAD,
-                offload.replace(OFFLOAD_TOPOLOGY_RUNTIME, OFFLOAD_TOPOLOGY_ROUTING),
+                offload.replace(OFFLOAD_TOPOLOGY_BUILD, OFFLOAD_TOPOLOGY_ROUTING),
             ),
             (OFFLOAD, offload.replace(OFFLOAD_ROUTING_REVIEW, "true")),
             (
@@ -1194,6 +1235,14 @@ mod tests {
             ),
             (OFFLOAD, offload.replace(OFFLOAD_AST_BENCHMARK, "true")),
             (WORKSPACE, workspace.replace(STORAGE_TEST, "true")),
+            (
+                NATIVE,
+                native.replace("execution_minutes: 90", "execution_minutes: 80"),
+            ),
+            (
+                NATIVE,
+                native.replace(NATIVE_BUILD_EVIDENCE, "node legacy-build-report.mjs"),
+            ),
             (
                 NATIVE,
                 native.replace("execution_minutes: 70", "execution_minutes: 60"),

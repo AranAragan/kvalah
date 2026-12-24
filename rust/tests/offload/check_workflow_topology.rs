@@ -24,6 +24,9 @@ fn main() -> io::Result<()> {
         Some("queued-rust-native-parity") => ci_topology::QueuePolicy::QueuedRustNativeParity,
         Some("queued-rust-offload-routing") => ci_topology::QueuePolicy::QueuedRustOffloadRouting,
         Some("queued-rust-native-runtime") => ci_topology::QueuePolicy::QueuedRustNativeRuntime,
+        Some("queued-rust-native-build-evidence") => {
+            ci_topology::QueuePolicy::QueuedRustNativeBuildEvidence
+        }
         _ => return Err(io::Error::other("unrecognized topology policy")),
     };
     let counts = ci_topology::verify(Path::new(root), policy)?;

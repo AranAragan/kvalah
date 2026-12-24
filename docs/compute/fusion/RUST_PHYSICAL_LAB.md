@@ -89,6 +89,13 @@ The native comparator checks forward outputs, loss, gradients, clipped
 gradients, parameters, both moments, token counts, checkpoint reload and the
 Darwin footprint. The independently captured NumPy reference remains fixed.
 
+The `queued-rust-native-build-evidence` policy checks the Rust report for the
+tested release binary, archive and licenses. The Windows Native job gets
+90 minutes. Run 51504661829 reached its final Compute step at 72 minutes
+and stopped at the 80-minute limit. The same final block and remaining
+Windows steps took 8 minutes 35 seconds in completed run 51328305022.
+The roster, test deadlines, ARM64 queue and evidence checks stay as registered.
+
 The `queued-rust-offload` policy also requires the Offload trigger paths,
 unconditional Desktop IPC and comparison steps, and the Rust verdict over the
 three original receipts. Hosted runs bind the receipts to the Desktop and MCP
@@ -531,6 +538,9 @@ The profile must contain the original addendum as `ui-registration.json`
 and the scoped catalog as `ui-catalog.json`.
 `--memory-ui-qualification-preflight` checks planned reservations without
 opening a provider connection or scoring a page.
+`--memory-ui-qualification-phone-status` reads the current S21 USB status
+through the enrolled ADB server and checks the installed image and screen.
+An armed consent and a listener for the selected run are separate states.
 
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited

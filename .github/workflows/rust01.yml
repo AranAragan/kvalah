@@ -24,10 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The Windows 7d7eaeb run reached Compute at 72m. The completed 606d9e8
+          # run took 8m35s for that step and the remaining Windows steps.
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             binary: kvalah-ctl.exe
-            execution_minutes: 80
+            execution_minutes: 90
           - os: macos-26
             target: aarch64-apple-darwin
             binary: kvalah-ctl
@@ -459,19 +461,9 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then executable=kvalah-desktop.exe; fi
           tar -czf "$RUST01_EVIDENCE/desktop-test-build.tar.gz" \
             -C "$PWD/rust/target/release" "$executable" -C "$PWD" LICENSE LICENSE-MIT
-          node --input-type=module - "$executable" <<'NODE' > "$RUST01_EVIDENCE/desktop-test-build.json"
-          import {createHash} from 'node:crypto';
-          import {readFileSync} from 'node:fs';
-          import {join} from 'node:path';
-          const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-          const name = process.argv[2];
-          console.log(JSON.stringify({
-            source: process.env.RUST01_CANDIDATE, name, arch: process.arch, platform: process.platform,
-            profile: 'release', sha256: sha(join('rust/target/release', name)),
-            licenses: {LICENSE: sha('LICENSE'), 'LICENSE-MIT': sha('LICENSE-MIT')},
-            package_sha256: sha(join(process.env.RUST01_EVIDENCE, 'desktop-test-build.tar.gz'))
-          }));
-          NODE
+          cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \
+            --record-desktop-build "$PWD" "$RUST01_CANDIDATE" "${{ matrix.target }}" \
+            > "$RUST01_EVIDENCE/desktop-test-build.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

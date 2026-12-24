@@ -3,8 +3,10 @@ use kvalah_protocol::hash::{sha256, sha256_file};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, Read},
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     process::Command,
 };
@@ -20,6 +22,18 @@ struct Runtime<'a> {
     node: &'a str,
     node_arch: &'a str,
     cargo_lock_sha256: String,
+}
+
+#[derive(Serialize)]
+struct TestedBuild<'a> {
+    source: &'a str,
+    name: &'static str,
+    arch: &'static str,
+    platform: &'static str,
+    profile: &'static str,
+    sha256: String,
+    licenses: BTreeMap<&'static str, String>,
+    package_sha256: String,
 }
 
 fn require(ok: bool, reason: &'static str) -> io::Result<()> {
@@ -63,6 +77,104 @@ fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
         "Git could not read the pinned object",
     )?;
     Ok(output.stdout)
+}
+
+fn checked_tree(root: &Path, commit: &str) -> io::Result<String> {
+    require(git_id(commit), "expected a pinned candidate SHA")?;
+    let head = git(root, &["rev-parse", "--verify", "HEAD"])?;
+    require(
+        std::str::from_utf8(&head).is_ok_and(|oid| oid.trim_end() == commit),
+        "Git HEAD differs from the candidate",
+    )?;
+    let tree = git(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let tree = std::str::from_utf8(&tree)
+        .map_err(io::Error::other)?
+        .trim_end();
+    require(git_id(tree), "invalid Native CI checkout tree")?;
+    Ok(tree.to_owned())
+}
+
+fn verify_image(mut image: impl Read + Seek, target: &str) -> io::Result<()> {
+    let mut header = [0_u8; 64];
+    image.read_exact(&mut header)?;
+    let matches = match target {
+        "x86_64-pc-windows-msvc" => {
+            let offset = u32::from_le_bytes(header[60..64].try_into().expect("PE offset width"));
+            if !header.starts_with(b"MZ") || !(64..=1024 * 1024).contains(&offset) {
+                return Err(io::Error::other("Native Desktop PE header is invalid"));
+            }
+            image.seek(SeekFrom::Start(u64::from(offset)))?;
+            let mut pe = [0; 6];
+            image.read_exact(&mut pe)?;
+            pe == *b"PE\0\0\x64\x86"
+        }
+        "x86_64-unknown-linux-gnu" => {
+            header.starts_with(b"\x7fELF\x02\x01\x01") && header[18..20] == [62, 0]
+        }
+        "aarch64-apple-darwin" => {
+            header.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01])
+        }
+        _ => false,
+    };
+    require(
+        matches,
+        "Native Desktop executable has a different architecture",
+    )
+}
+
+fn tested_build<'a>(root: &Path, source: &'a str, target: &str) -> io::Result<TestedBuild<'a>> {
+    checked_tree(root, source)?;
+    let (name, arch, platform) = match target {
+        "x86_64-pc-windows-msvc" => ("kvalah-desktop.exe", "x64", "win32"),
+        "x86_64-unknown-linux-gnu" => ("kvalah-desktop", "x64", "linux"),
+        "aarch64-apple-darwin" => ("kvalah-desktop", "arm64", "darwin"),
+        _ => return Err(io::Error::other("unsupported Native Desktop build target")),
+    };
+    let open = |path: &Path| {
+        require(
+            fs::symlink_metadata(path)?.is_file(),
+            "Native build input is not a regular file",
+        )?;
+        fs::File::open(path)
+    };
+    let mut binary = open(&root.join("rust/target/release").join(name))?;
+    verify_image(&mut binary, target)?;
+    binary.rewind()?;
+    let sha256 = kvalah_protocol::hash::sha256_reader(binary)?.to_string();
+    let mut licenses = BTreeMap::new();
+    for license in ["LICENSE", "LICENSE-MIT"] {
+        let digest = kvalah_protocol::hash::sha256_reader(open(&root.join(license))?)?;
+        require(
+            digest
+                == kvalah_protocol::hash::sha256(&git(
+                    root,
+                    &["cat-file", "blob", &format!("{source}:{license}")],
+                )?),
+            "packaged license differs from the candidate checkout",
+        )?;
+        licenses.insert(license, digest.to_string());
+    }
+    let package = root.join("rust/target/rust01-evidence/desktop-test-build.tar.gz");
+    let package_sha256 = kvalah_protocol::hash::sha256_reader(open(&package)?)?.to_string();
+    Ok(TestedBuild {
+        source,
+        name,
+        arch,
+        platform,
+        profile: "release",
+        sha256,
+        licenses,
+        package_sha256,
+    })
+}
+
+fn text(arg: &OsStr) -> io::Result<&str> {
+    arg.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a UTF-8 Native CI value",
+        )
+    })
 }
 
 fn field<'a>(log: &'a str, prefix: &str) -> io::Result<&'a str> {
@@ -127,6 +239,14 @@ fn platform(
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [flag, root, source, target] = args.as_slice()
+        && flag == "--record-desktop-build"
+    {
+        let report = tested_build(Path::new(root), text(source)?, text(target)?)?;
+        serde_json::to_writer(io::stdout().lock(), &report)?;
+        println!();
+        return Ok(());
+    }
     let [
         root,
         commit,
@@ -142,36 +262,18 @@ fn main() -> io::Result<()> {
             "expected repository, commit, host triple, platform log, compiler log, Node version and Node architecture",
         ));
     };
-    let text = |arg: &std::ffi::OsStr| {
-        arg.to_str().map(str::to_owned).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a UTF-8 Native CI value",
-            )
-        })
-    };
     let (commit, target, node, node_arch) =
         (text(commit)?, text(target)?, text(node)?, text(node_arch)?);
-    require(git_id(&commit), "expected a pinned candidate SHA")?;
     let root = Path::new(root);
-    let observed = git(root, &["rev-parse", "--verify", "HEAD"])?;
-    require(
-        std::str::from_utf8(&observed).is_ok_and(|oid| oid.trim_end() == commit),
-        "Git HEAD differs from the candidate",
-    )?;
-    let tree = git(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
-    let tree = std::str::from_utf8(&tree)
-        .map_err(io::Error::other)?
-        .trim_end();
-    require(git_id(tree), "invalid Native CI checkout tree")?;
+    let tree = checked_tree(root, commit)?;
     platform(
         &read_text(Path::new(platform_log), 4096)?,
         &read_text(Path::new(compiler_log), 64 * 1024)?,
-        &target,
-        &commit,
-        tree,
-        &node,
-        &node_arch,
+        target,
+        commit,
+        &tree,
+        node,
+        node_arch,
     )?;
     let lockfile = root.join(LOCKFILE);
     require(
@@ -199,8 +301,8 @@ fn main() -> io::Result<()> {
     serde_json::to_writer(
         io::stdout().lock(),
         &Runtime {
-            node: &node,
-            node_arch: &node_arch,
+            node,
+            node_arch,
             cargo_lock_sha256: cargo_lock_sha256.to_string(),
         },
     )?;
@@ -211,6 +313,32 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn release_images_must_match_the_native_target() -> io::Result<()> {
+        let mut pe = [0; 80];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        pe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        let mut elf = [0; 80];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[18] = 62;
+        let mut mach = [0; 80];
+        mach[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]);
+        for (file, target, wrong_target) in [
+            (pe, "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"),
+            (elf, "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"),
+            (mach, "aarch64-apple-darwin", "x86_64-pc-windows-msvc"),
+        ] {
+            verify_image(Cursor::new(file), target)?;
+            assert!(verify_image(Cursor::new(file), wrong_target).is_err());
+            assert!(verify_image(Cursor::new(&file[..40]), target).is_err());
+        }
+        pe[60..64].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(verify_image(Cursor::new(pe), "x86_64-pc-windows-msvc").is_err());
+        Ok(())
+    }
 
     #[test]
     fn each_native_runner_matches_its_rust_and_oracle_architecture() -> io::Result<()> {
