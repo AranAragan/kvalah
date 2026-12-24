@@ -643,6 +643,9 @@ four original signed envelopes in the disposable profile as
 `kvalah-desktop <profile> --memory-campaign-assemble-readiness` to check and
 publish the readiness file. Each observation must be at most 5,000 ms old.
 The native authority rechecks the bundle at the execution boundary.
+The campaign and registered UI start paths compare the bundle's signed S21
+envelope with the current observation retrieved over the enrolled USB channel.
+The comparison precedes claiming either one-shot start.
 Before a start token has been issued, a waiting handset can take a fresh
 observation for the same generation. Use
 `kvalah-desktop <profile> --memory-campaign-phone-refresh` for a campaign,

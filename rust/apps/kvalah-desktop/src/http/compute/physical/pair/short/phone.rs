@@ -445,9 +445,14 @@ pub(super) struct PreparedPhone {
     enrolled: Enrollment,
     deadline: Instant,
     run: String,
+    observation: Vec<u8>,
 }
 
 impl PreparedPhone {
+    pub(super) fn verify_observation(&self, readiness: &[u8]) -> io::Result<()> {
+        campaign_readiness::match_prepared_phone(readiness, &self.observation)
+    }
+
     pub(super) fn start(
         &self,
         raw: &[u8],
@@ -560,17 +565,17 @@ pub(super) fn prepared_readiness(
     verify_usb_attachment(&enrolled, deadline)?;
     verify_unlocked(&enrolled, deadline)?;
     let run = expected.fragment.run();
-    ensure(
-        matches!(
-            usb_status(&enrolled, deadline, run)?,
-            Status::SignedObservation { .. }
-        ),
-        "S21 has no prepared readiness observation for this protected run",
-    )?;
+    let Status::SignedObservation { original, .. } = usb_status(&enrolled, deadline, run)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "S21 has no prepared readiness observation for this protected run",
+        ));
+    };
     Ok(PreparedPhone {
         enrolled,
         deadline,
         run: run.to_owned(),
+        observation: original,
     })
 }
 

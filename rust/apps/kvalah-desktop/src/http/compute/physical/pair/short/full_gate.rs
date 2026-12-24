@@ -525,6 +525,7 @@ pub(in super::super) fn start_phone(
     let handset = phone::prepared_readiness(authority, peer, &recipe.packet.protocol, session)?;
     let management_ms = connection.elapsed().as_millis();
     let observations = read(profile, "session-readiness.json", 65536)?;
+    handset.verify_observation(&observations)?;
     let verified_at = Instant::now();
     let proof = verify_current(&bound, authority, &approval, &observations)?;
     let seal = campaign_readiness::issue_mobile_start(&proof, &session.identity)?;

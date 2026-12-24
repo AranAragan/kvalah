@@ -384,7 +384,7 @@ pub(in super::super) fn start_phone(
         &launch.recipe.packet.protocol,
         launch.session,
     )?;
-    let proof = current(admission, launch)?;
+    let proof = verify_current(admission, launch, Some(&handset))?;
     let seal = campaign_readiness::issue_ui_mobile_start(&proof, &launch.session.identity)?;
     check_current()?;
     let claim = serde_json::to_vec(&json!({
@@ -435,6 +435,14 @@ pub(in super::super) fn current(
     admission: &Admission,
     launch: &WindowLaunch<'_>,
 ) -> io::Result<UiMobileStart> {
+    verify_current(admission, launch, None)
+}
+
+fn verify_current(
+    admission: &Admission,
+    launch: &WindowLaunch<'_>,
+    handset: Option<&phone::PreparedPhone>,
+) -> io::Result<UiMobileStart> {
     let build = build(admission)?;
     let bound = full_gate::bind(
         admission,
@@ -479,6 +487,9 @@ pub(in super::super) fn current(
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {name}")))
     });
     let raw = campaign_readiness::pack_observations([&msi?, &rog?, &mac?, &s21?])?;
+    if let Some(handset) = handset {
+        handset.verify_observation(&raw)?;
+    }
     campaign_readiness::verify_ui_readiness(
         &raw,
         &grant,

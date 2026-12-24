@@ -48,7 +48,7 @@ pub struct EvidenceApproval {
     pub expires_ms: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Signed {
     leaf: String,
@@ -444,6 +444,32 @@ pub fn pack_observations(records: [&[u8]; 4]) -> io::Result<Vec<u8>> {
     })?)
 }
 
+/// Bind the bundle's S21 envelope to the observation returned by the
+/// enrolled phone for this start. The normal readiness verifier still
+/// verifies every signature, grant and deadline.
+pub fn match_prepared_phone(bundle: &[u8], prepared: &[u8]) -> io::Result<()> {
+    check(!prepared.is_empty() && prepared.len() <= 8192 && bundle.len() <= 65536)?;
+    let readiness: Readiness = serde_json::from_slice(bundle)?;
+    let prepared: Signed = serde_json::from_slice(prepared)?;
+    let observation: Observation = serde_json::from_slice(&decode(&prepared.payload, 4096)?)?;
+    if observation.role != Role::S21
+        || readiness.schema != 1
+        || readiness.observations.len() != Role::ALL.len()
+        || readiness
+            .observations
+            .iter()
+            .filter(|record| *record == &prepared)
+            .count()
+            != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the current S21 observation is not the signed observation in this readiness bundle",
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_readiness(
     raw: &[u8],
     grant: &Grant<'_>,
@@ -645,6 +671,45 @@ mod tests {
         assert!(measured_observation(sample(), 10_000, 15_001).is_err());
         assert!(measured_observation(sample(), 15_001, 15_000).is_err());
         assert!(measured_observation(sample(), 39_000, 40_000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn usb_prepared_observation_cannot_be_replaced_by_another_generation_on_the_same_pin()
+    -> io::Result<()> {
+        let (leaf, key) = signing_key()?;
+        let encode = |role, generation: &str| -> io::Result<Vec<u8>> {
+            let observation = Observation {
+                role,
+                generation: generation.into(),
+                scope: "1".repeat(64),
+                binary: "2".repeat(64),
+                observed_ms: 10_000,
+                expires_ms: 15_000,
+                resource_holder: None,
+                remaining_bytes: 500,
+                planned_bytes: Some(400),
+                debt_percent_ms: None,
+                read_grant: Some("3".repeat(64)),
+            };
+            Ok(serde_json::to_vec(&signed(
+                OBSERVATION,
+                &observation,
+                &leaf,
+                &key,
+            )?)?)
+        };
+        let msi = encode(Role::Msi, "2")?;
+        let rog = encode(Role::Rog, "3")?;
+        let mac = encode(Role::Mac, "4")?;
+        let prepared = encode(Role::S21, "5")?;
+        let prior = encode(Role::S21, "6")?;
+        let bundle = pack_observations([&msi, &rog, &mac, &prepared])?;
+        match_prepared_phone(&bundle, &prepared)?;
+        assert!(match_prepared_phone(&bundle, &prior).is_err());
+        assert!(match_prepared_phone(&bundle, &rog).is_err());
+        let duplicate = pack_observations([&msi, &prepared, &mac, &prepared])?;
+        assert!(match_prepared_phone(&duplicate, &prepared).is_err());
         Ok(())
     }
 
