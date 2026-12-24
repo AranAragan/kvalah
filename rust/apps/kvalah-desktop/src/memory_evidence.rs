@@ -9,6 +9,7 @@ pub(crate) mod phone_launch;
 pub(crate) mod pilot_inputs;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
+    attempt_evidence::{NativeDiagnostics, native_diagnostics},
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
     ci_evidence, isolation_chain, short_campaign,
@@ -1538,6 +1539,8 @@ struct CaptureInspection {
     phone_listener_observed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_observation: Option<capture_owner::Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_diagnostics: Option<NativeDiagnostics>,
 }
 
 fn authenticated_fragment_dispatch(event: &serde_json::Value, generation: &str) -> bool {
@@ -1730,6 +1733,7 @@ fn inspect_capture(
         native_terminal_verified: false,
         phone_listener_observed_ms,
         owner_observation,
+        native_diagnostics: None,
     };
     let Some(supervisor_pin) = &anchors.supervisor_sha256 else {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
@@ -1787,6 +1791,8 @@ fn inspect_capture(
             if !prefix.ends_with(b"\n") {
                 return Err(invalid("native diagnostics prefix is not record-aligned"));
             }
+            result.native_diagnostics =
+                native_diagnostics(&prefix, CAPTURE_DIAGNOSTICS_PREFIX, generation);
             result.record_dispatch(&prefix, false, campaign);
         }
         return Ok(result);
@@ -1797,6 +1803,8 @@ fn inspect_capture(
     if !observed["cuda_launcher"].is_null() {
         stream("CUDA-LAUNCHER-DIAGNOSTICS.log", &observed["cuda_launcher"])?;
     }
+    result.native_diagnostics =
+        native_diagnostics(&diagnostics, "NATIVE-DIAGNOSTICS.log", generation);
     result.record_dispatch(&diagnostics, true, campaign);
     let (raw, pin) = match (accepted, anchors.accepted_sha256.as_deref()) {
         (Some(raw), Some(pin)) => (raw, pin),
@@ -1807,6 +1815,11 @@ fn inspect_capture(
             ));
         }
     };
+    if result.native_diagnostics.is_some() {
+        return Err(invalid(
+            "accepted receipt conflicts with native diagnostic failure records",
+        ));
+    }
     if result.protected_cuda_spawn_observed != Some(true)
         || observed["success"] != true
         || sha256(raw).to_string() != pin
@@ -2066,6 +2079,10 @@ mod tests {
         let stale =
             br#"{"generation":"2","run":"fixture","fragment_tcp_connected":true,"elapsed_ms":1}
 "#;
+        let failures = br#"{"event":"mt013-failure","generation":"1","role":"msi","pid":102,"sequence":0,"mono_ns":"20","phase":"gpu_observation","code":"gpu_refresh_deadline"}
+{"event":"mt013-failure","generation":"1","role":"msi","pid":102,"sequence":1,"mono_ns":"40","phase":"release","code":"cleanup_failed"}
+{"event":"mt013-failure","generation":"2","role":"msi","pid":102,"sequence":2,"mono_ns":"41","phase":"terminal","code":"stage_refused"}
+"#;
         let torn = br#"{"generation":"1","event":"mt013-cuda-supervisor-spawned","pid":102"#;
         let mut result = CaptureInspection {
             generation: "1".into(),
@@ -2078,6 +2095,7 @@ mod tests {
             native_terminal_verified: false,
             phone_listener_observed_ms: None,
             owner_observation: None,
+            native_diagnostics: None,
         };
         result.record_dispatch(&[intent.as_slice(), stale.as_slice()].concat(), true, true);
         assert_eq!(result.full_run_started, None);
@@ -2086,7 +2104,7 @@ mod tests {
         result.record_dispatch(b"", true, true);
         assert_eq!(result.full_run_started, Some(false));
 
-        let prefix = &[intent.as_slice(), confirmed.as_slice()].concat();
+        let prefix = &[intent.as_slice(), confirmed.as_slice(), failures.as_slice()].concat();
         let supervisor = serde_json::to_vec(&json!({
             "event":"protected_supervisor_observation","generation":"1",
             "observation":{"job_empty":null,"success":null,"diagnostics_prefix":{
@@ -2112,6 +2130,15 @@ mod tests {
         assert_eq!(observed.local_job_empty, None);
         assert_eq!(observed.protected_cuda_spawn_observed, None);
         assert!(!observed.native_terminal_verified);
+        let diagnostic = serde_json::to_value(observed)?["native_diagnostics"].clone();
+        assert_eq!(diagnostic["first_failure"]["code"], "gpu_refresh_deadline");
+        assert_eq!(
+            diagnostic["first_failure"]["evidence"]["file"],
+            CAPTURE_DIAGNOSTICS_PREFIX
+        );
+        assert_eq!(diagnostic["first_failure"]["evidence"]["line"], 3);
+        assert_eq!(diagnostic["other_failures"][0]["code"], "cleanup_failed");
+        assert_eq!(diagnostic["conflicting_records"], 1);
         assert!(inspect_capture(&capture, &anchors, Some(b"unconfirmed")).is_err());
         capture
             .replace(CAPTURE_DIAGNOSTICS_PREFIX, intent)

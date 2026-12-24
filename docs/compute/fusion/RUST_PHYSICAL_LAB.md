@@ -476,6 +476,10 @@ dispatch before cleanup is known. The fragment observation binds the provider,
 generation, run, receiver PID and QPC ordering. A connection intent alone leaves
 dispatch unknown. Acceptance still requires the verified terminal and confirmed
 Job drain.
+The anchored diagnostic stream preserves the first typed native failure and
+other failure observations, each with its original line digest. Foreign or
+out-of-order records count as conflicts. A receipt cannot close a capture
+whose primary diagnostics contain a terminal failure or conflicting record.
 
 Native capture anchors may include `owner_stages` with
 `terminal_sha256`, `quiescent_sha256`, `settled_sha256` and

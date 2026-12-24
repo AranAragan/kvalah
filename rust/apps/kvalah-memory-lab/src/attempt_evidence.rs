@@ -400,7 +400,12 @@ struct NativeFailure {
     mono_ns: String,
 }
 
-fn native_failure(row: &Value, number: usize, raw: &[u8]) -> io::Result<Failure> {
+fn native_failure(
+    row: &Value,
+    file: &'static str,
+    number: usize,
+    raw: &[u8],
+) -> io::Result<Failure> {
     let entry: NativeFailure = serde_json::from_value(row.clone())?;
     if entry.pid == 0
         || entry.mono_ns.parse::<u64>().is_err()
@@ -415,8 +420,77 @@ fn native_failure(row: &Value, number: usize, raw: &[u8]) -> io::Result<Failure>
         pid: Some(entry.pid),
         sequence: Some(entry.sequence),
         monotonic_ns: Some(entry.mono_ns),
-        evidence: reference("profile-diagnostic.log", Some(number), raw),
+        evidence: reference(file, Some(number), raw),
         limit: "native observation; cleanup and settlement are separate",
+    })
+}
+
+#[derive(Serialize)]
+pub struct NativeDiagnostics {
+    first_failure: Option<Failure>,
+    other_failures: Vec<Failure>,
+    conflicting_records: usize,
+}
+
+/// Read typed failures in the supervisor's observed order within one attempt.
+pub fn native_diagnostics(
+    raw: &[u8],
+    file: &'static str,
+    expected_generation: &str,
+) -> Option<NativeDiagnostics> {
+    let mut failures = Vec::new();
+    let mut conflicting_records = 0;
+    let mut sequence = BTreeMap::new();
+    for (offset, line) in raw.split(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if row["event"] != "mt013-failure" {
+            continue;
+        }
+        let read = || {
+            let confirmed = native_failure(&row, file, offset + 1, line).ok()?;
+            if row["generation"] != expected_generation {
+                return None;
+            }
+            let key = (
+                confirmed.role?,
+                confirmed.pid?,
+                row["run"].as_str().unwrap_or_default().to_owned(),
+            );
+            let order = (
+                confirmed.sequence?,
+                confirmed.monotonic_ns.as_ref()?.parse::<u64>().ok()?,
+            );
+            if sequence
+                .get(&key)
+                .is_some_and(|&(index, tick)| order.0 <= index || order.1 < tick)
+            {
+                return None;
+            }
+            Some((key, order, confirmed))
+        };
+        if let Some((key, order, confirmed)) = read() {
+            sequence.insert(key, order);
+            failures.push(confirmed);
+        } else {
+            conflicting_records += 1;
+        }
+    }
+    if failures.is_empty() && conflicting_records == 0 {
+        return None;
+    }
+    let first = failures.iter().position(|failure| {
+        !matches!(
+            failure.code,
+            FailureCode::StageRefused | FailureCode::Unknown
+        )
+    });
+    Some(NativeDiagnostics {
+        first_failure: first.map(|index| failures.remove(index)),
+        other_failures: failures,
+        conflicting_records,
     })
 }
 
@@ -485,7 +559,8 @@ pub fn replay(input: ArchivedAttempt<'_>) -> io::Result<Replay> {
             if let Ok(row) = serde_json::from_str::<Value>(line) {
                 context.observe(&row);
                 if row["event"] == "mt013-failure" {
-                    let confirmed = native_failure(&row, number, line.as_bytes())?;
+                    let confirmed =
+                        native_failure(&row, "profile-diagnostic.log", number, line.as_bytes())?;
                     let pid = confirmed
                         .pid
                         .ok_or_else(|| invalid("native failure has no process"))?;
