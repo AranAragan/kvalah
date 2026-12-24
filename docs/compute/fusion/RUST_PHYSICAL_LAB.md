@@ -525,6 +525,13 @@ score verification command requires the
 registered `ui-catalog.json` for this selection and checks all 32 source pages
 and 128 CUDA scores against the closed reference.
 
+The Windows UI profile uses `--memory-ui-qualification-consent` with
+`mt01-score-ui-qualification-v1` permission and the existing host authority.
+The profile must contain the original addendum as `ui-registration.json`
+and the scoped catalog as `ui-catalog.json`.
+`--memory-ui-qualification-preflight` checks planned reservations without
+opening a provider connection or scoring a page.
+
 The protected Desktop starts the page broker in its pre-provisioned
 AppContainer. It checks the pinned image and token, supplies zero inherited
 handles, and waits for the one-process Job to drain. The broker publishes

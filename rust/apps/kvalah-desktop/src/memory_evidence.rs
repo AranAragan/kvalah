@@ -1027,7 +1027,7 @@ pub(crate) fn ui_qualification_cli(
         },
     )?;
     if let Some(output) = output {
-        stage_ui_inputs(Path::new(&output), &prepared)?;
+        stage_ui_inputs(Path::new(&output), &registration, &prepared)?;
     }
     serde_json::to_writer_pretty(io::stdout().lock(), &prepared)?;
     println!();
@@ -1036,6 +1036,7 @@ pub(crate) fn ui_qualification_cli(
 
 fn stage_ui_inputs(
     path: &Path,
+    registration: &[u8],
     prepared: &kvalah_memory_lab::ui_qualification::Preparation,
 ) -> io::Result<()> {
     let name = path
@@ -1061,6 +1062,7 @@ fn stage_ui_inputs(
         Ok(())
     };
     record("rows.json", &prepared.inputs.rows)?;
+    record("ui-registration.json", registration)?;
     record(
         kvalah_memory_lab::ui_qualification::CATALOG_FILE,
         &prepared.inputs.scoped_catalog,

@@ -19,6 +19,7 @@ const BANK: &str = "9f91b1da22d6cd07696a3bc454ef4743221af37b0e89fee609a0bceb58aa
 const SHORT: &str = "score-short";
 const SHORT_FOUR: &str = "score-short-four";
 const SHORT_CACHE: &str = "score-short-cache-v1";
+const UI: &str = kvalah_memory_lab::ui_qualification::MODE;
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
 const LAUNCHER_DENIAL: &str = "isolated_distributed_launcher_unavailable";
 const LAUNCH: &str = include_str!(concat!(
@@ -122,7 +123,7 @@ impl Packet {
                 | "score-drop",
                 128,
             ) => (FROZEN_ROWS, RECIPIENT),
-            (SHORT, 1) | (SHORT_FOUR | SHORT_CACHE, 3) => (
+            (SHORT, 1) | (SHORT_FOUR | SHORT_CACHE, 3) | (UI, _) => (
                 kvalah_memory_lab::short_pages::Selection::parse(&self.mode, self.n)?.input(),
                 RECIPIENT,
             ),
@@ -158,7 +159,7 @@ impl Packet {
     }
 
     fn needs_isolated_launcher(&self) -> bool {
-        matches!(self.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE)
+        matches!(self.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE | UI)
             || (self.mode.starts_with("score-") && self.n >= 128)
     }
 }
@@ -342,6 +343,17 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE);
+    let ui_mode = plan.packet.mode == UI;
+    let ui_command = matches!(
+        mode.to_str(),
+        Some("--memory-ui-qualification-consent" | "--memory-ui-qualification-preflight")
+    );
+    if ui_command != ui_mode {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UI qualification requires its dedicated consent or preflight command",
+        ));
+    }
     let campaign_mode = plan.packet.mode == "score-four" && plan.short_source.is_some();
     let campaign_command = matches!(
         mode.to_str(),
@@ -358,7 +370,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-campaign-phone-start"
         )
     );
-    let protected = short_command || campaign_command;
+    let protected = short_command || campaign_command || ui_command;
     let capture_request = short::capture::ShortCapture::parse(mode, args)?;
     let captured_short = capture_request.is_some();
     let pinned_capture = if let Some(short::capture::ShortCapture::Pinned(pins)) = capture_request {
@@ -372,7 +384,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         false
     };
-    check((short_mode || campaign_mode) == plan.short_source.is_some())?;
+    check((short_mode || campaign_mode || ui_mode) == plan.short_source.is_some())?;
     check(
         matches!(plan.packet.mode.as_str(), SHORT_FOUR | SHORT_CACHE) == plan.short_prior.is_some(),
     )?;
@@ -395,8 +407,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }),
     )?;
     if let Some(route) = &plan.route_sha256 {
-        let configured = if campaign_mode {
-            short::route_bytes(&d, kvalah_memory_lab::short_pages::Selection::ScoreFour)?
+        let configured = if campaign_mode || ui_mode {
+            let selection =
+                kvalah_memory_lab::short_pages::Selection::parse(&plan.packet.mode, plan.packet.n)?;
+            short::route_bytes(&d, selection)?
         } else {
             required(&d, "route.json")?
         };
@@ -412,15 +426,22 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                         | SHORT
                         | SHORT_FOUR
                         | SHORT_CACHE
+                        | UI
                 )
                 && lab::digest(&configured) == *route,
         )?;
     }
-    if mode == "--memory-short-consent" || mode == "--memory-campaign-consent" {
+    if mode == "--memory-short-consent"
+        || mode == "--memory-campaign-consent"
+        || mode == "--memory-ui-qualification-consent"
+    {
         let admission = short::prepare(path, &d, &plan)?;
         admission.predecessor(&root, &plan)?;
         if campaign_command {
             short::full_gate::require_static(&admission, &d, &root)?;
+        }
+        if ui_command {
+            admission.references(&root)?;
         }
         return lab::enroll(
             path,
@@ -814,8 +835,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         return Ok(());
     }
     let short_probe = mode == "--memory-short-probe";
-    let short_preflight =
-        mode == "--memory-short-preflight" || mode == "--memory-campaign-preflight";
+    let short_preflight = matches!(
+        mode.to_str(),
+        Some(
+            "--memory-short-preflight"
+                | "--memory-campaign-preflight"
+                | "--memory-ui-qualification-preflight"
+        )
+    );
     let campaign_readiness = mode == "--memory-campaign-readiness";
     let transfer_only =
         short_probe || short_preflight || campaign_readiness || mode == "--memory-short-deliver";
@@ -938,7 +965,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             Some(admission.references(&root)?)
         };
         let saved = admission.reuse(&d, &plan, &generation)?;
-        if (!transfer_only || saved.is_none()) && !(campaign_command && short_preflight) {
+        if (!transfer_only || saved.is_none())
+            && !((campaign_command || ui_command) && short_preflight)
+        {
             admission.authorize(&root, &plan, &session)?;
         }
         if transfer_only || saved.is_none() {
@@ -951,8 +980,23 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 monitor.cache_gate(role)
             };
             if short_preflight {
-                short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation)?;
-                return monitor.finish_memory_gpu();
+                let reservations =
+                    short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation)?;
+                let output = if ui_command {
+                    json!({
+                        "ui_qualification_preflight":true,"generation":generation,
+                        "scope":kvalah_memory_lab::ui_qualification::EXECUTOR_SCOPE,
+                        "registration":kvalah_memory_lab::ui_qualification::REGISTERED_ADDENDUM,
+                        "consent_sha256":session.receipt,"config":pinning,"route":plan.route_sha256,
+                        "rows":plan.packet.n,"parallel_reservations":reservations,
+                        "product_network_opened":false,"cuda_dispatched":false,
+                    })
+                } else {
+                    json!({"short_transfer_ready":true,"generation":generation,"parallel_reservations":reservations})
+                };
+                monitor.finish_memory_gpu()?;
+                println!("{output}");
+                return Ok(());
             }
             short::execute(
                 path,
@@ -1636,6 +1680,40 @@ fn runtime_pin(root: &Path, poll: &impl Fn() -> io::Result<()>) -> io::Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_ui_packet_cannot_run_under_a_legacy_scoring_command() -> io::Result<()> {
+        use kvalah_memory_lab::{short_pages::FROZEN_ROWS, ui_qualification::SUBSET};
+        let mut packet = Packet {
+            mode: UI.into(),
+            n: 32,
+            protocol: PROTOCOL.into(),
+            root: std::env::current_dir()?,
+            files: BTreeMap::from([
+                ("rows.json".into(), SUBSET.into()),
+                ("model.safetensors".into(), RECIPIENT.into()),
+                ("bank.json".into(), BANK.into()),
+                (
+                    "memory.safetensors".into(),
+                    "37b02b12bbc0e5ea1d800ba11b4401410157fa962019114c8dfc7458ffec0c2b".into(),
+                ),
+            ]),
+        };
+        packet.validate()?;
+        assert_eq!(
+            require_isolated_launcher(&packet).unwrap_err().to_string(),
+            LAUNCHER_DENIAL,
+        );
+        packet.n = 3;
+        assert!(packet.validate().is_err());
+        packet.n = 128;
+        assert!(packet.validate().is_err());
+        packet.n = 32;
+        packet.files.insert("rows.json".into(), FROZEN_ROWS.into());
+        assert!(packet.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn only_memory_reserve_denial_is_observed_without_admission() -> io::Result<()> {
         assert_eq!(duty_memory_sample(Ok(true))?, Some(true));

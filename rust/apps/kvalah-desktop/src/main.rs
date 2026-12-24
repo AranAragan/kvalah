@@ -473,6 +473,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-preflight"
                     | "--memory-short-observe"
                     | "--memory-short-result"
+                    | "--memory-ui-qualification-consent"
+                    | "--memory-ui-qualification-preflight"
                     | "--memory-campaign-consent"
                     | "--memory-campaign-run"
                     | "--memory-campaign-owned"

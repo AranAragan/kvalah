@@ -591,18 +591,13 @@ pub(super) fn preflight(
     guard: &mut impl FnMut(LabRole) -> io::Result<()>,
     budget: (u8, u64),
     generation: &str,
-) -> io::Result<()> {
+) -> io::Result<BTreeMap<Role, u64>> {
     let prepared = transfer_plan(path, plan, guard, budget, generation)?;
-    let reservations = prepared
+    Ok(prepared
         .requests
         .into_iter()
         .map(|(role, _, amount)| (role, amount))
-        .collect::<BTreeMap<_, _>>();
-    println!(
-        "{}",
-        json!({"short_transfer_ready":true,"generation":generation,"parallel_reservations":reservations})
-    );
-    Ok(())
+        .collect())
 }
 
 pub(super) struct TransferAttempt<'a> {
