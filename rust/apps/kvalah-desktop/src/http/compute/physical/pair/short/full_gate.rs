@@ -25,6 +25,7 @@ struct BuildEvidence {
     isolation_probe: Option<IsolationAnchor>,
     ui_work: Option<kvalah_memory_lab::ui_evidence::work::WorkAnchor>,
     stop_acknowledgements: Option<Vec<kvalah_memory_lab::stop_evidence::AckAnchor>>,
+    quality_probe: Option<kvalah_memory_lab::archived_quality::QualityAnchor>,
     compatibility_fragment_sha256: Option<String>,
 }
 
@@ -306,6 +307,7 @@ fn approved(
             isolation_probe: build.isolation_probe.take(),
             ui_work: build.ui_work.take(),
             stop_acknowledgements: build.stop_acknowledgements.take(),
+            quality_probe: build.quality_probe.take(),
             compatibility_fragment_sha256: build.compatibility_fragment_sha256.take(),
         };
         let inspection = campaign_evidence::inspect(&anchors, &documents);
@@ -342,12 +344,7 @@ fn approved(
             documents.get("compatibility").map(Vec::as_slice),
             anchors.compatibility_fragment_sha256.as_deref(),
         )?;
-        memory_evidence::primary_quality(
-            &evidence,
-            authority,
-            documents.get("quality").map(Vec::as_slice),
-            &anchors.scope,
-        )?;
+        memory_evidence::quality::primary(&evidence, authority, &documents, &anchors)?;
         memory_evidence::primary_ui_cuda(&evidence, authority, &documents, &anchors)?;
         memory_evidence::stop_probe::primary_acknowledgements(&evidence, &documents, &anchors)?;
     }
@@ -936,6 +933,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            quality_probe: None,
             compatibility_fragment_sha256: None,
         };
         let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);

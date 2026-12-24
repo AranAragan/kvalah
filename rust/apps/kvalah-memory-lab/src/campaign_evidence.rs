@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PEERS: [&str; 3] = ["rog", "mac", "s21"];
-const TARGET: &str = "8cc93096b735177e6226dc308bd52623e30cef194ea739e52e855f3f257375e5";
+use crate::archived_quality::{QualityAnchor, TARGET};
 const MT_COMPATIBILITY_PARENT: &str = crate::git_ancestry::MT_BASE.0;
 const NATIVE_COMPATIBILITY_PARENT: &str = crate::git_ancestry::NATIVE_BASE.0;
 const DENIALS: [&str; 4] = [
@@ -63,6 +63,8 @@ pub struct Anchors {
     pub ui_work: Option<ui_evidence::work::WorkAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_acknowledgements: Option<Vec<crate::stop_evidence::AckAnchor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_probe: Option<QualityAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility_fragment_sha256: Option<String>,
 }
@@ -617,6 +619,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            quality_probe: None,
             compatibility_fragment_sha256: None,
             partner_pins: PEERS
                 .into_iter()

@@ -1,5 +1,7 @@
 //! Offline verification of the exact build images and committed Cargo.lock.
-use super::{DOCUMENT_LIMIT, offline_git, read_member, require_kvalah_origin, sha256};
+use super::{
+    DOCUMENT_LIMIT, offline_git, publish_once, read_member, require_kvalah_origin, sha256,
+};
 use kvalah_memory_lab::{campaign_evidence::Anchors, ci_evidence::sources};
 use kvalah_protocol::hash::sha256_reader;
 use kvalah_storage::Directory;
@@ -101,19 +103,6 @@ pub(crate) fn verify(
     verify_images(&directory, anchors)
 }
 
-fn publish(directory: &Directory, name: &str, raw: &[u8]) -> io::Result<()> {
-    directory
-        .create(name, raw)
-        .or_else(|error| {
-            if directory.read(name, DOCUMENT_LIMIT)?.as_deref() == Some(raw) {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(io::Error::other)
-}
-
 pub(crate) fn stage(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(repository), Some(evidence), Some(anchors), None) =
         (args.next(), args.next(), args.next(), args.next())
@@ -152,6 +141,7 @@ pub(crate) fn stage(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         "isolation_probe": anchors.isolation_probe,
         "ui_work": anchors.ui_work,
         "stop_acknowledgements": anchors.stop_acknowledgements,
+        "quality_probe": anchors.quality_probe,
         "compatibility_fragment_sha256": anchors.compatibility_fragment_sha256,
         "primary": {"lockfile_proof_sha256": sha256(&raw).to_string()},
     }))?;
@@ -163,8 +153,8 @@ pub(crate) fn stage(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         ));
     }
     verify_images(&directory, &anchors)?;
-    publish(&directory, SOURCE, &raw)?;
-    publish(&evidence, "build.json", &document)?;
+    publish_once(&directory, SOURCE, &raw)?;
+    publish_once(&evidence, "build.json", &document)?;
     serde_json::to_writer(
         io::stdout().lock(),
         &json!({

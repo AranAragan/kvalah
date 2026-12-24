@@ -11,6 +11,7 @@ pub(crate) mod outcome;
 pub(crate) mod phone_launch;
 pub(crate) mod pilot_inputs;
 pub(crate) mod qualification_traffic;
+pub(crate) mod quality;
 pub(crate) mod readmission;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
@@ -258,6 +259,19 @@ fn write_member(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     Directory::open(parent)
         .and_then(|dir| dir.create(name, bytes))
+        .map_err(io::Error::other)
+}
+
+fn publish_once(directory: &Directory, name: &str, bytes: &[u8]) -> io::Result<()> {
+    directory
+        .create(name, bytes)
+        .or_else(|error| {
+            if directory.read(name, DOCUMENT_LIMIT)?.as_deref() == Some(bytes) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
         .map_err(io::Error::other)
 }
 
@@ -703,65 +717,6 @@ pub(crate) fn stage_isolation_cli(mut args: impl Iterator<Item = OsString>) -> i
     Ok(())
 }
 
-pub(crate) fn primary_quality(
-    evidence: &Directory,
-    authority: &Directory,
-    raw: Option<&[u8]>,
-    scope: &Scope,
-) -> io::Result<()> {
-    use kvalah_memory_lab::short_pages::{PROTOCOL, Selection};
-    let raw =
-        raw.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "quality document missing"))?;
-    let document: serde_json::Value = serde_json::from_slice(raw)?;
-    let primary = document.get("primary").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "quality primary receipt anchor missing",
-        )
-    })?;
-    let anchor: short_campaign::CudaReceiptAnchor = serde_json::from_value(primary.clone())?;
-    let (_, page, _) = Selection::ScoreShort.source_page(0)?;
-    if anchor.desktop != scope.desktop
-        || anchor.selection != Selection::ScoreShort
-        || document["short_check"]["commit"] != scope.commit
-        || document["short_check"]["page"] != page
-    {
-        return Err(io::Error::other(
-            "quality scope differs from this candidate and frozen [0]",
-        ));
-    }
-    let read = |member, limit| {
-        evidence
-            .read(member, limit)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("missing quality primary file ({member})"),
-                )
-            })
-    };
-    let raw = read("quality-one-accepted.json", 32 * 1024)?;
-    let receipt: serde_json::Value = serde_json::from_slice(&raw)?;
-    if receipt["binding"]["input"] != Selection::ScoreShort.input()
-        || receipt["binding"]["protocol"] != PROTOCOL
-    {
-        return Err(io::Error::other(
-            "quality CUDA receipt input or protocol differs from frozen [0]",
-        ));
-    }
-    let catalog = read("quality-catalog.json", 128 * 1024)?;
-    let reference = read_closed_reference(authority)?;
-    short_campaign::verify_qualification_scores(&raw, &anchor, &reference, Some(&catalog))
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("quality CUDA primary receipt: {error}"),
-            )
-        })?;
-    Ok(())
-}
-
 fn hosted_log(dir: &Directory, id: u64) -> io::Result<Vec<u8>> {
     dir.read(&format!("{id}.log"), 64 * 1024 * 1024)
         .map_err(io::Error::other)?
@@ -1100,15 +1055,11 @@ fn inspect(
             reason: error.to_string(),
         },
     };
-    let quality_primary = match primary_quality(
-        evidence,
-        authority,
-        documents.get("quality").map(Vec::as_slice),
-        &anchors.scope,
-    ) {
+    let quality_primary = match quality::primary(evidence, authority, &documents, anchors) {
         Ok(()) => Verification {
             verified: true,
-            reason: "signed CUDA [0], frozen question and four closed values verified".into(),
+            reason: "signed CUDA [0], four closed values and original archived controls verified"
+                .into(),
         },
         Err(error) => Verification {
             verified: false,
@@ -2238,6 +2189,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            quality_probe: None,
             compatibility_fragment_sha256: None,
         };
         let first = inspect(&evidence, &evidence, &anchors, None);

@@ -371,6 +371,7 @@ kvalah-desktop --memory-stage-build-input <checkout> <evidence> <independent-anc
 kvalah-desktop --memory-traffic-source-pins <native-capture>
 kvalah-desktop --memory-stage-qualification-traffic <native-capture> --derive-witnesses <independent-anchors.json> <traffic-source-pins.json> <authority>
 kvalah-desktop --memory-stage-qualification-traffic <native-capture> <evidence> <independent-anchors.json> <traffic-source-pins.json> <authority>
+kvalah-desktop --memory-stage-quality-input <native-[0]-capture> <catalog> <evidence> <independent-anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
 kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json>
@@ -602,12 +603,20 @@ frozen input, protocol and signed row order. A successful UI qualification
 capture records protected dispatch with `full_run_started=false`. The UI
 latency and presentation evidence have their own verifier.
 
-The static checks run before local campaign consent. The quality check
-uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
-Keep the accepted short receipt in quality-one-accepted.json and the
-registered catalog in quality-catalog.json. The verifier reads the closed
-scores from the authority and checks the frozen question identity and page
-with the receipt before accepting the four values.
+The static checks run before local campaign consent. The independent
+`qualityProbe` anchors bind the current `qualification` receipt and frame key
+and the `archive` digests for labels, exactlocal and exactresume. The
+corresponding `quality_probe` in the build must match. Put the original target,
+labels, both prediction sets and both NDJSON routes in `quality-controls`
+under the closed reference directory. The six names are
+`quality-target.json`, `quality-labels.json`,
+`quality-exactlocal-predictions.json`, `quality-exactlocal-route.ndjson`,
+`quality-exactresume-predictions.json` and `quality-exactresume-route.ndjson`.
+The staging command checks the signed [0] against the frozen catalog and
+its four closed scores. It derives the comparison controls from the archived
+scores and checks each archived page against the registered catalog.
+The published quality input retains `QUALITY_GAIN_NOT_DEMONSTRATED`.
+Keep the closed inputs in the verifier's directory.
 
 For a protected short run with native capture, the CUDA launcher records the
 observed AppContainer token, approved image, process I/O and empty Job.

@@ -1166,6 +1166,7 @@ mod tests {
             isolation_probe: None,
             ui_work: None,
             stop_acknowledgements: None,
+            quality_probe: None,
             compatibility_fragment_sha256: None,
         };
         let app = &document["application"];
