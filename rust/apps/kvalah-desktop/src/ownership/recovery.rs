@@ -281,8 +281,8 @@ pub(crate) mod windows {
         };
         observe("terminal", tree.root.0, None, Some(exit.success()));
         let drained = child.drain_after_exit(Duration::from_secs(8))?;
-        observe("quiescent", tree.root.0, None, None);
         let job_lifetime = started.elapsed();
+        observe("quiescent", tree.root.0, None, None);
         let dir = Domain::open(Directory::open(path).map_err(io::Error::other)?)?;
         let lock = dir.lock_file(".resource-lock").map_err(io::Error::other)?;
         lock.try_lock().map_err(|_| invalid())?;
@@ -311,6 +311,7 @@ pub(crate) mod windows {
         resume_after_settlement(&dir, &mut f, || {
             observe("settled", tree.root.0, Some(generation), None);
         })?;
+        drop(lock);
         observe("release", tree.root.0, Some(generation), None);
         eprintln!(
             "{}",

@@ -23,6 +23,7 @@ pub(in super::super) struct LaunchPins<'a> {
 pub(in super::super) enum ShortCapture<'a> {
     Local,
     Pinned(LaunchPins<'a>),
+    StopBeforeOwner,
 }
 
 fn pin(value: &OsStr) -> io::Result<&str> {
@@ -47,6 +48,9 @@ impl<'a> ShortCapture<'a> {
         match args {
             [] => Ok(None),
             [capture] if capture == "--native-capture" => Ok(Some(Self::Local)),
+            [capture, phase] if capture == "--native-capture" && phase == "--stop-before-owner" => {
+                Ok(Some(Self::StopBeforeOwner))
+            }
             [capture, desktop, recipe, route]
                 if capture == "--native-capture" && mode == "--memory-short-run" =>
             {
@@ -58,7 +62,7 @@ impl<'a> ShortCapture<'a> {
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "expected --native-capture followed by all three pins",
+                "expected --native-capture, optionally followed by the three pins or the before-owner Stop probe",
             )),
         }
     }
@@ -145,6 +149,14 @@ pub(in super::super) struct CampaignCapture {
     generation: String,
     request_sha256: String,
 }
+
+pub(in super::super) type OwnerStage = (
+    &'static str,
+    u32,
+    Option<u64>,
+    Option<bool>,
+    io::Result<u64>,
+);
 
 impl CampaignCapture {
     pub(in super::super) fn begin(
@@ -236,7 +248,20 @@ impl CampaignCapture {
             .map_err(io::Error::other)
     }
 
-    pub(in super::super) fn record_owner_stage(
+    pub(in super::super) fn record_owner_stages(
+        &self,
+        stages: impl IntoIterator<Item = OwnerStage>,
+    ) {
+        for (stage, pid, generation, exit, at) in stages {
+            if let Err(error) =
+                at.and_then(|at| self.record_owner_stage(stage, pid, generation, exit, at))
+            {
+                eprintln!("protected owner stage capture failed ({stage}): {error}");
+            }
+        }
+    }
+
+    fn record_owner_stage(
         &self,
         stage: &'static str,
         root_pid: u32,
@@ -407,6 +432,15 @@ mod tests {
             "selection":"score-four","peers":{},
         }))?;
         let mut capture = CampaignCapture::begin(&profile, &binding, None)?;
+        capture.record_owner_stages([
+            ("terminal", 42, None, Some(false), Ok(100)),
+            ("quiescent", 42, None, None, Ok(200)),
+        ]);
+        let root = path.path().join("mt013-capture-51");
+        assert!(root.join("owner-terminal.json").is_file());
+        assert!(root.join("owner-quiescent.json").is_file());
+        assert!(!root.join("owner-release.json").exists());
+        assert!(!root.join("SUPERVISOR.json").exists());
         let complete_line = b"captured before failure\n";
         capture.diagnostics.write_all(complete_line)?;
         capture.diagnostics.write_all(b"partial diagnostic line")?;

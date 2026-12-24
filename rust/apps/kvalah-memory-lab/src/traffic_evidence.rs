@@ -1,4 +1,6 @@
-//! Offline replay of current qualification reads, sealed pages, CUDA use and settlement.
+//! Offline replay of signed reads, sealed pages and CUDA consumption.
+pub mod full_arm;
+
 use crate::{
     LEN, hash, head, hex, parse_id,
     short_campaign::{self, CudaObservation, ScoredRows, VerifiedRead},
@@ -266,7 +268,8 @@ fn consumed_row(
     proof: &Value,
     page: &Value,
     row: &Value,
-    anchor: &ProbeAnchor,
+    generation: &str,
+    route: &str,
     mode: Selection,
 ) -> io::Result<()> {
     let mut seen = BTreeSet::new();
@@ -281,15 +284,15 @@ fn consumed_row(
             reads.push(VerifiedRead {
                 role,
                 object: object.into(),
-                generation: anchor.generation.clone(),
+                generation: generation.into(),
                 bytes: LEN,
             });
         }
     }
     let field = |name| index(&row[name]).ok_or_else(|| invalid("invalid CUDA observed position"));
     let observation = CudaObservation {
-        generation: anchor.generation.clone(),
-        route: anchor.route.clone(),
+        generation: generation.into(),
+        route: route.into(),
         selection: mode,
         row: field("row")?,
         source_index: field("source_index")?,
@@ -410,7 +413,7 @@ fn verify_pages(
             index(&row["row"]) == Some(ordinal) && last_kernel_end <= started && started < finished,
             "CUDA timing or row order disagrees",
         )?;
-        consumed_row(proof, page, row, anchor, mode)?;
+        consumed_row(proof, page, row, &anchor.generation, &anchor.route, mode)?;
         last_kernel_end = finished;
     }
     ensure(

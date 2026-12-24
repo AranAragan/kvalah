@@ -206,6 +206,14 @@ impl Coordinator {
         self.ready.store(false, Ordering::Release);
     }
 
+    /// After its tasks are joined, the sole owner can release the SQLite profile.
+    pub async fn close(self: Arc<Self>) -> Result<()> {
+        let coordinator = Arc::try_unwrap(self)
+            .map_err(|_| err(ErrorCode::Conflict, "laboratory coordinator still in use"))?;
+        coordinator.stop();
+        coordinator.store.close()?.resolve().await
+    }
+
     fn now(&self) -> u64 {
         (self.clock)()
     }

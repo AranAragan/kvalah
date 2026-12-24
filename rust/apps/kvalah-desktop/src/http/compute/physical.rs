@@ -539,15 +539,35 @@ impl Monitor {
 
     fn next_share(&mut self, initial: bool) -> io::Result<u8> {
         #[cfg(all(windows, feature = "memory-transfer-lab"))]
+        {
+            self.next_share_with_wait(initial, || Ok(()))
+        }
+        #[cfg(not(all(windows, feature = "memory-transfer-lab")))]
+        {
+            let _ = initial;
+            Ok(self.governor.policy().gpu_target_pct)
+        }
+    }
+
+    #[cfg(all(windows, feature = "memory-transfer-lab"))]
+    fn next_share_with_wait(
+        &mut self,
+        initial: bool,
+        on_wait: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<u8> {
         if self.coexist.is_some() {
             let wait = Instant::now();
-            let mut waiting_reported = false;
+            let mut on_wait = Some(on_wait);
             loop {
                 self.check(initial)?;
                 if let Some(cap) = self.coexist.as_ref().and_then(coexist::Runtime::gpu_share) {
                     return Ok(cap);
                 }
-                if initial && self.memory_guard.is_some() && !waiting_reported {
+                if initial
+                    && self.memory_guard.is_some()
+                    && let Some(on_wait) = on_wait.take()
+                {
+                    on_wait()?;
                     eprintln!(
                         "{}",
                         serde_json::json!({
@@ -555,7 +575,6 @@ impl Monitor {
                             "elapsed_ms": self.started.elapsed().as_millis(),
                         })
                     );
-                    waiting_reported = true;
                 }
                 if wait.elapsed() >= Duration::from_secs(30)
                     || self.started.elapsed() >= Duration::from_secs(1500)
@@ -567,7 +586,6 @@ impl Monitor {
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
-        let _ = initial;
         Ok(self.governor.policy().gpu_target_pct)
     }
 

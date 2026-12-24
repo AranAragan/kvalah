@@ -182,6 +182,14 @@ async fn main() -> io::Result<()> {
         return memory_evidence::outcome::cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-campaign-traffic" {
+        return memory_evidence::campaign_traffic_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-build-input" {
+        return memory_evidence::build::stage(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-pilot-inputs" {
         return memory_evidence::pilot_inputs::cli(args);
     }

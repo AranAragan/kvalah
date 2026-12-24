@@ -64,11 +64,27 @@ impl Measurement {
             && self.exact_choices == 128
     }
 
-    fn p95(&self) -> u64 {
+    fn answer_latency(&self) -> AnswerLatency {
         let mut samples = self.answer_ms.clone();
         samples.sort_unstable();
-        samples[(samples.len() * 95).div_ceil(100) - 1]
+        let nearest_rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+        AnswerLatency {
+            count: samples.len(),
+            p50_ms: nearest_rank(50),
+            p95_ms: nearest_rank(95),
+            p99_ms: nearest_rank(99),
+            max_ms: nearest_rank(100),
+        }
     }
+}
+
+#[derive(Serialize)]
+struct AnswerLatency {
+    count: usize,
+    p50_ms: u64,
+    p95_ms: u64,
+    p99_ms: u64,
+    max_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -112,6 +128,7 @@ struct Pair {
     reason: Option<&'static str>,
     wall_ms: Option<[u64; 2]>,
     p95_ms: Option<[u64; 2]>,
+    answer_latency: Option<[AnswerLatency; 2]>,
     repeated_payload: Option<[u64; 2]>,
     wall_change_pct: Option<f64>,
     p95_regression_pct: Option<f64>,
@@ -128,14 +145,36 @@ struct Class {
     qualifies: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ArmStatus {
+    NotRun,
+    Refused,
+    Unconfirmed,
+    CompletedUncredited,
+    Creditable,
+}
+
+#[derive(Serialize)]
+struct PlannedArm {
+    cohort: Cohort,
+    ordinal: usize,
+    cache: Cache,
+    status: ArmStatus,
+    attempt_generations: Vec<u64>,
+    pair_blocker: Option<&'static str>,
+}
+
 #[derive(Serialize)]
 pub struct Assessment {
     scope: super::campaign_evidence::Scope,
     recorded_attempts: usize,
+    measured_attempts: usize,
     complete_arms: usize,
     creditable_arms: usize,
     timeline_conflicts: BTreeSet<u64>,
     classes: Vec<Class>,
+    arms: Vec<PlannedArm>,
     attempts: Vec<Attempt>,
 }
 
@@ -161,6 +200,7 @@ fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm
         reason: None,
         wall_ms: None,
         p95_ms: None,
+        answer_latency: None,
         repeated_payload: None,
         wall_change_pct: None,
         p95_regression_pct: None,
@@ -202,12 +242,14 @@ fn paired(cohort: Cohort, order: [Cache; 2], ordinals: [usize; 2], arms: [&[&Arm
         return pair;
     }
     let wall = [before.duration().unwrap(), after.duration().unwrap()];
-    let p95 = [before.p95(), after.p95()];
+    let latency = [before.answer_latency(), after.answer_latency()];
+    let p95 = [latency[0].p95_ms, latency[1].p95_ms];
     let repeat = [before.repeated_payload, after.repeated_payload];
     let a = usize::from(order[0] == Cache::B);
     let b = 1 - a;
     pair.wall_ms = Some(wall);
     pair.p95_ms = Some(p95);
+    pair.answer_latency = Some(latency);
     pair.repeated_payload = Some(repeat);
     pair.wall_change_pct = Some(percent(wall[a].into(), wall[b].into()));
     pair.p95_regression_pct = Some(-percent(p95[a].into(), p95[b].into()));
@@ -233,8 +275,8 @@ fn conflicting_generations(attempts: &[Attempt]) -> BTreeSet<u64> {
 
     let mut conflicts = BTreeSet::new();
     let mut furthest_release = None::<(u64, u64)>;
-    let mut latest_ordinal = BTreeMap::<Cohort, (usize, u64)>::new();
-    for (start, release, attempt) in intervals {
+    let mut highest_ordinal = BTreeMap::<Cohort, usize>::new();
+    for &(start, release, attempt) in &intervals {
         let generation = attempt.arm.generation;
         if let Some((previous_end, previous_generation)) = furthest_release
             && start < previous_end
@@ -246,14 +288,22 @@ fn conflicting_generations(attempts: &[Attempt]) -> BTreeSet<u64> {
         }
 
         let ordinal = attempt.arm.ordinal;
-        let highest = latest_ordinal
-            .entry(attempt.cohort)
-            .or_insert((ordinal, generation));
-        if ordinal < highest.0 {
-            conflicts.extend([generation, highest.1]);
-        } else {
-            *highest = (ordinal, generation);
+        let highest = highest_ordinal.entry(attempt.cohort).or_insert(ordinal);
+        if ordinal < *highest {
+            conflicts.insert(generation);
         }
+        *highest = (*highest).max(ordinal);
+    }
+    // The forward scan finds late arrivals. The reverse scan finds every
+    // earlier arm which ran ahead of one of those slots.
+    let mut lowest_ordinal = BTreeMap::<Cohort, usize>::new();
+    for &(_, _, attempt) in intervals.iter().rev() {
+        let ordinal = attempt.arm.ordinal;
+        let lowest = lowest_ordinal.entry(attempt.cohort).or_insert(ordinal);
+        if ordinal > *lowest {
+            conflicts.insert(attempt.arm.generation);
+        }
+        *lowest = (*lowest).min(ordinal);
     }
     conflicts
 }
@@ -278,6 +328,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
     let mut index: BTreeMap<(Cohort, usize), Vec<&Arm>> = BTreeMap::new();
     let mut generations = BTreeSet::new();
     let mut clients = BTreeSet::new();
+    let mut facts = BTreeSet::new();
     let mut terminals = BTreeSet::new();
     for Attempt { cohort, arm } in &attempts {
         if arm.ordinal >= 8
@@ -286,6 +337,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
             || !digest(&arm.client_identity)
             || !clients.insert(&arm.client_identity)
             || !digest(&arm.verified_facts_sha256)
+            || !facts.insert(&arm.verified_facts_sha256)
             || !digest(&arm.eligibility_scope_sha256)
             || !(1..=25).contains(&arm.initial_share_pct)
             || arm.initial_debt_class.is_empty()
@@ -300,8 +352,7 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
     }
 
     let timeline_conflicts = conflicting_generations(&attempts);
-    let mut creditable_arms = 0;
-    let classes = COHORTS
+    let classes: Vec<_> = COHORTS
         .into_iter()
         .map(|cohort| {
             let pairs: Vec<_> = DESIGN
@@ -328,7 +379,6 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
                     pair
                 })
                 .collect();
-            creditable_arms += pairs.iter().filter(|pair| pair.reason.is_none()).count() * 2;
             let mut gains = pairs[1..]
                 .iter()
                 .filter_map(|p| p.wall_change_pct)
@@ -373,7 +423,39 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
             }
         })
         .collect();
-    let complete_arms = attempts
+    let mut arms = Vec::with_capacity(COHORTS.len() * DESIGN.len() * 2);
+    for class in &classes {
+        for pair in &class.pairs {
+            for (ordinal, cache) in pair.ordinals.into_iter().zip(pair.order) {
+                let entries = index
+                    .get(&(class.cohort, ordinal))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let status = if entries.is_empty() {
+                    ArmStatus::NotRun
+                } else if pair.reason.is_none() {
+                    ArmStatus::Creditable
+                } else if entries.iter().any(|arm| {
+                    arm.cache == cache && arm.measurement.as_ref().is_some_and(Measurement::valid)
+                }) {
+                    ArmStatus::CompletedUncredited
+                } else if entries.iter().all(|arm| arm.refusal.is_some()) {
+                    ArmStatus::Refused
+                } else {
+                    ArmStatus::Unconfirmed
+                };
+                arms.push(PlannedArm {
+                    cohort: class.cohort,
+                    ordinal,
+                    cache,
+                    status,
+                    attempt_generations: entries.iter().map(|arm| arm.generation).collect(),
+                    pair_blocker: pair.reason,
+                });
+            }
+        }
+    }
+    let measured_attempts = attempts
         .iter()
         .filter(|item| {
             item.arm
@@ -382,13 +464,28 @@ pub fn assess(input: CampaignMeasurements) -> io::Result<Assessment> {
                 .is_some_and(Measurement::valid)
         })
         .count();
+    let complete_arms = arms
+        .iter()
+        .filter(|arm| {
+            matches!(
+                arm.status,
+                ArmStatus::CompletedUncredited | ArmStatus::Creditable
+            )
+        })
+        .count();
+    let creditable_arms = arms
+        .iter()
+        .filter(|arm| arm.status == ArmStatus::Creditable)
+        .count();
     Ok(Assessment {
         scope,
         recorded_attempts: attempts.len(),
+        measured_attempts,
         complete_arms,
         creditable_arms,
         timeline_conflicts,
         classes,
+        arms,
         attempts,
     })
 }
@@ -551,6 +648,26 @@ mod tests {
     }
 
     #[test]
+    fn latency_reports_nearest_rank_and_preserves_the_existing_p95() {
+        let mut ledger = example();
+        ledger.attempts[0]
+            .arm
+            .measurement
+            .as_mut()
+            .unwrap()
+            .answer_ms = (1..=128).rev().collect();
+        let assessment = assess(ledger).unwrap();
+        let aa = &assessment.classes[0].pairs[0];
+        let report = &aa.answer_latency.as_ref().unwrap()[0];
+        assert_eq!(report.count, 128);
+        assert_eq!(
+            [report.p50_ms, report.p95_ms, report.p99_ms, report.max_ms],
+            [64, 122, 127, 128]
+        );
+        assert_eq!(aa.p95_ms.unwrap()[0], report.p95_ms);
+    }
+
+    #[test]
     fn refused_and_missing_arms_stay_open_and_noncomparable() {
         let mut ledger = example();
         ledger.attempts.pop();
@@ -558,10 +675,47 @@ mod tests {
         let assessment = assess(ledger).unwrap();
         assert_eq!(assessment.recorded_attempts, 15);
         assert_eq!(assessment.creditable_arms, 12);
+        assert_eq!(assessment.arms[15].status, ArmStatus::NotRun);
+        assert_eq!(assessment.arms[3].status, ArmStatus::CompletedUncredited);
         assert!(assessment.classes.iter().all(|class| !class.qualifies));
         let mut replay = example();
         replay.attempts[7].arm.generation = replay.attempts[1].arm.generation;
         assert!(assess(replay).is_err());
+    }
+
+    #[test]
+    fn planned_run_matrix_preserves_empty_and_repeated_attempts() {
+        let mut empty = example();
+        empty.attempts.clear();
+        let report = assess(empty).unwrap();
+        assert_eq!(report.arms.len(), 16);
+        assert_eq!(report.measured_attempts, 0);
+        assert_eq!(report.complete_arms, 0);
+        assert_eq!(report.creditable_arms, 0);
+        assert!(
+            report
+                .arms
+                .iter()
+                .all(|arm| arm.status == ArmStatus::NotRun)
+        );
+
+        let mut repeated = example();
+        let mut retry = repeated.attempts.last().unwrap().clone();
+        retry.arm.generation = 17;
+        retry.arm.client_identity = "f".repeat(64);
+        retry.arm.verified_facts_sha256 = "f1".repeat(32);
+        let measured = retry.arm.measurement.as_mut().unwrap();
+        measured.signed_terminal = "a".repeat(64);
+        measured.accepted_launch_ms += 25_000;
+        measured.release_ms += 25_000;
+        repeated.attempts.push(retry);
+        let report = assess(repeated).unwrap();
+        assert_eq!(report.recorded_attempts, 17);
+        assert_eq!(report.measured_attempts, 17);
+        assert_eq!(report.complete_arms, 16);
+        assert_eq!(report.creditable_arms, 14);
+        assert_eq!(report.arms[15].attempt_generations, [16, 17]);
+        assert_eq!(report.arms[15].status, ArmStatus::CompletedUncredited);
     }
 
     #[test]
@@ -589,6 +743,32 @@ mod tests {
         assert!(result.timeline_conflicts.contains(&4));
         assert_eq!(result.creditable_arms, 12);
         assert!(!result.classes[0].qualifies);
+    }
+
+    #[test]
+    fn an_inversion_invalidates_every_earlier_arm_that_skipped_the_slot() {
+        let mut ledger = example();
+        for (interval, ordinal) in [2, 3, 4, 5, 0, 1, 6, 7].into_iter().enumerate() {
+            let measurement = ledger.attempts[ordinal].arm.measurement.as_mut().unwrap();
+            let elapsed = measurement.duration().unwrap();
+            measurement.accepted_launch_ms = 25_000 * (interval as u64 + 1);
+            measurement.release_ms = measurement.accepted_launch_ms + elapsed;
+        }
+        let result = assess(ledger).unwrap();
+        assert_eq!(
+            result.timeline_conflicts,
+            BTreeSet::from([1, 2, 3, 4, 5, 6])
+        );
+        assert_eq!(result.creditable_arms, 10);
+        assert_eq!(result.complete_arms, 16);
+    }
+
+    #[test]
+    fn two_arm_generations_cannot_reuse_one_verified_facts_record() {
+        let mut ledger = example();
+        ledger.attempts[4].arm.verified_facts_sha256 =
+            ledger.attempts[1].arm.verified_facts_sha256.clone();
+        assert!(assess(ledger).is_err());
     }
 
     #[test]

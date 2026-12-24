@@ -152,12 +152,16 @@ fn peer_pins_valid(values: &BTreeMap<String, String>) -> bool {
         && values.values().all(|value| hex_width(value, 64))
 }
 
-fn anchors_valid(anchors: &Anchors) -> bool {
-    let scope = &anchors.scope;
+fn revision_scope_valid(scope: &Scope) -> bool {
     scope.protocol == PROTOCOL_DOCUMENT
         && [&scope.commit, &scope.tree]
             .into_iter()
             .all(|s| hex_width(s, 40))
+}
+
+fn anchors_valid(anchors: &Anchors) -> bool {
+    let scope = &anchors.scope;
+    revision_scope_valid(scope)
         && [
             &scope.desktop,
             &scope.helper,
@@ -471,16 +475,20 @@ fn ci(value: &Value, anchors: &Anchors) -> Check {
 }
 
 fn review(source: &str, bytes: &[u8], anchors: &Anchors) -> Check {
-    ensure(
-        anchors_valid(anchors),
-        "missing or invalid independent anchors",
-    )?;
     if source == "protocol" {
+        ensure(
+            revision_scope_valid(&anchors.scope),
+            "missing or invalid protocol revision scope",
+        )?;
         return ensure(
             hex(&hash(bytes)) == PROTOCOL_DOCUMENT,
             "protocol bytes do not match registered digest",
         );
     }
+    ensure(
+        anchors_valid(anchors),
+        "missing or invalid independent anchors",
+    )?;
     let value = parse_unique_json(bytes).map_err(|error| format!("malformed JSON: {error}"))?;
     if source != "quality" {
         scoped(&value, anchors)?;
@@ -616,6 +624,32 @@ mod tests {
                 .map(|(name, value)| (name.into(), value.to_string().repeat(64)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn protocol_diagnosis_does_not_require_peer_or_apk_anchors() {
+        let mut partial = anchors();
+        partial.apk.clear();
+        partial.partner_pins.clear();
+        let files = BTreeMap::from([("protocol".into(), b"changed protocol bytes".to_vec())]);
+        let result = inspect(&partial, &files);
+        let protocol = result
+            .sources
+            .iter()
+            .find(|entry| entry.source == "protocol")
+            .unwrap();
+        assert_eq!(protocol.status, Status::Invalid);
+        assert_eq!(
+            protocol.reason,
+            "protocol bytes do not match registered digest"
+        );
+        assert_eq!(result.verified_summaries, 0);
+        partial.scope.tree.clear();
+        let wrong_scope = review("protocol", &files["protocol"], &partial);
+        assert_eq!(
+            wrong_scope,
+            Err("missing or invalid protocol revision scope".into()),
+        );
     }
 
     #[test]

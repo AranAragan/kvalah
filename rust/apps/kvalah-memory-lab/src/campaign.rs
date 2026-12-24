@@ -181,7 +181,8 @@ pub struct ReadSchedule {
     pub uses: Vec<Vec<ReadUse>>,
 }
 
-fn schedule_rows<'a>(
+/// Apply the same read order and cache rules during planning and evidence replay.
+pub(crate) fn schedule_rows<'a>(
     rows: impl IntoIterator<Item = Vec<&'a str>>,
     capacity: Cache,
 ) -> ReadSchedule {

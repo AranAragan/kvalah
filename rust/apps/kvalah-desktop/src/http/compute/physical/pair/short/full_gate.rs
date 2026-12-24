@@ -321,6 +321,11 @@ fn approved(
                 reasons.join(", ")
             )));
         }
+        memory_evidence::build::verify(
+            &evidence,
+            documents.get("build").map(Vec::as_slice),
+            &anchors,
+        )?;
         require_primary_fragments(&evidence, authority, &documents, &raw_transcripts, &anchors)?;
         memory_evidence::primary_ci(
             &evidence,
@@ -606,7 +611,7 @@ pub(in super::super) fn require_started(
     recipe: &Spec,
     config: &str,
     session: &lab::Session,
-) -> io::Result<phone_launch::Sources> {
+) -> io::Result<Started> {
     let bound = bind(admission, recipe, config, session, authority)?;
     let approved = approved(admission, profile, authority, false)?;
     let raw = read(profile, "session-readiness.json", 65536)?;
@@ -626,7 +631,71 @@ pub(in super::super) fn require_started(
     let now = now_ms()?;
     confirmed.require_current(&proof, peer.fragment.run(), &approved.seal_pin, &raw, now)?;
     recheck_freshness(&proof, now, started.elapsed())?;
-    Ok(sources)
+    Ok(Started {
+        sources,
+        approval: approved,
+        proof,
+        generation: bound.generation,
+        ready_pin: lab::digest(&raw),
+        checked_from: started,
+    })
+}
+
+pub(in super::super) struct Started {
+    pub(in super::super) sources: phone_launch::Sources,
+    approval: Approved,
+    proof: campaign_readiness::MobileStart,
+    generation: String,
+    ready_pin: String,
+    checked_from: Instant,
+}
+
+impl Started {
+    pub(super) fn recheck(&self, profile: &Directory, authority: &Directory) -> io::Result<()> {
+        self.approval.revalidate(authority)?;
+        recheck_transfer_window(profile, &self.ready_pin, &self.proof, || {
+            Ok((now_ms()?, self.checked_from.elapsed()))
+        })
+    }
+
+    pub(super) fn record_transfer_admission(
+        &self,
+        profile: &Directory,
+        authority: &Directory,
+        capture: &Directory,
+        launch_request_sha256: &str,
+    ) -> io::Result<()> {
+        self.recheck(profile, authority)?;
+        let now = now_ms()?;
+        let observed_qpc_ns = kvalah_platform::appcontainer::monotonic_ns()?;
+        recheck_freshness(&self.proof, now, self.checked_from.elapsed())?;
+        let decision = serde_json::to_vec(&json!({
+            "schema":1,"event":"campaign_transfer_admission_verified",
+            "generation":self.generation,"phone_generation":self.proof.generation,
+            "commit":self.approval.approval.commit,"tree":self.approval.approval.tree,
+            "index_sha256":self.approval.approval.index,"approval_sha256":self.approval.seal_pin,
+            "readiness_sha256":self.ready_pin,"scope":self.proof.scope,
+            "launch_request_sha256":launch_request_sha256,
+            "observed_qpc_ns":observed_qpc_ns.to_string(),"observed_utc_ms":now,
+            "readiness_fresh_until_ms":self.proof.fresh_until_ms,
+            "FULL_RUN_ALLOWED":true,"full_run_started":false,
+        }))?;
+        capture
+            .create("campaign-admission.json", &decision)
+            .map_err(io::Error::other)?;
+        recheck_freshness(&self.proof, now_ms()?, self.checked_from.elapsed())
+    }
+}
+
+fn recheck_transfer_window(
+    profile: &Directory,
+    pin: &str,
+    proof: &campaign_readiness::MobileStart,
+    observe_clock: impl FnOnce() -> io::Result<(u64, Duration)>,
+) -> io::Result<()> {
+    file(profile, "session-readiness.json", pin, 65536)?;
+    let (now, elapsed) = observe_clock()?;
+    recheck_freshness(proof, now, elapsed)
 }
 
 /// Exposes the scope that devices must sign after host-anchored consent.
@@ -739,6 +808,47 @@ pub(super) fn sign_msi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_rechecks_the_phone_bound_bundle_after_preparation() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let profile = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let raw = b"original synthetic readiness";
+        let name = "session-readiness.json";
+        let pin = lab::digest(raw);
+        let proof = campaign_readiness::MobileStart {
+            scope: "fixture".into(),
+            generation: "2".into(),
+            read_grant: "fixture".into(),
+            issued_ms: 5_000,
+            fresh_until_ms: 5_050,
+            expires_ms: 50_000,
+        };
+        let check = |wall, monotonic| {
+            recheck_transfer_window(&profile, &pin, &proof, || {
+                Ok((wall, Duration::from_millis(monotonic)))
+            })
+        };
+        assert!(check(5_000, 0).is_err());
+        profile.create(name, raw).map_err(io::Error::other)?;
+        check(5_050, 50)?;
+        for (wall, monotonic) in [(5_051, 48), (5_035, 51), (4_999, 2)] {
+            assert_eq!(
+                check(wall, monotonic).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        profile
+            .replace(name, b"different readiness")
+            .map_err(io::Error::other)?;
+        assert!(
+            check(5_000, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        Ok(())
+    }
 
     #[test]
     fn phone_claim_rechecks_freshness_and_does_not_retry_an_unknown_submission() -> io::Result<()> {

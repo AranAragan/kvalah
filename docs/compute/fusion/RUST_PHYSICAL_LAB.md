@@ -367,6 +367,7 @@ cargo +1.89.0 build --manifest-path rust/Cargo.toml --locked --release -p kvalah
 kvalah-desktop --memory-evidence-inspect <evidence> <anchors.json> <authority> [verifier-pin]
 kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [verifier-pin]
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
+kvalah-desktop --memory-stage-build-input <checkout> <evidence> <independent-anchors.json>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
 kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json>
@@ -388,6 +389,7 @@ kvalah-desktop --memory-verify-cuda-denials <accepted-receipt.json> <anchors.jso
 kvalah-desktop --memory-verify-cuda-supervisor <CUDA-LAUNCHER-DIAGNOSTICS.log> <accepted-receipt.json> <external-anchors.json>
 kvalah-desktop --memory-verify-qualification-scores <accepted-receipt.json> <anchors.json> <closed-reference.json> [frozen-page-catalog.json]
 kvalah-desktop --memory-verify-campaign-scores <accepted-receipt.json> <anchors.json> <closed-reference.json> <frozen-page-catalog.json> <CUDA-PREDICTIONS.json>
+kvalah-desktop --memory-review-campaign-traffic <native-capture> <traffic-anchors.json>
 kvalah-desktop --memory-review-ui-presentation <presentmon-v2.csv> <external-anchors.json>
 kvalah-desktop --memory-campaign-wire-plan <protocol.json> <frozen-rows.json> <bank.json> <page-catalog.json>
 kvalah-desktop --memory-campaign-pairs <verified-measurements.json> <expected-sha256>
@@ -416,6 +418,17 @@ credited jobs to `ci-logs/<job-id>.log`. Native review checks independently
 recorded checkout metadata, the latest recorded attempt, the required steps
 and the checkout line, log digest and required artifact upload receipts. Keep the original GitHub
 logs, workflow attempt records and uploaded artifacts for independent review.
+The inspection's `inputs` matrix counts a source only after its document
+and the primary checks used by preparation succeed. The document-only counts
+are still available in `documents`. The matrix includes the evidence digest
+when a document could be read, the observed blockers and the next action.
+Stage the exact build files as `build-primary/msi-desktop.exe`,
+`msi-helper.exe`, `rog-desktop.exe`, `mac-desktop` and `s21.apk` in the
+private evidence directory. The native command hashes those files, checks
+the ARM64 image inside the APK against the S21 readiness image pin, and
+follows the candidate Git objects to `rust/Cargo.lock`. The build document
+is written last. Inspection and static admission repeat the comparison
+against the independent anchors before current observations are collected.
 The `queued-rust-fusion-shard` policy keeps the 19 logical Hosted jobs and
 requires the native shard smoke in Compute CPU integration. Its original log
 must contain the invocation with an empty PATH, the observed commit and tree
@@ -439,8 +452,9 @@ Keep every response page from the candidate. Lists accept a single response
 or the JSON array of pages from `gh api --paginate --slurp`. Rust checks
 the response counts, run identity and all recorded attempts. The independent
 checkout observations and the signed index have their own sources.
-For a failed or cancelled job, keep the original GitHub check-run annotation
-array as `check-run-<check-run-id>-annotations.json` beside the commit response.
+For a failed or cancelled job, keep the original GitHub check-run annotations
+as `check-run-<check-run-id>-annotations.json` beside the commit response.
+Keep the direct response array or all response pages from `--paginate --slurp`.
 The collector takes the ID from the job's check-run URL for the same repository.
 It records failure to acquire a runner only with an unassigned job and zero
 steps. It records an execution timeout only with an assigned runner, a primary
@@ -470,6 +484,14 @@ digests for native acknowledgements, receiver readiness, release, and denied
 replay. With both historical ledger snapshots it can also reconcile the zero-wire
 settlement for that exact generation while reporting unrelated later entries.
 An authenticated wait for the first response byte requires its own evidence.
+For the separate before-owner Stop generation, use an enrolled, disposable
+one-question profile with `--memory-short-run --native-capture --stop-before-owner`.
+Start without listeners for this probe. When the native Governor reports
+`mt013-before-owner-waiting`, issue the original `--memory-stop` for that
+generation. The probe exits before transfer or scoring. If the Governor
+grants a share before Stop, the probe records a refusal. Review requires the
+observed wait and revocation, the unchanged idle fence, and the failed root's
+verified exit and Job drain.
 
 A capture with an unconfirmed Job can retain an independently anchored prefix
 of complete diagnostic records. A matched TCP result, a supervised flush of the
@@ -486,6 +508,13 @@ The first protected G response logs the initial read, the byte count on
 interruption, and any completed body. The receiver supervisor checks the
 event order and its QPC bounds. These counts measure application bytes.
 TLS traffic remains in the transport ledger.
+For a captured one-row Stop qualification, the isolated numerical adapter
+reports the first model tensor and the first computation, along with their
+ends. The existing Rust observer records the scoped worker’s PID and both
+worker and native observation times on Windows QPC. Loading and executing
+Stop rows require the original capture, an isolated launch, and observed
+entry and end around the original Stop ingress. Missing end evidence leaves
+the phase unconfirmed. No extra GPU synchronization or scoring row is added.
 
 The Windows `MT01 laboratory feature contracts` step collects
 `mt01-fragment-job-drain.log` from the Rust tests for an empty Job and
@@ -503,6 +532,18 @@ output digest in the terminal. The offline score check replays every signed
 row against the frozen catalog, the closed scores and the captured output.
 This proves score and choice reproduction. Campaign credit also requires
 the admission, participation, release and comparable timing evidence.
+The full-arm traffic review uses the accepted CUDA receipt, sealed broker
+pages and the original receiver bodies and signed G/X transcripts. Its
+independent anchors bind the receipt, broker certificate digest, cache
+capacity, and each provider's pin, run, exporter binding and transcript digest.
+The replay checks that a cache reference cites the original G in that session
+and reports read counts, repeated payload and applied positions per provider.
+Keep quota settlement and provider-side wire measurements alongside this
+review for the final traffic criterion.
+The paired review lists all 16 planned arms and every supplied attempt.
+Repeated measurements remain visible as attempts. Each planned arm can count
+at most once, and a repeated arm leaves its pair without credit. An arm
+with no observed attempt has no measured timing.
 
 Native capture anchors may include `owner_stages` with
 `terminal_sha256`, `quiescent_sha256`, `settled_sha256` and
@@ -510,15 +551,28 @@ Native capture anchors may include `owner_stages` with
 `owner-*.json` files bound to the exact launch request. A verified drain remains visible
 when later reconciliation has an unknown outcome. Settlement and release
 appear only when their own milestones are present.
+The supervisor saves the observed terminal and Job drain before quota
+reconciliation. It records release after the resource lock is released.
 The protected transfer writes `transfer-primary/transfer-admission.json`
 after acquiring the native transfer owner and committing its quota reservation.
 Set `transfer_admission_sha256` in the external capture anchors to verify that
 observation. Rust binds it to the exact launch request and replays the original
 reservation write.
+The transfer owner records `transfer-primary/transfer-release.json` after
+settling the transfer lease and releasing its resource lock. Supply an
+independent `transfer_release_sha256` with the admission pin to verify its
+generation, process and QPC. The offline capture reports this MSI transfer
+milestone separately from the worker Job, provider release and campaign result.
 Use the Stop readmission review to relate one original persisted ACK and
 verified owner release to the successor's independently pinned transfer
 reservation. It checks both grants on the same MSI identity and Desktop
 image, a new ownership generation, and the observed order on Windows QPC.
+An accepted receipt or a successful previous terminal conflicts with a
+cancelled run.
+For either network response phase, the readmission check also requires the
+observed receiver interruption, the previous transfer release and the outer
+Job drain before the next owner's reservation. These are separate observations
+on the MSI clock.
 Phase-specific evidence and remote cleanup have separate contracts.
 
 Native capture review recognizes the registered 32-question UI qualification
@@ -568,6 +622,15 @@ retains the two exact records. Provide their independently recorded SHA-256
 values in the capture anchors under `phone_launch` with keys `issued_sha256`
 and `listener_sha256`. The listener observation records handset readiness.
 MSI dispatch still requires its own observed TCP or CUDA event.
+After transfer preparation the launcher checks the same readiness bytes and
+approval again before claiming a transfer owner. It then records the native
+admission decision in `transfer-primary/campaign-admission.json` immediately
+before receiver launch. The record binds the generation, index, signed
+readiness digest, checked time and original freshness deadline. Its
+`FULL_RUN_ALLOWED=true` applies to that recorded check. The capture uses
+actual TCP or CUDA observations to establish a subsequent dispatch. When the
+boundary check fails after reservation, the launcher settles each unused
+reservation with its original zero-wire outcome.
 
 
 The Windows Workspace build with `mt013-ui-qa` provides the isolated
@@ -845,10 +908,11 @@ Exercise Stop in a separate authorized `score-short` profile for `[0]`.
 The profile must bind the same Workspace observer in its immutable route.
 Use `--memory-short-ui-stop-observe` to open the disposable Stop window,
 then use the existing supervised short launcher for that profile. The
-protected loading frame triggers the control in the QA WebView. The
-real Dioxus handler relays the command to the existing native Stop path.
-The scorer waits for revocation before issuing the first row. This
-probe contributes no executing-phase or performance sample.
+protected scorer emits its ready frame after model loading and waits
+for the first row permit. The frame triggers the control in the QA
+WebView, and the real Dioxus handler relays the command to native Stop.
+Use separate trials with measured triggers for Stop during loading
+and during scoring.
 
 The evidence review checks `ui-cuda-accepted.json` against the independent
 `ui_work` anchor in the build and the scoped catalog. It derives the 32

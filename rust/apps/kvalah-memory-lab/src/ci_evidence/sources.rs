@@ -26,6 +26,16 @@ pub struct Snapshot {
     files: BTreeMap<String, String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockfileSnapshot {
+    schema: u8,
+    commit: String,
+    root: String,
+    rust: String,
+    lockfile: String,
+}
+
 fn unique_files<'de, D>(decoder: D) -> Result<BTreeMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -148,6 +158,56 @@ pub fn capture(
     })
 }
 
+pub fn capture_lockfile(
+    candidate: &str,
+    tree: &str,
+    mut read: impl FnMut(&str, &str) -> io::Result<Vec<u8>>,
+) -> io::Result<LockfileSnapshot> {
+    if !(git_ancestry::is_oid(candidate) && git_ancestry::is_oid(tree)) {
+        return Err(invalid(
+            "Cargo.lock capture requires an exact Git commit and tree",
+        ));
+    }
+    let commit = read("commit", candidate)?;
+    let root = read("tree", tree)?;
+    let rust_id = tree_entry(&root, tree, "rust", "40000")?;
+    let rust = read("tree", &rust_id)?;
+    let lock_id = tree_entry(&rust, &rust_id, "Cargo.lock", "100644")?;
+    let lockfile = read("blob", &lock_id)?;
+    let snapshot = LockfileSnapshot {
+        schema: 1,
+        commit: STANDARD.encode(commit),
+        root: STANDARD.encode(root),
+        rust: STANDARD.encode(rust),
+        lockfile: STANDARD.encode(lockfile),
+    };
+    lockfile_sha256(&snapshot, candidate, tree)?;
+    Ok(snapshot)
+}
+
+pub fn lockfile_sha256(
+    snapshot: &LockfileSnapshot,
+    candidate: &str,
+    tree: &str,
+) -> io::Result<String> {
+    let commit = decode(&snapshot.commit, git_ancestry::MAX_OBJECT_BYTES)?;
+    let subject = git_ancestry::commit(&commit)?;
+    if snapshot.schema != 1 || subject.id != candidate || subject.tree != tree {
+        return Err(invalid(
+            "Cargo.lock proof belongs to another commit or tree",
+        ));
+    }
+    let root = decode(&snapshot.root, MAX_TREE_BYTES)?;
+    let rust = decode(&snapshot.rust, MAX_TREE_BYTES)?;
+    let rust_id = tree_entry(&root, tree, "rust", "40000")?;
+    let lock_id = tree_entry(&rust, &rust_id, "Cargo.lock", "100644")?;
+    let lockfile = decode(&snapshot.lockfile, MAX_TREE_BYTES)?;
+    if lockfile.is_empty() || git_ancestry::object_id("blob", &lockfile) != lock_id {
+        return Err(invalid("Cargo.lock bytes differ from the committed blob"));
+    }
+    Ok(hex(&hash(&lockfile)))
+}
+
 pub fn review(raw: &[u8], candidate: &str, tree: &str) -> io::Result<Review> {
     let snapshot: Snapshot = serde_json::from_slice(raw)?;
     let commit = decode(&snapshot.commit, git_ancestry::MAX_OBJECT_BYTES)?;
@@ -223,14 +283,16 @@ fn job_drain_rule(workflow: &str, required: bool) -> io::Result<bool> {
 }
 
 #[cfg(test)]
-pub(super) fn fixture() -> io::Result<(Vec<u8>, String, String)> {
-    fn entry(mode: &str, name: &str, sha: &str) -> Vec<u8> {
-        let mut raw = format!("{mode} {name}\0").into_bytes();
-        for offset in (0..sha.len()).step_by(2) {
-            raw.push(u8::from_str_radix(&sha[offset..offset + 2], 16).unwrap());
-        }
-        raw
+fn fixture_entry(mode: &str, name: &str, sha: &str) -> Vec<u8> {
+    let mut raw = format!("{mode} {name}\0").into_bytes();
+    for offset in (0..sha.len()).step_by(2) {
+        raw.push(u8::from_str_radix(&sha[offset..offset + 2], 16).unwrap());
     }
+    raw
+}
+
+#[cfg(test)]
+pub(super) fn fixture() -> io::Result<(Vec<u8>, String, String)> {
     let mut objects = BTreeMap::new();
     let mut store = |kind: &str, bytes: Vec<u8>| {
         let sha = git_ancestry::object_id(kind, &bytes);
@@ -245,11 +307,11 @@ pub(super) fn fixture() -> io::Result<(Vec<u8>, String, String)> {
         include_bytes!("../../../../../.github/workflows/workspace-cutover.yml").as_slice(),
     ]) {
         let blob = store("blob", bytes.to_vec());
-        workflows.extend(entry("100644", file, &blob));
+        workflows.extend(fixture_entry("100644", file, &blob));
     }
     let workflows = store("tree", workflows);
-    let github = store("tree", entry("40000", "workflows", &workflows));
-    let tree = store("tree", entry("40000", ".github", &github));
+    let github = store("tree", fixture_entry("40000", "workflows", &workflows));
+    let tree = store("tree", fixture_entry("40000", ".github", &github));
     let commit = store(
         "commit",
         format!("tree {tree}\nauthor fixture <fixture@example.test> 0 +0000\n\nfixture\n")
@@ -266,6 +328,37 @@ pub(super) fn fixture() -> io::Result<(Vec<u8>, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockfile_proof_replays_the_exact_committed_blob() -> io::Result<()> {
+        let lockfile = b"test lockfile";
+        let blob = git_ancestry::object_id("blob", lockfile);
+        let rust_tree = fixture_entry("100644", "Cargo.lock", &blob);
+        let rust = git_ancestry::object_id("tree", &rust_tree);
+        let root_tree = fixture_entry("40000", "rust", &rust);
+        let root = git_ancestry::object_id("tree", &root_tree);
+        let commit_raw =
+            format!("tree {root}\nauthor fixture <fixture@example.test> 0 +0000\n\nfixture\n");
+        let candidate = git_ancestry::object_id("commit", commit_raw.as_bytes());
+        let mut proof = capture_lockfile(&candidate, &root, |kind, id| {
+            let raw = match kind {
+                "commit" if id == candidate => commit_raw.as_bytes(),
+                "tree" if id == root => &root_tree,
+                "tree" if id == rust => &rust_tree,
+                "blob" if id == blob => lockfile,
+                _ => return Err(invalid("test object does not exist")),
+            };
+            Ok(raw.to_vec())
+        })?;
+        assert_eq!(
+            lockfile_sha256(&proof, &candidate, &root)?,
+            hex(&hash(lockfile))
+        );
+        assert!(lockfile_sha256(&proof, &"a".repeat(40), &root).is_err());
+        proof.lockfile = STANDARD.encode(b"edited lockfile");
+        assert!(lockfile_sha256(&proof, &candidate, &root).is_err());
+        Ok(())
+    }
 
     #[test]
     fn job_drain_rule_matches_native_and_preserves_historical_checkout() -> io::Result<()> {

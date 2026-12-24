@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::io;
 
 pub(crate) const MEMBER: &str = "transfer-admission.json";
+const RELEASE_MEMBER: &str = "transfer-release.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +31,74 @@ pub(super) struct Observation {
     pub(super) root_pid: u32,
     reservation_sha256: String,
     pub(super) observed_qpc_ns: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Released {
+    schema: u8,
+    generation: String,
+    owner_generation: u64,
+    root_pid: u32,
+    admission_sha256: String,
+    observed_qpc_ns: String,
+}
+
+#[cfg(all(windows, feature = "memory-transfer-lab"))]
+pub(crate) fn record_release(
+    primary: &Directory,
+    generation: &str,
+    owner_generation: u64,
+) -> io::Result<()> {
+    let observed = kvalah_platform::appcontainer::monotonic_ns()?;
+    let admission = primary
+        .read(MEMBER, 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "transfer admission is missing"))?;
+    let record = Released {
+        schema: 1,
+        generation: generation.into(),
+        owner_generation,
+        root_pid: std::process::id(),
+        admission_sha256: sha256(&admission).to_string(),
+        observed_qpc_ns: observed.to_string(),
+    };
+    primary
+        .create(RELEASE_MEMBER, &serde_json::to_vec(&record)?)
+        .map_err(io::Error::other)
+}
+
+pub(super) fn review_release(
+    capture: &Directory,
+    generation: &str,
+    admission: &Observation,
+    admission_sha256: &str,
+    release_sha256: &str,
+) -> io::Result<u64> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let primary = capture
+        .child("transfer-primary", false)
+        .map_err(io::Error::other)?;
+    let raw = primary
+        .read(RELEASE_MEMBER, 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| invalid("anchored transfer release is missing"))?;
+    if sha256(&raw).to_string() != release_sha256 {
+        return Err(invalid("transfer release differs from its external anchor"));
+    }
+    let release: Released = serde_json::from_slice(&raw)?;
+    if release.schema != 1
+        || release.generation != generation
+        || release.owner_generation != admission.owner_generation
+        || release.root_pid != admission.root_pid
+        || release.admission_sha256 != admission_sha256
+    {
+        return Err(invalid("transfer release belongs to a different admission"));
+    }
+    let admitted = qpc(&admission.observed_qpc_ns);
+    qpc(&release.observed_qpc_ns)
+        .filter(|&time| admitted.is_some_and(|start| start <= time))
+        .ok_or_else(|| invalid("transfer release precedes the verified admission or has no QPC"))
 }
 
 fn qpc(raw: &str) -> Option<u64> {
@@ -113,6 +182,60 @@ pub(super) fn review(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn transfer_release_requires_the_anchored_admission_process_and_clock() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let capture = Directory::open(root.path()).map_err(io::Error::other)?;
+        let records = capture
+            .child("transfer-primary", true)
+            .map_err(io::Error::other)?;
+        let observation = Observation {
+            owner_generation: 11,
+            root_pid: 19,
+            reservation_sha256: "b".repeat(64),
+            observed_qpc_ns: "200".into(),
+        };
+        let admission_sha256 = "a".repeat(64);
+        let original = json!({"schema":1, "generation":"3", "owner_generation":11,
+            "root_pid":19, "admission_sha256":admission_sha256, "observed_qpc_ns":"225"});
+        let check = |record: &Value| {
+            let raw = serde_json::to_vec(record)?;
+            records
+                .replace(RELEASE_MEMBER, &raw)
+                .map_err(io::Error::other)?;
+            review_release(
+                &capture,
+                "3",
+                &observation,
+                &admission_sha256,
+                &sha256(&raw).to_string(),
+            )
+        };
+        assert_eq!(check(&original)?, 225);
+        assert!(
+            review_release(
+                &capture,
+                "3",
+                &observation,
+                &admission_sha256,
+                &"c".repeat(64)
+            )
+            .is_err()
+        );
+        for (field, value) in [
+            ("generation", json!("4")),
+            ("owner_generation", json!(12)),
+            ("root_pid", json!(20)),
+            ("admission_sha256", json!("d".repeat(64))),
+            ("observed_qpc_ns", json!("199")),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            assert!(check(&changed).is_err(), "{field}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn transfer_admission_requires_the_same_request_and_replayed_reservation() -> io::Result<()> {

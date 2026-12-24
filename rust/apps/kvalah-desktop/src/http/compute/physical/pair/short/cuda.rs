@@ -1,5 +1,6 @@
 //! Native process and event-file supervision for the protected numerical worker.
 use super::{fragment, lab};
+use kvalah_memory_lab::stop_evidence::CUDA_STOP_STAGES;
 use kvalah_platform::{appcontainer, require_single_file_link};
 use kvalah_protocol::hash::sha256_reader;
 use kvalah_storage::Directory;
@@ -40,6 +41,7 @@ pub(in super::super) struct Launch<'a> {
     pub rows: u32,
     pub deadline: Instant,
     pub predictions_capture: Option<Directory>,
+    pub stop_progress_generation: Option<u64>,
 }
 
 pub(in super::super) struct Worker {
@@ -152,12 +154,20 @@ impl Worker {
             Instant::now() < launch.deadline,
             "protected CUDA launch deadline",
         )?;
+        let mut environment = environment(&result, launch.uuid)?;
+        if launch.stop_progress_generation.is_some() {
+            ensure(
+                launch.rows == 1,
+                "CUDA Stop timing requires the single-row qualification",
+            )?;
+            environment.insert("KVALAH_MT013_CAPTURE_STOP_PROGRESS", "1".into());
+        }
         let process = Arc::new(appcontainer::Process::start(appcontainer::Launch {
             package: launch.package,
             executable: &image,
             working_directory: launch.runtime,
             arguments: &arguments,
-            environment: environment(&result, launch.uuid)?,
+            environment,
             cpu_percent: launch.cpu,
             process_memory: MEMORY,
         })?);
@@ -189,6 +199,13 @@ impl Worker {
         let rows = launch.rows;
         let deadline = launch.deadline;
         let predictions_capture = launch.predictions_capture;
+        let stop_progress = launch
+            .stop_progress_generation
+            .map(|generation| StopProgress {
+                next: 0,
+                previous_ns: observed,
+                generation,
+            });
         let capture = thread::Builder::new()
             .name("mt01-cuda-observer".into())
             .spawn(move || {
@@ -203,6 +220,7 @@ impl Worker {
                     bytes,
                     diagnostics,
                     predictions_capture,
+                    stop_progress,
                 };
                 observation.run(control, response)
             });
@@ -273,6 +291,13 @@ struct Observation {
     bytes: u64,
     diagnostics: Vec<u8>,
     predictions_capture: Option<Directory>,
+    stop_progress: Option<StopProgress>,
+}
+
+struct StopProgress {
+    next: usize,
+    previous_ns: u64,
+    generation: u64,
 }
 
 impl Observation {
@@ -405,14 +430,23 @@ impl Observation {
         Ok(())
     }
 
-    fn read(&self, ordinal: u32, name: &str) -> io::Result<Value> {
+    fn read(&mut self, ordinal: u32, name: &str) -> io::Result<Value> {
         loop {
             self.live()?;
+            self.observe_stop_progress(ordinal)?;
             if let Some(item) = self.file(name)? {
+                self.observe_stop_progress(ordinal)?;
                 ensure(
                     item["pid"] == self.process.pid() && item["index"] == ordinal,
                     "CUDA event belongs to another process or ordinal",
                 )?;
+                if let Some(progress) = &self.stop_progress {
+                    ensure(
+                        progress.next == CUDA_STOP_STAGES.len()
+                            || progress.next / 2 > ordinal as usize,
+                        "CUDA event is missing its Stop phase observation",
+                    )?;
+                }
                 return Ok(item);
             }
             if self.process.try_wait()?.is_some() {
@@ -422,6 +456,36 @@ impl Observation {
             }
             thread::sleep(POLL);
         }
+    }
+
+    fn observe_stop_progress(&mut self, ordinal: u32) -> io::Result<()> {
+        let Some(mut progress) = self.stop_progress.take() else {
+            return Ok(());
+        };
+        while let Some(&stage) = CUDA_STOP_STAGES.get(progress.next) {
+            if progress.next / 2 != ordinal as usize {
+                break;
+            }
+            let Some(mark) = self.file(&format!("progress-{stage}"))? else {
+                break;
+            };
+            let witnessed = appcontainer::monotonic_ns()?;
+            let pid = self.process.pid();
+            let qpc = stop_progress_stamp(&mark, stage, pid, progress.previous_ns, witnessed)?;
+            record(
+                &mut self.diagnostics,
+                "short_cuda_phase",
+                json!({
+                    "stage":stage,"ordinal":ordinal,"pid":pid,"parent":std::process::id(),
+                    "generation":progress.generation.to_string(),"worker_qpc_ns":qpc.to_string(),
+                    "observed_qpc_ns":witnessed.to_string(),"boot_ms":kvalah_platform::kernel_uptime_ms(),
+                }),
+            )?;
+            progress.previous_ns = qpc;
+            progress.next += 1;
+        }
+        self.stop_progress = Some(progress);
+        Ok(())
     }
 
     fn file(&self, name: &str) -> io::Result<Option<Value>> {
@@ -461,6 +525,25 @@ fn timestamp(value: &Value) -> Option<u64> {
     text.parse::<u64>()
         .ok()
         .filter(|time| *time > 0 && time.to_string() == text)
+}
+
+fn stop_progress_stamp(
+    record: &Value,
+    stage: &str,
+    pid: u32,
+    previous: u64,
+    witnessed: u64,
+) -> io::Result<u64> {
+    timestamp(&record["qpc_ns"])
+        .filter(|at| {
+            record["stage"] == stage && record["pid"] == pid && (previous..=witnessed).contains(at)
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CUDA Stop phase identity or QPC differs",
+            )
+        })
 }
 
 fn verify_read(
@@ -524,6 +607,20 @@ fn send(output: &SyncSender<Vec<u8>>, seq: u32, data: Value, started: Instant) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_progress_requires_the_expected_child_stage_and_clock() -> io::Result<()> {
+        let mark = json!({"stage":"loading-observed","pid":42,"qpc_ns":"110"});
+        assert_eq!(
+            stop_progress_stamp(&mark, "loading-observed", 42, 105, 115)?,
+            110
+        );
+        assert!(stop_progress_stamp(&mark, "computing-observed", 42, 105, 115).is_err());
+        assert!(stop_progress_stamp(&mark, "loading-observed", 43, 105, 115).is_err());
+        assert!(stop_progress_stamp(&mark, "loading-observed", 42, 111, 115).is_err());
+        assert!(stop_progress_stamp(&mark, "loading-observed", 42, 105, 109).is_err());
+        Ok(())
+    }
     fn publish_event(path: &Path, value: Value) -> io::Result<()> {
         let temporary = path.with_extension("tmp");
         fs::write(&temporary, serde_json::to_vec(&value)?)?;
@@ -619,6 +716,7 @@ mod tests {
             bytes: consumed,
             diagnostics: Vec::new(),
             predictions_capture: None,
+            stop_progress: None,
         };
         let (control, requests) = mpsc::sync_channel(1);
         let (response, events) = mpsc::sync_channel(1);

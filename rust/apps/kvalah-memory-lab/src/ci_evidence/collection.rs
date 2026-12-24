@@ -67,6 +67,13 @@ struct Annotation {
     message: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnnotationResponse {
+    SinglePage(Vec<Annotation>),
+    Pages(Vec<Vec<Annotation>>),
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RunnerFailure {
@@ -97,7 +104,10 @@ fn check_run_id(repository: &str, url: &str) -> io::Result<u64> {
 }
 
 fn runner_failure(job: &Job, raw: &[u8]) -> io::Result<Option<RunnerFailure>> {
-    let annotations: Vec<Annotation> = serde_json::from_slice(raw)?;
+    let annotations = match serde_json::from_slice(raw)? {
+        AnnotationResponse::SinglePage(rows) => rows,
+        AnnotationResponse::Pages(pages) => pages.into_iter().flatten().collect(),
+    };
     let mut not_acquired = false;
     let mut execution_timeout = false;
     for record in annotations
@@ -556,6 +566,18 @@ mod tests {
             audit.raw_api_sha256["check-run-512-annotations.json"],
             hex(&hash(&queue_rows))
         );
+
+        let paged = serde_json::to_vec(&json!([
+            [message("notice", notice)],
+            [message("failure", before_acquire)]
+        ]))?;
+        let audit =
+            run_with_annotations(&runs(), &jobs, |id| Ok((id == 512).then(|| paged.clone())))?;
+        let [queue] = audit.runner_diagnostics.as_slice() else {
+            panic!("expected one diagnosis from the original GitHub pages");
+        };
+        assert!(matches!(queue.failure, RunnerFailure::NotAcquired));
+        assert_eq!(queue.annotations_sha256, hex(&hash(&paged)));
 
         let exchanged = run_with_annotations(&runs(), &jobs, |id| {
             Ok(Some(if id == 501 {

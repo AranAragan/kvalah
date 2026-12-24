@@ -20,6 +20,40 @@ fn start(p: &Profile) -> Storage {
     Storage::open(p.clone(), "isolated-test", 8).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_sqlite_handles_release_before_disposable_profile_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let temp = kvalah_platform::private_tempdir().unwrap();
+    let profile = profile(temp.path());
+    let database = temp
+        .path()
+        .join("profile")
+        .join(Store::Coordinator.relative_path());
+    let writer = start(&profile);
+    let access = || {
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE_ACCESS)
+            .open(&database)
+    };
+    assert_eq!(
+        access().unwrap_err().raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION)
+    );
+
+    // Keep the sender alive while checking the close acknowledgement.
+    writer.close().unwrap().wait().unwrap();
+    drop(access().unwrap());
+    drop(writer);
+    let path = temp.path().to_owned();
+    temp.close().unwrap();
+    assert!(!path.exists());
+}
+
 #[test]
 fn legacy_outbox_publishes_atomically_and_fences_acknowledgements() {
     let temp = kvalah_platform::private_tempdir().unwrap();

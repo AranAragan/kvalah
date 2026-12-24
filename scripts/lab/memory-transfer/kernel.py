@@ -127,7 +127,7 @@ def load_backend():
 
 
 class Frozen:
-    def __init__(self, path, donor, rows):
+    def __init__(self, path, donor, rows, progress=None):
         self.d = 1536 if donor else 896
         self.n = 28 if donor else 24
         self.kv = 2
@@ -151,6 +151,8 @@ class Frozen:
                     subset = seen if k == "model.embed_tokens.weight" else IDS
                     a = torch.index_select(a, 0, torch.tensor(subset))
                 self.w[k] = a.to("cuda")
+                if progress is not None and len(self.w) == 1:
+                    progress("loading-observed", time.perf_counter_ns())
         self.embed = self.w["model.embed_tokens.weight"]
         self.head = (self.w["lm_head.weight"] if donor else self.embed[IDS]).float()
         if donor:
@@ -177,7 +179,7 @@ class Frozen:
         y = F.linear(x, w[prefix + ".weight"], w[prefix + ".bias"])
         return y.view(*x.shape[:2], heads, dim).transpose(1, 2)
 
-    def encode(self, tokens):
+    def encode(self, tokens, progress=None):
         require(1 <= len(tokens) <= 8)
         width = max(map(len, tokens))
         require(0 < width <= 192 and all(row and min(row) >= 0 and max(row) < 151936 for row in tokens))
@@ -185,6 +187,8 @@ class Frozen:
             tokens = [[self.remap[t] for t in row] for row in tokens]
         ids = torch.tensor([r + [0] * (width - len(r)) for r in tokens], device="cuda")
         x, w = F.embedding(ids, self.embed), self.w
+        if progress is not None:
+            progress("computing-observed", time.perf_counter_ns())
         # Right padding cannot influence earlier positions under causal attention.
         for i in range(self.n):
             p = "model.layers." + str(i)
@@ -321,9 +325,9 @@ def fit(h, x, head, gold, initial_state):
         yield epoch, loss_sum / len(gold), p
 
 
-def encode_batch(model, rows):
+def encode_batch(model, rows, progress=None):
     tokens = [r["prompt"] for r in rows]
-    all_hidden = model.encode(tokens)
+    all_hidden = model.encode(tokens, progress)
     return torch.stack([x[len(t)-1] for x, t in zip(all_hidden, tokens)]).float()
 
 
@@ -343,7 +347,7 @@ def bank_at(inp):
     return keys, vectors
 
 
-def execute(mode, rows, model, inp, out, page_bind=None):
+def execute(mode, rows, model, inp, out, page_bind=None, progress=None):
     if mode == "extract":
         for start, n, bank in table_rows(rows, model):
             if bank is None:
@@ -410,7 +414,7 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             if mode == "score-target":
                 shuffled, _ = retrieve([r["query"]], bank, True)
         kernel_started_ns = time.perf_counter_ns()
-        hidden = encode_batch(model, [r])
+        hidden = encode_batch(model, [r], progress)
         base = F.linear(hidden, model.head)
         if donor:
             predictions = {"donor": base}
@@ -424,6 +428,8 @@ def execute(mode, rows, model, inp, out, page_bind=None):
             predictions = {mode: adjusted(hidden, memory_cuda, model.head, states[1])}
         logits = {k: value[0].detach().cpu().tolist() for k, value in predictions.items()}
         kernel_finished_ns = time.perf_counter_ns()
+        if progress is not None:
+            progress("computing-finished", kernel_finished_ns)
         require(all(math.isfinite(z) for q in logits.values() for z in q))
         outputs[r["hash"]] = dict(logits=logits, hits=hits, joint_us=(time.perf_counter_ns()-start)//1000)
         record = {"row": i, "hits": hits, "digest": digest, "read_bytes": read_bytes}
@@ -520,10 +526,21 @@ def run():
     require(len(rows) == cfg["n"] and len({r["hash"] for r in rows}) == cfg["n"])
     require(all(("label" in r) == (mode == "fit") for r in rows))
     page_bind = verify_page_bind(inp, len(protected[1]), mode, rows) if protected else None
+
+    def publish_progress(stage, at_ns):
+        path = out / ("progress-" + stage)
+        temporary = path.with_suffix(".tmp")
+        write_output(temporary, dict(stage=stage, pid=os.getpid(), qpc_ns=str(at_ns)))
+        temporary.rename(path)
+
+    progress = (publish_progress if mode == "score-short" and
+                os.environ.get("KVALAH_MT013_CAPTURE_STOP_PROGRESS") == "1" else None)
     load_backend()
-    model = Frozen(inp / "model.safetensors", donor, rows)
+    model = Frozen(inp / "model.safetensors", donor, rows, progress)
     versions = {k: w._version for k, w in model.w.items()}
     require(all(w.is_cuda and not w.requires_grad for w in model.w.values()))
+    if progress is not None:
+        progress("loading-finished", time.perf_counter_ns())
 
     def deliver(index, data):
         torch.cuda.synchronize()
@@ -539,7 +556,7 @@ def run():
     deliver(0, dict(torch=str(torch.__version__), cuda=torch.version.cuda, frozen=len(versions),
                     container=True, capabilities=0, probes=len(denials), access_denials=denials,
                     reference=parity(model, rows[0]) if mode in ('extract', 'fit') else None))
-    for index, record in enumerate(execute(mode, rows, model, inp, out, page_bind), 1):
+    for index, record in enumerate(execute(mode, rows, model, inp, out, page_bind, progress), 1):
         deliver(index, record)
     require(versions == {k: w._version for k, w in model.w.items()})
     write_output(out / "terminal.json", dict(pid=os.getpid(), steps=index, frozen=True,

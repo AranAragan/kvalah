@@ -38,6 +38,13 @@ pub(super) struct Observation {
 }
 
 impl Observation {
+    pub(super) fn terminal_and_drain(&self) -> Option<(u64, u64)> {
+        Some((
+            self.terminal_qpc_ns.parse().ok()?,
+            self.quiescent_qpc_ns.as_deref()?.parse().ok()?,
+        ))
+    }
+
     pub(super) fn release(&self) -> Option<(u64, u64, u64)> {
         Some((
             self.owner_generation?,

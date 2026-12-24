@@ -1,5 +1,6 @@
 //! Offline review of MT01.3 artifacts and candidate evidence collection.
 
+pub(crate) mod build;
 pub(crate) mod capture_admission;
 mod capture_fragment;
 mod capture_owner;
@@ -13,7 +14,7 @@ pub(crate) mod readmission;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
     attempt_evidence::{NativeDiagnostics, native_diagnostics},
-    campaign_evidence::{self, Anchors, Inspection, Scope},
+    campaign_evidence::{self, Anchors, Inspection, Scope, Status},
     campaign_readiness::{self, SOURCES},
     ci_evidence, isolation_chain, short_campaign,
     short_pages::{PROTOCOL, Role, Selection},
@@ -111,9 +112,36 @@ struct ProviderCheck {
     observed: Option<Direction>,
 }
 
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InputStatus {
+    Missing,
+    Rejected,
+    PrimaryIncomplete,
+    Verified,
+}
+
+#[derive(Serialize)]
+struct InputCheck {
+    source: &'static str,
+    status: InputStatus,
+    document_sha256: Option<String>,
+    reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_action: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct InputAssessment {
+    verified: usize,
+    required: usize,
+    sources: Vec<InputCheck>,
+}
+
 #[derive(Serialize)]
 struct InspectionOutput {
     documents: Inspection,
+    inputs: InputAssessment,
     unreadable: BTreeMap<String, String>,
     transcripts: BTreeMap<Role, ProviderCheck>,
     files: BTreeMap<String, String>,
@@ -123,6 +151,7 @@ struct InspectionOutput {
     approval: Verification,
     #[serde(skip_serializing_if = "Option::is_none")]
     unsigned_request: Option<ApprovalRequest>,
+    build_primary: Verification,
     traffic_primary: PrimaryTraffic,
     isolation_primary: Verification,
     quota_primary: Verification,
@@ -134,6 +163,67 @@ struct InspectionOutput {
     stop_ack_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
+}
+
+fn assess_inputs(
+    documents: &Inspection,
+    unreadable: &BTreeMap<String, String>,
+    mut primary_failures: BTreeMap<&'static str, Vec<String>>,
+) -> InputAssessment {
+    let sources: Vec<_> = documents
+        .sources
+        .iter()
+        .map(|document| {
+            let source = document.source;
+            let mut reasons = primary_failures.remove(source).unwrap_or_default();
+            let status = match document.status {
+                Status::Missing => {
+                    if let Some(error) = unreadable.get(&format!("{source}.json")) {
+                        reasons.insert(0, error.clone());
+                        InputStatus::Rejected
+                    } else {
+                        reasons.insert(0, document.reason.clone());
+                        InputStatus::Missing
+                    }
+                }
+                Status::Invalid => {
+                    reasons.insert(0, document.reason.clone());
+                    InputStatus::Rejected
+                }
+                Status::SummaryVerified if !reasons.is_empty() => InputStatus::PrimaryIncomplete,
+                Status::SummaryVerified => InputStatus::Verified,
+            };
+            let next_action = (status != InputStatus::Verified).then_some(match source {
+                "build" => "Collect and compare the exact installed images and Cargo.lock with the independent build anchors",
+                "protocol" => "Supply the original registered protocol bytes and the exact commit and tree",
+                "isolation" => "Review the captured broker, receivers and CUDA process chain for this qualification",
+                "traffic" => "Supply three signed provider transcripts, their independent anchors and the CUDA and settlement records",
+                "quality" => "Replay the exact qualification scores against the frozen catalog and closed reference",
+                "quota" => "Collect the original four-role ledgers and independently pinned quota calibration",
+                "stop" => "Capture the original cancellation, trigger and release data for each registered phase",
+                "ui" => "Tie the native Dioxus display and Stop observations to the authorized CUDA intervals",
+                "compatibility" => "Verify the source ancestry and replay the independently pinned compatibility fixture",
+                "ci" => "Review raw Hosted attempts, exact checkout, required steps and artifact receipts",
+                _ => "Review the missing or rejected input for this candidate",
+            });
+            InputCheck {
+                source,
+                status,
+                document_sha256: document.sha256.clone(),
+                reasons,
+                next_action,
+            }
+        })
+        .collect();
+    let verified = sources
+        .iter()
+        .filter(|check| check.status == InputStatus::Verified)
+        .count();
+    InputAssessment {
+        verified,
+        required: SOURCES.len(),
+        sources,
+    }
 }
 
 pub(crate) fn read_member(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -929,6 +1019,19 @@ fn inspect(
             directions: None,
         },
     };
+    let build_primary =
+        match build::verify(evidence, documents.get("build").map(Vec::as_slice), anchors) {
+            Ok(()) => Verification {
+                verified: true,
+                reason:
+                    "original build images and committed Cargo.lock linked to the independent pins"
+                        .into(),
+            },
+            Err(error) => Verification {
+                verified: false,
+                reason: error.to_string(),
+            },
+        };
     let isolation_primary = match primary_isolation(evidence, &documents, &checked, anchors) {
         Ok(()) => Verification {
             verified: true,
@@ -1025,9 +1128,7 @@ fn inspect(
     {
         Ok(()) => Verification {
             verified: true,
-            reason:
-                "five original Stop ACKs and two measured response interruptions match their scope"
-                    .into(),
+            reason: "five original Stop ACKs and phase observations match their scope".into(),
         },
         Err(error) => Verification {
             verified: false,
@@ -1035,21 +1136,44 @@ fn inspect(
         },
     };
     let documents = campaign_evidence::inspect(anchors, &documents);
-    let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
-        && transcripts
-            .values()
-            .all(|provider: &ProviderCheck| provider.error.is_none())
-        && traffic_primary.verified
-        && isolation_primary.verified
-        && quota_primary.verified
-        && ci_primary.verified
-        && compatibility_ancestry.verified
-        && compatibility_fixture.verified
-        && quality_primary.verified
-        && ui_cuda_primary.verified
-        && stop_ack_primary.verified;
+    let mut failures = BTreeMap::<_, Vec<_>>::new();
+    for (source, check) in [
+        ("build", &build_primary),
+        ("isolation", &isolation_primary),
+        ("quota", &quota_primary),
+        ("ci", &ci_primary),
+        ("compatibility", &compatibility_ancestry),
+        ("compatibility", &compatibility_fixture),
+        ("quality", &quality_primary),
+        ("ui", &ui_cuda_primary),
+        ("stop", &stop_ack_primary),
+    ] {
+        if !check.verified {
+            failures
+                .entry(source)
+                .or_default()
+                .push(check.reason.clone());
+        }
+    }
+    for (role, provider) in &transcripts {
+        if let Some(error) = &provider.error {
+            failures
+                .entry("traffic")
+                .or_default()
+                .push(format!("{}: {error}", role.name()));
+        }
+    }
+    if !traffic_primary.verified {
+        failures
+            .entry("traffic")
+            .or_default()
+            .push(traffic_primary.reason.clone());
+    }
+    let inputs = assess_inputs(&documents, &unreadable, failures);
+    let reviewable_index_inputs = inputs.verified == inputs.required;
     InspectionOutput {
         documents,
+        inputs,
         unreadable,
         transcripts,
         files,
@@ -1058,6 +1182,7 @@ fn inspect(
         reviewable_index_inputs,
         approval,
         unsigned_request: None,
+        build_primary,
         traffic_primary,
         isolation_primary,
         quota_primary,
@@ -1556,6 +1681,35 @@ pub(crate) fn pairs_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<
     Ok(())
 }
 
+pub(crate) fn campaign_traffic_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (Some(capture), Some(anchors), None) = (args.next(), args.next(), args.next()) else {
+        return Err(io::Error::other(
+            "expected native full-arm capture and independent traffic anchors",
+        ));
+    };
+    let capture = Directory::open(Path::new(&capture)).map_err(io::Error::other)?;
+    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let report = traffic_evidence::full_arm::review(&anchors, |name, limit| {
+        let raw = if let Some((role, member)) = name.split_once('/') {
+            capture
+                .child(role, false)
+                .and_then(|child| child.read(member, limit))
+        } else {
+            capture.read(name, limit)
+        }
+        .map_err(io::Error::other)?;
+        raw.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing native full-arm evidence ({name})"),
+            )
+        })
+    })?;
+    serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+    println!();
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PhoneLaunchAnchors {
@@ -1572,6 +1726,7 @@ struct CaptureAnchors {
     phone_launch: Option<PhoneLaunchAnchors>,
     owner_stages: Option<capture_owner::Anchors>,
     transfer_admission_sha256: Option<String>,
+    transfer_release_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1581,6 +1736,10 @@ struct CaptureInspection {
     supervisor_verified: bool,
     #[serde(skip)]
     supervisor_success: Option<bool>,
+    #[serde(skip)]
+    supervisor_sha256: Option<String>,
+    #[serde(skip)]
+    diagnostics_sha256: Option<String>,
     local_job_empty: Option<bool>,
     protected_work_started: Option<bool>,
     full_run_started: Option<bool>,
@@ -1594,6 +1753,8 @@ struct CaptureInspection {
     native_diagnostics: Option<NativeDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_admission: Option<capture_admission::Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_release_qpc_ns: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fragment_responses: BTreeMap<String, capture_fragment::Trace>,
     #[serde(skip)]
@@ -1782,6 +1943,21 @@ fn inspect_capture(
         .as_deref()
         .map(|pin| capture_admission::review(capture, binding, &anchors.request_sha256, pin))
         .transpose()?;
+    let transfer_release_qpc_ns = anchors
+        .transfer_release_sha256
+        .as_deref()
+        .map(|release_pin| {
+            let (admitted, pin) = transfer_admission
+                .as_ref()
+                .zip(anchors.transfer_admission_sha256.as_deref())
+                .ok_or_else(|| {
+                    invalid("transfer release requires an independently pinned admission")
+                })?;
+            let at =
+                capture_admission::review_release(capture, generation, admitted, pin, release_pin)?;
+            Ok::<_, io::Error>(at.to_string())
+        })
+        .transpose()?;
     if owner_observation
         .as_ref()
         .zip(transfer_admission.as_ref())
@@ -1797,6 +1973,8 @@ fn inspect_capture(
         request_sha256: anchors.request_sha256.clone(),
         supervisor_verified: false,
         supervisor_success: None,
+        supervisor_sha256: None,
+        diagnostics_sha256: None,
         local_job_empty: owner_drained.then_some(true),
         protected_work_started: None,
         full_run_started: None,
@@ -1806,6 +1984,7 @@ fn inspect_capture(
         owner_observation,
         native_diagnostics: None,
         transfer_admission,
+        transfer_release_qpc_ns,
         fragment_responses: BTreeMap::new(),
         fragment_responses_incomplete: true,
     };
@@ -1848,6 +2027,7 @@ fn inspect_capture(
     }
     result.supervisor_verified = true;
     result.supervisor_success = observed["success"].as_bool();
+    result.supervisor_sha256 = Some(supervisor_pin.clone());
     let stream = |name, witness: &serde_json::Value| -> io::Result<Vec<u8>> {
         let raw =
             read(name, DOCUMENT_LIMIT)?.ok_or_else(|| invalid("native capture stream missing"))?;
@@ -1878,6 +2058,9 @@ fn inspect_capture(
     result.local_job_empty = Some(true);
     let frames = stream("NATIVE-FRAMES.ndjson", &observed["signed_frames"])?;
     let diagnostics = stream("NATIVE-DIAGNOSTICS.log", &observed["diagnostics"])?;
+    result.diagnostics_sha256 = observed["diagnostics"]["sha256"]
+        .as_str()
+        .map(str::to_owned);
     if !observed["cuda_launcher"].is_null() {
         stream("CUDA-LAUNCHER-DIAGNOSTICS.log", &observed["cuda_launcher"])?;
     }
@@ -2060,6 +2243,27 @@ mod tests {
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
         assert_eq!(blocked.documents.verified_summaries, 0);
         assert_eq!(blocked.documents.sources.len(), 10);
+        assert_eq!(blocked.inputs.verified, 0);
+        assert_eq!(blocked.inputs.required, 10);
+        assert!(
+            blocked
+                .inputs
+                .sources
+                .iter()
+                .all(|input| input.status == InputStatus::Missing)
+        );
+        let traffic = blocked
+            .inputs
+            .sources
+            .iter()
+            .find(|input| input.source == "traffic")
+            .unwrap();
+        assert!(PEERS.iter().all(|role| {
+            traffic
+                .reasons
+                .iter()
+                .any(|reason| reason == &format!("{role}: signed provider transcript missing"))
+        }));
         assert!(!blocked.isolation_primary.verified);
         assert!(!blocked.quota_primary.verified);
         assert!(!blocked.ui_cuda_primary.verified);
@@ -2093,6 +2297,15 @@ mod tests {
             .map_err(io::Error::other)?;
         let summary = inspect(&evidence, &evidence, &anchors, None);
         assert_eq!(summary.documents.verified_summaries, 1);
+        assert_eq!(summary.inputs.verified, 0);
+        let quota = summary
+            .inputs
+            .sources
+            .iter()
+            .find(|input| input.source == "quota")
+            .unwrap();
+        assert!(quota.status == InputStatus::PrimaryIncomplete);
+        assert_eq!(quota.reasons, [summary.quota_primary.reason.as_str()]);
         assert!(!summary.quota_primary.verified && !summary.reviewable_index_inputs);
         assert_eq!(
             summary.quota_primary.reason,
@@ -2129,6 +2342,7 @@ mod tests {
             phone_launch: None,
             owner_stages: None,
             transfer_admission_sha256: None,
+            transfer_release_sha256: None,
         };
         assert!(
             inspect_capture(&capture, &anchors, None)?
@@ -2190,6 +2404,8 @@ mod tests {
             request_sha256: sha256(&req).to_string(),
             supervisor_verified: false,
             supervisor_success: None,
+            supervisor_sha256: None,
+            diagnostics_sha256: None,
             local_job_empty: None,
             protected_work_started: None,
             full_run_started: None,
@@ -2199,6 +2415,7 @@ mod tests {
             owner_observation: None,
             native_diagnostics: None,
             transfer_admission: None,
+            transfer_release_qpc_ns: None,
             fragment_responses: BTreeMap::new(),
             fragment_responses_incomplete: true,
         };
@@ -2229,6 +2446,7 @@ mod tests {
             phone_launch: None,
             owner_stages: None,
             transfer_admission_sha256: None,
+            transfer_release_sha256: None,
         };
         let observed = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(observed.protected_work_started, Some(true));
@@ -2297,6 +2515,7 @@ mod tests {
                     phone_launch: None,
                     owner_stages: None,
                     transfer_admission_sha256: None,
+                    transfer_release_sha256: None,
                 },
                 None,
             )
@@ -2345,6 +2564,7 @@ mod tests {
             }),
             owner_stages: None,
             transfer_admission_sha256: None,
+            transfer_release_sha256: None,
         };
         create(phone_launch::ISSUED, &sources.issued)?;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
@@ -2404,6 +2624,7 @@ mod tests {
                 release_sha256: None,
             }),
             transfer_admission_sha256: None,
+            transfer_release_sha256: None,
         };
         let report = inspect_capture(&capture, &anchors, None)?;
         assert_eq!(report.local_job_empty, Some(true));
@@ -2509,6 +2730,7 @@ mod tests {
             phone_launch: None,
             owner_stages: None,
             transfer_admission_sha256: None,
+            transfer_release_sha256: None,
         };
         let observed = inspect_capture(&capture, &anchors, Some(&raw))?;
         assert_eq!(observed.full_run_started, Some(false));

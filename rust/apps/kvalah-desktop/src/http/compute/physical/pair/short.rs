@@ -675,6 +675,7 @@ pub(super) struct TransferAttempt<'a> {
     pub deadline: Instant,
     pub probe: bool,
     pub capture: bool,
+    pub campaign_start: Option<&'a full_gate::Started>,
 }
 
 pub(super) fn execute(
@@ -692,6 +693,7 @@ pub(super) fn execute(
         deadline,
         probe,
         capture,
+        campaign_start,
     } = attempt;
     let scope = format!("mt01-{}", recipe.packet.mode);
     let generation = &session.generation.to_string();
@@ -726,6 +728,9 @@ pub(super) fn execute(
     } else {
         (None, None)
     };
+    if let Some(start) = campaign_start {
+        start.recheck(dir, &authority)?;
+    }
     let mut lease = Lease::take(path, Workload::ModelTransfer)?;
     let setup = (|| {
         lease.require_transfer_drain()?;
@@ -779,7 +784,18 @@ pub(super) fn execute(
     }
 
     let mut transcripts = BTreeMap::new();
-    let mut failure = None;
+    let mut failure = (|| {
+        if let Some(start) = campaign_start {
+            start.record_transfer_admission(
+                dir,
+                &authority,
+                capture.as_ref().ok_or_else(invalid)?,
+                captured_request.as_deref().ok_or_else(invalid)?,
+            )?;
+        }
+        Ok::<_, io::Error>(())
+    })()
+    .err();
     for (role, key, limit) in requests {
         let settle = |rx: u64,
                       tx: u64,
@@ -882,11 +898,11 @@ pub(super) fn execute(
         }
     }
     if let Some(error) = failure {
-        lease.quiesced()?;
+        release_transfer(lease, capture.as_ref(), generation)?;
         return Err(error);
     }
     if probe {
-        lease.quiesced()?;
+        release_transfer(lease, capture.as_ref(), generation)?;
         println!(
             "{}",
             json!({"short_receiver_stop":true,"generation":generation,"network_opened":false})
@@ -917,10 +933,27 @@ pub(super) fn execute(
                     .map_err(io::Error::other)?;
                 Ok(())
             });
-            lease.quiesced()?;
+            release_transfer(lease, capture.as_ref(), generation)?;
             publication
         }
     }
+}
+
+fn release_transfer(lease: Lease, capture: Option<&Directory>, generation: &str) -> io::Result<()> {
+    let owner_generation = lease.fence_generation();
+    // quiesced consumes the lease, including the resource lock, after the
+    // ownership fence and budget are persisted.
+    lease.quiesced()?;
+    if let Some(capture) = capture
+        && let Err(error) = crate::memory_evidence::capture_admission::record_release(
+            capture,
+            generation,
+            owner_generation,
+        )
+    {
+        eprintln!("protected transfer release capture failed: {error}");
+    }
+    Ok(())
 }
 
 type PeerTranscripts = BTreeMap<Role, Vec<Value>>;

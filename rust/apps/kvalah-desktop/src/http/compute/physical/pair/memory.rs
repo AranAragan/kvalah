@@ -31,6 +31,17 @@ const KERNEL: &str = include_str!(concat!(
     "/../../../scripts/lab/memory-transfer/kernel.py"
 ));
 
+#[derive(Debug)]
+struct BeforeOwnerStop;
+
+impl std::fmt::Display for BeforeOwnerStop {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("before-owner Stop revoked the protected grant")
+    }
+}
+
+impl std::error::Error for BeforeOwnerStop {}
+
 enum Scorer {
     Native(short::cuda::Worker),
     Legacy(OwnedProcess),
@@ -348,6 +359,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let protected = short_command || campaign_command || ui_command;
     let capture_request = short::capture::ShortCapture::parse(mode, args)?;
     let captured_short = capture_request.is_some();
+    let before_owner_probe = matches!(
+        &capture_request,
+        Some(short::capture::ShortCapture::StopBeforeOwner)
+    );
+    check(!before_owner_probe || plan.packet.mode == SHORT)?;
     let pinned_capture = if let Some(short::capture::ShortCapture::Pinned(pins)) = capture_request {
         check(path.is_absolute())?;
         pins.verify(
@@ -943,9 +959,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 admission.authorize(&root, &plan, &session)?;
             }
             if campaign_command {
-                campaign_phone_launch = Some(short::full_gate::require_started(
-                    &admission, &d, &root, &plan, &pinning, &session,
-                )?);
+                campaign_phone_launch = Some(
+                    short::full_gate::require_started(
+                        &admission, &d, &root, &plan, &pinning, &session,
+                    )?
+                    .sources,
+                );
             }
             Some(binding)
         } else {
@@ -963,6 +982,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         });
         if captured_short {
             owned.arg("--native-capture");
+            if before_owner_probe {
+                owned.arg("--stop-before-owner");
+            }
         }
         if !plan.packet.mode.starts_with("score-") {
             return check(windows::supervise(path, owned)?);
@@ -1026,20 +1048,18 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 Ok(())
             },
             |stage, pid, generation, exit| {
-                if capture.is_some() {
+                if let Some(capture) = &capture {
                     let at = kvalah_platform::appcontainer::monotonic_ns();
                     milestones.push((stage, pid, generation, exit, at));
+                    if stage == "quiescent" {
+                        // The child is drained. Preserve that fact before quota reconciliation.
+                        capture.record_owner_stages(milestones.drain(..));
+                    }
                 }
             },
         );
         if let Some(capture) = capture {
-            for (stage, pid, generation, exit, at) in milestones {
-                if let Err(error) =
-                    at.and_then(|at| capture.record_owner_stage(stage, pid, generation, exit, at))
-                {
-                    eprintln!("protected owner stage capture failed: {error}");
-                }
-            }
+            capture.record_owner_stages(milestones);
             let observed = capture.record_supervisor(&supervised);
             if supervised.is_ok() {
                 observed?;
@@ -1128,8 +1148,24 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     } else {
         None
     };
+    let before_owner_stop = before_owner_probe
+        .then(|| d.try_clone())
+        .transpose()
+        .map_err(io::Error::other)?;
     let active_scope = scope.clone();
     let live = move || {
+        if let Some(profile) = &before_owner_stop
+            && profile
+                .read("revoked", 64)
+                .map_err(io::Error::other)?
+                .as_deref()
+                == Some(b"mt01")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                BeforeOwnerStop,
+            ));
+        }
         if let Some(approval) = &campaign_approval {
             approval()?;
         }
@@ -1150,6 +1186,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     monitor.memory_generation = Some(session.generation);
     monitor.memory_deadline = Some(deadline);
     monitor.coexist = activity;
+    if before_owner_probe {
+        return observe_stop_before_owner(&mut monitor, &d, &root, &session, &pinning);
+    }
     let mut ui_scorer_cpu = None;
     if plan.packet.mode.starts_with("score-") {
         let authority = &root;
@@ -1263,9 +1302,11 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             }
             admission.authorize(&root, &plan, &session)?;
         }
-        if campaign_command && !short_preflight {
-            short::full_gate::require_started(&admission, &d, &root, &plan, &pinning, &session)?;
-        }
+        let campaign_start = (campaign_command && !short_preflight)
+            .then(|| {
+                short::full_gate::require_started(&admission, &d, &root, &plan, &pinning, &session)
+            })
+            .transpose()?;
         if transfer_only || saved.is_none() {
             let cpu = if let Some(cpu) = ui_scorer_cpu {
                 cpu
@@ -1337,6 +1378,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     deadline,
                     probe: short_probe,
                     capture: capture_protected,
+                    campaign_start: campaign_start.as_ref(),
                 },
             )?;
         }
@@ -1507,6 +1549,8 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                     rows: u32::try_from(plan.packet.n).map_err(io::Error::other)?,
                     deadline,
                     predictions_capture,
+                    stop_progress_generation: (capture_protected && plan.packet.mode == SHORT)
+                        .then_some(session.generation),
                 },
             )?)),
         },
@@ -1685,6 +1729,71 @@ fn duty_memory_sample(result: io::Result<bool>) -> io::Result<Option<bool>> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn observe_stop_before_owner(
+    monitor: &mut Monitor,
+    profile: &Directory,
+    authority: &Directory,
+    session: &lab::Session,
+    config: &str,
+) -> io::Result<()> {
+    let idle_fence = || {
+        crate::ownership::memory_idle_observation(authority, Ok)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "before-owner Stop needs an idle resource fence",
+            )
+        })
+    };
+    let generation = session.generation.to_string();
+    let mut waiting = None;
+    let result = monitor.next_share_with_wait(true, || {
+        let fence = idle_fence()?;
+        let at = kvalah_platform::appcontainer::monotonic_ns()?;
+        eprintln!(
+            "{}",
+            json!({
+                "event":"mt013-before-owner-waiting", "generation":generation, "config":config,
+                "consent":session.receipt,"pid":std::process::id(),"fence_generation":fence,
+                "boot_ms":kvalah_platform::kernel_uptime_ms(),"qpc_ns":at.to_string(),
+            })
+        );
+        waiting = Some(fence);
+        Ok(())
+    });
+    if let Some(fence) = waiting {
+        let close = (|| -> io::Result<()> {
+            let at = kvalah_platform::appcontainer::monotonic_ns()?;
+            let revoked = result.as_ref().is_err_and(|error| {
+                error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<BeforeOwnerStop>())
+            });
+            let current_fence = idle_fence()?;
+            let consumed = marker_matches(profile, "consumed", &generation)?
+                || marker_matches(profile, "short-network-consumed", &generation)?;
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"mt013-before-owner-wait-ended","generation":generation,"config":config,
+                    "consent":session.receipt,"pid":std::process::id(),"fence_generation":current_fence,
+                    "boot_ms":kvalah_platform::kernel_uptime_ms(),"qpc_ns":at.to_string(),
+                    "revocation_observed":revoked,
+                    "ownership_unchanged":fence==current_fence,"consumed":consumed,
+                })
+            );
+            Ok(())
+        })();
+        if let Err(error) = close {
+            eprintln!("before-owner Stop witness could not be closed: {error}");
+        }
+    }
+    result.and_then(|_| {
+        Err(io::Error::other(
+            "Governor became eligible before a before-owner Stop was observed",
+        ))
+    })
 }
 
 fn observe_duty_window(
