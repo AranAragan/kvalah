@@ -201,7 +201,10 @@ the sender to hold the system DUMP permission. The APK requests no such permissi
   or an uncertain management result exits 2. Query state before any retry.
   With the same `--run` it can report an observed listener or return the
   saved terminal outcome. Verify the signed native trace against the enrolled
-  phone pin, exact read grant and reservation with `verifyS21WireOutcome`.
+  phone pin, exact read grant and reservation with
+  `kvalah-desktop --memory-verify-android-wire <outcome.json> <anchors.json>`.
+  Derive the anchors from the enrolled route and grant. A signed listener-only
+  outcome establishes readiness to accept a connection for that historical attempt.
   Treat missing receipts as unknown and reconcile through the regular authority.
 * `short` is for an already prepared and authorized [1,2,3] run only. After
   submission observe the actual native child, service and consent with the
