@@ -475,6 +475,12 @@ establishes dispatch even before cleanup is known. A connection intent alone
 leaves dispatch unknown. Acceptance still requires the verified terminal and
 confirmed Job drain.
 
+Native capture review recognizes the registered 32-question UI qualification
+through the same selection and receipt format as the launcher. It checks the
+frozen input, protocol and signed row order. A successful UI qualification
+capture records protected dispatch with `full_run_started=false`. The UI
+latency and presentation evidence have their own verifier.
+
 The static checks run before local campaign consent. The quality check
 uses the independently pinned frame key and receipt digest in `quality.json` under `primary`.
 Keep the accepted short receipt in quality-one-accepted.json and the

@@ -10,7 +10,7 @@ use kvalah_memory_lab::{
     campaign_evidence::{self, Anchors, Inspection, Scope},
     campaign_readiness::{self, SOURCES},
     ci_evidence, isolation_chain, short_campaign,
-    short_pages::Role,
+    short_pages::{PROTOCOL, Role, Selection},
     traffic_evidence::{self, Direction, ProbeAnchor},
     ui_evidence,
 };
@@ -1588,17 +1588,17 @@ fn inspect_capture(
             "native capture does not describe a protected launch request",
         ));
     }
-    let (rows_expected, format) = match binding["selection"].as_str() {
-        Some("score-short") => (1, "kvalah.mt012.short-accepted/1"),
-        Some("score-short-four") => (3, "kvalah.mt012.short-accepted/1"),
-        Some("score-short-cache-v1") => (3, "kvalah.mt013.cache-qualification-accepted/1"),
-        Some("score-four") => (128, "kvalah.mt013.campaign-accepted/1"),
-        _ => {
-            return Err(invalid(
-                "native capture does not describe a frozen selection",
-            ));
-        }
-    };
+    let selection: Selection = serde_json::from_value(binding["selection"].clone())
+        .map_err(|_| invalid("native capture does not describe a frozen selection"))?;
+    let ui_qualification = selection == Selection::ScoreUiQualificationV1;
+    if ui_qualification
+        && (binding["input"] != selection.input() || binding["protocol"] != PROTOCOL)
+    {
+        return Err(invalid(
+            "native capture describes a different UI qualification",
+        ));
+    }
+    let indices = selection.indices();
 
     let mut result = CaptureInspection {
         generation: generation.into(),
@@ -1645,7 +1645,7 @@ fn inspect_capture(
         }
         Ok(raw)
     };
-    let campaign = rows_expected == 128;
+    let campaign = selection.is_campaign();
     if observed["job_empty"] != true {
         if accepted.is_some() || anchors.accepted_sha256.is_some() {
             return Err(invalid(
@@ -1687,7 +1687,7 @@ fn inspect_capture(
     }
     let accepted: serde_json::Value = serde_json::from_slice(raw)?;
     if accepted["binding"] != *binding
-        || accepted["format"] != format
+        || accepted["format"] != short_campaign::receipt_format(selection, true)
         || accepted["accepted_at"]
             .as_u64()
             .is_none_or(|time| time == 0)
@@ -1700,8 +1700,10 @@ fn inspect_capture(
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    if rows.rows.len() != rows_expected
-        || rows.terminal["steps"] != rows_expected
+    if rows.rows.len() != indices.len()
+        || rows.terminal["steps"] != indices.len()
+        || rows.terminal["pid"] != rows.pid
+        || rows.terminal["frozen"] != true
         || rows.frames != captured
     {
         return Err(invalid(
@@ -1709,6 +1711,18 @@ fn inspect_capture(
         ));
     }
     rows.verify_frames()?;
+    if ui_qualification
+        && !rows
+            .rows
+            .iter()
+            .zip(indices)
+            .enumerate()
+            .all(|(ordinal, (row, index))| row["row"] == ordinal && row["source_index"] == *index)
+    {
+        return Err(invalid(
+            "signed score rows differ from the registered UI selection",
+        ));
+    }
     result.native_terminal_verified = true;
     Ok(result)
 }
@@ -1964,6 +1978,108 @@ mod tests {
         capture
             .replace(CAPTURE_DIAGNOSTICS_PREFIX, intent)
             .map_err(io::Error::other)?;
+        assert!(inspect_capture(&capture, &anchors, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_capture_verifies_registered_ui_receipt_without_counting_a_campaign() -> io::Result<()>
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let capture = Directory::open(temp.path()).map_err(io::Error::other)?;
+        let create = |name, raw| capture.create(name, raw).map_err(io::Error::other);
+        let selection = Selection::ScoreUiQualificationV1;
+        let binding = json!({
+            "generation":"1", "selection":selection, "input":selection.input(), "protocol":PROTOCOL,
+        });
+        let request = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested", "binding":binding,
+        }))?;
+        create("LAUNCH-REQUEST.json", &request)?;
+
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).expect("valid test-only seed");
+        let sign = |seq, data: serde_json::Value| -> io::Result<_> {
+            let raw = serde_json::to_vec(&json!({
+                "session":"fixture", "payload":{"seq":seq, "role":"evaluate", "data":data},
+            }))?;
+            Ok(json!({
+                "key":STANDARD.encode(signer.public_key().as_ref()),
+                "receipt":STANDARD.encode(&raw),
+                "signature":STANDARD.encode(signer.sign(&raw).as_ref()),
+            }))
+        };
+        let rows: Vec<_> = selection
+            .indices()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, index)| json!({"row":ordinal,"source_index":index}))
+            .collect();
+        let terminal = json!({"steps":rows.len(), "pid":102, "frozen":true});
+        let mut frames = vec![sign(
+            0,
+            json!({"index":0, "pid":102, "data":{"container":true}}),
+        )?];
+        for (index, row) in rows.iter().enumerate() {
+            frames.push(sign(
+                index + 1,
+                json!({"index":index+1, "pid":102, "data":row}),
+            )?);
+        }
+        frames.push(sign(rows.len() + 1, json!({"terminal":terminal}))?);
+        let mut raw_frames = Vec::new();
+        for frame in &frames {
+            serde_json::to_writer(&mut raw_frames, frame)?;
+            raw_frames.push(b'\n');
+        }
+        let diagnostics =
+            b"{\"generation\":\"1\",\"event\":\"mt013-cuda-supervisor-spawned\",\"pid\":102}\n";
+        let witness =
+            |bytes: &[u8]| json!({"bytes":bytes.len(),"sha256":sha256(bytes).to_string()});
+        let supervisor = serde_json::to_vec(&json!({
+            "event":"protected_supervisor_observation", "generation":"1",
+            "observation":{"job_empty":true, "success":true,
+                "signed_frames":witness(&raw_frames), "diagnostics":witness(diagnostics)},
+        }))?;
+        create("SUPERVISOR.json", &supervisor)?;
+        create("NATIVE-FRAMES.ndjson", &raw_frames)?;
+        create("NATIVE-DIAGNOSTICS.log", diagnostics)?;
+
+        let mut receipt = json!({
+            "binding":binding, "format":short_campaign::receipt_format(selection, true),
+            "accepted_at":1, "scored":{
+                "session":"fixture", "pid":102, "rows":rows, "terminal":terminal, "frames":frames,
+            },
+        });
+        let raw = serde_json::to_vec(&receipt)?;
+        let mut anchors = CaptureAnchors {
+            request_sha256: sha256(&request).to_string(),
+            supervisor_sha256: Some(sha256(&supervisor).to_string()),
+            accepted_sha256: Some(sha256(&raw).to_string()),
+        };
+        let observed = inspect_capture(&capture, &anchors, Some(&raw))?;
+        assert_eq!(observed.full_run_started, Some(false));
+        assert_eq!(observed.protected_work_started, Some(true));
+        assert!(observed.native_terminal_verified);
+
+        receipt["format"] = json!(short_campaign::receipt_format(Selection::ScoreFour, true));
+        let wrong_format = serde_json::to_vec(&receipt)?;
+        anchors.accepted_sha256 = Some(sha256(&wrong_format).to_string());
+        assert!(inspect_capture(&capture, &anchors, Some(&wrong_format)).is_err());
+
+        let other_binding = serde_json::to_vec(&json!({
+            "event":"protected_launch_requested",
+            "binding":{"generation":"1","selection":selection,"input": "0".repeat(64),
+                "protocol": PROTOCOL},
+        }))?;
+        capture
+            .replace("LAUNCH-REQUEST.json", &other_binding)
+            .map_err(io::Error::other)?;
+        anchors.request_sha256 = sha256(&other_binding).to_string();
+        anchors.accepted_sha256 = None;
         assert!(inspect_capture(&capture, &anchors, None).is_err());
         Ok(())
     }
