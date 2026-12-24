@@ -100,6 +100,76 @@ impl AckClock {
     }
 }
 
+/// Replay the original persisted acknowledgement for one protected consent.
+pub fn verify_acknowledgement(
+    anchor: &AckAnchor,
+    mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+) -> io::Result<ReviewedAck> {
+    let phase = anchor.phase.as_str();
+    let expected_phase = expected_ack_phase(phase)
+        .ok_or_else(|| invalid(format!("unknown Stop acknowledgement phase {phase}")))?;
+    if !anchor
+        .generation
+        .parse::<u64>()
+        .is_ok_and(|value| value != 0 && value.to_string() == anchor.generation)
+        || [&anchor.config, &anchor.consent, &anchor.sha256]
+            .into_iter()
+            .any(|digest| !parse_id(digest).is_ok_and(|id| hex(&id) == *digest))
+    {
+        return Err(invalid(format!("invalid Stop ACK scope for {phase}")));
+    }
+    let member = format!("mt01-stop-ack-{}.json", anchor.generation);
+    let raw = read(&member)?;
+    if hex(&hash(&raw)) != anchor.sha256 {
+        return Err(invalid(format!("original Stop ACK changed for {phase}")));
+    }
+    let ack: Ack = serde_json::from_slice(&raw)?;
+    if ack.schema != 1
+        || ack.generation != anchor.generation
+        || ack.config != anchor.config
+        || ack.consent != anchor.consent
+        || ack.clock != "windows-kernel-uptime-ms"
+        || !ack.revocation_persisted
+        || !matches!(
+            ack.phase_observed.as_str(),
+            "before-dispatch" | "page-preparation" | "dispatched"
+        )
+        || (anchor.clock_sha256.is_some() && ack.phase_observed != expected_phase)
+        || ack.ingress_ms > ack.ack_ms
+    {
+        return Err(invalid(format!(
+            "original Stop ACK disagrees with its scope for {phase}"
+        )));
+    }
+    let clock = if let Some(expected) = &anchor.clock_sha256 {
+        let member = format!("mt01-stop-clock-{}.json", anchor.generation);
+        let raw = read(&member)?;
+        if hex(&hash(&raw)) != *expected {
+            return Err(invalid(format!(
+                "primary Stop QPC record changed for {phase}"
+            )));
+        }
+        let clock: AckClock = serde_json::from_slice(&raw)?;
+        clock.check(
+            &anchor.generation,
+            &anchor.config,
+            &anchor.consent,
+            &anchor.sha256,
+        )?;
+        Some(clock)
+    } else {
+        None
+    };
+    Ok(ReviewedAck {
+        phase: anchor.phase.clone(),
+        generation: anchor.generation.clone(),
+        sha256: anchor.sha256.clone(),
+        ingress_ms: ack.ingress_ms,
+        ack_ms: ack.ack_ms,
+        clock,
+    })
+}
+
 /// Binds each summary row to the first persisted ACK for its own consent.
 /// Establishing the trigger, terminal outcome and release requires other evidence.
 pub fn verify(
@@ -129,16 +199,6 @@ pub fn verify(
                 .iter()
                 .find(|entry| entry.phase == phase)
                 .ok_or_else(|| invalid("missing Stop ACK anchor"))?;
-            if !anchor
-                .generation
-                .parse::<u64>()
-                .is_ok_and(|value| value != 0 && value.to_string() == anchor.generation)
-                || [&anchor.config, &anchor.consent, &anchor.sha256]
-                    .into_iter()
-                    .any(|digest| !parse_id(digest).is_ok_and(|id| hex(&id) == *digest))
-            {
-                return Err(invalid(format!("invalid Stop ACK scope for {phase}")));
-            }
             let mut matches = attempts.iter().filter(|row| row["phase"] == phase);
             let attempt = matches
                 .next()
@@ -146,59 +206,13 @@ pub fn verify(
             if matches.next().is_some() || attempt["generation"] != anchor.generation {
                 return Err(invalid(format!("ambiguous Stop generation for {phase}")));
             }
-            let member = format!("mt01-stop-ack-{}.json", anchor.generation);
-            let raw = read(&member)?;
-            if hex(&hash(&raw)) != anchor.sha256 {
-                return Err(invalid(format!("original Stop ACK changed for {phase}")));
-            }
-            let ack: Ack = serde_json::from_slice(&raw)?;
-            if ack.schema != 1
-                || ack.generation != anchor.generation
-                || ack.config != anchor.config
-                || ack.consent != anchor.consent
-                || ack.clock != "windows-kernel-uptime-ms"
-                || !ack.revocation_persisted
-                || !matches!(
-                    ack.phase_observed.as_str(),
-                    "before-dispatch" | "page-preparation" | "dispatched"
-                )
-                || (anchor.clock_sha256.is_some()
-                    && expected_ack_phase(phase) != Some(ack.phase_observed.as_str()))
-                || ack.ingress_ms > ack.ack_ms
-                || attempt["stop_ms"] != ack.ingress_ms
-                || attempt["ack_ms"] != ack.ack_ms
-            {
+            let ack = verify_acknowledgement(anchor, &mut read)?;
+            if attempt["stop_ms"] != ack.ingress_ms || attempt["ack_ms"] != ack.ack_ms {
                 return Err(invalid(format!(
                     "Stop ACK disagrees with the first observed request for {phase}"
                 )));
             }
-            let clock = if let Some(expected) = &anchor.clock_sha256 {
-                let member = format!("mt01-stop-clock-{}.json", anchor.generation);
-                let raw = read(&member)?;
-                if hex(&hash(&raw)) != *expected {
-                    return Err(invalid(format!(
-                        "primary Stop QPC record changed for {phase}"
-                    )));
-                }
-                let clock: AckClock = serde_json::from_slice(&raw)?;
-                clock.check(
-                    &anchor.generation,
-                    &anchor.config,
-                    &anchor.consent,
-                    &anchor.sha256,
-                )?;
-                Some(clock)
-            } else {
-                None
-            };
-            Ok(ReviewedAck {
-                phase: anchor.phase.clone(),
-                generation: anchor.generation.clone(),
-                sha256: anchor.sha256.clone(),
-                ingress_ms: ack.ingress_ms,
-                ack_ms: ack.ack_ms,
-                clock,
-            })
+            Ok(ack)
         })
         .collect()
 }

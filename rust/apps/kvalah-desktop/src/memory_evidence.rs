@@ -8,6 +8,7 @@ pub(crate) mod local_mac;
 pub(crate) mod outcome;
 pub(crate) mod phone_launch;
 pub(crate) mod pilot_inputs;
+pub(crate) mod readmission;
 pub(crate) mod stop_probe;
 use kvalah_memory_lab::{
     attempt_evidence::{NativeDiagnostics, native_diagnostics},
@@ -1670,6 +1671,26 @@ fn capture_phone_observation(
     }
 }
 
+fn load_capture_request(capture: &Directory, expected: &str) -> io::Result<serde_json::Value> {
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let request = capture
+        .read("LAUNCH-REQUEST.json", 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| invalid("native launch request is absent"))?;
+    if sha256(&request).to_string() != expected {
+        return Err(invalid(
+            "native launch request differs from its external anchor",
+        ));
+    }
+    let request: serde_json::Value = serde_json::from_slice(&request)?;
+    if request["event"] != "protected_launch_requested" {
+        return Err(invalid(
+            "native capture does not describe a protected launch request",
+        ));
+    }
+    Ok(request)
+}
+
 fn inspect_capture(
     capture: &Directory,
     anchors: &CaptureAnchors,
@@ -1677,14 +1698,7 @@ fn inspect_capture(
 ) -> io::Result<CaptureInspection> {
     let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
     let read = |name, limit| capture.read(name, limit).map_err(io::Error::other);
-    let request = read("LAUNCH-REQUEST.json", 8192)?
-        .ok_or_else(|| invalid("native launch request is absent"))?;
-    if sha256(&request).to_string() != anchors.request_sha256 {
-        return Err(invalid(
-            "native launch request differs from its external anchor",
-        ));
-    }
-    let request: serde_json::Value = serde_json::from_slice(&request)?;
+    let request = load_capture_request(capture, &anchors.request_sha256)?;
     let binding = &request["binding"];
     let generation = binding["generation"]
         .as_str()
@@ -1693,11 +1707,6 @@ fn inspect_capture(
                 .is_ok_and(|value| value > 0 && value.to_string() == *raw)
         })
         .ok_or_else(|| invalid("native capture generation is invalid"))?;
-    if request["event"] != "protected_launch_requested" {
-        return Err(invalid(
-            "native capture does not describe a protected launch request",
-        ));
-    }
     let selection: Selection = serde_json::from_value(binding["selection"].clone())
         .map_err(|_| invalid("native capture does not describe a frozen selection"))?;
     let ui_qualification = selection == Selection::ScoreUiQualificationV1;

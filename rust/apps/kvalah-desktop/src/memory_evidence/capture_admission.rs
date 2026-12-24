@@ -26,10 +26,10 @@ struct Receipt {
 
 #[derive(Serialize)]
 pub(super) struct Observation {
-    owner_generation: u64,
+    pub(super) owner_generation: u64,
     pub(super) root_pid: u32,
     reservation_sha256: String,
-    observed_qpc_ns: String,
+    pub(super) observed_qpc_ns: String,
 }
 
 fn qpc(raw: &str) -> Option<u64> {

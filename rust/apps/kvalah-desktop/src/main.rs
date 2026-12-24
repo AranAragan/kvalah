@@ -206,6 +206,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::stop_probe::cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-review-stop-readmission" {
+        return memory_evidence::readmission::cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-capture-compatibility-ancestry" {
         return memory_evidence::compatibility::capture_cli(args);
     }

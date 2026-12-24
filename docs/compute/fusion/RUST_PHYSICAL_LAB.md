@@ -369,6 +369,7 @@ kvalah-desktop --memory-evidence-prepare <evidence> <anchors.json> <authority> [
 kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <verifier-pin>
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
+kvalah-desktop --memory-review-stop-readmission <stopped-capture> <stopped-anchors.json> <next-capture> <next-anchors.json> <stop-ack-dir> <stop-ack-anchors.json>
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
 kvalah-desktop --memory-stage-isolation-input <evidence> <anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-hosted-ci-roster
@@ -492,6 +493,11 @@ after acquiring the native transfer owner and committing its quota reservation.
 Set `transfer_admission_sha256` in the external capture anchors to verify that
 observation. Rust binds it to the exact launch request and replays the original
 reservation write.
+Use the Stop readmission review to relate one original persisted ACK and
+verified owner release to the successor's independently pinned transfer
+reservation. It checks both grants on the same MSI identity and Desktop
+image, a new ownership generation, and the observed order on Windows QPC.
+Phase-specific evidence and remote cleanup have separate contracts.
 
 Native capture review recognizes the registered 32-question UI qualification
 through the same selection and receipt format as the launcher. It checks the

@@ -37,6 +37,16 @@ pub(super) struct Observation {
     release_qpc_ns: Option<String>,
 }
 
+impl Observation {
+    pub(super) fn release(&self) -> Option<(u64, u64, u64)> {
+        Some((
+            self.owner_generation?,
+            self.terminal_qpc_ns.parse().ok()?,
+            self.release_qpc_ns.as_deref()?.parse().ok()?,
+        ))
+    }
+}
+
 pub(super) fn review(
     capture: &Directory,
     generation: &str,
