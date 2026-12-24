@@ -25,6 +25,8 @@ pub struct Expected {
     pub pin: String,
     pub subject: String,
     pub reservation: u64,
+    #[serde(default)]
+    pub exporter_binding: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -48,6 +50,8 @@ pub struct WireTrace {
     pub reservation: u64,
     pub tls_rx: u64,
     pub tls_tx: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exporter_binding: Option<String>,
     pub ok: bool,
     error: Option<NativeError>,
 }
@@ -90,6 +94,12 @@ fn checked_trace(
     }
     let connected = trace.stages.len() >= 5;
     let authenticated = trace.stages.len() >= 6;
+    if let Some(binding) = &trace.exporter_binding {
+        check(trace.stages.len() == STAGES.len() && crate::hex(&parse_id(binding)?) == *binding)?;
+    }
+    if let Some(expected) = &expected.exporter_binding {
+        check(trace.exporter_binding.as_ref() == Some(expected))?;
+    }
     let bytes = trace.tls_rx.checked_add(trace.tls_tx).ok_or_else(bad)?;
     check(
         bytes <= trace.reservation
@@ -149,6 +159,7 @@ mod tests {
             pin: "a".repeat(64),
             subject: "b".repeat(64),
             reservation: 32768,
+            exporter_binding: None,
         };
         let trace = json!({
             "schema": 1, "run": expected.run, "subject": expected.subject, "pid": 325,

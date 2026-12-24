@@ -580,8 +580,9 @@ reservation and settlement. The start record must persist before launching
 the listener. The offline verifier replays the same Rust account transitions,
 including a day change with a live reservation. Its anchors pin the raw
 outcome digest and quota class. The optional `wire` anchors identify the
-enrolled signer, transfer run, grant subject and reservation. With those
-anchors the verifier checks the separately signed transport receipt. A
+enrolled signer, transfer run, grant subject and reservation. They may also
+pin the exporter binding obtained from the original G/X transcript. With
+those anchors the verifier checks the separately signed transport receipt. A
 missing settlement stays unresolved, and a committed charge with an unknown
 meter retains its full reservation.
 

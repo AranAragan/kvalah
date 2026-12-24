@@ -1052,6 +1052,8 @@ pub fn cli() -> io::Result<()> {
                     trace.observe(event);
                 },
             )?;
+            #[cfg(target_os = "android")]
+            trace.bind(pair.binding());
             #[cfg(not(target_os = "android"))]
             let pair = Pair::open_bounded(
                 endpoint,

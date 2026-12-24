@@ -377,6 +377,7 @@ impl Admission {
             pin: peer.peer.clone(),
             subject: peer.fragment.subject()?,
             reservation: self.peer_reservations()?[&Role::S21],
+            exporter_binding: None,
         })
     }
 

@@ -247,9 +247,9 @@ pub(super) fn command() -> io::Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaAnchors {
-    outcome_sha256: String,
-    qa: bool,
-    wire: Option<android_wire::Expected>,
+    pub outcome_sha256: String,
+    pub qa: bool,
+    pub wire: Option<android_wire::Expected>,
 }
 
 #[derive(Deserialize)]
@@ -503,6 +503,7 @@ mod tests {
                 pin: "a".repeat(64),
                 subject: "b".repeat(64),
                 reservation: QA_BYTES as u64,
+                exporter_binding: None,
             });
             assert!(verify_quota(&original, &anchors).is_err());
         }
@@ -553,6 +554,7 @@ mod tests {
         let leaf = crate::identity::certificate(&signer)?;
         let run = "1".repeat(16);
         let subject = "b".repeat(64);
+        let binding = "c".repeat(64);
         let mut outcome = primary_outcome(Some(19))?;
         outcome["run"] = json!(run);
         let started = outcome["quota_primary"]["reserve_wall_ms"]
@@ -564,6 +566,7 @@ mod tests {
             "stages":[["tls_identity",1],["tls_server_config",2],["bind",3],["listening",4],
                       ["tcp_connected",7],["tls_authenticated",10],["exporter_bound",12]],
             "rejected_sources":0,"reservation":QA_BYTES,"tls_rx":11,"tls_tx":8,
+            "exporter_binding":binding,
             "ok":false,"error":{"kind":"TimedOut","os_error":null}
         });
         let seal = |trace: &Value| -> io::Result<Value> {
@@ -584,8 +587,12 @@ mod tests {
             pin: hex(&hash(&leaf)),
             subject,
             reservation: QA_BYTES as u64,
+            exporter_binding: Some(binding.clone()),
         });
         assert!(verify_quota(&raw, &pin)?.transport.unwrap().authenticated);
+        pin.wire.as_mut().unwrap().exporter_binding = Some("d".repeat(64));
+        assert!(verify_quota(&raw, &pin).is_err());
+        pin.wire.as_mut().unwrap().exporter_binding = Some(binding);
         trace["started_at_ms"] = json!(started - 1);
         outcome["native_wire_receipt"] = seal(&trace)?;
         let (changed, _) = pinned_outcome(&outcome)?;

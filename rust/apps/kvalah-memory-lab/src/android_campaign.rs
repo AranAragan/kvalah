@@ -72,6 +72,7 @@ pub(super) struct WireTrace {
     start: Instant,
     stages: RefCell<Vec<(&'static str, u64)>>,
     rejected: Cell<u64>,
+    exporter_binding: Cell<Option<[u8; 32]>>,
 }
 
 impl WireTrace {
@@ -81,7 +82,12 @@ impl WireTrace {
             start: Instant::now(),
             stages: RefCell::new(Vec::new()),
             rejected: Cell::new(0),
+            exporter_binding: Cell::new(None),
         })
+    }
+
+    pub(super) fn bind(&self, exporter_binding: [u8; 32]) {
+        self.exporter_binding.set(Some(exporter_binding));
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -115,6 +121,7 @@ impl WireTrace {
             "finished_elapsed_ms":self.elapsed_ms(),"stages":*self.stages.borrow(),
             "rejected_sources":self.rejected.get(),
             "reservation":reserved,"tls_rx":rx,"tls_tx":tx,"ok":result.is_ok(),
+            "exporter_binding":self.exporter_binding.get().map(|bytes| hex(&bytes)),
             "error":result.as_ref().err().map(|err| json!({
                 "kind":format!("{:?}",err.kind()),"os_error":err.raw_os_error(),
             })),
