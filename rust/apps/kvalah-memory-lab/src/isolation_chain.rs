@@ -2,15 +2,16 @@
 use crate::{
     ReadGrant,
     broker_evidence::{self, BrokerAnchor, VerifiedBroker},
+    campaign_evidence::Scope,
     cuda_evidence::{self, LauncherBinding},
     hash, hex,
-    receiver_evidence::{self, ReceiverAnchor, VerifiedReceiver},
+    receiver_evidence::{self, DENIAL_CONTROLS, ReceiverAnchor, VerifiedReceiver},
     short_campaign::{CudaReceiptAnchor, SCORE_REFERENCE, anchored_cuda_receipt},
     short_pages::{Role, Selection},
     traffic_evidence::{Transcript, check_pinned},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -44,55 +45,97 @@ pub struct VerifiedChain {
 }
 
 impl VerifiedChain {
-    pub fn verify_summary(&self, summary: &Value) -> io::Result<()> {
-        let processes = summary["processes"].as_array().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "isolation summary has no processes",
+    /// Derive the registered summary from checked process identities and QPC observations.
+    pub fn summary(&self, scope: &Scope, anchors: &IsolationAnchor) -> Value {
+        let broker = &self.broker;
+        let cuda = &self.cuda;
+        let mut processes = vec![
+            process_row(
+                "broker",
+                None,
+                broker.pid,
+                broker.parent_pid,
+                &broker.image_sha256,
+                (&broker.first_store_read.object, None),
+                [
+                    broker.before_resume_ns,
+                    broker.first_store_read.started_ns,
+                    broker.exit_observed_ns,
+                    broker.job_empty_observed_ns,
+                ],
+            ),
+            process_row(
+                "cuda",
+                None,
+                cuda.pid,
+                cuda.parent_pid,
+                &cuda.image_sha256,
+                (&self.cuda_read_object, None),
+                [
+                    cuda.before_resume_ns,
+                    cuda.first_read_ns,
+                    cuda.exited_ns,
+                    cuda.empty_job_ns,
+                ],
+            ),
+        ];
+        processes.extend(self.receivers.iter().map(|(role, read)| {
+            process_row(
+                "read-helper",
+                Some(role.name()),
+                read.pid,
+                read.parent_pid,
+                &read.binary_sha256,
+                (
+                    &read.read_object,
+                    Some(&anchors.receivers[role].provider_cert_sha256),
+                ),
+                [
+                    read.before_resume_ns,
+                    read.read_started_ns,
+                    read.exit_observed_ns,
+                    read.job_empty_observed_ns,
+                ],
             )
-        })?;
-        let matches = |role: &str, peer, pid, parent, binary: &str, fragment: &str| {
-            let mut entries = processes
-                .iter()
-                .filter(|process| process["role"] == role && process["peer"].as_str() == peer);
-            entries.next().is_some_and(|process| {
-                process["pid"] == pid
-                    && process["parent_pid"] == parent
-                    && process["binary"] == binary
-                    && process["read_fragment"]["sha256"] == fragment
-            }) && entries.next().is_none()
-        };
-        require(
-            processes.len() == 5
-                && matches(
-                    "broker",
-                    None,
-                    self.broker.pid,
-                    self.broker.parent_pid,
-                    &self.broker.image_sha256,
-                    &self.broker.first_store_read.object,
-                )
-                && matches(
-                    "cuda",
-                    None,
-                    self.cuda.pid,
-                    self.cuda.parent_pid,
-                    &self.cuda.image_sha256,
-                    &self.cuda_read_object,
-                )
-                && self.receivers.iter().all(|(role, receiver)| {
-                    matches(
-                        "read-helper",
-                        Some(role.name()),
-                        receiver.pid,
-                        receiver.parent_pid,
-                        &receiver.binary_sha256,
-                        &receiver.read_object,
-                    )
-                }),
-            "isolation summary process or fragment identity differs from primary records",
-        )
+        }));
+        let receivers: BTreeMap<_, _> = self
+            .receivers
+            .iter()
+            .map(|(role, read)| (role.name(), &read.observations_sha256))
+            .collect();
+        json!({
+            "scope":scope,"processes":processes,
+            "primary":{
+                "broker_observations_sha256":broker.observations_sha256,
+                "page_seal_sha256":broker.page_seal_sha256,
+                "receiver_observations_sha256":receivers,
+                "cuda_receipt_sha256":anchors.cuda.receipt.receipt_sha256,
+                "cuda_launcher_sha256":anchors.cuda.diagnostics_sha256,
+            }
+        })
     }
+}
+
+fn process_row(
+    role: &str,
+    peer: Option<&str>,
+    pid: u32,
+    parent: u32,
+    image: &str,
+    fragment: (&str, Option<&str>),
+    times_ns: [u64; 4],
+) -> Value {
+    let [start, read, exit, empty_job] = times_ns.map(|ns| ns / 1_000_000);
+    let denied: serde_json::Map<String, Value> = DENIAL_CONTROLS
+        .into_iter()
+        .map(|name| (name.into(), json!({"pid":pid,"source":"win32","code":5})))
+        .collect();
+    json!({
+        "role":role,"peer":peer,"pid":pid,"parent_pid":parent,"binary":image,
+        "token":"AppContainer","unlisted_handles":0,"denied":denied,
+        "started_ms":start,"exited_ms":exit,"empty_job_ms":empty_job,
+        "read_fragment":{"pid":pid,"bytes":crate::LEN,"sha256":fragment.0,"peer_pin":fragment.1,"at_ms":read}
+    })
 }
 
 fn require(valid: bool, reason: &'static str) -> io::Result<()> {
@@ -265,6 +308,7 @@ mod tests {
                 tls_binding: format!("{index:064x}"),
                 read_object: format!("{:064x}", index + 30),
                 read_bytes: 3072,
+                before_resume_ns: 110,
                 read_started_ns: 120,
                 read_finished_ns: 130,
                 exit_observed_ns: 140,
@@ -304,6 +348,7 @@ mod tests {
             sid_sha256: "44".repeat(32),
             observed_reads: 3,
             before_resume_ns: 300,
+            first_read_ns: 330,
             exited_ns: 440,
             empty_job_ns: 450,
         };

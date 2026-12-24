@@ -363,6 +363,7 @@ kvalah-desktop --memory-evidence-verify <evidence> <anchors.json> <authority> <v
 kvalah-desktop --memory-replay-warm-evidence <archived-attempt-directory>
 kvalah-desktop --memory-review-preconnect-stop <archived-probe-sources> <external-anchors.json>
 kvalah-desktop --memory-review-native-capture <capture> <external-anchors.json> [accepted-receipt.json]
+kvalah-desktop --memory-stage-isolation-input <evidence> <anchors.json> <closed-reference-dir>
 kvalah-desktop --memory-hosted-ci-roster
 kvalah-desktop --memory-collect-hosted-ci <scope.json> <raw-github-directory> <new-ledger.json>
 kvalah-desktop --memory-review-hosted-ci <ledger.json> <checkout-observations.json> <external-anchors.json> [raw-log-dir] [raw-artifact-dir]
@@ -390,6 +391,13 @@ schema 2 index for independent review. Preserve an existing index if its
 inventory differs. The unsigned request binds that exact index, commit, tree,
 Desktop, helper and registered protocol. Verification checks the reviewed
 inventory and approval against the independently supplied certificate pin.
+The isolation stage derives `isolation.json` from the same traffic receipts
+and the pinned scope in `build.json`. Keep each provider's receiver journal
+and DER certificate, the broker journal and the CUDA launcher journal beside
+that evidence. The native stage checks the actual first 3,072-byte reads,
+their source and their Job lifetimes before writing the five-process summary.
+It records the hashes of those observations. Inspection reproduces that
+summary from the original records.
 All three commands keep the execution decision separate. The `ci.json` source
 also binds the exact SHA and tree and the SHA-256 values of `ci-ledger.json`
 and `ci-checkouts.json` in its `primary` object. Copy the original logs for

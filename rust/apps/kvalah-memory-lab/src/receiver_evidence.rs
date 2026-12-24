@@ -180,6 +180,8 @@ pub struct VerifiedReceiver {
     pub read_finished_ns: u64,
     pub exit_observed_ns: u64,
     pub job_empty_observed_ns: u64,
+    #[serde(skip)]
+    pub(crate) before_resume_ns: u64,
 }
 
 fn require(valid: bool, reason: &'static str) -> io::Result<()> {
@@ -355,6 +357,7 @@ pub fn verify(
         read_finished_ns: read.finished_ns,
         exit_observed_ns: exit.exit_observed_ns,
         job_empty_observed_ns: exit.job_empty_observed_ns,
+        before_resume_ns: start.before_resume_ns,
     })
 }
 

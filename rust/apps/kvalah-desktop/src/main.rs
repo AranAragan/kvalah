@@ -206,6 +206,10 @@ async fn main() -> io::Result<()> {
         return memory_evidence::stop_probe::cli(args);
     }
     #[cfg(feature = "memory-transfer-lab")]
+    if first == "--memory-stage-isolation-input" {
+        return memory_evidence::stage_isolation_cli(args);
+    }
+    #[cfg(feature = "memory-transfer-lab")]
     if first == "--memory-hosted-ci-roster" {
         return memory_evidence::hosted_ci::roster_cli(args);
     }

@@ -366,12 +366,12 @@ fn read_closed_reference(authority: &Directory) -> io::Result<Vec<u8>> {
         })
 }
 
-pub(crate) fn primary_isolation(
+fn verified_isolation_summary(
     evidence: &Directory,
     documents: &BTreeMap<String, Vec<u8>>,
     transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
     anchors: &Anchors,
-) -> io::Result<()> {
+) -> io::Result<serde_json::Value> {
     let unavailable = |reason| io::Error::new(io::ErrorKind::NotFound, reason);
     let anchor = anchors
         .isolation_probe
@@ -411,7 +411,6 @@ pub(crate) fn primary_isolation(
         ));
     }
     let traffic = load("traffic")?;
-    let isolation = load("isolation")?;
     let chain = isolation_chain::verify(&traffic, transcripts, anchor, |member, limit| {
         evidence
             .read(member, limit)
@@ -423,7 +422,89 @@ pub(crate) fn primary_isolation(
                 )
             })
     })?;
-    chain.verify_summary(&isolation)
+    Ok(chain.summary(&anchors.scope, anchor))
+}
+
+pub(crate) fn primary_isolation(
+    evidence: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
+    anchors: &Anchors,
+) -> io::Result<()> {
+    let expected = verified_isolation_summary(evidence, documents, transcripts, anchors)?;
+    let isolation = documents
+        .get("isolation")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "isolation document missing"))?;
+    let isolation: serde_json::Value = serde_json::from_slice(isolation)?;
+    if isolation != expected {
+        return Err(io::Error::other(
+            "isolation summary differs from checked processes, reads or release times",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_isolation_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let [Some(evidence), Some(anchors), Some(authority), None] =
+        [args.next(), args.next(), args.next(), args.next()]
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected evidence directory, independent anchors and closed reference directory",
+        ));
+    };
+    let anchors: Anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 128 * 1024)?)?;
+    let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
+    let authority = Directory::open(Path::new(&authority)).map_err(io::Error::other)?;
+    let read = |name: &str| {
+        evidence
+            .read(name, DOCUMENT_LIMIT)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing isolation input ({name})"),
+                )
+            })
+    };
+    let mut documents = BTreeMap::from([
+        ("build".into(), read("build.json")?),
+        ("traffic".into(), read("traffic.json")?),
+    ]);
+    let transcripts = [Role::Rog, Role::Mac, Role::S21]
+        .into_iter()
+        .map(|role| {
+            let raw = read(&format!("{}.ndjson", role.name()))?;
+            Ok((role, provider_transcript(&evidence, role, &raw, &anchors)?))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    primary_traffic(&documents, &transcripts, &anchors, &authority)?;
+    let summary = verified_isolation_summary(&evidence, &documents, &transcripts, &anchors)?;
+    let encoded = serde_json::to_vec_pretty(&summary)?;
+    documents.insert("isolation".into(), encoded);
+    let report = campaign_evidence::inspect(&anchors, &documents);
+    let verified = report
+        .sources
+        .iter()
+        .filter(|row| ["build", "traffic", "isolation"].contains(&row.source))
+        .all(|row| row.status == campaign_evidence::Status::SummaryVerified);
+    if !verified {
+        return Err(io::Error::other(
+            "candidate build, traffic or isolation summary has invalid scope",
+        ));
+    }
+    let bytes = &documents["isolation"];
+    evidence
+        .create("isolation.json", bytes)
+        .map_err(io::Error::other)?;
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &serde_json::json!({
+            "isolation_sha256":sha256(bytes).to_string(),"protected_processes":5
+        }),
+    )?;
+    println!();
+    Ok(())
 }
 
 pub(crate) fn primary_quality(

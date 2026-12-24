@@ -25,6 +25,8 @@ pub struct Observation {
     pub empty_job_ns: u64,
     #[serde(skip)]
     pub(crate) before_resume_ns: u64,
+    #[serde(skip)]
+    pub(crate) first_read_ns: u64,
 }
 
 fn require(condition: bool, reason: &'static str) -> io::Result<()> {
@@ -169,6 +171,7 @@ pub fn verify(
         exited_ns,
         empty_job_ns,
         before_resume_ns,
+        first_read_ns: time(&scored.rows[0]["fragment_read"], "started_ns")?,
     })
 }
 
