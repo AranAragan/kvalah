@@ -663,6 +663,9 @@ enrolled identity signs both raw digests and the binding of its actual TLS
 session. MSI records the aggregate reservation and each settlement in
 `transfer-primary` when native capture is enabled. Keep the local provider
 meters and the MSI receiver meters in their respective directions.
+MSI replay also checks that each ledger write carries forward the preceding
+scoped reservations and settlements under the registered day rollover.
+Independent operations from other profiles can appear between these writes.
 
 ```text
 kvalah-desktop --memory-review-provider-quota <provider-profile> <external-anchors.json> <primary-transport-dir>

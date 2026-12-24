@@ -1,5 +1,7 @@
 //! Replay MSI's one aggregate reservation and each provider-facing settlement.
-use super::{Directory, LedgerWrite, RECORD_LIMIT, Role, invalid, member, replay_write, sha256};
+use super::{
+    Directory, LedgerWrite, RECORD_LIMIT, Role, invalid, member, raw_book, replay_write, sha256,
+};
 use kvalah_memory_lab::{
     campaign_evidence::Anchors, planned_wire_window, traffic_evidence::Transcript,
 };
@@ -99,7 +101,7 @@ fn verify_reserve(reserve: &Reserved, requests: &[(String, u64)]) -> io::Result<
 fn verify_settlement(
     reserve: &Reserved,
     settled: &Settled,
-    previous: (u32, u64),
+    previous: &LedgerWrite,
     operation: &str,
     limit: u64,
 ) -> io::Result<CoordinatorCharge> {
@@ -110,12 +112,24 @@ fn verify_settlement(
         || settled.operation != operation
         || settled.reserved != limit
         || settled.write.pid != reserve.write.pid
-        || settled.write.day < previous.0
-        || settled.write.durable_elapsed_ns < previous.1
+        || settled.write.day < previous.day
+        || settled.write.durable_elapsed_ns < previous.durable_elapsed_ns
         || (!settled.receiver_attempted && (settled.rx != 0 || settled.tx != 0))
     {
         return Err(invalid(
             "coordinator settlement differs from the source generation, reservation or order",
+        ));
+    }
+    let observed = raw_book(settled.write.before.as_deref())?;
+    let mut expected = raw_book(Some(&previous.after))?;
+    if expected.roll(observed.day).is_err()
+        || reserve
+            .requests
+            .iter()
+            .any(|(key, _)| expected.operations.get(key) != observed.operations.get(key))
+    {
+        return Err(invalid(
+            "coordinator ledger lost or changed a scoped reservation or settlement",
         ));
     }
     let charged = settled
@@ -187,7 +201,7 @@ pub(crate) fn verify(
         })
         .collect::<io::Result<Vec<_>>>()?;
     verify_reserve(&reserve, &requests)?;
-    let mut previous = (reserve.write.day, reserve.write.durable_elapsed_ns);
+    let mut previous = None;
     PEERS
         .into_iter()
         .zip(requests)
@@ -208,8 +222,14 @@ pub(crate) fn verify(
                     "coordinator quota and signed G/X refer to different receiver activity",
                 ));
             }
-            let charge = verify_settlement(&reserve, &settled, previous, &operation, limit)?;
-            previous = (settled.write.day, settled.write.durable_elapsed_ns);
+            let charge = verify_settlement(
+                &reserve,
+                &settled,
+                previous.as_ref().unwrap_or(&reserve.write),
+                &operation,
+                limit,
+            )?;
+            previous = Some(settled.write);
             Ok((role, charge))
         })
         .collect()
@@ -248,8 +268,9 @@ mod tests {
             write:LedgerWrite {day:8,pid:16,durable_elapsed_ns:12,before:Some(opening.into()),
                 after:r#"{"day":8,"operations":{"short/8/mac":{"reserved":100,"settled":null},"short/8/rog":{"reserved":100,"settled":0},"short/8/s21":{"reserved":100,"settled":null}}}"#.into() },
         };
-        let check =
-            |settle: &Settled| verify_settlement(&reserve, settle, (7, 8), &expect[0].0, 100);
+        let check = |settle: &Settled| {
+            verify_settlement(&reserve, settle, &reserve.write, &expect[0].0, 100)
+        };
         assert_eq!(check(&settle)?.returned_bytes, 100);
         settle.tx = 1;
         assert!(check(&settle).is_err());
@@ -259,6 +280,84 @@ mod tests {
         settle.write.pid = 16;
         settle.write.before = Some(settle.write.after.clone());
         assert!(check(&settle).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_rejects_lost_scoped_charges_without_blocking_rollover() -> io::Result<()> {
+        let requests = PEERS.map(|role| (format!("short/8/{}", role.name()), 100));
+        let mut opened = raw_book(None)?;
+        opened.roll(7)?;
+        let charges: Vec<_> = requests
+            .iter()
+            .map(|(name, amount)| (name.as_str(), *amount))
+            .collect();
+        opened.reserve_exact(300, &charges)?;
+        let reserve = Reserved {
+            schema: 1,
+            role: Role::Msi,
+            generation: "8".into(),
+            route: "b".repeat(64),
+            desktop_sha256: "a".repeat(64),
+            available: 300,
+            requests: requests.to_vec(),
+            write: LedgerWrite {
+                day: 7,
+                pid: 16,
+                durable_elapsed_ns: 8,
+                before: None,
+                after: serde_json::to_string(&opened)?,
+            },
+        };
+        verify_reserve(&reserve, &requests)?;
+        let settle =
+            |(role, index): (Role, usize), before: &str, day, elapsed, rx| -> io::Result<Settled> {
+                let operation = requests[index].0.clone();
+                let mut after = raw_book(Some(before))?;
+                after.roll(day)?;
+                after.finish(&operation, Some(rx))?;
+                Ok(Settled {
+                    schema: 1,
+                    role,
+                    generation: reserve.generation.clone(),
+                    desktop_sha256: reserve.desktop_sha256.clone(),
+                    route: reserve.route.clone(),
+                    run: "3".repeat(16),
+                    operation,
+                    reserved: 100,
+                    receiver_attempted: true,
+                    rx,
+                    tx: 0,
+                    write: LedgerWrite {
+                        day,
+                        pid: 16,
+                        durable_elapsed_ns: elapsed,
+                        before: Some(before.into()),
+                        after: serde_json::to_string(&after)?,
+                    },
+                })
+            };
+        let rog = settle((Role::Rog, 0), &reserve.write.after, 7, 10, 7)?;
+        assert_eq!(
+            verify_settlement(&reserve, &rog, &reserve.write, &requests[0].0, 100)?.charged_bytes,
+            7
+        );
+        let check_mac = |settled: &Settled| {
+            verify_settlement(&reserve, settled, &rog.write, &requests[1].0, 100)
+        };
+        let reopened = settle((Role::Mac, 1), &reserve.write.after, 7, 12, 11)?;
+        assert!(check_mac(&reopened).is_err());
+
+        let mut current = raw_book(Some(&rog.write.after))?;
+        current.hold("unrelated/worker", 1);
+        let other_work = settle((Role::Mac, 1), &serde_json::to_string(&current)?, 7, 12, 11)?;
+        assert_eq!(check_mac(&other_work)?.charged_bytes, 11);
+        current.roll(8)?;
+        let rolled = settle((Role::Mac, 1), &serde_json::to_string(&current)?, 8, 12, 11)?;
+        assert_eq!(check_mac(&rolled)?.local_day, 8);
+        current.hold(&requests[0].0, 100);
+        let resurrected = settle((Role::Mac, 1), &serde_json::to_string(&current)?, 8, 12, 11)?;
+        assert!(check_mac(&resurrected).is_err());
         Ok(())
     }
 }

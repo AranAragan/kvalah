@@ -27,7 +27,7 @@ struct Ledger {
     operations: BTreeMap<String, Charge>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Charge {
     reserved: u64,
