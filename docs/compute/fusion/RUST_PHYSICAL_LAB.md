@@ -603,7 +603,12 @@ are saved before the next receiver or the broker runs. Page bodies and the
 signed page proof are captured at assembly. The campaign runs the
 frozen number of steps through the existing Governor and closes after the
 signed terminal frame. If the caller loses the response, inspect the stored
-receipt with the result command for the same grant. A controller with the
+receipt with the result command for the same grant. Once the authority
+publishes its accepted result, native capture copies the exact bytes into
+`ACCEPTED-RECEIPT.json`. With the same grant still valid, the result
+command accepts `--archive-receipt` to recover this copy without launching
+anything. The offline capture checker reads the copy when an external
+receipt digest is supplied. A controller with the
 generation from its own run uses the guarded Stop form below. Replayed Stop
 returns the first durable acknowledgement when that record is available.
 

@@ -281,11 +281,52 @@ fn bounded_receipt(receipt: Receipt) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
+fn capture_accepted(profile: &Directory, binding: &Binding, raw: &[u8]) -> io::Result<()> {
+    use crate::memory_evidence::CAPTURE_ACCEPTED_RECEIPT;
+
+    let capture = profile
+        .child(&super::capture::directory_name(&binding.generation), false)
+        .map_err(io::Error::other)?;
+    let request = capture
+        .read("LAUNCH-REQUEST.json", 8192)
+        .map_err(io::Error::other)?
+        .ok_or_else(invalid)?;
+    let request: Value = serde_json::from_slice(&request)?;
+    ensure(
+        request["event"] == "protected_launch_requested"
+            && request["binding"] == serde_json::to_value(binding)?,
+        "accepted receipt and native capture use different launch bindings",
+    )?;
+    let already_written = || -> io::Result<bool> {
+        match capture
+            .read(CAPTURE_ACCEPTED_RECEIPT, receipt_limit(binding.selection))
+            .map_err(io::Error::other)?
+        {
+            None => Ok(false),
+            Some(bytes) => {
+                ensure(
+                    bytes == raw,
+                    "native capture contains a conflicting accepted receipt",
+                )?;
+                Ok(true)
+            }
+        }
+    };
+    if !already_written()?
+        && let Err(error) = capture.create(CAPTURE_ACCEPTED_RECEIPT, raw)
+        && !already_written()?
+    {
+        return Err(io::Error::other(error));
+    }
+    Ok(())
+}
+
 /// Called by the outer supervisor after successful exit, Job drain and settlement.
 pub(in super::super) fn publish(
     authority: &Directory,
     profile: &Directory,
     binding: &Binding,
+    capture: bool,
 ) -> io::Result<String> {
     let raw = authority
         .read(
@@ -304,12 +345,16 @@ pub(in super::super) fn publish(
             .as_secs(),
     );
     let session = record.scored.session.clone();
+    let accepted = bounded_receipt(record)?;
     authority
         .create(
             &name(binding.selection, "accepted", &binding.generation)?,
-            &bounded_receipt(record)?,
+            &accepted,
         )
         .map_err(io::Error::other)?;
+    if capture && let Err(error) = capture_accepted(profile, binding, &accepted) {
+        eprintln!("accepted CUDA receipt is durable, capture copy failed: {error}");
+    }
     Ok(session)
 }
 
@@ -317,6 +362,7 @@ pub(in super::super) fn replay(
     authority: &Directory,
     profile: &Directory,
     binding: &Binding,
+    capture: bool,
 ) -> io::Result<Option<Value>> {
     let Some(raw) = authority
         .read(
@@ -329,6 +375,9 @@ pub(in super::super) fn replay(
     };
     let record = decode(&raw, binding.selection, true)?;
     current(profile, binding, &record)?;
+    if capture {
+        capture_accepted(profile, binding, &raw)?;
+    }
     Ok(Some(json!({
         "format": receipt_format(binding.selection,true),
         "generation": binding.generation,
@@ -343,6 +392,64 @@ pub(in super::super) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_receipt_is_exact_idempotent_and_bound_to_the_original_request() -> io::Result<()> {
+        use crate::memory_evidence::CAPTURE_ACCEPTED_RECEIPT;
+
+        let scratch = tempfile::tempdir()?;
+        let profile = Directory::open(scratch.path()).map_err(io::Error::other)?;
+        let binding = Binding {
+            generation: "17".into(),
+            profile: "profile".into(),
+            identity: "identity".into(),
+            consent: "consent".into(),
+            config: "config".into(),
+            route: "route".into(),
+            desktop: "desktop".into(),
+            input: "input".into(),
+            model: "model".into(),
+            memory: "memory".into(),
+            protocol: "protocol".into(),
+            selection: Selection::ScoreFour,
+            peers: BTreeMap::new(),
+        };
+        let name = super::super::capture::directory_name(&binding.generation);
+        profile.create_directory(&name).map_err(io::Error::other)?;
+        let capture = profile.child(&name, false).map_err(io::Error::other)?;
+        let durable = b"{\"original_receipt\":true}\n";
+        assert!(capture_accepted(&profile, &binding, durable).is_err());
+        let mut request = json!({"event":"protected_launch_requested","binding":binding});
+        let write_request = |request: &Value| -> io::Result<()> {
+            capture
+                .replace("LAUNCH-REQUEST.json", &serde_json::to_vec(request)?)
+                .map_err(io::Error::other)
+        };
+        let correct_route = request["binding"]["route"].clone();
+        request["binding"]["route"] = json!("foreign");
+        write_request(&request)?;
+        assert!(capture_accepted(&profile, &binding, durable).is_err());
+        assert!(
+            capture
+                .read(CAPTURE_ACCEPTED_RECEIPT, 512)
+                .map_err(io::Error::other)?
+                .is_none()
+        );
+
+        request["binding"]["route"] = correct_route;
+        write_request(&request)?;
+        capture_accepted(&profile, &binding, durable)?;
+        capture_accepted(&profile, &binding, durable)?;
+        assert!(capture_accepted(&profile, &binding, b"other receipt").is_err());
+        assert_eq!(
+            capture
+                .read(CAPTURE_ACCEPTED_RECEIPT, 512)
+                .map_err(io::Error::other)?
+                .as_deref(),
+            Some(durable.as_slice()),
+        );
+        Ok(())
+    }
 
     #[test]
     fn predecessor_is_claimed_by_exactly_one_continuation() -> io::Result<()> {

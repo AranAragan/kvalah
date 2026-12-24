@@ -305,6 +305,7 @@ impl CampaignCapture {
             "schema":1,
             "event":"protected_supervisor_observation",
             "generation":self.generation,
+            "request_sha256":self.request_sha256,
             "since_request_ns":self.started.elapsed().as_nanos().to_string(),
             "boot_ms":kvalah_platform::kernel_uptime_ms(),
             "observation":observation,

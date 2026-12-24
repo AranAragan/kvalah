@@ -654,6 +654,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
         );
         return Ok(());
     }
+    let result_mode = matches!(
+        mode.to_str(),
+        Some(
+            "--memory-short-result"
+                | "--memory-campaign-result"
+                | "--memory-ui-qualification-result"
+        )
+    );
+    let archive_receipt = result_mode && matches!(args, [flag] if flag == "--archive-receipt");
     let observe_only = if mode == "--memory-observe-duty"
         || mode == "--memory-short-observe"
         || mode == "--memory-campaign-observe"
@@ -672,7 +681,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             .ok_or_else(invalid)?;
         Some(Duration::from_secs(seconds))
     } else {
-        check(args.is_empty() || captured_short)?;
+        check(args.is_empty() || captured_short || archive_receipt)?;
         None
     };
     let campaign_phone_status = mode == "--memory-campaign-phone-status";
@@ -863,16 +872,14 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             },
         );
     }
-    if matches!(
-        mode.to_str(),
-        Some(
-            "--memory-short-result"
-                | "--memory-campaign-result"
-                | "--memory-ui-qualification-result"
-        )
-    ) {
+    if result_mode {
+        let _transition = archive_receipt.then(|| transition_lock(&d)).transpose()?;
+        if archive_receipt {
+            let current = lab::check(path, &pinning, &scope, false)?;
+            check(current.generation == session.generation && current.receipt == session.receipt)?;
+        }
         let binding = short::binding(&d, &plan, &pinning, &session)?;
-        let receipt = short::replay(&root, &d, &binding)?
+        let receipt = short::replay(&root, &d, &binding, archive_receipt)?
             .ok_or_else(|| io::Error::other("no accepted short CUDA result"))?;
         println!("{receipt}");
         return Ok(());
@@ -910,7 +917,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let binding = short::binding(&d, &plan, &pinning, &session)?;
             let consumed = marker_matches(&d, "consumed", &binding.generation)?;
             if pinned_capture && consumed {
-                let receipt = short::replay(&root, &d, &binding)?.ok_or_else(|| {
+                let receipt = short::replay(&root, &d, &binding, false)?.ok_or_else(|| {
                     io::Error::other("protected invocation consumed; accepted receipt unconfirmed")
                 })?;
                 println!(
@@ -1045,12 +1052,12 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             let _terminal = transition_lock(&d)?;
             let current = lab::check(path, &pinning, &scope, false)?;
             check(current.generation == session.generation && current.receipt == session.receipt)?;
-            let scoring_session = short::publish(&root, &d, &binding)?;
+            let scoring_session = short::publish(&root, &d, &binding, capture_protected)?;
             if let Some(observer) = ui_observer {
                 observer.finish(&scoring_session)?;
             }
             if pinned_capture {
-                let receipt = short::replay(&root, &d, &binding)?.ok_or_else(invalid)?;
+                let receipt = short::replay(&root, &d, &binding, false)?.ok_or_else(invalid)?;
                 println!(
                     "{}",
                     json!({"launched_by_invocation":true, "receipt":receipt})

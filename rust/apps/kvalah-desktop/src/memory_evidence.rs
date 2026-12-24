@@ -36,6 +36,7 @@ const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 pub(crate) const CAPTURE_DIAGNOSTICS_PREFIX: &str = "NATIVE-DIAGNOSTICS.prefix";
 pub(crate) const FRAGMENT_RESPONSE_OBSERVATION: &str = "mt013-fragment-response-observation";
 pub(crate) const CAMPAIGN_PREDICTIONS: &str = "CUDA-PREDICTIONS.json";
+pub(crate) const CAPTURE_ACCEPTED_RECEIPT: &str = "ACCEPTED-RECEIPT.json";
 
 pub(crate) fn string_map<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -1826,6 +1827,9 @@ fn inspect_capture(
     let supervisor: serde_json::Value = serde_json::from_slice(&supervisor)?;
     if supervisor["event"] != "protected_supervisor_observation"
         || supervisor["generation"] != generation
+        || supervisor
+            .get("request_sha256")
+            .is_some_and(|request| request.as_str() != Some(anchors.request_sha256.as_str()))
     {
         return Err(invalid(
             "native supervisor observation describes another attempt",
@@ -1965,7 +1969,7 @@ pub(crate) fn capture_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
             "expected native capture directory, external anchors and optional accepted receipt",
         ));
     };
-    let accepted = args
+    let supplied = args
         .next()
         .map(|path| read_member(Path::new(&path), 512 * 1024))
         .transpose()?;
@@ -1973,7 +1977,14 @@ pub(crate) fn capture_cli(mut args: impl Iterator<Item = OsString>) -> io::Resul
         return Err(io::Error::other("unexpected native capture argument"));
     }
     let capture = Directory::open(Path::new(&profile)).map_err(io::Error::other)?;
-    let anchors = serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let anchors: CaptureAnchors =
+        serde_json::from_slice(&read_member(Path::new(&anchors), 16 * 1024)?)?;
+    let accepted = match supplied {
+        None if anchors.accepted_sha256.is_some() => capture
+            .read(CAPTURE_ACCEPTED_RECEIPT, 512 * 1024)
+            .map_err(io::Error::other)?,
+        supplied => supplied,
+    };
     let report = inspect_capture(&capture, &anchors, accepted.as_deref())?;
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     println!();
