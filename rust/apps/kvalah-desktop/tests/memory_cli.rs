@@ -121,7 +121,7 @@ fn quota_calibration_is_opt_in_and_has_no_physical_credit() -> std::io::Result<(
 #[cfg(feature = "memory-transfer-lab")]
 #[test]
 fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::Result<()> {
-    use kvalah_protocol::hash::sha256;
+    use kvalah_protocol::hash::{sha256, sha256_reader};
     use serde_json::{Value, json};
 
     let root = tempfile::tempdir()?;
@@ -140,6 +140,13 @@ fn quota_calibration_replays_the_raw_ledger_and_rejects_mutations() -> std::io::
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let original = fs::read(primary.join("CALIBRATION.json"))?;
+    let fixture: Value = serde_json::from_slice(&original)?;
+    let native = fs::File::open(env!("CARGO_BIN_EXE_kvalah-desktop"))?;
+    assert_eq!(
+        fixture["collector_sha256"],
+        sha256_reader(native)?.to_string()
     );
     let files = [
         "initial.json",

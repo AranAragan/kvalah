@@ -275,6 +275,10 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             status["scope"] = json!(PROVIDER_SCOPE);
             status["read_grant"] = json!(req.fragment.as_ref().ok_or_else(invalid)?.subject()?);
         }
+        if let Some(grant @ ReadGrant::Qualification(_)) = &req.fragment {
+            status["quota"] = json!({"policy_limit_bytes":available,
+                "grant":grant.subject()?,"profile_sha256":digest});
+        }
         println!("{status}");
         return Ok(());
     }

@@ -401,6 +401,54 @@ pub(crate) fn primary_traffic(
     )
 }
 
+pub(crate) fn collect_quota_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let [Some(evidence), Some(anchors), Some(authority), None] =
+        [args.next(), args.next(), args.next(), args.next()]
+    else {
+        return Err(io::Error::other(
+            "expected quota evidence directory, independent anchors and closed reference directory",
+        ));
+    };
+    let evidence = Directory::open(Path::new(&evidence)).map_err(io::Error::other)?;
+    let authority = Directory::open(Path::new(&authority)).map_err(io::Error::other)?;
+    let anchors: Anchors =
+        serde_json::from_slice(&read_member(Path::new(&anchors), DOCUMENT_LIMIT)?)?;
+    let read = |name: &str| {
+        evidence
+            .read(name, DOCUMENT_LIMIT)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("quota collection requires {name}"),
+                )
+            })
+    };
+    let documents = ["build", "traffic", "isolation"]
+        .into_iter()
+        .map(|name| Ok((name.into(), read(&format!("{name}.json"))?)))
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    let transcripts = [Role::Rog, Role::Mac, Role::S21]
+        .into_iter()
+        .map(|role| {
+            let raw = read(&format!("{}.ndjson", role.name()))?;
+            Ok((role, provider_transcript(&evidence, role, &raw, &anchors)?))
+        })
+        .collect::<io::Result<BTreeMap<_, _>>>()?;
+    primary_traffic(&documents, &transcripts, &anchors, &authority)?;
+    primary_isolation(&evidence, &documents, &transcripts, &anchors)?;
+    let raw =
+        crate::ownership::lab_traffic::review::collect_primary(&evidence, &anchors, &transcripts)?;
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &serde_json::json!({
+            "written":"quota.json","sha256":sha256(&raw).to_string(),"FULL_RUN_ALLOWED":false,
+        }),
+    )?;
+    println!();
+    Ok(())
+}
+
 fn read_closed_reference(authority: &Directory) -> io::Result<Vec<u8>> {
     authority
         .read("mt012-loc1-predictions.json", 512 * 1024)

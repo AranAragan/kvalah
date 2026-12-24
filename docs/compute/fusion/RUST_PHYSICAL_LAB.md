@@ -626,6 +626,21 @@ records in `rog` and `mac`. The `s21-outcome.json` member keeps the exact
 Android bytes. The release intake requires one matching signed short
 transfer across the four devices and separate calibrated carried balances.
 
+Keep the JSON output of each provider's `--cache-fragment-check` as
+`mt013-quota-preflight.json` in that provider's evidence directory. Run
+`--memory-quota-calibration` with the candidate Desktop executable and write
+its original output files to `quota-primary/calibration`. With these
+records in place, run the offline collector.
+
+```text
+kvalah-desktop --memory-collect-qualification-quota <evidence-dir> <independent-anchors.json> <closed-reference-dir>
+```
+
+The collector checks the traffic and isolation sources before assembling
+`quota.json`. It pins the original calibration executable and checks both
+provider preflights against their persisted reservations. The admission
+path repeats those checks from the primary files.
+
 The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with

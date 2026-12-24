@@ -1,6 +1,6 @@
 use super::{Directory, FILE, LIMIT, Ledger, denied, transaction_at};
 use crate::memory_evidence::{read_member, string_map};
-use kvalah_protocol::hash::sha256;
+use kvalah_protocol::hash::{sha256, sha256_reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -286,7 +286,11 @@ pub(crate) fn calibration_cli(mut args: impl Iterator<Item = OsString>) -> io::R
             ));
         }
     };
-    let report = calibrate(output.as_ref())?;
+    let mut report = calibrate(output.as_ref())?;
+    if output.is_some() {
+        let image = fs::File::open(std::env::current_exe()?)?;
+        report["collector_sha256"] = json!(sha256_reader(image)?.to_string());
+    }
     let bytes = serde_json::to_vec_pretty(&report)?;
     if let Some(output) = output {
         output
@@ -298,7 +302,7 @@ pub(crate) fn calibration_cli(mut args: impl Iterator<Item = OsString>) -> io::R
     out.write_all(b"\n")
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Anchors {
     origin: String,
@@ -309,6 +313,8 @@ struct Anchors {
     snapshots: BTreeMap<String, String>,
     #[serde(default)]
     journal_sha256: Option<String>,
+    #[serde(default)]
+    collector_record_sha256: Option<String>,
 }
 
 fn hex_digest(value: &str, length: usize) -> bool {
@@ -482,41 +488,150 @@ pub(super) fn review_campaign(
             "quota calibration describes another build or lacks primary transitions",
         ));
     }
+    let actual_collector = collector_record(directory, scope)?;
+    if anchors.collector_record_sha256.as_deref() != Some(&actual_collector) {
+        return Err(io::Error::other(
+            "quota calibration collector record differs from the pinned one",
+        ));
+    }
     let review = replay(directory, &anchors)?;
     let actual = samples
         .as_array()
         .ok_or_else(|| io::Error::other("quota transition summary missing"))?;
-    for step in TRANSITIONS
-        .iter()
-        .filter(|step| !matches!(step.event, "zero-wire" | "unknown-wire"))
-    {
-        let before = &review["primary_snapshots"][step.before];
-        let after = &review["primary_snapshots"][step.after];
-        let mut matched = actual.iter().filter(|row| row["event"] == step.event);
-        let row = matched.next().ok_or_else(|| {
-            io::Error::other(format!(
-                "missing calibrated quota transition ({})",
-                step.event
-            ))
-        })?;
-        let same = row["before"] == before["charged_bytes"]
-            && row["after"] == after["charged_bytes"]
-            && row["bound"] == BOUND
-            && matched.next().is_none();
-        let details = if step.event == "forward-roll" {
-            row["open_before"] == before["open_bytes"]
-                && row["open_after"] == after["open_bytes"]
-                && row["day_before"] == before["day"]
-                && row["day_after"] == after["day"]
-        } else {
-            !step.denied || row["denied_bytes"] == 0
-        };
-        if !same || !details {
+    for expected in campaign_samples(&review) {
+        let event = &expected["event"];
+        let mut matched = actual.iter().filter(|row| &row["event"] == event);
+        if !matched.next().is_some_and(|row| {
+            expected
+                .as_object()
+                .is_some_and(|fields| fields.iter().all(|(key, value)| &row[key] == value))
+        }) || matched.next().is_some()
+        {
             return Err(io::Error::other(format!(
-                "quota claim differs from the original calibrated transition ({})",
-                step.event
+                "quota claim differs from the original calibrated transition ({event})",
             )));
         }
     }
     Ok(())
+}
+
+fn campaign_samples(review: &Value) -> Vec<Value> {
+    TRANSITIONS
+        .iter()
+        .filter(|step| !matches!(step.event, "zero-wire" | "unknown-wire"))
+        .map(|step| {
+            let before = &review["primary_snapshots"][step.before];
+            let after = &review["primary_snapshots"][step.after];
+            let mut row = json!({"event":step.event,"before":before["charged_bytes"],
+                "after":after["charged_bytes"],"bound":BOUND});
+            if step.event == "forward-roll" {
+                row["open_before"] = before["open_bytes"].clone();
+                row["open_after"] = after["open_bytes"].clone();
+                row["day_before"] = before["day"].clone();
+                row["day_after"] = after["day"].clone();
+            } else if step.denied {
+                row["denied_bytes"] = json!(0);
+            }
+            row
+        })
+        .collect()
+}
+
+pub(super) fn collect_campaign(
+    directory: &Directory,
+    scope: &kvalah_memory_lab::campaign_evidence::Scope,
+) -> io::Result<(String, Vec<Value>)> {
+    let pin = |name| -> io::Result<String> {
+        let bytes = directory
+            .read(name, LIMIT as u64)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::other(format!("quota calibration source is missing ({name})"))
+            })?;
+        Ok(sha256(&bytes).to_string())
+    };
+    let snapshots = [
+        INITIAL, BACKWARD, FORWARD, RESTART, REJECTED, ZERO, DUPLICATE, UNKNOWN,
+    ]
+    .into_iter()
+    .map(|name| Ok((name.into(), pin(name)?)))
+    .collect::<io::Result<_>>()?;
+    let anchors = Anchors {
+        origin: ORIGIN.into(),
+        commit: scope.commit.clone(),
+        tree: scope.tree.clone(),
+        collector_sha256: scope.desktop.clone(),
+        snapshots,
+        journal_sha256: Some(pin(JOURNAL)?),
+        collector_record_sha256: Some(collector_record(directory, scope)?),
+    };
+    let review = replay(directory, &anchors)?;
+    let raw = serde_json::to_vec(&anchors)?;
+    match directory
+        .read("anchors.json", 16 * 1024)
+        .map_err(io::Error::other)?
+    {
+        Some(prior) if prior == raw => (),
+        Some(_) => {
+            return Err(io::Error::other(
+                "quota calibration already has different anchors",
+            ));
+        }
+        None => directory
+            .create("anchors.json", &raw)
+            .map_err(io::Error::other)?,
+    }
+    Ok((sha256(&raw).to_string(), campaign_samples(&review)))
+}
+
+fn collector_record(
+    directory: &Directory,
+    scope: &kvalah_memory_lab::campaign_evidence::Scope,
+) -> io::Result<String> {
+    let raw = directory
+        .read("CALIBRATION.json", LIMIT as u64)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("original quota calibration collector record missing"))?;
+    let report: Value = serde_json::from_slice(&raw)?;
+    if report["schema"] != 1
+        || report["kind"] != ORIGIN
+        || report["physical_observation"] != false
+        || report["collector_sha256"] != scope.desktop
+    {
+        return Err(io::Error::other(
+            "quota calibration collector record has a different executable or scope",
+        ));
+    }
+    Ok(sha256(&raw).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvalah_memory_lab::{campaign_evidence::Scope, campaign_readiness::PROTOCOL_DOCUMENT};
+
+    #[test]
+    fn campaign_samples_are_derived_from_the_original_calibration() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = Directory::open(home.path()).map_err(io::Error::other)?;
+        let mut scope = Scope {
+            commit: "1".repeat(40),
+            tree: "2".repeat(40),
+            desktop: "3".repeat(64),
+            helper: "4".repeat(64),
+            protocol: PROTOCOL_DOCUMENT.into(),
+        };
+        let mut report = calibrate(Some(&dir))?;
+        report["collector_sha256"] = json!(scope.desktop);
+        dir.create("CALIBRATION.json", &serde_json::to_vec(&report)?)
+            .map_err(io::Error::other)?;
+        let (pin, samples) = collect_campaign(&dir, &scope)?;
+        let mut samples = Value::Array(samples);
+        review_campaign(&dir, &pin, &scope, &samples)?;
+        samples[0]["denied_bytes"] = json!(1);
+        assert!(review_campaign(&dir, &pin, &scope, &samples).is_err());
+        scope.desktop = "a".repeat(64);
+        assert!(collect_campaign(&dir, &scope).is_err());
+        Ok(())
+    }
 }

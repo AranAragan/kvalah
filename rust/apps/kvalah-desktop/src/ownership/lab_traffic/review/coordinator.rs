@@ -8,11 +8,24 @@ use std::{collections::BTreeMap, io};
 
 const PEERS: [Role; 3] = [Role::Rog, Role::Mac, Role::S21];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pins {
     reservation_sha256: String,
     settlement_sha256: BTreeMap<Role, String>,
+}
+
+pub(super) fn collect_pins(directory: &Directory) -> io::Result<Pins> {
+    let pin = |name: &str| {
+        Ok::<_, io::Error>(sha256(&member(directory, name, RECORD_LIMIT)?).to_string())
+    };
+    Ok(Pins {
+        reservation_sha256: pin("quota-reserved.json")?,
+        settlement_sha256: PEERS
+            .into_iter()
+            .map(|role| Ok((role, pin(&format!("quota-settled-{}.json", role.name()))?)))
+            .collect::<io::Result<_>>()?,
+    })
 }
 
 #[derive(Deserialize)]

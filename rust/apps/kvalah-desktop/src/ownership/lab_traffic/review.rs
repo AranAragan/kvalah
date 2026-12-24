@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::Path};
 
 pub(crate) mod coordinator;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CampaignPrimary {
     calibration_anchors_sha256: String,
@@ -23,7 +23,7 @@ struct CampaignPrimary {
 
 const RECORD_LIMIT: u64 = 512 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Anchors {
     commit: String,
@@ -32,9 +32,11 @@ struct Anchors {
     reserved_bytes: u64,
     policy_limit_bytes: u64,
     transcript_sha256: Option<String>,
+    #[serde(default)]
+    preflight_sha256: Option<String>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Scope {
     role: Role,
@@ -70,6 +72,23 @@ struct Settlement {
     sent: u64,
     storage_ok: bool,
     write: LedgerWrite,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preflight {
+    fragment_source_ready: bool,
+    wire_window: u64,
+    generation: String,
+    quota: Policy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    policy_limit_bytes: u64,
+    grant: String,
+    profile_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -209,6 +228,23 @@ fn member(dir: &Directory, name: &str, limit: u64) -> io::Result<Vec<u8>> {
         })
 }
 
+fn policy(provider: &Directory, scope: &Scope, reserved: u64) -> io::Result<(Preflight, String)> {
+    let raw = member(provider, "mt013-quota-preflight.json", 8192)?;
+    let check: Preflight = serde_json::from_slice(&raw)?;
+    if !check.fragment_source_ready
+        || check.wire_window != reserved
+        || check.generation != scope.generation
+        || check.quota.grant != scope.grant
+        || check.quota.profile_sha256 != scope.profile_sha256
+        || check.quota.policy_limit_bytes < reserved
+    {
+        return Err(invalid(
+            "quota preflight differs from the original provider and read grant",
+        ));
+    }
+    Ok((check, sha256(&raw).to_string()))
+}
+
 fn review<'a>(
     provider: &Directory,
     transport: Option<&Directory>,
@@ -338,6 +374,14 @@ pub(crate) fn primary(
         let profile = hardware
             .child(role.name(), false)
             .map_err(io::Error::other)?;
+        let (preflight, pin) = policy(&profile, &expected.scope, expected.reserved_bytes)?;
+        if expected.preflight_sha256.as_deref() != Some(&pin)
+            || expected.policy_limit_bytes != preflight.quota.policy_limit_bytes
+        {
+            return Err(invalid(
+                "provider quota limit differs from the pinned preflight",
+            ));
+        }
         if !review(&profile, Some(evidence), expected)?.transcript_binding_verified {
             return Err(invalid("provider quota lacks a signed G/X binding"));
         }
@@ -372,6 +416,77 @@ pub(crate) fn primary(
     Ok(())
 }
 
+pub(crate) fn collect_primary(
+    evidence: &Directory,
+    anchors: &campaign_evidence::Anchors,
+    transcripts: &BTreeMap<Role, traffic_evidence::Transcript>,
+) -> io::Result<Vec<u8>> {
+    let prior = evidence
+        .read("quota.json", RECORD_LIMIT)
+        .map_err(io::Error::other)?;
+    let hardware = evidence
+        .child("quota-primary", false)
+        .map_err(io::Error::other)?;
+    let msi = hardware.child("msi", false).map_err(io::Error::other)?;
+    let coordinator = coordinator::collect_pins(&msi)?;
+    let providers = [Role::Rog, Role::Mac]
+        .into_iter()
+        .map(|role| {
+            let provider = hardware
+                .child(role.name(), false)
+                .map_err(io::Error::other)?;
+            let held: Reservation = serde_json::from_slice(&member(
+                &provider,
+                "mt013-quota-reserved.json",
+                RECORD_LIMIT,
+            )?)?;
+            let (preflight, pin) = policy(&provider, &held.scope, held.reserved)?;
+            let transcript = member(
+                evidence,
+                &format!("{}.ndjson", role.name()),
+                8 * 1024 * 1024,
+            )?;
+            Ok((
+                role,
+                Anchors {
+                    commit: anchors.scope.commit.clone(),
+                    tree: anchors.scope.tree.clone(),
+                    scope: held.scope,
+                    reserved_bytes: held.reserved,
+                    policy_limit_bytes: preflight.quota.policy_limit_bytes,
+                    transcript_sha256: Some(sha256(&transcript).to_string()),
+                    preflight_sha256: Some(pin),
+                },
+            ))
+        })
+        .collect::<io::Result<_>>()?;
+    let s21_outcome_sha256 = sha256(&member(&hardware, "s21-outcome.json", 8192)?).to_string();
+    let calibration = hardware
+        .child("calibration", false)
+        .map_err(io::Error::other)?;
+    let (calibration_anchors_sha256, samples) =
+        super::calibration::collect_campaign(&calibration, &anchors.scope)?;
+    let raw = serde_json::to_vec_pretty(&serde_json::json!({
+        "scope":anchors.scope,"samples":samples,"primary":CampaignPrimary {
+            calibration_anchors_sha256, coordinator, providers, s21_outcome_sha256,
+        }
+    }))?;
+    let documents = BTreeMap::from([("quota".into(), raw.clone())]);
+    primary(evidence, &documents, anchors, transcripts)?;
+    match prior {
+        Some(previous) if previous == raw => (),
+        Some(_) => {
+            return Err(invalid(
+                "quota document already exists with different evidence",
+            ));
+        }
+        None => evidence
+            .create("quota.json", &raw)
+            .map_err(io::Error::other)?,
+    }
+    Ok(raw)
+}
+
 pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (Some(profile), Some(pins)) = (args.next(), args.next()) else {
         return Err(invalid(
@@ -399,6 +514,34 @@ pub(crate) fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn provider_preflight_must_cover_the_same_grant_generation_and_bound() -> io::Result<()> {
+        let (_, _, anchors) = rows();
+        let anchors: Anchors = serde_json::from_value(anchors)?;
+        let home = tempfile::tempdir()?;
+        let dir = Directory::open(home.path()).map_err(io::Error::other)?;
+        let name = "mt013-quota-preflight.json";
+        let original = json!({"fragment_source_ready":true,"wire_window":100,"generation":"8",
+            "quota":{"policy_limit_bytes":200,"grant":anchors.scope.grant,"profile_sha256":anchors.scope.profile_sha256}});
+        let raw = serde_json::to_vec(&original)?;
+        dir.create(name, &raw).map_err(io::Error::other)?;
+        let (checked, pin) = policy(&dir, &anchors.scope, anchors.reserved_bytes)?;
+        assert_eq!(checked.quota.policy_limit_bytes, 200);
+        assert_eq!(pin, sha256(&raw).to_string());
+        for (key, changed) in [
+            ("generation", json!("9")),
+            ("wire_window", json!(99)),
+            ("fragment_source_ready", json!(false)),
+        ] {
+            let mut edited = original.clone();
+            edited[key] = changed;
+            dir.replace(name, &serde_json::to_vec(&edited)?)
+                .map_err(io::Error::other)?;
+            assert!(policy(&dir, &anchors.scope, anchors.reserved_bytes).is_err());
+        }
+        Ok(())
+    }
 
     fn rows() -> (Value, Value, Value) {
         let scope = json!({"role":"mac","run":"1".repeat(16),"generation":"8",
