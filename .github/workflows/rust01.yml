@@ -140,6 +140,7 @@ jobs:
       - name: MT01 laboratory feature contracts
         run: |
           set -o pipefail
+          (cd rust && cargo test --locked -p kvalah-protocol --example mt01_apk_archive) 2>&1 | tee "$RUST01_EVIDENCE/mt01-apk-archive.log"
           (cd rust && cargo clippy --locked --all-targets -p kvalah-desktop -p kvalah-memory-lab --features kvalah-desktop/memory-transfer-lab -- -D warnings) 2>&1 | tee "$RUST01_EVIDENCE/mt01-clippy.log"
           (cd rust && cargo test --locked -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-desktop.log"
           (cd rust && cargo build --locked --release -p kvalah-desktop --features memory-transfer-lab) 2>&1 | tee "$RUST01_EVIDENCE/mt01-release.log"

@@ -14,6 +14,15 @@ Use a fresh private pilot root. The owner keeps a separate evidence pack contain
 
 From rust/, run cargo +1.89.0 test -p kvalah-memory-lab --locked --release. The ignored private fixture test expects a new MT_TEST_DIR containing only a validated 3072-byte FP16 row. Never add the row to source control. Test the Windows path with cargo +1.89.0 test -p kvalah-desktop --features memory-transfer-lab --locked --release and run without that feature too. Use the pinned NDK and Android target for the ARM64 release build. android/build-apk.ps1 consumes a new operator-private directory and a pinned MSI public identity. Keep the generated enrollment file and local signing material private. Only install an explicitly approved QA APK. The user must check both pins and start each phone session locally.
 
+The APK build uses the Rust MT01 archive tool to assemble the unsigned APK
+and check the signed package against the staged byte digests. The Android SDK
+still performs alignment and signature verification. To review an existing
+private build directory offline, run the same Rust verifier.
+
+~~~text
+cargo +1.89.0 run --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example mt01_apk_archive -- verify <private-apk-build-dir>
+~~~
+
 For a protected short qualification, use the absolute Desktop executable and profile paths with
 `kvalah-desktop <profile> --memory-short-run --native-capture <desktop-sha256> <recipe-sha256> <route-sha256>`.
 The command uses the existing consent for that profile. It writes the native capture under the
