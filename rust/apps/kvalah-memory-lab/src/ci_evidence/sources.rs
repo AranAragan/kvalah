@@ -1,5 +1,5 @@
 //! Exact workflow bytes rooted in the already selected Git commit and tree.
-use super::invalid;
+use super::{LEGACY_JOB_DRAIN_COMMAND, RUST_JOB_DRAIN_COMMAND, invalid};
 use crate::{ci_topology, git_ancestry, hash, hex};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub struct WorkflowSource {
 pub struct Review {
     pub files: BTreeMap<String, WorkflowSource>,
     pub rust_shard: bool,
+    #[serde(skip)]
+    pub(super) rust_job_drain: bool,
 }
 
 fn decode(encoded: &str, limit: usize) -> io::Result<Vec<u8>> {
@@ -182,6 +184,7 @@ pub fn review(raw: &[u8], candidate: &str, tree: &str) -> io::Result<Review> {
     let rust_shard = ci
         .lines()
         .any(|line| line.contains("queued-rust-fusion-shard"));
+    let rust_job_drain = job_drain_rule(&sources[".github/workflows/rust01.yml"], rust_shard)?;
     if rust_shard {
         for (path, source) in sources {
             ci_topology::verify_workflow(
@@ -192,7 +195,31 @@ pub fn review(raw: &[u8], candidate: &str, tree: &str) -> io::Result<Review> {
             .map_err(|error| invalid(format!("{path}: {error}")))?;
         }
     }
-    Ok(Review { files, rust_shard })
+    Ok(Review {
+        files,
+        rust_shard,
+        rust_job_drain,
+    })
+}
+
+fn job_drain_rule(workflow: &str, required: bool) -> io::Result<bool> {
+    let count = |command| {
+        workflow
+            .lines()
+            .filter(|line| line.trim() == command)
+            .count()
+    };
+    match (
+        count(LEGACY_JOB_DRAIN_COMMAND),
+        count(RUST_JOB_DRAIN_COMMAND),
+    ) {
+        (0, 1) => Ok(true),
+        (1, 0) => Ok(false),
+        (0, 0) if !required => Ok(false),
+        _ => Err(invalid(
+            "CI Windows Job drain must use one registered check",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -241,10 +268,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn job_drain_rule_matches_native_and_preserves_historical_checkout() -> io::Result<()> {
+        assert!(job_drain_rule(RUST_JOB_DRAIN_COMMAND, true)?);
+        assert!(!job_drain_rule(LEGACY_JOB_DRAIN_COMMAND, true)?);
+        assert!(!job_drain_rule("", false)?);
+        let both = format!("{RUST_JOB_DRAIN_COMMAND}\n{LEGACY_JOB_DRAIN_COMMAND}");
+        assert!(job_drain_rule(&both, true).is_err());
+        assert!(job_drain_rule("", true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn workflow_proof_rejects_replaced_blobs_trees_and_file_inventory() -> io::Result<()> {
         let (raw, commit, tree) = fixture()?;
         let accepted = review(&raw, &commit, &tree)?;
         assert!(accepted.rust_shard);
+        assert!(accepted.rust_job_drain);
         assert_eq!(accepted.files.len(), FILES.len());
         assert!(review(&raw, &"a".repeat(40), &tree).is_err());
         assert!(review(&raw, &commit, &"a".repeat(40)).is_err());

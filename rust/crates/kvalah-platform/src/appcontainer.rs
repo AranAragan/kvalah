@@ -107,6 +107,53 @@ fn denied(stage: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, stage)
 }
 
+fn own_job(
+    accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+) -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
+    if accounting.TotalProcesses != 1 || accounting.ActiveProcesses > 1 {
+        return Err(denied("unexpected AppContainer Job membership"));
+    }
+    Ok(accounting)
+}
+
+fn job_drain_deadline() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "AppContainer Job drain deadline")
+}
+
+fn wait_for_own_job_exit(
+    deadline: Instant,
+    mut accounting: impl FnMut() -> io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>,
+    mut root_exited: impl FnMut() -> io::Result<bool>,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<Drained> {
+    let mut rechecks = 0;
+    loop {
+        if now() > deadline {
+            return Err(job_drain_deadline());
+        }
+        let info = own_job(accounting()?)?;
+        if now() > deadline {
+            return Err(job_drain_deadline());
+        }
+        let complete = info.ActiveProcesses == 0 && root_exited()?;
+        let remaining = deadline
+            .checked_duration_since(now())
+            .ok_or_else(job_drain_deadline)?;
+        if complete {
+            return Ok(Drained {
+                members: info.TotalProcesses,
+                rechecks,
+            });
+        }
+        if remaining.is_zero() {
+            return Err(job_drain_deadline());
+        }
+        rechecks += 1;
+        wait(Duration::from_millis(10).min(remaining));
+    }
+}
+
 fn os_failure(stage: &'static str) -> io::Error {
     let cause = io::Error::last_os_error();
     io::Error::new(cause.kind(), format!("{stage}: {cause}"))
@@ -623,7 +670,7 @@ impl Process {
                 },
                 "inspect AppContainer child process policy",
             )?;
-            if policy & 1 == 0 || child.accounting()?.ActiveProcesses != 1 {
+            if policy & 1 == 0 || own_job(child.accounting()?)?.ActiveProcesses != 1 {
                 return Err(denied(
                     "AppContainer process policy or initial Job membership",
                 ));
@@ -712,33 +759,17 @@ impl Process {
             },
             "inspect AppContainer Job membership",
         )?;
-        if info.TotalProcesses != 1 || info.ActiveProcesses > 1 {
-            return Err(denied("unexpected AppContainer Job membership"));
-        }
         Ok(info)
     }
 
     pub fn drain(&self, deadline: Instant) -> io::Result<Drained> {
-        let mut rechecks = 0;
-        loop {
-            if Instant::now() > deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "AppContainer Job drain deadline",
-                ));
-            }
-            let info = self.accounting()?;
-            if info.ActiveProcesses == 0 && self.try_wait()?.is_some() {
-                return Ok(Drained {
-                    members: info.TotalProcesses,
-                    rechecks,
-                });
-            }
-            rechecks += 1;
-            std::thread::sleep(
-                Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
-            );
-        }
+        wait_for_own_job_exit(
+            deadline,
+            || self.accounting(),
+            || Ok(self.try_wait()?.is_some()),
+            Instant::now,
+            std::thread::sleep,
+        )
     }
 
     pub fn terminate(&self, deadline: Instant) -> io::Result<Drained> {
@@ -757,6 +788,76 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job_counts(total: u32, active: u32) -> JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+            TotalProcesses: total,
+            ActiveProcesses: active,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn job_drain_waits_for_empty_membership_and_signalled_root() -> io::Result<()> {
+        let start = Instant::now();
+        let mut counts = [job_counts(1, 1), job_counts(1, 0), job_counts(1, 0)].into_iter();
+        let mut signalled = [false, true].into_iter();
+        let mut waits = 0;
+        let done = wait_for_own_job_exit(
+            start + Duration::from_millis(50),
+            || Ok(counts.next().unwrap()),
+            || Ok(signalled.next().unwrap()),
+            || start,
+            |_| waits += 1,
+        )?;
+        assert_eq!((done.members, done.rechecks, waits), (1, 2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn job_drain_rejects_completion_after_the_original_deadline() {
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(20);
+        let late = deadline + Duration::from_millis(1);
+        for delayed_accounting in [true, false] {
+            let clock = Cell::new(start);
+            let result = wait_for_own_job_exit(
+                deadline,
+                || {
+                    if delayed_accounting {
+                        clock.set(late);
+                    }
+                    Ok(job_counts(1, 0))
+                },
+                || {
+                    if !delayed_accounting {
+                        clock.set(late);
+                    }
+                    Ok(true)
+                },
+                || clock.get(),
+                |_| panic!("late observation cannot retry"),
+            );
+            assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::TimedOut));
+        }
+    }
+
+    #[test]
+    fn job_drain_rejects_foreign_members_before_polling_the_root() {
+        let start = Instant::now();
+        for info in [job_counts(2, 1), job_counts(1, 2), job_counts(0, 0)] {
+            let result = wait_for_own_job_exit(
+                start + Duration::from_millis(50),
+                || Ok(info),
+                || panic!("the root cannot confirm another Job roster"),
+                || start,
+                |_| panic!("a changed roster cannot retry"),
+            );
+            assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied));
+        }
+    }
 
     #[test]
     fn windows_arguments_keep_empty_values_quotes_and_trailing_slashes() -> io::Result<()> {

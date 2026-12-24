@@ -815,9 +815,10 @@ pub(crate) fn primary_ci(
     let workflow_sources = evidence
         .read(ci_evidence::sources::MEMBER, DOCUMENT_LIMIT)
         .map_err(io::Error::other)?;
-    ci_evidence::verify_sources(&report, &anchors, workflow_sources.as_deref())?;
+    let workflows = ci_evidence::verify_sources(&report, &anchors, workflow_sources.as_deref())?;
     let logs = evidence.child("ci-logs", false).map_err(io::Error::other)?;
-    let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+    let verified =
+        ci_evidence::verify_job_logs(&report, workflows.as_ref(), |id| hosted_log(&logs, id))?;
     let pins = anchors.artifact_inventories.as_deref().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1180,7 +1181,9 @@ pub(crate) fn hosted_ci_cli(mut args: impl Iterator<Item = OsString>) -> io::Res
     let workflow_review = ci_evidence::verify_sources(&report, &anchors, workflow.as_deref())?;
     if let Some(logs) = logs {
         let logs = Directory::open(Path::new(&logs)).map_err(io::Error::other)?;
-        let verified = ci_evidence::verify_job_logs(&report, |id| hosted_log(&logs, id))?;
+        let verified = ci_evidence::verify_job_logs(&report, workflow_review.as_ref(), |id| {
+            hosted_log(&logs, id)
+        })?;
         let mut output = serde_json::json!({
             "audit": report, "job_logs_verified": verified.jobs_verified, "log_checks": verified
         });

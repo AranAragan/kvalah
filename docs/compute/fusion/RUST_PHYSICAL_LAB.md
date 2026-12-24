@@ -486,6 +486,16 @@ interruption, and any completed body. The receiver supervisor checks the
 event order and its QPC bounds. These counts measure application bytes.
 TLS traffic remains in the transport ledger.
 
+The Windows `MT01 laboratory feature contracts` step collects
+`mt01-fragment-job-drain.log` from the Rust tests for an empty Job and
+signalled root, an observation later than the original deadline, and
+unexpected membership. These cases correspond to the historical
+`test_launch_fragment.py` checks and exercise the same drain routine
+as the protected receiver. The offline CI verifier reads the command from
+the candidate's Git workflow object and requires all three outcomes in the
+Windows job log. The historical workflow and log remain verifiable against
+their exact checkout.
+
 Native capture anchors may include `owner_stages` with
 `terminal_sha256`, `quiescent_sha256`, `settled_sha256` and
 `release_sha256`. Provide the digests of the corresponding original

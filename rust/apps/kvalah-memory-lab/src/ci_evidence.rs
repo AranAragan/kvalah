@@ -17,6 +17,14 @@ use std::{
 const COMPUTE_CPU: &str = "Compute CPU integration";
 const FUSION_SHARD_LEGACY: &str =
     "Run node scripts/fusion-shard-smoke.mjs fusion-shard-smoke.json small";
+const WINDOWS_NATIVE: &str = "Native x86_64-pc-windows-msvc";
+const RUST_JOB_DRAIN_COMMAND: &str = r#"(cd rust && cargo test --locked -p kvalah-platform --lib appcontainer::tests::job_drain_) 2>&1 | tee "$RUST01_EVIDENCE/mt01-fragment-job-drain.log""#;
+const LEGACY_JOB_DRAIN_COMMAND: &str = r#"python -I -B scripts/lab/memory-transfer/test_launch_fragment.py 2>&1 | tee "$RUST01_EVIDENCE/mt01-fragment-job-drain.log""#;
+const JOB_DRAIN_CASES: [&str; 3] = [
+    "job_drain_waits_for_empty_membership_and_signalled_root",
+    "job_drain_rejects_completion_after_the_original_deadline",
+    "job_drain_rejects_foreign_members_before_polling_the_root",
+];
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -649,10 +657,70 @@ fn verify_fusion_shard_log(text: &str, native: bool, commit: &str, tree: &str) -
     Ok(())
 }
 
+fn verify_job_drain_log(text: &str) -> io::Result<()> {
+    let messages = || {
+        text.lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, message)| message))
+            .map(|message| {
+                let message = message.strip_prefix("\x1b[36;1m").unwrap_or(message);
+                message.strip_suffix("\x1b[0m").unwrap_or(message).trim()
+            })
+    };
+    if messages()
+        .filter(|line| *line == RUST_JOB_DRAIN_COMMAND)
+        .count()
+        != 1
+    {
+        return Err(invalid(
+            "native Windows Job drain invocation missing or repeated",
+        ));
+    }
+    let mut tests = messages()
+        .skip_while(|line| *line != RUST_JOB_DRAIN_COMMAND)
+        .skip(1)
+        .take_while(|line| !line.starts_with("##[group]Run "))
+        .skip_while(|line| {
+            !(line.starts_with("Running unittests") && line.contains("kvalah_platform-"))
+        });
+    if tests.next().is_none() {
+        return Err(invalid("native Windows Job drain test harness did not run"));
+    }
+    let mut passed = BTreeSet::new();
+    let mut confirmed = false;
+    for line in tests {
+        if let Some((case, result)) = line
+            .strip_prefix("test appcontainer::tests::")
+            .and_then(|test| test.split_once(" ... "))
+            && JOB_DRAIN_CASES.contains(&case)
+        {
+            if result != "ok" || confirmed || !passed.insert(case) {
+                return Err(invalid(
+                    "native Windows Job drain test failed, repeated or out of order",
+                ));
+            }
+            continue;
+        }
+        if line.starts_with("test result:") {
+            if confirmed
+                || passed.len() != JOB_DRAIN_CASES.len()
+                || !line.starts_with("test result: ok. 3 passed; 0 failed; 0 ignored;")
+            {
+                return Err(invalid("native Windows Job drain tests did not all pass"));
+            }
+            confirmed = true;
+        }
+    }
+    if !confirmed {
+        return Err(invalid("native Windows Job drain test result missing"));
+    }
+    Ok(())
+}
+
 /// Replays the relevant portions of the original job logs for jobs that can
 /// be credited. The operator and independent checkout inventories must also agree.
 pub fn verify_job_logs(
     audit: &Audit,
+    workflows: Option<&sources::Review>,
     mut read_log: impl FnMut(u64) -> io::Result<Vec<u8>>,
 ) -> io::Result<LogChecks> {
     let mut checked = LogChecks {
@@ -689,6 +757,12 @@ pub fn verify_job_logs(
             ));
         }
         let uploads = logged_uploads(&text)?;
+        if job.workflow == ".github/workflows/rust01.yml"
+            && job.name == WINDOWS_NATIVE
+            && workflows.is_some_and(|workflow| workflow.rust_job_drain)
+        {
+            verify_job_drain_log(&text)?;
+        }
         if job.name == COMPUTE_CPU {
             let native = job.fusion_shard_step.is_some();
             verify_fusion_shard_log(&text, native, &audit.commit, &audit.tree)?;
@@ -820,8 +894,8 @@ pub fn stage_document(
     }
     let audited = audit(ledger, checkouts, primary)?;
     require_all_jobs(&audited)?;
-    verify_sources(&audited, primary, workflow_sources)?;
-    let logs = verify_job_logs(&audited, read_log)?;
+    let workflows = verify_sources(&audited, primary, workflow_sources)?;
+    let logs = verify_job_logs(&audited, workflows.as_ref(), read_log)?;
     if let Some(pins) = &primary.artifact_inventories {
         artifacts::verify(&audited, &logs, pins, read_artifacts)?;
     }
@@ -883,6 +957,38 @@ mod tests {
         )
     }
 
+    fn job_drain_log() -> String {
+        let mut log = format!(
+            "0 \x1b[36;1m  {RUST_JOB_DRAIN_COMMAND}\x1b[0m\n0 test result: ok. 2 passed; 0 failed; 0 ignored;\n0      Running unittests src\\lib.rs (target\\debug\\deps\\kvalah_platform-fixture.exe)\n"
+        );
+        for case in JOB_DRAIN_CASES {
+            log.push_str(&format!("0 test appcontainer::tests::{case} ... ok\n"));
+        }
+        log.push_str("0 test result: ok. 3 passed; 0 failed; 0 ignored; 18 filtered out\n");
+        log
+    }
+
+    #[test]
+    fn native_job_drain_checks_each_case_in_the_anchored_workflow_step() -> io::Result<()> {
+        let log = job_drain_log();
+        verify_job_drain_log(&log)?;
+        let first = format!(
+            "0 test appcontainer::tests::{} ... ok\n",
+            JOB_DRAIN_CASES[0]
+        );
+        for invalid in [
+            log.replace(RUST_JOB_DRAIN_COMMAND, LEGACY_JOB_DRAIN_COMMAND),
+            log.replace(&first, ""),
+            log.replace(&first, &format!("{first}{first}")),
+            log.replace(&first, &format!("0 ##[group]Run a different step\n{first}")),
+            log.replace("3 passed", "0 passed"),
+            log.replace(&first, &first.replace("... ok", "... FAILED")),
+        ] {
+            assert!(verify_job_drain_log(&invalid).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_fusion_shard_needs_a_single_scoped_invocation_and_exact_output() -> io::Result<()> {
         let commit = "a".repeat(40);
@@ -942,6 +1048,9 @@ mod tests {
             let run_id = *run_ids.entry(workflow).or_insert(100 + id);
             let uploaded = api.entry(run_id).or_default();
             let mut log = format!("[command] git log -1 --format=%H\n{}\n", scope.commit);
+            if native_shard && name == WINDOWS_NATIVE {
+                log.push_str(&job_drain_log());
+            }
             let mut steps = vec![Step {
                 name: "Run actions/checkout@fixture".into(),
                 status: "completed".into(),
@@ -1076,7 +1185,8 @@ mod tests {
             assert!(verify_sources(&audited, &anchors, Some(&foreign)).is_err());
         }
         require_complete(&audited, &document["jobs"])?;
-        let checked_logs = verify_job_logs(&audited, read)?;
+        let checked_workflows = verify_sources(&audited, &anchors, workflow_sources.as_deref())?;
+        let checked_logs = verify_job_logs(&audited, checked_workflows.as_ref(), read)?;
         let run_pins = anchors.artifact_inventories.as_deref().unwrap();
         let checked_artifacts = artifacts::verify(&audited, &checked_logs, run_pins, read_api)?;
         assert_eq!(checked_artifacts.uploads_verified, artifact_id - 1);
@@ -1190,14 +1300,14 @@ mod tests {
             }],
         };
         let mut seen = BTreeSet::new();
-        let checked = verify_job_logs(&audit, |id| {
+        let checked = verify_job_logs(&audit, None, |id| {
             seen.insert(id);
             Ok(evidence.clone())
         })?;
         assert_eq!(checked.jobs_verified, 1);
         assert_eq!(seen, BTreeSet::from([5, 8]));
         assert!(
-            verify_job_logs(&audit, |id| {
+            verify_job_logs(&audit, None, |id| {
                 Ok(if id == 5 {
                     Vec::new()
                 } else {
