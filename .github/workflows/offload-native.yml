@@ -66,7 +66,7 @@ jobs:
           topology="$RUNNER_TEMP/kvalah-offload-topology"
           if [ "$RUNNER_OS" = Windows ]; then topology="$topology.exe"; fi
           rustc +1.100.1 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$topology"
-          "$topology" queued-rust-fusion-shard "$GITHUB_WORKSPACE"
+          "$topology" queued-rust-quality-fixtures "$GITHUB_WORKSPACE"
           npm ci --prefix offload --ignore-scripts --no-audit --no-fund
           python -m pip install --only-binary=:all: -r rust/tests/offload/requirements.txt
       - name: Format, Clippy and native tests

@@ -137,6 +137,8 @@ jobs:
             --skip fragment::receiver::prepare_offline_broker_witnesses \
             --skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \
             --skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \
+            --skip archived_quality::tests::archived_trials_and_bias_controls_replay_without_the_model \
+            --skip memory_evidence::quality::tests::archived_qualification_stages_quality_and_rejects_relabelled_controls \
             --skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log"
           (cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log"
       - name: MT01 laboratory feature contracts

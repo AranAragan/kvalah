@@ -28,6 +28,7 @@ fn main() -> io::Result<()> {
             ci_topology::QueuePolicy::QueuedRustNativeBuildEvidence
         }
         Some("queued-rust-fusion-shard") => ci_topology::QueuePolicy::QueuedRustFusionShard,
+        Some("queued-rust-quality-fixtures") => ci_topology::QueuePolicy::QueuedRustQualityFixtures,
         _ => return Err(io::Error::other("unrecognized topology policy")),
     };
     let counts = ci_topology::verify(Path::new(root), policy)?;

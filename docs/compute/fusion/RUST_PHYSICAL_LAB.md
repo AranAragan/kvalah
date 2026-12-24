@@ -440,6 +440,13 @@ and one result for the registered fixture. The CPU evidence archive includes
 the reducer and stream reports. Historical logs retain the original Node
 step and its original upload receipt. A log that claims both reducer paths
 cannot support either.
+The `queued-rust-quality-fixtures` policy keeps the same 19 Hosted checks.
+The public workspace test step excludes the two archived quality replays
+by their full test names. Run them separately with the original sealed
+materials in `MT013_ARCHIVED_QUALITY` and `MT013_ARCHIVED_QUALITY_STAGE`.
+Keep the results tied to the build used for the replay. Offline verification
+of earlier workflow blobs uses the policy recorded in those blobs.
+
 Capture the four workflow blobs for the candidate before collecting the
 short-lived device observations. The native proof follows the commit's root
 tree to `.github/workflows`, then recomputes every blob ID and SHA-256.

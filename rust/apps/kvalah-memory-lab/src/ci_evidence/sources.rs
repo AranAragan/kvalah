@@ -241,18 +241,25 @@ pub fn review(raw: &[u8], candidate: &str, tree: &str) -> io::Result<Review> {
         sources.insert(path, String::from_utf8(bytes).map_err(io::Error::other)?);
     }
     let ci = &sources[".github/workflows/ci.yml"];
-    let rust_shard = ci
+    let topology = if ci
         .lines()
-        .any(|line| line.contains("queued-rust-fusion-shard"));
+        .any(|line| line.contains("queued-rust-quality-fixtures"))
+    {
+        Some(ci_topology::QueuePolicy::QueuedRustQualityFixtures)
+    } else if ci
+        .lines()
+        .any(|line| line.contains("queued-rust-fusion-shard"))
+    {
+        Some(ci_topology::QueuePolicy::QueuedRustFusionShard)
+    } else {
+        None
+    };
+    let rust_shard = topology.is_some();
     let rust_job_drain = job_drain_rule(&sources[".github/workflows/rust01.yml"], rust_shard)?;
-    if rust_shard {
+    if let Some(policy) = topology {
         for (path, source) in sources {
-            ci_topology::verify_workflow(
-                &path,
-                &source,
-                ci_topology::QueuePolicy::QueuedRustFusionShard,
-            )
-            .map_err(|error| invalid(format!("{path}: {error}")))?;
+            ci_topology::verify_workflow(&path, &source, policy)
+                .map_err(|error| invalid(format!("{path}: {error}")))?;
         }
     }
     Ok(Review {

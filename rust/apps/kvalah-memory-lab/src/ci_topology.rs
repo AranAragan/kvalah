@@ -27,6 +27,7 @@ pub enum QueuePolicy {
     QueuedRustNativeRuntime,
     QueuedRustNativeBuildEvidence,
     QueuedRustFusionShard,
+    QueuedRustQualityFixtures,
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +472,10 @@ const CI_TOPOLOGY_BUILD: &str = r#""$RUNNER_TEMP/kvalah-workflow-topology" queue
 const OFFLOAD_TOPOLOGY_SHARD: &str = r#""$topology" queued-rust-fusion-shard "$GITHUB_WORKSPACE""#;
 const CI_TOPOLOGY_SHARD: &str =
     r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-fusion-shard "$GITHUB_WORKSPACE""#;
+const OFFLOAD_TOPOLOGY_QUALITY: &str =
+    r#""$topology" queued-rust-quality-fixtures "$GITHUB_WORKSPACE""#;
+const CI_TOPOLOGY_QUALITY: &str =
+    r#""$RUNNER_TEMP/kvalah-workflow-topology" queued-rust-quality-fixtures "$GITHUB_WORKSPACE""#;
 pub(crate) const FUSION_SHARD_NATIVE: &str = "Native Fusion shard smoke";
 pub(crate) const FUSION_SHARD_COMMAND: &str =
     r#"env PATH= "$CARGO_TARGET_DIR/release/examples/shard_smoke" fusion-shard-smoke.json small"#;
@@ -480,6 +485,9 @@ const NATIVE_BUILD_EVIDENCE: &str =
 const NATIVE_RUNTIME_TEST: &str = "cargo +1.100.1 test --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime";
 const NATIVE_RUNTIME_RUN: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-protocol --example verify_native_runtime -- \";
 const NATIVE_PRIVATE_UI_SCORE: &str = r"--skip short_campaign::tests::registered_ui_score_review_requires_every_scoped_page_and_exact_score \";
+const NATIVE_PRIVATE_QUALITY: &str =
+    r"--skip archived_quality::tests::archived_trials_and_bias_controls_replay_without_the_model \";
+const NATIVE_PRIVATE_QUALITY_STAGE: &str = r"--skip memory_evidence::quality::tests::archived_qualification_stages_quality_and_rejects_relabelled_controls \";
 const OFFLOAD_ROUTING_CAPTURE: &str = r#"python -X utf8 -B rust/tests/offload/verify_auto.py "$binary" "$evidence/auto.json" "$OFFLOAD_SHA" --capture-only"#;
 const OFFLOAD_ROUTING_REVIEW: &str = r"cargo +1.100.1 run --quiet --locked --manifest-path rust/Cargo.toml -p kvalah-memory-lab --example check_offload_routing -- \";
 const OFFLOAD_ROUTING_EVIDENCE: &str = r#""$evidence/auto.json" "$OFFLOAD_SHA" --binary "$binary" > "$evidence/auto-rust-review.json""#;
@@ -495,7 +503,9 @@ fn check_offload_proof(lines: &[&str], policy: QueuePolicy) -> io::Result<()> {
     )?;
     let install = required_script(lines, "Install test oracle and pinned tools")?;
     let contracts = required_script(lines, "Native Desktop Offload contracts and shared IPC")?;
-    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustFusionShard {
+    let (topology, accounting) = if policy >= QueuePolicy::QueuedRustQualityFixtures {
+        (OFFLOAD_TOPOLOGY_QUALITY, OFFLOAD_PAIRED_RUST)
+    } else if policy >= QueuePolicy::QueuedRustFusionShard {
         (OFFLOAD_TOPOLOGY_SHARD, OFFLOAD_PAIRED_RUST)
     } else if policy >= QueuePolicy::QueuedRustNativeBuildEvidence {
         (OFFLOAD_TOPOLOGY_BUILD, OFFLOAD_PAIRED_RUST)
@@ -767,24 +777,30 @@ fn check_native_runtime(body: &[&str]) -> io::Result<()> {
     )
 }
 
-fn check_native_workspace_tests(body: &[&str]) -> io::Result<()> {
+fn check_native_workspace_tests(body: &[&str], policy: QueuePolicy) -> io::Result<()> {
     let test = required_script(body, "Locked Rust workspace tests")?;
+    let mut required = vec![
+        r"(cd rust && cargo test --workspace --locked -- --include-ignored \",
+        r"--skip tests::real_fragment_retry_and_corruption \",
+        r"--skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \",
+        r"--skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \",
+        r"--skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \",
+        NATIVE_PRIVATE_UI_SCORE,
+        r"--skip fragment::receiver::prepare_offline_broker_witnesses \",
+        r"--skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \",
+        r"--skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \",
+    ];
+    if policy >= QueuePolicy::QueuedRustQualityFixtures {
+        required.extend([NATIVE_PRIVATE_QUALITY, NATIVE_PRIVATE_QUALITY_STAGE]);
+    }
+    required.extend([
+        r#"--skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log""#,
+        r#"(cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log""#,
+    ]);
     require(
         test.into_iter()
             .filter(|line| !line.starts_with('#'))
-            .eq([
-                r"(cd rust && cargo test --workspace --locked -- --include-ignored \",
-                r"--skip tests::real_fragment_retry_and_corruption \",
-                r"--skip campaign::tests::frozen_campaign_uses_only_bound_misses_and_signed_read_references \",
-                r"--skip campaign::tests::qualification_uses_the_original_peer_reads_in_frozen_page_order \",
-                r"--skip short_campaign::tests::registered_ui_pages_bind_in_frozen_order \",
-                NATIVE_PRIVATE_UI_SCORE,
-                r"--skip fragment::receiver::prepare_offline_broker_witnesses \",
-                r"--skip http::compute::physical::pair::short::native_broker_replays_archived_short_readings \",
-                r"--skip http::compute::physical::pair::short::cuda::tests::native_cuda_mailbox_observes_owned_process_io_and_terminal \",
-                r#"--skip traffic_evidence::tests::archived_fragments_reach_the_application_boundary_under_test_only_frames) 2>&1 | tee "$RUST01_EVIDENCE/rust-tests.log""#,
-                r#"(cd rust && cargo test -p kvalah-core -p kvalah-protocol -p kvalah-ctl --locked) 2>&1 | tee "$RUST01_EVIDENCE/original-tests.log""#,
-            ]),
+            .eq(required),
         "Native CI workspace tests must run the public cases and exclude only closed fixtures",
     )
 }
@@ -803,7 +819,9 @@ fn check_migrated_acceptance_entrypoints(
                 == [
                     "rustup toolchain install 1.89.0 --profile minimal --no-self-update",
                     r#"rustc +1.89.0 --edition=2024 -D warnings rust/tests/offload/check_workflow_topology.rs -o "$RUNNER_TEMP/kvalah-workflow-topology""#,
-                    if policy >= QueuePolicy::QueuedRustFusionShard {
+                    if policy >= QueuePolicy::QueuedRustQualityFixtures {
+                        CI_TOPOLOGY_QUALITY
+                    } else if policy >= QueuePolicy::QueuedRustFusionShard {
                         CI_TOPOLOGY_SHARD
                     } else if build_evidence {
                         CI_TOPOLOGY_BUILD
@@ -864,7 +882,7 @@ fn check_migrated_acceptance_entrypoints(
         (NATIVE, "native") => {
             if native_runtime {
                 check_native_runtime(body)?;
-                check_native_workspace_tests(body)?;
+                check_native_workspace_tests(body, policy)?;
             }
             if build_evidence {
                 let archive = required_script(body, "Preserve the tested native Desktop build")?;
@@ -1212,7 +1230,7 @@ mod tests {
     #[test]
     fn offload_requires_the_same_triggers_primary_steps_and_native_verdict() -> io::Result<()> {
         let accounting =
-            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_SHARD, OFFLOAD_TOPOLOGY_ACCOUNTING);
+            OFFLOAD_SOURCE.replace(OFFLOAD_TOPOLOGY_QUALITY, OFFLOAD_TOPOLOGY_ACCOUNTING);
         let legacy = accounting
             .replace(OFFLOAD_PAIRED_RUST, OFFLOAD_PAIRED_PYTHON)
             .replace(OFFLOAD_TOPOLOGY_ACCOUNTING, OFFLOAD_TOPOLOGY_LEGACY);
@@ -1247,7 +1265,8 @@ mod tests {
         ] {
             assert_ne!(OFFLOAD_SOURCE, weakened);
             assert!(
-                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustFusionShard).is_err()
+                verify_workflow(OFFLOAD, &weakened, QueuePolicy::QueuedRustQualityFixtures)
+                    .is_err()
             );
         }
         Ok(())
@@ -1260,7 +1279,7 @@ mod tests {
         let native = NATIVE_SOURCE.replace("\r\n", "\n");
         let workspace = include_str!("../../../../.github/workflows/workspace-cutover.yml")
             .replace("\r\n", "\n");
-        let policy = QueuePolicy::QueuedRustFusionShard;
+        let policy = QueuePolicy::QueuedRustQualityFixtures;
         for (file, source, count) in [
             (CI, &ci, 6),
             (NATIVE, &native, 7),
@@ -1269,8 +1288,26 @@ mod tests {
         ] {
             assert_eq!(verify_workflow(file, source, policy)?, count);
         }
+        let historical_native = native
+            .replace(
+                NATIVE_PRIVATE_QUALITY,
+                "# Closed quality controls added later.",
+            )
+            .replace(
+                NATIVE_PRIVATE_QUALITY_STAGE,
+                "# Closed qualification added later.",
+            );
+        assert_eq!(
+            verify_workflow(
+                NATIVE,
+                &historical_native,
+                QueuePolicy::QueuedRustFusionShard
+            )?,
+            7
+        );
+        assert!(verify_workflow(NATIVE, &historical_native, policy).is_err());
         for (file, changed) in [
-            (CI, ci.replace(CI_TOPOLOGY_SHARD, CI_TOPOLOGY_BUILD)),
+            (CI, ci.replace(CI_TOPOLOGY_QUALITY, CI_TOPOLOGY_SHARD)),
             (CI, ci.replace(FUSION_SHARD_COMMAND, "true")),
             (CI, ci.replace(FUSION_SHARD_BUILD, "true")),
             (CI, ci.replace("            fusion-shard-smoke.json\n", "")),
@@ -1287,7 +1324,7 @@ mod tests {
             ),
             (
                 OFFLOAD,
-                offload.replace(OFFLOAD_TOPOLOGY_SHARD, OFFLOAD_TOPOLOGY_BUILD),
+                offload.replace(OFFLOAD_TOPOLOGY_QUALITY, OFFLOAD_TOPOLOGY_SHARD),
             ),
             (OFFLOAD, offload.replace(OFFLOAD_ROUTING_REVIEW, "true")),
             (
@@ -1322,6 +1359,17 @@ mod tests {
             (
                 NATIVE,
                 native.replace(NATIVE_PRIVATE_UI_SCORE, "# omitted private fixture split"),
+            ),
+            (
+                NATIVE,
+                native.replace(NATIVE_PRIVATE_QUALITY, "# omitted closed quality split"),
+            ),
+            (
+                NATIVE,
+                native.replace(
+                    NATIVE_PRIVATE_QUALITY_STAGE,
+                    r"--skip memory_evidence::quality \",
+                ),
             ),
             (
                 NATIVE,
