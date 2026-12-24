@@ -486,6 +486,8 @@ async fn main() -> io::Result<()> {
                     | "--memory-short-preflight"
                     | "--memory-short-observe"
                     | "--memory-short-result"
+                    | "--memory-short-phone-status"
+                    | "--memory-short-phone-qualify"
                     | "--memory-short-ui-stop-observe"
                     | "--memory-ui-qualification-consent"
                     | "--memory-ui-qualification-run"

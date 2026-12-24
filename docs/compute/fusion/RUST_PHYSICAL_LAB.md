@@ -585,6 +585,19 @@ anchors the verifier checks the separately signed transport receipt. A
 missing settlement stays unresolved, and a committed charge with an unknown
 meter retains its full reservation.
 
+On the registered cache qualification profile, use
+`kvalah-desktop <profile> --memory-short-phone-status` to inspect the visible,
+unlocked enrolled S21. After local consent is armed, use
+`kvalah-desktop <profile> --memory-short-phone-qualify` to submit the one
+cache qualification. Desktop checks the accepted `[0]` predecessor, remaining
+quota, Governor, isolation and Android images before writing the durable
+submission marker. Use the status command to confirm the listener for that
+run before starting the existing protected `[1,2,3]` operation. If the command
+response is lost, use status on the same profile. A terminal response saves
+the original Android bytes as `mt013-s21-outcome-<generation>.json` and
+checks the wire signature against the pinned grant. Keep this recording with
+the corresponding transport and quota evidence.
+
 The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with

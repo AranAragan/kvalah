@@ -327,15 +327,18 @@ impl Admission {
         phone::refresh_observation(authority, phone, &recipe.packet.protocol, session)
     }
 
-    pub(super) fn ui_phone_status(
+    pub(super) fn phone_status(
         &self,
         authority: &Directory,
         recipe: &Spec,
         session: &lab::Session,
     ) -> io::Result<kvalah_memory_lab::android_control::Status> {
         ensure(
-            self.plan.selection == Selection::ScoreUiQualificationV1,
-            "UI phone status requires the registered qualification",
+            matches!(
+                self.plan.selection,
+                Selection::ScoreUiQualificationV1 | Selection::ScoreShortCacheV1
+            ),
+            "phone status needs a registered short qualification",
         )?;
         phone::qualification_status(
             authority,
@@ -343,6 +346,38 @@ impl Admission {
             &recipe.packet.protocol,
             session,
         )
+    }
+
+    pub(super) fn qualify_cache_phone(
+        &self,
+        authority: &Directory,
+        recipe: &Spec,
+        session: &lab::Session,
+        before_submit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        ensure(
+            self.plan.selection == Selection::ScoreShortCacheV1,
+            "S21 cache start needs the registered [1,2,3] qualification",
+        )?;
+        phone::qualify_cache(
+            authority,
+            self.route.peers.get(&Role::S21).ok_or_else(invalid)?,
+            &recipe.packet.protocol,
+            session,
+            before_submit,
+        )
+    }
+
+    pub(super) fn phone_wire_anchors(
+        &self,
+    ) -> io::Result<kvalah_memory_lab::android_wire::Expected> {
+        let peer = self.route.peers.get(&Role::S21).ok_or_else(invalid)?;
+        Ok(kvalah_memory_lab::android_wire::Expected {
+            run: peer.fragment.run().into(),
+            pin: peer.peer.clone(),
+            subject: peer.fragment.subject()?,
+            reservation: self.peer_reservations()?[&Role::S21],
+        })
     }
 
     pub(super) fn campaign_proof(&self) -> io::Result<Value> {

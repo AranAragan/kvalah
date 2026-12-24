@@ -293,10 +293,15 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 | "--memory-short-preflight"
                 | "--memory-short-observe"
                 | "--memory-short-result"
+                | "--memory-short-phone-status"
+                | "--memory-short-phone-qualify"
                 | "--memory-short-ui-stop-observe"
         )
     );
     let short_mode = matches!(plan.packet.mode.as_str(), SHORT | SHORT_FOUR | SHORT_CACHE);
+    let cache_phone_start = mode == "--memory-short-phone-qualify";
+    let cache_phone_status = mode == "--memory-short-phone-status";
+    check(!(cache_phone_start || cache_phone_status) || plan.packet.mode == SHORT_CACHE)?;
     let ui_mode = plan.packet.mode == UI;
     let ui_command = matches!(
         mode.to_str(),
@@ -700,13 +705,33 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             claim,
         );
     }
-    if mode == "--memory-ui-qualification-phone-status" {
+    if cache_phone_status || mode == "--memory-ui-qualification-phone-status" {
         let admission = short::prepare(path, &d, &plan)?;
-        let status = admission.ui_phone_status(&root, &plan, &session)?;
+        let status = admission.phone_status(&root, &plan, &session)?;
+        let _transition = transition_lock(&d)?;
         let current = lab::check(path, &pinning, &scope, false)?;
         check(current.generation == session.generation && current.receipt == session.receipt)?;
-        serde_json::to_writer(io::stdout().lock(), &status)?;
-        println!();
+        let mut output = serde_json::to_value(&status)?;
+        if let kvalah_memory_lab::android_control::Status::SavedOutcome { outcome, original } =
+            status
+        {
+            let file = format!("mt013-s21-outcome-{}.json", session.generation);
+            match d.read(&file, 8192).map_err(io::Error::other)? {
+                Some(existing) => check(existing == original)?,
+                None => d.create(&file, &original).map_err(io::Error::other)?,
+            }
+            output["outcome_sha256"] = json!(lab::digest(&original));
+            output["scope"] =
+                json!({"generation": session.generation.to_string(), "route": plan.route_sha256});
+            output["signed_wire"] = match kvalah_memory_lab::android_wire::verify(
+                &outcome,
+                &admission.phone_wire_anchors()?,
+            ) {
+                Ok(wire) => json!({"verified": true, "observation": wire}),
+                Err(error) => json!({"verified": false, "reason": error.to_string()}),
+            };
+        }
+        println!("{output}");
         return Ok(());
     }
     if matches!(
@@ -1002,6 +1027,7 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
     let campaign_readiness = mode == "--memory-campaign-readiness";
     let transfer_only = short_probe
         || short_preflight
+        || cache_phone_start
         || campaign_readiness
         || ui_observation
         || ui_window
@@ -1184,9 +1210,9 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
             Some(admission.references(&root)?)
         };
         let saved = admission.reuse(&d, &plan, &generation)?;
-        if (!transfer_only || saved.is_none())
-            && !((campaign_command || ui_command) && short_preflight)
-        {
+        if short_preflight || cache_phone_start {
+            admission.predecessor(&root, &plan)?;
+        } else if !transfer_only || saved.is_none() {
             admission.authorize(&root, &plan, &session)?;
         }
         if transfer_only || saved.is_none() {
@@ -1204,9 +1230,30 @@ pub(super) fn command(path: &Path, mode: &OsStr, args: &[OsString]) -> io::Resul
                 monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
                 monitor.cache_gate(role)
             };
-            if short_preflight {
+            if short_preflight || cache_phone_start {
                 let reservations =
                     short::preflight(path, &admission, &mut guard, (cpu, traffic), &generation)?;
+                if cache_phone_start {
+                    check(saved.is_none() && !windows::attached()?)?;
+                    admission.references(&root)?;
+                    monitor.check(true)?;
+                    monitor.finish_memory_gpu()?;
+                    let claim = || {
+                        let _transition = transition_lock(&d)?;
+                        monitor.memory_guard.as_ref().ok_or_else(invalid)?()?;
+                        check(
+                            !path.join("short-network-consumed").try_exists()?
+                                && !path.join("consumed").try_exists()?,
+                        )?;
+                        require_clear_duty(&root)?;
+                        admission.predecessor(&root, &plan)?;
+                        d.create("mt013-cache-phone-start-issued", generation.as_bytes())
+                            .map_err(io::Error::other)
+                    };
+                    let submitted = admission.qualify_cache_phone(&root, &plan, &session, claim)?;
+                    println!("{}", json!({"generation":generation,"submitted":submitted}));
+                    return Ok(());
+                }
                 let output = if ui_command {
                     json!({
                         "ui_qualification_preflight":true,"generation":generation,

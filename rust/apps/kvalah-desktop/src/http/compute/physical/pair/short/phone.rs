@@ -529,17 +529,63 @@ pub(super) fn qualification_status(
     session: &lab::Session,
 ) -> io::Result<Status> {
     ensure(
-        matches!(&expected.fragment, ReadGrant::UiQualification(_)),
-        "UI phone status requires the registered S21 read grant",
+        matches!(
+            &expected.fragment,
+            ReadGrant::UiQualification(_) | ReadGrant::Qualification(_)
+        ) && expected.fragment.planned_role() == Some(Role::S21),
+        "phone status requires the registered qualification read grant for S21",
     )?;
     let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
-    ensure(
-        expected.fragment.planned_role() == Some(Role::S21),
-        "UI phone status requires the S21 role",
-    )?;
     verify_usb_attachment(&enrolled, deadline)?;
     verify_unlocked(&enrolled, deadline)?;
     usb_status(&enrolled, deadline, expected.fragment.run())
+}
+
+pub(super) fn qualify_cache(
+    authority: &Directory,
+    expected: &fragment::Plan,
+    protocol: &str,
+    session: &lab::Session,
+    before_submit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    ensure(
+        matches!(&expected.fragment, ReadGrant::Qualification(_))
+            && expected.fragment.planned_role() == Some(Role::S21),
+        "cache qualification needs the registered S21 read grant",
+    )?;
+    let (enrolled, deadline) = verified_installation(authority, expected, protocol, session)?;
+    verify_usb_attachment(&enrolled, deadline)?;
+    verify_unlocked(&enrolled, deadline)?;
+    let run = expected.fragment.run();
+    submit_cache_slot(usb_status(&enrolled, deadline, run)?, before_submit, || {
+        let reply = usb_command(&enrolled, deadline, "qualify-cache", run, &[])?;
+        android_control::verify_submission(&reply)
+    })
+}
+
+fn submit_cache_slot(
+    status: Status,
+    before_submit: impl FnOnce() -> io::Result<()>,
+    submit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    match status {
+        Status::Listening | Status::SavedOutcome { .. } => return Ok(false),
+        Status::QualificationArmed => {}
+        Status::LocalConsentRequired => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "S21 requires local consent for one cache qualification",
+            ));
+        }
+        _ => {
+            return Err(io::Error::other(
+                "S21 has no available cache qualification slot",
+            ));
+        }
+    }
+    before_submit()?;
+    submit()?;
+    Ok(true)
 }
 
 pub(super) fn observe(
@@ -578,13 +624,17 @@ pub(super) fn observe(
         "S21 authorized service or native child not observed",
     )?;
     verify_unlocked(&enrolled, deadline)?;
-    if matches!(&expected.fragment, ReadGrant::UiQualification(_)) {
+    if matches!(
+        &expected.fragment,
+        ReadGrant::UiQualification(_) | ReadGrant::Qualification(_)
+    ) {
+        verify_usb_attachment(&enrolled, deadline)?;
         ensure(
             matches!(
                 usb_status(&enrolled, deadline, expected.fragment.run())?,
                 Status::Listening
             ),
-            "S21 has no confirmed listener for the registered UI run",
+            "S21 has no confirmed listener for the registered qualification run",
         )?;
     }
     let now = std::time::SystemTime::now()
@@ -612,11 +662,54 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     const PRIMARY: &str = concat!(
         "  Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0, ",
         "state ON, committedState ON, type INTERNAL}, DisplayMetrics{}, isValid=true\n"
     );
+
+    #[test]
+    fn cache_slot_never_dispatches_without_consent_or_when_a_previous_submission_exists()
+    -> io::Result<()> {
+        let claims = Cell::new(0);
+        let sent = Cell::new(0);
+        let claim = || {
+            claims.set(claims.get() + 1);
+            Ok(())
+        };
+        let submit = || {
+            sent.set(sent.get() + 1);
+            Ok(())
+        };
+        assert!(submit_cache_slot(Status::LocalConsentRequired, claim, submit).is_err());
+        assert!(submit_cache_slot(Status::UiQualificationArmed, claim, submit).is_err());
+        assert!(submit_cache_slot(Status::Armed, claim, submit).is_err());
+        assert!(submit_cache_slot(Status::Busy, claim, submit).is_err());
+        assert!(!submit_cache_slot(Status::Listening, claim, submit)?);
+        let saved = Status::SavedOutcome {
+            outcome: serde_json::Value::Null,
+            original: Vec::new(),
+        };
+        assert!(!submit_cache_slot(saved, claim, submit)?);
+        assert_eq!((claims.get(), sent.get()), (0, 0));
+        assert!(
+            submit_cache_slot(
+                Status::QualificationArmed,
+                || Err(io::Error::other("generation already claimed")),
+                submit,
+            )
+            .is_err()
+        );
+        assert_eq!(sent.get(), 0);
+        assert!(submit_cache_slot(
+            Status::QualificationArmed,
+            claim,
+            submit
+        )?);
+        assert_eq!((claims.get(), sent.get()), (1, 1));
+        Ok(())
+    }
 
     #[test]
     fn screen_on_does_not_establish_keyguard_state() {

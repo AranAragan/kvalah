@@ -16,8 +16,14 @@ pub enum Status {
     LocalConsentRequired,
     Listening,
     // A pinned leaf alone does not verify the observation's signature or scope.
-    SignedObservation { observation: Value },
-    SavedOutcome { outcome: Value },
+    SignedObservation {
+        observation: Value,
+    },
+    SavedOutcome {
+        outcome: Value,
+        #[serde(skip)]
+        original: Vec<u8>,
+    },
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -84,11 +90,12 @@ pub fn status(raw: &str, pin: &str, run: Option<&str>) -> io::Result<Status> {
         .ok_or_else(|| invalid("Android status is unrecognized"))?;
     if let Some(run) = run {
         if kind == "terminal" {
-            let outcome = parse_unique_json(&base64(identity, 8192)?)?;
+            let original = base64(identity, 8192)?;
+            let outcome = parse_unique_json(&original)?;
             if outcome["run"] == run
                 && matches!(outcome["event"].as_str(), Some("terminal" | "stopped"))
             {
-                return Ok(Status::SavedOutcome { outcome });
+                return Ok(Status::SavedOutcome { outcome, original });
             }
             return Err(invalid(
                 "Android terminal belongs to another run or is incomplete",
@@ -181,13 +188,11 @@ mod tests {
                 .is_err()
             );
         }
-        let saved = reply(&format!(
-            "terminal_{}",
-            STANDARD.encode(br#"{"run":"0123456789abcdef","event":"stopped"}"#)
-        ));
+        let original = b"{\n \"run\":\"0123456789abcdef\", \"event\": \"stopped\"\n}";
+        let saved = reply(&format!("terminal_{}", STANDARD.encode(original)));
         assert!(matches!(
             status(&saved, &pin, Some(run))?,
-            Status::SavedOutcome { .. }
+            Status::SavedOutcome { original: raw, .. } if raw == original
         ));
         assert!(status(&saved, &pin, None).is_err());
         Ok(())
