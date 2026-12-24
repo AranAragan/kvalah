@@ -3,6 +3,7 @@
 #[cfg(target_os = "android")]
 mod android_campaign;
 pub mod android_control;
+mod android_quota;
 pub mod android_wire;
 pub mod attempt_evidence;
 pub mod attempt_outcome;
@@ -825,6 +826,9 @@ mod android_stop_tests {
 
 pub fn cli() -> io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["android-quota-account"] {
+        return android_quota::command();
+    }
     #[cfg(target_os = "android")]
     {
         use android_campaign::Purpose::{Campaign, UiQualification};

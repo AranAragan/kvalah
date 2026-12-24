@@ -588,117 +588,68 @@ public final class Lab extends Activity {
         super.onStop();
     }
 
-    // Physical QA has a smaller ceiling inside the same daily budget. A
-    // byte recorded by QA still spends the ordinary allowance exactly once.
-    static final class TrafficAccount {
-        static final long DAILY_BYTES = 1_024_000_000L;
-        static final long SESSION_BYTES = (1L << 20) + (65_536L * (2 * 3_072 + 512));
-        static final long QA_BYTES = 262_144;
-        private static final long SESSION_MS = 900_000;
-        long day;
-        long used;
-        long held;
-        long deadline;
-        long qaUsed;
-        boolean qaHeld;
-
-        void validate() throws IOException {
-            if (day <= 0 || used < 0 || used > DAILY_BYTES || held < 0 || held > used
-                    || qaUsed < 0 || qaUsed > QA_BYTES || qaUsed > used
-                    || (held == 0 && (deadline != 0 || qaHeld))
-                    || (held > 0 && deadline <= 0) || (qaHeld && held > qaUsed)) {
-                throw new IOException("traffic_budget");
-            }
-        }
-
-        private void roll(long today) throws IOException {
-            if (today < day) throw new IOException("traffic_budget");
-            if (today > day) {
-                day = today;
-                used = held;
-                qaUsed = qaHeld ? held : 0;
-            }
-        }
-
-        private long available(long today, long now, boolean qa) throws IOException {
-            if (held > 0 && now < deadline) throw new IOException("traffic_budget");
-            roll(today);
-            long available = Math.min(SESSION_BYTES, DAILY_BYTES - used);
-            if (qa) available = Math.min(available, QA_BYTES - qaUsed);
-            if (available <= 0) throw new IOException("traffic_quota");
-            return available;
-        }
-
-        long reserve(long today, long now, boolean qa) throws IOException {
-            return reserve(today,now,qa,0);
-        }
-
-        long reserve(long today, long now, boolean qa, long exact) throws IOException {
-            long available = available(today,now,qa);
-            if (exact < 0 || exact > available) throw new IOException("traffic_quota");
-            held = exact == 0 ? available : exact;
-            qaHeld = qa;
-            deadline = now + SESSION_MS;
-            used += held;
-            if (qa) qaUsed += held;
-            validate();
-            return held;
-        }
-
-        void finish(long today, long reservation, long measured, boolean qa) throws IOException {
-            if (held == 0 || held != reservation || qaHeld != qa || measured < -1 || measured > held) {
-                throw new IOException("traffic_budget");
-            }
-            roll(today);
-            if (measured >= 0) {
-                used -= held - measured;
-                if (qa) qaUsed -= held - measured;
-            }
-            held = deadline = 0;
-            qaHeld = false;
-            validate();
-        }
-    }
-
-    // The service keeps a precharged bound across process or pipe loss.
+    // Android owns the AtomicFile lifecycle. The packaged Rust binary evaluates
+    // each transition from the exact persisted bytes.
     private static final class TrafficBudget {
+        private final Context context;
         private final AtomicFile journal;
-        private TrafficAccount account;
+        private JSONObject account;
+        private long qaLimit;
 
         TrafficBudget(Context context) {
+            this.context = context;
             journal = new AtomicFile(new File(store(context), "traffic-budget-v1.json"));
         }
 
-        private TrafficAccount load() throws Exception {
-            TrafficAccount result = new TrafficAccount();
-            try {
-                byte[] raw = journal.readFully();
-                if (raw.length > 1024) throw new IOException("traffic_budget");
-                JSONObject row = new JSONObject(new String(raw, StandardCharsets.UTF_8));
-                result.day = row.getLong("day");
-                result.used = row.getLong("used");
-                result.held = row.getLong("held");
-                result.deadline = row.getLong("deadline");
-                if (row.has("qa_used") != row.has("qa_held")) throw new IOException("traffic_budget");
-                if (row.has("qa_used")) result.qaUsed = row.getLong("qa_used");
-                if (row.has("qa_held")) result.qaHeld = row.getBoolean("qa_held");
-                result.validate();
+        private String load() throws IOException {
+            try (FileInputStream input = journal.openRead()) {
+                return new String(readBounded(input,1024), StandardCharsets.UTF_8);
             } catch (FileNotFoundException absent) {
                 if (journal.getBaseFile().exists()) throw absent;
+                return null;
             }
-            return result;
         }
 
-        private void commit(TrafficAccount next) throws Exception {
-            byte[] raw = new JSONObject().put("day", next.day).put("used", next.used)
-                    .put("held", next.held).put("deadline", next.deadline)
-                    .put("qa_used", next.qaUsed).put("qa_held", next.qaHeld)
+        private JSONObject exchange(JSONObject operation, String expected) throws Exception {
+            String stored = load();
+            byte[] request = new JSONObject()
+                    .put("ledger_json",stored == null ? JSONObject.NULL : stored)
+                    .put("day",LocalDate.now().toEpochDay()).put("operation",operation)
                     .toString().getBytes(StandardCharsets.UTF_8);
+            Process calculator = child(context,"android-quota-account");
+            try {
+                try (java.io.OutputStream input = calculator.getOutputStream()) {
+                    input.write(request);
+                }
+                if (!calculator.waitFor(2,TimeUnit.SECONDS) || calculator.exitValue() != 0) {
+                    throw new IOException("traffic_budget");
+                }
+                JSONObject reply = new JSONObject(new String(
+                        readBounded(calculator.getInputStream(),4096), StandardCharsets.UTF_8));
+                qaLimit = reply.getLong("qa_limit");
+                if (qaLimit <= 0) throw new IOException("traffic_budget");
+                if ("reserved".equals(expected)) account = reply.optJSONObject("before");
+                String result = reply.getString("result");
+                if (result.equals(expected)) return reply;
+                if ("denied".equals(result) && "traffic_quota".equals(reply.optString("error"))) {
+                    throw new IOException("traffic_quota");
+                }
+                throw new IOException("traffic_budget");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("traffic_budget",interrupted);
+            } finally {
+                if (calculator.isAlive()) calculator.destroyForcibly();
+            }
+        }
+
+        private void commit(JSONObject next) throws Exception {
+            byte[] raw = next.toString().getBytes(StandardCharsets.UTF_8);
             FileOutputStream output = journal.startWrite();
             try {
                 output.write(raw);
                 journal.finishWrite(output);
-                if (!java.util.Arrays.equals(journal.readFully(), raw)) {
+                if (!java.util.Arrays.equals(journal.readFully(),raw)) {
                     throw new IOException("traffic_budget");
                 }
                 account = next;
@@ -713,30 +664,32 @@ public final class Lab extends Activity {
         }
 
         long available() throws Exception {
-            return load().available(LocalDate.now().toEpochDay(),System.currentTimeMillis(),false);
+            return exchange(new JSONObject().put("kind","available")
+                    .put("now_ms",System.currentTimeMillis()),"available").getLong("bytes");
         }
 
         long reserve(boolean qa, long exact) throws Exception {
-            account = load();
-            TrafficAccount next = load();
-            long held = next.reserve(LocalDate.now().toEpochDay(), System.currentTimeMillis(), qa, exact);
-            commit(next);
-            return held;
+            JSONObject reply = exchange(new JSONObject().put("kind","reserve")
+                    .put("now_ms",System.currentTimeMillis()).put("qa",qa).put("exact",exact),"reserved");
+            long bytes = reply.getLong("bytes");
+            commit(reply.getJSONObject("ledger"));
+            return bytes;
         }
 
         void finish(long reservation, long measured, boolean qa) throws Exception {
-            TrafficAccount next = load();
-            next.finish(LocalDate.now().toEpochDay(), reservation, measured, qa);
-            commit(next);
+            JSONObject reply = exchange(new JSONObject().put("kind","finish")
+                    .put("reservation",reservation).put("measured",measured).put("qa",qa),"finished");
+            commit(reply.getJSONObject("ledger"));
         }
 
         JSONObject qaReceipt(String event, String reason, long reservation, long measured) throws Exception {
             if (account == null) return null;
-            return new JSONObject().put("event", event).put("reason", reason)
-                    .put("limit", TrafficAccount.QA_BYTES).put("reserved", reservation)
-                    .put("measured", measured < 0 ? JSONObject.NULL : measured)
-                    .put("used", account.qaUsed).put("held", account.qaHeld ? account.held : 0)
-                    .put("daily_used", account.used).put("day", account.day);
+            return new JSONObject().put("event",event).put("reason",reason)
+                    .put("limit",qaLimit).put("reserved",reservation)
+                    .put("measured",measured < 0 ? JSONObject.NULL : measured)
+                    .put("used",account.getLong("qa_used"))
+                    .put("held",account.getBoolean("qa_held") ? account.getLong("held") : 0)
+                    .put("daily_used",account.getLong("used")).put("day",account.getLong("day"));
         }
     }
 

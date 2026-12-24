@@ -509,6 +509,13 @@ disposable files. The optional output directory retains the eight primary
 ledger snapshots. The review command verifies their externally pinned
 hashes and checks the transitions from the raw ledgers. This evidence covers
 the isolated fixture and contributes zero physical quota credit. The wire
+account on Android evaluates reservations, day changes and settlement in the
+packaged Rust process. The service supplies its local date and the exact
+previous journal bytes, then persists a successful transition with AtomicFile.
+The 262,144-byte QA ceiling shares the ordinary daily debit. An unknown
+meter retains the full reserved charge.
+
+The campaign wire
 plan derives the reservation before each frozen
 arm and the sum across the registered design. Compare each reservation with
 the live owner's remaining limit before requesting consent. Settlement uses
