@@ -733,9 +733,11 @@ pub(super) fn execute(
         };
         let reserved = lab_traffic::reserve_exact_recorded(&authority, available, &reservations)?;
         let recorded = (|| {
-            let row = json!({"schema":1,"role":Role::Msi,"generation":generation,
+            let at = kvalah_platform::appcontainer::monotonic_ns()?;
+            let row = json!({"schema":2,"role":Role::Msi,"generation":generation,
                 "desktop_sha256":plan.route.desktop,"route":plan.route_pin,
-                "available":available,"requests":reservations,"write":reserved});
+                "available":available,"requests":reservations,"write":reserved,
+                "reserved_observed_qpc_ns":at.to_string()});
             archive
                 .create("quota-reserved.json", &serde_json::to_vec(&row)?)
                 .map_err(io::Error::other)
@@ -757,18 +759,26 @@ pub(super) fn execute(
     let mut transcripts = BTreeMap::new();
     let mut failure = None;
     for (role, key, limit) in requests {
-        let settle = |rx: u64, tx: u64, receiver_attempted: bool| -> io::Result<io::Result<()>> {
+        let settle = |rx: u64,
+                      tx: u64,
+                      receiver_attempted: bool,
+                      drained: Option<io::Result<u64>>|
+         -> io::Result<io::Result<()>> {
             let actual = rx.checked_add(tx).ok_or_else(invalid)?;
             let Some(archive) = &capture else {
                 lab_traffic::finish(&authority, &key, actual)?;
                 return Ok(Ok(()));
             };
             let write = lab_traffic::finish_recorded(&authority, &key, actual)?;
+            let settled_qpc = kvalah_platform::appcontainer::monotonic_ns();
             Ok((|| {
-                let row = json!({"schema":1,"role":role,"generation":generation,"route":plan.route_pin,
+                let drained_qpc = drained.transpose()?.map(|at| at.to_string());
+                let row = json!({"schema":2,"role":role,"generation":generation,"route":plan.route_pin,
                     "desktop_sha256":plan.route.desktop,
                     "run":plan.route.peers[&role].fragment.run(),"operation":key,"reserved":limit,
-                    "receiver_attempted":receiver_attempted,"rx":rx,"tx":tx,"write":write});
+                    "receiver_attempted":receiver_attempted,"rx":rx,"tx":tx,"write":write,
+                    "receiver_drained_observed_qpc_ns":drained_qpc,
+                    "settled_observed_qpc_ns":settled_qpc?.to_string()});
                 archive
                     .create(
                         &format!("quota-settled-{}.json", role.name()),
@@ -778,7 +788,7 @@ pub(super) fn execute(
             })())
         };
         if failure.is_some() {
-            if let Err(error) = settle(0, 0, false)? {
+            if let Err(error) = settle(0, 0, false, None)? {
                 eprintln!("short {} zero-wire evidence failed: {error}", role.name());
             }
             continue;
@@ -815,6 +825,9 @@ pub(super) fn execute(
                 fragment::Start::Page
             },
         )?;
+        let drained = capture
+            .as_ref()
+            .map(|_| kvalah_platform::appcontainer::monotonic_ns());
         // The receiver Job has drained and its signed terminal witness was
         // checked. Keep the primary records before the next peer runs.
         // Settle the wire reservation even if evidence storage fails.
@@ -825,7 +838,7 @@ pub(super) fn execute(
             Ok(transcript)
         });
         let (rx, tx) = wire.traffic();
-        let recorded = settle(rx, tx, true)?;
+        let recorded = settle(rx, tx, true, drained)?;
         eprintln!(
             "{}",
             json!({"short_transfer":role,"rx":rx,"tx":tx,"reserved":limit,

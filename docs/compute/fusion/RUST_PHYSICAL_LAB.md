@@ -666,6 +666,10 @@ meters and the MSI receiver meters in their respective directions.
 MSI replay also checks that each ledger write carries forward the preceding
 scoped reservations and settlements under the registered day rollover.
 Independent operations from other profiles can appear between these writes.
+The current MSI capture records QPC observations after the durable reservation,
+after each confirmed receiver Job drain and after each durable settlement.
+The verifier checks their order across providers. A zero-wire settlement for
+a receiver that never started carries a settlement timestamp.
 
 ```text
 kvalah-desktop --memory-review-provider-quota <provider-profile> <external-anchors.json> <primary-transport-dir>
