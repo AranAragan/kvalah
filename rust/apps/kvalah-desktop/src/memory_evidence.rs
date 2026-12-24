@@ -118,6 +118,7 @@ struct InspectionOutput {
     ci_primary: Verification,
     quality_primary: Verification,
     ui_cuda_primary: Verification,
+    stop_ack_primary: Verification,
     #[serde(rename = "FULL_RUN_ALLOWED")]
     full_run_allowed: bool,
 }
@@ -844,6 +845,17 @@ fn inspect(
             reason: error.to_string(),
         },
     };
+    let stop_ack_primary = match stop_probe::primary_acknowledgements(evidence, &documents, anchors)
+    {
+        Ok(()) => Verification {
+            verified: true,
+            reason: "five original Stop acknowledgements match their scope and timestamps".into(),
+        },
+        Err(error) => Verification {
+            verified: false,
+            reason: error.to_string(),
+        },
+    };
     let documents = campaign_evidence::inspect(anchors, &documents);
     let reviewable_index_inputs = documents.verified_summaries == SOURCES.len()
         && transcripts
@@ -853,7 +865,8 @@ fn inspect(
         && isolation_primary.verified
         && ci_primary.verified
         && quality_primary.verified
-        && ui_cuda_primary.verified;
+        && ui_cuda_primary.verified
+        && stop_ack_primary.verified;
     InspectionOutput {
         documents,
         unreadable,
@@ -869,6 +882,7 @@ fn inspect(
         ci_primary,
         quality_primary,
         ui_cuda_primary,
+        stop_ack_primary,
         full_run_allowed: false,
     }
 }
@@ -1584,6 +1598,7 @@ mod tests {
             traffic_probe: None,
             isolation_probe: None,
             ui_work: None,
+            stop_acknowledgements: None,
         };
         let first = inspect(&evidence, &evidence, &anchors, None);
         let blocked = prepare(&evidence, &evidence, &anchors, None, first)?;
@@ -1591,6 +1606,7 @@ mod tests {
         assert_eq!(blocked.documents.sources.len(), 10);
         assert!(!blocked.isolation_primary.verified);
         assert!(!blocked.ui_cuda_primary.verified);
+        assert!(!blocked.stop_ack_primary.verified);
         assert_eq!(
             blocked.ui_cuda_primary.reason,
             "independent UI CUDA anchors missing"

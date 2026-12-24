@@ -26,6 +26,7 @@ pub mod receiver_evidence;
 pub mod registered_storage;
 #[cfg(windows)]
 mod short_broker;
+pub mod stop_evidence;
 pub use fragment::{
     CampaignReads, QualificationReads, ReadGrant, ReadSequence, SingleFragment,
     UiQualificationReads,

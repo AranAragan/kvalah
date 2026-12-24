@@ -1,5 +1,6 @@
 //! Offline replay of the historical receiver-readiness cancellation.
 use super::{read_member, string_map};
+use kvalah_memory_lab::{campaign_evidence, stop_evidence};
 use kvalah_protocol::hash::sha256;
 use kvalah_storage::Directory;
 use serde::Deserialize;
@@ -27,6 +28,39 @@ const REQUIRED: [&str; 12] = [
 ];
 const LEDGERS: [&str; 2] = ["ledger-before.json", "ledger-later.json"];
 const ROLES: [&str; 2] = ["rog", "mac"];
+
+pub(crate) fn primary_acknowledgements(
+    evidence: &Directory,
+    documents: &BTreeMap<String, Vec<u8>>,
+    anchors: &campaign_evidence::Anchors,
+) -> io::Result<()> {
+    let expected = anchors
+        .stop_acknowledgements
+        .as_ref()
+        .ok_or_else(|| invalid("independent Stop ACK anchors missing"))?;
+    let load = |name: &str| -> io::Result<Value> {
+        let raw = documents
+            .get(name)
+            .ok_or_else(|| invalid(format!("{name} document missing")))?;
+        Ok(serde_json::from_slice(raw)?)
+    };
+    let declared: Vec<stop_evidence::AckAnchor> =
+        serde_json::from_value(load("build")?["stop_acknowledgements"].clone())?;
+    if &declared != expected {
+        return Err(invalid("Stop ACK anchors differ from the admitted build"));
+    }
+    let document = load("stop")?;
+    let primary = evidence
+        .child("stop-acks", false)
+        .map_err(io::Error::other)?;
+    stop_evidence::verify(&document, expected, |file| {
+        primary
+            .read(file, 8192)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| invalid(format!("missing primary Stop acknowledgement {file}")))
+    })?;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

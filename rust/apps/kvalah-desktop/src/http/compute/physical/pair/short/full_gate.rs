@@ -23,6 +23,7 @@ struct BuildEvidence {
     traffic_probe: Option<ProbeAnchor>,
     isolation_probe: Option<IsolationAnchor>,
     ui_work: Option<kvalah_memory_lab::ui_evidence::work::WorkAnchor>,
+    stop_acknowledgements: Option<Vec<kvalah_memory_lab::stop_evidence::AckAnchor>>,
 }
 
 struct Approved {
@@ -290,6 +291,7 @@ fn approved(
             traffic_probe: build.traffic_probe.take(),
             isolation_probe: build.isolation_probe.take(),
             ui_work: build.ui_work.take(),
+            stop_acknowledgements: build.stop_acknowledgements.take(),
         };
         let inspection = campaign_evidence::inspect(&anchors, &documents);
         let reasons = inspection
@@ -317,6 +319,7 @@ fn approved(
             &anchors.scope,
         )?;
         memory_evidence::primary_ui_cuda(&evidence, authority, &documents, &anchors)?;
+        memory_evidence::stop_probe::primary_acknowledgements(&evidence, &documents, &anchors)?;
     }
     Ok(Approved { approval, build })
 }
@@ -579,6 +582,7 @@ mod tests {
             traffic_probe: None,
             isolation_probe: None,
             ui_work: None,
+            stop_acknowledgements: None,
         };
         let documents = BTreeMap::from([("traffic".into(), br#"{"rows_scored":3}"#.to_vec())]);
         let raw = BTreeMap::new();

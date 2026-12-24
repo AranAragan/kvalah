@@ -497,6 +497,13 @@ returns the first durable acknowledgement when that record is available.
 kvalah-desktop <profile> --memory-stop <generation>
 ```
 
+Stop intake reads the original `mt01-stop-ack-<generation>.json` for each
+registered phase from `stop-acks`. The build and independently supplied
+anchors bind the file digests to the generation, configuration and consent.
+The first persisted ingress and acknowledgement times must match the Stop
+row. Trigger, terminal state, settlement and release require their own
+observations.
+
 The quota calibration exercises the ledger with an isolated clock and
 disposable files. The optional output directory retains the eight primary
 ledger snapshots. The review command verifies their externally pinned

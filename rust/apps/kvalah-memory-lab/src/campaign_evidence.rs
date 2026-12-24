@@ -17,7 +17,7 @@ const DENIALS: [&str; 4] = [
     "unrelated_file",
     "wrong_fragment",
 ];
-const STOP_PHASES: [&str; 5] = [
+pub(crate) const STOP_PHASES: [&str; 5] = [
     "before-owner",
     "before-first-byte",
     "partial-frame",
@@ -59,6 +59,8 @@ pub struct Anchors {
     pub isolation_probe: Option<crate::isolation_chain::IsolationAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_work: Option<ui_evidence::work::WorkAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_acknowledgements: Option<Vec<crate::stop_evidence::AckAnchor>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -596,6 +598,7 @@ mod tests {
             traffic_probe: None,
             isolation_probe: None,
             ui_work: None,
+            stop_acknowledgements: None,
             partner_pins: PEERS
                 .into_iter()
                 .zip(['a', 'b', 'c'])
