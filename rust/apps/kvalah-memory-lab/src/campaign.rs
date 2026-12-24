@@ -146,6 +146,8 @@ pub(crate) fn check_reads(role: Role, cache: Cache, reads: &[String]) -> io::Res
     check(reads.len() == count && hash(&serde_json::to_vec(reads)?) == parse_id(pin)?)
 }
 
+pub(crate) const S21_CACHE_QUALIFICATION_READS: u32 = 12;
+
 pub(crate) fn check_qualification_reads(role: Role, reads: &[String]) -> io::Result<()> {
     // Ordered first uses independently derived from the frozen pages 1, 2 and 3.
     let (count, pin) = match role {
@@ -158,7 +160,7 @@ pub(crate) fn check_qualification_reads(role: Role, reads: &[String]) -> io::Res
             "dda8596159de89b56da64d848205f667772c36aa33929414e417fc4d74edc0c6",
         ),
         Role::S21 => (
-            12,
+            S21_CACHE_QUALIFICATION_READS as usize,
             "ab3b69f986c3f9fec8db392684325c8aa8afaed80a40979db4cc6b3ef2884821",
         ),
         Role::Msi => return Err(bad()),

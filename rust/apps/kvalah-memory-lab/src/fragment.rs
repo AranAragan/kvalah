@@ -130,7 +130,7 @@ pub(super) fn phone_short_grant(raw: &[u8], limit: u64) -> std::io::Result<ReadG
 
 #[cfg(any(target_os = "android", test))]
 pub(super) fn phone_cache_qualification(raw: &[u8], limit: u64) -> std::io::Result<ReadGrant> {
-    check(limit == super::planned_wire_window(13)?)?;
+    check(limit == super::planned_wire_window(campaign::S21_CACHE_QUALIFICATION_READS + 1)?)?;
     let grant: QualificationReads = serde_json::from_slice(raw)?;
     check(grant.role == Role::S21)?;
     let plan = ReadGrant::Qualification(grant);

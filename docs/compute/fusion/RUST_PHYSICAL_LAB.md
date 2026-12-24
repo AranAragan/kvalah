@@ -56,6 +56,14 @@ build was not packaged for upload. The extra execution time is scoped to
 this Native matrix row. The required commands, clean ARM64 build, artifact
 and two hosted Mac queues retain their checks.
 
+The registered 32-row UI preparation reports each provider's payload and wire
+reservation requirements. Its S21 list has 105 ordered reads, at least
+322,560 payload bytes and a planned wire reservation of 1,754,112 bytes. The
+existing cache-qualification grant covers 12 different ordered reads and
+reserves 1,135,104 bytes. Android charges that grant to its ordinary budget.
+The 262,144-byte daily test ceiling belongs to the separate traffic QA path.
+UI preparation does not provide an Android grant or demonstrate hardware cadence.
+
 A partial Hosted rerun can carry a successful job into a new API record.
 Preserve both records and both logs. Rust credits one logical job and records
 the original execution ID and attempt only after the runner, timestamps,

@@ -64,7 +64,9 @@ pub struct Preparation {
     pub subset_sha256: String,
     pub positions: BTreeMap<Role, usize>,
     pub cold_reads: BTreeMap<Role, usize>,
+    pub remote_payload_bytes: BTreeMap<Role, usize>,
     pub reserved_wire_bounds: BTreeMap<Role, u64>,
+    pub s21_cache_qualification: ExistingS21CacheQualification,
     pub historical_longest_row_us: u64,
     pub ideal_longest_row_with_duty_us: u64,
     pub ideal_remaining_cadence_us: u64,
@@ -73,6 +75,24 @@ pub struct Preparation {
     pub ordered_reads_sha256: BTreeMap<Role, String>,
     #[serde(skip)]
     pub inputs: PreparedInputs,
+}
+
+#[derive(Serialize)]
+pub struct ExistingS21CacheQualification {
+    pub authorized_reads: u32,
+    pub wire_reservation_bytes: u64,
+    pub accepts_registered_reads: bool,
+}
+
+impl ExistingS21CacheQualification {
+    fn compare(reads: &[String]) -> io::Result<Self> {
+        let authorized_reads = campaign::S21_CACHE_QUALIFICATION_READS;
+        Ok(Self {
+            authorized_reads,
+            wire_reservation_bytes: planned_wire_window(authorized_reads + 1)?,
+            accepts_registered_reads: campaign::check_qualification_reads(Role::S21, reads).is_ok(),
+        })
+    }
 }
 
 pub struct PreparedInputs {
@@ -213,20 +233,25 @@ pub fn prepare(
             Ok((role, planned_wire_window(commands)?))
         })
         .collect::<io::Result<BTreeMap<_, _>>>()?;
+    let remote_payload_bytes: BTreeMap<_, _> = reserved_wire_bounds
+        .keys()
+        .map(|&role| (role, cold_reads[&role] * LEN))
+        .collect();
     check(
-        reserved_wire_bounds
-            .keys()
-            .map(|role| cold_reads[role] * LEN)
-            .sum::<usize>()
+        remote_payload_bytes.values().sum::<usize>()
             == registration.workload.expected_remote_cold_payload_bytes,
     )?;
+    let s21_cache_qualification =
+        ExistingS21CacheQualification::compare(&ordered_reads[&Role::S21])?;
     let duty = (100 * longest).div_ceil(CAP_PERCENT);
     Ok(Preparation {
         addendum_sha256: expected_addendum.into(),
         subset_sha256,
         positions,
         cold_reads,
+        remote_payload_bytes,
         reserved_wire_bounds,
+        s21_cache_qualification,
         historical_longest_row_us: longest,
         ideal_longest_row_with_duty_us: duty,
         ideal_remaining_cadence_us: GRID_US.saturating_sub(duty),
@@ -239,4 +264,30 @@ pub fn prepare(
             ordered_reads,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_ui_schedule_has_its_own_phone_grant_and_budget() {
+        let (required_reads, _) = pinned_reads(Role::S21);
+        let registered = vec!["00".repeat(32); required_reads];
+        let legacy = ExistingS21CacheQualification::compare(&registered).unwrap();
+        assert_eq!(legacy.authorized_reads, 12);
+        assert_eq!(legacy.wire_reservation_bytes, 1_135_104);
+        assert!(!legacy.accepts_registered_reads);
+        assert_eq!(required_reads * LEN, 322_560);
+        assert_eq!(
+            planned_wire_window(required_reads as u32 + 1).unwrap(),
+            1_754_112
+        );
+        let same_count = &registered[..legacy.authorized_reads as usize];
+        assert!(
+            !ExistingS21CacheQualification::compare(same_count)
+                .unwrap()
+                .accepts_registered_reads
+        );
+    }
 }
